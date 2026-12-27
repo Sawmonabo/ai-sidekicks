@@ -7,9 +7,8 @@ use std::path::PathBuf;
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::command_sandbox::SandboxReadiness;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 
 use super::control::ClaudeSettingsReply;
@@ -50,8 +49,8 @@ pub(crate) struct ClaudeSessionFolderReadRequest {
 
 /// The startup declaration and the replies requested by this read.
 pub(crate) struct ClaudeModelCatalogReading {
-    /// Claude Code's own reason from the process's scrubbed error output.
-    pub(crate) sandbox_unavailable_reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    /// What happened when the catalog process requested a mandatory command sandbox.
+    pub(crate) sandbox: SandboxReadiness,
     /// The `initialize` reply.
     pub(crate) initialize: Option<Box<RawValue>>,
     /// The account's complete `list_models` reply when listing models.

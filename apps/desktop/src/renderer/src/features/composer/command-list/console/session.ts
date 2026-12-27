@@ -41,7 +41,7 @@ export function sessionActions({
     const argument = splitFirstWord(line.text).rest.trim();
     const applied =
       argument === "settings"
-        ? controls?.apply("voice", argument)
+        ? await controls?.apply("voice", argument)
         : voices.acquire(bridge).command(sessionId, argument);
     return applied ? APPLIED : AS_TYPED;
   });
@@ -193,7 +193,7 @@ export function autoCompactCommand(
     const bound = reading?.compaction;
     if (bound === null) return unavailable("The provider hasn’t reported a limit");
     if (argument === "") {
-      return controls?.apply("autocompact", "")
+      return (await controls?.apply("autocompact", ""))
         ? APPLIED
         : unavailable("The compaction slider isn’t available");
     }

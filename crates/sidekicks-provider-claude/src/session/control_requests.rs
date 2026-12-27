@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use sidekicks_provider::driver::command_sandbox::SandboxRefusal;
+use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 use tokio::sync::oneshot;
 
 use crate::session::errors::{
@@ -51,6 +53,7 @@ struct RequestTable {
     next_id: u64,
     // Why the table closed: the process exited, with the exit's words.
     exit_detail: Option<String>,
+    sandbox_refusal: Option<SandboxRefusal>,
 }
 
 /// One opened request: the id it is written under, and its wait for the answer. Dropped while its
@@ -70,8 +73,25 @@ impl ClaudeControlRequests {
                 pending: HashMap::new(),
                 next_id: 0,
                 exit_detail: None,
+                sandbox_refusal: None,
             })),
             withdraw,
+        }
+    }
+
+    /// Startup failures arrive as a result without the initialize request id.
+    pub(crate) fn note_sandbox_refusal(&self, reason: SandboxRefusal) {
+        lock(&self.table).sandbox_refusal.get_or_insert(reason);
+    }
+
+    /// Keep a provider refusal in preference to a generic process exit.
+    pub(crate) fn initialize_failed(&self, cause: ClaudeSessionError) -> ClaudeSessionError {
+        let Some(reason) = lock(&self.table).sandbox_refusal.take() else {
+            return cause;
+        };
+        ClaudeSessionError::SandboxUnavailable {
+            cause: ProviderFailureWords::over(reason.as_str(), cause),
+            reason,
         }
     }
 

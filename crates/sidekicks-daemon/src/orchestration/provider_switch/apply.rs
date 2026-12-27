@@ -6,13 +6,14 @@ use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingChangeSource, AgentBindingContinuity, AgentBindingSwitchAccountState,
     AgentBindingSwitchDisposition, AgentBindingSwitchFailureReason, AgentBindingSwitchTarget,
-    AgentProviderBindingChangeFailedPayload, AgentProviderBindingChangedPayload, InPlaceContinuity,
-    SwitchId,
+    AgentProviderBindingChangeFailedPayload, AgentProviderBindingChangedPayload,
+    EffortToggleSelection, InPlaceContinuity, SwitchId,
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -23,12 +24,14 @@ use sidekicks_provider::driver::binding_switch::{
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
 use sidekicks_provider::driver::error_causes::{ProviderAxis, ProviderAxisInvalid};
-use sidekicks_provider::driver::session_control::PermissionCheck;
+use sidekicks_provider::driver::session_control::{PermissionCheck, conversation_key};
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, write_output_speed};
 use sidekicks_queue::agent_switch::RunTarget;
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch, clear_pending_switch};
+use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::run::agent::{SessionLead, replace_provider_model};
 use sidekicks_session::run::stored_leg::{read_agent_leg, runtime_payer_guard};
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::session_read_bound;
@@ -61,6 +64,7 @@ pub(crate) enum SwitchSettlement {
 /// changes a saved choice to follow the provider's current account.
 #[derive(PartialEq, Eq)]
 pub(super) struct SwitchLanding {
+    conversation: Option<sidekicks_contracts::agent::definition::binding::ProviderToken>,
     leg: Option<RuntimeBindingId>,
     payer: ProviderAccountId,
 }
@@ -84,9 +88,25 @@ impl ProviderSwitches {
             }
         })?;
         Ok(SwitchLanding {
+            conversation: leg
+                .as_ref()
+                .and_then(|binding| binding.resume_handle.as_deref())
+                .map(conversation_key),
             leg: leg.map(|binding| binding.id),
             payer,
         })
+    }
+
+    /// Read the mode again before applying the prior effort selected for that mode.
+    pub(super) async fn read_mode(
+        &self,
+        session: SessionId,
+    ) -> Result<SessionMode, ProviderSwitchError> {
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                read_session_mode(reader, &session).map_err(ProviderSwitchError::from)
+            })
+            .await
     }
 
     /// Both acceptance and settlement address this agent's own catalog.
@@ -95,7 +115,16 @@ impl ProviderSwitches {
         row: &AgentRow,
         target: &AgentBindingSwitchTarget,
         landing: &SwitchLanding,
+        toggle: Option<&EffortToggleSelection>,
     ) -> Result<CheckedBindingSwitch, DriverError> {
+        if let Some(selection) = toggle {
+            ProviderAxisInvalid::check_model_listed(
+                row.agent_id,
+                selection.model.as_str(),
+                selection.scope.account == landing.payer
+                    && selection.scope.conversation == landing.conversation,
+            )?;
+        }
         check_binding_switch(
             &self.providers,
             row.agent_id,
@@ -106,6 +135,7 @@ impl ProviderSwitches {
             },
             &row.binding,
             target,
+            toggle,
         )
         .await
     }
@@ -197,8 +227,22 @@ impl ProviderSwitches {
         if landing.leg.is_none() && admitted.is_some_and(|start| start.account != landing.payer) {
             return Err(PermissionCheck::expired().into());
         }
-        let answer = self.check_landing(&row, target, &landing).await;
+        let toggle = pending.effort_toggle.as_ref();
+        let answer = self.check_landing(&row, target, &landing, toggle).await;
         self.verify_landing(&row, &to, &landing).await?;
+        if let Some(selection) = toggle
+            && (selection.source_model_id != row.binding.model_id
+                || self.read_mode(row.session_id).await? != selection.mode)
+        {
+            return self
+                .settle_failed(
+                    &row,
+                    &pending,
+                    AgentBindingSwitchFailureReason::TargetUnstartable,
+                    None,
+                )
+                .await;
+        }
         let checked = match answer {
             Ok(checked) => checked,
             Err(error) => {
@@ -211,7 +255,7 @@ impl ProviderSwitches {
             }
         };
         to.effort = checked.effort;
-        let mut patch = if admitted.is_some() || target.output_speed.is_some() {
+        let mut patch = if admitted.is_some() || target.output_speed.is_some() || toggle.is_some() {
             self.landing_guards(&row, &to, &landing)
         } else {
             Vec::new()
@@ -219,6 +263,7 @@ impl ProviderSwitches {
         let SwitchLanding {
             leg,
             payer: landed_provider_account_id,
+            ..
         } = landing;
         let changes_provider = row.binding.provider_name != to.provider_name;
         if changes_provider
@@ -393,7 +438,7 @@ impl ProviderSwitches {
             .await;
         match appended {
             Ok(_receipt) => {
-                self.keep_lead_move_as_last_pick(event, selected_model)
+                self.keep_lead_move_as_last_pick(event, selected_model, pending)
                     .await;
                 Ok(true)
             }

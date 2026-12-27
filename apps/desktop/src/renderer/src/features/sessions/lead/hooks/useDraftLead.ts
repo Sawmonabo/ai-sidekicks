@@ -1,3 +1,4 @@
+import type { EffortToggleSelection } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 import { createElement, useState, useSyncExternalStore, type ReactNode } from "react";
 
@@ -43,7 +44,7 @@ import {
   nearestAvailableLevel,
 } from "#renderer/components/LeadControls/levels.js";
 import { LeadControls } from "#renderer/components/LeadControls/LeadControls.js";
-import { failedRead, readLeadControls } from "#renderer/store/providers/lead.js";
+import { effortHistoryFor, failedRead, readLeadControls } from "#renderer/store/providers/lead.js";
 import { DRAFT_LEAD, DraftLeadSelection } from "../selection.js";
 import { createLeadRead } from "#renderer/services/provider-models/lead.js";
 
@@ -130,6 +131,10 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
   }
   return {
     lead,
+    effortToggle:
+      chosen.effortToggle && sessionMode
+        ? { ...chosen.effortToggle, mode: sessionMode }
+        : chosen.effortToggle,
     useProviderModel: requested === null,
     chooseModel:
       !disabled && catalog !== undefined && settings !== undefined && request === undefined
@@ -156,6 +161,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
             ? null
             : createElement("div", { role: "status" }, resolved.providerWarning),
     chips: createElement(LeadControls, {
+      history: effortHistoryFor(held),
       modelMenu: { open: modelMenuOpen, onOpenChange: setModelMenuOpen },
       provider,
       model: controls.model,
@@ -174,15 +180,28 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
       outputSpeed: chosen.outputSpeed,
       // A click on the remembered row pins it here even if the preference later changes.
       onModel: (model, isCurrent) =>
-        selection.chooseModel({ ...model, effort }, isCurrent ? chosen.outputSpeed : undefined),
+        selection.chooseModel(
+          { ...model, effort: chosen.effortToggle && !isCurrent ? null : effort },
+          isCurrent ? chosen.outputSpeed : undefined,
+          isCurrent ? chosen.effortToggle : undefined,
+        ),
+      onToggle: (effortToggle, level, target) => {
+        if (!choice) return;
+        selection.chooseModel(
+          { ...(target ?? choice), effort: level },
+          target === undefined ? chosen.outputSpeed : undefined,
+          effortToggle,
+        );
+      },
       onEffort:
         lead === undefined || choice === undefined
           ? undefined
-          : (level) => selection.choose({ model: { ...choice, effort: level } }),
+          : (level) =>
+              selection.choose({ model: { ...choice, effort: level }, effortToggle: undefined }),
       onClearSpeed:
         chosen.outputSpeed === undefined || choice === undefined
           ? undefined
-          : () => selection.chooseModel({ ...choice, effort }, undefined),
+          : () => selection.chooseModel({ ...choice, effort }, undefined, chosen.effortToggle),
       onSpeed: (outputSpeed) => {
         if (lead !== undefined && choice !== undefined) {
           selection.choose({ model: choice, outputSpeed });
@@ -205,6 +224,7 @@ interface DraftLeadInput {
 }
 
 interface DraftLead {
+  readonly effortToggle: EffortToggleSelection | undefined;
   readonly chooseModel: (() => void) | undefined;
   readonly lead: SessionLead | undefined;
   readonly useProviderModel: boolean;

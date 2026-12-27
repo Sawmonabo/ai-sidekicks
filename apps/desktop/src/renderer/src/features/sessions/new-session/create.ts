@@ -1,3 +1,4 @@
+import type { EffortToggleSelection } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { ExecutionMode } from "@ai-sidekicks/contracts/repo/mount";
 import type {
   SessionCreateRequest,
@@ -19,6 +20,7 @@ import type { NewSessionProject } from "./control-contract.js";
 
 /** The draft's choices. Leaving a control untouched preserves the driver's starting value. */
 export interface SessionStartChoice {
+  readonly effortToggle?: EffortToggleSelection | undefined;
   readonly project: NewSessionProject | undefined;
   readonly defaultCheckout: ExecutionMode | undefined;
   readonly lead: SessionLead | undefined;
@@ -85,6 +87,7 @@ export function pendingCreate(choice: SessionStartChoice): PendingCreate | undef
   }
   const controls = {
     lead,
+    ...(choice.effortToggle === undefined ? {} : { effortToggle: choice.effortToggle }),
     ...(choice.useProviderModel ? { useProviderModel: true as const } : {}),
     ...(permissionLevel === undefined ? {} : { permissionLevel }),
     ...(sessionMode === undefined ? {} : { sessionMode }),

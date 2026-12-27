@@ -46,6 +46,7 @@ use crate::run::start::{ClaudeRunStart, ClaudeTurnAuthority, claude_session_unav
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::context::ClaudeSpawnContextError;
+use crate::session::permission_level::confirm_started_sandbox;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::permissions::{ClaudePermissionSendTurn, hold_claude_permission_sends};
 use crate::session::state::LiveClaudeSession;
@@ -112,23 +113,7 @@ impl ClaudeStagedOpening {
             sent.acknowledge();
         }
         if level == PermissionLevel::Sandboxed {
-            // A fresh process receives the sandbox after initialize. Confirm
-            // availability on this account and the flags on this process.
-            if initialize.sandbox_enabled != Some(true) {
-                if legs.continues_interrupted_turn {
-                    return Err(refused());
-                }
-                self.run_start
-                    .figures
-                    .read_offered_levels(
-                        &legs.spawn_environment,
-                        legs.guest.clone(),
-                        legs.payer.id.clone(),
-                    )
-                    .await
-                    .check_sandbox()
-                    .map_err(DriverError::from)?;
-            }
+            confirm_started_sandbox(initialize.sandbox_enabled).map_err(DriverError::from)?;
             let reply = channel
                 .send_control_request(ClaudeControlRequest::GetSettings {})
                 .await?;

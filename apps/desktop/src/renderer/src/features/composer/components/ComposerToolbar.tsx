@@ -38,7 +38,7 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
         contextReading === undefined || windowTokens === undefined || isWriting
           ? undefined
           : (percent) =>
-              changes.write("change compaction", () =>
+              void changes.write("change compaction", () =>
                 callDaemon(props.bridge, "session.autoCompact.update", {
                   sessionId: contextReading.sessionId,
                   provider: contextReading.provider,

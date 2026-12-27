@@ -15,7 +15,10 @@ interface ComposerLead {
   readonly agents: SessionAgentListState;
   readonly controls: ReturnType<typeof readLeadControls>;
   readonly change: LeadChangeReading;
-  readonly configure: (act: string, request: Omit<AgentConfigUpdateRequest, "agentId">) => void;
+  readonly configure: (
+    act: string,
+    request: Omit<AgentConfigUpdateRequest, "agentId">,
+  ) => Promise<boolean>;
   readonly providerSwitch:
     | {
         readonly name: string;

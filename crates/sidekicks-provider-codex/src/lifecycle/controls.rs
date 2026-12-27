@@ -20,10 +20,11 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
 use sidekicks_contracts::provider::settings::ProviderPlaceReading;
-use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
+use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionCommandAnswer};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::command_sandbox::SandboxReadiness;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::{
@@ -567,7 +568,7 @@ impl CodexDriver {
         params: ListModesParams,
     ) -> Result<Vec<ProviderMode>, DriverError> {
         if params.session_id.is_none() && params.provider_account_id.is_none() {
-            return Ok(list_codex_modes(|_| true));
+            return Ok(list_codex_modes(|_| true, &SandboxReadiness::Unread));
         }
         let account = match params.provider_account_id {
             Some(account) => account,
@@ -591,7 +592,12 @@ impl CodexDriver {
                     params.model.as_ref().map(|id| id.as_str()),
                 )
                 .await?;
-                Ok(list_codex_modes(|level| allowed.contains(&level)))
+                let sandbox = if allowed.contains(&PermissionLevel::Sandboxed) {
+                    service.sandbox_readiness(account).await
+                } else {
+                    SandboxReadiness::Unread
+                };
+                Ok(list_codex_modes(|level| allowed.contains(&level), &sandbox))
             })
             .await
     }

@@ -16,6 +16,7 @@ use sidekicks_contracts::provider::settings::ProviderPlaceReading;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::command_sandbox::{SandboxReadiness, sandbox_not_offered};
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ProviderCommandsSubscription;
@@ -26,8 +27,8 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::driver::session_control::{
-    AnswerSessionCommandParams, ProviderCommandsListener, RefreshRulesParams, RevokeRuleParams,
-    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
+    AnswerSessionCommandParams, PermissionCheck, ProviderCommandsListener, RefreshRulesParams,
+    RevokeRuleParams, StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
     UpdatePermissionLevelParams, UpdateSessionModeParams, permission_level_not_offered,
 };
 use sidekicks_std::mutex_lock::lock;
@@ -87,6 +88,12 @@ impl ClaudeDriver {
                 auto_compact_percent: None,
             })
             .await?;
+        if params.require_exact
+            && params.requested_level == Some(PermissionLevel::Sandboxed)
+            && let Some(reason) = &reading.response.sandbox_unavailable_reason
+        {
+            return Err(sandbox_not_offered(reason).into());
+        }
         Ok(StartingLevel::from_lead(reading, params.requested_level))
     }
 
@@ -108,7 +115,7 @@ impl ClaudeDriver {
                 let turn = hold_claude_permission_sends(params.session_id).await;
                 let moved = async {
                     if !params.is_provider_reported && level == PermissionLevel::Sandboxed {
-                        self.live_levels(&live).await.check_sandbox()?;
+                        self.check_sandbox_move(&live).await?;
                     }
                     let session_rules = read_claude_session_rules(
                         &self.sources.ports.session_rules,
@@ -149,7 +156,7 @@ impl ClaudeDriver {
             |ended| async move {
                 if !params.is_provider_reported {
                     if level == PermissionLevel::Sandboxed {
-                        self.live_levels(&ended).await.check_sandbox()?;
+                        self.check_sandbox_move(&ended).await?;
                     } else if level == PermissionLevel::Reviewed
                         && !ended
                             .offers_reviewed(&ended.admitted_provider_account_id())
@@ -401,7 +408,18 @@ impl ClaudeDriver {
                 .is_some_and(|account| live.account.is_launched_on(account))
         });
         let offered = if let Some(live) = live {
-            let mut offered = self.live_levels(&live).await;
+            let legs = &live.spawn_bound_legs;
+            let mut offered = self
+                .figures
+                .for_build(legs.guest.as_deref(), None)
+                .held_levels(&live.admitted_provider_account_id())
+                .unwrap_or_else(|| ClaudeOfferedLevels::unread(legs.guest.is_some()));
+            if live.launch_held.holds_sandbox() {
+                offered.sandbox = SandboxReadiness::Ready;
+            }
+            offered
+                .auto_mode_models
+                .clone_from(&live.initialize.auto_mode_models);
             if !live
                 .permission_mode
                 .current_login(&live.admitted_provider_account_id())
@@ -459,35 +477,47 @@ impl ClaudeDriver {
                     .await
             }
         };
-        Ok(list_claude_modes(|level| {
-            offered.offers(
-                level,
-                params
-                    .model
-                    .as_ref()
-                    .map(sidekicks_contracts::wire::text::FreeFormText::as_str),
-            )
-        }))
+        Ok(list_claude_modes(
+            &offered,
+            params
+                .model
+                .as_ref()
+                .map(sidekicks_contracts::wire::text::FreeFormText::as_str),
+        ))
     }
 
-    // A fresh session gets the sandbox after initialize. For a process that held it at launch,
-    // its own answer takes priority over the account's earlier reading.
-    async fn live_levels(&self, live: &LiveClaudeSession) -> ClaudeOfferedLevels {
-        let mut offered = self
-            .figures
-            .read_offered_levels(
-                &live.spawn_bound_legs.spawn_environment,
-                live.spawn_bound_legs.guest.clone(),
-                live.admitted_provider_account_id(),
-            )
-            .await;
+    // Only a move needs a missing reading. A process that switched sign-ins cannot use
+    // its original home to populate the current account's cache.
+    async fn check_sandbox_move(&self, live: &LiveClaudeSession) -> Result<(), DriverError> {
         if live.launch_held.holds_sandbox() {
-            offered.sandbox_enabled = live.initialize.sandbox_enabled == Some(true);
+            return Ok(());
         }
-        offered
-            .auto_mode_models
-            .clone_from(&live.initialize.auto_mode_models);
-        offered
+        let (account, current) = live
+            .account
+            .admission()
+            .ok_or_else(PermissionCheck::expired)?;
+        let levels = if live.account.is_launched_on(&account) {
+            let legs = &live.spawn_bound_legs;
+            self.figures
+                .read_offered_levels(&legs.spawn_environment, legs.guest.clone(), account)
+                .await
+        } else {
+            let guest = self
+                .sources
+                .read_guest(Some(live.session_id), Some(&account))
+                .await?;
+            let environment = self
+                .sources
+                .account_read_environment(&account, guest.as_deref())
+                .await?;
+            self.figures
+                .read_offered_levels(&environment, guest, account)
+                .await
+        };
+        if current.upgrade().is_none() {
+            return Err(PermissionCheck::expired().into());
+        }
+        levels.sandbox.check().map_err(DriverError::from)
     }
 
     /// The installed build's capabilities, version and tools, read live on a configuration folder

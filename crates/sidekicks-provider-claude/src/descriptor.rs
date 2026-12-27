@@ -230,7 +230,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", "markdown"),
         ("CLAUDE_CODE_QUESTION_EXTENDED", "1"),
     ],
-    launch_environment_names: &[],
+    launch_environment_names: &[crate::spawn::environment::STARTUP_FAILURE_RESULTS],
     // The account's configuration home, its credential store, and the scratch folder the daemon
     // keeps per account home, so a session's temporary files sit where its purge finds them.
     credential_home_environment_names: &[

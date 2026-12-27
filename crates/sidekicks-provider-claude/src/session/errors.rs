@@ -11,6 +11,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
+use sidekicks_provider::driver::command_sandbox::{SandboxRefusal, sandbox_not_offered};
 use sidekicks_provider::driver::contract::error::{
     DriverError, PROVIDER_CAPABILITY_UNSUPPORTED_MESSAGE, session_turn_in_flight_refusal,
 };
@@ -127,6 +128,15 @@ pub(crate) enum ClaudeSessionError {
         /// Claude Code's words.
         provider_error: String,
     },
+    /// The required command sandbox could not be started before initialize.
+    #[error("Claude Code could not start its sandbox: {}", .reason.as_str())]
+    SandboxUnavailable {
+        /// The provider's bounded words for the picker.
+        reason: SandboxRefusal,
+        /// The same refusal and original control failure for run and resume reports.
+        #[source]
+        cause: Box<dyn Error + Send + Sync>,
+    },
     /// Claude Code refused the session's model at the start's `set_model`: its build does not
     /// offer it.
     #[error("Claude Code does not offer the model {model}: {provider_error}")]
@@ -232,8 +242,21 @@ impl ClaudeSessionError {
             | Self::InputUnwritable(_)
             | Self::Unanswered { .. }
             | Self::ModelNotOffered { .. }
+            | Self::SandboxUnavailable { .. }
             | Self::SessionAlreadyLive { .. }) => Err(error),
         }
+    }
+
+    /// Whether the request failed at stdin, potentially before stdout reported startup.
+    pub(crate) fn input_failed(&self) -> bool {
+        matches!(
+            self,
+            Self::InputUnwritable(_)
+                | Self::Unanswered {
+                    cause: ClaudeUnansweredCause::WriteCut,
+                    ..
+                }
+        )
     }
 
     /// Whether the failure is the process ending: before it answered a request, or before a
@@ -333,6 +356,9 @@ impl From<ClaudeSessionError> for DriverError {
                     Some(&words),
                     error,
                 ))
+            }
+            ClaudeSessionError::SandboxUnavailable { reason, .. } => {
+                Self::from(sandbox_not_offered(reason).with_source(error))
             }
             ClaudeSessionError::ModelNotOffered {
                 agent_id, model, ..

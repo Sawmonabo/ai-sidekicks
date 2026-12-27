@@ -8,12 +8,12 @@ use std::collections::HashSet;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ProviderMode;
-use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_provider::driver::command_sandbox::SandboxReadiness;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
     PermissionCheck, StartingLevel, UpdatePermissionLevelParams, permission_level_not_offered,
@@ -67,66 +67,89 @@ pub(crate) enum ClaudeLevelMoveError {
     Permissions(#[from] ClaudePermissionsError),
 }
 
+/// Native Windows has no Claude Code command sandbox. A WSL session runs on Linux.
+pub(crate) fn supports_claude_sandbox(guest: bool) -> bool {
+    guest || PathRules::NATIVE != PathRules::Windows
+}
+
+// Interpret the startup switch only where this process required its own sandbox.
+fn required_sandbox(enabled: Option<bool>) -> SandboxReadiness {
+    match enabled {
+        Some(true) => SandboxReadiness::Ready,
+        Some(false) => SandboxReadiness::refused("Claude Code reports its sandbox is off"),
+        None => SandboxReadiness::Unread,
+    }
+}
+
+/// Leave an unknown level visible, but require confirmation on the process taking the turn.
+pub(crate) fn confirm_started_sandbox(enabled: Option<bool>) -> Result<(), DomainError> {
+    let status = required_sandbox(enabled);
+    if status == SandboxReadiness::Unread {
+        return Err(permission_level_not_offered(PermissionLevel::Sandboxed));
+    }
+    status.check()
+}
+
 /// The account's auto-mode models and command sandbox as its control-only process reported them.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct ClaudeOfferedLevels {
     /// Each name, full id or alias, on which the account runs Reviewed.
     pub(crate) auto_mode_models: HashSet<String>,
-    /// Whether Claude Code started the sandbox when asked.
-    pub(crate) sandbox_enabled: bool,
-    /// Why it was disabled, where Claude Code reported the reason.
-    pub(crate) sandbox_unavailable_reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    /// The result of requiring a sandbox on the catalog start.
+    pub(crate) sandbox: SandboxReadiness,
 }
 
 impl ClaudeOfferedLevels {
+    /// A failed read cannot prove a level unavailable or establish Auto eligibility.
+    pub(crate) fn unread(guest: bool) -> Self {
+        Self {
+            sandbox: if supports_claude_sandbox(guest) {
+                SandboxReadiness::Unread
+            } else {
+                SandboxReadiness::Unsupported
+            },
+            auto_mode_models: HashSet::new(),
+        }
+    }
+
     /// The levels the catalog's process can run.
     pub(crate) fn from_catalog(catalog: &ClaudeModelCatalogReading) -> Self {
         Self::from_declaration(
             read_claude_initialize_declaration(catalog.initialize.as_deref()),
-            catalog.sandbox_unavailable_reason.clone(),
+            catalog.sandbox.clone(),
         )
     }
 
     /// The levels the process declared, including any reason it gave for disabling the sandbox.
     pub(crate) fn from_declaration(
         declaration: ClaudeInitializeDeclaration,
-        reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+        sandbox: SandboxReadiness,
     ) -> Self {
-        let sandbox_enabled = declaration.sandbox_enabled == Some(true);
+        let sandbox = match sandbox {
+            SandboxReadiness::Ready => required_sandbox(declaration.sandbox_enabled),
+            other => other,
+        };
         Self {
             auto_mode_models: declaration.auto_mode_models,
-            sandbox_enabled,
-            sandbox_unavailable_reason: if sandbox_enabled
-                || PathRules::NATIVE == PathRules::Windows
-            {
-                None
-            } else {
-                reason
-            },
+            sandbox,
         }
+    }
+
+    /// A refused sandbox stays visible with the provider's reason.
+    pub(crate) fn shows(&self, level: PermissionLevel, model: Option<&str>) -> bool {
+        self.offers(level, model)
+            || (level == PermissionLevel::Sandboxed && self.sandbox.is_supported())
     }
 
     /// Whether the account and system run `level`, on `model` where one is named.
     pub(crate) fn offers(&self, level: PermissionLevel, model: Option<&str>) -> bool {
         match level {
-            PermissionLevel::Sandboxed => self.sandbox_enabled,
+            PermissionLevel::Sandboxed => self.sandbox.is_selectable(),
             PermissionLevel::Reviewed => {
                 model.is_none_or(|model| self.auto_mode_models.contains(model))
             }
             PermissionLevel::Readonly | PermissionLevel::Ask | PermissionLevel::Yolo => true,
         }
-    }
-
-    /// Refuses Sandboxed in Claude Code's own words when it could not start the sandbox.
-    pub(crate) fn check_sandbox(&self) -> Result<(), DomainError> {
-        if self.sandbox_enabled {
-            return Ok(());
-        }
-        let mut refusal = permission_level_not_offered(PermissionLevel::Sandboxed);
-        if let Some(reason) = &self.sandbox_unavailable_reason {
-            reason.as_str().clone_into(&mut refusal.message);
-        }
-        Err(refusal)
     }
 }
 
@@ -164,12 +187,14 @@ pub(crate) fn terminal_tool_level(mode: &str) -> Option<PermissionLevel> {
     claude_level_of_mode(mode.parse().ok()?).0
 }
 
-/// The levels a Claude Code session is offered, each named by the mode it runs in: those `offers`
-/// holds for.
-pub(crate) fn list_claude_modes(offers: impl Fn(PermissionLevel) -> bool) -> Vec<ProviderMode> {
+/// Include a disabled level only when the provider supports it on this system.
+pub(crate) fn list_claude_modes(
+    offered: &ClaudeOfferedLevels,
+    model: Option<&str>,
+) -> Vec<ProviderMode> {
     PermissionLevel::VARIANTS
         .iter()
-        .filter(|&&level| offers(level))
+        .filter(|&&level| offered.shows(level, model))
         .map(|&level| ProviderMode {
             id: FreeFormText::new(<&str>::from(level).to_owned())
                 .expect("a level's name is a short word"),
@@ -177,6 +202,11 @@ pub(crate) fn list_claude_modes(offers: impl Fn(PermissionLevel) -> bool) -> Vec
                 <&str>::from(claude_permission_mode_for(Some(level))).to_owned(),
             )
             .expect("a permission mode's name is a short word"),
+            unavailable_reason: if level == PermissionLevel::Sandboxed {
+                offered.sandbox.reason()
+            } else {
+                None
+            },
         })
         .collect()
 }

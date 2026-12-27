@@ -6,7 +6,7 @@ use sidekicks_contracts::agent::definition::binding::{
     AUTO_EFFORT, AgentProviderBinding, ProviderToken,
 };
 use sidekicks_contracts::agent::provider_binding::{
-    AgentBindingSwitchBoundary, AgentBindingSwitchTarget,
+    AgentBindingSwitchBoundary, AgentBindingSwitchTarget, EffortToggleSelection,
 };
 use sidekicks_contracts::provider::declaration::{ProviderOptionSetting, ProviderOptionSettings};
 use sidekicks_contracts::provider::driver::capabilities::find_provider_model_row;
@@ -17,6 +17,7 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::{LeadBindingCheckParams, ListModelsParams};
 use crate::driver::error_causes::ProviderAxisInvalid;
 use crate::driver::registry::ProviderRegistry;
+use crate::driver::session_control::check_effort_toggle;
 
 /// The target facts resolved together from a switch and its provider's catalog.
 #[derive(Debug, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub async fn check_binding_switch(
     catalog: ListModelsParams,
     current: &AgentProviderBinding,
     target: &AgentBindingSwitchTarget,
+    toggle: Option<&EffortToggleSelection>,
 ) -> Result<CheckedBindingSwitch, DriverError> {
     let provider = target
         .provider_name
@@ -71,7 +73,8 @@ pub async fn check_binding_switch(
     }
     let mut effort = target.effort.clone().or_else(|| current.effort.clone());
     let mut context_window = None;
-    let names_catalog_axis = target.model_id.is_some()
+    let names_catalog_axis = toggle.is_some()
+        || target.model_id.is_some()
         || target
             .output_speed
             .as_ref()
@@ -82,21 +85,32 @@ pub async fn check_binding_switch(
     if names_catalog_axis || keeps_model_across_move {
         let rows = driver.list_models(catalog).await?;
         // A model the request names can still run unlisted. A new speed needs its own evidence.
-        let is_model_listed = rows.iter().any(|row| row.id.as_str() == model_id.as_str());
+        let larger = find_provider_model_row(&rows, model_id.as_str(), true);
+        let standard = find_provider_model_row(&rows, model_id.as_str(), false);
+        let is_model_listed = standard.is_some() || larger.is_some();
         if keeps_model_across_move {
             ProviderAxisInvalid::check_model_listed(agent_id, model_id.as_str(), is_model_listed)?;
         }
         if let Some(Some(window)) = target.larger_window
             && is_model_listed
         {
-            let has_larger_row = find_provider_model_row(&rows, model_id.as_str(), true).is_some();
-            ProviderAxisInvalid::check_larger_window(agent_id, window, has_larger_row)?;
+            ProviderAxisInvalid::check_larger_window(agent_id, window, larger.is_some())?;
         }
         let is_larger_window = match target.larger_window {
             Some(window) => window.is_some(),
             None => !is_provider_moved && current.larger_window.is_some(),
         };
-        if let Some(row) = find_provider_model_row(&rows, model_id.as_str(), is_larger_window) {
+        if let Some(selection) = toggle {
+            check_effort_toggle(
+                agent_id,
+                selection,
+                &rows,
+                model_id,
+                is_larger_window,
+                target.effort.as_ref(),
+            )?;
+        }
+        if let Some(row) = if is_larger_window { larger } else { standard } {
             context_window = row.context_window;
             if target.effort.is_none()
                 && !row.effort_levels_incomplete
@@ -430,7 +444,7 @@ mod tests {
         };
 
         let agent_id = new_agent_id();
-        let answered = check_binding_switch(&providers, agent_id, source, &current, &target)
+        let answered = check_binding_switch(&providers, agent_id, source, &current, &target, None)
             .await
             .map(|checked| {
                 assert_eq!(checked.effort, target.effort);
@@ -511,6 +525,7 @@ mod tests {
             },
             &current,
             &target,
+            None,
         )
         .await
         .expect("the landed options pass");

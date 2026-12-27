@@ -11,8 +11,7 @@
 //! would stack under every later send; for a process pre-approved nothing, no allow rule and no
 //! sandbox, the person's own deny rules carried beside the session's. A process that continues an
 //! interrupted turn starts that turn before `initialize` answers, so its document also holds every
-//! deny rule and a sandbox holding only what the session never takes away, which no later send
-//! takes back.
+//! deny rule. At Sandboxed the launch requires the sandbox, holding only permanent roots.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -156,11 +155,15 @@ struct ClaudeServerExclusion {
     server_name: String,
 }
 
-// The catalog only asks whether Claude Code can start its sandbox. A session always fails closed.
+// A catalog requires the sandbox without granting session authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 enum ClaudeLaunchSandbox {
-    Check { enabled: ClaudeFixedSwitch<true> },
+    Check {
+        enabled: ClaudeFixedSwitch<true>,
+        #[serde(rename = "failIfUnavailable")]
+        fail_if_unavailable: ClaudeFixedSwitch<true>,
+    },
     Session(ClaudeSandboxSettings),
 }
 
@@ -199,6 +202,7 @@ impl ClaudeSpawnSettings {
         Self {
             sandbox: Some(ClaudeLaunchSandbox::Check {
                 enabled: ClaudeFixedSwitch,
+                fail_if_unavailable: ClaudeFixedSwitch,
             }),
             ..Self::short_process()
         }
@@ -274,14 +278,10 @@ impl ClaudeSpawnSettings {
     }
 
     /// Puts into the document what a process of `legs` holds from its launch, `start_permissions`
-    /// being the flag settings it is sent after `initialize`: at Sandboxed, Claude Code's own
-    /// keep-out of every stdio server, until the session's sandbox wraps them. A process whose turn
-    /// starts before `initialize` answers also holds every deny rule and, where it runs one, a
-    /// sandbox writable only in the repository's git folder and the command channel's folder, any
-    /// other writable root coming with the send; no allow rule, which would stay in force past its
-    /// revoke; and at Sandboxed the file tools held to the working directories. Answers what the
-    /// process then holds, the hold on the file tools included at Sandboxed whether or not the turn
-    /// continues.
+    /// being the flags it gets after `initialize`. Sandboxed requires a sandbox from startup,
+    /// writable only in the git and command channel folders until the first send. It excludes
+    /// stdio servers and confines the file tools to the working directories. A turn continuing
+    /// before `initialize` also needs the deny rules from startup, but no irrevocable allow.
     pub(crate) fn hold_from_launch(
         &mut self,
         legs: &ClaudeSpawnBoundLegs,
@@ -298,17 +298,6 @@ impl ClaudeSpawnSettings {
                 .block_writes_outside_working_directories
                 .is_some()
         });
-        if !legs.continues_interrupted_turn {
-            return ClaudeLaunchHeldRules {
-                keeps_out_stdio_servers,
-                blocks_writes_outside,
-                ..ClaudeLaunchHeldRules::default()
-            };
-        }
-        let deny = start_permissions
-            .permissions
-            .as_ref()
-            .map_or_default(|permissions| permissions.deny.clone());
         let sandbox = match &start_permissions.sandbox {
             Some(ClaudeSandboxSend::On(sandbox)) => {
                 let mut held = sandbox.clone();
@@ -324,6 +313,16 @@ impl ClaudeSpawnSettings {
             }
             Some(ClaudeSandboxSend::Off | ClaudeSandboxSend::Removed) | None => None,
         };
+        self.sandbox = sandbox.clone().map(ClaudeLaunchSandbox::Session);
+        if !legs.continues_interrupted_turn {
+            return ClaudeLaunchHeldRules {
+                keeps_out_stdio_servers,
+                blocks_writes_outside,
+                sandbox,
+                ..ClaudeLaunchHeldRules::default()
+            };
+        }
+        let deny = held_document.map_or_default(|permissions| permissions.deny.clone());
         self.permissions = Some(ClaudePermissionsDocument {
             allow: Vec::new(),
             deny: deny.clone(),
@@ -332,7 +331,6 @@ impl ClaudeSpawnSettings {
             block_writes_outside_working_directories: held_document
                 .and_then(|permissions| permissions.block_writes_outside_working_directories),
         });
-        self.sandbox = sandbox.clone().map(ClaudeLaunchSandbox::Session);
         ClaudeLaunchHeldRules {
             uses_launch_switches: false,
             withheld_users: Vec::new(),
@@ -546,7 +544,7 @@ pub(crate) fn compose_claude_start_permissions(
     };
     Ok(ClaudeFlagSettings {
         permissions: Some(permissions),
-        // A process starts with no sandbox, so one off is left absent.
+        // An absent setting leaves the provider's own sandbox untouched.
         sandbox: sandbox.map(ClaudeSandboxSend::On),
         ..ClaudeFlagSettings::default()
     })

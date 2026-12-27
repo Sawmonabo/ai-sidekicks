@@ -7,12 +7,8 @@
 //!   request's idempotency key with where the session works, re-checks the lead's account, the
 //!   project and its group, and writes a picked advisor; it reads `active` once bound.
 //! - A session made in a project still cloning stays `provisioning` until the clone attaches.
-//! - Creates of one key run one at a time, each whole in a task of its own: a create with a
-//!   recorded key answers the session that key made, finishing it first when it was left
-//!   `provisioning`.
-//! - A plan handed to a fresh session births it here under the id its verdict fixed, in the
-//!   planning session's project or folder, and finishes it with the seeding port's writes and the
-//!   verdict's level; see [`hand_off`].
+//! - One task owns each key. A retry finishes provisioning before returning the same session.
+//! - A plan hand-off creates and seeds a fresh session under the id its verdict fixed.
 
 use std::borrow::Cow;
 use std::collections::HashSet;
@@ -25,6 +21,7 @@ use rusqlite::{OptionalExtension, named_params};
 use serde_json::json;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::agent::provider_binding::EffortToggleSelection;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::LastLeadModel;
@@ -306,6 +303,7 @@ struct ResolvedAccount {
 struct CreateTarget<'request> {
     key: &'request ClientUuid,
     lead: &'request SessionLead,
+    effort_toggle: Option<&'request EffortToggleSelection>,
     use_provider_model: bool,
     permission_level: Option<PermissionLevel>,
     session_mode: Option<SessionMode>,
@@ -412,10 +410,12 @@ impl SessionCreation {
         }
         let target = match request {
             SessionCreateRequest::Chat(chat) => CreateTarget {
+                effort_toggle: chat.effort_toggle.as_ref(),
                 use_provider_model: chat.use_provider_model.is_some(),
                 ..CreateTarget::chat(key, &chat.lead, chat.permission_level, chat.session_mode)
             },
             SessionCreateRequest::Project(project) => CreateTarget {
+                effort_toggle: project.effort_toggle.as_ref(),
                 key,
                 lead: &project.lead,
                 use_provider_model: project.use_provider_model.is_some(),
@@ -475,6 +475,7 @@ impl SessionCreation {
         // The key now belongs to this session, even if activation needs a retry.
         let preview = new_session.target.use_provider_model;
         if let Some(keep) = keep_pick
+            && new_session.target.effort_toggle.is_none()
             && (!preview || lead_binding.effort.is_some())
         {
             keep(session_id, LastLeadModel::from(&lead_binding), preview).await;
@@ -579,7 +580,7 @@ impl SessionCreation {
         mut account: ResolvedAccount,
     ) -> Result<(AgentProviderBinding, ProviderAccountId), SessionCreateError> {
         loop {
-            let credential = self.check_initial_speed(new_session, &account).await?;
+            let credential = self.check_initial_choices(new_session, &account).await?;
             match self
                 .append_created_once(new_session, account, credential, Vec::new())
                 .await
@@ -723,6 +724,7 @@ impl<'a> CreateTarget<'a> {
             key,
             lead,
             use_provider_model: false,
+            effort_toggle: None,
             permission_level,
             session_mode,
             shape: SessionShape::Chat,

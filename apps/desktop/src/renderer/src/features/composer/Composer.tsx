@@ -1,7 +1,9 @@
 // Send, the command list and the draft share one controller for the addressed session.
 
 import { isElement } from "@floating-ui/utils/dom";
-import { useCallback, useContext, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { DraftEntry } from "#renderer/store/drafts.js";
 
 import {
   type ComposerProps,
@@ -33,6 +35,7 @@ import {
   useComposerControls,
 } from "#renderer/hooks/useComposerControls.js";
 import { consoleWord } from "./command-list/console/words.js";
+import { applyComposerControl } from "./command-list/console/lead.js";
 import { readSlashCommandName, splitFirstWord } from "./slash-command-syntax.js";
 import { CommandChoices, CommandList } from "./command-list/components/CommandList.js";
 import { useComposerCommandLineHandlers } from "./command-list/hooks/useComposerCommandLineHandlers.js";
@@ -438,6 +441,10 @@ function FirstMessage(
   const clock = useClock();
   const lineCaret = useMemo(() => draftLineCaretIn(region, clock), [clock]);
   const { composition, draftId, draftStore, projectName } = props;
+  const [failure, setFailure] = useState<{
+    readonly line: DraftEntry;
+    readonly refusal: Refusal;
+  }>();
   const { messages } = composition;
   const enumeration = useMemo(openEnumeration, []);
   const controls = useComposerControls();
@@ -446,12 +453,18 @@ function FirstMessage(
   const staging = useComposerStaging(props.bridge, composition.staging, region);
   const sections = useContext(ProviderSectionsContext)?.state;
   const send = useCallback(async () => {
-    const text = draftStore.read(draftId)?.text ?? "";
+    const line = draftStore.read(draftId);
+    const text = line?.text ?? "";
     const spelling = readSlashCommandName(text);
     const name = spelling === undefined ? undefined : consoleWord(spelling);
     const argument = splitFirstWord(text).rest.trim();
-    if (name !== undefined && controls.apply(name, argument)) {
-      draftStore.clear(draftId);
+    setFailure(undefined);
+    const action = name === undefined ? undefined : applyComposerControl(controls, name, argument);
+    if (action !== undefined) {
+      const outcome = await action;
+      if (draftStore.read(draftId) !== line) return;
+      if (outcome.status === "applied") draftStore.clear(draftId);
+      else if (outcome.status === "refused" && line) setFailure({ line, refusal: outcome.refusal });
       return;
     }
     await sendFirstMessage(props, composition, lineCaret, clock, (provider) =>
@@ -489,6 +502,9 @@ function FirstMessage(
             {...staging}
           />
         )}
+        {failure !== undefined && failure.line === draftStore.read(draftId) ? (
+          <InlineRefusal {...failure.refusal} isQuiet attempt={failure} />
+        ) : null}
         <MessageLine
           draftKey={draftId}
           draftStore={draftStore}

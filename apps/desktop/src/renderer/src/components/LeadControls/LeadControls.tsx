@@ -1,4 +1,5 @@
 import { availableLevels, LEVEL_WORDS, PERMISSION_ORDER } from "./levels.js";
+import { usePersistent, type AlternativeMenu } from "./usePersistent.js";
 import {
   useBindComposerControls,
   type ControlChoice,
@@ -6,6 +7,10 @@ import {
 import { Menu } from "@base-ui/react/menu";
 import type { ReactNode } from "react";
 
+import type {
+  AgentBindingSwitchPending,
+  EffortToggleSelection,
+} from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { LastLeadModel } from "@ai-sidekicks/contracts/machine/settings";
 import type { ProviderModel } from "@ai-sidekicks/contracts/provider/driver/capabilities";
 import type {
@@ -30,12 +35,13 @@ import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { Nothing } from "../Nothing/Nothing.js";
 import { OverlayMenuPopup } from "../OverlayPopups/OverlayMenuPopup.js";
 import { SpeedChip } from "../SpeedChip/SpeedChip.js";
-import { effortWord } from "#renderer/lib/provider-binding/effort.js";
+import { effortWord, type EffortHistory } from "#renderer/lib/provider-binding/effort.js";
 import { useModelLabel } from "#renderer/hooks/useModelLabel.js";
 import { WAITING_CHANGE_LINE } from "#renderer/lib/approval-vocabulary.js";
 import { providerSentences, refusedActWords } from "#renderer/lib/code-words.js";
 import {
   modelAccountRequirement,
+  modelForBinding,
   modelKeyOf,
   modelLabel,
   type DriverCatalogReading,
@@ -45,6 +51,44 @@ import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { Switch } from "../Switch/Switch.js";
 
 import "./LeadControls.css";
+
+/** The lead read and its current session or draft actions. */
+export interface LeadControlsProps {
+  readonly pending?: AgentBindingSwitchPending | undefined;
+  readonly history: EffortHistory;
+  readonly onToggle:
+    | ((choice: EffortToggleSelection, level: string, target?: ModelTarget) => SelectionResult)
+    | undefined;
+  readonly onModel: (model: ModelTarget, isCurrent: boolean) => SelectionResult;
+  readonly onEffort: ((level: string) => SelectionResult) | undefined;
+  readonly onSpeed: (speed: string) => void;
+  readonly onClearSpeed?: (() => void) | undefined;
+  readonly onMode: (mode: SessionMode) => void;
+  readonly onPermission: (level: PermissionLevel) => void;
+  readonly outputSpeed: string | undefined;
+  readonly outputSpeedName?: string | undefined;
+  readonly options?: {
+    readonly observed: readonly ObservedProviderOption[];
+    readonly choose: (setting: ProviderOptionSetting) => SelectionResult;
+  };
+  readonly isDraft: boolean;
+  readonly modelMenu?: { readonly open: boolean; readonly onOpenChange: (open: boolean) => void };
+  readonly isLevelWaiting?: boolean | undefined;
+  readonly provider: ProviderId | undefined;
+  readonly model: ProviderModel | undefined;
+  readonly modelId: string | undefined;
+  readonly largerWindow: number | undefined;
+  readonly effort: string | null;
+  readonly permissionLevel: PermissionLevel | undefined;
+  readonly sessionMode: SessionMode | undefined;
+  readonly resolved: ProviderLeadReadResponse | undefined;
+  readonly catalog: DriverCatalogReading | undefined;
+  readonly sectionOf: (provider: ProviderId) => ProviderSection;
+  readonly hasFailed: boolean;
+  readonly disabled: boolean;
+  readonly retryCatalog: (() => void) | undefined;
+  readonly manageProviders: (provider?: ProviderId) => void;
+}
 
 /** A draft or session's model, effort, speed, mode and permissions as its reads arrive. */
 export function LeadControls(props: LeadControlsProps): React.JSX.Element {
@@ -68,24 +112,21 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
   const clearSpeed = selectedSpeed === undefined ? props.onClearSpeed : undefined;
   const nextSpeed =
     speed !== undefined && (selectedSpeed === undefined || speed === fast?.id) ? standard : fast;
+  const persistent = usePersistent(
+    props,
+    (provider, row) => modelChoice(props, provider, row).target,
+  );
   useBindComposerControls(
     disabled
       ? {}
       : {
+          persistent: persistent.control,
           model: {
             empty: "No models",
-            choices: () =>
-              modelGroups(props)?.flatMap<ControlChoice>(({ report, section, accountAction }) =>
-                accountAction === undefined
-                  ? (report.models?.map((row) => ({
-                      ...modelChoice(props, report.providerName, row),
-                      aliases: [row.id],
-                      description: section.name,
-                    })) ?? [])
-                  : [accountAction],
-              ) ?? [],
+            choices: () => modelCompletions(props),
           },
           effort: {
+            ...(onEffort === undefined ? {} : { unlisted: onEffort }),
             choices: () => {
               if (onEffort === undefined) return [];
               const levels: ControlChoice[] =
@@ -146,8 +187,10 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           },
         },
   );
+  const nextEffort = props.pending?.pendingAxes.effort;
   const effortLabel = [
     effortWord(effort),
+    ...pendingWords(props.pending, nextEffort === undefined ? undefined : effortWord(nextEffort)),
     ...available.flatMap(({ option, observed }) => {
       if (option.control.control === "switch") {
         return observed.value ? [option.label] : [];
@@ -159,7 +202,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
   ].join(" · ");
   return (
     <>
-      <ModelControl {...props} />
+      <ModelControl {...props} alternative={persistent.menu} />
       {onEffort !== undefined && (model?.effortLevels?.length || available.length > 0) ? (
         <ChoiceMenu
           name="Effort"
@@ -176,7 +219,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
                     key={option.id}
                     option={option}
                     observed={observed}
-                    choose={options.choose}
+                    choose={(setting) => void options.choose(setting)}
                   />
                 ))}
               </>
@@ -188,7 +231,7 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
               key={level}
               value={level}
               word={effortWord(level)}
-              choose={() => onEffort(level)}
+              choose={() => void onEffort(level)}
             />
           ))}
         </ChoiceMenu>
@@ -269,36 +312,16 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
   );
 }
 
-interface LeadControlsProps {
-  readonly onModel: (model: Omit<LastLeadModel, "effort">, isCurrent: boolean) => void;
-  readonly onEffort: ((level: string) => void) | undefined;
-  readonly onSpeed: (speed: string) => void;
-  readonly onClearSpeed?: (() => void) | undefined;
-  readonly onMode: (mode: SessionMode) => void;
-  readonly onPermission: (level: PermissionLevel) => void;
-  readonly outputSpeed: string | undefined;
-  readonly outputSpeedName?: string | undefined;
-  readonly options?: {
-    readonly observed: readonly ObservedProviderOption[];
-    readonly choose: (setting: ProviderOptionSetting) => void;
-  };
-  readonly isDraft: boolean;
-  readonly modelMenu?: { readonly open: boolean; readonly onOpenChange: (open: boolean) => void };
-  readonly isLevelWaiting?: boolean | undefined;
-  readonly provider: ProviderId | undefined;
-  readonly model: ProviderModel | undefined;
-  readonly modelId: string | undefined;
-  readonly largerWindow: number | undefined;
-  readonly effort: string | null;
-  readonly permissionLevel: PermissionLevel | undefined;
-  readonly sessionMode: SessionMode | undefined;
-  readonly resolved: ProviderLeadReadResponse | undefined;
-  readonly catalog: DriverCatalogReading | undefined;
-  readonly sectionOf: (provider: ProviderId) => ProviderSection;
-  readonly hasFailed: boolean;
-  readonly disabled: boolean;
-  readonly retryCatalog: (() => void) | undefined;
-  readonly manageProviders: (provider?: ProviderId) => void;
+type ModelTarget = Omit<LastLeadModel, "effort">;
+type SelectionResult = void | Promise<boolean>;
+
+function pendingWords(
+  pending: AgentBindingSwitchPending | undefined,
+  value: string | undefined,
+): string[] {
+  if (!pending || value === undefined) return [];
+  const when = pending.appliesAt === "turnBoundary" ? "Next turn" : "Next run";
+  return [when, value];
 }
 
 function EffortOption(props: {
@@ -344,7 +367,16 @@ function EffortOption(props: {
 }
 
 function modelGroups(props: LeadControlsProps) {
-  return props.catalog?.models.providers
+  const providers = props.catalog?.models.providers;
+  const current = providers?.find((report) => report.providerName === props.provider);
+  const restriction =
+    !props.isDraft &&
+    current?.models?.length === 1 &&
+    current.models[0]?.effortToggle?.requiresOrdinaryUsage
+      ? "Other models return when ordinary usage is available again."
+      : undefined;
+  return providers
+    ?.filter((report) => !restriction || report === current)
     .map((report) => {
       const section = props.sectionOf(report.providerName);
       const requirement =
@@ -360,7 +392,7 @@ function modelGroups(props: LeadControlsProps) {
               description: "See available models",
               choose: () => props.manageProviders(report.providerName),
             };
-      return { report, section, accountAction };
+      return { report, section, accountAction, restriction };
     })
     .filter(({ section }) => !props.isDraft || section.availableForNewSessions)
     .sort(
@@ -370,29 +402,54 @@ function modelGroups(props: LeadControlsProps) {
     );
 }
 
+// A completion inserts its words into the line. Keep identically named models addressable.
+function modelCompletions(props: LeadControlsProps): ControlChoice[] {
+  const choices: ControlChoice[] = [];
+  const seen = new Set<string>();
+  for (const { report, section, restriction, accountAction } of modelGroups(props) ?? []) {
+    if (accountAction) {
+      choices.push(accountAction);
+      continue;
+    }
+    for (const row of report.models ?? []) {
+      const { name, choose, target } = modelChoice(props, report.providerName, row);
+      const key = name.toLowerCase();
+      const label = seen.has(key)
+        ? [name, section.name, row.id, ...(row.largerWindow ? ["Larger window"] : [])].join(" · ")
+        : name;
+      seen.add(key);
+      choices.push({
+        name: label,
+        choose,
+        aliases: [row.id, target.modelId, row.name],
+        description: restriction ?? section.name,
+      });
+    }
+  }
+  return choices;
+}
+
 // A lead read can supply the selected variant's window before the catalog does.
 function modelChoice(props: LeadControlsProps, providerName: ProviderId, row: ProviderModel) {
   const isCurrent = row === props.model;
   const contextWindow =
     row.contextWindow ?? (isCurrent && row.largerWindow ? props.largerWindow : undefined);
+  const target = {
+    providerName,
+    modelId: row.effortToggle?.model ?? row.id,
+    ...(row.largerWindow && contextWindow !== undefined ? { largerWindow: contextWindow } : {}),
+  };
   return {
+    target,
     name: contextWindow === undefined ? row.name : modelLabel({ name: row.name, contextWindow }),
-    choose: () =>
-      props.onModel(
-        {
-          providerName,
-          modelId: row.id,
-          ...(row.largerWindow && contextWindow !== undefined
-            ? { largerWindow: contextWindow }
-            : {}),
-        },
-        isCurrent,
-      ),
+    choose: () => props.onModel(target, isCurrent),
   };
 }
 
-function ModelControl(props: LeadControlsProps): React.JSX.Element {
-  const { model, modelId, provider } = props;
+function ModelControl(
+  props: LeadControlsProps & { readonly alternative: AlternativeMenu | undefined },
+): React.JSX.Element {
+  const { model, modelId, provider, alternative } = props;
   const groups = modelGroups(props);
   const showManage =
     groups?.length === 0 ||
@@ -407,6 +464,10 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
     model?.name,
   );
   const name = listedName ?? modelId;
+  const next = props.pending?.pendingAxes;
+  const nextName =
+    modelForBinding(props.catalog, provider, next?.modelId, next?.largerWindow ?? undefined)
+      ?.name ?? next?.modelId;
   const label =
     name !== undefined && props.largerWindow !== undefined
       ? modelLabel({ name, contextWindow: props.largerWindow })
@@ -428,22 +489,54 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
     : missing
       ? `${label} · Missing from the current list`
       : (label ?? "Choose model");
+  if (alternative && provider) {
+    return (
+      <ChoiceMenu
+        key="persistent"
+        name="Model"
+        menu={{
+          open: true,
+          onOpenChange: (open) => {
+            if (!open) alternative.cancel();
+          },
+        }}
+        icon="star"
+        word={word}
+        disabled={props.disabled}
+        value={model}
+      >
+        <Menu.Group>
+          <Menu.GroupLabel className="meridian-lead-controls__heading">
+            Choose a model for persistent effort
+          </Menu.GroupLabel>
+          {alternative.rows.map((row) => (
+            <Choice
+              key={modelKeyOf(provider, row.id, row.largerWindow)}
+              value={row}
+              word={modelChoice(props, provider, row).name}
+              choose={() => alternative.choose(row)}
+            />
+          ))}
+        </Menu.Group>
+      </ChoiceMenu>
+    );
+  }
   return (
     <ChoiceMenu
       name="Model"
       menu={props.modelMenu}
       icon="star"
-      word={word}
+      word={[word, ...pendingWords(props.pending, nextName)].join(" · ")}
       disabled={props.disabled || (props.hasFailed && groups === undefined)}
       value={model}
     >
       {groups === undefined && !props.hasFailed ? (
         <Nothing kind="not-loaded" title="Models" placement="block" />
       ) : null}
-      {groups?.map(({ section, report, accountAction }) => (
+      {groups?.map(({ section, report, accountAction, restriction }) => (
         <Menu.Group key={report.providerName}>
           <Menu.GroupLabel className="meridian-lead-controls__heading">
-            {section.name}
+            {restriction ?? section.name}
           </Menu.GroupLabel>
           {report.failure !== undefined ? (
             <ModelReadFailure
@@ -461,7 +554,7 @@ function ModelControl(props: LeadControlsProps): React.JSX.Element {
                   key={modelKeyOf(report.providerName, row.id, row.largerWindow)}
                   value={row}
                   word={choice.name}
-                  choose={choice.choose}
+                  choose={() => void choice.choose()}
                 />
               );
             })
@@ -495,7 +588,10 @@ function ModelReadFailure(props: {
             {providerSentences(failure.providerFailureDetail)}
           </div>
         )}
-        <Menu.Item className="meridian-lead-controls__choice" onClick={accountAction.choose}>
+        <Menu.Item
+          className="meridian-lead-controls__choice"
+          onClick={() => void accountAction.choose()}
+        >
           {accountAction.name}
         </Menu.Item>
       </>

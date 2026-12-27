@@ -9,11 +9,12 @@ use std::time::Duration;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_platforms::{
-    ChildTreeOutputError, Spawner, read_bounded_to_end, read_child_exit, read_stderr_left_at_exit,
-    read_stdout_left_at_exit,
+    ChildTreeOutputError, PathRules, Spawner, read_bounded_to_end, read_child_exit,
+    read_stderr_left_at_exit, read_stdout_left_at_exit,
 };
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::ProviderAccountFolders;
+use sidekicks_provider::driver::command_sandbox::SandboxReadiness;
 use sidekicks_provider::driver::contract::account::{ProviderSignOutProgress, WindowTurnReceipt};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
@@ -513,6 +514,32 @@ pub(crate) async fn read_home_model_catalog(
         ]);
     }
     arguments.extend(["debug".to_owned(), "models".to_owned()]);
+    read_on_home(
+        dependencies,
+        executable,
+        home,
+        arguments,
+        payment,
+        |result| {
+            result.map_err(|error| CodexError::Transport {
+                detail: "Codex's model catalog could not be read.".to_owned(),
+                cause: Some(Box::new(error)),
+            })
+        },
+    )
+    .await
+}
+
+// Both short reads belong to the original home. Check it again before accepting
+// either a successful reading or a provider refusal.
+async fn read_on_home<T>(
+    dependencies: &CodexServiceDependencies,
+    executable: &ResolvedProviderExecutable,
+    home: &CommandHome,
+    arguments: Vec<String>,
+    payment: Option<&CancellationToken>,
+    finish: impl FnOnce(Result<String, CodexCommandError>) -> Result<T, CodexError>,
+) -> Result<T, CodexError> {
     let mut launch = compose_codex_native_launch(&dependencies.data_folder, executable, arguments)
         .await?
         .launch;
@@ -526,10 +553,71 @@ pub(crate) async fn read_home_model_catalog(
     )
     .await;
     home.verify().await.map_err(CodexError::Driver)?;
-    result.map_err(|error| CodexError::Transport {
-        detail: "Codex's model catalog could not be read.".to_owned(),
-        cause: Some(Box::new(error)),
-    })
+    finish(result)
+}
+
+impl CodexService {
+    /// Only native Windows uses the service's setup check.
+    pub(crate) fn uses_windows_sandbox(&self) -> bool {
+        self.dependencies().guest.is_none() && PathRules::NATIVE == PathRules::Windows
+    }
+
+    /// Ask the installation serving this account. Only an actual refusal disables the
+    /// level. A timeout or failed read leaves Codex to enforce the sandbox on the turn.
+    pub(crate) async fn sandbox_readiness(&self, account: &ProviderAccountId) -> SandboxReadiness {
+        let result = if self.uses_windows_sandbox() {
+            self.windows_sandbox_readiness().await
+        } else {
+            self.check_command_sandbox(account).await
+        };
+        match result {
+            Ok(readiness) => readiness,
+            Err(error) => {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "could not read Codex sandbox readiness"
+                );
+                SandboxReadiness::Unread
+            }
+        }
+    }
+
+    async fn check_command_sandbox(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Result<SandboxReadiness, CodexError> {
+        let dependencies = self.dependencies();
+        let home = resolve_command_home(self, Some(account)).await?;
+        let executable = home
+            .executable(dependencies, dependencies.guest.as_ref())
+            .await
+            .map_err(CodexError::Driver)?;
+        let mut arguments = home_exec_switches(&home.target.kind);
+        arguments.extend(["sandbox", "--", "/bin/true"].map(str::to_owned));
+        read_on_home(
+            dependencies,
+            &executable,
+            &home,
+            arguments,
+            None,
+            |result| match result {
+                Ok(_) => Ok(SandboxReadiness::Ready),
+                Err(CodexCommandError::Refused { words, exit }) => {
+                    if matches!(*exit, CodexCommandError::Failed { .. }) && !words.trim().is_empty()
+                    {
+                        Ok(SandboxReadiness::refused(&words))
+                    } else {
+                        Ok(SandboxReadiness::Unread)
+                    }
+                }
+                Err(error) => Err(CodexError::Transport {
+                    detail: "Codex did not report sandbox readiness.".to_owned(),
+                    cause: Some(Box::new(error)),
+                }),
+            },
+        )
+        .await
+    }
 }
 
 /// A short command keeps its original directory identities and withdrawal authority

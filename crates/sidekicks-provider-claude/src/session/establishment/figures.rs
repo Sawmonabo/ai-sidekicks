@@ -97,13 +97,14 @@ impl ClaudeHeldFigures {
     }
 
     /// The account's latest level reading, shared with catalog reads. A failed read is recorded
-    /// and retried on the next request, leaving the two levels that need confirmation unavailable.
+    /// and retried on the next request, without confirming Auto or ruling out the sandbox.
     pub(crate) async fn read_offered_levels(
         &self,
         environment: &[(String, String)],
         guest: Option<Arc<GuestHome>>,
         account: ProviderAccountId,
     ) -> ClaudeOfferedLevels {
+        let is_guest = guest.is_some();
         let starts = Arc::clone(&self.starts);
         let turns = Arc::clone(&self.read_turns);
         let result = self
@@ -134,7 +135,7 @@ impl ClaudeHeldFigures {
                     "the model catalog read for a session's levels",
                     &*error,
                 );
-                ClaudeOfferedLevels::default()
+                ClaudeOfferedLevels::unread(is_guest)
             }
         }
     }

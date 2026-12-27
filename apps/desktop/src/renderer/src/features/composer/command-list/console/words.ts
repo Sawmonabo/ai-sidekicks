@@ -7,6 +7,7 @@ export const CONSOLE_WORDS = [
   ["rename", "Rename this session", "name"],
   ["model", "Choose the lead's model"],
   ["effort", "Choose the lead's effort"],
+  ["persistent", "Toggle persistent effort"],
   ["fast", "Choose output speed"],
   ["plan", "Switch between Plan and Build"],
   ["level", "Choose a permission level", "permissions", "allowed-tools"],

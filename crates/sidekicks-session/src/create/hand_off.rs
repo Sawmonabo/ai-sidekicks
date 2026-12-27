@@ -44,6 +44,7 @@ use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::account::resolver::{
     credential_guard, current_account_guard, current_registered_account,
 };
+use sidekicks_provider::driver::command_sandbox::sandbox_not_offered;
 use sidekicks_provider::driver::session_control::{StartingLevel, permission_level_not_offered};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -218,15 +219,14 @@ pub struct HandOffDestination {
 impl HandOffDestination {
     /// Refuse an unsupported choice. The returned statements must guard the pivot.
     pub fn guards(&self, choice: &PlanFreshSession) -> Result<Vec<WriteStatement>, DomainError> {
-        let offered = |level| {
-            StartingLevel::is_available(
-                level,
-                &self.settings.modes,
-                self.settings.sandbox_unavailable_reason.is_none(),
-            )
-        };
+        let reason = self.settings.sandbox_unavailable_reason.as_ref();
+        let offered =
+            |level| StartingLevel::is_available(level, &self.settings.modes, reason.is_none());
         if !offered(choice.level) {
-            return Err(permission_level_not_offered(choice.level));
+            return Err(match (choice.level, reason) {
+                (PermissionLevel::Sandboxed, Some(reason)) => sandbox_not_offered(reason),
+                _ => permission_level_not_offered(choice.level),
+            });
         }
         if choice.fallback_for.is_some_and(offered) {
             return Err(DomainError::new(
@@ -761,6 +761,7 @@ impl SessionCreation {
             .map_or_else(|| hand_off.lead.selected(), |(lead, _)| lead);
         let target = CreateTarget {
             use_provider_model: false,
+            effort_toggle: None,
             key,
             lead,
             permission_level: None,

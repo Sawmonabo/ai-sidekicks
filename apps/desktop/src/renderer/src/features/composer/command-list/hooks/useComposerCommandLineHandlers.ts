@@ -14,6 +14,7 @@ import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { mountedActions } from "../console/session.js";
+import { applyComposerControl } from "../console/lead.js";
 import { CONSOLE_WORDS } from "../console/words.js";
 import { splitFirstWord } from "../../slash-command-syntax.js";
 import type { FollowedSessionContext } from "../../followed-session-context.js";
@@ -79,9 +80,7 @@ export function useComposerCommandLineHandlers(
     if (word === "daybreak" || handlers.has(word)) continue;
     handlers.set(word, async (line) => {
       const argument = splitFirstWord(line.text).rest.trim();
-      return input.controls.apply(word, argument)
-        ? { status: "applied" }
-        : { status: "send-as-typed" };
+      return applyComposerControl(input.controls, word, argument) ?? { status: "send-as-typed" };
     });
   }
   if (sessionId !== undefined) {

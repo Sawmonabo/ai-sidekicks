@@ -245,6 +245,9 @@ impl ClaudeOutputReader {
         let text = decode_inbound_json(stripped);
         let frame = ClaudeStreamFrameRead::read(&text);
         if let Some(frame) = &frame {
+            if let Some(reason) = frame.sandbox_refusal() {
+                self.requests.note_sandbox_refusal(reason);
+            }
             frame.report_declarations(&*self.listener);
         }
         let output = self.listener.output();

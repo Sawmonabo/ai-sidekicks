@@ -16,6 +16,7 @@ import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import { effortHistoryFor } from "#renderer/store/providers/lead.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { SessionDraft } from "./destination-acts.js";
 import type { SessionStartFlight } from "./hooks/useSessionStartFlight.js";
@@ -147,6 +148,7 @@ async function settleSessionStart(
   }
   recheckDirectory();
   // Reserve the first position before the new screen can accept another message.
+  effortHistoryFor(store.heldValues, draft.held);
   promote(store, session.agentId, session.lead.providerName);
   frameStore.promoteDraft(draft.draftId, sessionId);
 
@@ -290,6 +292,12 @@ async function reconcileStart(
         ? {}
         : { providerName, modelId, largerWindow: largerWindow ?? null }),
       ...(effort === null ? {} : { effort }),
+      // A retry starts from the lead that the original request actually created.
+      ...(request.effortToggle === undefined
+        ? {}
+        : {
+            effortToggle: { ...request.effortToggle, sourceModelId: session.lead.modelId },
+          }),
       ...(outputSpeed === undefined ? {} : { outputSpeed }),
       ...(options === undefined ? {} : { options }),
     });

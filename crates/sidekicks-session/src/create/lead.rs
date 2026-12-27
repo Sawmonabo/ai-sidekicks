@@ -33,6 +33,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     LeadBindingCheckParams, LeadReadParams, LeadReading, ListModelsParams,
 };
 use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
+use sidekicks_provider::driver::session_control::check_effort_toggle;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_workspace::project::records::read_project_root_on;
@@ -105,9 +106,9 @@ impl SessionCreation {
         Ok((new_session, account))
     }
 
-    /// Validate a new draft's explicit speed against its chosen account before writing the lead.
+    /// Validate a draft's speed and session effort command on the account about to run it.
     /// Fails if the capability, model or choice cannot be confirmed.
-    pub(super) async fn check_initial_speed(
+    pub(super) async fn check_initial_choices(
         &self,
         session: &NewSession<'_>,
         account: &ResolvedAccount,
@@ -117,15 +118,32 @@ impl SessionCreation {
             return Ok(None);
         }
         let binding = &agent.binding;
-        let Some(speed) = &binding.output_speed else {
-            return Ok(None);
-        };
         let provider = &binding.provider_name;
-        self.providers
-            .check_capability(provider, DriverCapabilityFlag::OutputSpeed)?;
+        if binding.output_speed.is_some() {
+            self.providers
+                .check_capability(provider, DriverCapabilityFlag::OutputSpeed)?;
+        }
         let standard = self.providers.descriptor(provider)?.standard_output_speed;
-        if speed.as_str() == standard {
+        let speed = binding
+            .output_speed
+            .as_ref()
+            .filter(|speed| speed.as_str() != standard);
+        let toggle = session.target.effort_toggle;
+        if speed.is_none() && toggle.is_none() {
             return Ok(None);
+        }
+        if let Some(choice) = toggle {
+            ProviderAxisInvalid::check_model_listed(
+                agent.agent_id,
+                binding.model_id.as_str(),
+                choice.scope.account == account.provider_account_id
+                    && choice.scope.conversation.is_none()
+                    && session
+                        .target
+                        .session_mode
+                        .is_none_or(|mode| mode == choice.mode),
+            )
+            .map_err(DriverError::from)?;
         }
         let id = account.provider_account_id.clone();
         let name = provider.clone();
@@ -135,7 +153,7 @@ impl SessionCreation {
                 let payer = registered_provider_account(reader, &name, &id)?;
                 check_sign_in(
                     payer.health.as_ref().map(|health| health.state),
-                    "Sign in again to check the output speed.",
+                    "Sign in again to check the model settings.",
                 )?;
                 Ok::<_, SessionCreateError>(payer.credential_generation)
             })
@@ -149,15 +167,28 @@ impl SessionCreation {
                 provider_account_id: Some(account.provider_account_id.clone()),
             })
             .await?;
-        ProviderAxisInvalid::check_output_speed(
-            agent.agent_id,
-            speed.as_str(),
-            &rows,
-            binding.model_id.as_str(),
-            binding.larger_window.is_some(),
-            standard,
-        )
-        .map_err(DriverError::from)?;
+        if let Some(toggle) = toggle {
+            check_effort_toggle(
+                agent.agent_id,
+                toggle,
+                &rows,
+                &binding.model_id,
+                binding.larger_window.is_some(),
+                binding.effort.as_ref(),
+            )
+            .map_err(DriverError::from)?;
+        }
+        if let Some(speed) = speed {
+            ProviderAxisInvalid::check_output_speed(
+                agent.agent_id,
+                speed.as_str(),
+                &rows,
+                binding.model_id.as_str(),
+                binding.larger_window.is_some(),
+                standard,
+            )
+            .map_err(DriverError::from)?;
+        }
         Ok(Some(active_credential_guard(
             &account.provider_account_id,
             generation,

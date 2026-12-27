@@ -114,8 +114,19 @@ pub(crate) async fn read_codex_starting_level(
             let _hold = service.hold_payer(account, &connection)?;
             let allowed =
                 read_allowed_levels(&connection, folder, Some(params.model.as_str())).await?;
-            let sandbox_ready = !allowed.contains(&PermissionLevel::Sandboxed)
-                || service.sandbox_unavailable_reason().await?.is_none();
+            let sandbox_ready = if StartingLevel::nearest_available(requested, &allowed, true)
+                == PermissionLevel::Sandboxed
+            {
+                let sandbox = service.sandbox_readiness(account).await;
+                if params.require_exact && requested == PermissionLevel::Sandboxed {
+                    sandbox
+                        .check()
+                        .map_err(|error| CodexError::Driver(error.into()))?;
+                }
+                sandbox.is_selectable()
+            } else {
+                false
+            };
             StartingLevel::confirmed_level(requested, &allowed, sandbox_ready)
                 .ok_or_else(|| CodexError::Driver(permission_level_not_offered(requested).into()))
         })

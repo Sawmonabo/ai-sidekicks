@@ -20,6 +20,7 @@ import type { DraftStore } from "#renderer/store/drafts.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { blockedGoalCommand, goalCommand } from "../../command-list/goal.js";
+import { blockedLeadControl } from "../../command-list/console/lead.js";
 import { instantOf } from "../../draft-line/send/delivery.js";
 import { leaveMessageEdit } from "../../draft-line/returned-words.js";
 import { STEER_FORMS, SteerForms } from "../forms.js";
@@ -80,6 +81,11 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       const clientIdempotencyKey = crypto.randomUUID();
       const current = composerRequests.editSnapshot();
       const edit = current?.queueItemId === undefined ? undefined : current;
+      const blocked = blockedLeadControl(content, edit !== undefined);
+      if (blocked !== undefined) {
+        forms.refuse(childHandle, blocked);
+        return;
+      }
       if (edit !== undefined || agent === undefined) {
         const refusal = blockedGoalCommand(
           content,

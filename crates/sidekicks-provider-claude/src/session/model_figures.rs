@@ -127,6 +127,12 @@ impl ClaudeModelFigures {
         read_once(&self.levels, account, read, Result::is_ok).await
     }
 
+    /// A live menu uses the last completed account reading without launching a process.
+    pub(crate) fn held_levels(&self, account: &ProviderAccountId) -> Option<ClaudeOfferedLevels> {
+        let held = lock(&self.levels).get(account)?.clone();
+        tokio::task::unconstrained(held).now_or_never()?.ok()
+    }
+
     /// Replaces any older answer when a draft or a catalog refresh reads the account.
     pub(crate) fn record_levels(&self, account: ProviderAccountId, levels: ClaudeOfferedLevels) {
         lock(&self.levels).insert(account, futures::future::ready(Ok(levels)).boxed().shared());

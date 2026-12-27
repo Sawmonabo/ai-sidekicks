@@ -20,7 +20,7 @@ import { createLeadRead } from "#renderer/services/provider-models/lead.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { findSessionLead, sessionAgentLists } from "#renderer/store/agents/list.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { readLeadControls } from "#renderer/store/providers/lead.js";
+import { effortHistoryFor, readLeadControls } from "#renderer/store/providers/lead.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useSessionReadTriggers } from "#renderer/store/reads/hooks/useSessionReadTriggers.js";
@@ -47,6 +47,7 @@ interface SessionLeadChipsProps {
 }
 
 const LEVEL_EVENTS: ReadonlySet<string> = new Set([
+  "agent.run.providerInitialized",
   "plan.accepted",
   "plan.proposed",
   "session.notice.posted",
@@ -129,12 +130,14 @@ export function SessionLeadProvider(
   });
   const changes = leadChangeFor(props.sessionStore);
   const change = useSyncExternalStore(changes.subscribe, changes.snapshot);
-  const configure = (act: string, request: Omit<AgentConfigUpdateRequest, "agentId">): void => {
-    if (lead !== undefined) {
-      changes.write(act, () =>
-        callDaemon(bridge, "agent.config.update", { agentId: lead.agentId, ...request }),
-      );
-    }
+  const configure = (
+    act: string,
+    request: Omit<AgentConfigUpdateRequest, "agentId">,
+  ): Promise<boolean> => {
+    if (lead === undefined) return Promise.resolve(false);
+    return changes.write(act, () =>
+      callDaemon(bridge, "agent.config.update", { agentId: lead.agentId, ...request }),
+    );
   };
   const pending = lead?.pendingSwitch;
   const target = pending?.pendingAxes.providerName;
@@ -148,7 +151,7 @@ export function SessionLeadProvider(
           interrupt: pending.interruptRequested
             ? undefined
             : () =>
-                configure("interrupt and switch", {
+                void configure("interrupt and switch", {
                   ...pending.pendingAxes,
                   interruptAndSwitch: true,
                 }),
@@ -171,9 +174,30 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
   const provider = binding?.providerName;
   const changes = leadChangeFor(props.sessionStore);
   const waiting = useSessionStore(props.sessionStore, selectWaitingChanges);
+  const changeModel = async (
+    request: Omit<AgentConfigUpdateRequest, "agentId">,
+    moves: boolean,
+  ): Promise<boolean> => {
+    const accepted = await configure("change model", request);
+    if (
+      accepted &&
+      moves &&
+      heldDraft.snapshot().extras.outputSpeedForTurn === held.extras.outputSpeedForTurn
+    ) {
+      heldDraft.setOutputSpeedForTurn(undefined);
+    }
+    return accepted;
+  };
   const chips = (
     <LeadControls
       isDraft={false}
+      pending={
+        lead?.pendingSwitch?.pendingAxes.providerName === undefined ||
+        lead.pendingSwitch.pendingAxes.providerName === provider
+          ? lead?.pendingSwitch
+          : undefined
+      }
+      history={effortHistoryFor(props.sessionStore.heldValues)}
       isLevelWaiting={waiting?.some((change) => change.kind === "levelMoved")}
       provider={provider}
       model={controls.model}
@@ -204,13 +228,26 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
         props.frameStore.navigate(providerAccountsRoute(target, pin));
       }}
       onModel={(model, isCurrent) => {
-        if (!isCurrent) heldDraft.setOutputSpeedForTurn(undefined);
         // Only the service knows whether this model is still a draft preview.
-        configure("change model", {
-          ...model,
-          largerWindow: model.largerWindow ?? null,
-        });
+        return changeModel(
+          {
+            ...model,
+            largerWindow: model.largerWindow ?? null,
+          },
+          !isCurrent,
+        );
       }}
+      onToggle={
+        lead?.pendingSwitch !== undefined
+          ? undefined
+          : (effortToggle, effort, target) =>
+              target === undefined
+                ? configure("change effort", { effort, effortToggle })
+                : changeModel(
+                    { ...target, largerWindow: target.largerWindow ?? null, effort, effortToggle },
+                    true,
+                  )
+      }
       onEffort={(effort) => configure("change effort", { effort })}
       onSpeed={(level) => heldDraft.setOutputSpeedForTurn(level)}
       onClearSpeed={
@@ -219,12 +256,12 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
           : () => heldDraft.setOutputSpeedForTurn(undefined)
       }
       onMode={(mode) =>
-        changes.write("change mode", () =>
+        void changes.write("change mode", () =>
           callDaemon(bridge, "session.mode.update", { sessionId, mode }),
         )
       }
       onPermission={(level) =>
-        changes.write("change permission level", () =>
+        void changes.write("change permission level", () =>
           callDaemon(bridge, "session.permissionLevel.update", { sessionId, level }),
         )
       }

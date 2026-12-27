@@ -40,6 +40,7 @@ export type CommandListEntry = Row &
 
 /** The command list's inputs at the instant of a read. */
 export interface CommandSources {
+  readonly persistent?: string | undefined;
   readonly runnableCommands: readonly Pick<CommandDefinition, "id" | "title">[];
   readonly list: SessionProviderCommandList | undefined;
   readonly skills: readonly SkillListEntry[];
@@ -71,6 +72,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
   for (const command of input.runnableCommands) {
     const name = consoleWord(command.id);
     if (name === undefined || names.has(name) || providerOwns(list, name)) continue;
+    if (name === "persistent" && !input.persistent) continue;
     const offered =
       name === "daybreak"
         ? list?.commands.find(
@@ -86,7 +88,8 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
       source: "console",
       key: "console:" + name,
       name,
-      description: offered?.description ?? command.title,
+      description:
+        name === "persistent" ? input.persistent : (offered?.description ?? command.title),
       commandId: command.id,
     });
   }
@@ -132,6 +135,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
     if (
       entry.binding.providerName !== providerName ||
       entry.kind !== "command" ||
+      (entry.name === "persistent" && !providerOwns(list, entry.name)) ||
       names.has(entry.name) ||
       nativeNames.has(entry.name) ||
       (consoleWord(entry.name) !== entry.name && names.has(consoleWord(entry.name) ?? ""))

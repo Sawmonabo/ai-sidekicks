@@ -6,6 +6,7 @@ import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings"
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { commandFailure } from "#renderer/registries/commands/refusal.js";
+import { selectsLead } from "./lead.js";
 import type { CommandExecutor, CommandOutcome, ComposerCommandLine } from "../../types.js";
 import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
 import { readComposerCommands, type ComposerCommands } from "../registry-view.js";
@@ -46,7 +47,9 @@ export function createConsoleCommandExecutor(options: {
     const command = commands.runnableCommands.find((candidate) => candidate.id === name);
     if (command === undefined) {
       // The registry changed since the router claimed the name or the list was drawn.
-      return name === "goal" ? { status: "not-run" } : { status: "send-as-typed" };
+      return name === "goal" || selectsLead(name)
+        ? { status: "not-run" }
+        : { status: "send-as-typed" };
     }
     const refused = (failure: unknown): CommandOutcome => ({
       status: "refused",
@@ -59,7 +62,11 @@ export function createConsoleCommandExecutor(options: {
         const result = await handler(line);
         return result.status === "refused" ? refused(result.refusal) : result;
       }
-      if (command.id === "goal" || options.lineReadingCommandIds.includes(command.id)) {
+      if (
+        command.id === "goal" ||
+        selectsLead(command.id) ||
+        options.lineReadingCommandIds.includes(command.id)
+      ) {
         return { status: "not-run" };
       }
       if (splitFirstWord(line.text).rest.length !== 0) return { status: "send-as-typed" };

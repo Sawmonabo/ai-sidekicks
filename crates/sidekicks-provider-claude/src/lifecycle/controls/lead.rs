@@ -109,19 +109,14 @@ impl ClaudeDriver {
             figures.record_opening_window(&environment, &full_id, window.get());
         }
         let current_mode = declaration.current_permission_mode;
-        let offered =
-            ClaudeOfferedLevels::from_declaration(declaration, catalog.sandbox_unavailable_reason);
+        let offered = ClaudeOfferedLevels::from_declaration(declaration, catalog.sandbox);
         figures.record_levels(params.provider_account_id, offered.clone());
         let offers = |level| offered.offers(level, Some(model.model_id.as_str()));
         let starting = read_claude_starting_level(&settings, current_mode, offers);
         let modes = PermissionLevel::VARIANTS
             .iter()
             .copied()
-            .filter(|&level| {
-                offers(level)
-                    || (level == PermissionLevel::Sandboxed
-                        && offered.sandbox_unavailable_reason.is_some())
-            })
+            .filter(|&level| offered.shows(level, Some(model.model_id.as_str())))
             .collect();
         let mut folders: Vec<_> = params.working_folder.into_iter().collect();
         if let Some((repository, _)) = repository? {
@@ -143,6 +138,7 @@ impl ClaudeDriver {
             model_offered: None,
             requested_level: starting.requested_level,
             response: ProviderLeadReadResponse {
+                effort_scope: None,
                 model_id: model.model_id,
                 larger_window: model.larger_window,
                 effort,
@@ -151,8 +147,8 @@ impl ClaudeDriver {
                 modes,
                 provider_warning: None,
                 sandbox_unavailable_on_windows: rules == sidekicks_platforms::PathRules::Windows
-                    && !offered.sandbox_enabled,
-                sandbox_unavailable_reason: offered.sandbox_unavailable_reason,
+                    && !offered.sandbox.is_supported(),
+                sandbox_unavailable_reason: offered.sandbox.reason(),
                 compaction: bound,
                 additional_writable_folders,
             },

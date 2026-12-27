@@ -1,3 +1,4 @@
+import type { EffortToggleSelection } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { LastLeadModel } from "@ai-sidekicks/contracts/machine/settings";
 import type {
   PermissionLevel,
@@ -20,12 +21,14 @@ export class DraftLeadSelection {
   public chooseModel(
     model: NonNullable<Selection["model"]>,
     outputSpeed: string | undefined,
+    effortToggle?: EffortToggleSelection,
   ): void {
     const { outputSpeed: _previous, ...selection } = this.#selection;
     this.#selection = {
       ...selection,
       ...(outputSpeed === undefined ? {} : { outputSpeed }),
       model,
+      effortToggle,
     };
     this.#changes.emit();
   }
@@ -39,6 +42,7 @@ export class DraftLeadSelection {
 
 /** Only changes made on this draft. The service owns what a new draft starts on. */
 interface Selection {
+  readonly effortToggle?: EffortToggleSelection | undefined;
   readonly model?:
     | LastLeadModel
     | (Pick<LastLeadModel, "providerName" | "effort"> & { readonly modelId?: never });

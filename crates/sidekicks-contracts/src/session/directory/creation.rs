@@ -7,7 +7,7 @@ use crate::agent::definition::binding::{
     AgentBindingOverrides, AgentProviderBinding, provider_binding,
 };
 use crate::agent::definition::{AgentDefinitionId, AgentId, AgentResolvedConfiguration};
-use crate::agent::provider_binding::SwitchId;
+use crate::agent::provider_binding::{EffortToggleSelection, SwitchId};
 use crate::method::KeyedRequest;
 use crate::place::Place;
 use crate::project::ProjectId;
@@ -71,6 +71,14 @@ provider_binding! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(inline)]
 pub struct SessionCreateProjectRequest {
+    /// The draft's session-only effort command, rechecked against the selected account.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "EffortToggleSelection")]
+    pub effort_toggle: Option<EffortToggleSelection>,
     /// The key that makes a repeated create one session.
     pub client_idempotency_key: ClientUuid,
     /// The project's mount.
@@ -117,6 +125,14 @@ pub struct SessionCreateProjectRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(inline)]
 pub struct SessionCreateChatRequest {
+    /// The draft's session-only effort command, rechecked against the selected account.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "EffortToggleSelection")]
+    pub effort_toggle: Option<EffortToggleSelection>,
     /// The key that makes a repeated create one session.
     pub client_idempotency_key: ClientUuid,
     /// The managed workspace.

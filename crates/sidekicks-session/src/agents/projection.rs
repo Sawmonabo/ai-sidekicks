@@ -17,7 +17,7 @@ use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, Prov
 use sidekicks_contracts::agent::definition::{AgentId, AgentResolvedConfiguration, ToolName};
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingChangeSource, AgentBindingSwitchPending, AgentProviderBindingChangedPayload,
-    SwitchId,
+    EffortToggleSelection, SwitchId,
 };
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::event::envelope::EventEnvelope;
@@ -142,6 +142,9 @@ pub enum InterruptDispatch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredPendingSwitch {
+    /// Retain the scope until this selection settles, including across a restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_toggle: Option<EffortToggleSelection>,
     /// The record a caller is sent.
     #[serde(flatten)]
     pub switch: AgentBindingSwitchPending,
@@ -683,6 +686,7 @@ mod tests {
 
     fn pending_switch(switch_id: &str, dispatch: Option<InterruptDispatch>) -> StoredPendingSwitch {
         StoredPendingSwitch {
+            effort_toggle: None,
             switch: AgentBindingSwitchPending {
                 status: PendingSwitchStatus::Value,
                 switch_id: SwitchId::new(switch_id.to_owned())

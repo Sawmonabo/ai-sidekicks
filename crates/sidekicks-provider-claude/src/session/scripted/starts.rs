@@ -509,7 +509,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
             let reply =
                 serde_json::value::to_raw_value(&catalog).expect("a scripted reply serializes");
             Ok(ClaudeModelCatalogReading {
-                sandbox_unavailable_reason: None,
+                sandbox: sidekicks_provider::driver::command_sandbox::SandboxReadiness::Ready,
                 models: matches!(request, ClaudeCatalogRead::Models).then(|| reply.clone()),
                 initialize: Some(reply),
                 context_usage: None,

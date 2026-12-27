@@ -16,6 +16,7 @@ use crate::session::context_reading::{
     read_claude_draft_context, request_claude_context_usage, resolve_claude_model,
 };
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::permission_level::confirm_started_sandbox;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::state::ClaudeHeldCommandChoices;
 use crate::session::transport::control::ClaudePermissionMode;
@@ -67,6 +68,10 @@ impl ClaudeSessionEstablishment {
         };
         if let Some(posture) = &legs.execution_posture {
             let level = posture.permission_level();
+            if level == PermissionLevel::Sandboxed {
+                confirm_started_sandbox(started.initialize.sandbox_enabled)
+                    .map_err(ClaudeEstablishmentError::LevelNotOffered)?;
+            }
             let expected = permission_mode.running();
             if let Some(actual) = started.initialize.current_permission_mode
                 && actual != expected
@@ -81,26 +86,6 @@ impl ClaudeSessionEstablishment {
                     ));
                 }
                 send.acknowledge();
-            }
-            if level == PermissionLevel::Sandboxed
-                && started.initialize.sandbox_enabled != Some(true)
-            {
-                // A continuing turn holds the sandbox at launch. A fresh process receives it
-                // after initialize, so the account's sandbox-enabled catalog checks availability.
-                let mut levels = self
-                    .figures
-                    .read_offered_levels(
-                        &legs.spawn_environment,
-                        legs.guest.clone(),
-                        legs.payer.id.clone(),
-                    )
-                    .await;
-                if legs.continues_interrupted_turn {
-                    levels.sandbox_enabled = false;
-                }
-                levels
-                    .check_sandbox()
-                    .map_err(ClaudeEstablishmentError::LevelNotOffered)?;
             }
             if level == PermissionLevel::Reviewed {
                 let available = started.initialize.auto_mode_models.contains(&legs.model)

@@ -204,6 +204,7 @@ impl SessionCreation {
         };
         let target = CreateTarget {
             use_provider_model: false,
+            effort_toggle: None,
             key: &key,
             lead: &lead,
             permission_level: None,

@@ -115,7 +115,7 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
   const isOpen = prefix !== undefined;
   const { rest } = splitFirstWord(text);
   const argumentWord = prefix === undefined || rest === "" ? undefined : consoleWord(prefix);
-  const control = useControlChoices(argumentWord);
+  const control = useControlChoices(argumentWord ?? (isOpen ? "persistent" : undefined));
   const reading = useProviderCommandEnumeration({
     enumeration: commandEnumeration,
     bridge,
@@ -357,6 +357,7 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
       ? drafts.projects.find((entry) => entry.projectId === projectId)
       : undefined;
   const entries = composeCommandList({
+    persistent: readSlashCommandName(text) !== undefined ? control?.description : undefined,
     place: session?.place ?? project?.place,
     runnableCommands: readComposerCommands(route, commandLineHandlers).runnableCommands,
     list,

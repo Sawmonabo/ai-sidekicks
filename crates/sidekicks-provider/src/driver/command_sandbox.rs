@@ -1,4 +1,4 @@
-//! The command a workflow asks its session's driver to launch in the provider's sandbox.
+//! The provider's command sandbox, its availability and the workflow commands it can run.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -7,12 +7,78 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::redaction::sanitize_failure_reason;
 use sidekicks_platforms::PathRules;
 use tokio::process::Command;
 
+use crate::driver::contract::error::bound_provider_words;
+use crate::driver::session_control::permission_level_not_offered;
 use crate::run::posture::CredentialDenyPath;
 
 pub mod stdio;
+
+/// A bounded, shareable account of why the provider could not start its sandbox.
+pub type SandboxRefusal = FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>;
+
+/// The same refusal applies whether the account check or the actual start reported it.
+pub fn sandbox_not_offered(reason: &SandboxRefusal) -> DomainError {
+    let mut refusal = permission_level_not_offered(PermissionLevel::Sandboxed);
+    reason.as_str().clone_into(&mut refusal.message);
+    refusal
+}
+
+/// What the provider reports about sandboxed commands on the selected machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SandboxReadiness {
+    /// The provider has no command sandbox on this system.
+    Unsupported,
+    /// The provider confirmed that its sandbox can run.
+    Ready,
+    /// The provider refused to start its sandbox and gave this reason.
+    Refused(SandboxRefusal),
+    /// The read failed. A failed read says nothing about whether the sandbox runs.
+    #[default]
+    Unread,
+}
+
+impl SandboxReadiness {
+    /// Carry a provider refusal to the level picker and the level-change refusal alike.
+    pub fn refused(words: &str) -> Self {
+        let reason = sanitize_failure_reason(words.trim(), PROVIDER_FAILURE_DETAIL_MAX_LEN);
+        bound_provider_words(&reason).map_or(Self::Unread, Self::Refused)
+    }
+
+    /// Whether the system has a sandbox, even if the provider cannot start it right now.
+    pub const fn is_supported(&self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    /// Keep an unread choice selectable. The provider enforces the sandbox at launch.
+    pub const fn is_selectable(&self) -> bool {
+        matches!(self, Self::Ready | Self::Unread)
+    }
+
+    /// The refusal on a temporarily disabled level.
+    pub fn reason(&self) -> Option<SandboxRefusal> {
+        match self {
+            Self::Refused(reason) => Some(reason.clone()),
+            Self::Ready | Self::Unread | Self::Unsupported => None,
+        }
+    }
+
+    /// Refuse a move to an unavailable sandbox in the same words shown in the picker.
+    pub fn check(&self) -> Result<(), DomainError> {
+        match self {
+            Self::Ready | Self::Unread => Ok(()),
+            Self::Unsupported => Err(permission_level_not_offered(PermissionLevel::Sandboxed)),
+            Self::Refused(reason) => Err(sandbox_not_offered(reason)),
+        }
+    }
+}
 
 /// Shared services for one provider's commands in a distribution.
 #[derive(Clone)]

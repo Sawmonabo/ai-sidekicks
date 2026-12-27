@@ -137,6 +137,7 @@ impl ProviderSwitches {
         actor: DeviceId,
     ) -> Result<AgentConfigUpdateResponse, ProviderSwitchError> {
         let agent_id = request.agent_id;
+        let toggle = request.effort_toggle.as_ref();
         let checked = self.read_row(agent_id).await?;
         let interrupt_requested = request.interrupt_and_switch == Some(true);
         let target = AgentBindingSwitchTarget {
@@ -155,7 +156,9 @@ impl ProviderSwitches {
         } else {
             let to = target_binding(&checked.binding, &target, None);
             let landing = self.switch_landing(&checked, &to).await?;
-            let answer = self.check_landing(&checked, &target, &landing).await;
+            let answer = self
+                .check_landing(&checked, &target, &landing, toggle)
+                .await;
             Some((landing, answer))
         };
         let _hold = self.locks.acquire(agent_id).await;
@@ -165,6 +168,20 @@ impl ProviderSwitches {
             .as_ref()
             .map(|pending| pending.switch.switch_id.clone());
         let session_id = row.session_id;
+        if let Some(selection) = toggle
+            && (interrupt_requested
+                || replaced_switch_id.is_some()
+                || target.effort.is_none()
+                || target
+                    .provider_name
+                    .as_ref()
+                    .is_some_and(|name| name != &row.binding.provider_name)
+                || selection.source_model_id != row.binding.model_id
+                || (request.first_send.is_none()
+                    && self.read_mode(session_id).await? != selection.mode))
+        {
+            return Err(PermissionCheck::expired().into());
+        }
         // A retry edits a new draft once. It cannot interrupt or replace another pick,
         // even when picking back the visible binding would normally cancel that pick.
         if let Some(expected) = &request.first_send
@@ -187,7 +204,7 @@ impl ProviderSwitches {
                 })
                 .await?
                 .is_some_and(|origin| origin != LeadModelOrigin::Selected);
-        let switch = if pick_back && !first_pick {
+        let switch = if pick_back && !first_pick && toggle.is_none() {
             let Some(canceled) = replaced_switch_id else {
                 return Ok(AgentConfigUpdateResponse {
                     agent_id,
@@ -211,17 +228,18 @@ impl ProviderSwitches {
                     answer?
                 }
                 _ => {
-                    let answer = self.check_landing(&row, &target, &landing).await;
+                    let answer = self.check_landing(&row, &target, &landing, toggle).await;
                     self.verify_landing(&row, &to, &landing).await?;
                     answer?
                 }
             }
             .applies_at;
             let mut changes = Vec::new();
-            if target.output_speed.is_some() {
+            if target.output_speed.is_some() || toggle.is_some() {
                 changes.extend(self.landing_guards(&row, &to, &landing));
             }
             let record = StoredPendingSwitch {
+                effort_toggle: request.effort_toggle,
                 switch: AgentBindingSwitchPending {
                     status: PendingSwitchStatus::Value,
                     switch_id: mint_switch_id(),
@@ -607,6 +625,7 @@ mod tests {
     /// A pending switch `switch_id` to the `low` effort, as another device's acceptance stores it.
     pub(super) fn newer_switch(switch_id: &SwitchId) -> StoredPendingSwitch {
         StoredPendingSwitch {
+            effort_toggle: None,
             switch: AgentBindingSwitchPending {
                 status: PendingSwitchStatus::Value,
                 switch_id: switch_id.clone(),

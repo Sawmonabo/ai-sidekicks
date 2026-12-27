@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::agent::provider_binding::EffortScope;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
@@ -232,6 +233,12 @@ async fn read_lead(
         }
     }
     let mut current_reading = None;
+    lead.effort_scope = Some(EffortScope {
+        account: provider_account_id,
+        conversation: current
+            .as_ref()
+            .and_then(|(scope, _)| scope.conversation.clone()),
+    });
     if let Some((scope, id)) = current {
         if reads_current_model {
             sessions.reconcile_reviewed(id).await?;

@@ -603,8 +603,7 @@ impl ClaudeCodeProcess {
         })
     }
 
-    /// The `env` of the settings document the process started with: a flag-settings patch that
-    /// sends `env` replaces it whole, so one carries it over with its own keys.
+    /// Preserve launch variables across flag patches, which replace the whole environment.
     pub(crate) fn document_environment(&self) -> &BTreeMap<Cow<'static, str>, String> {
         &self.document_environment
     }
@@ -618,7 +617,7 @@ impl ClaudeCodeProcess {
     ) -> Result<ClaudeControlAnswer, ClaudeSessionError> {
         let answer =
             self.send_control_request_within(request, CLAUDE_INITIALIZE_TOTAL_DEADLINE, None, None);
-        tokio::select! {
+        let result = tokio::select! {
             answered = answer => answered,
             () = wait_out_startup_deadline(self.startup_hooks.clone()) => {
                 Err(ClaudeSessionError::Unanswered {
@@ -626,14 +625,16 @@ impl ClaudeCodeProcess {
                     cause: ClaudeUnansweredCause::Deadline,
                 })
             }
+        };
+        if result.as_ref().is_err_and(ClaudeSessionError::input_failed) {
+            // The pipe can close before the reader drains a startup refusal.
+            self.close().await;
         }
+        result.map_err(|cause| self.requests.initialize_failed(cause))
     }
 
-    /// Stops the process as a deliberate stop: closes its input, so an idle Claude Code tears
-    /// itself down and finishes writing its conversation, and waits `exit_wait` for it to exit;
-    /// then asks it to stop, which aborts a running turn. With no `kill_at` it settles once the
-    /// process exited, killed once the grace passes; with one, every wait ends by `kill_at`, where
-    /// the kill is asked and the end is not awaited.
+    /// Close stdin, wait for a graceful exit, then stop the process. An optional
+    /// deadline bounds every wait, leaving the owner to reap a killed process.
     pub(crate) async fn stop(&self, exit_wait: Duration, kill_at: Option<Instant>) {
         if self.is_closed() {
             return;
@@ -671,8 +672,6 @@ impl ClaudeCodeProcess {
         }
     }
 
-    // Waits until the end is published, or its owner is gone; whoever reads the end awaits
-    // `exited` itself.
     async fn wait_for_exit(&self) {
         let mut end = self.end.clone();
         let _is_owner_gone = end.wait_for(Option::is_some).await.is_err();

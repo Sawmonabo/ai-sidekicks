@@ -26,22 +26,22 @@ class LeadChange {
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
 
   /** Claim the write before dispatch so an immediate send cannot overtake it. */
-  public write(act: string, dispatch: () => Promise<DaemonReply<unknown>>): void {
+  public async write(act: string, dispatch: () => Promise<DaemonReply<unknown>>): Promise<boolean> {
     if (this.#reading.isWriting) {
-      return;
+      return false;
     }
     this.#publish({ isWriting: true });
-    void dispatch().then((result) => {
-      if (result.status === "refused") {
-        const refusal = result.refusal;
-        this.#publish({
-          isWriting: false,
-          refusal: { ...refusal, detail: refusedActWords(act, refusal) },
-        });
-      } else {
-        this.#publish({ isWriting: false });
-      }
-    });
+    const result = await dispatch();
+    if (result.status === "refused") {
+      const refusal = result.refusal;
+      this.#publish({
+        isWriting: false,
+        refusal: { ...refusal, detail: refusedActWords(act, refusal) },
+      });
+    } else {
+      this.#publish({ isWriting: false });
+    }
+    return result.status === "served";
   }
 
   #publish(reading: LeadChangeReading): void {

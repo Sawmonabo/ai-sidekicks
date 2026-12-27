@@ -18,7 +18,8 @@ use crate::agent::definition::requests::{
 };
 use crate::agent::definition::{AgentId, AgentResolvedConfiguration};
 use crate::agent::provider_binding::{
-    AgentBindingSwitchDisposition, add_model_move_window_rule, model_move_names_window,
+    AgentBindingSwitchDisposition, EffortToggleSelection, add_model_move_window_rule,
+    model_move_names_window,
 };
 use crate::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use crate::method::methods;
@@ -162,6 +163,14 @@ pub struct AgentConfigUpdateRequest {
     )]
     #[schemars(with = "ProviderToken")]
     pub effort: Option<ProviderToken>,
+    /// Present for a session-only effort command. Manual choices remain independent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "EffortToggleSelection")]
+    pub effort_toggle: Option<EffortToggleSelection>,
     /// The speed.
     #[serde(
         default,

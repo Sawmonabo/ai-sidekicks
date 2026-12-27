@@ -101,7 +101,7 @@ pub(crate) fn resolve_claude_model_catalog(
         ClaudeModelContextRead::from_reply(&declaration, None, reading.context_usage.as_deref());
     figures.record_levels(
         provider_account_id,
-        ClaudeOfferedLevels::from_declaration(declaration, reading.sandbox_unavailable_reason),
+        ClaudeOfferedLevels::from_declaration(declaration, reading.sandbox),
     );
     let models = normalize_claude_model_catalog(
         reading.models.as_ref().map(|reply| reply.get()),

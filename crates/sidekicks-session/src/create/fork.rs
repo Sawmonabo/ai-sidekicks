@@ -450,6 +450,7 @@ impl SessionForks {
         let lead = session_lead(binding);
         let target = CreateTarget {
             use_provider_model: false,
+            effort_toggle: None,
             key: &request.client_idempotency_key,
             lead: &lead,
             permission_level: Some(source.requested_level),

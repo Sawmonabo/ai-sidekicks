@@ -421,12 +421,14 @@ pub(crate) async fn move_codex_permission_level(
         .and_then(PermissionCheck::selected_settings)
         .map_or(&record.thread_settings.model, |choice| &choice.model);
     // A level move can wait for another turn or a service replacement. The thread's
-    // own serving connection must still allow automatic review at dispatch.
+    // own serving connection must still allow the requested level at dispatch.
     let _payer = if !params.is_provider_reported
-        && (level == PermissionLevel::Reviewed
-            || (level == PermissionLevel::Ask
-                && record.effective_level() != PermissionLevel::Reviewed
-                && !record.service.is_coming_back()))
+        && (matches!(
+            level,
+            PermissionLevel::Reviewed | PermissionLevel::Sandboxed
+        ) || (level == PermissionLevel::Ask
+            && record.effective_level() != PermissionLevel::Reviewed
+            && !record.service.is_coming_back()))
     {
         let refuse = || CodexError::Driver(permission_level_not_offered(level).into());
         if record.service.is_coming_back() {
@@ -444,6 +446,14 @@ pub(crate) async fn move_codex_permission_level(
         .await?;
         if !allowed.contains(&level) {
             return Err(refuse());
+        }
+        if level == PermissionLevel::Sandboxed {
+            record
+                .service
+                .sandbox_readiness(&record.provider_account_id)
+                .await
+                .check()
+                .map_err(|error| CodexError::Driver(error.into()))?;
         }
         Some(payer)
     } else {

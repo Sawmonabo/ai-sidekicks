@@ -7,6 +7,7 @@ use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::command_sandbox::SandboxReadiness;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{LeadReadParams, LeadReading};
@@ -163,7 +164,12 @@ impl CodexDriver {
                         requested_window,
                     )
                     .await;
-                let sandbox_unavailable_reason = service.sandbox_unavailable_reason().await?;
+                let sandbox = if modes.contains(&PermissionLevel::Sandboxed) {
+                    service.sandbox_readiness(account).await
+                } else {
+                    SandboxReadiness::Unread
+                };
+                let sandbox_unavailable_reason = sandbox.reason();
                 login.verify(&service)?;
                 let (larger_window, requested_window, measured, model_window) = if selection
                     .as_ref()
@@ -201,6 +207,7 @@ impl CodexDriver {
                 Ok::<_, DriverError>((
                     login,
                     ProviderLeadReadResponse {
+                        effort_scope: None,
                         model_id,
                         larger_window,
                         effort,
@@ -214,7 +221,8 @@ impl CodexDriver {
                         modes,
                         compaction: compaction.map(|bound| bound.reading),
                         additional_writable_folders,
-                        sandbox_unavailable_on_windows: sandbox_unavailable_reason.is_some(),
+                        sandbox_unavailable_on_windows: sandbox_unavailable_reason.is_some()
+                            && service.uses_windows_sandbox(),
                         sandbox_unavailable_reason,
                     },
                     model_offered,

@@ -5,14 +5,18 @@ export interface ControlChoice {
   readonly name: string;
   readonly aliases?: readonly string[];
   readonly description?: string;
-  readonly choose: () => void;
+  readonly choose: () => void | Promise<boolean>;
 }
 
 /** A control exposes only the values and actions its current rendering accepts. */
 export interface ComposerControl {
+  readonly description?: string;
   readonly choices?: () => readonly ControlChoice[];
   readonly empty?: string;
-  readonly press?: (argument: string) => boolean;
+  readonly press?: (argument: string) => boolean | Promise<boolean>;
+  /** Providers can accept new effort levels before they appear in their catalog. */
+  readonly unlisted?: (argument: string) => void | Promise<boolean>;
+  readonly unavailable?: string;
 }
 
 /** Scoped to one composing line, including when that line precedes its session. */
@@ -64,9 +68,10 @@ export class ComposerControls {
   }
 
   /** Exact matching only. A prefix can complete a value but cannot apply it. */
-  public apply(name: string, argument: string): boolean {
+  public apply(name: string, argument: string): boolean | Promise<boolean> {
     const control = this.read(name);
-    if (control?.press?.(argument)) return true;
+    const pressed = control?.press?.(argument);
+    if (pressed !== undefined && pressed !== false) return pressed;
     if (argument === "") return false;
     const wanted = argument.toLowerCase();
     const choice = control
@@ -74,9 +79,9 @@ export class ComposerControls {
       .find((row) =>
         [row.name, ...(row.aliases ?? [])].some((value) => value.toLowerCase() === wanted),
       );
-    if (choice === undefined) return false;
-    choice.choose();
-    return true;
+    if (choice !== undefined) return choice.choose() ?? true;
+    if (control?.unlisted && !/\s/u.test(argument)) return control.unlisted(argument) ?? true;
+    return false;
   }
 
   #publish(): void {

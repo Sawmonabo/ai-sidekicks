@@ -14,6 +14,7 @@ use crate::provider::declaration::ProviderOptionSettings;
 use crate::provider::driver::declared_loss::DeclaredLossKind;
 use crate::provider::id::ProviderId;
 use crate::schema::push_all_of;
+use crate::session::controls::methods::SessionMode;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -133,6 +134,38 @@ pub(crate) fn add_model_move_window_rule(schema: &mut Schema) {
         "dependentRequired".into(),
         json!({ "modelId": ["largerWindow"] }),
     );
+}
+
+/// Where an effort was read. A new draft has an account but no conversation yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EffortScope {
+    /// The account actually serving the selection, even when the agent is unpinned.
+    pub account: ProviderAccountId,
+    /// An opaque identity for one resumable conversation.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderToken")]
+    pub conversation: Option<ProviderToken>,
+}
+
+/// A session-only toggle submitted through the normal model and effort controls.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EffortToggleSelection {
+    /// The account and conversation whose choices the person saw.
+    pub scope: EffortScope,
+    /// The mode whose previous effort the control remembers.
+    pub mode: SessionMode,
+    /// The model selected before opening the command.
+    pub source_model_id: ProviderToken,
+    /// The provider's target model slug, including when a picker id is an alias.
+    pub model: ProviderToken,
+    /// The native effort toggled by this command.
+    pub level: ProviderToken,
 }
 
 /// The binding members a switch moves and the value each moves to; an omitted member does not
@@ -553,6 +586,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentBindingSwitchFailureReason>(),
         Definition::read::<AgentBindingSwitchAccountState>(),
         Definition::read::<AgentBindingSwitchBoundary>(),
+        Definition::read::<EffortScope>(),
+        Definition::read::<EffortToggleSelection>(),
         Definition::read::<AgentBindingSwitchTarget>(),
         Definition::read::<AgentBindingSwitchPending>(),
         Definition::read::<AgentBindingSwitchDisposition>(),

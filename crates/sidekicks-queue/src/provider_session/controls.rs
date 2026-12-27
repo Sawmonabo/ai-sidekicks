@@ -25,7 +25,6 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::session_control::{
     PermissionCheck, UpdatePermissionLevelParams, UpdateSessionModeParams,
-    permission_level_not_offered,
 };
 use sidekicks_provider::run::posture::{RunDelivery, compose_execution_posture, resolve_posture};
 use sidekicks_session::console_state::{read_session_mode, session_mode_change_statement};
@@ -171,13 +170,7 @@ impl ProviderSessions {
         let target = if level == PermissionLevel::Reviewed
             || (level == PermissionLevel::Ask && stored.effective == PermissionLevel::Readonly)
         {
-            let (effective, target) = self
-                .read_scoped_level(session_id, None, stored, level)
-                .await?;
-            if effective != level || target.is_none() {
-                return Err(permission_level_not_offered(level).into());
-            }
-            target
+            Some(self.require_level(session_id, stored, level).await?)
         } else if level == PermissionLevel::Ask && stored.effective != level {
             self.review_target(session_id, None)
                 .await?
@@ -243,6 +236,14 @@ impl ProviderSessions {
                 ..
             })
             | None) => {
+                // No process can enforce this choice before the write. Ask the account that
+                // will run it and keep that same account and model through the write.
+                let checked = if level == PermissionLevel::Sandboxed {
+                    Some(self.require_level(session_id, stored, level).await?)
+                } else {
+                    None
+                };
+                let target = checked.as_ref().or(target);
                 self.record_move(
                     session_id,
                     next,

@@ -139,6 +139,7 @@ async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
         .pop()
         .expect("the lead");
     let pending = StoredPendingSwitch {
+        effort_toggle: None,
         switch: AgentBindingSwitchPending {
             status: PendingSwitchStatus::Value,
             switch_id: mint_switch_id(),

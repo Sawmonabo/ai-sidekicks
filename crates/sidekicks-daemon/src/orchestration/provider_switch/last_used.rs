@@ -1,13 +1,12 @@
-//! The lead's last-used pick, kept as a person's switch moves the lead: once a settlement commits
-//! `agent.providerBinding.changed` for the session's lead and its provider, model, window or
-//! effort moved, the machine settings file keeps the new binding even if the next draft will
-//! start from the provider's defaults.
+//! Keep explicit model and effort picks after settlement. A command scoped to this session
+//! never changes a saved choice, nor does the effort carried across a model-only move.
 
 use std::error::Error;
 
 use sidekicks_contracts::agent::provider_binding::AgentProviderBindingChangedPayload;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::machine::settings::LastLeadModel;
+use sidekicks_session::agents::projection::StoredPendingSwitch;
 use sidekicks_session::run::agent::{LeadModelOrigin, lead_model_origin};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 
@@ -34,11 +33,15 @@ impl ProviderSwitches {
         &self,
         event: &SessionEvent,
         selected_model: bool,
+        pending: &StoredPendingSwitch,
     ) {
         let SessionEvent::AgentProviderBindingChanged(changed) = event else {
             return;
         };
-        if let Err(error) = self.write_last_lead_pick(changed, selected_model).await {
+        if let Err(error) = self
+            .write_last_lead_pick(changed, selected_model, pending)
+            .await
+        {
             tracing::warn!(
                 session_id = %changed.session_id,
                 error = &error as &(dyn Error + 'static),
@@ -51,6 +54,7 @@ impl ProviderSwitches {
         &self,
         changed: &AgentProviderBindingChangedPayload,
         selected_model: bool,
+        pending: &StoredPendingSwitch,
     ) -> Result<(), LastLeadPickError> {
         let to = &changed.to;
         if !selected_model && changed.from.effort == to.effort {
@@ -66,11 +70,20 @@ impl ProviderSwitches {
         let Some(origin) = origin else {
             return Ok(());
         };
+        let session_only = pending.effort_toggle.is_some();
+        let mut pick = LastLeadModel::from(to);
+        // For a session-only change, cancel just this draft's unfinished preview.
+        // Its first provider answer cannot then save a temporary effort as a preference.
+        pick.effort = if session_only {
+            None
+        } else {
+            pending.switch.pending_axes.effort.clone()
+        };
         self.settings_file
             .keep_lead_pick(
                 session_id,
-                LastLeadModel::from(to),
-                origin == LeadModelOrigin::Preview,
+                pick,
+                session_only || origin == LeadModelOrigin::Preview,
             )
             .await?;
         Ok(())

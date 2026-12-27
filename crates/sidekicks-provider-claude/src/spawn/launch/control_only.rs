@@ -15,11 +15,10 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::{
     PROVIDER_ACCOUNT_EMAIL_MAX_LEN, ProviderAccountId,
 };
-use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::command_sandbox::SandboxReadiness;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::lenient_json::{read_is_non_empty_text, read_lenient};
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_std::mutex_lock::lock;
@@ -28,8 +27,9 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use crate::handshake_register::commands::ClaudeCommands;
 use crate::session::context_reading::request_claude_context_usage;
 use crate::session::distribution::Request;
-use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
+use crate::session::errors::ClaudeSessionError;
 use crate::session::inspector_reads::ClaudeMemoryAnswer;
+use crate::session::permission_level::supports_claude_sandbox;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
@@ -720,30 +720,56 @@ pub(crate) async fn read_claude_model_catalog(
         ClaudeCatalogRead::Initialize | ClaudeCatalogRead::Models => None,
     };
     let arguments = isolated_read_arguments(managed, model.map(FreeFormText::as_str));
-    // The catalog reads Claude Code's own starting mode, so it sends no permission-mode flag.
-    let short = ClaudeShortProcess::open(
-        launcher,
-        ClaudeProcessLaunch {
-            lifetime: ClaudeProcessLifetime::Short,
-            guest: executable.guest.clone(),
-            start: executable.start.clone(),
-            arguments,
-            settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::model_catalog())),
-            project_tool_servers: None,
-            environment: executable.environment.clone(),
-            working_folder,
-            provider_session_id: mint_uuid_v7().to_string(),
-            account: ClaudeProcessAccount::new(Some(provider_account_id)),
-            token: None,
-            telemetry_target: None,
-        },
-        ClaudeProcessOutput::ControlReplies,
-    )
-    .await?;
+    // No permission-mode flag. The catalog needs Claude Code's own starting mode. Only
+    // an explicit sandbox refusal warrants another process to recover the catalog.
+    let mut sandbox = if supports_claude_sandbox(executable.guest.is_some()) {
+        SandboxReadiness::Ready
+    } else {
+        SandboxReadiness::Unsupported
+    };
+    let (short, initialize) = loop {
+        let required = matches!(sandbox, SandboxReadiness::Ready);
+        let settings = if required {
+            ClaudeSpawnSettings::model_catalog()
+        } else {
+            ClaudeSpawnSettings::short_process()
+        };
+        let short = ClaudeShortProcess::open(
+            launcher,
+            ClaudeProcessLaunch {
+                lifetime: ClaudeProcessLifetime::Short,
+                guest: executable.guest.clone(),
+                start: executable.start.clone(),
+                arguments: arguments.clone(),
+                settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
+                project_tool_servers: None,
+                environment: executable.environment.clone(),
+                working_folder: working_folder.clone(),
+                provider_session_id: mint_uuid_v7().to_string(),
+                account: ClaudeProcessAccount::new(Some(provider_account_id.clone())),
+                token: None,
+                telemetry_target: None,
+            },
+            ClaudeProcessOutput::ControlReplies,
+        )
+        .await?;
+        match short.initialize().await {
+            Ok(initialize) => break (short, initialize),
+            Err(error) => {
+                short.process.close().await;
+                match error {
+                    ClaudeSessionError::SandboxUnavailable { reason, .. } if required => {
+                        sandbox = SandboxReadiness::Refused(reason);
+                    }
+                    error => return Err(error.into()),
+                }
+            }
+        }
+    };
     let read = async {
         Ok::<_, ClaudeSessionError>(ClaudeModelCatalogReading {
-            sandbox_unavailable_reason: None,
-            initialize: short.initialize().await?,
+            sandbox,
+            initialize,
             models: if matches!(request, ClaudeCatalogRead::Models) {
                 short
                     .process
@@ -776,26 +802,5 @@ pub(crate) async fn read_claude_model_catalog(
     }
     .await;
     short.process.close().await;
-    let mut reading = read?;
-    let tail = match short.process.exited().await {
-        Ok(ProcessExit::Code(exit)) => Some(exit.output_tail),
-        Ok(ProcessExit::Signal(exit)) => Some(exit.output_tail),
-        Ok(ProcessExit::Silent(_)) => None,
-        Err(error) => {
-            record_unheard_claude_failure(
-                DriverDiagnosticKind::ControlOnlyReadFailed,
-                None,
-                "the model catalog's exit",
-                &*error,
-            );
-            None
-        }
-    };
-    if let Some(tail) = tail {
-        reading.sandbox_unavailable_reason = tail.as_str().lines().find_map(|line| {
-            let (_, reason) = line.split_once("Sandbox disabled: ")?;
-            FreeFormText::new(reason.trim().to_owned()).ok()
-        });
-    }
-    Ok(reading)
+    read.map_err(Into::into)
 }

@@ -476,6 +476,7 @@ pub(crate) fn compose_claude_process_environment(
         ("CLAUDE_CODE_TMPDIR".to_owned(), scratch_folder),
     ];
     let mut mandated_pairs = additional_mandated_pairs.to_vec();
+    mandated_pairs.push((STARTUP_FAILURE_RESULTS.to_owned(), "1".to_owned()));
     if signs_in_as_account {
         mandated_pairs.push(("CLAUDE_CODE_SYNC_PLUGIN_INSTALL".to_owned(), "1".to_owned()));
     }
@@ -490,6 +491,9 @@ pub(crate) fn compose_claude_process_environment(
         CLAUDE_TELEMETRY_WITHHELD,
     )
 }
+
+/// Ask Claude Code to publish a structured result when it fails before initialize.
+pub(crate) const STARTUP_FAILURE_RESULTS: &str = "CLAUDE_CODE_STARTUP_FAILURE_RESULTS";
 
 /// The environment of a process that switches a server in the person's own config: the person's
 /// home and config folder as the daemon's environment names them, the names

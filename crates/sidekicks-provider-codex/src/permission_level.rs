@@ -13,6 +13,7 @@ use sidekicks_contracts::provider::driver::capabilities::ProviderMode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::wsl::process_path;
+use sidekicks_provider::driver::command_sandbox::SandboxReadiness;
 use sidekicks_provider::git_folder::protected_set::{ProtectedGitNames, SessionCheckout};
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_workspace::git::worktree::reads::{
@@ -338,7 +339,10 @@ pub(crate) fn compose_codex_permission_config(
 
 /// The levels a Codex session can run at, each named by the profile it selects: Codex's full
 /// access at YOLO, and below it the daemon's profile name without its random suffix.
-pub(crate) fn list_codex_modes(offers: impl Fn(PermissionLevel) -> bool) -> Vec<ProviderMode> {
+pub(crate) fn list_codex_modes(
+    offers: impl Fn(PermissionLevel) -> bool,
+    sandbox: &SandboxReadiness,
+) -> Vec<ProviderMode> {
     PermissionLevel::VARIANTS
         .iter()
         .filter(|&&level| offers(level))
@@ -356,6 +360,11 @@ pub(crate) fn list_codex_modes(offers: impl Fn(PermissionLevel) -> bool) -> Vec<
                 id: FreeFormText::new(<&'static str>::from(level).to_owned())
                     .expect("a level's name is a short word"),
                 name: FreeFormText::new(name).expect("a level's profile name is a short word"),
+                unavailable_reason: if level == PermissionLevel::Sandboxed {
+                    sandbox.reason()
+                } else {
+                    None
+                },
             }
         })
         .collect()

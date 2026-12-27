@@ -4,6 +4,8 @@ import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
 import type { InlineRefusalProps } from "#renderer/components/Refusal/InlineRefusal.js";
+import { EffortHistory } from "#renderer/lib/provider-binding/effort.js";
+import { HeldValueKey, type HeldValues } from "../session/held-values.js";
 import {
   modelForBinding,
   type DriverCatalogReading,
@@ -11,6 +13,15 @@ import {
 import type { WindowTriggeredReadHold } from "../reads/hooks/useWindowTriggeredRead.js";
 import type { PushDrivenRead, PushDrivenReadState } from "../reads/push-driven.js";
 import { providerSectionOf } from "./name.js";
+
+const EFFORT_HISTORY = new HeldValueKey<EffortHistory>();
+
+/** All views of a draft or promoted session share the same conversation choices. */
+export function effortHistoryFor(held: HeldValues, draft?: HeldValues): EffortHistory {
+  return held.valueOf(EFFORT_HISTORY, () =>
+    draft === undefined ? new EffortHistory() : effortHistoryFor(draft),
+  );
+}
 
 /** Resolve the displayed model, its speeds and its bound from one catalog and one lead reading. */
 export function readLeadControls(input: LeadReading): LeadControlsReading {

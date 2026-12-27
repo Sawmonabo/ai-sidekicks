@@ -21,6 +21,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
+use sidekicks_provider::driver::command_sandbox::{SandboxReadiness, SandboxRefusal};
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::record_readers::filter_non_empty;
@@ -121,6 +122,10 @@ pub(crate) struct ClaudeStreamFrameRead {
     memory_paths: Option<ClaudeMemoryPaths>,
     #[serde(default, deserialize_with = "read_lenient")]
     sandbox_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    startup_failure_reason: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    errors: Option<LenientList<String>>,
     #[serde(default, deserialize_with = "read_lenient")]
     fast_mode_state: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -327,6 +332,33 @@ impl Lenient for ClaudeModelUsage {
 }
 
 impl ClaudeStreamFrameRead {
+    /// Only the explicit, structured startup refusal disables the sandbox.
+    pub(crate) fn sandbox_refusal(&self) -> Option<SandboxRefusal> {
+        let reason = self.startup_failure_reason.as_deref()?;
+        if self.agent_id.is_some()
+            || self.parent_tool_use_id.is_some()
+            || self.frame_type() != "result"
+            || self.subtype.as_deref() != Some("error_during_execution")
+            || reason != "sandbox_required_unavailable"
+        {
+            return None;
+        }
+        let words = self
+            .errors
+            .as_ref()
+            .and_then(|errors| {
+                errors
+                    .0
+                    .iter()
+                    .find(|line| !line.trim().is_empty())
+                    .map(String::as_str)
+            })
+            .unwrap_or(reason);
+        SandboxReadiness::refused(words)
+            .reason()
+            .or_else(|| SandboxReadiness::refused(reason).reason())
+    }
+
     /// Reads one output line's text; `None` when it is not a JSON object, which is no frame.
     pub(crate) fn read(text: &str) -> Option<Self> {
         let mut deserializer = serde_json::Deserializer::from_str(text);

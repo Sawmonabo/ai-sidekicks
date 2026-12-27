@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
 };
@@ -16,9 +17,11 @@ use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::{
     credential_guard, current_account_guard, select_current_account,
 };
+use sidekicks_provider::driver::command_sandbox::sandbox_not_offered;
 use sidekicks_provider::driver::contract::params_and_results::ListModesParams;
 use sidekicks_provider::driver::session_control::{
-    PermissionCheck, RequestedEffort, SelectedModel, StartingLevel,
+    PermissionCheck, RequestedEffort, SelectedModel, StartingLevel, conversation_key,
+    permission_level_not_offered,
 };
 use sidekicks_provider::port::session_level_follower::SessionLevelFollower;
 use sidekicks_session::permission_level::SessionPermission;
@@ -38,6 +41,8 @@ pub struct PermissionTarget {
     pub lead: SessionLead,
     /// The actual payer on the leg, falling back to the pin or current account before first use.
     pub account: ProviderAccountId,
+    /// Opaque identity of the provider conversation, stable across resumptions.
+    pub conversation: Option<ProviderToken>,
     /// The working folder and execution place.
     pub folder: SessionWorkingFolder,
     sequence: i64,
@@ -71,6 +76,12 @@ impl PermissionTarget {
                 return Ok(None);
             };
             let opening = destination.is_some();
+            let conversation = stored
+                .binding
+                .as_ref()
+                .filter(|_| !opening)
+                .and_then(|leg| leg.resume_handle.as_deref())
+                .map(conversation_key);
             let (lead, account, leg) = if let Some((lead, account)) = destination {
                 (lead, account, None)
             } else if let Some(leg) = stored.binding {
@@ -104,6 +115,7 @@ impl PermissionTarget {
                 account,
                 folder,
                 sequence: stored.sequence,
+                conversation,
                 leg,
                 opening,
                 generation: registered.map(|row| row.credential_generation),
@@ -240,6 +252,19 @@ impl ProviderSessions {
         Ok(())
     }
 
+    /// Keep the target for an explicit change only if this exact level was offered.
+    pub(super) async fn require_level(
+        &self,
+        id: SessionId,
+        stored: SessionPermission,
+        level: PermissionLevel,
+    ) -> Result<PermissionTarget, ProviderSessionError> {
+        let (effective, scope) = self.read_scoped_level(id, None, stored, level).await?;
+        scope
+            .filter(|_| effective == level)
+            .ok_or_else(|| permission_level_not_offered(level).into())
+    }
+
     // An unknown reading cannot restore access, including Ask over a known read-only limit.
     pub(super) async fn read_scoped_level(
         &self,
@@ -253,10 +278,13 @@ impl ProviderSessions {
         } else {
             PermissionLevel::Ask
         };
-        let Some(target) = self
-            .review_target(id, opening)
-            .await?
-            .filter(PermissionTarget::authenticated)
+        let Some(target) =
+            self.review_target(id, opening)
+                .await?
+                .filter(|target| match requested {
+                    PermissionLevel::Sandboxed => target.generation.is_some(),
+                    _ => target.authenticated(),
+                })
         else {
             return Ok((fallback, None));
         };
@@ -277,9 +305,19 @@ impl ProviderSessions {
         if self.review_target(id, opening).await?.as_ref() != Some(&target) {
             return Ok((fallback, None));
         }
+        if requested == PermissionLevel::Sandboxed
+            && let Some(reason) = modes
+                .iter()
+                .find(|mode| mode.id.as_str() == <&str>::from(requested))
+                .and_then(|mode| mode.unavailable_reason.as_ref())
+        {
+            return Err(sandbox_not_offered(reason).into());
+        }
         let effective = StartingLevel::nearest_allowed(requested, |level| {
             let name = <&'static str>::from(level);
-            modes.iter().any(|mode| mode.id.as_str() == name)
+            modes
+                .iter()
+                .any(|mode| mode.id.as_str() == name && mode.unavailable_reason.is_none())
         });
         Ok((effective, Some(target)))
     }

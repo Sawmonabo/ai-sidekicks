@@ -104,6 +104,14 @@ pub struct ProviderLeadReadRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ProviderLeadReadResponse {
+    /// The account and conversation to which a session effort command applies.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "crate::agent::provider_binding::EffortScope")]
+    pub effort_scope: Option<crate::agent::provider_binding::EffortScope>,
     /// The model the draft opens on.
     pub model_id: ProviderToken,
     /// The larger window in tokens, absent for the model's default window.

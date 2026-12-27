@@ -38,6 +38,7 @@ import { callDaemon, CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/re
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { composerDraftKey } from "../../draft-key.js";
 import { blockedGoalCommand } from "#renderer/features/composer/command-list/goal.js";
+import { blockedLeadControl } from "#renderer/features/composer/command-list/console/lead.js";
 import type { DraftEdit } from "#renderer/store/session/composer-requests.js";
 import type { ComposerTarget } from "#renderer/features/composer/target.js";
 import { useComposerActState } from "../../hooks/useComposerActState.js";
@@ -377,16 +378,18 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     const body = readDraftText();
     const copies = staging?.snapshot().pending ?? [];
     const edit = sessionStore.composerRequests.editSnapshot();
-    // An edit replaces a message or cuts back the conversation. A goal can do neither.
+    // Editing a message cannot also change its conversation settings.
     if (edit !== undefined) {
       const provider = readTarget().providerName;
-      const refusal = blockedGoalCommand(
-        body,
-        "editing",
-        sections?.status === "served"
-          ? sections.sections.find((section) => section.provider === provider)
-          : undefined,
-      );
+      const refusal =
+        blockedLeadControl(body, true, recognizeConsoleCommand) ??
+        blockedGoalCommand(
+          body,
+          "editing",
+          sections?.status === "served"
+            ? sections.sections.find((section) => section.provider === provider)
+            : undefined,
+        );
       if (refusal !== undefined) {
         settle(issueSettlementIdentity("send"), refusal);
         return;
@@ -468,6 +471,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     router,
     readTarget,
     readDraftText,
+    recognizeConsoleCommand,
     sections,
     runCommand,
     sendMessage,

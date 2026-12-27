@@ -30,6 +30,7 @@ export function useDraftStart(
     project,
     defaultCheckout: choice.defaultCheckout,
     lead: choice.lead,
+    effortToggle: choice.effortToggle,
     useProviderModel: choice.useProviderModel,
     permissionLevel: choice.explicitControls.permissionLevel,
     sessionMode: choice.explicitControls.sessionMode,

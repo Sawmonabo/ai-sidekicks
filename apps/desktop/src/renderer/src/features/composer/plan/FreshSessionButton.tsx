@@ -228,10 +228,15 @@ function DestinationChoice({
   const levels = availableLevels(resolved);
   const needsChoice = resolved !== undefined && !levels.includes(level);
   const windows = level === "sandboxed" && resolved?.sandboxUnavailableOnWindows;
+  const reason = level === "sandboxed" ? resolved?.sandboxUnavailableReason : undefined;
   const warning = needsChoice && (
     <span className="meridian-lead-controls__note">
-      {LEVEL_WORDS[level]} isn't available on{" "}
-      {windows ? `${name} on Windows` : `this ${name} account`}
+      {reason ?? (
+        <>
+          {LEVEL_WORDS[level]} isn't available on{" "}
+          {windows ? `${name} on Windows` : `this ${name} account`}
+        </>
+      )}
     </span>
   );
   if (selected && needsChoice && levels.length > 0) {

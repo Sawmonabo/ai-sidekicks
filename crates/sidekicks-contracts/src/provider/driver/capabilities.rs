@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::free_form_string::FilesystemPath;
+use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::{PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN};
 use crate::provider::driver::output_speed::ProviderOutputSpeedLevel;
 use crate::session::controls::methods::PermissionLevel;
@@ -96,18 +97,24 @@ pub struct ProviderEffortToggle {
     pub fallback: Option<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
 }
 
-/// The catalog row a choice names, found by the model's id and whether it is the larger window;
-/// `None` when the catalog holds no such row.
+/// Prefer the model's native slug, then a picker id, within the selected window.
 pub fn find_provider_model_row<'rows>(
     rows: &'rows [ProviderModel],
     model_id: &str,
     larger_window: bool,
 ) -> Option<&'rows ProviderModel> {
-    rows.iter()
-        .find(|row| row.id.as_str() == model_id && row.larger_window == larger_window)
+    let mut matching = rows.iter().filter(|row| row.larger_window == larger_window);
+    matching
+        .clone()
+        .find(|row| {
+            row.effort_toggle
+                .as_ref()
+                .is_some_and(|toggle| toggle.model.as_str() == model_id)
+        })
+        .or_else(|| matching.find(|row| row.id.as_str() == model_id))
 }
 
-/// One selectable mode of one provider, normalized at the driver's boundary.
+/// One provider mode, including a temporarily unavailable choice and the provider's reason.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderMode {
@@ -115,6 +122,14 @@ pub struct ProviderMode {
     pub id: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
     /// The mode's name.
     pub name: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
+    /// The provider's refusal when the level is visible but cannot currently be selected.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+    pub unavailable_reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
 /// A part of the product a provider serves from its own service and its driver may withhold. A
