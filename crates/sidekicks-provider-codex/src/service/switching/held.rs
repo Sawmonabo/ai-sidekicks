@@ -487,24 +487,27 @@ impl CodexSwitchingAccount {
         {
             return Err(changed());
         }
-        if service.uses_handed_login() {
-            // Custody keeps the replacement generation fixed through this receipt.
-            // Clear a refusal only on the exact login that received the new key.
-            let mut carried = lock(&self.carried);
-            let Some(login) = carried.as_mut().filter(|login| {
-                login.provider_account_id == *account
-                    && matches!(login.sign_in, super::CarriedSignIn::ApiKey)
-                    && payment
-                        .as_ref()
-                        .is_some_and(|receipt| !receipt.is_cancelled())
-            }) else {
-                return Err(CodexError::Driver(crate::account::switch::changed_service()));
-            };
-            login.rejected = false;
-            login.credential = credential;
-        } else {
-            service.register_login();
-        }
+        service.restart_rate_limits(|| {
+            if service.uses_handed_login() {
+                // Custody keeps the replacement generation fixed through this receipt.
+                // Clear a refusal only on the exact login that received the new key.
+                let mut carried = lock(&self.carried);
+                let Some(login) = carried.as_mut().filter(|login| {
+                    login.provider_account_id == *account
+                        && matches!(login.sign_in, super::CarriedSignIn::ApiKey)
+                        && payment
+                            .as_ref()
+                            .is_some_and(|receipt| !receipt.is_cancelled())
+                }) else {
+                    return Err(CodexError::Driver(crate::account::switch::changed_service()));
+                };
+                login.rejected = false;
+                login.credential = credential;
+            } else {
+                service.register_login();
+            }
+            Ok::<_, CodexError>(())
+        })?;
         self.confirm_key(account);
         service.confirm_login_settings(&connection).await;
         Ok(())

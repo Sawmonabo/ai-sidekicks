@@ -672,7 +672,7 @@ impl ServiceRunner {
             {
                 let mut routing = service.lock_routing();
                 routing.settle_closed(None);
-                routing.rate_limits.overlapping_login = None;
+                routing.rate_limits.threads = Default::default();
             }
             service.release_record_stop();
             self.process = None;
@@ -697,7 +697,7 @@ fn check_joined_service_free(service: &Arc<CodexService>, dial: u64) {
     };
     let checking = Arc::clone(service);
     service.dependencies.tasks.spawn(async move {
-        match read_codex_loaded_threads(&connection).await {
+        match read_codex_loaded_threads(&connection, Some(&checking)).await {
             Ok(loaded) if loaded.is_empty() => {}
             Ok(_still_used) => return,
             Err(error) => {

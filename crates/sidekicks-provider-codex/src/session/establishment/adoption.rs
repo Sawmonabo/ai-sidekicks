@@ -146,7 +146,7 @@ impl CodexSessionEstablishment {
         let call = CodexCall::new(&service, &params.provider_account_id, &connection)?;
         self.prepare_launch(&mut composed.thread_settings, session_id, call)
             .await?;
-        let loaded = read_codex_loaded_threads(&connection).await?;
+        let loaded = read_codex_loaded_threads(&connection, Some(&service)).await?;
         let thread_id = params.resume_handle.clone();
         let is_loaded = loaded.contains(&thread_id);
         let callbacks = crate::agent_list::CodexCallbackTools::new(

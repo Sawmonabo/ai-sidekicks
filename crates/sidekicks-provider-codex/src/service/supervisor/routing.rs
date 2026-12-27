@@ -28,7 +28,7 @@ use crate::app_server_protocol::{
     ACCOUNT_RATE_LIMITS_UPDATED_METHOD, COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, CONFIG_WARNING_METHOD,
     ERROR_METHOD, ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, SUB_AGENT_ACTIVITY_ITEM_TYPE,
     THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
-    TURN_COMPLETED_METHOD,
+    TURN_COMPLETED_METHOD, TURN_STARTED_METHOD,
 };
 use crate::delivery::rows::{CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND};
 use crate::event_normalizer::{CODEX_ITEM_METHOD_PREFIX, resolve_codex_frame_emission_route};
@@ -421,6 +421,9 @@ impl CodexService {
                 return;
             }
             if let Some(thread) = thread_id.as_deref() {
+                if matches!(method, THREAD_STARTED_METHOD | TURN_STARTED_METHOD) {
+                    routing.rate_limits.threads.loaded(thread);
+                }
                 routing
                     .running_turns
                     .observe_key(self, dial, thread, method, &params);
@@ -656,6 +659,7 @@ impl CodexService {
         if let Some(root) = routing.provisional.get(parent).cloned() {
             routing.provisional.insert(child.clone(), root);
         }
+        routing.rate_limits.threads.loaded(&child);
         threads.register(child, session_id)
     }
 
@@ -667,6 +671,7 @@ impl CodexService {
         thread_id: String,
         session_id: SessionId,
     ) {
+        routing.rate_limits.threads.loaded(&thread_id);
         let held = self.lock_threads().register(thread_id, session_id);
         self.replay_frames(routing, held, session_id);
     }

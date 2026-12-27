@@ -38,13 +38,13 @@ impl CodexService {
             // A service that stopped holds nothing loaded.
             return true;
         };
-        is_thread_unloaded(&connection, thread_id).await
+        is_thread_unloaded(&connection, thread_id, Some(self)).await
     }
 
     /// The conversations started in a terminal that the service has loaded: every loaded one less
     /// those the daemon's sessions hold. Fails as the read's request does.
     pub(crate) async fn terminal_sessions(&self) -> Result<Vec<String>, CodexError> {
-        let loaded = read_codex_loaded_threads(&*self.connection()?).await?;
+        let loaded = read_codex_loaded_threads(&*self.connection()?, Some(self)).await?;
         let threads = self.lock_threads();
         Ok(loaded
             .into_iter()

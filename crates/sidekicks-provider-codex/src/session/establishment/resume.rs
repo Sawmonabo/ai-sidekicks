@@ -84,7 +84,7 @@ impl CodexSessionEstablishment {
             // Thread registrations survive a crash. Only a thread still loaded
             // by this same service can hold the original listener address.
             let loaded = task.record.daemon_tool_servers.is_some()
-                && read_codex_loaded_threads(&connection)
+                && read_codex_loaded_threads(&connection, Some(&service))
                     .await?
                     .contains(&task.record.thread_id);
             let opening = if loaded

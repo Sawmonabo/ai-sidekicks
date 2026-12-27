@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::mem;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
@@ -42,7 +43,7 @@ use crate::capabilities::{LOWER_CREDIT_MODEL, RESERVE_MODEL, read_usage_model};
 use crate::config_read::OPENAI_PROVIDER_ID;
 use crate::delivery::frames::CodexTurnMove;
 use crate::service::command::catalog::{CatalogCredential, CatalogLogin};
-use crate::service::supervisor::{CodexService, CodexServiceId};
+use crate::service::supervisor::CodexService;
 use crate::session::calls::{SettledTurnSelection, call_codex_session};
 use crate::session::errors::CodexError;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
@@ -58,6 +59,13 @@ use crate::usage_limit_signal::{
 mod answers;
 pub(crate) mod live;
 mod notice;
+
+/// Sequence read dispatches and push receipts across connection readers. A filing
+/// task may run long after another service has replaced that account's windows.
+pub(crate) fn next_quota_order() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Offer a lower-credit model after the lead rests. The engine checks the run and dismissals
 /// before issuing any request, off the session's task so another turn need never wait for it.
@@ -259,8 +267,7 @@ pub(crate) struct CodexRateLimitFiling {
     filings: Arc<KeyedLock<ProviderAccountId>>,
 }
 
-// The windows last recorded for each account with the service and arrival of the reading they
-// came from, and whether a reading with no account to record under was logged.
+// The last recorded windows and their original order on all services for this payer.
 #[derive(Default)]
 struct FiledRateLimits {
     accounts: HashMap<ProviderAccountId, FiledAccountLimits>,
@@ -271,14 +278,22 @@ struct FiledRateLimits {
 struct FiledAccountLimits {
     credential: Weak<CatalogCredential>,
     windows: Vec<FiledWindow>,
-    arrival: Option<(CodexServiceId, u64)>,
-    whole: Option<(CodexServiceId, u64)>,
+    // A complete reply retires every older slot, including ones it omitted.
+    boundary: u64,
+    whole: Option<WholeRead>,
 }
 
+// The observer preserves the order of the returned windows through preparation.
+// Only the orders are needed while it checks the account before committing.
+struct WholeRead {
+    sent: u64,
+    orders: Vec<u64>,
+}
+
+#[derive(Clone)]
 struct FiledWindow {
     window: ProviderQuotaWindow,
-    // A sparse write completed while the account read was in progress.
-    pushed: bool,
+    order: u64,
 }
 
 impl FiledRateLimits {
@@ -293,13 +308,13 @@ impl FiledRateLimits {
             .or_insert_with(|| FiledAccountLimits {
                 credential: login.clone(),
                 windows: Vec::new(),
-                arrival: None,
+                boundary: 0,
                 whole: None,
             });
         if !entry.credential.ptr_eq(&login) {
             entry.credential = login;
             entry.windows.clear();
-            entry.arrival = None;
+            entry.boundary = 0;
             entry.whole = None;
         }
         entry
@@ -311,39 +326,52 @@ impl QuotaFiling for CodexRateLimitFiling {
         &self,
         account: ProviderAccountId,
         observed_generation: CredentialGeneration,
-        mut windows: Vec<ProviderQuotaWindow>,
+        windows: Vec<ProviderQuotaWindow>,
     ) -> BoxFuture<'_, PreparedQuota<'_>> {
         async move {
             let hold = self.filings.acquire(account.clone()).await;
-            if let Some(prior) = lock(&self.filed).accounts.get(&account)
+            let mut accepted = Vec::new();
+            let mut sent = None;
+            if let Some(prior) = lock(&self.filed).accounts.get_mut(&account)
+                && let Some(whole) = prior.whole.take()
                 && prior
                     .credential
                     .upgrade()
                     .is_some_and(|login| login.matches_generation(observed_generation))
             {
-                for pushed in prior.windows.iter().filter(|row| row.pushed) {
-                    replace_window(&mut windows, pushed.window.clone());
+                sent = Some(whole.sent);
+                accepted.extend(
+                    windows
+                        .iter()
+                        .cloned()
+                        .zip(whole.orders)
+                        .map(|(window, order)| FiledWindow { window, order }),
+                );
+                for pushed in prior.windows.iter().filter(|row| row.order > whole.sent) {
+                    if let Some(row) = accepted
+                        .iter_mut()
+                        .find(|row| same_window(&row.window, &pushed.window))
+                    {
+                        if pushed.order > row.order {
+                            row.clone_from(pushed);
+                        }
+                    } else {
+                        accepted.push(pushed.clone());
+                    }
                 }
             }
-            let accepted = windows.clone();
             PreparedQuota {
-                windows,
+                windows: if sent.is_some() {
+                    accepted.iter().map(|row| row.window.clone()).collect()
+                } else {
+                    windows
+                },
                 recorded: Box::new(move || {
-                    if let Some(prior) = lock(&self.filed).accounts.get_mut(&account) {
-                        prior.windows = accepted
-                            .into_iter()
-                            .map(|window| FiledWindow {
-                                window,
-                                pushed: false,
-                            })
-                            .collect();
-                        if let Some(whole) = prior.whole.take()
-                            && prior
-                                .arrival
-                                .is_none_or(|arrival| !is_not_newer(whole, arrival))
-                        {
-                            prior.arrival = Some(whole);
-                        }
+                    if let Some(sent) = sent
+                        && let Some(prior) = lock(&self.filed).accounts.get_mut(&account)
+                    {
+                        prior.windows = accepted;
+                        prior.boundary = sent;
                     }
                     drop(hold);
                 }),
@@ -354,14 +382,6 @@ impl QuotaFiling for CodexRateLimitFiling {
 }
 
 // Use the projection key, including the fallback label for a window without a length.
-fn replace_window(windows: &mut Vec<ProviderQuotaWindow>, new: ProviderQuotaWindow) {
-    if let Some(old) = windows.iter_mut().find(|old| same_window(old, &new)) {
-        *old = new;
-    } else {
-        windows.push(new);
-    }
-}
-
 fn same_window(left: &ProviderQuotaWindow, right: &ProviderQuotaWindow) -> bool {
     left.limit_id == right.limit_id
         && left.window_mins == right.window_mins
@@ -511,15 +531,6 @@ impl CodexRateLimitFiling {
     ) -> Result<CodexRateLimitRead, CodexError> {
         let connection = service.connection()?;
         let account = service.provider_account_id();
-        if let Some(id) = &account {
-            let _hold = self.filings.acquire(id.clone()).await;
-            if let Some(prior) = lock(&self.filed).accounts.get_mut(id) {
-                prior.whole = None;
-                for row in &mut prior.windows {
-                    row.pushed = false;
-                }
-            }
-        }
         let (ticket, mut read) =
             Self::request(service, (&connection).into(), workspace, false).await?;
         if read.windows.is_empty() {
@@ -539,12 +550,22 @@ impl CodexRateLimitFiling {
                 cause: None,
             });
         }
-        read.windows = compose_codex_quota_windows(&reading.observation);
+        let (windows, orders) = compose_codex_quota_windows(&reading.observation)
+            .map(|(window, secondary)| {
+                let order = reading.window_order(&window.limit_id, secondary);
+                (window, order)
+            })
+            .unzip();
+        read.windows = windows;
         if let (Some(account), Some(credential)) = (account, reading.credential) {
             let _hold = self.filings.acquire(account.clone()).await;
+            let whole = WholeRead {
+                sent: ticket,
+                orders,
+            };
             lock(&self.filed)
                 .for_login(account, Arc::downgrade(&credential))
-                .whole = Some((service.id(), reading.arrival));
+                .whole = Some(whole);
         }
         Ok(read)
     }
@@ -589,7 +610,9 @@ impl CodexRateLimitFiling {
         }
         let observation = observe_codex_rate_limit_windows(&reply);
         let read = CodexRateLimitRead {
-            windows: compose_codex_quota_windows(&observation),
+            windows: compose_codex_quota_windows(&observation)
+                .map(|(window, _)| window)
+                .collect(),
             plan: reply
                 .get("rateLimits")
                 .and_then(|snapshot| snapshot.get("planType"))
@@ -624,45 +647,42 @@ impl CodexRateLimitFiling {
         };
         let Some(credential) = reading
             .credential
+            .as_ref()
             .filter(|login| login.owns_reading(service, &provider_account_id))
         else {
             return;
         };
-        let login = Arc::downgrade(&credential);
-        let arrival = (service.id(), reading.arrival);
-        let windows = compose_codex_quota_windows(&reading.observation);
-        let changed = {
+        let login = Arc::downgrade(credential);
+        let mut changed = Vec::new();
+        {
             let mut filed = lock(&self.filed);
             let prior = filed.for_login(provider_account_id.clone(), login.clone());
-            // A push filed first can share this read's arrival without having
-            // supplied all the other slots the read returned.
-            if ticket.is_none()
-                && prior
-                    .arrival
-                    .is_some_and(|filed| is_not_newer(arrival, filed))
-            {
-                return;
-            }
-            // A push can restore an omitted meter at its old value while the
-            // whole read is waiting to be stored. Keep it without writing it twice.
-            let changed = windows
-                .into_iter()
-                .filter(|window| {
-                    if let Some(row) = prior.windows.iter_mut().find(|row| &row.window == window) {
-                        row.pushed = true;
-                        false
-                    } else {
-                        true
+            for (window, secondary) in compose_codex_quota_windows(&reading.observation) {
+                let order = reading.window_order(&window.limit_id, secondary);
+                if order <= prior.boundary {
+                    continue;
+                }
+                if let Some(row) = prior
+                    .windows
+                    .iter_mut()
+                    .find(|row| same_window(&row.window, &window))
+                {
+                    if row.order >= order {
+                        continue;
                     }
-                })
-                .collect::<Vec<_>>();
-            if changed.is_empty() {
-                prior.arrival = Some(arrival);
-                return;
+                    if row.window == window {
+                        // A newer identical push still survives an outstanding whole read.
+                        row.order = order;
+                        continue;
+                    }
+                }
+                changed.push(FiledWindow { window, order });
             }
-            changed
-        };
-        let source = Arc::clone(&credential);
+        }
+        if changed.is_empty() {
+            return;
+        }
+        let source = Arc::clone(credential);
         let recorded = usage
             .record_quota_windows(
                 DESCRIPTOR.provider_id(),
@@ -672,7 +692,7 @@ impl CodexRateLimitFiling {
                         source.matches_generation(generation)
                     })),
                     coverage: QuotaCoverage::Sparse,
-                    windows: changed.clone(),
+                    windows: changed.iter().map(|row| row.window.clone()).collect(),
                 },
             )
             .await;
@@ -682,27 +702,19 @@ impl CodexRateLimitFiling {
                 "the codex account's rate limits could not be recorded"
             );
         }
-        if recorded.is_ok() && credential.owns_reading(service, &provider_account_id) {
+        // A service may already have switched after a successful filing. The original
+        // login still owns that order on the other services using this account.
+        if recorded.is_ok() && credential.available(service, &provider_account_id) {
             let mut filed = lock(&self.filed);
             let prior = filed.for_login(provider_account_id, login);
-            prior.arrival = Some(arrival);
-            for window in changed {
+            for update in changed {
                 prior
                     .windows
-                    .retain(|row| !same_window(&row.window, &window));
-                prior.windows.push(FiledWindow {
-                    window,
-                    pushed: true,
-                });
+                    .retain(|row| !same_window(&row.window, &update.window));
+                prior.windows.push(update);
             }
         }
     }
-}
-
-// Whether a reading at `arrival` is no newer than the one recorded at `filed`: arrivals compare
-// only within one service, so a reading from another service is always taken.
-fn is_not_newer(arrival: (CodexServiceId, u64), filed: (CodexServiceId, u64)) -> bool {
-    arrival.0 == filed.0 && arrival.1 <= filed.1
 }
 
 // The label Codex's own app draws a window by when the window names no length, by its slot.
@@ -714,7 +726,7 @@ const CODEX_SECONDARY_WINDOW_LABEL: &str = "Secondary usage";
 // suggests.
 fn compose_codex_quota_windows(
     observation: &CodexRateLimitObservation,
-) -> Vec<ProviderQuotaWindow> {
+) -> impl Iterator<Item = (ProviderQuotaWindow, bool)> {
     observation
         .windows()
         .filter_map(|(limit_id, is_secondary, window)| {
@@ -724,16 +736,18 @@ fn compose_codex_quota_windows(
                 (None, false) => Some(CODEX_PRIMARY_WINDOW_LABEL.to_owned()),
                 (None, true) => Some(CODEX_SECONDARY_WINDOW_LABEL.to_owned()),
             };
-            Some(ProviderQuotaWindow {
-                limit_id: limit_id.to_owned(),
-                window_mins,
-                label,
-                used_percent: window.get("usedPercent").and_then(Value::as_f64)?,
-                resets_at: window
-                    .get("resetsAt")
-                    .and_then(Value::as_f64)
-                    .and_then(read_codex_epoch_seconds),
-            })
+            Some((
+                ProviderQuotaWindow {
+                    limit_id: limit_id.to_owned(),
+                    window_mins,
+                    label,
+                    used_percent: window.get("usedPercent").and_then(Value::as_f64)?,
+                    resets_at: window
+                        .get("resetsAt")
+                        .and_then(Value::as_f64)
+                        .and_then(read_codex_epoch_seconds),
+                },
+                is_secondary,
+            ))
         })
-        .collect()
 }

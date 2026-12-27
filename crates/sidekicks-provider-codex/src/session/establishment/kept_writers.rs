@@ -126,7 +126,7 @@ async fn await_unloaded_on(
 ) -> bool {
     loop {
         // Frames queue from the dial on, so a close before the read is not missed.
-        if is_thread_unloaded(connection, thread_id).await {
+        if is_thread_unloaded(connection, thread_id, None).await {
             return true;
         }
         loop {

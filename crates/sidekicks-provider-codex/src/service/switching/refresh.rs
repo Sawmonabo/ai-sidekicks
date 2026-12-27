@@ -152,7 +152,9 @@ impl ServiceRefresh {
                     withdrawn,
                     observation: renewal.observation,
                     delivered: Box::new(move || {
-                        owner.renew_carried_token(&account, &workspace, renewed, credential);
+                        service.restart_rate_limits(|| {
+                            owner.renew_carried_token(&account, &workspace, renewed, credential);
+                        });
                         drop(hand);
                     }),
                 })

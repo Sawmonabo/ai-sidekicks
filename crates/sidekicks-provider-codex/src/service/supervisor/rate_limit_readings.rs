@@ -18,32 +18,95 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use crate::rate_limits::next_quota_order;
 use crate::service::command::catalog::CatalogCredential;
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::start::{LOADED_THREADS_PAGE_BOUND, LOADED_THREADS_PAGE_LIMIT};
 use crate::transport::connection::CodexAnswerHook;
 use crate::usage_limit_signal::{
     CodexRateLimitObservation, CodexUsageAtReceipt, is_codex_hard_stop,
     observe_codex_rate_limit_read, observe_codex_rate_limit_update,
 };
 
+/// Codex replays a loaded thread's last limits even on a later turn that
+/// received no new limits. The notification names neither a thread nor a login.
+#[derive(Default)]
+pub(super) struct QuotaThreads {
+    // False until a change of payer makes this particular thread ambiguous.
+    loaded: BTreeMap<String, bool>,
+    // A retained process can have conversations we have not seen on this dial.
+    unknown: bool,
+    revision: u64,
+}
+
+impl QuotaThreads {
+    /// Remember a thread before it can report a cached token count.
+    pub(super) fn loaded(&mut self, id: &str) {
+        self.revision += 1;
+        if self.loaded.len() >= LOADED_THREADS_PAGE_BOUND * LOADED_THREADS_PAGE_LIMIT as usize {
+            self.unknown |= !self.loaded.contains_key(id);
+        } else {
+            self.loaded.entry(id.to_owned()).or_insert(self.unknown);
+        }
+    }
+
+    /// A retained process may have served another login before the daemon rejoined.
+    pub(super) fn retained(&mut self) {
+        self.unknown = true;
+        self.change_payer();
+    }
+
+    fn change_payer(&mut self) {
+        self.revision += 1;
+        for earlier in self.loaded.values_mut() {
+            *earlier = true;
+        }
+    }
+
+    /// A concurrent load or login invalidates a listing as evidence of unload.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Only a successful loaded-thread list proves an old cache left. A close can
+    /// be stale, and a fresh allowance read never clears Codex's per-thread state.
+    pub(super) fn listed(&mut self, revision: u64, ids: &[String]) {
+        if self.revision != revision {
+            return;
+        }
+        let prior = mem::take(&mut self.loaded);
+        let unknown = mem::take(&mut self.unknown);
+        self.revision += 1;
+        for id in ids {
+            self.loaded(id);
+            if let Some(earlier) = self.loaded.get_mut(id) {
+                *earlier = prior.get(id).copied().unwrap_or(unknown);
+            }
+        }
+    }
+
+    fn ambiguous(&self) -> bool {
+        self.unknown || self.loaded.values().any(|earlier| *earlier)
+    }
+}
+
 /// One account's readings across reconnects, until the next account or credential takes over.
 #[derive(Default)]
 pub(super) struct CodexRateLimitReadings {
+    /// Native thread caches outlive individual turns and reads.
+    pub(super) threads: QuotaThreads,
     observation: CodexRateLimitObservation,
     // A browser login can replace the credential without changing the account id.
     credential: Option<Arc<CatalogCredential>>,
-    /// A browser login overlapped earlier turns on this process. A fresh read sent
-    /// after they settle, or the process ending, restores trust in untagged pushes.
-    pub(super) overlapping_login: Option<Arc<CatalogCredential>>,
-    // Slots supplied by pushes since the last filing. Values live only in observation.
-    supplied: BTreeSet<(String, bool)>,
+    // A local snapshot can include slots from several independently ordered pushes.
+    pushed: BTreeMap<(String, bool), u64>,
+    // The last arrival taken for filing. A later callback drains only newer slots.
+    taken: u64,
     // Raised at each change, on the reader, so its order is the frames' order.
     arrival: u64,
     // Each complete read still out, by the number it was sent under, with the pushes merged since
     // it was sent. One unanswered goes once a later read is applied.
     reads_out: BTreeMap<u64, CodexRateLimitObservation>,
-    // How many complete reads were sent.
-    reads_sent: u64,
     // Only a surviving opted-in reply can authorize an automatic model change.
     applied: Option<u64>,
     // One receiver for all attached leads. Increment for a new payer or a usage failure.
@@ -61,8 +124,18 @@ pub(crate) struct CodexRateLimitReading {
     pub(crate) applied: Option<u64>,
     /// The readings.
     pub(crate) observation: CodexRateLimitObservation,
-    /// How many changes the service's readings had taken; a larger one is newer.
-    pub(crate) arrival: u64,
+    pushed: BTreeMap<(String, bool), u64>,
+}
+
+impl CodexRateLimitReading {
+    /// An overlaid slot retains the push's own order, even when a read files it later.
+    pub(crate) fn window_order(&self, id: &str, secondary: bool) -> u64 {
+        self.pushed
+            .get(&(id.to_owned(), secondary))
+            .copied()
+            .or(self.applied)
+            .expect("a filed window belongs to an accepted read or a push")
+    }
 }
 
 impl CodexRateLimitReadings {
@@ -74,14 +147,8 @@ impl CodexRateLimitReadings {
         fixed: Option<Arc<CatalogCredential>>,
     ) -> Option<String> {
         let account = service.provider_account_id();
-        let (selected, workspace) = match account.as_ref() {
-            Some(account) if service.uses_handed_login() => {
-                match service.dependencies().switching.quota_login(account) {
-                    Some((login, workspace)) => (Some(login), workspace),
-                    None => (None, None),
-                }
-            }
-            Some(_) => (fixed, None),
+        let (selected, workspace) = match service.quota_login(fixed) {
+            Some((login, workspace)) => (Some(login), workspace),
             None => (None, None),
         };
         let selected = selected.filter(|login| {
@@ -105,16 +172,14 @@ impl CodexRateLimitReadings {
     /// still out lays over its answer, or drops every such read where it is a hard stop; answers
     /// whether any slots should be compared with the shared account record.
     pub(super) fn merge_update(&mut self, service: &CodexService, update: &Value) -> bool {
+        let arrival = next_quota_order();
+        if self.threads.ambiguous() {
+            return false;
+        }
         let fixed = service.catalog_credential();
         if !service.uses_handed_login()
             && service.home().provider_account_id().is_some()
-            && fixed.as_ref().is_none_or(|login| {
-                !login.ready(service)
-                    || self
-                        .overlapping_login
-                        .as_ref()
-                        .is_some_and(|prior| Arc::ptr_eq(prior, login))
-            })
+            && fixed.as_ref().is_none_or(|login| !login.ready(service))
         {
             return false;
         }
@@ -140,22 +205,21 @@ impl CodexRateLimitReadings {
             self.live.send_modify(|_| {});
         }
         // A different service may have retired a locally unchanged slot.
-        let mut windows = frame.windows().peekable();
-        self.arrival += 1;
-        if windows.peek().is_none() {
-            return false;
+        self.arrival = arrival;
+        let mut supplied = false;
+        for (id, secondary, _) in frame.windows() {
+            self.pushed.insert((id.to_owned(), secondary), arrival);
+            supplied = true;
         }
-        self.supplied
-            .extend(windows.map(|(id, secondary, _)| (id.to_owned(), secondary)));
-        true
+        supplied
     }
 
     // Numbers a complete read as it is sent and keeps it out.
     fn send_read(&mut self) -> u64 {
-        self.reads_sent += 1;
+        let sent = next_quota_order();
         self.reads_out
-            .insert(self.reads_sent, CodexRateLimitObservation::default());
-        self.reads_sent
+            .insert(sent, CodexRateLimitObservation::default());
+        sent
     }
 
     // Takes read `sent`'s answer, `None` where Codex answered with an error: the read's set with
@@ -173,18 +237,14 @@ impl CodexRateLimitReadings {
         let mut observation = observe_codex_rate_limit_read(reply);
         observation.lay_pushes_over(&pushed);
         // Pending pushes older than the answer's request have been superseded.
-        self.supplied = pushed
-            .windows()
-            .map(|(id, secondary, _)| (id.to_owned(), secondary))
-            .filter(|slot| self.supplied.contains(slot))
-            .collect();
+        self.pushed.retain(|_, received| *received > sent);
         self.applied = Some(sent);
         self.replace(observation);
     }
 
     fn replace(&mut self, observation: CodexRateLimitObservation) {
         self.observation = observation;
-        self.arrival += 1;
+        self.arrival = next_quota_order();
     }
 
     /// Retain only the current payer's decision, while the connection still identifies the
@@ -209,9 +269,9 @@ impl CodexRateLimitReadings {
         self.observation = CodexRateLimitObservation::default();
         self.credential = None;
         self.applied = None;
-        self.supplied.clear();
+        self.pushed.clear();
         self.reads_out.clear();
-        self.arrival += 1;
+        self.arrival = next_quota_order();
     }
 
     // Drop every outstanding read on the old login. Its queued frames hold their own evidence.
@@ -233,7 +293,7 @@ impl CodexRateLimitReadings {
                 Some(slots) => self.observation.selected_windows(slots),
                 None => self.observation.clone(),
             },
-            arrival: self.arrival,
+            pushed: self.pushed.clone(),
         }
     }
 }
@@ -246,11 +306,7 @@ impl CodexService {
         self.dependencies.switching.admissions.signing_in(account);
         self.register_login();
         routing.rate_limits.clear();
-        routing.rate_limits.overlapping_login = if routing.running_turns.signing_in() {
-            self.catalog_credential()
-        } else {
-            None
-        };
+        routing.rate_limits.threads.change_payer();
     }
 
     /// Start one cadence for this service, or wake its existing reader.
@@ -343,14 +399,25 @@ impl CodexService {
         let mut routing = self.lock_routing();
         let readings = &mut routing.rate_limits;
         let payer = self.provider_account_id();
-        if payer.as_ref() != Some(account)
-            || ticket.is_some() && ticket != readings.applied
-            || ticket.is_none() && readings.supplied.is_empty()
-        {
+        if payer.as_ref() != Some(account) || ticket.is_some() && ticket != readings.applied {
             return None;
         }
-        let supplied = mem::take(&mut readings.supplied);
-        Some(readings.snapshot(payer, ticket.is_none().then_some(supplied)))
+        let supplied = if ticket.is_none() {
+            let slots: BTreeSet<_> = readings
+                .pushed
+                .iter()
+                .filter(|(_, order)| **order > readings.taken)
+                .map(|(slot, _)| slot.clone())
+                .collect();
+            if slots.is_empty() {
+                return None;
+            }
+            Some(slots)
+        } else {
+            None
+        };
+        readings.taken = readings.arrival;
+        Some(readings.snapshot(payer, supplied))
     }
 
     /// Numbers a complete `account/rateLimits/read` about to be sent and answers the hook it is
@@ -359,19 +426,12 @@ impl CodexService {
     /// after it was taken first; a push after the answer is merged over it. An answer that cannot
     /// be read changes nothing.
     pub(crate) fn rate_limit_read_hook(&self, workspace: Option<String>) -> (u64, CodexAnswerHook) {
-        let (sent, carried, after_overlap) = {
+        let (sent, carried) = {
             let mut routing = self.lock_routing();
             let carried = routing
                 .rate_limits
                 .select_login(self, CatalogCredential::fixed(self));
-            let after_overlap = !routing.running_turns.earlier_usage_pending()
-                && routing
-                    .rate_limits
-                    .overlapping_login
-                    .as_ref()
-                    .zip(routing.rate_limits.credential.as_ref())
-                    .is_some_and(|(prior, current)| Arc::ptr_eq(prior, current));
-            (routing.rate_limits.send_read(), carried, after_overlap)
+            (routing.rate_limits.send_read(), carried)
         };
         let routing = Arc::clone(&self.routing);
         (
@@ -383,24 +443,40 @@ impl CodexService {
                     crate::rate_limits::matches_workspace(value, workspace.as_deref())
                         && crate::rate_limits::matches_workspace(value, carried.as_deref())
                 });
-                let mut routing = lock(&routing);
-                let limits = &mut routing.rate_limits;
-                limits.answer_read(sent, reply);
-                if after_overlap
-                    && limits.applied == Some(sent)
-                    && limits.observation.windows().next().is_some()
-                {
-                    limits.overlapping_login = None;
-                }
+                lock(&routing).rate_limits.answer_read(sent, reply);
             }),
         )
     }
 
     /// Change payer and clear the old readings together, in order with received frames.
-    pub(crate) fn restart_rate_limits(&self, carry: impl FnOnce()) {
+    pub(crate) fn restart_rate_limits<T>(&self, carry: impl FnOnce() -> T) -> T {
         let mut routing = self.lock_routing();
-        routing.rate_limits.restart();
-        carry();
+        let previous = self.quota_login(self.catalog_credential());
+        let result = carry();
+        let current = self.quota_login(self.catalog_credential());
+        if !previous
+            .zip(current)
+            .is_some_and(|((old, before), (new, after))| Arc::ptr_eq(&old, &new) && before == after)
+        {
+            routing.rate_limits.threads.change_payer();
+            routing.rate_limits.restart();
+        }
+        result
+    }
+
+    // Fixed pushes and login changes use launch authority. An authenticated read
+    // instead supplies its request's registration.
+    fn quota_login(
+        &self,
+        fixed: Option<Arc<CatalogCredential>>,
+    ) -> Option<(Arc<CatalogCredential>, Option<String>)> {
+        if self.uses_handed_login() {
+            self.dependencies
+                .switching
+                .quota_login(&self.provider_account_id()?)
+        } else {
+            Some((fixed?, None))
+        }
     }
 
     /// Replaces the readings with `observation`, as a complete read's answer does.

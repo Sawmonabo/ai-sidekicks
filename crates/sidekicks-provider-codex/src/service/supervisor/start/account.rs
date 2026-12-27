@@ -175,8 +175,11 @@ pub(super) async fn start_relayed_service(
     let ready = async {
         // A retained conversation may still have an answer in flight. A new
         // credential invalidates it even if it identifies the same account.
-        if retained && needs_hand {
-            require_idle_login(&started.connection, deadline).await?;
+        if retained {
+            service.lock_routing().rate_limits.threads.retained();
+            if needs_hand {
+                require_idle_login(service, &started.connection, deadline).await?;
+            }
         }
         let connection = &started.connection;
         connection
@@ -207,10 +210,18 @@ pub(super) async fn start_relayed_service(
 
 // A failed or ambiguous reading cannot authorize a login on a retained service.
 async fn require_idle_login(
+    service: &CodexService,
     connection: &CodexAppServerConnection,
     deadline: tokio::time::Instant,
 ) -> Result<(), CodexError> {
-    for id in read_codex_loaded_threads(connection).await? {
+    let revision = service.lock_routing().rate_limits.threads.revision();
+    let loaded = read_codex_loaded_threads(connection, None).await?;
+    service
+        .lock_routing()
+        .rate_limits
+        .threads
+        .listed(revision, &loaded);
+    for id in loaded {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let reading = request_thread_reading(connection, &id, remaining).await?;
         if !reading.is_some_and(|thread| {

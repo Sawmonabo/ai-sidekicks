@@ -199,7 +199,9 @@ impl Renewal {
                     let owner = &service.dependencies().switching;
                     owner.windows.revision() == revision
                         && owner.serves_connection(&service, &connection)
-                        && owner.renew_carried_token(&account, &workspace, renewed, credential)
+                        && service.restart_rate_limits(|| {
+                            owner.renew_carried_token(&account, &workspace, renewed, credential)
+                        })
                 })),
             )
             .await;

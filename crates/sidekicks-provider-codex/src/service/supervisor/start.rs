@@ -72,10 +72,10 @@ mod unreadable_record;
 pub(crate) const CODEX_SERVICE_WORKING_FOLDER: &str = "codex-service";
 
 /// The most conversations one `thread/loaded/list` page answers.
-const LOADED_THREADS_PAGE_LIMIT: u32 = 100;
+pub(super) const LOADED_THREADS_PAGE_LIMIT: u32 = 100;
 
 /// The most pages one loaded-conversations read follows.
-const LOADED_THREADS_PAGE_BOUND: usize = 20;
+pub(super) const LOADED_THREADS_PAGE_BOUND: usize = 20;
 
 /// A service process the daemon started or re-pinned.
 pub(crate) enum CodexServiceProcess {
@@ -506,7 +506,12 @@ pub(super) async fn join_former_service(
 /// page named, or a cursor past the bound.
 pub(crate) async fn read_codex_loaded_threads(
     connection: &CodexAppServerConnection,
+    service: Option<&CodexService>,
 ) -> Result<Vec<String>, CodexError> {
+    let listing = service.map(|service| {
+        let revision = service.lock_routing().rate_limits.threads.revision();
+        (service, revision)
+    });
     let mut thread_ids = Vec::new();
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
@@ -537,6 +542,12 @@ pub(crate) async fn read_codex_loaded_threads(
         thread_ids.extend(page.data);
         cursor = cursors.next(THREAD_LOADED_LIST_METHOD, page.next_cursor)?;
         if cursor.is_none() {
+            if let Some((service, revision)) = listing {
+                let mut routing = service.lock_routing();
+                if service.has_primary(connection) {
+                    routing.rate_limits.threads.listed(revision, &thread_ids);
+                }
+            }
             return Ok(thread_ids);
         }
     }
@@ -555,8 +566,9 @@ pub(crate) async fn read_codex_loaded_threads(
 pub(crate) async fn is_thread_unloaded(
     connection: &CodexAppServerConnection,
     thread_id: &str,
+    service: Option<&CodexService>,
 ) -> bool {
-    match read_codex_loaded_threads(connection).await {
+    match read_codex_loaded_threads(connection, service).await {
         Ok(loaded) => !loaded.iter().any(|loaded| loaded == thread_id),
         Err(error) => {
             CodexTransportDiagnostic::ConversationUnloadUnconfirmed {
