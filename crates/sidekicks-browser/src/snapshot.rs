@@ -280,6 +280,18 @@ impl Snapshots {
         Ok(())
     }
 
+    /// Frames in the same process share one debugger and its network policy.
+    pub(crate) fn sessions(&self, root: &str) -> std::collections::BTreeSet<String> {
+        let mut sessions = std::collections::BTreeSet::from([root.to_owned()]);
+        sessions.extend(
+            lock(&self.frames)
+                .frames
+                .values()
+                .map(|frame| frame.session.clone()),
+        );
+        sessions
+    }
+
     /// Each context belongs to its frame and its own flattened session.
     pub(crate) fn worlds(&self) -> Vec<crate::screencast::menu::World> {
         lock(&self.frames)

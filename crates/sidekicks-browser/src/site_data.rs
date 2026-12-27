@@ -592,7 +592,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 .call(None, "Target.createTarget", json!({"url":"about:blank"}))
                 .await?;
             let target = field(&target, "targetId")?.to_owned();
-            let mut page = match connection.attach(target.clone()).await {
+            let mut page = match connection.attach(target.clone(), None).await {
                 Ok(page) => page,
                 Err(error) => {
                     connection

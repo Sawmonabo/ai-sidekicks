@@ -1,6 +1,6 @@
 //! A session's routes and network emulation apply to its own current and future tabs.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
@@ -8,14 +8,22 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sidekicks_std::mutex_lock::lock;
 
-use crate::cdp::{Commands, Page, Result, field};
+use crate::cdp::{Connection, Result, field};
 use crate::host::LivePages;
 
 /// Network emulation and routes last requested by the agent for one session.
 #[derive(Default)]
 pub(crate) struct Settings {
     routes: Mutex<Vec<Route>>,
-    offline: AtomicBool,
+    // Serialize new frame setup with changes, without blocking paused requests.
+    applied: tokio::sync::Mutex<Applied>,
+}
+
+#[derive(Default)]
+struct Applied {
+    offline: bool,
+    // An interrupted update requires a full protocol refresh on the next change.
+    dirty: bool,
 }
 
 struct Route {
@@ -24,7 +32,8 @@ struct Route {
     status: Option<u64>,
     body: Option<String>,
     remove: Vec<String>,
-    headers: Vec<(String, String)>,
+    headers: BTreeMap<String, String>,
+    content_type: Option<String>,
 }
 
 impl Route {
@@ -45,19 +54,18 @@ impl Route {
                 .replace("\\*", "[^/]*")
                 .replace('\u{1}', ".*")
         ))?;
-        let mut headers = Vec::new();
+        let mut headers = BTreeMap::new();
         for header in args["headers"].as_array().into_iter().flatten() {
             let (name, value) = header
                 .as_str()
                 .and_then(|line| line.split_once(':'))
+                .filter(|(name, _)| !name.trim().is_empty())
                 .ok_or("Expected Name: Value.")?;
-            headers.push((name.trim().to_owned(), value.trim().to_owned()));
-        }
-        if let Some(content_type) = args["contentType"].as_str() {
-            headers.push(("Content-Type".to_owned(), content_type.to_owned()));
+            headers.insert(name.trim().to_owned(), value.trim().to_owned());
         }
         let remove = args["removeHeaders"]
             .as_str()
+            .filter(|names| !names.is_empty())
             .into_iter()
             .flat_map(|names| names.split(','))
             .map(|name| name.trim().to_owned())
@@ -66,22 +74,60 @@ impl Route {
             pattern,
             matcher,
             headers,
+            content_type: args["contentType"].as_str().map(ToOwned::to_owned),
             remove,
             status: args["status"].as_u64(),
             body: args["body"].as_str().map(ToOwned::to_owned),
         })
     }
+    fn description(&self, index: usize) -> Result<String> {
+        let mut details = Vec::new();
+        if let Some(status) = self.status {
+            details.push(format!("status={status}"));
+        }
+        if let Some(body) = &self.body {
+            let mut chars = body.chars();
+            let preview: String = chars.by_ref().take(50).collect();
+            let more = if chars.next().is_some() { "..." } else { "" };
+            details.push(format!("body={preview}{more}"));
+        }
+        if let Some(value) = &self.content_type
+            && !value.is_empty()
+        {
+            details.push(format!("contentType={value}"));
+        }
+        if !self.headers.is_empty() {
+            details.push(format!(
+                "addHeaders={}",
+                serde_json::to_string(&self.headers)?
+            ));
+        }
+        if !self.remove.is_empty() {
+            details.push(format!("removeHeaders={}", self.remove.join(",")));
+        }
+        let mut line = format!("{}. {}", index + 1, self.pattern);
+        if !details.is_empty() {
+            line.push_str(&format!(" ({})", details.join(", ")));
+        }
+        Ok(line)
+    }
 }
 
 impl Settings {
-    pub(super) async fn initialize(&self, page: &Page) -> Result<()> {
-        let has_rules = !lock(&self.routes).is_empty();
-        if has_rules {
-            intercept(page, true).await?;
+    pub(super) async fn initialize(&self, connection: &Connection, session: &str) -> Result<()> {
+        let mut applied = self.applied.lock().await;
+        let dirty = std::mem::replace(&mut applied.dirty, true);
+        connection
+            .call(Some(session), "Network.enable", json!({}))
+            .await?;
+        let intercept = !lock(&self.routes).is_empty();
+        Changes {
+            offline: applied.offline.then_some(true),
+            intercept: intercept.then_some(true),
         }
-        if self.offline.load(Ordering::Acquire) {
-            connect(&page.commands(None), true).await?;
-        }
+        .apply(connection, session, &mut None)
+        .await?;
+        applied.dirty = dirty;
         Ok(())
     }
 
@@ -92,78 +138,124 @@ impl Settings {
         args: &Value,
         admission: &super::Admission<'_>,
     ) -> Result<String> {
-        if name == "browser_network_state_set" {
-            let offline = args["state"] == "offline";
-            // The first admitted command owns applying the same setting to
-            // every page. Without a live tab, the setting itself is the effect.
-            let mut pending = Some(admission);
-            for view in live.values() {
-                connect(&view.page.commands(pending.take()), offline).await?;
-            }
-            if let Some(admission) = pending {
-                admission.check()?;
-            }
-            self.offline.store(offline, Ordering::Release);
-            return Ok(format!("Network state set to {}", field(args, "state")?));
-        }
+        let mut applied = admission.wait(self.applied.lock()).await?;
+        admission.check()?;
         let new_route = (name == "browser_route")
             .then(|| Route::parse(args))
             .transpose()?;
-        let (before, after) = {
-            let mut routes = lock(&self.routes);
-            admission.check()?;
-            let before = !routes.is_empty();
-            match new_route {
-                Some(route) => routes.push(route),
-                None if name == "browser_unroute" => routes.retain(|route| {
-                    args["pattern"]
-                        .as_str()
-                        .is_some_and(|pattern| route.pattern != pattern)
-                }),
+        let pattern = args["pattern"]
+            .as_str()
+            .filter(|pattern| !pattern.is_empty());
+        let keep = |route: &Route| pattern.is_some_and(|pattern| route.pattern != pattern);
+        let (before, after, offline, reply) = {
+            let routes = lock(&self.routes);
+            let count = routes.len();
+            match name {
+                "browser_network_state_set" => {
+                    let state = field(args, "state")?;
+                    (
+                        count,
+                        count,
+                        state == "offline",
+                        format!("Network state set to {state}"),
+                    )
+                }
+                "browser_route" => (
+                    count,
+                    count + 1,
+                    applied.offline,
+                    format!("Route added for pattern: {}", field(args, "pattern")?),
+                ),
+                "browser_unroute" => {
+                    let left = routes.iter().filter(|route| keep(route)).count();
+                    let removed = count - left;
+                    let text = match pattern {
+                        Some(pattern) => {
+                            format!("Removed {removed} route(s) for pattern: {pattern}")
+                        }
+                        None => format!("Removed all {removed} route(s)"),
+                    };
+                    (count, left, applied.offline, text)
+                }
+                _ if routes.is_empty() => return Ok("No active routes".to_owned()),
                 _ => {
                     return Ok(routes
                         .iter()
-                        .map(|route| route.pattern.clone())
-                        .collect::<Vec<_>>()
+                        .enumerate()
+                        .map(|(i, route)| route.description(i))
+                        .collect::<Result<Vec<_>>>()?
                         .join("\n"));
                 }
             }
-            (before, !routes.is_empty())
         };
-        if before != after {
+        let changes = Changes {
+            offline: (applied.dirty || offline != applied.offline).then_some(offline),
+            intercept: (applied.dirty || (before == 0) != (after == 0)).then_some(after != 0),
+        };
+        if changes.offline.is_some() || changes.intercept.is_some() {
+            applied.dirty = true;
+            let mut pending = Some(admission);
             for view in live.values() {
-                intercept(&view.page, after).await?;
+                let page = &view.page;
+                for session in page.snapshots().sessions(&page.session) {
+                    changes
+                        .apply(&page.connection, &session, &mut pending)
+                        .await?;
+                }
+            }
+            applied.dirty = false;
+        }
+        // No observer sees the new rules until every current target accepted them.
+        if let Some(route) = new_route {
+            lock(&self.routes).push(route);
+        } else if name == "browser_unroute" {
+            lock(&self.routes).retain(keep);
+        }
+        applied.offline = offline;
+        Ok(reply)
+    }
+}
+
+struct Changes {
+    offline: Option<bool>,
+    intercept: Option<bool>,
+}
+
+impl Changes {
+    async fn apply(
+        &self,
+        connection: &Connection,
+        session: &str,
+        pending: &mut Option<&super::Admission<'_>>,
+    ) -> Result<()> {
+        // The first accepted command owns the whole change across live targets.
+        let mut send = async |method: &str, params: Value| {
+            connection
+                .call_checked(Some(session), method, params, pending.take(), || Ok(()))
+                .await
+        };
+        if let Some(enabled) = self.intercept {
+            send("Network.setCacheDisabled", json!({"cacheDisabled":enabled})).await?;
+            if enabled {
+                send(
+                    "Fetch.enable",
+                    json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]}),
+                )
+                .await?;
+            } else {
+                send("Fetch.disable", json!({})).await?;
             }
         }
-        Ok("Routes updated.".to_owned())
-    }
-}
-
-async fn connect(page: &Commands<'_>, offline: bool) -> Result<()> {
-    page.send(
-        "Network.emulateNetworkConditions",
-        json!({"offline":offline,
-        "latency":0,"downloadThroughput":-1,"uploadThroughput":-1}),
-    )
-    .await?;
-    Ok(())
-}
-
-async fn intercept(page: &Page, enabled: bool) -> Result<()> {
-    if enabled {
-        page.send("Network.setCacheDisabled", json!({"cacheDisabled":true}))
+        if let Some(offline) = self.offline {
+            send(
+                "Network.emulateNetworkConditions",
+                json!({"offline":offline,
+                "latency":0,"downloadThroughput":-1,"uploadThroughput":-1}),
+            )
             .await?;
-        page.send(
-            "Fetch.enable",
-            json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]}),
-        )
-        .await?;
-    } else {
-        page.send("Fetch.disable", json!({})).await?;
-        page.send("Network.setCacheDisabled", json!({"cacheDisabled":false}))
-            .await?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) fn answer(
@@ -189,36 +281,44 @@ pub(super) fn answer(
     else {
         return Ok(("Fetch.continueRequest", json!({"requestId":request})));
     };
-    let mut headers: Vec<_> = rule
-        .headers
-        .iter()
-        .map(|(name, value)| json!({"name":name,"value":value}))
-        .collect();
-    if rule.status.is_some() || rule.body.is_some() || rule.remove.is_empty() && headers.is_empty()
-    {
+    if rule.status.is_some() || rule.body.is_some() {
+        let body = rule.body.as_deref().unwrap_or_default();
+        let mut headers = Vec::new();
+        if let Some(value) = &rule.content_type
+            && !value.is_empty()
+        {
+            headers.push(json!({"name":"content-type","value":value}));
+        }
+        if !body.is_empty() {
+            headers.push(json!({"name":"content-length","value":body.len().to_string()}));
+        }
         return Ok((
             "Fetch.fulfillRequest",
             json!({"requestId":request,"responseCode":rule.status.unwrap_or(200),
-            "body":BASE64_STANDARD.encode(rule.body.as_deref().unwrap_or_default()),"responseHeaders":headers}),
+            "body":BASE64_STANDARD.encode(body),"responseHeaders":headers}),
         ));
     }
+    let mut headers = BTreeMap::new();
     for (name, value) in params["request"]["headers"]
         .as_object()
         .into_iter()
         .flatten()
     {
-        if !rule
-            .remove
-            .iter()
-            .any(|item| item.eq_ignore_ascii_case(name))
-            && !rule
-                .headers
-                .iter()
-                .any(|(item, _)| item.eq_ignore_ascii_case(name))
-        {
-            headers.push(json!({"name":name,"value":value}));
-        }
+        headers.insert(
+            name.to_ascii_lowercase(),
+            value.as_str().ok_or("Invalid request header.")?,
+        );
     }
+    for (name, value) in &rule.headers {
+        headers.insert(name.to_ascii_lowercase(), value);
+    }
+    for name in &rule.remove {
+        headers.remove(&name.to_ascii_lowercase());
+    }
+    let headers: Vec<_> = headers
+        .into_iter()
+        .map(|(name, value)| json!({"name":name,"value":value}))
+        .collect();
     Ok((
         "Fetch.continueRequest",
         json!({"requestId":request,"headers":headers}),

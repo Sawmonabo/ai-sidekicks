@@ -36,7 +36,7 @@ impl Inspector {
             .call(None, "Target.createTarget", json!({"url":"about:blank"}))
             .await?;
         let target = field(&reply, "targetId")?.to_owned();
-        let page = connection.attach(target.clone()).await?;
+        let page = connection.attach(target.clone(), None).await?;
         let connection = Arc::clone(connection);
         let inspector = Self {
             page,
@@ -64,7 +64,11 @@ impl Inspector {
             page_id: PreviewPageId::new(format!("storage-{}", mint_uuid_v7()))
                 .expect("a storage page"),
         };
-        let (page, _) = browser.inner.relay.open(owner, &request, None).await?;
+        let (page, _) = browser
+            .inner
+            .relay
+            .open(owner, &request, None, None)
+            .await?;
         let browser = browser.clone();
         let inspector = Self {
             page,

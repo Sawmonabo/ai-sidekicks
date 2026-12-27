@@ -163,6 +163,7 @@ impl<L: PageLink + 'static> Relay<L> {
         owner: u64,
         request: &PreviewPageRequest,
         admission: Option<&Admission<'_>>,
+        observers: Option<crate::tools::events::Observers>,
     ) -> Result<(Page, bool)> {
         let id = request.page_id.clone();
         let existing = lock(&self.views)
@@ -191,7 +192,7 @@ impl<L: PageLink + 'static> Relay<L> {
             }
             target
         };
-        Ok((self.attach(owner, &id, target).await?, rejoined))
+        Ok((self.attach(owner, &id, target, observers).await?, rejoined))
     }
 
     /// A streamed sign-in is registered by main before it answers the open request.
@@ -201,7 +202,7 @@ impl<L: PageLink + 'static> Relay<L> {
             .filter(|view| view.owner == owner)
             .map(|view| view.target.clone())
             .ok_or(PageLinkError::ConnectionClosed)?;
-        self.attach(owner, page, target).await
+        self.attach(owner, page, target, None).await
     }
 
     async fn attach(
@@ -209,6 +210,7 @@ impl<L: PageLink + 'static> Relay<L> {
         owner: u64,
         page: &PreviewPageId,
         target: PreviewDebuggerTargetId,
+        observers: Option<crate::tools::events::Observers>,
     ) -> Result<Page> {
         let id = page.clone();
         let link = Arc::clone(&self.link);
@@ -245,7 +247,9 @@ impl<L: PageLink + 'static> Relay<L> {
                 .ok_or(PageLinkError::ConnectionClosed)?;
             view.connection = Arc::downgrade(&connection);
         }
-        let attached = connection.attach(target.as_str().to_owned()).await?;
+        let attached = connection
+            .attach(target.as_str().to_owned(), observers)
+            .await?;
         let mut views = lock(&self.views);
         let view = views
             .get_mut(page)

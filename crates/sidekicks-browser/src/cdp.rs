@@ -256,10 +256,11 @@ impl Routing {
                         )
                         .await
                     } else {
-                        signals
+                        let prepared = signals
                             .snapshots
                             .prepare_session(&connection, &child, None, &signals.input)
-                            .await
+                            .await;
+                        prepared.and(signals.events.initialize(&connection, &child).await)
                     };
                     // A failed or racing setup must never strand a frame at startup.
                     let resumed = connection
@@ -591,7 +592,11 @@ impl Connection {
     }
 
     /// Attaches only to the target the host created for this page.
-    pub(crate) async fn attach(self: &Arc<Self>, target: String) -> Result<Page> {
+    pub(crate) async fn attach(
+        self: &Arc<Self>,
+        target: String,
+        observers: Option<crate::tools::events::Observers>,
+    ) -> Result<Page> {
         let answer = self
             .call(
                 None,
@@ -604,7 +609,11 @@ impl Connection {
             connection: Arc::downgrade(self),
             input: Arc::default(),
             snapshots: crate::snapshot::Snapshots::default(),
-            events: Arc::new(crate::tools::events::Events::new(self, session.clone())),
+            events: Arc::new(crate::tools::events::Events::new(
+                self,
+                session.clone(),
+                observers,
+            )),
             loads: watch::channel(VecDeque::new()).0,
             changed: watch::channel(0).0,
         });

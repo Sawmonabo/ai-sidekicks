@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use rmcp::model::Tool;
 use serde_json::{Value, json};
@@ -96,10 +96,14 @@ impl Document {
     }
 }
 
-struct Observers {
-    host: CancellationToken,
-    settings: Arc<Settings>,
-    changed: Box<dyn Fn() + Send + Sync>,
+/// Session observers are absent on isolated storage and sign-in targets.
+pub(crate) struct Observers {
+    /// Ends when the page host changes.
+    pub(super) host: CancellationToken,
+    /// Network policy shared across this session's targets.
+    pub(super) settings: Arc<Settings>,
+    /// Notifies tools/list readers.
+    pub(super) changed: Box<dyn Fn() + Send + Sync>,
 }
 
 /// One registration or modal opening, including its owning debugger session.
@@ -248,7 +252,7 @@ pub(crate) struct Events {
     connection: Weak<Connection>,
     closed: CancellationToken,
     session: String,
-    observers: OnceLock<Observers>,
+    observers: Option<Observers>,
     paused: Arc<Semaphore>,
     tools: Mutex<BTreeMap<String, Vec<watch::Sender<Registration>>>>,
     document: watch::Sender<MainFrame>,
@@ -283,13 +287,17 @@ struct Image {
 
 impl Events {
     /// A weak connection keeps an ended target from holding its browser open.
-    pub(crate) fn new(connection: &Arc<Connection>, session: String) -> Self {
+    pub(crate) fn new(
+        connection: &Arc<Connection>,
+        session: String,
+        observers: Option<Observers>,
+    ) -> Self {
         Self {
             cast: Arc::new(crate::screencast::Cast::new(connection, session.clone())),
             connection: Arc::downgrade(connection),
             closed: connection.lifetime(),
             session,
-            observers: OnceLock::new(),
+            observers,
             paused: Arc::new(Semaphore::new(128)),
             tools: Mutex::default(),
             document: watch::channel(MainFrame {
@@ -309,18 +317,21 @@ impl Events {
         }
     }
 
-    /// Associates network rules and the tool-list signal with the owning session.
-    pub(super) fn bind(
-        &self,
-        host: CancellationToken,
-        settings: Arc<Settings>,
-        changed: Box<dyn Fn() + Send + Sync>,
-    ) {
-        self.observers.get_or_init(|| Observers {
-            host,
-            settings,
-            changed,
-        });
+    /// Configure each flattened debugger before releasing its scripts.
+    pub(crate) async fn initialize(&self, connection: &Connection, session: &str) -> Result<()> {
+        if let Some(observers) = &self.observers {
+            if let Err(error) = connection
+                .call(Some(session), "WebMCP.enable", json!({}))
+                .await
+            {
+                tracing::debug!(
+                    error = error.as_ref(),
+                    "This Chromium does not report page tools"
+                );
+            }
+            observers.settings.initialize(connection, session).await?;
+        }
+        Ok(())
     }
 
     /// Seed a rejoined or new debugger from the frame tree. Refuse a missing frame ID.
@@ -341,7 +352,7 @@ impl Events {
         !self.closed.is_cancelled()
             && self
                 .observers
-                .get()
+                .as_ref()
                 .is_some_and(|bound| !bound.host.is_cancelled())
     }
 
@@ -368,7 +379,7 @@ impl Events {
     }
 
     fn tools_changed(&self) {
-        if let Some(session) = self.observers.get() {
+        if let Some(session) = self.observers.as_ref() {
             (session.changed)();
         }
     }
@@ -616,10 +627,10 @@ impl Events {
             }
             "Fetch.requestPaused" => {
                 let connection = self.connection.upgrade().ok_or("The page closed.")?;
-                let settings = self.observers.get().map(|observers| &observers.settings);
+                let settings = self.observers.as_ref().map(|observers| &observers.settings);
                 let (method, parameters) = super::network::answer(settings, &params)?;
                 let permit = Arc::clone(&self.paused).try_acquire_owned()?;
-                let session = self.session.clone();
+                let session = session.to_owned();
                 tokio::spawn(async move {
                     let _permit = permit;
                     if let Err(error) = connection.call(Some(&session), method, parameters).await {

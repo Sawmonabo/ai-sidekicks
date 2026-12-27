@@ -99,9 +99,13 @@ impl<L: PageLink + 'static> Browser<L> {
                 .await?,
             )
         };
+        let observers = self.tool_events(session, lifetime);
         let (page, rejoined) = if let Some(owner) = owner {
             self.desktop(owner).await?;
-            self.inner.relay.open(owner, &request, admission).await?
+            self.inner
+                .relay
+                .open(owner, &request, admission, Some(observers))
+                .await?
         } else {
             let connection = background.expect("a background browser");
             let reply = connection
@@ -114,7 +118,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 )
                 .await?;
             let target = field(&reply, "targetId")?.to_owned();
-            let mut page = connection.attach(target).await?;
+            let mut page = connection.attach(target, Some(observers)).await?;
             page.headless = Some(super::viewport::Headless::default());
             (page, false)
         };
@@ -136,7 +140,9 @@ impl<L: PageLink + 'static> Browser<L> {
             page.commands(admission)
                 .prepare_display(tab.zoom_factor)
                 .await?;
-            self.tool_events(session, page, lifetime).await?;
+            page.events()
+                .initialize(&page.connection, &page.session)
+                .await?;
             if let Some(destination) = restoring.as_ref()
                 && (!rejoined || destination.url.as_str() != tab.address.as_str())
             {

@@ -451,35 +451,25 @@ impl<L: PageLink + 'static> Browser<L> {
         self.inner.tools.changed.get_or_init(|| signal);
     }
 
-    /// Attaches this page’s current session routes and dynamic-tool signal.
-    pub(crate) async fn tool_events(
+    /// Bind page and child targets to this session before Chromium can attach a frame.
+    pub(crate) fn tool_events(
         &self,
         session: &Arc<Session>,
-        page: &Page,
         host: CancellationToken,
-    ) -> Result<()> {
+    ) -> events::Observers {
         let weak = Arc::downgrade(&self.inner);
         let id = session.id;
-        page.events().bind(
+        events::Observers {
             host,
-            Arc::clone(&session.network),
-            Box::new(move || {
+            settings: Arc::clone(&session.network),
+            changed: Box::new(move || {
                 if let Some(runtime) = weak.upgrade()
                     && let Some(changed) = runtime.tools.changed.get()
                 {
                     changed(id);
                 }
             }),
-        );
-        session.network.initialize(page).await?;
-        page.send("Network.enable", json!({})).await?;
-        if let Err(error) = page.send("WebMCP.enable", json!({})).await {
-            tracing::debug!(
-                error = error.as_ref(),
-                "This Chromium does not report page tools"
-            );
         }
-        Ok(())
     }
 
     /// A change of active page changes which page tools an agent may call.
