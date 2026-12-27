@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::io::{self, Cursor};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use serde_json::json;
@@ -22,14 +23,18 @@ use sidekicks_workflow::engine::ports::artifacts::{ArtifactSource, ArtifactStrea
 use tempfile::TempPath;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, ReadBuf};
+use tokio_util::sync::CancellationToken;
 
 use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
 use crate::manifest_write::{check_artifact_owner, published_manifest_write};
 use crate::payload_store::{ContentHash, changed_payload};
-use crate::publish::{ArtifactPublishService, DaemonPayload, open_spool, produced_media_type};
+use crate::publish::{
+    ArtifactPublishService, DaemonPayload, open_spool, produced_media_type, remove_spool,
+};
 use crate::read::read_step_attachment;
+use crate::refusals::ArtifactError;
 use crate::validation::{FILE_NAME_MEMBER, keep_leading_bytes, normalize_file_name};
 
 struct CheckedPayload {
@@ -151,32 +156,58 @@ impl ArtifactPublishService {
             })?,
         };
         let manifest = self.daemon_manifest(payload, &hash, size);
-        self.pipeline
-            .store(
-                spool.as_ref().map(|path| path.to_path_buf()),
-                manifest,
-                |manifest| {
-                    let mut publication = published_manifest_write(manifest);
-                    if is_tab {
-                        // A deletion may have committed while the tab was being spooled.
-                        publication.statements.push(WriteStatement {
-                            sql: Cow::Borrowed(
-                                "SELECT 1 FROM workflow_runs WHERE id = ?1 AND session_id = ?2",
-                            ),
-                            bindings: StatementBindings::Positional(vec![
-                                step.workflow_run_id.to_string().into(),
-                                session_id.to_string().into(),
-                            ]),
-                            expected_row_count: Some(1),
-                        });
-                    }
-                    publication.append(&self.appender, None)
-                },
-            )
-            .await?;
-        if let Some(mut path) = spool {
-            path.disable_cleanup(true);
-        }
+        // A step timeout drops its HTTP response, including this future. Until enqueue
+        // that withdraws publication. Once queued, keep the spool and the original and
+        // preview content keys until the writer commits or rolls back.
+        let cancel = CancellationToken::new();
+        let _withdraw = cancel.clone().drop_guard();
+        let run_id = step.workflow_run_id;
+        let appender = Arc::clone(&self.appender);
+        let pipeline = Arc::clone(&self.pipeline);
+        tokio::spawn(async move {
+            let result = pipeline
+                .store(
+                    spool.as_ref().map(|path| path.to_path_buf()),
+                    manifest,
+                    |manifest| {
+                        let mut publication = published_manifest_write(manifest);
+                        if is_tab {
+                            // A deletion may have committed while the tab was being spooled.
+                            publication.statements.push(WriteStatement {
+                                sql: Cow::Borrowed(
+                                    "SELECT 1 FROM workflow_runs WHERE id = ?1 AND session_id = ?2",
+                                ),
+                                bindings: StatementBindings::Positional(vec![
+                                    run_id.to_string().into(),
+                                    session_id.to_string().into(),
+                                ]),
+                                expected_row_count: Some(1),
+                            });
+                        }
+                        publication.append(&appender, Some(cancel.clone().into()))
+                    },
+                )
+                .await;
+            let result = if let Some(mut path) = spool {
+                path.disable_cleanup(true);
+                match result {
+                    Err(failure) => Err(remove_spool(path.to_path_buf(), failure).await),
+                    success => success,
+                }
+            } else {
+                result
+            };
+            if cancel.is_cancelled()
+                && let Err(error @ ArtifactError::WithCleanup(_)) = &result
+            {
+                tracing::warn!(
+                    error = error as &(dyn std::error::Error + 'static),
+                    "failed to clean up a canceled workflow attachment"
+                );
+            }
+            result
+        })
+        .await??;
         Ok(WorkflowBinaryRef {
             artifact_id,
             file_name,
