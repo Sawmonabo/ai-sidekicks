@@ -266,14 +266,13 @@ fn row_payload(
         }
         return Ok(payload);
     }
-    if event.event_type.as_str() == SessionEventType::SessionToolUpdated.as_str() {
-        super::incoming::restore(
-            reader,
-            event.session_id.text().as_str(),
-            i64::from(event.sequence),
-            &mut payload,
-        )?;
-    }
+    super::incoming::restore(
+        reader,
+        &event.event_type,
+        &event.session_id,
+        i64::from(event.sequence),
+        &mut payload,
+    )?;
     Ok(payload)
 }
 

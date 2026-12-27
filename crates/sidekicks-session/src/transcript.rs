@@ -5,7 +5,7 @@ pub mod block_cut;
 pub(crate) mod body;
 pub(crate) mod child_run;
 pub(crate) mod escape_sequences;
-pub(crate) mod incoming;
+pub mod incoming;
 pub(crate) mod patch_list;
 pub(crate) mod projector;
 pub(crate) mod reasoning;

@@ -34,6 +34,7 @@ use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, Registratio
 use sidekicks_ipc::stream::feed::{ChangeRecord, DistanceRead, Feed, RecordPage, RecordPageRead};
 use sidekicks_ipc::stream::frame_batcher::{ChangeFeed, FrameRead};
 use sidekicks_session::transcript::block_cut::{BlockParse, MARKDOWN_PARSE};
+use sidekicks_session::transcript::incoming;
 use sidekicks_session::transcript::stream_state::{
     StreamedPiece, TranscriptStreamState, load_piece_texts, read_streamed_pieces,
 };
@@ -182,7 +183,7 @@ impl SessionEventRecord {
                 after_position,
                 max,
                 None,
-                move |connection, read_damaged_from_sequence, page| {
+                move |connection, read_damaged_from_sequence, mut page| {
                     let session_id = match page.events.first() {
                         Some(event) => event.session_id,
                         None => {
@@ -237,7 +238,12 @@ impl SessionEventRecord {
                         .collect();
                     // Cut before any fold moves, so an event left for the next read is
                     // folded once.
-                    let kept = count_changes_fitting_one_frame(&page.events, &contents, &stored);
+                    let kept = count_changes_fitting_one_frame(
+                        connection,
+                        &mut page.events,
+                        &contents,
+                        &stored,
+                    )?;
                     let is_cut_short = page.events.len() == max || kept < page.events.len();
                     let read_through =
                         encode_event_cursor(i64::from(page.events[kept - 1].sequence))
@@ -458,27 +464,41 @@ const CHANGE_BESIDE_BODIES_MAX_BYTES: usize = 1024;
 // How many leading events go out in one frame: as many as fit the page budget with their pieces'
 // bodies and the most bytes their block starts can take, never fewer than one.
 fn count_changes_fitting_one_frame(
-    events: &[EventEnvelope],
+    reader: &rusqlite::Connection,
+    events: &mut [EventEnvelope],
     contents: &[Option<TranscriptRowContent>],
     stored: &HashMap<i64, StreamedPiece>,
-) -> usize {
-    let changes: Vec<(&EventEnvelope, &Option<TranscriptRowContent>)> =
-        events.iter().zip(contents).collect();
-    count_entries_fitting_one_frame(
-        &changes,
-        changes.len(),
-        PAGE_MAX_BYTES,
-        |(event, content)| {
-            let starts_bytes = stored
-                .get(&i64::from(event.sequence))
-                .map_or(0, StreamedPiece::block_starts_bytes_max);
-            Ok(json_utf8_byte_length(event)?
-                + json_utf8_byte_length(content)?
-                + starts_bytes
-                + CHANGE_BESIDE_BODIES_MAX_BYTES)
-        },
+) -> rusqlite::Result<usize> {
+    let mut sizes = Vec::with_capacity(events.len());
+    let mut measured = 0;
+    for (event, content) in events.iter_mut().zip(contents) {
+        let sequence = i64::from(event.sequence);
+        incoming::restore(
+            reader,
+            &event.event_type,
+            &event.session_id,
+            sequence,
+            &mut event.payload,
+        )?;
+        let starts_bytes = stored
+            .get(&sequence)
+            .map_or(0, StreamedPiece::block_starts_bytes_max);
+        let bytes = json_utf8_byte_length(event).expect("an event serializes")
+            + json_utf8_byte_length(content).expect("a body serializes")
+            + starts_bytes
+            + CHANGE_BESIDE_BODIES_MAX_BYTES;
+        sizes.push(bytes);
+        // Stop fetching queued bodies once even the entries alone fill the frame.
+        // The shared page count below includes the array delimiters as well.
+        measured += bytes;
+        if measured >= PAGE_MAX_BYTES {
+            break;
+        }
+    }
+    Ok(
+        count_entries_fitting_one_frame(&sizes, sizes.len(), PAGE_MAX_BYTES, |bytes| Ok(*bytes))
+            .expect("the change sizes are already known"),
     )
-    .expect("an event and its body serialize")
 }
 
 #[cfg(test)]

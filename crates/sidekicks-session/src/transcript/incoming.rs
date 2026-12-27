@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use serde_json::{Map, Value};
+use sidekicks_contracts::event::envelope::EventEnvelopeType;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionWaitEnd};
@@ -44,9 +45,22 @@ pub(crate) static DELIVERY_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// Recover only the same receiver's readable original content and files,
-/// using the current event's position as the exclusive bound.
-pub(crate) fn restore(
+/// Restore a readable event's incoming message before sizing the window or stream frame.
+/// The event's own sequence bounds the lookup even when the queue is outside the page.
+pub fn restore(
+    reader: &Connection,
+    event_type: &EventEnvelopeType,
+    session: &SessionId,
+    sequence: i64,
+    payload: &mut Map<String, Value>,
+) -> rusqlite::Result<()> {
+    if event_type.as_str() != SessionEventType::SessionToolUpdated.as_str() {
+        return Ok(());
+    }
+    restore_message(reader, session.text().as_str(), sequence, payload)
+}
+
+fn restore_message(
     reader: &Connection,
     session: &str,
     sequence: i64,
@@ -184,7 +198,7 @@ pub(crate) fn find_text(
     else {
         return Ok(String::new());
     };
-    restore(reader, &session, sequence, &mut payload)?;
+    restore_message(reader, &session, sequence, &mut payload)?;
     let Some(content) = payload.remove("content") else {
         return Ok(String::new());
     };
