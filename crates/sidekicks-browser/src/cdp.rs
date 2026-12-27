@@ -209,10 +209,7 @@ impl Routing {
                 if load.events.observe(session, method, params)?
                     || matches!(
                         method,
-                        "Page.frameNavigated"
-                            | "Page.navigatedWithinDocument"
-                            | "Page.loadEventFired"
-                            | "Page.frameStoppedLoading"
+                        "Page.frameNavigated" | "Page.navigatedWithinDocument"
                     )
                 {
                     load.changed.send_modify(|_| {});

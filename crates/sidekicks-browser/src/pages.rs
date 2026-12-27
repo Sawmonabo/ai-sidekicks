@@ -405,8 +405,14 @@ impl Commands<'_> {
         let (history, current) = self.navigation_history(expected_entry).await?;
         let entries = history["entries"].as_array().ok_or("No page history.")?;
         let entry = entries.get(current).ok_or("No current page.")?;
-        let url = field(entry, "url")?;
+        let (state, unreachable) = self.events().load_state();
+        let url = if let Some(address) = &unreachable {
+            address.as_str()
+        } else {
+            field(entry, "url")?
+        };
         if url == "about:blank" {
+            page.load_state = state;
             page.released = false;
             return Ok(());
         }
@@ -434,7 +440,7 @@ impl Commands<'_> {
         page.back_depth = SafeInt::from_usize(current.saturating_sub(usize::from(blank)));
         page.forward_depth = SafeInt::from_usize(entries.len() - current - 1);
         page.released = false;
-        page.load_state = PreviewPageLoadState::Loaded {};
+        page.load_state = state;
         Ok(())
     }
 }

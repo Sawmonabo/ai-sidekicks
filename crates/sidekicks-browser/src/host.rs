@@ -528,14 +528,11 @@ impl<L: PageLink + 'static> Browser<L> {
         let at = pages::index(&frame, &request.page_id)?;
         let current = &frame.pages[at];
         let mut history = None;
-        let mut reload = false;
         let requested = match &request.to {
             PreviewNavigationTarget::Address { address } => {
                 Some(pages::location(current, address.as_str())?)
             }
             PreviewNavigationTarget::Reload {} if current.address.as_str() != "about:blank" => {
-                reload = !current.released
-                    && matches!(current.load_state, PreviewPageLoadState::Loaded {});
                 Some((
                     pages::address(current.address.as_str())?,
                     current.dev_server_port,
@@ -571,29 +568,40 @@ impl<L: PageLink + 'static> Browser<L> {
             if let Some(admission) = admission {
                 admission.check()?;
             }
-            pages::replace(
-                &mut frame.pages[at],
-                destination.opening(request.page_id.clone())?,
-            );
-            destination.keep(session, &request.page_id, &self.inner.discovery);
-            self.inner.pages.save(session, frame.clone()).await?;
-            self.selection_changed(session.id);
-            let page = page.commands(None);
-            let expected = history.filter(|_| destination.reaches(&url));
-            let navigation = if let Some(id) = expected {
-                page.send("Page.navigateToHistoryEntry", json!({"entryId":id}))
-                    .await
-                    .map(|_| ())
-            } else if reload && destination.reaches(&url) {
-                page.send("Page.reload", json!({})).await.map(|_| ())
+            if matches!(request.to, PreviewNavigationTarget::Reload {})
+                && !current.released
+                && destination.reaches(&url)
+                && crate::tools::events::Document::ready(current, Some(&page.events().document()))
+            {
+                // Page.reload only acknowledges the request. Keep the committed history
+                // until the main frame changes, including when a before-unload cancels it.
+                page.commands(admission)
+                    .send("Page.reload", json!({}))
+                    .await?;
+                destination.keep(session, &request.page_id, &self.inner.discovery);
             } else {
-                destination.navigate(&page, "load").await
-            };
-            let result = page
-                .finish_navigation(&mut frame.pages[at], navigation, expected)
-                .await;
-            self.inner.pages.save(session, frame).await?;
-            result?;
+                pages::replace(
+                    &mut frame.pages[at],
+                    destination.opening(request.page_id.clone())?,
+                );
+                destination.keep(session, &request.page_id, &self.inner.discovery);
+                self.inner.pages.save(session, frame.clone()).await?;
+                self.selection_changed(session.id);
+                let page = page.commands(None);
+                let expected = history.filter(|_| destination.reaches(&url));
+                let navigation = if let Some(id) = expected {
+                    page.send("Page.navigateToHistoryEntry", json!({"entryId":id}))
+                        .await
+                        .map(|_| ())
+                } else {
+                    destination.navigate(&page, "load").await
+                };
+                let result = page
+                    .finish_navigation(&mut frame.pages[at], navigation, expected)
+                    .await;
+                self.inner.pages.save(session, frame).await?;
+                result?;
+            }
         } else {
             page.commands(None)
                 .refresh(&mut frame.pages[at], None)
@@ -685,7 +693,8 @@ impl<L: PageLink + 'static> Browser<L> {
                         );
                     }
                 }
-                if matches!(frame.pages[at].load_state, PreviewPageLoadState::Failed {}) {
+                let previous = frame.pages[at].load_state;
+                if matches!(previous, PreviewPageLoadState::Failed {}) {
                     continue;
                 }
                 if let Err(error) = view
@@ -703,13 +712,23 @@ impl<L: PageLink + 'static> Browser<L> {
                 {
                     tracing::warn!(error = error.as_ref(), "Couldn't keep the page's site list");
                 }
-                if frame != session.list()
-                    && let Err(error) = runtime.pages.save(&session, frame).await
-                {
-                    tracing::warn!(
-                        error = error.as_ref(),
-                        "Couldn't keep a Preview page change"
-                    );
+                if frame != session.list() {
+                    // A registration arriving during loading was not yet available to the
+                    // agent. Re-list after the active tab's committed readiness changes.
+                    let readiness_changed = frame.active_index == pages::active(Some(at))
+                        && matches!(previous, PreviewPageLoadState::Loaded {})
+                            != matches!(
+                                frame.pages[at].load_state,
+                                PreviewPageLoadState::Loaded {}
+                            );
+                    if let Err(error) = runtime.pages.save(&session, frame).await {
+                        tracing::warn!(
+                            error = error.as_ref(),
+                            "Couldn't keep a Preview page change"
+                        );
+                    } else if readiness_changed {
+                        view.page.events().readiness_changed();
+                    }
                 }
             }
         });

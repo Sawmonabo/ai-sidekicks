@@ -2,6 +2,7 @@
 //! dispatched as they arrive, separately from reads holding the session's tab lock.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use rmcp::model::Tool;
@@ -10,6 +11,7 @@ use sidekicks_contracts::jsonrpc::framing::MAX_ONE_ATTACHMENT_BYTES;
 use sidekicks_contracts::preview::page::{
     PreviewAddress, PreviewImageMediaType, PreviewPage, PreviewPageLoadState,
 };
+use sidekicks_contracts::web_address::web_address_fault;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Semaphore, broadcast, watch};
@@ -30,6 +32,7 @@ pub(crate) const TEXT_LIMIT: usize = 4096;
 struct MainFrame {
     id: Option<String>,
     address: Option<PreviewAddress>,
+    unreachable: Option<PreviewAddress>,
     identity: Uuid,
 }
 
@@ -38,6 +41,11 @@ impl MainFrame {
         Self {
             id: Some(id.to_owned()),
             address: displayed_address(frame),
+            unreachable: frame["unreachableUrl"]
+                .as_str()
+                .and_then(|text| Url::parse(text).ok())
+                .filter(|url| web_address_fault(url).is_none())
+                .and_then(|url| public_address(url).ok()),
             identity: mint_uuid_v7(),
         }
     }
@@ -229,6 +237,8 @@ pub(crate) struct Events {
     paused: Arc<Semaphore>,
     tools: Mutex<BTreeMap<String, Vec<watch::Sender<Registration>>>>,
     document: watch::Sender<MainFrame>,
+    // Starting a provisional load does not by itself replace the committed document.
+    loading: AtomicBool,
     replies: broadcast::Sender<(String, Value)>,
     drag: broadcast::Sender<Value>,
     console: Mutex<VecDeque<(String, String)>>,
@@ -269,9 +279,11 @@ impl Events {
             document: watch::channel(MainFrame {
                 id: None,
                 address: None,
+                unreachable: None,
                 identity: mint_uuid_v7(),
             })
             .0,
+            loading: AtomicBool::new(false),
             replies: broadcast::channel(8).0,
             drag: broadcast::channel(1).0,
             console: Mutex::default(),
@@ -332,7 +344,33 @@ impl Events {
         })
     }
 
-    /// Records one event. A late icon response asks for a tab update after the load.
+    /// A registration may have arrived before the active tab finished loading.
+    pub(crate) fn readiness_changed(&self) {
+        if !lock(&self.tools).is_empty() {
+            self.tools_changed();
+        }
+    }
+
+    fn tools_changed(&self) {
+        if let Some(session) = self.observers.get() {
+            (session.changed)();
+        }
+    }
+
+    /// Chromium can commit an error document in place of the requested address.
+    pub(crate) fn load_state(&self) -> (PreviewPageLoadState, Option<PreviewAddress>) {
+        let frame = self.document.borrow();
+        let state = if self.loading.load(Ordering::Acquire) {
+            PreviewPageLoadState::Loading { progress: None }
+        } else if frame.unreachable.is_some() {
+            PreviewPageLoadState::Failed {}
+        } else {
+            PreviewPageLoadState::Loaded {}
+        };
+        (state, frame.unreachable.clone())
+    }
+
+    /// Records one event and tells the page observer when the tab needs a refresh.
     pub(crate) fn observe(&self, session: &str, method: &str, params: Value) -> Result<bool> {
         match method {
             "WebMCP.toolsAdded" | "WebMCP.toolsRemoved" => {
@@ -368,8 +406,8 @@ impl Events {
                         }
                     }
                 }
-                if changed && let Some(session) = self.observers.get() {
-                    (session.changed)();
+                if changed {
+                    self.tools_changed();
                 }
             }
             "WebMCP.toolResponded" => {
@@ -390,6 +428,18 @@ impl Events {
             // Native picker requests intercepted by Chromium have no file input to answer.
             "Page.fileChooserOpened" if params["backendNodeId"].is_u64() => {
                 *lock(&self.chooser) = Some(Registration::open(session, params))
+            }
+            "Page.frameStartedLoading" | "Page.frameStoppedLoading"
+                if self.session == session
+                    && self.document.borrow().id.as_deref() == Some(field(&params, "frameId")?) =>
+            {
+                self.loading
+                    .store(method == "Page.frameStartedLoading", Ordering::Release);
+                return Ok(true);
+            }
+            "Page.loadEventFired" if self.session == session => {
+                self.loading.store(false, Ordering::Release);
+                return Ok(true);
             }
             "Page.frameNavigated"
                 if self.session == session && params["frame"].get("parentId").is_none() =>
@@ -594,8 +644,8 @@ impl Events {
                 drop(opening.take_if(|entry| removed(&entry.borrow())));
             }
         }
-        if changed && let Some(session) = self.observers.get() {
-            (session.changed)();
+        if changed {
+            self.tools_changed();
         }
     }
 
