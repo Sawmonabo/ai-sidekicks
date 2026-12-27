@@ -4,10 +4,12 @@ use std::mem;
 use std::ops::ControlFlow;
 
 use rusqlite::{Row, named_params};
+use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_search::index::find_page_end;
 use sidekicks_std::terminal_text::{ShownText, TerminalTextReader};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
 use sidekicks_store::events::content::codec::StoredBodyPlace;
 
 use super::{
@@ -22,31 +24,22 @@ const TASK_COLUMN: usize = OUTPUT_COLUMN + 4;
 /// uses its recorded line break, or a slice of its handoff's stored output.
 #[derive(Clone, Debug)]
 pub(super) enum Output {
-    Printed(StoredBodyPlace),
     Answer(String),
-    Task {
+    Stored {
         body: StoredBodyPlace,
-        start: u64,
-        failed: bool,
+        answer_start: Option<u64>,
+        label: Option<&'static str>,
     },
 }
 
 impl Output {
     pub(super) fn read(row: &Row<'_>) -> rusqlite::Result<Option<Self>> {
         let Some(payload) = row.get::<_, Option<String>>(OUTPUT_COLUMN + 3)? else {
-            return Ok(StoredBodyPlace::read(row, OUTPUT_COLUMN)?.map(Self::Printed));
+            return Self::stored(row, None);
         };
         let call: SessionToolUpdatedPayload = event_payload(&payload)?;
         if let Some(start) = call.task_answer_start {
-            let Some(body) = StoredBodyPlace::read(row, TASK_COLUMN)? else {
-                return Ok(None);
-            };
-            let failed = row.get(TASK_COLUMN + 3)?;
-            return Ok(Some(Self::Task {
-                body,
-                start: if failed { 0 } else { start.get() },
-                failed,
-            }));
+            return Self::stored(row, Some(start.get()));
         }
         let mut text = if call.failed {
             String::from("Failed\n")
@@ -65,9 +58,40 @@ impl Output {
 
     pub(super) fn length(&self) -> u64 {
         match self {
-            Self::Printed(body) | Self::Task { body, .. } => body.content_length.unwrap_or(0),
+            Self::Stored { body, label, .. } => body
+                .content_length
+                .unwrap_or(0)
+                .saturating_add(label.map_or(0, |text| text.len() as u64 + 1)),
             Self::Answer(text) => text.len() as u64,
         }
+    }
+
+    fn stored(row: &Row<'_>, answer_start: Option<u64>) -> rusqlite::Result<Option<Self>> {
+        let column = if answer_start.is_some() {
+            TASK_COLUMN
+        } else {
+            OUTPUT_COLUMN
+        };
+        let Some(body) = StoredBodyPlace::read(row, column)? else {
+            return Ok(None);
+        };
+        let cause = optional_text_column(row, TASK_COLUMN + 4, closed_word::<ToolCallEndCause>)?;
+        let failed = answer_start.is_some() && row.get::<_, bool>(TASK_COLUMN + 3)?;
+        let has_body = row.get::<_, bool>(TASK_COLUMN + 5)?;
+        let label = match cause {
+            Some(ToolCallEndCause::Stopped) if has_body && body.content_length != Some(0) => None,
+            Some(cause) => Some(cause.label()),
+            None => failed.then_some("Failed"),
+        };
+        // A stop can have a row id and no stored bytes to open.
+        if !has_body {
+            return Ok(label.map(|text| Self::Answer(text.to_owned())));
+        }
+        Ok(Some(Self::Stored {
+            body,
+            answer_start: if failed { Some(0) } else { answer_start },
+            label,
+        }))
     }
 }
 
@@ -105,6 +129,13 @@ impl IndexRowReader<'_> {
             return Ok(None);
         };
         let mut page = Page(String::from("\n"));
+        if let Output::Stored {
+            label: Some(label), ..
+        } = output
+        {
+            page.0.push_str(label);
+            page.0.push('\n');
+        }
         let mut emit = |text| each(text, true);
         let streamed = match output {
             Output::Answer(text) => {
@@ -118,14 +149,11 @@ impl IndexRowReader<'_> {
                 }
                 page.append(rest, emit)
             }
-            Output::Task {
+            Output::Stored {
                 body,
-                start,
-                failed,
+                answer_start: Some(start),
+                ..
             } => {
-                if *failed {
-                    page.0.push_str("Failed\n");
-                }
                 // The recorded offset counts UTF-16 units. A name in the
                 // introduction can span frames and contain non-BMP characters.
                 let mut skip = *start;
@@ -140,7 +168,11 @@ impl IndexRowReader<'_> {
                 })
                 .map_err(on_error)?
             }
-            Output::Printed(body) => {
+            Output::Stored {
+                body,
+                answer_start: None,
+                ..
+            } => {
                 // Keep the terminal parser across compressed frames. A sequence
                 // or word can start in the preceding frame.
                 let mut parser = TerminalTextReader::default();

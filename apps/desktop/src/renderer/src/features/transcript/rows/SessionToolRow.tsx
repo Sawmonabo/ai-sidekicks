@@ -28,7 +28,7 @@ import "./SessionToolRow.css";
 export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const { row } = props;
   const { message, waiting } = row.sessionTool!;
-  const { originalName, elapsed, startedAt } = toolRowHeadingOf(row, props.isChanging);
+  const { originalName, elapsed, startedAt, outcome } = toolRowHeadingOf(row, props.isChanging);
   const clockLocale = useClockLocale();
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(usePlatformBridge()),
@@ -46,10 +46,14 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const fullReads = useContext(FullBodyReadsContext);
   const start = sessionTaskAnswerStart(row);
   const large = start !== undefined && row.content?.status === "large";
-  const unavailable = start !== undefined && row.content?.status === "unavailable" && !failed;
+  const unavailable =
+    start !== undefined &&
+    row.content?.status === "unavailable" &&
+    row.content.reason !== "absent" &&
+    !failed;
   const canCopy =
     row.sessionTool?.call?.taskAnswerStart === undefined ||
-    failed ||
+    (!large && (failed || outcome !== undefined)) ||
     (start !== undefined &&
       (row.content?.status === "available" || (large && fullReads !== undefined)));
   const answer = word === "SessionAsk" || (word === "SessionWait" && result !== "Waiting");
@@ -69,17 +73,13 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const resultWithBody =
     multiline || (result !== "" && (answer || word === "SessionRead" || reply !== undefined));
   const copy = useClipboardCopy(() => {
-    if (start !== undefined && row.toolResult) {
-      if (row.content?.status === "available" && row.content.body.length > start) {
-        return { text: row.content.body.slice(start) };
-      }
-      if (large && fullReads) {
-        return fullReads.readFullBody(row.toolResult.id).then((answer) => {
-          if (answer.status === "refused") throw new RefusalError(answer.refusal);
-          if (answer.value.status === "unavailable") throw new Error("Output unavailable");
-          return { text: answer.value.body.slice(start) };
-        });
-      }
+    if (start !== undefined && row.toolResult && large && fullReads) {
+      return fullReads.readFullBody(row.toolResult.id).then((answer) => {
+        if (answer.status === "refused") throw new RefusalError(answer.refusal);
+        if (answer.value.status === "unavailable") throw new Error("Output unavailable");
+        const text = answer.value.body.slice(start);
+        return { text: outcome === undefined ? text : [outcome, text].join("\n") };
+      });
     }
     if (webhook) return { text: [word, subject, result, body].filter(Boolean).join("\n") };
     if (reply)

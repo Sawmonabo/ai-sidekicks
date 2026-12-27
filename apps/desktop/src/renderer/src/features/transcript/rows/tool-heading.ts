@@ -1,9 +1,9 @@
 import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
 import { toolDisplayName, toolLabelOf, type ToolLabel } from "#renderer/lib/tool-labels.js";
-import type {
-  ToolActivityPayload,
-  ToolCallEndCause,
-  ToolCallFailedPayload,
+import {
+  TOOL_CALL_END_LABELS,
+  type ToolActivityPayload,
+  type ToolCallFailedPayload,
 } from "@ai-sidekicks/contracts/event/declared-variants";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
@@ -17,14 +17,7 @@ import type {
 } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { withoutResidualEscapes } from "./ansi/escape-sequences.js";
-
-const END_CAUSE_LABELS: Record<ToolCallEndCause, string> = {
-  stopped: "Stopped",
-  daemonRestart: "Service restarted",
-  daemonStop: "Service stopped",
-  outcomeUnknown: "Outcome unknown",
-  processExit: "Process exited",
-};
+import { hasToolBody } from "./kind.js";
 
 /** Read the provider's display fields. A completion may supply a query or a server learned later. */
 export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false): ToolRowHeading {
@@ -72,12 +65,13 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false
     : ((row.editedAction === undefined && (action?.kind === "network" || action?.kind === "search")
         ? (parts?.join(" ") ?? subject)
         : (subject ?? parts?.join(" "))) ?? "");
+  const cause = ((result ?? input) as ToolCallFailedPayload).endCause;
   const failed =
+    cause === undefined &&
     ending?.ending !== "endedByPerson" &&
     (row.type === "agent.toolCall.failed" ||
       row.toolResult?.failed === true ||
       ending?.ending === "failed");
-  const cause = ((result ?? input) as ToolCallFailedPayload).endCause;
   const decision = row.toolDecision;
   return {
     ...toolLabelOf(input, result, row.toolHandoff, ending ? "Command" : "Tool"),
@@ -117,8 +111,8 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false
           ? ["Declined", decision.reason].filter(Boolean).join(" · ")
           : ending?.ending === "endedByPerson"
             ? "Stopped by you"
-            : cause
-              ? END_CAUSE_LABELS[cause]
+            : cause && !(cause === "stopped" && hasToolBody(row))
+              ? TOOL_CALL_END_LABELS[cause]
               : undefined,
   };
 }

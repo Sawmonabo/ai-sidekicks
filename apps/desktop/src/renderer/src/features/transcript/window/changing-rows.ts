@@ -35,9 +35,8 @@ export class ChangingRowIndex {
    * The ids of the rows still changing, read off the window's rows and the session's register of
    * what waits on a person:
    *
-   * - a call's opening row of a live run whose call no later result or failure of that run has
-   *   answered; one that names no call cannot be paired, so it counts as running while it
-   *   is its run's newest tool row;
+   * - an unanswered opening while its run is live or its background task is pending.
+   *   An unnamed call counts only while it is its live run's newest tool row;
    * - the row that opened an approval or intervention the register still holds open;
    * - the newest question asked by a live run whose newest state waits on a person.
    */
@@ -63,13 +62,11 @@ export class ChangingRowIndex {
       }
     }
     for (const [runId, toolCalls] of this.#toolCallsByRunId) {
-      if (!window.liveRunIds.has(runId)) {
-        continue;
-      }
+      const live = window.liveRunIds.has(runId);
       for (const rowId of toolCalls.runningRowIds) {
-        changingRowIds.add(rowId);
+        if (live || window.rowsByKey.get(rowId)?.toolHandoff) changingRowIds.add(rowId);
       }
-      if (toolCalls.unpairedRowId !== undefined) {
+      if (live && toolCalls.unpairedRowId !== undefined) {
         changingRowIds.add(toolCalls.unpairedRowId);
       }
     }

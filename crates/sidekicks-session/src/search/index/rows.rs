@@ -1,6 +1,6 @@
 //! The text the search index holds for each source row, read from the database as it is now: a
-//! settled message's text, a tool call's name, arguments and printed result, a session's title, a group's name and
-//! a tag, with a tag's fold and its session's last activity beside it. A row's stored body is read
+//! message, a tool's name, arguments and result, a session title, a group name or a tag
+//! with its fold and its session's last activity beside it. A row's stored body is read
 //! only when its text is wanted, a frame at a time into pages, so no more than a page of it is held
 //! at once. The outbox applier, the rebuild and the hit reader all read rows here, so a hit's line
 //! is marked on the same pages the index saw. A log row belongs to its session through the
@@ -509,7 +509,9 @@ fn row_sql(kind: IndexRowKind, choice: RowChoice) -> String {
                 AND creation.type = '{created}' AND {creation_readable}
                 AND json_valid(creation.payload) LIMIT 1) END,
            {output_body}, CASE WHEN output.type = '{session_tool}' THEN output.payload END,
-           {task_body}, task.type = '{failed}'
+           {task_body}, task.type = '{failed}',
+           json_extract(coalesce(task.payload, output.payload), '$.endCause'),
+           task.content_payload IS NOT NULL OR output.content_payload IS NOT NULL
       FROM session_events AS event
       JOIN sessions AS session ON session.id = event.session_id
  LEFT JOIN session_events AS output ON output.rowid =

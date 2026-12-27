@@ -39,11 +39,12 @@ pub(crate) fn output_types_sql() -> String {
     sql_list_of([COMPLETED, FAILED, ENDED])
 }
 
-/// A result without a call still keeps the printed output separate from any patch list.
+/// A result can carry a label alone. A patch list is never printed output.
 pub(crate) fn printed_output_sql(row: &str) -> String {
     format!(
-        "{row}.content_payload IS NOT NULL AND
-        (coalesce(json_array_length({row}.payload, '$.{OMITTED_PATCHES_PAYLOAD_KEY}'), 0) = 0
+        "({row}.content_payload IS NOT NULL
+          OR json_extract({row}.payload, '$.endCause') IS NOT NULL)
+        AND (coalesce(json_array_length({row}.payload, '$.{OMITTED_PATCHES_PAYLOAD_KEY}'), 0) = 0
           OR json_extract({row}.payload, '$.{PATCH_OUTPUT_PAYLOAD_KEY}') = 1)"
     )
 }
@@ -165,7 +166,8 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
     let before = "coalesce(reused.sequence, @read_bound)";
     let session = latest(
         &format!(
-            "update_row.type = '{SESSION}' AND json_extract(update_row.payload, '$.word') IS NOT NULL"
+            "update_row.type = '{SESSION}'
+             AND json_extract(update_row.payload, '$.word') IS NOT NULL"
         ),
         before,
     );
@@ -204,16 +206,18 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
                 "CASE
                WHEN json_extract(delivery.payload, '$.word') = 'SessionAsk' THEN delivery.rowid
                WHEN delivery.rowid IS NOT NULL THEN NULL
-               WHEN coalesce(json_array_length(result.payload, '$.{OMITTED_PATCHES_PAYLOAD_KEY}'), 0) > 0
-                 THEN CASE WHEN {printed} THEN result.rowid END
-               WHEN coalesce(json_extract(first_call.payload, '$.action.kind'), '') <> 'fileChange'
-                  AND coalesce(json_extract(result.payload, '$.action.kind'), '') <> 'fileChange'
-                 THEN coalesce({command}, CASE WHEN result.content_payload IS NOT NULL THEN result.rowid END)
-               WHEN result.content_payload IS NOT NULL THEN result.rowid END"
+               ELSE coalesce(
+                 CASE WHEN coalesce(json_array_length(result.payload,
+                               '$.{OMITTED_PATCHES_PAYLOAD_KEY}'), 0) = 0
+                   AND coalesce(json_extract(first_call.payload, '$.action.kind'), '')
+                       <> 'fileChange'
+                   AND coalesce(json_extract(result.payload, '$.action.kind'), '') <> 'fileChange'
+                 THEN {command} END,
+                 CASE WHEN {printed} THEN result.rowid END) END"
             )
         }
         Display::Answer => "CASE WHEN json_extract(result.payload, '$.taskId')
-            = json_extract(moved.payload, '$.taskId') AND result.content_payload IS NOT NULL
+            = json_extract(moved.payload, '$.taskId')
             THEN result.rowid END"
             .to_owned(),
         Display::Activity => {

@@ -115,12 +115,9 @@ export function deliveryFailure(reason: QueueItemNotDeliveredReason | undefined)
   ) {
     return {
       heading: "Delivery unconfirmed",
-      reason: [
-        "The provider may have received this message. Retry sends it again.",
-        reason.providerFailureDetail,
-      ]
+      reason: ["Retry may send a duplicate", reason.providerFailureDetail]
         .filter(Boolean)
-        .join(" "),
+        .join(" · "),
     };
   }
   return {

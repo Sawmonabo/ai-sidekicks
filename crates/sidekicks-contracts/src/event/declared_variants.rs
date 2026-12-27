@@ -8,6 +8,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use strum::{IntoStaticStr, VariantArray};
 
 use crate::event::envelope::{
     EventOccurredAt, SourceEpoch, SourcePosition, check_epoch_stamp, epoch_stamp_dependent_required,
@@ -39,6 +40,10 @@ ts_constants! {
     pub const CONTENT_LENGTH_PAYLOAD_KEY: &str = "contentLength";
     /// The payload key naming the stored body's encoding, present only on a compressed body.
     pub const CONTENT_ENCODING_PAYLOAD_KEY: &str = "contentEncoding";
+    /// The transcript's labels for tool calls that ended without a result.
+    TOOL_CALL_END_LABELS = ToolCallEndCause::VARIANTS.iter()
+        .map(|&cause| (<&str>::from(cause), cause.label()))
+        .collect::<std::collections::BTreeMap<_, _>>();
 }
 
 /// Refuses a deleted range that ends before it starts.
@@ -312,7 +317,11 @@ macro_rules! advisor_outcome {
                 #[$doc]
                 $kind {
                     /// Only an unavailable advisor carries a reason code.
-                    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+                    #[serde(
+                        default,
+                        skip_serializing_if = "Option::is_none",
+                        deserialize_with = "crate::wire::present"
+                    )]
                     #[schemars(with = "Never")]
                     reason: Option<Never>,
                 },
@@ -358,8 +367,21 @@ pub struct AdvisorCall {
 }
 
 /// Why a tool call ended with no result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    IntoStaticStr,
+    VariantArray,
+)]
 #[serde(rename_all = "camelCase")]
+#[strum(serialize_all = "camelCase")]
 pub enum ToolCallEndCause {
     /// A restart of the background service ended the call; it reads `Service restarted`.
     DaemonRestart,
@@ -372,6 +394,19 @@ pub enum ToolCallEndCause {
     /// No result came and no one asked: the task was stopped, a saved ending cancelled it, or the
     /// provider's background list dropped it.
     Stopped,
+}
+
+impl ToolCallEndCause {
+    /// The label used by transcript rows and whole-session Find.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DaemonRestart => "Service restarted",
+            Self::DaemonStop => "Service stopped",
+            Self::ProcessExit => "Process exited",
+            Self::OutcomeUnknown => "Outcome unknown",
+            Self::Stopped => "Stopped",
+        }
+    }
 }
 
 type ToolArgumentSummary = BoundedVec<FreeFormText<EVENT_FIELD_MAX_LEN>, 1, EVENT_FIELD_MAX_LEN>;

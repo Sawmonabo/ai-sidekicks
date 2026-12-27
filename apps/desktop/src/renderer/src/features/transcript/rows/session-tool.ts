@@ -58,18 +58,27 @@ export function sessionToolReading(
   const reading = deliveryOf(row, directory, clockLocale);
   const start = sessionTaskAnswerStart(row);
   const output = row.content?.status === "available" ? row.content.body : undefined;
+  const ending = row.toolResult?.failed ? toolRowHeadingOf(row) : undefined;
   if (start !== undefined && output && output.length > start) {
+    if (ending?.outcome !== undefined) {
+      return {
+        ...reading,
+        failed: ending.failed,
+        result: ending.outcome,
+        body: output.slice(start),
+      };
+    }
     const newline = output.indexOf("\n", start);
     return {
       ...reading,
-      failed: row.toolResult?.failed === true,
+      failed: ending?.failed ?? false,
       result: output.slice(start, newline < 0 ? output.length : newline),
       body: newline < 0 ? undefined : output.slice(newline + 1),
     };
   }
   // A stop or failure can be the only ending of a waiting call. Preserve any actual reply.
-  if (!row.toolResult?.failed || reading.failed || reading.reply) return reading;
-  return { ...reading, failed: true, result: toolResultLine(toolRowHeadingOf(row), output) };
+  if (!ending || reading.failed || reading.reply) return reading;
+  return { ...reading, failed: ending.failed, result: toolResultLine(ending, output) };
 }
 
 /** An answer can begin or end with a blank line. Only an absent body omits the break. */
