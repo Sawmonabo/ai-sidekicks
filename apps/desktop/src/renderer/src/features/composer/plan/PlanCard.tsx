@@ -4,6 +4,8 @@ import type { PlanHandOffStep } from "@ai-sidekicks/contracts/plan";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
+import { useDisplayedCards } from "../hooks/useDisplayedCards.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useDismissCompletionOnCard } from "#renderer/hooks/useComposerControls.js";
@@ -34,6 +36,10 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
       ? undefined
       : pending?.waiting;
   const failures = pending?.failures ?? [];
+  const { receipt } = useDisplayedCards(
+    "plan",
+    waiting ? [{ kind: "plan", id: waiting.planId }] : [],
+  );
   useDismissCompletionOnCard(waiting?.planId);
   const isHandingOff = sending?.verdict === "fresh" || (!waiting && pending?.isHandingOff);
   const directory = useSessionDirectory(
@@ -49,6 +55,7 @@ export function PlanCard(props: PlanCardProps): React.JSX.Element {
   return (
     <>
       {!waiting && !isHandingOff && props.children}
+      {!waiting && !isHandingOff && receipt?.deviceId && <AnsweredOn deviceId={receipt.deviceId} />}
       {state.kind === "failed" && (
         <InlineRefusal
           code={state.refusal.code}

@@ -25,14 +25,22 @@ use crate::release_manifest::Sha256Hex;
 use crate::run::id::RunId;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
-use crate::typescript::{Definition, TypeScriptModule};
+use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
 use crate::wire::id::UuidTextForm;
 use crate::wire::list::BoundedVec;
 use crate::wire::number::Number;
 use crate::wire::record::JsonRecord;
 use crate::wire::text::{FreeFormText, NonEmptyText, is_ecmascript_whitespace};
-pub use list::{QuestionListRequest, QuestionListResponse, QuestionReceipt};
+pub use list::{
+    AnswerCard, AnswerCardKind, CardAnswer, QuestionListRequest, QuestionListResponse,
+    QuestionReceipt,
+};
+
+ts_constants! {
+    /// Maximum displayed cards whose answers can be recovered together after a stream gap.
+    pub const CARD_ANSWER_PAGE_SIZE: usize = 128;
+}
 
 branded_uuid_id! {
     /// The daemon-minted id of one question record.
@@ -862,10 +870,13 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<QuestionResolveRequest>(),
         Definition::read::<QuestionResolveState>(),
         Definition::read::<QuestionResolveResponse>(),
+        Definition::read::<AnswerCardKind>(),
+        Definition::read::<AnswerCard>(),
+        Definition::read::<CardAnswer>(),
         Definition::read::<QuestionListRequest>(),
         Definition::read::<QuestionReceipt>(),
         Definition::read::<QuestionListResponse>(),
     ],
-    constants: &[],
+    constants: TS_CONSTANTS,
     method_tables: &[&QUESTION_METHOD_DESCRIPTORS],
 };

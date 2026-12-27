@@ -1,5 +1,14 @@
 import { createContext, useContext } from "react";
-import type { QuestionListResponse, QuestionReceipt } from "@ai-sidekicks/contracts/question";
+import type {
+  AnswerCard,
+  QuestionAskedPayload,
+  QuestionListResponse,
+  QuestionReceipt,
+} from "@ai-sidekicks/contracts/question";
+import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
+import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+import { useDisplayedCards } from "../hooks/useDisplayedCards.js";
+import { ComposerAnswers } from "../card-answers.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -131,10 +140,39 @@ export function SessionPrompts(
       ? state.value.questions.filter((question) => question.isAgentWaiting)
       : [];
   const receipt = state?.kind === "loaded" ? state.value.receipt : undefined;
+  const { screen, receipt: answer } = useDisplayedCards("question", pending.map(questionCard));
+  const approval = useContext(ComposerAnswers)?.receipts.approval;
+  const answeredElsewhere =
+    answer?.deviceId && !pending.some((asked) => questionCard(asked).id === answer.card.id)
+      ? answer.deviceId
+      : undefined;
+  const waitReplaced =
+    answeredElsewhere &&
+    receipt?.kind === "wait" &&
+    answer?.card.kind === "wait" &&
+    answer.card.id === receipt.waitId;
+  const chainReplaced = receipt?.kind === "chain" && approval?.chainRunId === receipt.workflowRunId;
+  const workflowReceipt =
+    hasApprovals ||
+    pending.length !== 0 ||
+    receipt === undefined ||
+    reading === undefined ? null : receipt.kind === "wait" ? (
+      <WaitReceipt receipt={receipt} />
+    ) : WorkflowSession === undefined ? null : (
+      <WorkflowSession question={{ ...receipt, onAnswered: reading.refresh }} />
+    );
   useDismissCompletionOnCard(...pending.map((asked) => asked.questionId));
   return (
     <>
-      <PendingApprovals mayFocus={props.mayFocusApproval} />
+      <PendingApprovals
+        mayFocus={props.mayFocusApproval}
+        fallback={chainReplaced ? workflowReceipt : null}
+      />
+      {answeredElsewhere && (
+        <AnsweredOn deviceId={answeredElsewhere}>
+          {waitReplaced ? workflowReceipt : null}
+        </AnsweredOn>
+      )}
       {state?.kind === "failed" ? (
         <InlineRefusal
           code={state.refusal.code}
@@ -147,6 +185,7 @@ export function SessionPrompts(
       {reading === undefined
         ? null
         : pending.map((asked) => {
+            const press = () => screen?.press(questionCard(asked));
             if (
               asked.waitId !== undefined &&
               asked.formStep !== undefined &&
@@ -158,9 +197,11 @@ export function SessionPrompts(
                   className="meridian-composer-prompt meridian-input-ask"
                 >
                   <QuestionHeader header={asked.questions[0].header} />
-                  <WorkflowSession
-                    question={{ kind: "form", step: asked.formStep, onAnswered: reading.refresh }}
-                  />
+                  <AnsweringCard value={press}>
+                    <WorkflowSession
+                      question={{ kind: "form", step: asked.formStep, onAnswered: reading.refresh }}
+                    />
+                  </AnsweringCard>
                 </section>
               );
             }
@@ -169,25 +210,23 @@ export function SessionPrompts(
                 key={asked.questionId}
                 asked={asked}
                 resolveQuestion={async (request) => {
-                  const reply = await callDaemon(reading.bridge, "question.resolve", request);
+                  const submitted = callDaemon(reading.bridge, "question.resolve", request);
+                  const reply = await (press()?.track(submitted) ?? submitted);
                   if (reply.status === "served") reading.refresh();
                   return reply;
                 }}
               />
             );
           })}
-      {hasApprovals ||
-      pending.length !== 0 ||
-      receipt === undefined ||
-      reading === undefined ? null : receipt.kind === "chain" ? (
-        WorkflowSession === undefined ? null : (
-          <WorkflowSession question={{ ...receipt, onAnswered: reading.refresh }} />
-        )
-      ) : (
-        <WaitReceipt receipt={receipt} />
-      )}
+      {!waitReplaced && !chainReplaced && workflowReceipt}
     </>
   );
+}
+
+function questionCard(asked: QuestionAskedPayload): AnswerCard {
+  return asked.waitId === undefined
+    ? { kind: "question", id: asked.questionId }
+    : { kind: "wait", id: asked.waitId };
 }
 
 function WaitReceipt({

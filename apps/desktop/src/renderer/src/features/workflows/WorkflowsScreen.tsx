@@ -26,6 +26,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { MissingTargetLine } from "#renderer/components/MissingTargetLine/MissingTargetLine.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
+import { AnswerFrame } from "#renderer/components/AnsweredOn/press.js";
 import { RunsStrip } from "./components/RunsStrip.js";
 import { GoneSessionStepBackContext } from "./gone-session-step-back.js";
 import { useGoneSessionStepBack } from "./hooks/useGoneSessionStepBack.js";
@@ -365,7 +366,7 @@ function WorkflowsDestination(props: {
       )}
       <GoneSessionStepBackContext.Provider value={stepBack}>
         <HeldStartContext.Provider value={props.followHeldStart}>
-          {props.children}
+          <AnswerFrame value={props.frameStore}>{props.children}</AnswerFrame>
         </HeldStartContext.Provider>
       </GoneSessionStepBackContext.Provider>
     </div>

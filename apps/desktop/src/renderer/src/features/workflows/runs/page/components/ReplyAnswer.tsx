@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { useSubmitAnswer } from "#renderer/features/workflows/hooks/useWorkflowAnswer.js";
 
 import type { WorkflowStepQuestion } from "@ai-sidekicks/contracts/workflow/run/step/record";
 
@@ -34,12 +35,15 @@ export function ReplyAnswer(props: {
   const fieldId = useId();
   const clock = useClock();
   const [text, setText] = useState("");
+  const submit = useSubmitAnswer();
   const answer = useWorkflowCall(
     (typed: string) =>
-      callDaemon(bridge, "question.resolve", {
-        questionId: question.questionId,
-        answers: [{ kind: "typed", text: typed }],
-      }),
+      submit(
+        callDaemon(bridge, "question.resolve", {
+          questionId: question.questionId,
+          answers: [{ kind: "typed", text: typed }],
+        }),
+      ),
     () => {
       // The question's answer carries no instant, so the window's clock stands in until the
       // daemon's own record replaces it, and the answer says so.

@@ -1,4 +1,8 @@
 import { useId } from "react";
+import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
+import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+import { useWorkflowAnswer } from "#renderer/features/workflows/hooks/useWorkflowAnswer.js";
+import { stepKeyText } from "../address.js";
 
 import type { WorkflowNodeKindId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
@@ -41,6 +45,24 @@ export interface StepBlockerProps {
  * which has no way back. A step that waits on nobody draws nothing here.
  */
 export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
+  const { step } = props;
+  const { press, elsewhere } = useWorkflowAnswer(
+    step.workflowRunId + "/" + stepKeyText(step),
+    step.status === "waiting" &&
+      (step.waitCause === "approval" ||
+        step.waitCause === "form" ||
+        (step.waitCause === "reply" && step.question !== undefined)),
+    step.resolution?.deviceId,
+  );
+  const content = (
+    <AnsweringCard value={press}>
+      <StepContent {...props} />
+    </AnsweringCard>
+  );
+  return elsewhere ? <AnsweredOn deviceId={elsewhere}>{content}</AnsweredOn> : content;
+}
+
+function StepContent(props: StepBlockerProps): React.JSX.Element | null {
   const { run, step } = props;
   const clockLocale = useClockLocale();
   const promptId = useId();

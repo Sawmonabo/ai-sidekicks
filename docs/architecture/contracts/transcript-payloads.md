@@ -731,6 +731,30 @@ interface QuestionWaitSettledPayload {
   deviceId?: DeviceId; // The connection that answered, absent on timeout or cancellation.
 }
 
+// question.list — on recovery only, displayed names the cards seen before a gap. The session
+// returns committed answers in log order for those cards only, without message or answer text.
+interface AnswerCard {
+  kind: "question" | "wait" | "approval" | "plan";
+  id: string; // UUID of the question, workflow wait, approval request or plan
+}
+interface CardAnswer {
+  card: AnswerCard;
+  deviceId: DeviceId;
+  clientResolutionId?: ClientUuid; // the winning approval press
+}
+interface QuestionListRequest {
+  sessionId: SessionId;
+  displayed?: AnswerCard[]; // 1 through CARD_ANSWER_PAGE_SIZE
+}
+interface QuestionListResponse {
+  questions: QuestionAskedPayload[];
+  receipt?: QuestionReceipt;
+  answers?: CardAnswer[];
+}
+type QuestionReceipt =
+  | { kind: "wait"; waitId: string; outcome: "answered" | "timedOut" | "ended"; at: string }
+  | { kind: "chain"; workflowRunId: WorkflowRunId };
+
 // question.resolve — one call answers every page, or closes a tool server's form unanswered.
 // Per question the answer is exactly one of: the
 // picked labels, typed text, a secret, a picked folder's path, or a skip — which is why the arms

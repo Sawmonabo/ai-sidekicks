@@ -91,6 +91,7 @@ function pendingFeed(
         clock,
         origin: "pending-approvals",
         shouldRetryFailedReads: true,
+        isPartlyFailed: () => answers.cards.hasMissedAnswers,
         read: async (signal) => {
           let afterCursor: ApprovalRequestId | undefined;
           const pending: ApprovalProjectionRow[] = [];
@@ -110,13 +111,20 @@ function pendingFeed(
             pending.push(...page.approvals);
             afterCursor = page.nextCursor;
           } while (afterCursor !== undefined);
+          if (answers.cards.hasMissedAnswers)
+            await answers.cards.recover(bridge, sessionId, signal);
           return pending;
         },
         subscribe: (refresh) =>
-          subscribeToSessionEventKinds(session, APPROVAL_EVENT_KINDS, () => {
-            answers.reconcile(undefined);
-            refresh();
-          }),
+          subscribeToSessionEventKinds(
+            session,
+            APPROVAL_EVENT_KINDS,
+            () => {
+              answers.reconcile(undefined);
+              refresh();
+            },
+            answers.cards.admit,
+          ),
       });
       let settled = answers.snapshot().settled;
       const stopAnswers = answers.subscribe(() => {

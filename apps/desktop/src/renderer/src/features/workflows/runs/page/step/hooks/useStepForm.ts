@@ -17,6 +17,7 @@ import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useSubmitAnswer } from "#renderer/features/workflows/hooks/useWorkflowAnswer.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import {
@@ -198,6 +199,7 @@ export function useStepForm(
     [clock, form, saveDraft, typed],
   );
 
+  const submitAnswer = useSubmitAnswer();
   const submission = useWorkflowCall(
     (request: {
       readonly fields: Record<string, unknown>;
@@ -211,12 +213,12 @@ export function useStepForm(
       if (pending !== undefined) clock.cancel(pending.handle);
       pendingSave.current = undefined;
       queuedDraft.current = undefined;
-      return callDaemon(bridge, "workflow.humanForm.submit", { ...stepKey, ...request }).then(
-        (reply) => {
-          if (reply.status === "refused" && unsaved !== undefined) saveDraft(unsaved);
-          return reply;
-        },
-      );
+      return submitAnswer(
+        callDaemon(bridge, "workflow.humanForm.submit", { ...stepKey, ...request }),
+      ).then((reply) => {
+        if (reply.status === "refused" && unsaved !== undefined) saveDraft(unsaved);
+        return reply;
+      });
     },
     (submitted) => {
       onAnswered({ kind: "answered", at: submitted.submittedAt });

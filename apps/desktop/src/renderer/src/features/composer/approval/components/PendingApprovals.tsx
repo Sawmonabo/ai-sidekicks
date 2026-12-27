@@ -25,6 +25,9 @@ import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProj
 import { sessionWorktreeName } from "#renderer/store/projects/list.js";
 import type { ApprovalCommandInput } from "../contributions/commands.js";
 import type { ApprovalPlace } from "../summary.js";
+import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
+import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+import { ComposerAnswers } from "../../card-answers.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { prefersReducedMotion } from "#renderer/lib/reduced-motion.js";
@@ -99,6 +102,9 @@ export function ApprovalProvider(props: {
   const read = list?.read;
   const state = read?.state;
   const answers = useMemo(() => approvalAnswersFor(sessionStore), [sessionStore]);
+  const screen = answers.cards.inWindow(frameStore);
+  const receipts = useSyncExternalStore(screen.subscribe, screen.snapshot);
+  useLayoutEffect(() => answers.cards.watch(screen), [answers, screen]);
   const projection = useSyncExternalStore(answers.subscribeToProjection, answers.projection);
   const { resolvingApprovalIds, resolveRefusalByApprovalId, settled } = useSyncExternalStore(
     answers.subscribe,
@@ -188,9 +194,11 @@ export function ApprovalProvider(props: {
           resolve={(request) => resolve(request, "command")}
         />
       )}
-      <ApprovalSession value={sessionStore}>
-        <ApprovalLocation value={location}>{props.children}</ApprovalLocation>
-      </ApprovalSession>
+      <ComposerAnswers value={{ screen, receipts }}>
+        <ApprovalSession value={sessionStore}>
+          <ApprovalLocation value={location}>{props.children}</ApprovalLocation>
+        </ApprovalSession>
+      </ComposerAnswers>
     </Approvals>
   );
 }
@@ -204,11 +212,26 @@ export function useHasPendingApprovals(): boolean {
 export function PendingApprovals(props: {
   readonly runId?: RunId;
   readonly mayFocus?: (() => boolean) | undefined;
+  readonly fallback?: React.ReactNode;
 }): React.JSX.Element | null {
   const reading = useContext(Approvals);
   const pending = reading?.pending ?? NO_APPROVALS;
+  const answers = useContext(ComposerAnswers);
+  const screen = answers?.screen;
+  const answer = answers?.receipts.approval;
   useDismissCompletionOnCard(props.runId === undefined ? pending[0]?.id : undefined);
   const ownsCard = props.runId === undefined || reading?.detached === true;
+  const record = pending[0];
+  useLayoutEffect(() => {
+    if (ownsCard)
+      screen?.display("approval", record ? [{ kind: "approval", id: record.id }] : [], {
+        detachedRunId: props.runId,
+        chainRunId:
+          record?.holder.kind === "wait" && record.holder.nodeId === undefined
+            ? record.holder.workflowRunId
+            : undefined,
+      });
+  }, [ownsCard, screen, record, props.runId]);
   const cardRoot = useRef<HTMLDivElement>(null);
   useApprovalArrivalAnnouncement(
     ownsCard ? pending : NO_APPROVALS,
@@ -229,18 +252,25 @@ export function PendingApprovals(props: {
     resolve,
   } = reading;
   const WorkflowSession = workflowSession.renderer();
-  const record = pending[0];
+  const receipt =
+    ownsCard &&
+    answer?.deviceId &&
+    answer.detachedRunId === props.runId &&
+    record?.id !== answer.card.id ? (
+      <AnsweredOn deviceId={answer.deviceId}>{props.fallback}</AnsweredOn>
+    ) : null;
+  if (!record && refusal === undefined) return receipt;
   if (
     props.runId !== undefined &&
     !(reading.detached && refusal && !record) &&
     (record?.holder.kind !== "run" || record.holder.runId !== props.runId)
   )
     return null;
-  if (!record && refusal === undefined) return null;
   const position =
     reading.count > 1 ? `${formatCount(1)} of ${formatCount(reading.count)}` : undefined;
   return (
     <div ref={cardRoot} className="meridian-pending-approvals">
+      {receipt}
       {refusal === undefined ? null : (
         <InlineRefusal
           code={refusal.code}
@@ -258,13 +288,15 @@ export function PendingApprovals(props: {
           <QuestionHeader header={record.requestedBy}>
             {position && <span className="meridian-composer-prompt__page">{position}</span>}
           </QuestionHeader>
-          <WorkflowSession
-            question={{
-              kind: "chain",
-              workflowRunId: record.holder.workflowRunId,
-              onAnswered: refresh,
-            }}
-          />
+          <AnsweringCard value={() => screen?.press({ kind: "approval", id: record.id })}>
+            <WorkflowSession
+              question={{
+                kind: "chain",
+                workflowRunId: record.holder.workflowRunId,
+                onAnswered: refresh,
+              }}
+            />
+          </AnsweringCard>
         </section>
       ) : (
         <ApprovalCard

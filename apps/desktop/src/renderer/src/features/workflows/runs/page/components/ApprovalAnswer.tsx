@@ -1,4 +1,5 @@
 import type { ApprovalDecision } from "@ai-sidekicks/contracts/approval";
+import { useSubmitAnswer } from "#renderer/features/workflows/hooks/useWorkflowAnswer.js";
 import type {
   WorkflowStepKey,
   WorkflowStepResolution,
@@ -26,9 +27,12 @@ export function ApprovalAnswer(props: {
 }): React.JSX.Element {
   const { bridge, step } = props;
   const { workflowRunId, executionIndex } = step;
+  const submit = useSubmitAnswer();
   const answer = useWorkflowCall(
     (decision: ApprovalDecision) =>
-      callDaemon(bridge, "workflow.gate.resolve", { workflowRunId, executionIndex, decision }),
+      submit(
+        callDaemon(bridge, "workflow.gate.resolve", { workflowRunId, executionIndex, decision }),
+      ),
     (resolved, decision) => {
       props.onAnswered({ kind: decision, at: resolved.decidedAt });
     },

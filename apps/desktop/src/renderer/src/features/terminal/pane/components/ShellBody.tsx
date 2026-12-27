@@ -13,6 +13,7 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { useOpenWebLink } from "#renderer/services/daemon/session/hooks/useOpenWebLink.js";
+import { useDeviceName } from "#renderer/services/daemon/hooks/useDeviceList.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -219,8 +220,6 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
 }
 
 // The take is bound to the pane's own output subscription, so the line is drawn once it is open.
-// No reader of a holding device's name exists yet, so a device's hold draws nothing until one is
-// wired in.
 function ShellLeaseLine(props: {
   readonly bridge: PlatformBridge;
   readonly sessionId: SessionId;
@@ -236,12 +235,15 @@ function ShellLeaseLine(props: {
     lease.holderDeviceId,
   );
   const stopRun = useStopRun(bridge, sessionId, lease.holderCommandId);
+  const deviceName = useDeviceName(
+    lease.holder === "held-by-another-device" ? (lease.holderDeviceId ?? undefined) : undefined,
+  );
   return (
     <LeaseLine
       bridge={bridge}
       sessionStore={sessionStore}
       state={lease}
-      deviceName={undefined}
+      deviceName={deviceName}
       takeShell={takeShell}
       stopRun={stopRun}
     />

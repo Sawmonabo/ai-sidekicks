@@ -11,6 +11,7 @@
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 
 import { isRepairEdge } from "../../reads/triggers.js";
+import type { ProjectedSessionEvent } from "../entities/vocabulary.js";
 import type { SessionStore } from "../store.js";
 
 /**
@@ -23,6 +24,7 @@ export function subscribeToSessionEventKinds(
   sessionStore: SessionStore,
   watchedKinds: readonly SessionEventType[],
   onChangeSignal: () => void,
+  onAdmission?: (batch: readonly ProjectedSessionEvent[], repaired: boolean) => void,
 ): () => void {
   const watched = new Set<string>(watchedKinds);
   let lastSeenCursor = sessionStore.snapshot().cursor;
@@ -32,6 +34,7 @@ export function subscribeToSessionEventKinds(
       return;
     }
     lastSeenCursor = state.cursor;
+    onAdmission?.(state.lastAdmittedEvents, isRepaired);
     if (isRepaired || state.lastAdmittedEvents.some((event) => watched.has(event.kind))) {
       onChangeSignal();
     }

@@ -15,6 +15,7 @@ import { approvalRequestKey } from "#renderer/store/session/waiting-on-person/st
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { canApproveOnce, isSettledAnswer, type AnswerText } from "./offer.js";
+import { SessionAnswers } from "../card-answers.js";
 
 const ANSWERS = new HeldValueKey<ApprovalAnswers>();
 
@@ -76,6 +77,7 @@ interface Answers {
 }
 
 class ApprovalAnswers {
+  public readonly cards = new SessionAnswers();
   readonly #session: SessionStore | undefined;
   readonly #drafts = new Map<string, ApprovalDraft>();
   readonly #announced = new Set<string>();
@@ -205,7 +207,9 @@ class ApprovalAnswers {
     };
     this.#changes.emit();
 
-    const reply = await callDaemon(bridge, "approval.resolve", request);
+    const press = this.cards.inWindow(frame).press({ kind: "approval", id });
+    const submitted = callDaemon(bridge, "approval.resolve", request);
+    const reply = await (press?.track(submitted, request.clientResolutionId) ?? submitted);
     const resolving = new Set(this.#answers.resolvingApprovalIds);
     resolving.delete(id);
     const failures = new Map(this.#answers.resolveRefusalByApprovalId);

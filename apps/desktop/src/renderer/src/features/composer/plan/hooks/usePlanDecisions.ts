@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useContext, useLayoutEffect, useRef, useState } from "react";
+import { ComposerAnswers } from "../../card-answers.js";
 import type { PlanPendingResponse, PlanResolveRequest } from "@ai-sidekicks/contracts/plan";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -21,6 +22,7 @@ export function usePlanDecisions(
   openSession: (sessionId: SessionId) => void,
 ): PlanDecisions {
   const clock = useClock();
+  const answers = useContext(ComposerAnswers);
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     session,
@@ -63,7 +65,9 @@ export function usePlanDecisions(
     active.current = request;
     setSending(request);
     setFailed(undefined);
-    void callDaemon(bridge, "plan.resolve", request).then((reply) => {
+    const press = answers?.screen.press({ kind: "plan", id: request.planId });
+    const submitted = callDaemon(bridge, "plan.resolve", request);
+    void (press?.track(submitted) ?? submitted).then((reply) => {
       if (active.current !== request) return;
       active.current = undefined;
       setSending(undefined);

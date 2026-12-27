@@ -1,0 +1,8 @@
+.meridian-answered-on {
+  margin: 0;
+  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text-faint);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}

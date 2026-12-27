@@ -21,7 +21,7 @@ pub(crate) fn register_questions(
     let records = Arc::clone(&questions);
     registry.register::<QuestionList, _>(move |request, _| {
         let records = Arc::clone(&records);
-        async move { Ok(records.list(request.session_id).await?) }.boxed()
+        async move { Ok(records.list(request).await?) }.boxed()
     })?;
     registry.register::<QuestionResolve, _>(move |request, context: HandlerContext| {
         let (questions, queue) = (Arc::clone(&questions), Arc::clone(&queue));

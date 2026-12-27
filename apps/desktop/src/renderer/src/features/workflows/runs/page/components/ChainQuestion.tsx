@@ -1,4 +1,10 @@
 import { useContext, useState } from "react";
+import { AnsweredOn } from "#renderer/components/AnsweredOn/AnsweredOn.js";
+import { AnsweringCard } from "#renderer/components/AnsweredOn/press.js";
+import {
+  useSubmitAnswer,
+  useWorkflowAnswer,
+} from "#renderer/features/workflows/hooks/useWorkflowAnswer.js";
 
 import type { ApprovalDecision } from "@ai-sidekicks/contracts/approval";
 import type {
@@ -46,12 +52,18 @@ export function ChainQuestion(
 ): React.JSX.Element {
   const [receipt, setReceipt] = useState<AnsweredChainQuestion>();
   const answered = props.question.state === "answered" ? props.question : receipt;
+  const { press, elsewhere } = useWorkflowAnswer(
+    props.chainRoot.runId,
+    answered === undefined,
+    answered?.deviceId,
+  );
   if (answered !== undefined) {
-    return (
+    const content = (
       <p className="meridian-workflow-run__chain-receipt">
         <FigureSentence parts={chainReceipt(answered)} />
       </p>
     );
+    return elsewhere ? <AnsweredOn deviceId={elsewhere}>{content}</AnsweredOn> : content;
   }
   const prompt: ChainPrompt = {
     chainRoot: props.chainRoot,
@@ -61,15 +73,19 @@ export function ChainQuestion(
       props.onAnswered();
     },
   };
-  return props.isSession ? (
-    <SessionChainQuestion {...prompt} />
-  ) : (
-    <OpenChainQuestion
-      {...prompt}
-      isSession={false}
-      isMainAnswer={props.isMainAnswer === true}
-      nowMs={props.nowMs}
-    />
+  return (
+    <AnsweringCard value={press}>
+      {props.isSession ? (
+        <SessionChainQuestion {...prompt} />
+      ) : (
+        <OpenChainQuestion
+          {...prompt}
+          isSession={false}
+          isMainAnswer={props.isMainAnswer === true}
+          nowMs={props.nowMs}
+        />
+      )}
+    </AnsweringCard>
   );
 }
 
@@ -110,13 +126,16 @@ function OpenChainQuestion(
   },
 ): React.JSX.Element {
   const { chainRoot, bridge } = props;
+  const submit = useSubmitAnswer();
   const clockLocale = useClockLocale();
   const answer = useWorkflowCall(
     (decision: ApprovalDecision) =>
-      callDaemon(bridge, "workflow.gate.resolve", {
-        workflowRunId: chainRoot.runId,
-        decision,
-      }),
+      submit(
+        callDaemon(bridge, "workflow.gate.resolve", {
+          workflowRunId: chainRoot.runId,
+          decision,
+        }),
+      ),
     (resolved, decision) => {
       props.onAnswered({
         state: "answered",

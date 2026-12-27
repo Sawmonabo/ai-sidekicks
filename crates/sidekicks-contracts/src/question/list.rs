@@ -3,10 +3,55 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{QuestionAskedPayload, QuestionWaitOutcome};
+use super::{CARD_ANSWER_PAGE_SIZE, QuestionAskedPayload, QuestionWaitOutcome};
 use crate::session::id::SessionId;
+use crate::trust_statement::DeviceId;
+use crate::wire::id::{ClientUuid, UuidTextForm};
 use crate::wire::instant::WireInstant;
+use crate::wire::list::BoundedVec;
 use crate::workflow::run::id::WorkflowRunId;
+
+/// Where the card's id is recorded in the session log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum AnswerCardKind {
+    /// A permission request or workflow approval.
+    Approval,
+    /// An agent's question or a tool server's form.
+    Question,
+    /// A workflow's form or chat reply, addressed by wait id.
+    Wait,
+    /// A proposed plan.
+    Plan,
+}
+
+/// One composer card visible before a gap in the session stream.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnswerCard {
+    /// The kind of ask.
+    pub kind: AnswerCardKind,
+    /// The approval request, question, workflow wait or plan id.
+    pub id: UuidTextForm,
+}
+
+/// The device that settled a displayed card, read from the session log without the answer text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CardAnswer {
+    /// The displayed card.
+    pub card: AnswerCard,
+    /// The device that answered.
+    pub device_id: DeviceId,
+    /// Which approval press was accepted, where recorded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ClientUuid")]
+    pub client_resolution_id: Option<ClientUuid>,
+}
 
 /// The session whose questions are shown above its message box.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -15,6 +60,14 @@ use crate::workflow::run::id::WorkflowRunId;
 pub struct QuestionListRequest {
     /// The session.
     pub session_id: SessionId,
+    /// Cards visible here when the stream lost events. Omitted on ordinary list reads.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "BoundedVec<AnswerCard, 1, CARD_ANSWER_PAGE_SIZE>")]
+    pub displayed: Option<BoundedVec<AnswerCard, 1, CARD_ANSWER_PAGE_SIZE>>,
 }
 
 /// The latest workflow receipt, cleared by another card or the person's next message.
@@ -29,6 +82,8 @@ pub struct QuestionListRequest {
 pub enum QuestionReceipt {
     /// A workflow form or chat reply settled.
     Wait {
+        /// The wait whose card this replaces.
+        wait_id: UuidTextForm,
         /// How the wait ended.
         outcome: QuestionWaitOutcome,
         /// When the wait ended.
@@ -59,4 +114,7 @@ pub struct QuestionListResponse {
     #[schemars(with = "QuestionReceipt")]
     #[garde(dive)]
     pub receipt: Option<QuestionReceipt>,
+    /// Committed device answers to the displayed cards, in log order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<CardAnswer>,
 }
