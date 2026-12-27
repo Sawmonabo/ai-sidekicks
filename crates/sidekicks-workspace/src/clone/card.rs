@@ -364,10 +364,10 @@ fn drop_if_idle(cards: &mut HashMap<ProjectId, CloneCard>, project_id: ProjectId
     }
 }
 
-/// `text` as a line of the card: NULs dropped and cut to [`PROJECT_CLONE_LINE_MAX_LEN`] code
+/// `text` as a line of the card: addresses sanitized, NULs dropped and cut to [`PROJECT_CLONE_LINE_MAX_LEN`] code
 /// points; `None` when nothing but space is left.
 pub(crate) fn clone_line(text: &str) -> Option<CloneLine> {
-    let text = text.replace('\0', "");
+    let text = super::destination::displayed_text(&text.replace('\0', ""));
     CloneLine::new(cut_to_code_points(&text, PROJECT_CLONE_LINE_MAX_LEN).to_owned()).ok()
 }
 

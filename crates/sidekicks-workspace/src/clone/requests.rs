@@ -18,7 +18,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::text_column;
 
-use crate::clone::destination::address_without_credentials;
+use crate::clone::destination::StoredAddress;
 use crate::project::records::ProjectReadError;
 
 /// The statements the key record's read prepares, counted into the read pool's statement capacity.
@@ -47,10 +47,10 @@ pub(crate) struct CloneRequestFields([Value; 4]);
 
 impl CloneRequestFields {
     /// The fields of `request`, in the record's columns' form.
-    pub(crate) fn of(request: &ProjectCloneStartRequest) -> Self {
+    pub(crate) fn of(request: &ProjectCloneStartRequest, address: &StoredAddress) -> Self {
         let place = request.place.clone().map(Place::Wsl);
         Self([
-            Value::Text(address_without_credentials(request.url.as_str())),
+            Value::Text(address.as_str().to_owned()),
             Value::from(
                 request
                     .parent_folder

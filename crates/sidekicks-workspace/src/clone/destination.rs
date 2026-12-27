@@ -1,7 +1,7 @@
 //! Where a clone goes and whether it may: the repository's name as git reads it from the address,
 //! the folder that name makes inside the clone folder, and whether that folder is free to clone
 //! into. Two addresses are compared by the repository they name, whatever transport reaches it, and
-//! an address is kept with no user or password in it. Git clones into a folder the daemon makes
+//! stored network URLs omit credentials. Git clones into a folder the daemon makes
 //! beside the destination and knows by its identity, which alone a failure removes, and a finished
 //! clone is renamed into place.
 
@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
+use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::{EntryIdentity, PathRules, entry_identity, resolve_path};
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::random_hex::random_hex;
@@ -37,15 +38,44 @@ static ADDRESS_CREDENTIALS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new("^([A-Za-z][A-Za-z0-9+.-]*://)[^/?#]*@").expect("the pattern is valid")
 });
 
+// Git and credential helpers can report a URL with the user already removed.
+// Sanitize each printed address independently, before a card line is cut.
+static PRINTED_ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[A-Za-z][A-Za-z0-9+.-]*://\S+").expect("a valid address pattern")
+});
+
+/// The only form of the submitted address allowed in project records, names,
+/// request replay, progress or the clone's origin.
+#[derive(Clone, Debug)]
+pub(crate) struct StoredAddress(String);
+
+impl StoredAddress {
+    pub(crate) fn new(url: &str) -> Self {
+        Self(address_without_credentials(url))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+pub(super) fn displayed_text(text: &str) -> String {
+    let cleaned = PRINTED_ADDRESS.replace_all(text, |parts: &regex::Captures<'_>| {
+        address_without_credentials(&parts[0])
+    });
+    scrub_credentials(&cleaned)
+}
+
 // Random bytes in a staged clone's folder name, so two clones of one name never meet.
 const STAGED_CLONE_SUFFIX_BYTES: usize = 6;
 
-/// The repository's name as `git clone` reads it from the address, which the daemon hands to git
-/// as typed, by the running system's path separators: the last path part after the scheme, any
+/// The repository's name from the retained address, following Git's rules for the
+/// running system's path separators: the last path part after the scheme, any
 /// user and a lone host's port, with trailing separators and spaces, `/.git` and `.git` dropped
 /// (`https://host/team/app.git` reads `app`), and each run of control characters and spaces made
 /// one space. `None` when the address leaves no name, which no clone may use as a folder.
-pub(crate) fn repository_name_of(url: &str) -> Option<String> {
+pub(super) fn repository_name_of(url: &StoredAddress) -> Option<String> {
+    let url = url.as_str();
     let is_separator = |character: char| PathRules::NATIVE.is_separator(character);
     let mut rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     let host_end = rest.find(is_separator).unwrap_or(rest.len());
@@ -108,7 +138,9 @@ fn is_git_space(character: char) -> bool {
 /// name one repository), and the absolute path for a local one or an address no rule reads. Fails
 /// only as [`resolve_path`] fails, when the daemon's working folder cannot be read.
 pub(crate) fn repository_key_of(url: &str) -> io::Result<String> {
-    let address = url
+    let retained = StoredAddress::new(url);
+    let address = retained
+        .as_str()
         .trim_matches(is_ecmascript_whitespace)
         .trim_end_matches('/');
     let address = address.strip_suffix(".git").unwrap_or(address);
@@ -158,15 +190,28 @@ fn has_git_drive_prefix(address: &str) -> bool {
     address.chars().nth(1) == Some(':')
 }
 
-/// The address with any user and password taken out (`https://ana:token@host/app.git` reads
-/// `https://host/app.git`), for keeping it; git still runs with the address as typed.
-pub(crate) fn address_without_credentials(url: &str) -> String {
-    ADDRESS_CREDENTIALS.replace(url, "$1").into_owned()
+// Only a scheme URL has query and fragment components. In local paths and
+// scp-like names those characters are literal, and the SSH user selects the account.
+fn address_without_credentials(url: &str) -> String {
+    let address = url.trim_matches(is_ecmascript_whitespace);
+    if !NETWORK_ADDRESS.is_match(address)
+        || (PathRules::NATIVE.has_drive_letters() && has_git_drive_prefix(address))
+    {
+        return url.to_owned();
+    }
+    let end = address.find(['?', '#']).unwrap_or(address.len());
+    let stored = ADDRESS_CREDENTIALS.replace(&address[..end], "$1");
+    if stored == address {
+        url.to_owned()
+    } else {
+        stored.into_owned()
+    }
 }
 
 /// The name for progress, including a network repository's group but no host or user.
 /// A local address shows only its own folder name.
-pub(crate) fn repository_label(url: &str, name: &str) -> String {
+pub(super) fn repository_label(url: &StoredAddress, name: &str) -> String {
+    let url = url.as_str();
     let group = |path: &str| {
         let path = path.trim_matches('/').trim_end_matches("/.git");
         path.rsplit_once('/')
@@ -182,18 +227,6 @@ pub(crate) fn repository_label(url: &str, name: &str) -> String {
         return group(parsed.path());
     }
     name.to_owned()
-}
-
-/// A saved address is already free of user information. Omit any network query or fragment,
-/// which may also hold a temporary token, from the address offered for editing.
-pub(crate) fn retry_address(url: &str) -> &str {
-    if NETWORK_ADDRESS.is_match(url) {
-        url.split(['?', '#'])
-            .next()
-            .expect("split has a first part")
-    } else {
-        url
-    }
 }
 
 /// A clone destination as it stands: not there, an empty folder, or holding something.
@@ -256,7 +289,7 @@ pub(crate) enum StagedCloneError {
     #[error("the clone's folder could not be named")]
     Naming(#[source] getrandom::Error),
     /// Something other than the folder this call made stood at its path when it was read.
-    #[error("the clone's folder was replaced as it was made")]
+    #[error("the clone's staging folder was replaced")]
     Replaced,
     /// A file-system call on the folder or its parent failed.
     #[error("a file-system call on the clone's folder failed")]
@@ -350,6 +383,16 @@ pub(crate) async fn remove_staged_clone(folder: &StagedClone) -> Result<(), Stag
     Ok(())
 }
 
+impl StagedClone {
+    /// Recheck ownership before another Git write or the move into place.
+    pub(super) async fn require_current(&self) -> Result<(), StagedCloneError> {
+        if read_folder_identity(self.path.clone()).await? != Some(self.identity) {
+            return Err(StagedCloneError::Replaced);
+        }
+        Ok(())
+    }
+}
+
 /// Renames a finished staged clone's folder to `destination`, first removing an empty folder
 /// there, and answers it at its new path. Answers `None`, moving nothing, when the destination
 /// holds anything; fails with any other error of the removal or the rename.
@@ -357,6 +400,7 @@ pub(crate) async fn move_staged_clone_into_place(
     folder: &StagedClone,
     destination: &Path,
 ) -> io::Result<Option<StagedClone>> {
+    folder.require_current().await.map_err(io::Error::other)?;
     // Removing only an empty folder means a folder that filled is refused, never emptied.
     match tokio::fs::remove_dir(destination).await.none_if_missing() {
         Ok(_) => {}

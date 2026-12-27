@@ -413,13 +413,12 @@ async fn a_clone_with_a_submodule_attaches_and_its_key_answers_a_resend_and_refu
     service.close(WAIT).await.expect("the service closes");
 }
 
-// Kills the typed address's replacement dropped: the hook's failure line echoes the address as
-// typed, which git itself prints only without its credentials.
+// A personal hook can echo the clone's origin on the same line as its failure.
 #[tokio::test]
 async fn a_failed_clone_keeps_no_credential_in_its_record_or_its_card() {
     let harness = Harness::new().await;
     let hooks = harness.folder.join("hooks");
-    // The hook's line names the clone's origin as git keeps it, the address as typed.
+    // The hook reads the repository's config, as a real post-checkout hook can.
     std::fs::create_dir(&hooks).expect("the hooks folder is made");
     write_file_atomically(
         &hooks.join("post-checkout"),

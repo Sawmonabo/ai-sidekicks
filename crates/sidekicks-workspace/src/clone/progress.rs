@@ -11,7 +11,6 @@ use sidekicks_contracts::repo::clone::{
 use sidekicks_contracts::wire::integer::BoundedInt;
 use sidekicks_contracts::wire::text::{ECMASCRIPT_WHITESPACE_CLASS, is_ecmascript_whitespace};
 use sidekicks_std::terminal_text::strip_terminal_controls;
-use sidekicks_std::text_cut::cut_to_code_points;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -37,6 +36,7 @@ const PENDING_TEXT_MAX_LEN: usize = 4 * PROJECT_CLONE_LINE_MAX_LEN;
 pub(crate) struct GitProgressReader<OnProgress: FnMut(ProjectCloneProgress)> {
     on_progress: OnProgress,
     pending_text: String,
+    discard_address: bool,
     drawing: Option<CloneLine>,
     last_error_line: Option<CloneLine>,
     last_line: Option<CloneLine>,
@@ -48,6 +48,7 @@ impl<OnProgress: FnMut(ProjectCloneProgress)> GitProgressReader<OnProgress> {
         Self {
             on_progress,
             pending_text: String::new(),
+            discard_address: false,
             drawing: None,
             last_error_line: None,
             last_line: None,
@@ -70,7 +71,15 @@ impl<OnProgress: FnMut(ProjectCloneProgress)> GitProgressReader<OnProgress> {
             }
             None => text.as_str(),
         };
-        last_code_points(unfinished, PENDING_TEXT_MAX_LEN).clone_into(&mut self.pending_text);
+        let suffix = last_code_points(unfinished, PENDING_TEXT_MAX_LEN);
+        // Once the scheme has scrolled out of a long drawing, no suffix alone
+        // can establish which part was a password or query.
+        if suffix.len() != unfinished.len()
+            && strip_terminal_controls(unfinished.as_bytes()).contains("://")
+        {
+            self.discard_address = true;
+        }
+        suffix.clone_into(&mut self.pending_text);
     }
 
     /// The line a failure is told with once git has exited: git's last `fatal:` or `error:` line,
@@ -85,13 +94,16 @@ impl<OnProgress: FnMut(ProjectCloneProgress)> GitProgressReader<OnProgress> {
     // A carriage return redraws progress at once. Only the drawing that survives to the end
     // of the line can explain a failure, including when the CR and LF arrive separately.
     fn read_drawing(&mut self, raw_line: &str) {
+        if std::mem::take(&mut self.discard_address) {
+            self.drawing = None;
+            return;
+        }
         let shown = strip_terminal_controls(raw_line.as_bytes());
         if shown.is_empty() {
             return;
         }
         let trimmed = shown.trim_matches(is_ecmascript_whitespace);
-        let text = cut_to_code_points(trimmed, PROJECT_CLONE_LINE_MAX_LEN);
-        self.drawing = CloneLine::new(text.to_owned()).ok();
+        self.drawing = super::card::clone_line(trimmed);
         if let Some(line) = &self.drawing
             && let Some(progress) = progress_of(line.as_str())
         {

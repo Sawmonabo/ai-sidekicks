@@ -31,6 +31,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
+use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::missing_entry::is_missing_entry;
@@ -44,8 +45,8 @@ use tracing::warn;
 use crate::clone::askpass::broker::{AskpassBroker, AskpassBrokerError};
 use crate::clone::card::{CloneCards, status_of_outcome};
 use crate::clone::destination::{
-    DestinationState, StagedClone, StagedFolder, repository_label, repository_name_of,
-    retry_address,
+    DestinationState, StagedClone, StagedFolder, StoredAddress, repository_label,
+    repository_name_of,
 };
 use crate::clone::large_files::{LargeFilesReadError, is_large_files_installed, keeps_large_files};
 use crate::clone::requests::{
@@ -220,14 +221,19 @@ impl CloneService {
         let (folder, place, source, saved) = self
             .clone_parent(request.parent_folder.as_ref(), None, request.project_id)
             .await?;
+        let saved = saved.as_deref().map(StoredAddress::new);
         let retry_url = saved
-            .as_deref()
-            .map(|url| FreeFormText::new(retry_address(url).to_owned()))
+            .as_ref()
+            .map(|url| FreeFormText::new(url.as_str().to_owned()))
             .transpose()?;
-        let url = request.url.as_ref().or(retry_url.as_ref());
+        let url = request
+            .url
+            .as_ref()
+            .map(|url| StoredAddress::new(url.as_str()))
+            .or(saved);
         let mut destination = None;
         let mut repository = None;
-        if let Some(url) = url.map(FreeFormText::as_str)
+        if let Some(url) = &url
             && let Some(name) = repository_name_of(url)
         {
             let path = wsl::join(place.as_ref(), &folder, &name);
@@ -268,7 +274,8 @@ impl CloneService {
             None => None,
         };
         let _starting = self.starts.acquire(()).await;
-        let fields = CloneRequestFields::of(&request);
+        let address = StoredAddress::new(request.url.as_str());
+        let fields = CloneRequestFields::of(&request, &address);
         let key = &request.client_idempotency_key;
         let record = read_key_record(&self.reads, key, fields.clone()).await?;
         if self.cards.withdrawals.is_armed(key) {
@@ -292,11 +299,13 @@ impl CloneService {
         if wsl::distribution_place(place.as_ref()).is_none() {
             refuse_parent_folder_not_unicode(&parent_folder).await?;
         }
-        let url = request.url.as_str();
-        if let Some(project_id) = self.find_attached_project_of(url, place.as_ref()).await? {
+        if let Some(project_id) = self
+            .find_attached_project_of(address.as_str(), place.as_ref())
+            .await?
+        {
             return self.answer_with_key(&fields, key, project_id).await;
         }
-        let Some(name) = repository_name_of(url) else {
+        let Some(name) = repository_name_of(&address) else {
             let line =
                 CloneLine::new(NO_DIRECTORY_NAME_LINE.to_owned()).expect("git's line has words");
             return Err(RepoRefusal::CloneRefused {
@@ -328,7 +337,7 @@ impl CloneService {
         let project_id = match request.project_id {
             None => {
                 let project = CloningProject {
-                    clone_url: url.to_owned(),
+                    clone_url: address.clone(),
                     folder_path: destination.clone(),
                     name: ProjectName::new(
                         cut_to_code_points(&name, PROJECT_NAME_MAX_LEN).to_owned(),
@@ -343,7 +352,7 @@ impl CloneService {
             }
             Some(project_id) => {
                 let target = CloneTarget {
-                    clone_url: url.to_owned(),
+                    clone_url: address.clone(),
                     folder_path: destination.clone(),
                 };
                 self.projects
@@ -356,7 +365,8 @@ impl CloneService {
             place,
             project_id,
             key: request.client_idempotency_key,
-            url: url.to_owned(),
+            url: request.url.into_string(),
+            address,
             destination,
             destination_key,
         });
@@ -639,7 +649,7 @@ impl CloneService {
                 Ok(_) => {}
                 Err(error) => warn!(
                     project_id = %project_id,
-                    error = &error as &(dyn Error + 'static),
+                    error = %super::destination::displayed_text(&describe_error(&error)),
                     "a project was passed over by a clone's start: its origin could not be read"
                 ),
             }

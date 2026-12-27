@@ -32,7 +32,7 @@ use crate::clone::askpass::broker::{AskpassBroker, AskpassBrokerError, AskpassOw
 use crate::clone::askpass::relay;
 use crate::clone::card::{CloneActivity, CloneCards, clone_line, status_of_outcome};
 use crate::clone::destination::{
-    DestinationState, StagedClone, StagedCloneError, StagedFolder, address_without_credentials,
+    DestinationState, StagedClone, StagedCloneError, StagedFolder, StoredAddress,
 };
 use crate::clone::large_files::{
     LARGE_FILES_CLONE_OPTIONS, LargeFilesReadError, clone_repositories, is_large_files_installed,
@@ -42,7 +42,7 @@ use crate::clone::progress::GitProgressReader;
 use crate::clone::service::CloneAttachedListener;
 use crate::clone::storage::Storage;
 use crate::clone::streamed_git::{StreamedGitError, run_streamed_git};
-use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
+use crate::git::process::{GitCall, GitError, GitRunner, background_read, in_folder};
 use crate::project::service::clone_record::CloneEnd;
 use crate::project::service::{ProjectService, ProjectServiceError};
 use crate::schema::CloneOutcome;
@@ -92,6 +92,8 @@ pub(crate) struct CloneJob {
     pub(crate) project_id: ProjectId,
     /// The address, handed to git as typed.
     pub(crate) url: String,
+    /// Only this address may reach Git's origin or reflog.
+    pub(crate) address: StoredAddress,
     /// The folder the finished clone is moved to.
     pub(crate) destination: PathBuf,
     /// The destination as folders compare, which no other clone may fill while this one runs.
@@ -160,12 +162,13 @@ impl CloneRunError {
             | Self::Project(_)
             | Self::AskpassRelay(_)
             | Self::AskpassOwner(_) => {
+                let detail = super::destination::displayed_text(&describe_error(&self));
                 warn!(
                     project_id = %project_id,
-                    error = &self as &(dyn Error + 'static),
+                    %detail,
                     "a clone or large-files pull failed around git"
                 );
-                describe_error(&self)
+                detail
             }
         };
         clone_line(&text).expect("an error's message has words")
@@ -376,14 +379,9 @@ impl CloneRuns {
             }
             Err(CloneRunError::Canceled) => CloneEnd::Canceled,
             Err(CloneRunError::Interrupted) => CloneEnd::Interrupted,
-            Err(error) => {
-                // git prints the address it was given in some of its lines; the address is kept
-                // only without its credentials.
-                let line = without_typed_address(error.failure_line(project_id), &clone.url);
-                CloneEnd::Failed {
-                    line: line.into_string(),
-                }
-            }
+            Err(error) => CloneEnd::Failed {
+                line: error.failure_line(project_id).into_string(),
+            },
         };
         match self
             .end_short(project_id, clone.place.as_ref(), staged.as_ref(), end)
@@ -427,30 +425,40 @@ impl CloneRuns {
             .record_clone_staged(clone.project_id, &made.path, Some(&made.identity))
             .await?;
         *staged = Some(StagedFolder::Made(made.clone()));
-        let mut arguments: Vec<OsString> = Vec::new();
+        storage.check(&made).await?;
+        let mut options: Vec<OsString> = Vec::new();
         if has_large_files {
-            arguments.extend(LARGE_FILES_CLONE_OPTIONS.iter().map(OsString::from));
+            options.extend(LARGE_FILES_CLONE_OPTIONS.iter().map(OsString::from));
         }
+        let private = clone.address.as_str() != clone.url;
+        let mut arguments = options.clone();
         arguments.extend(
-            ["clone", "--recurse-submodules", "--progress", "--"]
+            ["clone", "--recurse-submodules", "--progress"]
                 .into_iter()
                 .map(OsString::from),
         );
-        arguments.push(OsString::from(&clone.url));
-        arguments.push(made.path.clone().into_os_string());
-        let call = progress_at_once(GitCall::write(arguments));
-        let ran = self
-            .run_git_followed(clone.project_id, place, call, cancel)
-            .await;
-        check_canceled(cancel)?;
-        match ran {
-            Ok(()) => {}
-            // A clone the service's stop ended reads as one a restart cut short, with no line.
-            Err(CloneRunError::GitFailed(_)) if self.shutdown.is_cancelled() => {
-                return Err(CloneRunError::Interrupted);
-            }
-            Err(error) => return Err(error),
+        if private {
+            arguments.push("--no-checkout".into());
         }
+        arguments.push("--".into());
+        arguments.push(clone.address.as_str().into());
+        arguments.push(made.path.clone().into_os_string());
+        let mut call = GitCall::write(arguments);
+        if private {
+            // Clone records the argument verbatim in both origin and the initial
+            // reflog. Map that exact address to the typed transport for this
+            // fetch only, before any checkout filter or submodule can run.
+            call = call
+                .with_environment("GIT_CONFIG_COUNT", "1")
+                .with_environment("GIT_CONFIG_KEY_0", format!("url.{}.insteadOf", clone.url))
+                .with_environment("GIT_CONFIG_VALUE_0", clone.address.as_str());
+        }
+        self.clone_step(clone, call, cancel).await?;
+        if private {
+            self.checkout_fetched(clone, &made, &options, cancel)
+                .await?;
+        }
+        storage.check(&made).await?;
         if has_large_files {
             for repository in clone_repositories(&self.git, place, &made.path).await? {
                 check_canceled(cancel)?;
@@ -476,6 +484,75 @@ impl CloneRuns {
             .attach_cloned_project(clone.project_id, &clone.destination, place)
             .await?;
         Ok(is_missing_large_files)
+    }
+
+    // Finish a credentialed clone with fresh calls, using the branch Git chose
+    // and the existing personal hooks. As on a regular clone, an empty remote
+    // or an absent default branch leaves the index and working tree unborn.
+    async fn checkout_fetched(
+        &self,
+        clone: &CloneJob,
+        made: &StagedClone,
+        options: &[OsString],
+        cancel: &CancellationToken,
+    ) -> Result<(), CloneRunError> {
+        let place = clone.place.as_ref();
+        let storage = Storage::new(&self.git, place);
+        storage.check(made).await?;
+        let head = GitCall::read(background_read(
+            &made.path,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+        ));
+        match self.git.run(place, head).await {
+            Ok(_) => {}
+            Err(error) if error.exit_code() == Some(1) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        for step in [
+            &[
+                "checkout",
+                "--progress",
+                "--no-overwrite-ignore",
+                "--no-recurse-submodules",
+                "HEAD",
+                "--",
+            ][..],
+            &[
+                "submodule",
+                "update",
+                "--require-init",
+                "--recursive",
+                "--progress",
+            ],
+        ] {
+            storage.check(made).await?;
+            let mut arguments = options.to_vec();
+            arguments.extend(in_folder(&made.path, step));
+            self.clone_step(clone, GitCall::write(arguments), cancel)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn clone_step(
+        &self,
+        clone: &CloneJob,
+        call: GitCall,
+        cancel: &CancellationToken,
+    ) -> Result<(), CloneRunError> {
+        let outcome = self
+            .run_git_followed(
+                clone.project_id,
+                clone.place.as_ref(),
+                progress_at_once(call),
+                cancel,
+            )
+            .await;
+        check_canceled(cancel)?;
+        if self.shutdown.is_cancelled() {
+            return Err(CloneRunError::Interrupted);
+        }
+        outcome
     }
 
     // Tells the sessions that waited on the clone that it attached. The attached clone stays
@@ -631,15 +708,6 @@ fn follow_call(repository: &Path, arguments: &[&str]) -> GitCall {
 // `call` with git's progress written from its start rather than after git's default delay.
 fn progress_at_once(call: GitCall) -> GitCall {
     call.with_environment(PROGRESS_DELAY_VARIABLE, "0")
-}
-
-// `line` with the address as typed replaced by the address without its credentials.
-fn without_typed_address(line: CloneLine, url: &str) -> CloneLine {
-    let kept = address_without_credentials(url);
-    if kept == url || !line.as_str().contains(url) {
-        return line;
-    }
-    clone_line(&line.as_str().replace(url, &kept)).unwrap_or(line)
 }
 
 // How git ended when it wrote no line: its signal, else its exit code.

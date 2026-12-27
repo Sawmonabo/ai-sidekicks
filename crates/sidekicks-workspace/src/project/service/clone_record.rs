@@ -19,7 +19,7 @@ use sidekicks_store::database::statement::{
 use super::{
     NewProjectRow, ProjectAttachment, ProjectService, ProjectServiceError, new_project_id,
 };
-use crate::clone::destination::address_without_credentials;
+use crate::clone::destination::StoredAddress;
 use crate::repo::errors::RepoRefusal;
 use crate::repo::mount::service::RepoMountServiceError;
 use crate::schema::CloneOutcome;
@@ -108,8 +108,8 @@ static RECORD_STAGED_CLONE_REMOVED_SQL: LazyLock<String> = LazyLock::new(|| {
 /// What a clone's record starts with.
 #[derive(Clone, Debug)]
 pub(crate) struct CloningProject {
-    /// The address the person typed; it is stored with any user and password taken out.
-    pub(crate) clone_url: String,
+    /// The repository address retained for a retry, without network credentials.
+    pub(crate) clone_url: StoredAddress,
     /// The folder the finished clone is renamed to.
     pub(crate) folder_path: PathBuf,
     /// The repository's name, read from the address.
@@ -121,8 +121,8 @@ pub(crate) struct CloningProject {
 /// The address and folder an ended clone runs again with.
 #[derive(Clone, Debug)]
 pub(crate) struct CloneTarget {
-    /// The address the person typed; it is stored with any user and password taken out.
-    pub(crate) clone_url: String,
+    /// The repository address retained for a retry, without network credentials.
+    pub(crate) clone_url: StoredAddress,
     /// The folder the finished clone is renamed to.
     pub(crate) folder_path: PathBuf,
 }
@@ -152,7 +152,6 @@ impl ProjectService {
     ) -> Result<ProjectId, ProjectServiceError> {
         let hold = self.record_lock.acquire(()).await;
         let project_id = new_project_id();
-        let clone_url = address_without_credentials(&project.clone_url);
         let folder_path = project.folder_path.to_string_lossy();
         let insert = self
             .insert_project_statement(
@@ -162,7 +161,7 @@ impl ProjectService {
                     name: &project.name,
                     folder_path: &folder_path,
                     place: project.place.as_ref(),
-                    clone_url: Some(&clone_url),
+                    clone_url: Some(project.clone_url.as_str()),
                 },
             )
             .await?;
@@ -187,10 +186,7 @@ impl ProjectService {
             sql: Cow::Borrowed(RETARGET_CLONE_SQL.as_str()),
             bindings: StatementBindings::Named(vec![
                 text_binding("@id", project_id.text().as_str()),
-                text_binding(
-                    "@clone_url",
-                    &address_without_credentials(&target.clone_url),
-                ),
+                text_binding("@clone_url", target.clone_url.as_str()),
                 text_binding("@folder_path", &target.folder_path.to_string_lossy()),
                 text_binding("@now", WireInstant::now().as_str()),
             ]),

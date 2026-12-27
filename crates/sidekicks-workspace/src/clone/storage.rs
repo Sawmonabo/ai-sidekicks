@@ -18,6 +18,7 @@ pub(crate) enum Task {
     State(PathBuf),
     Name(PathBuf),
     Make(PathBuf),
+    Check(StagedClone),
     Move(StagedClone, PathBuf),
     Remove(StagedFolder),
     Repositories(PathBuf),
@@ -48,6 +49,11 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                         .map_err(io::Error::other)?,
                 )
                 .await
+        }
+        Task::Check(staged) => {
+            require_folder(&staged.path)?;
+            staged.require_current().await.map_err(io::Error::other)?;
+            stream.reply(&()).await
         }
         Task::Move(staged, path) => {
             require_folder(&path)?;
@@ -117,7 +123,9 @@ impl<'a> Storage<'a> {
                 wsl::request(
                     self.git.spawner(),
                     place,
-                    &Request(Work::Clone(Task::RepositoryKey(url.to_owned()))),
+                    &Request(Work::Clone(Task::RepositoryKey(
+                        destination::StoredAddress::new(url).as_str().to_owned(),
+                    ))),
                 )
                 .await
             }
@@ -160,6 +168,18 @@ impl<'a> Storage<'a> {
             )
             .await?),
             None => destination::make_staged_clone(path).await,
+        }
+    }
+
+    pub(super) async fn check(&self, staged: &StagedClone) -> Result<(), StagedCloneError> {
+        match self.distribution {
+            Some(place) => Ok(wsl::request(
+                self.git.spawner(),
+                place,
+                &Request(Work::Clone(Task::Check(staged.clone()))),
+            )
+            .await?),
+            None => staged.require_current().await,
         }
     }
 
