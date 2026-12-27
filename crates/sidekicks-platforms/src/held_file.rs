@@ -50,7 +50,18 @@ pub struct HeldTemporary {
     path: PathBuf,
     access: TemporaryAccess,
     sweep: LeftoverSweep,
-    pending: bool,
+    cleanup: Cleanup,
+}
+
+#[derive(Debug)]
+enum Cleanup {
+    Temporary,
+    EmptyCopy {
+        facts: FileFacts,
+        #[cfg(unix)]
+        destination: HeldFolder,
+    },
+    Keep,
 }
 
 /// Ordinary writes keep their creation mode. Private records require owner-only access.
@@ -177,6 +188,9 @@ impl HeldTemporary {
         let name = crate::regular_write::staging_name()?;
         let path = folder.join(&name);
         let access = TemporaryAccess::Mode(0o600);
+        let destination = HeldFolder {
+            folder: parent.folder.try_clone()?,
+        };
         #[cfg(unix)]
         let (parent, file, path) = {
             use nix::fcntl::OFlag;
@@ -185,29 +199,54 @@ impl HeldTemporary {
             let stage = parent.create_held_private_child(folder, name.as_ref())?;
             stage.lock_copy_stage(&path)?;
             let contents = Path::new(crate::regular_write::STAGE_CONTENTS);
-            let file = stage.create_file(contents, OFlag::O_RDWR, Mode::S_IRUSR | Mode::S_IWUSR)?;
+            let file = stage
+                .create_file(contents, OFlag::O_RDWR, Mode::S_IRUSR | Mode::S_IWUSR)
+                .map_err(
+                    |failure| match stage.remove_copy_stage(&destination, &path) {
+                        Ok(()) => failure,
+                        Err(cleanup) => io::Error::other(AtomicWriteError {
+                            failure,
+                            removal_failure: Some(cleanup),
+                        }),
+                    },
+                )?;
             (stage, file, path.join(contents))
         };
         #[cfg(target_os = "windows")]
         let (parent, file) = (
-            HeldFolder {
-                folder: parent.folder.try_clone()?,
-            },
+            destination,
             parent.create_temporary(folder, Path::new(&name), access, true)?,
         );
         file.try_lock().map_err(io::Error::from)?;
+        let facts = crate::file_facts_of(&file)?;
+        if facts.size != 0 || facts.link_count != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let copy = Self {
             file,
             parent,
             path,
             access,
             sweep: LeftoverSweep::Swept,
-            // The recorded owner must verify even an interrupted prefix before
-            // disposal. A dropped writer cannot assume the bytes are still its own.
-            pending: false,
+            cleanup: Cleanup::EmptyCopy {
+                facts,
+                #[cfg(unix)]
+                destination,
+            },
         };
         copy.verify()?;
         Ok(copy)
+    }
+
+    /// Transfer cleanup to the caller's receipt before writing any bytes.
+    /// Refuse changes made while the reservation was being recorded.
+    pub fn begin_copy(&mut self) -> io::Result<&File> {
+        if !matches!(self.cleanup, Cleanup::EmptyCopy { .. }) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.verify()?;
+        self.cleanup = Cleanup::Keep;
+        Ok(&self.file)
     }
 
     /// The direct entry holding this copy, with its directory generation if
@@ -231,6 +270,9 @@ impl HeldTemporary {
         target: &Path,
         ready: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
+        if !matches!(self.cleanup, Cleanup::Keep) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         check_child_name(target.as_os_str())?;
         let (entry, _) = self.copy_entry()?;
         let path = entry.parent().ok_or(io::ErrorKind::InvalidInput)?;
@@ -290,7 +332,7 @@ impl HeldTemporary {
                 parent: held,
                 access,
                 sweep,
-                pending: true,
+                cleanup: Cleanup::Temporary,
             };
             let ready = (|| {
                 if sweep == LeftoverSweep::Swept {
@@ -307,7 +349,7 @@ impl HeldTemporary {
                 Ok(true) => return Ok(temporary),
                 Ok(false) => {
                     // A different entry at this name belongs to someone else.
-                    temporary.pending = false;
+                    temporary.cleanup = Cleanup::Keep;
                 }
                 Err(failure) => return Err(temporary.failed(failure)),
             }
@@ -330,8 +372,25 @@ impl HeldTemporary {
         let folder = self.folder();
         self.parent.require_named_entry(folder)?;
         require_named_entry(&self.path, &self.file)?;
-        if crate::file_facts_of(&self.file)?.link_count != 1 {
+        let current = crate::file_facts_of(&self.file)?;
+        if current.link_count != 1 {
             return Err(io::ErrorKind::InvalidData.into());
+        }
+        if let Cleanup::EmptyCopy {
+            facts,
+            #[cfg(unix)]
+            destination,
+        } = &self.cleanup
+        {
+            if current != *facts {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            #[cfg(unix)]
+            {
+                destination
+                    .require_named_entry(folder.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+                self.parent.verify_copy_stage(folder)?;
+            }
         }
         if !matches!(self.access, TemporaryAccess::Mode(_)) {
             self.parent
@@ -361,7 +420,7 @@ impl HeldTemporary {
     /// Release the writer lock after publication. Closing the handle also
     /// releases it, but Windows readers may otherwise have to wait.
     pub fn keep(mut self) {
-        self.pending = false;
+        self.cleanup = Cleanup::Keep;
         if self.sweep == LeftoverSweep::Swept
             && let Err(error) = self.file.unlock()
         {
@@ -375,8 +434,9 @@ impl HeldTemporary {
     /// Remove the selected entry if still named here. Leave any replacement
     /// alone. Fail on a displaced folder or removal error, without retrying on drop.
     pub fn discard(mut self) -> io::Result<()> {
-        self.pending = false;
-        self.remove()
+        let result = self.remove();
+        self.cleanup = Cleanup::Keep;
+        result
     }
 
     /// Complete an individual write. Retire an unused temporary on skip
@@ -435,6 +495,22 @@ impl HeldTemporary {
     }
 
     fn remove(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        if let Cleanup::EmptyCopy { facts, destination } = &self.cleanup {
+            self.verify()?;
+            self.parent.retire_copy_payload(
+                destination,
+                self.folder(),
+                self.name(),
+                &self.file,
+                *facts,
+            )?;
+            return self.parent.remove_copy_stage(destination, self.folder());
+        }
+        #[cfg(target_os = "windows")]
+        if matches!(self.cleanup, Cleanup::EmptyCopy { .. }) {
+            self.verify()?;
+        }
         self.parent.require_named_entry(self.folder())?;
         if is_name_lost(&self.path, &self.file)? {
             return self.parent.require_named_entry(self.folder());
@@ -451,7 +527,7 @@ impl HeldTemporary {
 
 impl Drop for HeldTemporary {
     fn drop(&mut self) {
-        if self.pending
+        if !matches!(self.cleanup, Cleanup::Keep)
             && let Err(error) = self.remove()
         {
             tracing::warn!(
@@ -475,7 +551,7 @@ impl HeldFolder {
         check_child_name(name.as_os_str())?;
         self.require_named_entry(folder)?;
         #[cfg(unix)]
-        let stage = {
+        {
             let original = directory
                 .filter(|id| !id.is_ambiguous())
                 .ok_or(io::ErrorKind::InvalidData)?;
@@ -483,33 +559,29 @@ impl HeldFolder {
             let held = Self::open_stored(folder, &path)?;
             held.require_identity(&path, original)?;
             held.lock_copy_stage(&path)?;
-            (held, path)
-        };
-        #[cfg(unix)]
-        let (parent, path, child) = (
-            &stage.0,
-            stage.1.as_path(),
-            Path::new(crate::regular_write::STAGE_CONTENTS),
-        );
+            if let Some((child, file, facts)) = held.copy_payload(&path)? {
+                file.try_lock_shared().map_err(io::Error::from)?;
+                check(&file, facts)?;
+                held.retire_copy_payload(self, &path, &child, &file, facts)?;
+            }
+            held.remove_copy_stage(self, &path)?;
+        }
         #[cfg(target_os = "windows")]
-        let (parent, path, child) = {
+        {
             if directory.is_some() {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            (self, folder, name)
-        };
-        if let Some((file, facts)) = parent.open_isolated_file(path, child)? {
-            file.try_lock_shared().map_err(io::Error::from)?;
-            if !parent.remove_regular_file_while(path, child, &file, || {
-                check(&file, facts)?;
-                self.require_named_entry(folder)?;
-                Ok(crate::file_facts_of(&file)? == facts)
-            })? {
-                return Err(io::ErrorKind::InvalidData.into());
+            if let Some((file, facts)) = self.open_isolated_file(folder, name)? {
+                file.try_lock_shared().map_err(io::Error::from)?;
+                if !self.remove_regular_file_while(folder, name, &file, || {
+                    check(&file, facts)?;
+                    self.require_named_entry(folder)?;
+                    Ok(crate::file_facts_of(&file)? == facts)
+                })? {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
             }
         }
-        #[cfg(unix)]
-        parent.remove_empty(path)?;
         self.flush(folder)
     }
 

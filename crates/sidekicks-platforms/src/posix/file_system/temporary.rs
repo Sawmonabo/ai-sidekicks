@@ -19,6 +19,11 @@ impl HeldFolder {
     /// Refuse an active, exposed or displaced directory.
     pub(crate) fn lock_copy_stage(&self, path: &Path) -> io::Result<()> {
         self.folder.try_lock().map_err(io::Error::from)?;
+        self.verify_copy_stage(path)
+    }
+
+    /// Refuse a stage that is no longer private or in its original place.
+    pub(crate) fn verify_copy_stage(&self, path: &Path) -> io::Result<()> {
         verify_private_parent(&self.folder)?;
         self.require_named_entry(path)
     }
@@ -33,7 +38,7 @@ impl HeldFolder {
         target: &Path,
     ) -> io::Result<()> {
         let name = stage.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        verify_private_parent(&self.folder)?;
+        self.verify_copy_stage(stage)?;
         require_entry(&destination.folder, name, &self.folder)?;
         require_entry(&self.folder, STAGE_CONTENTS, file)?;
         rename_exclusive(
@@ -43,7 +48,7 @@ impl HeldFolder {
             target,
         )?;
         require_entry(&destination.folder, target, file)?;
-        self.remove_empty(stage)
+        self.remove_copy_stage(destination, stage)
     }
 
     /// Create a fresh child in this directory or fail without opening an occupied entry.

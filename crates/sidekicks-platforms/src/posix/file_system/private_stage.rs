@@ -167,34 +167,112 @@ impl<'a> StagingFolder<'a> {
         let retired = Path::new(&retirement);
         verify_private_parent(&self.folder)?;
         require_entry(self.parent, &self.name, &self.folder)?;
-        verify(self.parent, name, false)?;
-        rename_exclusive(
-            self.parent.as_raw_fd(),
-            name,
-            self.folder.as_raw_fd(),
-            retired,
-        )?;
-        let removed = verify(&self.folder, retired, true)
-            .and_then(|()| unlinkat(&self.folder, retired, flags).map_err(io::Error::from));
-        if removed.is_err()
-            && let Err(error) = rename_exclusive(
-                self.folder.as_raw_fd(),
-                retired,
-                self.parent.as_raw_fd(),
-                name,
-            )
-        {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                stage = self.name.as_str(),
-                "an entry could not be restored from its private staging directory"
-            );
-        }
-        removed
+        claim_and_remove(self.parent, name, &self.folder, retired, flags, verify)
     }
 }
 
+// Recheck the claimed entry after the move. On failure the original name
+// can be restored only if no other entry now occupies it.
+fn claim_and_remove(
+    parent: &File,
+    name: &Path,
+    folder: &File,
+    retired: &Path,
+    flags: UnlinkatFlags,
+    verify: impl Fn(&File, &Path, bool) -> io::Result<()>,
+) -> io::Result<()> {
+    verify(parent, name, false)?;
+    rename_exclusive(parent.as_raw_fd(), name, folder.as_raw_fd(), retired)?;
+    let removed = verify(folder, retired, true)
+        .and_then(|()| unlinkat(folder, retired, flags).map_err(io::Error::from));
+    if removed.is_err()
+        && let Err(error) = rename_exclusive(folder.as_raw_fd(), retired, parent.as_raw_fd(), name)
+    {
+        tracing::warn!(
+            error = &error as &(dyn std::error::Error + 'static),
+            "an entry could not be restored from its private staging directory"
+        );
+    }
+    removed
+}
+
 impl HeldFolder {
+    /// Dispose of an empty locked copy stage through its original parent.
+    /// Fail if it moved, lost privacy or gained any child.
+    pub(crate) fn remove_copy_stage(&self, destination: &Self, path: &Path) -> io::Result<()> {
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        destination.require_named_entry(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        self.verify_copy_stage(path)?;
+        if !is_empty(&self.folder)? {
+            return Err(io::ErrorKind::DirectoryNotEmpty.into());
+        }
+        unlink_entry(
+            &destination.folder,
+            name,
+            &self.folder,
+            UnlinkatFlags::RemoveDir,
+        )
+    }
+
+    /// Open only the sole payload of a locked copy stage. A prior retirement
+    /// may have moved it already. Refuse unrecognized or additional children.
+    pub(crate) fn copy_payload(
+        &self,
+        path: &Path,
+    ) -> io::Result<Option<(PathBuf, File, FileFacts)>> {
+        if is_empty(&self.folder)? {
+            return Ok(None);
+        }
+        let name = sole_entry(&self.folder)?.ok_or(io::ErrorKind::InvalidData)?;
+        if name != Path::new(CONTENTS)
+            && !name.to_str().is_some_and(|s| s.starts_with(RETIRED_PREFIX))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (file, facts) = self
+            .open_isolated_file(path, &name)?
+            .ok_or(io::ErrorKind::InvalidData)?;
+        Ok(Some((name, file, facts)))
+    }
+
+    /// Claim the payload inside its own locked private stage so the recorded
+    /// parent and stage still locate it after a stop between rename and unlink.
+    pub(crate) fn retire_copy_payload(
+        &self,
+        destination: &Self,
+        path: &Path,
+        name: &Path,
+        file: &File,
+        facts: FileFacts,
+    ) -> io::Result<()> {
+        let stage = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let marker = retired_name(&destination.folder, &self.folder, stage, &facts)?;
+        let retired = Path::new(&marker);
+        let verify = |folder: &File, entry: &Path, moved| {
+            destination.require_named_entry(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+            require_entry(&destination.folder, stage, folder)?;
+            verify_private_parent(folder)?;
+            verify_owned_file(file)?;
+            if sole_entry(folder)?.as_deref() != Some(entry) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            require_entry(folder, entry, file)?;
+            verify_facts(facts, crate::file_facts_of(file)?, moved)
+        };
+        let flags = UnlinkatFlags::NoRemoveDir;
+        if name == retired {
+            verify(&self.folder, name, false)?;
+            unlink_entry(&self.folder, name, file, flags)
+        } else if name == Path::new(CONTENTS) {
+            claim_and_remove(&self.folder, name, &self.folder, retired, flags, verify)
+        } else {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+    }
+
     /// Read a socket in this private directory, refusing links, another owner,
     /// a mount crossing or a changed directory.
     pub fn socket_facts(&self, folder: &Path, name: &Path) -> io::Result<FileFacts> {

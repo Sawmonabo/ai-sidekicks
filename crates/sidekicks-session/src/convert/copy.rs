@@ -142,7 +142,7 @@ impl SelectedFolders {
         for batch in entries.chunks(BATCH_SIZE) {
             let paths = batch.to_owned();
             let folders = self.clone();
-            let (copies, mut outcomes) = on_blocking_thread(move || {
+            let (copies, pending, mut outcomes) = on_blocking_thread(move || {
                 let mut copies = Vec::new();
                 let mut outcomes = Vec::new();
                 for (path, key) in paths {
@@ -154,16 +154,29 @@ impl SelectedFolders {
                         Preparation::Gone => {}
                     }
                 }
-                Ok((copies, outcomes))
+                let pending = if copies.is_empty() {
+                    None
+                } else {
+                    let stages: Vec<_> = copies.iter().map(|copy| &copy.stage).collect();
+                    Some(serde_json::to_string(&stages)?)
+                };
+                Ok((copies, pending, outcomes))
             })
             .await?;
-            if !copies.is_empty() {
-                let stages: Vec<_> = copies.iter().map(|copy| &copy.stage).collect();
-                let pending = serde_json::to_string(&stages)
-                    .map_err(|error| SessionConversionError::File(error.into()))?;
-                writer
+            if let Some(pending) = pending {
+                if let Err(error) = writer
                     .record(session, Update::Reserved(pending.clone()))
+                    .await
+                {
+                    // No copy has started. Retire the held empty reservations on
+                    // the blocking pool, even when the guest lost the acknowledgement.
+                    on_blocking_thread(move || {
+                        drop(copies);
+                        Ok(())
+                    })
                     .await?;
+                    return Err(error);
+                }
                 let folders = self.clone();
                 let published = on_blocking_thread(move || {
                     for copy in copies {

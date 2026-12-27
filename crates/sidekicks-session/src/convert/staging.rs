@@ -39,7 +39,6 @@ pub(super) struct PreparedCopy {
     /// The claim persisted before publication.
     pub(super) stage: Stage,
     copy: HeldTemporary,
-    empty: FileFacts,
     source: File,
 }
 
@@ -79,10 +78,6 @@ impl PreparedCopy {
             return Ok(Preparation::Skip(Skip::RepositoryHasFile));
         }
         let copy = HeldTemporary::create_copy(&parent, &folder)?;
-        let empty = file_facts_of(copy.file())?;
-        if empty.size != 0 || empty.link_count != 1 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         let stage = Stage::new(relative, &copy, &source)?;
         if stage.original != original {
             return Err(io::ErrorKind::InvalidData.into());
@@ -92,13 +87,12 @@ impl PreparedCopy {
         Ok(Preparation::Copy(Box::new(Self {
             stage,
             copy,
-            empty,
             source,
         })))
     }
 
     /// Publish a complete copy, skipping a racing creation. Fail on any displaced entry.
-    pub(super) fn publish(self, folders: &SelectedFolders) -> io::Result<Option<Skip>> {
+    pub(super) fn publish(mut self, folders: &SelectedFolders) -> io::Result<Option<Skip>> {
         let relative = self.stage.relative();
         let name = relative.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         let (parent, _) = self.stage.parent_of(folders)?;
@@ -106,12 +100,8 @@ impl PreparedCopy {
         verify_source(folders, &relative, original)?;
         // A writer may have touched the same inode while the database or
         // the guest was acknowledging the reservation. Do not overwrite it.
-        self.copy.verify()?;
-        if file_facts_of(self.copy.file())? != self.empty {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
         let mut source = (&self.source).take(original.size);
-        let mut output = self.copy.file();
+        let mut output = self.copy.begin_copy()?;
         let copied = io::copy(&mut source, &mut output)?;
         self.copy.verify()?;
         if original.size != copied || file_facts_of(&self.source)? != original {

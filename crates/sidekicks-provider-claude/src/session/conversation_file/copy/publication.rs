@@ -154,14 +154,10 @@ pub(super) async fn publish(
         let directory_id = DirectoryIdentity::read(&directory)?;
         root.require_identity(&source.home, root_id)?;
         parent.require_identity(&directory, directory_id)?;
-        let copy = HeldTemporary::create_copy(&parent, &directory)?;
+        let mut copy = HeldTemporary::create_copy(&parent, &directory)?;
         let (entry, stage) = copy.copy_entry()?;
         let temporary = PathBuf::from(entry.file_name().ok_or_else(invalid)?);
         let output = copy.file();
-        let mut writer = Staging {
-            file: output,
-            hash: blake3::Hasher::new(),
-        };
         let mut receipt = Receipt {
             claim,
             home: source.home.clone(),
@@ -175,6 +171,11 @@ pub(super) async fn publish(
             digest: [0; 32],
             temporary,
             stage,
+        };
+        let output = copy.begin_copy()?;
+        let mut writer = Staging {
+            file: output,
+            hash: blake3::Hasher::new(),
         };
         let prepare = (|| {
             rewrite::write(&input, &mut writer, &chain, &source.native, &native, &title)?;
