@@ -160,11 +160,8 @@ impl AgentFeed {
             let mut observed = rows
                 .first()
                 .and_then(|lead| {
-                    self.providers.drivers().find_map(|(provider, driver)| {
-                        (provider == &lead.binding.provider_name).then(|| {
-                            driver.observed_binding_for(&session_id, lead.binding.model_id.as_str())
-                        })
-                    })
+                    let driver = self.providers.lookup(&lead.binding.provider_name).ok()?;
+                    Some(driver.observed_binding_for(&session_id, lead.binding.model_id.as_str()))
                 })
                 .unwrap_or_default();
             rows.into_iter()

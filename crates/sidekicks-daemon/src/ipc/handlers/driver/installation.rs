@@ -240,7 +240,7 @@ impl Installations {
     /// the list of distributions and never get a second row when Windows gains a label.
     pub(super) async fn key(&self, request: ProviderPlaceRequest) -> Result<Key, HandlerError> {
         self.providers.descriptor(&request.provider)?;
-        if PathRules::NATIVE == PathRules::Windows {
+        if wsl::CAN_HOST {
             self.discover().await?;
         }
         self.known_key(request)
@@ -264,7 +264,7 @@ impl Installations {
                 )
                 .into());
             }
-            Some(_) if PathRules::NATIVE != PathRules::Windows => {
+            Some(_) if !wsl::CAN_HOST => {
                 return Err(DomainError::new(
                     "This computer has only one place.",
                     RefusalCode::ProviderPlaceNotOffered,

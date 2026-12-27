@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -40,13 +40,6 @@ use crate::run::start_request::DaemonTurnStartRequest;
 use crate::run::state_entry::{ProviderProcessExit, RunStateEntry, RunStateReport};
 use crate::run::turn_end::{ProviderTurnEnd, StartedTurn, TurnOutcome};
 use crate::runtime_binding::store::RuntimeBinding;
-
-/// The refusal of every daemon turn a test asked the engine to refuse, before any run exists.
-#[derive(Debug, thiserror::Error)]
-#[error("the test refuses the daemon turn of run {run_id}")]
-struct DaemonTurnsRefused {
-    run_id: RunId,
-}
 
 /// One delivery as the recording engine kept it.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,14 +114,8 @@ pub struct RecordingRunEngine {
     delivery_holds: Mutex<VecDeque<oneshot::Receiver<()>>>,
     ask_holds: Mutex<VecDeque<oneshot::Receiver<()>>>,
     refused_child_runs: Mutex<VecDeque<(RunId, RunSetupRefusal)>>,
-    turn_start_holds: Mutex<VecDeque<oneshot::Receiver<()>>>,
-    daemon_turn_start_holds: Mutex<VecDeque<oneshot::Receiver<()>>>,
     turns_numbered: Mutex<HashMap<RunId, u64>>,
-    fails_daemon_turns: AtomicBool,
     daemon_turns_held: AtomicUsize,
-    refuses_overlapping_daemon_turns: AtomicBool,
-    daemon_turns_starting: AtomicUsize,
-    leaves_turns_unnumbered: AtomicBool,
     session_legs: Mutex<HashMap<(SessionId, ProviderId, Option<AgentId>), RuntimeBinding>>,
     token_limit_runs: Mutex<HashSet<RunId>>,
     changed: Notify,
@@ -351,20 +338,14 @@ impl RunHost for RecordingRunEngine {
     ) -> BoxFuture<'_, Result<Option<StartedTurn>, RunHostError>> {
         lock(&self.agent_rounds).remove(&run_id);
         self.record(EngineCall::StartTurn(run_id, opening));
-        // Numbered within its run, as the engine numbers a run's turns; an unnumbered turn takes
-        // no number.
-        let turn_number = (!self.leaves_turns_unnumbered.load(Ordering::SeqCst)).then(|| {
+        let turn_number = {
             let mut numbered = lock(&self.turns_numbered);
             let last = numbered.entry(run_id).or_default();
             *last += 1;
             *last
-        });
-        let hold = lock(&self.turn_start_holds).pop_front();
+        };
         async move {
-            if let Some(hold) = hold {
-                hold.await.unwrap_or(());
-            }
-            Ok(turn_number.map(|turn_number| StartedTurn {
+            Ok(Some(StartedTurn {
                 turn_number: SafeInt::new(turn_number).expect("a turn number is positive"),
                 event_id: minted_event_id(),
             }))
@@ -436,32 +417,20 @@ impl RunHost for RecordingRunEngine {
         &self,
         request: DaemonTurnStartRequest,
     ) -> BoxFuture<'_, Result<RunId, RunHostError>> {
-        let run_id = new_run_id();
-        if self.fails_daemon_turns.load(Ordering::SeqCst) {
-            return async move { Err(DaemonTurnsRefused { run_id }.into()) }.boxed();
-        }
         let is_held = self
             .daemon_turns_held
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                 left.checked_sub(1)
             })
             .is_ok();
-        let is_overlapping = self.refuses_overlapping_daemon_turns.load(Ordering::SeqCst)
-            && self.daemon_turns_starting.load(Ordering::SeqCst) > 0;
-        if is_held || is_overlapping {
+        if is_held {
             let session_id = request.session_id;
             return async move { Err(DaemonTurnHeld { session_id }.into()) }.boxed();
         }
+        let run_id = new_run_id();
         self.record(EngineCall::StartDaemonTurn(run_id));
-        let hold = lock(&self.daemon_turn_start_holds).pop_front();
-        self.daemon_turns_starting.fetch_add(1, Ordering::SeqCst);
         async move {
-            if let Some(hold) = hold {
-                hold.await.unwrap_or(());
-            }
-            let started = (request.start_turn)(run_id, request.provider).await;
-            self.daemon_turns_starting.fetch_sub(1, Ordering::SeqCst);
-            started?;
+            (request.start_turn)(run_id, request.provider).await?;
             Ok(run_id)
         }
         .boxed()

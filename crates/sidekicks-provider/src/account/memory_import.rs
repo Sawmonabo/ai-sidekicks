@@ -17,9 +17,9 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
-    DirectoryIdentity, FileFacts, HeldFolder, PathRules, RegularFileChange, RegularFileOpen,
-    ReplacementMode, Spawner, check_mount_path, contains_location, entry_identity, file_facts_of,
-    open_regular_file, real_path, wsl,
+    DirectoryIdentity, FileFacts, HeldFolder, RegularFileChange, RegularFileOpen, ReplacementMode,
+    Spawner, check_mount_path, contains_location, entry_identity, file_facts_of, open_regular_file,
+    real_path, wsl,
 };
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -369,8 +369,7 @@ async fn copy_stores(
     let mut sources = Vec::with_capacity(stores.len());
     for store in stores {
         if !store.profile.is_absolute()
-            || PathRules::NATIVE == PathRules::Windows
-                && wsl::distribution_of(&store.profile).is_some()
+            || wsl::CAN_HOST && wsl::distribution_of(&store.profile).is_some()
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
