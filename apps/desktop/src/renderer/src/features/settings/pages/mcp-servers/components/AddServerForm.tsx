@@ -393,7 +393,8 @@ export function AddServerForm(props: {
           <input
             ref={addressInput}
             className="meridian-form__input meridian-form__input--wire"
-            type="text"
+            // A typed password can precede the @ that identifies it in an address.
+            type="password"
             required={!edit}
             autoComplete="off"
             spellCheck={false}
