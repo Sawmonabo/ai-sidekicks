@@ -1,3 +1,4 @@
+import { COPY_OUTCOME_WORDS } from "#renderer/components/CopyButton/CopyButton.js";
 import {
   PREVIEW_EDIT_REFUSED_CODE,
   type PreviewDeviceInput,
@@ -177,7 +178,7 @@ export function pageInput(
     copy(text, cut) {
       if (!live()) return;
       const failed = (): void => {
-        if (live()) surface.report("Couldn't copy");
+        if (live()) surface.report(COPY_OUTCOME_WORDS.failed);
       };
       void copyReadyContent(bridge, window, { text }, signal).then((written) => {
         if (!written) failed();

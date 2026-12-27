@@ -1,3 +1,4 @@
+import { COPY_OUTCOME_WORDS } from "#renderer/components/CopyButton/CopyButton.js";
 import { OPEN_INSPECTOR_COMMAND } from "#renderer/lib/chord/inspector.js";
 import { Menu } from "@base-ui/react/menu";
 import { Fragment, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
@@ -219,9 +220,7 @@ export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Elemen
                     onClick={() => void command.run()}
                   >
                     {isCopy && copy.status !== "rest"
-                      ? copy.status === "copied"
-                        ? "Copied"
-                        : "Couldn't copy"
+                      ? COPY_OUTCOME_WORDS[copy.status]
                       : command.title}
                   </Menu.Item>
                   {command.id === "session.rename" ? (

@@ -1,3 +1,4 @@
+import { COPY_OUTCOME_WORDS } from "#renderer/components/CopyButton/CopyButton.js";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
@@ -147,8 +148,6 @@ type CopyBuilding =
 type CopyFinish = (
   onText: (text: PiecedText) => void,
 ) => Promise<PiecedTextClipboardContent | undefined>;
-
-const COPY_FAILED_ANNOUNCEMENT = "Couldn't copy";
 
 /** Where a copy's failures are recorded from in the window's diagnostics. */
 const CONVERSATION_COPY_SOURCE = "features/transcript/useConversationCopy";
@@ -436,7 +435,7 @@ export function useConversationCopy(source: ConversationCopySource): {
     // The person hears that the copy failed; its cause goes to the window's diagnostics.
     const sayCopyFailed = (failure: unknown): void => {
       recordRejectedRequest(CONVERSATION_COPY_SOURCE, "copy-failed", failure);
-      announce(COPY_FAILED_ANNOUNCEMENT, "assertive");
+      announce(COPY_OUTCOME_WORDS.failed, "assertive");
     };
     // Another control's newer copy also supersedes any history and full-body reads.
     const replace = (round: ReadRound): void => {

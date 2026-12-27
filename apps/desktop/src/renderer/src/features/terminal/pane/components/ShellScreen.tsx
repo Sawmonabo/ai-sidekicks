@@ -1,3 +1,4 @@
+import { COPY_OUTCOME_WORDS } from "#renderer/components/CopyButton/CopyButton.js";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import type { TerminalId } from "@ai-sidekicks/contracts/terminal";
@@ -62,7 +63,7 @@ export function ShellScreen(props: {
   const copy = useClipboardCopy(
     () => ({ text: adapter?.selection ?? "" }),
     (outcome) => {
-      if (outcome === "failed") announce("Couldn't copy", "assertive");
+      if (outcome === "failed") announce(COPY_OUTCOME_WORDS.failed, "assertive");
     },
   );
 

@@ -1,3 +1,4 @@
+import { COPY_OUTCOME_WORDS } from "#renderer/components/CopyButton/CopyButton.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import type { SystemMessageContent } from "../content.js";
 
@@ -18,7 +19,7 @@ export function GitCommitReference({
         aria-label={`Copy commit ID ${commit.shortId}`}
         onClick={copy}
       >
-        {status === "copied" ? "Copied" : status === "failed" ? "Couldn't copy" : commit.shortId}
+        {status === "rest" ? commit.shortId : COPY_OUTCOME_WORDS[status]}
       </button>
       {` · ${commit.subject}`}
     </>

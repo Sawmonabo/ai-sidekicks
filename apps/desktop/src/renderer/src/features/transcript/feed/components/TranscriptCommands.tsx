@@ -1,3 +1,4 @@
+import { COPY_OUTCOME_WORDS } from "#renderer/components/CopyButton/CopyButton.js";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -124,7 +125,7 @@ export function TranscriptCommands({
     <AnnouncedLine
       element="div"
       politeness={clipboard.status === "copied" ? "polite" : "assertive"}
-      words={clipboard.status === "copied" ? "Copied" : "Couldn’t copy"}
+      words={COPY_OUTCOME_WORDS[clipboard.status]}
     />
   );
 }
