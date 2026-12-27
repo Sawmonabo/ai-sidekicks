@@ -140,7 +140,6 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
   async function restore(): Promise<void> {
     if (blocked || comparison === undefined) return;
     setFailure(undefined);
-    setConfirming(false);
     const refused = await editing.restore(comparison.source);
     if (refused === undefined) close();
     else setFailure(refused);
@@ -158,7 +157,7 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
   );
   return (
     <>
-      {failure !== undefined && (
+      {!confirming && failure !== undefined && (
         <AnnouncedLine element="p" words={failure} politeness="assertive" />
       )}
       {stale ? (
@@ -188,10 +187,17 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
             label="Restore"
             title={`Replace this draft with version ${formatCount(comparison.source.versionNumber)}?`}
             open={confirming}
-            onOpenChange={setConfirming}
+            onOpenChange={(open) => {
+              if (editing.saving) return;
+              setConfirming(open);
+              if (!open) setFailure(undefined);
+            }}
           >
+            {failure !== undefined && (
+              <AnnouncedLine element="p" words={failure} politeness="assertive" />
+            )}
             <div className="meridian-workflow-line">
-              <Popover.Close>Cancel</Popover.Close>
+              <Popover.Close disabled={editing.saving}>Cancel</Popover.Close>
               {button}
             </div>
           </WorkflowPopover>

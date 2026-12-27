@@ -1,4 +1,5 @@
 import type { Unsubscribe, WindowSaveAction } from "#shared/preload-api.js";
+import type { WindowStore } from "../window/store.js";
 
 /** The switch prompt alone can explicitly discard a draft still held in its composer. */
 export class UnsavedDraft extends Error {}
@@ -7,7 +8,10 @@ type Save = (action: WindowSaveAction) => Promise<unknown> | void;
 
 /** A quit includes views still mounted and writes finishing after a view moved or closed. */
 class PendingSaves {
-  readonly #owners = new Map<Save, (() => boolean) | undefined>();
+  readonly #owners = new Map<
+    Save,
+    { isSaved: (() => boolean) | undefined; owner: WindowStore | undefined }
+  >();
   readonly #writes = new Map<Promise<unknown>, string | undefined>();
 
   #failures = 0;
@@ -17,8 +21,9 @@ class PendingSaves {
     return this.#failures;
   }
 
-  public register(save: Save, isSaved?: () => boolean): Unsubscribe {
-    this.#owners.set(save, isSaved);
+  /** Window-local editors participate in their own close and every whole-console handoff. */
+  public register(save: Save, isSaved?: () => boolean, owner?: WindowStore): Unsubscribe {
+    this.#owners.set(save, { isSaved, owner });
     return () => {
       this.#owners.delete(save);
     };
@@ -52,9 +57,15 @@ class PendingSaves {
     if (pending.length) await Promise.all(pending);
   }
 
-  public async flush(action: WindowSaveAction, since = this.#failures): Promise<void> {
+  public async flush(
+    action: WindowSaveAction,
+    since = this.#failures,
+    only?: WindowStore,
+  ): Promise<void> {
     const results = await Promise.allSettled([
-      ...[...this.#owners.keys()].map((save) => save(action)),
+      ...[...this.#owners]
+        .filter(([, { owner }]) => !only || !owner || owner === only)
+        .map(([save]) => save(action)),
       ...this.#writes.keys(),
     ]);
     while (this.#writes.size > 0) {
@@ -67,7 +78,7 @@ class PendingSaves {
     if (failures[0]) throw failures[0].reason;
     // An earlier write can succeed while another owner is still saving newer edits.
     if (import.meta.env.DEV && action === "flushForReload") {
-      for (const isSaved of this.#owners.values()) {
+      for (const { isSaved } of this.#owners.values()) {
         if (isSaved?.() === false) throw new Error("The desktop changed while saving.");
       }
     }

@@ -8,7 +8,8 @@ import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/wor
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import {
   callDaemon,
@@ -86,15 +87,11 @@ export function WorkflowBuilder(
   if (opened !== undefined)
     return (
       <ReactFlowProvider>
-        <WorkflowEditor location={props} start={opened} />
+        <WorkflowEditor location={props} start={opened} reading={initial} />
       </ReactFlowProvider>
     );
   if (checks.state === "failed")
-    return (
-      <div role="alert">
-        Couldn’t load workflow checks <TryAgainButton onPress={checks.loadAgain} />
-      </div>
-    );
+    return <CatalogFailure words="Couldn’t load workflow checks" retry={checks.loadAgain} />;
   for (const query of [catalog, initial]) {
     if (query.state.kind === "failed")
       return (
@@ -106,10 +103,10 @@ export function WorkflowBuilder(
   }
   if (copy !== undefined && pinned.read.kind === "failed")
     return (
-      <div role="alert">
-        {refusedActWords("open this version", pinned.read.refusal)}{" "}
-        <TryAgainButton onPress={pinned.readAgain} />
-      </div>
+      <CatalogFailure
+        words={refusedActWords("open this version", pinned.read.refusal)}
+        retry={pinned.readAgain}
+      />
     );
   if (
     checks.state !== "ready" ||
@@ -170,10 +167,25 @@ export function WorkflowBuilder(
         <h2>Copy this run into the builder?</h2>
         <p>Load version {source.versionNumber} and pin its first output as test data.</p>
         {held !== null && <p>This replaces the draft for this workflow.</p>}
-        {eligibility?.kind === "refused" && <p role="alert">{eligibility.reason}</p>}
-        {step === undefined && <p role="alert">This run has no output to pin.</p>}
+        <StandingContent>
+          {eligibility?.kind === "refused" && (
+            <AnnouncedLine element="p" words={eligibility.reason} politeness="assertive" />
+          )}
+          {step === undefined && (
+            <AnnouncedLine
+              element="p"
+              words="This run has no output to pin"
+              politeness="assertive"
+            />
+          )}
+        </StandingContent>
         {pin.state.kind === "refused" && (
-          <p role="alert">{refusedActWords("pin this output", pin.state.refusal)}</p>
+          <AnnouncedLine
+            element="p"
+            words={refusedActWords("pin this output", pin.state.refusal)}
+            politeness="assertive"
+            attempt={pin.state.refusal}
+          />
         )}
         <div className="meridian-workflow-line">
           <ActionButton

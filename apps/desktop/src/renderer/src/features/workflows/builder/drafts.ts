@@ -1,5 +1,8 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import type { WorkflowDraftUpdateRequest } from "@ai-sidekicks/contracts/workflow/definition/builder";
+import type {
+  WorkflowDraftUpdateRequest,
+  WorkflowDraft,
+} from "@ai-sidekicks/contracts/workflow/definition/builder";
 import type {
   WorkflowDefinitionId,
   WorkflowLayout,
@@ -17,6 +20,7 @@ export class WorkflowDraftWriter {
   #layout: { definitionId: WorkflowDefinitionId; layout: WorkflowLayout } | undefined;
   #pending: Promise<void> | undefined;
   #failure: string | undefined;
+  #lastWrite: WorkflowDraft | undefined;
   #timer: ScheduledHandle | undefined;
   constructor(bridge: PlatformBridge, clock: Clock, report: (failure: string | undefined) => void) {
     this.#bridge = bridge;
@@ -26,6 +30,10 @@ export class WorkflowDraftWriter {
   /** Layout edits can be waiting on the timer even when the version has no changes. */
   public get isSaved(): boolean {
     return this.#draft === undefined && this.#pending === undefined && this.#failure === undefined;
+  }
+  /** Distinguish a later draft from this editor from one written in a different window. */
+  public get lastWrite(): WorkflowDraft | undefined {
+    return this.#lastWrite;
   }
   public schedule(draft: WorkflowDraftUpdateRequest, saveLayout: boolean): void {
     this.#draft = draft;
@@ -57,6 +65,7 @@ export class WorkflowDraftWriter {
   public saved(): void {
     this.#failure = undefined;
     this.#layout = undefined;
+    this.#lastWrite = undefined;
   }
   async #write(): Promise<void> {
     const request = this.#draft;
@@ -65,6 +74,7 @@ export class WorkflowDraftWriter {
     const layout = this.#layout;
     this.#layout = undefined;
     const draft = await callDaemon(this.#bridge, "workflow.draft.update", request);
+    if (draft.status === "served") this.#lastWrite = { ...request, ...draft.value };
     const moved =
       layout === undefined
         ? undefined

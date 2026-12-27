@@ -1,5 +1,7 @@
 import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -39,7 +41,7 @@ import { RUN_STATUS_WORDS } from "../words.js";
 import { DefinitionSettings } from "./components/DefinitionSettings.js";
 import { useVersions } from "./versions/useVersions.js";
 import { Versions } from "./components/Versions.js";
-import type { BuilderLocation, EditorStart } from "./author.js";
+import type { BuilderLocation, BuilderReading, EditorStart } from "./author.js";
 import { useEditing, type WorkflowEditing } from "./hooks/useEditing.js";
 import { workflowNodes } from "../canvas/nodes.js";
 import { dirtyNodes, type WorkflowIssue } from "./document.js";
@@ -51,13 +53,14 @@ import { Inspector } from "./inspector/Inspector.js";
 export function WorkflowEditor(props: {
   readonly location: BuilderLocation;
   readonly start: EditorStart;
+  readonly reading: BuilderReading;
 }): React.JSX.Element {
   const { location, start } = props;
   const folded = useWindowStore(location.frameStore, (state) => state.isFrameFolded);
   const { sources, files, openRun } = location;
   const { exportWorkflow } = files;
   const locale = useClockLocale();
-  const editing = useEditing(start, location);
+  const editing = useEditing(start, location, props.reading);
   const { document, saved, change, unsaved, selected, save, canSave } = editing;
   const versions = useVersions(location, saved, start.kinds);
   const versionButton = useRef<HTMLButtonElement>(null);
@@ -70,6 +73,11 @@ export function WorkflowEditor(props: {
   const comparing = versions.comparison !== undefined;
   const [saveDialog, setSaveDialog] = useState<"save" | "retryPackages">();
   const [pending, setPending] = useState<"manual" | PartialExecution>();
+  // A version recovered after disconnect supersedes its question, never replaying a run.
+  useEffect(() => {
+    setSaveDialog(undefined);
+    setPending(undefined);
+  }, [saved?.workflowVersionId]);
   const created = useRef(location.pendingRun);
   const summary = location.definitions?.find((row) => row.id === saved?.id);
   const latest = summary?.lastRun?.workflowRunId;
@@ -184,9 +192,9 @@ export function WorkflowEditor(props: {
     launch(execution, saved.workflowVersionId);
   }
   function commit(): void {
-    setSaveDialog(undefined);
-    setPending(undefined);
     save((version) => {
+      setSaveDialog(undefined);
+      setPending(undefined);
       if (pending === undefined || version.packageWarnings.length > 0) return;
       if (saved === undefined) {
         location.afterCreate?.({
@@ -220,6 +228,12 @@ export function WorkflowEditor(props: {
           if (!open) setPending(undefined);
         }}
       >
+        {saveDialog === mode && !editing.leave && (
+          <StandingContent>
+            {failures}
+            <ValidationIssues editing={editing} />
+          </StandingContent>
+        )}
         <div className="meridian-workflow-line">
           <Popover.Close disabled={editing.saving}>Cancel</Popover.Close>
           <ActionButton tone="primary" disabled={!enabled} onClick={commit}>
@@ -232,8 +246,16 @@ export function WorkflowEditor(props: {
   const failures = (
     <>
       {providerRetry && <CatalogFailure words="Couldn't load providers" retry={providerRetry} />}
-      {editing.failure !== undefined && <strong role="alert">{editing.failure}</strong>}
-      {editing.draftFailure !== undefined && <strong role="alert">{editing.draftFailure}</strong>}
+      {editing.failure !== undefined && (
+        <strong>
+          <AnnouncedLine element="span" politeness="assertive" words={editing.failure} />
+        </strong>
+      )}
+      {editing.draftFailure !== undefined && (
+        <strong>
+          <AnnouncedLine element="span" politeness="assertive" words={editing.draftFailure} />
+        </strong>
+      )}
     </>
   );
   const inspector =
@@ -427,7 +449,11 @@ export function WorkflowEditor(props: {
           </>
         )}
         {deleted ? (
-          <span role="status">The previous run has been deleted.</span>
+          <AnnouncedLine
+            element="span"
+            words="The previous run has been deleted."
+            politeness="polite"
+          />
         ) : (
           read.kind === "failed" && <RunReadFailure state={read} retry={readRunAgain} />
         )}
@@ -483,14 +509,26 @@ export function WorkflowEditor(props: {
       {!comparing && (
         <footer className="meridian-workflow-validation">
           {editing.connectionRefusal !== undefined && (
-            <strong role="alert">{editing.connectionRefusal}</strong>
+            <strong>
+              <AnnouncedLine
+                element="span"
+                words={editing.connectionRefusal}
+                politeness="assertive"
+              />
+            </strong>
           )}
           {unsaved !== undefined && <span>{unsaved}</span>}
           {editing.unfinished.size > 0 && (
             <ActionButton onClick={editing.discardInputs}>Discard incomplete edits</ActionButton>
           )}
-          {editing.leave === undefined && failures}
-          {pins.issue !== undefined && <strong role="alert">{pins.issue}</strong>}
+          {editing.leave === undefined && saveDialog === undefined && (
+            <StandingContent>{failures}</StandingContent>
+          )}
+          {pins.issue !== undefined && (
+            <strong>
+              <AnnouncedLine element="span" words={pins.issue} politeness="assertive" />
+            </strong>
+          )}
           {panel === undefined && launchRun.state.kind === "refused" && (
             <WorkflowRefusal
               action="start this run"
@@ -504,7 +542,7 @@ export function WorkflowEditor(props: {
               {unsaved === undefined && saveButton("retryPackages")}
             </>
           )}
-          {editing.leave === undefined && hasCanvasContent && (
+          {editing.leave === undefined && saveDialog === undefined && hasCanvasContent && (
             <ValidationIssues editing={editing} notes={notes} />
           )}
         </footer>
@@ -522,7 +560,7 @@ export function WorkflowEditor(props: {
           >
             <Dialog.Title>Leave the builder?</Dialog.Title>
             <Dialog.Description>{unsaved}</Dialog.Description>
-            {failures}
+            <StandingContent>{failures}</StandingContent>
             <ValidationIssues editing={editing} />
             <div className="meridian-workflow-line">
               <Dialog.Close disabled={editing.saving}>Stay</Dialog.Close>

@@ -1,4 +1,6 @@
 import type { BoundDocument } from "./document.js";
+import type { WorkflowDraftReadResponse } from "@ai-sidekicks/contracts/workflow/definition/builder";
+import type { WorkflowQuery } from "../hooks/useWorkflowQuery.js";
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
@@ -34,6 +36,12 @@ export interface BuilderLocation {
   readonly onConsume?: () => void;
   readonly showRuns: (target: WorkflowVersionsHandoff) => void;
 }
+
+/** The builder keeps reading the durable pair on reconnect, even after the editor opens. */
+export type BuilderReading = WorkflowQuery<{
+  readonly saved: WorkflowDefinitionReadResponse | undefined;
+  readonly held: WorkflowDraftReadResponse["draft"];
+}>;
 
 /** One initial read. A list refresh cannot replace edits under the pointer. */
 export interface EditorStart extends BoundDocument {

@@ -17,7 +17,7 @@ import {
   type AgentDefinitionReading,
 } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { WorkflowDraftUpdateRequest } from "@ai-sidekicks/contracts/workflow/definition/builder";
 import type {
   WorkflowDraftDocument,
@@ -28,6 +28,7 @@ import type { WorkflowPinnedItem } from "@ai-sidekicks/contracts/workflow/defini
 import type {
   WorkflowDefinitionCreateResponse,
   WorkflowDefinitionReadResponse,
+  WorkflowDefinitionUpdateRequest,
   WorkflowDefinitionUpdateResponse,
 } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowVersionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/versions";
@@ -35,8 +36,10 @@ import type { WorkflowGraphCheckInput } from "@ai-sidekicks/contracts/workflow/d
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
-import type { BuilderLocation, EditorStart } from "../author.js";
+import { answerLost, callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import type { BuilderLocation, BuilderReading, EditorStart } from "../author.js";
+import { matchingUpdate, type UnansweredUpdate } from "../recovery.js";
+import { useVersionList } from "../versions/useVersions.js";
 import {
   bindReferences,
   blankWorkflow,
@@ -127,7 +130,11 @@ interface History {
 const HISTORY_LIMIT = 200;
 
 /** Keep local editing atomic and serialize draft writes ahead of a version commit. */
-export function useEditing(start: EditorStart, location: BuilderLocation): WorkflowEditing {
+export function useEditing(
+  start: EditorStart,
+  location: BuilderLocation,
+  reading: BuilderReading,
+): WorkflowEditing {
   const {
     sources: { bridge, clock },
     frameStore,
@@ -245,6 +252,46 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
   const unsaved =
     unfinished.size > 0 ? "Finish editing the incomplete fields before saving." : changes;
   const edit = useMemo(() => ({ current, unfinished }), [current, unfinished]);
+  const [unanswered, setUnanswered] = useState<UnansweredUpdate>();
+  const lastWrite = writer.lastWrite;
+  const candidate = useMemo(
+    () => matchingUpdate(unanswered, reading.state, lastWrite),
+    [unanswered, reading.state, lastWrite],
+  );
+  const { state: chain } = useVersionList(bridge, candidate?.workflowVersionId);
+  const latest = chain.kind === "loaded" ? chain.value.versions.at(-1) : undefined;
+  useEffect(() => {
+    if (
+      !unanswered ||
+      !candidate ||
+      saving ||
+      !saved ||
+      saved.versionNumber !== unanswered.request.expectedVersionNumber ||
+      latest?.workflowVersionId !== candidate.workflowVersionId ||
+      latest.savedBy.kind !== "user"
+    )
+      return;
+    setUnanswered(undefined);
+    setSaved(candidate);
+    report(undefined);
+    if (unanswered.edit === edit) {
+      writer.saved();
+      setDraftFailure(undefined);
+      setSaveIssues([]);
+      const next = withLayout(localDraft(candidate.document, candidate), start.kinds);
+      setHistory((previous) => ({
+        ...previous,
+        current: next,
+        ...(unanswered.request.restoredVersionNumber !== undefined && {
+          past: [...previous.past, previous.current].slice(-HISTORY_LIMIT),
+          future: [],
+        }),
+      }));
+    }
+    // The version is durable. A missing reply cannot authorize launching or leaving now.
+    announce(`Version ${candidate.versionNumber} is saved`);
+    location.refresh();
+  }, [unanswered, candidate, saving, saved, latest, writer, edit, start.kinds, announce, location]);
   const status = useLatestRef({
     edit,
     saving,
@@ -253,6 +300,12 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     saved,
     revision: { ...current, document: draft },
   });
+  // An explicit retry must send the current revision again after a failed automatic write.
+  const keepDraft = useCallback(() => {
+    const { saved, revision, draftFailure } = status.current;
+    if (draftFailure !== undefined) writer.schedule(draftRequest(saved, revision), true);
+    return writer.flush();
+  }, [status, writer]);
   useEffect(() => {
     if (start.keepDraft && start.saved !== undefined) {
       writer.schedule(draftRequest(start.saved, initial), false);
@@ -264,12 +317,13 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
         if (!(await writer.flush())) throw new Error("The workflow draft could not be saved.");
       },
       () => writer.isSaved,
+      frameStore,
     );
     return () => {
       unregister();
       if (!writer.isSaved) void pendingSaves.setting(writer.flush(), Boolean);
     };
-  }, [writer]);
+  }, [writer, frameStore]);
   useEffect(
     () =>
       frameStore.leaveGuard.register({
@@ -298,12 +352,8 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
                   resolve(choice === "saved" ? (promote ?? true) : false);
                   return;
                 }
-                const { saved, revision, draftFailure } = status.current;
-                if (draftFailure !== undefined) {
-                  writer.schedule(draftRequest(saved, revision), true);
-                }
                 setSaving(true);
-                void writer.flush().then((kept) => {
+                void keepDraft().then((kept) => {
                   setSaving(false);
                   if (!kept) return;
                   setLeave(undefined);
@@ -314,7 +364,7 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
           });
         },
       }),
-    [definitionId, frameStore, status, writer],
+    [definitionId, frameStore, status, writer, keepDraft],
   );
   function select(ids: readonly string[]): void {
     setSelection({ nodes: new Set(ids), edges: new Set() });
@@ -448,13 +498,19 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     const retry = restored === undefined && canRetryPackages;
     const source = restored ?? current.restoredVersion;
     setSaving(true);
-    if (restored === undefined) setSaveIssues([]);
+    if (restored === undefined) {
+      setSaveIssues([]);
+      report(undefined);
+    }
     try {
       const { pinData: _savedPins, ...body } = ready;
       const restoredBody = restored === undefined ? undefined : withLayout(body, start.kinds);
-      const kept = await writer.flush();
-      if (!kept && restored !== undefined)
-        return "Couldn’t keep this draft. Save it before restoring a version.";
+      if (!(await keepDraft())) {
+        // The writer already reports a failed save beside Save and Leave.
+        return restored === undefined
+          ? undefined
+          : "Couldn’t restore this version · Couldn’t keep the draft";
+      }
       let result: WorkflowDefinitionCreateResponse;
       if (saved === undefined) {
         result = unwrapDaemonReply(
@@ -464,15 +520,21 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
           }),
         );
       } else {
-        const { pinData, ...version } = unwrapDaemonReply(
-          await callDaemon(bridge, "workflow.definition.update", {
-            definitionId: saved.id,
-            expectedVersionNumber: saved.versionNumber,
-            builderSave: retry ? "retryPackages" : "draft",
-            document: ready,
-            ...(retry || source === undefined ? {} : { restoredVersionNumber: source }),
-          }),
-        );
+        const request: WorkflowDefinitionUpdateRequest = {
+          definitionId: saved.id,
+          expectedVersionNumber: saved.versionNumber,
+          builderSave: retry ? "retryPackages" : "draft",
+          document: ready,
+          ...(retry || source === undefined ? {} : { restoredVersionNumber: source }),
+        };
+        const reply = await callDaemon(bridge, "workflow.definition.update", request);
+        if (answerLost(reply)) {
+          setUnanswered({ request, edit, before: reading.state, draft: writer.lastWrite });
+          reading.retry();
+        } else if (reply.status === "refused" && unanswered) {
+          reading.retry();
+        }
+        const { pinData, ...version } = unwrapDaemonReply(reply);
         result = version;
         setSaved((latest) => {
           if (latest === undefined) return latest;
@@ -492,6 +554,7 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
           };
         });
       }
+      setUnanswered(undefined);
       writer.saved();
       setDraftFailure(undefined);
       report(undefined);
@@ -531,10 +594,9 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
     } catch (error: unknown) {
       const refused = coerceToRefusal(error, "workflow-save");
       if (restored !== undefined) return refusedActWords("restore this version", refused);
-      if (refused.workflowFindings?.length) {
+      if (refused.workflowFindings?.length)
         setSaveIssues(refused.workflowFindings.map(findingIssue));
-        report(undefined);
-      } else report(refusedActWords("save this workflow", refused));
+      report(refusedActWords("save this workflow", refused));
       return undefined;
     } finally {
       setSaving(false);

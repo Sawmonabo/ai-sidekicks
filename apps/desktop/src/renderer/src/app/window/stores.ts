@@ -347,7 +347,7 @@ export class WindowStores {
     const bodies = affected.map(({ openWindow }) => openWindow.window.document.body);
     if (bodies.some((body) => this.#suspended.has(body)))
       throw new Error("A window is already saving changes.");
-    const saving = pendingSaves.flush("flush", since);
+    const saving = pendingSaves.flush("flush", since, only?.store);
     for (const body of bodies) {
       this.#suspended.set(body, body.inert);
       body.inert = true;

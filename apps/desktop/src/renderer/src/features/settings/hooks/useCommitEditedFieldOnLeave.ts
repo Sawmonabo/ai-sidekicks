@@ -33,7 +33,7 @@ export function useCommitEditedFieldOnLeave(
       if (leavesSettingsPage(previousState.route, state.route)) commit();
     });
     owner.addEventListener("blur", commit);
-    const unregister = pendingSaves.register(commit);
+    const unregister = pendingSaves.register(commit, undefined, frameStore);
     return () => {
       owner.removeEventListener("blur", commit);
       unregister();

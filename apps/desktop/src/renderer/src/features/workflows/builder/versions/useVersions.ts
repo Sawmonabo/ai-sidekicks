@@ -8,6 +8,7 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/definition/versions";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowQuery, type WorkflowQuery } from "../../hooks/useWorkflowQuery.js";
 import type { BuilderLocation } from "../author.js";
 import { drawComparison, type VersionDrawing } from "./comparison.js";
@@ -32,6 +33,24 @@ export interface VersionPanel {
   readonly caption: string | undefined;
 }
 
+/** The panel and a save whose reply was lost both need the latest version and its author. */
+export function useVersionList(
+  bridge: PlatformBridge,
+  workflowVersionId: WorkflowVersionId | undefined,
+): WorkflowQuery<WorkflowVersionListResponse> {
+  return useWorkflowQuery(
+    bridge,
+    workflowVersionId,
+    async (signal) => {
+      if (workflowVersionId === undefined) throw new Error("Save the workflow first.");
+      return unwrapDaemonReply(
+        await callDaemon(bridge, "workflow.version.list", { workflowVersionId }, { signal }),
+      );
+    },
+    { shouldRetryFailedReads: true },
+  );
+}
+
 /** Follow the daemon's version chain. A run's handoff selects its exact pinned version. */
 export function useVersions(
   location: BuilderLocation,
@@ -42,22 +61,7 @@ export function useVersions(
   const [open, setOpen] = useState(location.version !== undefined);
   const [chosen, setChosen] = useState(location.version?.versionId);
   const [node, setNode] = useState<string>();
-  const list = useWorkflowQuery(
-    bridge,
-    open ? saved?.workflowVersionId : undefined,
-    async (signal) => {
-      if (saved === undefined) throw new Error("Save the workflow first.");
-      return unwrapDaemonReply(
-        await callDaemon(
-          bridge,
-          "workflow.version.list",
-          { workflowVersionId: saved.workflowVersionId },
-          { signal },
-        ),
-      );
-    },
-    { shouldRetryFailedReads: true },
-  );
+  const list = useVersionList(bridge, open ? saved?.workflowVersionId : undefined);
   const versions = useMemo(
     () => (list.state.kind === "loaded" ? list.state.value.versions.toReversed() : []),
     [list.state],
