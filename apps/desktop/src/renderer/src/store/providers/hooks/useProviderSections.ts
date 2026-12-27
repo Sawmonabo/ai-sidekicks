@@ -22,7 +22,7 @@ export function useDraftProviderFailure() {
   if (!reading?.editing || reading.state.status !== "failed") return undefined;
   const { refusal, retryStanding } = reading.state;
   const retry = (): void => {
-    // The screen already follows the feed. Release the one-answer watch immediately.
+    // The screen already follows the feed. Release this watch immediately.
     const release = reading.readAgain(() => undefined, false);
     release();
   };

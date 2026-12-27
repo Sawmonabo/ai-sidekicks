@@ -31,7 +31,7 @@ export function useProviderSectionsState(
   );
   const state = useSharedFeedState(store, NOT_OPENED);
   const readAgain = useCallback<ProviderSectionsReading["readAgain"]>(
-    (onAnswered, automatic) => store?.readAgain(onAnswered, automatic) ?? NOTHING_TO_STOP,
+    (onStanding, automatic) => store?.readAgain(onStanding, automatic) ?? NOTHING_TO_STOP,
     [store],
   );
   return useMemo(() => ({ state, readAgain }), [state, readAgain]);

@@ -59,6 +59,9 @@ class ProviderSectionsFollower {
         const release = bridge.daemon.subscribe(PROVIDER_NOTICE_STREAM, {}, deliver, (end) => {
           if (!isCurrent()) return;
           this.#stopRead();
+          // After a delivery the stream reopens on its own. Until the replacement
+          // list arrives, even a previously served section may be out of date.
+          this.#onFrame({ kind: "lost", refusal: this.#failure, retryStanding: "retrying" });
           onEnded(end);
         });
         if (!read.signal.aborted) {

@@ -47,18 +47,16 @@ export class ProviderSectionsStore extends SharedFeed<
    * Join the feed's own retries. Only a press after they are spent opens a new feed.
    * A boundary redraw must never race a read or start another round of retries.
    */
-  public readAgain(onAnswered: () => void, automatic: boolean): Unsubscribe {
-    const waiting = () => this.state.status === "failed" && this.state.retryStanding === "retrying";
-    if (this.state.status !== "failed" || (automatic && !waiting())) {
-      onAnswered();
-      return () => undefined;
-    }
-    const release = this.watch(() => {
-      if (waiting()) return;
-      release();
-      onAnswered();
-    });
-    if (!waiting()) this.reread();
+  public readAgain(
+    onStanding: (standing: RetryStanding | undefined) => void,
+    automatic: boolean,
+  ): Unsubscribe {
+    if (!automatic && this.state.status === "failed" && this.state.retryStanding === "spent")
+      this.reread();
+    const report = () =>
+      onStanding(this.state.status === "failed" ? this.state.retryStanding : undefined);
+    const release = this.watch(report);
+    report();
     return release;
   }
 }

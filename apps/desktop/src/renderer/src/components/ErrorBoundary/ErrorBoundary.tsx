@@ -58,7 +58,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   public static getDerivedStateFromError(error: unknown): Partial<ErrorBoundaryState> {
-    return { error: wireRejectionToError(error) };
+    const failure = wireRejectionToError(error);
+    return failure instanceof RereadableRefusalError
+      ? { error: failure, hasRetried: false }
+      : { error: failure };
   }
 
   public static getDerivedStateFromProps(
@@ -133,31 +136,40 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   #retry(error: Error, automatic: boolean): void {
-    if (this.#stopReadingAgain !== undefined) {
-      return;
-    }
-    const redraw = (): void => {
+    this.#stopReadingAgain?.();
+    this.#stopReadingAgain = undefined;
+    const redraw = (hasRetried: boolean): void => {
       this.setState((previous) => ({
         error: undefined,
         attempt: previous.attempt + 1,
-        hasRetried: automatic,
+        hasRetried,
         isReadingAgain: false,
       }));
     };
     if (!(error instanceof RereadableRefusalError)) {
-      redraw();
+      redraw(automatic);
       return;
     }
-    this.setState({ isReadingAgain: true });
+    // A shared read owns its retry budget. Stay subscribed while spent as
+    // another window's press or the transport's return can still settle it.
     let answered = false;
-    const stop = error.readAgain(() => {
+    const stop = error.readAgain((standing) => {
+      if (standing !== undefined) {
+        this.setState({
+          isReadingAgain: standing === "retrying",
+          hasRetried: standing === "spent",
+        });
+        if (standing === "spent" && typeof this.props.itemFailure === "function")
+          this.props.itemFailure();
+        return;
+      }
       answered = true;
+      this.#stopReadingAgain?.();
       this.#stopReadingAgain = undefined;
-      redraw();
+      redraw(false);
     }, automatic);
-    if (!answered) {
-      this.#stopReadingAgain = stop;
-    }
+    if (answered) stop();
+    else this.#stopReadingAgain = stop;
   }
 }
 

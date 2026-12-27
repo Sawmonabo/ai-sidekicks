@@ -5,6 +5,7 @@
 // this shape at its boundary.
 
 import { readGuardedProperty } from "../wire/errors.js";
+import type { RetryStanding } from "../reads/refresh/retries.js";
 
 /** Keep service detail for diagnostics. Each control names the act that failed. */
 export interface Refusal {
@@ -40,11 +41,14 @@ export class RefusalError extends Error {
 
 /**
  * A refusal for a read that can be asked again, thrown to the region's error boundary, which
- * draws its line with `Try again`. `readAgain` calls `onAnswered` once the read has answered
- * again, and its handle stops the wait.
+ * draws its line with `Try again`. Follow the source through retries in any window.
+ * A served read reports `undefined`. The handle ends the watch.
  */
 export class RereadableRefusalError extends RefusalError {
-  public readonly readAgain: (onAnswered: () => void, automatic: boolean) => () => void;
+  public readonly readAgain: (
+    onStanding: (standing: RetryStanding | undefined) => void,
+    automatic: boolean,
+  ) => () => void;
 
   public constructor(refusal: Refusal, readAgain: RereadableRefusalError["readAgain"]) {
     super(refusal);

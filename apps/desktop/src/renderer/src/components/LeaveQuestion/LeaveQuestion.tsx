@@ -1,4 +1,5 @@
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
+import { StandingContent } from "../LiveAnnouncer/StandingContent.js";
 import "./LeaveQuestion.css";
 
 /** Name the edited fields before leaving either catalog's editor. */
@@ -8,6 +9,7 @@ export function LeaveQuestion(props: {
   readonly busy: boolean;
   readonly onAnswer: (leave: boolean) => void;
   readonly onSave: () => void;
+  readonly children?: React.ReactNode;
 }): React.JSX.Element {
   const confirm = useInlineConfirm(() => {
     if (!props.busy) props.onAnswer(false);
@@ -21,6 +23,7 @@ export function LeaveQuestion(props: {
     >
       <strong>Save changes before leaving?</strong>
       <span>Changed: {props.changes.join(", ")}</span>
+      <StandingContent>{props.children}</StandingContent>
       <div className="meridian-leave-question__choices">
         <button
           type="button"

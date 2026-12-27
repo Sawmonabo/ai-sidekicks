@@ -9,6 +9,7 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { formatCount, formatZonedDateTime, quantity } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { useDraftProviderFailure } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { ActionButton } from "../../components/ActionButton.js";
 import { WorkflowPopover } from "../../components/WorkflowPopover.js";
 import type { BuilderLocation, EditorStart } from "../author.js";
@@ -114,6 +115,7 @@ interface VersionProps {
 function VersionActions({ location, editing, versions, close }: VersionProps): React.JSX.Element {
   const { active, comparison, list, diff } = versions;
   const { saved } = editing;
+  const providerFailure = useDraftProviderFailure();
   const [failure, setFailure] = useState<{ words: string }>();
   const [confirming, setConfirming] = useState(false);
   const stale =
@@ -122,14 +124,16 @@ function VersionActions({ location, editing, versions, close }: VersionProps): R
     versions.versions[0].workflowVersionId !== saved.workflowVersionId;
   const blocked =
     stale ||
-    editing.saving ||
-    editing.unfinished.size > 0 ||
     comparison === undefined ||
+    !editing.canRestore(comparison.source) ||
     list.state.kind !== "loaded" ||
     diff.state.kind !== "loaded";
   const failed = list.state.kind === "failed" ? list : diff;
   const messages = (
     <>
+      {comparison && !editing.leave && providerFailure && (
+        <InlineRefusal isQuiet {...providerFailure} />
+      )}
       {failed.state.kind === "failed" && (
         <InlineRefusal
           isQuiet

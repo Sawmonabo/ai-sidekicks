@@ -54,6 +54,9 @@ export function SkillEditor({
   const unavailable = route.folder === "existing" && listed === undefined;
   const path = preview.result ?? skill;
   const refusedPath = editor.failure?.skillPath;
+  const providerFailure = editor.providerFailure && (
+    <InlineRefusal isQuiet {...editor.providerFailure} />
+  );
   const refusedFile =
     refusedPath === undefined
       ? undefined
@@ -98,14 +101,16 @@ export function SkillEditor({
           held={saveHeld}
           busy={editor.isSaving}
           onSave={editor.save}
-        />
+        >
+          {providerFailure}
+        </LeaveQuestion>
       )}
       <div
         ref={scrollbar}
         className="meridian-skills-scroll"
         inert={editor.isLeaving || editor.isSaving}
       >
-        {editor.providerFailure && <InlineRefusal isQuiet {...editor.providerFailure} />}
+        {!editor.isLeaving && providerFailure}
         {unavailable &&
           (state.status === "reading" ? (
             <LoadingNotice clock={clock} title="Loading…" />

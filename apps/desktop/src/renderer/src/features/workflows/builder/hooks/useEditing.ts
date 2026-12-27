@@ -101,6 +101,7 @@ export interface WorkflowEditing {
   readonly undo: (() => void) | undefined;
   readonly redo: (() => void) | undefined;
   readonly canSave: boolean;
+  readonly canRestore: (version: WorkflowVersionReadResponse) => boolean;
   readonly canRetryPackages: boolean;
   readonly save: (then?: (version: SavedVersion) => void) => void;
   readonly restore: (version: WorkflowVersionReadResponse) => Promise<string | undefined>;
@@ -155,9 +156,9 @@ export function useEditing(
     future: [],
   }));
   const { past, current, future } = history;
-  const hasAgent = current.document.nodes.some(
-    (node) => kindOf(start.kinds, node)?.category === "agent",
-  );
+  const usesAgent = (body: WorkflowDraftDocument) =>
+    body.nodes.some((node) => kindOf(start.kinds, node)?.category === "agent");
+  const hasAgent = usesAgent(current.document);
   const registry = useAgentDefinitions(agentDefinitionFeedFor(bridge), hasAgent);
   const toolInventory = useToolInventory(
     location.sources,
@@ -502,6 +503,10 @@ export function useEditing(
   const providerFailure = useDraftProviderFailure();
   const complete = !(hasAgent && providerFailure) && !saving && unfinished.size === 0;
   const canSave = complete && unsaved !== undefined;
+  const canRestore = (version: WorkflowVersionReadResponse) =>
+    complete &&
+    saved?.id === version.definitionId &&
+    !(providerFailure && usesAgent(version.document));
   const canRetryPackages =
     complete &&
     unsaved === undefined &&
@@ -663,6 +668,7 @@ export function useEditing(
     unsaved,
     saving,
     canSave,
+    canRestore,
     canRetryPackages,
     leave,
     select,
@@ -736,8 +742,7 @@ export function useEditing(
       void saveVersion(then);
     },
     restore: async (version) => {
-      if (!complete || saved?.id !== version.definitionId)
-        return "This workflow isn’t ready to restore.";
+      if (!canRestore(version)) return "This workflow isn’t ready to restore.";
       // Pins and tags belong to the live definition, outside the selected version’s body.
       const { pinData: _pins, tags: _tags, ...body } = version.document;
       return publish(body, undefined, version.versionNumber);

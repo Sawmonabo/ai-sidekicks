@@ -228,7 +228,9 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
           onSave={() => {
             void save();
           }}
-        />
+        >
+          {providerFailure && <InlineRefusal isQuiet {...providerFailure} />}
+        </LeaveQuestion>
       )}
       {deleting && (
         <DeleteQuestion
@@ -240,7 +242,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
           onBusy={setBusy}
         />
       )}
-      {providerFailure && <InlineRefusal isQuiet {...providerFailure} />}
+      {!leaving && providerFailure && <InlineRefusal isQuiet {...providerFailure} />}
       {failure !== undefined && <CatalogFailure words={failure} />}
       {state.status === "failed" && (
         <CatalogFailure
