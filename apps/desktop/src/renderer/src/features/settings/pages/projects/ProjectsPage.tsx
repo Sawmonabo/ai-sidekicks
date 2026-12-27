@@ -15,7 +15,7 @@ import { useSettingsProjects } from "../../hooks/useSettingsProjects.js";
 import type { SettingsPageContext } from "../../types.js";
 import { BranchNames, branchRefusalDetail } from "./BranchNames.js";
 import { CloneFolder, FolderFailure } from "./CloneFolder.js";
-import { PROJECT_CONTROLS } from "./controls.js";
+import { PROJECT_CONTROLS, settingsProjectRows } from "./controls.js";
 import { EnvironmentRows } from "./EnvironmentRows.js";
 import { ProjectRow } from "./ProjectRow.js";
 
@@ -25,12 +25,7 @@ function ProjectsPage({ bridge }: SettingsPageContext): ReactNode {
   const preferences = useMachineSettings(bridge);
   const { settings } = preferences;
   const { projects, sessionDirectory } = useSettingsProjects(bridge);
-  const entries =
-    projects.state.status === "served"
-      ? projects.state.projects.filter((project) => project.repoMountId !== null)
-      : [];
-  const active = entries.filter((project) => project.state === "active");
-  const archived = entries.filter((project) => project.state === "archived");
+  const { entries, active, archived } = settingsProjectRows(projects.state);
   const { state: editors, readAgain } = useEditorList(bridge, clock);
   const projectOpen = useReadScope(bridge, "project-open");
   const editorId =
@@ -78,6 +73,7 @@ function ProjectsPage({ bridge }: SettingsPageContext): ReactNode {
           descriptionLines={[environment.hint]}
           renderControlRow={() => (
             <EnvironmentRows
+              control={environment}
               rows={settings.environmentRows}
               pending={preferences.isPending("environmentRows")}
               onChange={(rows) => preferences.choose("environmentRows", rows)}

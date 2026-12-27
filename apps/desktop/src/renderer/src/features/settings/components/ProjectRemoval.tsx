@@ -11,6 +11,8 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { useRowEdit } from "../hooks/useRowEdit.js";
+import { settingsControlAnchor } from "../control/anchor.js";
+import type { SettingsControl } from "../types.js";
 
 /** Projects and Runtime both detach a folder, leaving the checkout and session history intact. */
 export function ProjectRemoval(props: {
@@ -18,6 +20,7 @@ export function ProjectRemoval(props: {
   readonly project: ProjectListEntry;
   readonly sessionDirectory: SessionDirectoryState;
   readonly label: "Delete" | "Remove";
+  readonly control?: SettingsControl;
   readonly onRemoved?: () => void;
 }): ReactNode {
   const { bridge, project, sessionDirectory, label } = props;
@@ -51,6 +54,7 @@ export function ProjectRemoval(props: {
       ) : (
         <HoverLabel text={isBusy ? busy(runningSessionId) : undefined} textRole="description">
           <button
+            {...(props.control ? settingsControlAnchor(props.control) : {})}
             type="button"
             className="meridian-clickable-word"
             aria-disabled={isBusy}

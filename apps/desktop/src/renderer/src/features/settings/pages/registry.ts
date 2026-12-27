@@ -17,7 +17,7 @@ import { MCP_CONTROLS } from "./mcp-servers/controls.js";
 import { NOTIFICATION_CONTROLS, WEB_MOMENTS } from "./notifications/controls.js";
 import { BROWSER_CONTROLS } from "./browser/controls.js";
 import { DEVICES_CONTROLS } from "./devices/controls.js";
-import { generalControlListOn } from "./general/controls.js";
+import { GENERAL_CONTROLS, generalControlListOn } from "./general/controls.js";
 import { GeneralPage } from "./general/GeneralPage.js";
 import { KEYBOARD_CONTROLS } from "./keyboard/controls.js";
 import { KeyboardPage } from "./keyboard/KeyboardPage.js";
@@ -173,15 +173,22 @@ export class SettingsPageRegistry {
       .filter((descriptor): descriptor is SettingsPageDescriptor => descriptor !== undefined)
       .map((page) => {
         const controls = additional?.[page.pageId];
-        return controls?.length
-          ? {
-              ...page,
-              controls:
-                page.pageId === "providers"
-                  ? [...controls, ...page.controls]
-                  : [...page.controls, ...controls],
-            }
-          : page;
+        if (!controls?.length) return page;
+        const before =
+          page.pageId === "providers"
+            ? 0
+            : page.pageId === "general"
+              ? page.controls.indexOf(GENERAL_CONTROLS.checkForUpdatesAutomatically)
+              : page.controls.length;
+        if (before === -1) return page;
+        return {
+          ...page,
+          controls: [
+            ...page.controls.slice(0, before),
+            ...controls,
+            ...page.controls.slice(before),
+          ],
+        };
       });
   }
 }

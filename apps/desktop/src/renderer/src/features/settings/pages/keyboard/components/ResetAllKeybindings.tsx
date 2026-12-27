@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 
-import { formatCount } from "#renderer/lib/wire/figures.js";
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { resetShortcutsControl } from "../controls.js";
 import { describeShippedChords } from "./KeybindingRowBody.js";
 import type { KeybindingRow } from "../keybinding-map.js";
 
@@ -14,25 +15,28 @@ export interface ResetAllKeybindingsProps {
 
 /** Names what a bulk reset restores and replaces the button when nothing has changed. */
 export function ResetAllKeybindings(props: ResetAllKeybindingsProps): ReactNode {
-  const count = props.changedRows.length;
-  const label = `Reset all ${formatCount(count)} changed ${count === 1 ? "shortcut" : "shortcuts"}`;
+  const control = resetShortcutsControl(props.changedRows.length);
   return (
-    <div className="meridian-keymap__reset-all">
-      {count === 0 ? (
+    <div
+      className="meridian-keymap__reset-all"
+      {...(control && !props.canEdit ? settingsControlAnchor(control, "self") : {})}
+    >
+      {!control ? (
         props.canEdit && (
           <p className="meridian-keymap__empty">Every chord is the one the app ships.</p>
         )
       ) : (
         <button
+          {...(props.canEdit ? settingsControlAnchor(control) : {})}
           type="button"
           disabled={!props.canEdit}
           className="meridian-action-button meridian-settings-page__action"
-          aria-label={`${label} to the ones the app ships: ${props.changedRows
+          aria-label={`${control.label} to the ones the app ships: ${props.changedRows
             .map((row) => `${row.title} to ${describeShippedChords(row.shippedChords)}`)
             .join("; ")}`}
           onClick={props.onResetAll}
         >
-          {label}
+          {control.label}
         </button>
       )}
     </div>

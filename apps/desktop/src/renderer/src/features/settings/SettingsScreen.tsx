@@ -98,12 +98,7 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
   }, [frameStore]);
 
   const pageScrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
-  const search = useSettingsSearch(
-    pages,
-    context.bridge,
-    context.hasServiceAnswered,
-    openSearchHit,
-  );
+  const search = useSettingsSearch(pages, context, openSearchHit);
   const { arrangement, shownPane, pageRoute, isPageOpen } = useSettingsPaneArrangement({
     screen,
     pagePane,

@@ -3,32 +3,25 @@ import { useState, type ReactNode } from "react";
 import type { EnvironmentRow } from "@ai-sidekicks/contracts/machine/settings";
 import { ChangedFromDefaultMark } from "../../components/ChangedFromDefaultMark.js";
 import { settingsControlAnchor } from "../../control/anchor.js";
-import { PROJECT_CONTROLS } from "./controls.js";
+import type { SettingsControl } from "../../types.js";
 
 /** Machine and project rows share the same editor. Only the service decides which names it accepts. */
 export function EnvironmentRows(props: {
+  readonly control: SettingsControl;
   readonly rows: readonly EnvironmentRow[];
   readonly inherited?: readonly EnvironmentRow[];
   readonly pending: boolean;
   readonly onChange: (rows: EnvironmentRow[]) => void;
 }): ReactNode {
-  const { inherited, rows, pending, onChange } = props;
-  const { environment } = PROJECT_CONTROLS;
+  const { control, inherited, rows, pending, onChange } = props;
   return (
-    <div
-      className="meridian-settings-projects__fields"
-      {...(inherited === undefined ? settingsControlAnchor(environment) : {})}
-    >
+    <div className="meridian-settings-projects__fields" {...settingsControlAnchor(control)}>
       <div>
-        {environment.label}{" "}
+        {control.label}{" "}
         {rows.length === 0 ? null : (
           <ChangedFromDefaultMark defaultDescription="No rows by default" />
         )}
-        <p className="meridian-settings-page__row-description">
-          {inherited === undefined
-            ? environment.hint
-            : "Passed to every process this project’s sessions start. A name here wins over the same name in Every project."}
-        </p>
+        <p className="meridian-settings-page__row-description">{control.hint}</p>
       </div>
       {rows.length === 0 ? (
         <span className="meridian-settings-page__aside">

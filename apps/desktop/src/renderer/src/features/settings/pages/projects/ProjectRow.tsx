@@ -24,8 +24,11 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { ProjectRemoval } from "../../components/ProjectRemoval.js";
 import { Rename } from "../../components/Rename.js";
+import { settingsControlAnchor } from "../../control/anchor.js";
 import { useRowEdit } from "../../hooks/useRowEdit.js";
+import type { SettingsControl } from "../../types.js";
 import { branchRefusalDetail, PatternField } from "./BranchNames.js";
+import { projectControls, type ActiveProjectControls } from "./controls.js";
 import { EnvironmentRows } from "./EnvironmentRows.js";
 import { WorktreeSetup } from "./WorktreeSetup.js";
 
@@ -34,13 +37,30 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
   const { project, bridge, settings, sessionDirectory, editorId, onEditorChanged } = props;
   const { name, place, projectId, repoMountId, sessionCount } = project;
   const archive = useRowEdit();
-  const isArchived = project.state === "archived";
+  const row = projectControls(project);
+  if (row.kind === "removed") {
+    return (
+      <div className="meridian-settings-projects__line">
+        <WireFigure value={name} />
+        <WireFigure value={`${row.distro} is no longer on this computer.`} />
+        <ProjectRemoval
+          bridge={bridge}
+          project={project}
+          sessionDirectory={sessionDirectory}
+          control={row.controls.remove}
+          label={row.controls.remove.label}
+        />
+      </div>
+    );
+  }
+  const isArchived = row.kind === "archived";
   const folder = placedPath(project.folderPath, place);
   const sessions = `${formatCount(sessionCount)} ${sessionCount === 1 ? "session" : "sessions"}`;
   const count = isArchived ? `${sessions} kept` : sessions;
   const archiveAction = (
     <>
       <button
+        {...settingsControlAnchor(row.controls.archive)}
         type="button"
         className="meridian-clickable-word"
         disabled={archive.pending}
@@ -52,7 +72,7 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
           )
         }
       >
-        {isArchived ? "Unarchive" : "Archive"}
+        {row.controls.archive.label}
       </button>
       {archive.refusal === undefined ? null : (
         <InlineRefusal
@@ -63,20 +83,6 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
       )}
     </>
   );
-  if (project.isDistributionRemoved === true && typeof place === "object") {
-    return (
-      <div className="meridian-settings-projects__line">
-        <WireFigure value={name} />
-        <WireFigure value={`${place.distro} is no longer on this computer.`} />
-        <ProjectRemoval
-          bridge={bridge}
-          project={project}
-          sessionDirectory={sessionDirectory}
-          label="Remove"
-        />
-      </div>
-    );
-  }
   const summary = (
     <>
       <WireFigure value={name} />
@@ -99,10 +105,13 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
       </Collapsible.Trigger>
       <Collapsible.Panel hiddenUntilFound>
         <div className="meridian-settings-page__block meridian-settings-projects__details">
-          <WorktreeSetup bridge={bridge} project={project} />
-          {settings === undefined ? null : <Overrides {...props} settings={settings} />}
+          <WorktreeSetup bridge={bridge} project={project} controls={row.controls} />
+          {settings === undefined ? null : (
+            <Overrides {...props} settings={settings} controls={row.controls} />
+          )}
           <div className="meridian-settings-projects__line">
             <Rename
+              control={row.controls.rename}
               name={name}
               label="Project name"
               canSubmit={(draft) => draft.trim() !== ""}
@@ -110,6 +119,7 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
             />
             {repoMountId === null || settings === undefined || editorId === undefined ? null : (
               <OpenInEditor
+                control={row.controls.editor}
                 key={repoMountId}
                 bridge={bridge}
                 repoMountId={repoMountId}
@@ -124,7 +134,8 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
               bridge={bridge}
               project={project}
               sessionDirectory={sessionDirectory}
-              label="Delete"
+              control={row.controls.remove}
+              label={row.controls.remove.label}
             />
           </div>
         </div>
@@ -144,7 +155,12 @@ interface ProjectRowProps {
   readonly onEditorChanged: () => void;
 }
 
-function Overrides(props: ProjectRowProps & { readonly settings: MachineSettings }): ReactNode {
+function Overrides(
+  props: ProjectRowProps & {
+    readonly settings: MachineSettings;
+    readonly controls: ActiveProjectControls;
+  },
+): ReactNode {
   const { project, bridge, settings, projects } = props;
   const { projectId, branchPattern } = project;
   const environment = useRowEdit();
@@ -153,6 +169,7 @@ function Overrides(props: ProjectRowProps & { readonly settings: MachineSettings
   return (
     <>
       <EnvironmentRows
+        control={props.controls.environment}
         rows={project.environmentRows}
         inherited={settings.environmentRows}
         pending={environment.pending}
@@ -170,8 +187,11 @@ function Overrides(props: ProjectRowProps & { readonly settings: MachineSettings
           attempt={environment.refusal}
         />
       )}
-      <div className="meridian-settings-projects__line">
-        <label htmlFor={id}>Branch names for this project</label>
+      <div
+        className="meridian-settings-projects__line"
+        {...settingsControlAnchor(props.controls.branch)}
+      >
+        <label htmlFor={id}>{props.controls.branch.label}</label>
         <PatternField
           id={id}
           pattern={branchPattern ?? ""}
@@ -215,6 +235,7 @@ interface OpenInEditorProps extends Pick<
   "bridge" | "beginOpen" | "onEditorChanged"
 > {
   readonly repoMountId: RepoMountId;
+  readonly control: SettingsControl;
   readonly folder: string;
   readonly editorId: string | null;
 }
@@ -269,6 +290,7 @@ function OpenInEditor(props: OpenInEditorProps): ReactNode {
         textRole="description"
       >
         <button
+          {...settingsControlAnchor(props.control)}
           type="button"
           className="meridian-clickable-word"
           disabled={pending}
@@ -278,7 +300,7 @@ function OpenInEditor(props: OpenInEditorProps): ReactNode {
             });
           }}
         >
-          Open in editor
+          {props.control.label}
         </button>
       </HoverLabel>
       {receipt === undefined || !showReceipt ? null : (

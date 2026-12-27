@@ -11,10 +11,13 @@ import { useFuzzyMatcher } from "#renderer/hooks/useFuzzyMatcher.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { projectSetupControl } from "../pages/projects/controls.js";
+import { updateControlFor } from "../pages/general/controls.js";
+import { resetShortcutsControl } from "../pages/keyboard/controls.js";
+import { useKeyboardRows } from "../pages/keyboard/hooks/useKeyboardRows.js";
+import { projectControlList } from "../pages/projects/controls.js";
 import { providerControlsFor } from "../pages/providers/targets.js";
 import type { SettingsPageRegistry } from "../pages/registry.js";
 import { findSettings, type SettingsSearchHit } from "../search.js";
@@ -34,8 +37,11 @@ export interface SettingsSearch {
 /** Hold the search for one mount of the screen; `openHit` is what Enter on a hit does. */
 export function useSettingsSearch(
   pages: SettingsPageRegistry,
-  bridge: PlatformBridge,
-  hasServiceAnswered: boolean,
+  {
+    bridge,
+    hasServiceAnswered,
+    updateReading,
+  }: Pick<ScreenContext, "bridge" | "hasServiceAnswered" | "updateReading">,
   openHit: (hit: SettingsSearchHit) => void,
 ): SettingsSearch {
   const [query, changeQuery] = useState("");
@@ -45,6 +51,9 @@ export function useSettingsSearch(
   const clock = useBridgeClock();
   const providers = useContext(ProviderSectionsContext)?.state;
   const enabled = isSearching && hasServiceAnswered;
+  const update = enabled ? updateControlFor(updateReading.reading) : undefined;
+  const { changedRows } = useKeyboardRows(enabled && !!pages.descriptorFor("keyboard"));
+  const reset = useMemo(() => resetShortcutsControl(changedRows.length), [changedRows.length]);
   const sections =
     enabled && providers?.status === "served" && pages.descriptorFor("providers")
       ? providers.sections
@@ -58,20 +67,12 @@ export function useSettingsSearch(
   const entries = useMemo(
     () =>
       pages.entries({
+        general: update ? [update] : [],
+        keyboard: reset ? [reset] : [],
         providers: sections ? providerControlsFor(sections, accounts) : [],
-        projects:
-          projects.status === "served"
-            ? projects.projects
-                .filter(
-                  (project) =>
-                    project.repoMountId !== null &&
-                    project.state === "active" &&
-                    !project.isDistributionRemoved,
-                )
-                .map(projectSetupControl)
-            : [],
+        projects: projectControlList(projects),
       }),
-    [accounts, pages, projects, sections],
+    [accounts, pages, projects, sections, update, reset],
   );
   // The matcher can become ready after the list opens. Keep a moved highlight on the same
   // destination through rescoring and through late project or account arrivals.

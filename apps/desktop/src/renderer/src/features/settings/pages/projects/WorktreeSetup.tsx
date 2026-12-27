@@ -1,5 +1,6 @@
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
-import { projectSetupControl } from "./controls.js";
+import type { ActiveProjectControls } from "./controls.js";
+import type { SettingsControl } from "../../types.js";
 import { useState, type ReactNode } from "react";
 
 import type { ProjectListEntry, ProjectSetup } from "@ai-sidekicks/contracts/project";
@@ -11,10 +12,11 @@ import { useRowEdit } from "../../hooks/useRowEdit.js";
 
 /** Only Save writes the draft, so an arriving project list cannot overwrite an unfinished edit. */
 export function WorktreeSetup(props: {
+  readonly controls: ActiveProjectControls;
   readonly bridge: PlatformBridge;
   readonly project: ProjectListEntry;
 }): ReactNode {
-  const control = projectSetupControl(props.project);
+  const { setup: control, files, commands, timeout } = props.controls;
   const { setup, projectId } = props.project;
   const { submit, pending, refusal, clear } = useRowEdit();
   const [draft, setDraft] = useState<ProjectSetup>();
@@ -41,21 +43,21 @@ export function WorktreeSetup(props: {
         <p className="meridian-settings-page__row-description">{control.hint}</p>
       </div>
       <Steps
-        title="Files to copy"
+        control={files}
         prompt="Add a file to copy"
         items={current.filesToCopy}
         pending={pending}
         onChange={(filesToCopy) => change({ ...current, filesToCopy })}
       />
       <Steps
-        title="Commands to run, in order"
+        control={commands}
         prompt="Add a command"
         items={current.commands}
         pending={pending}
         onChange={(commands) => change({ ...current, commands })}
       />
-      <label className="meridian-settings-projects__line">
-        Give up after
+      <label className="meridian-settings-projects__line" {...settingsControlAnchor(timeout)}>
+        {timeout.label}
         <input
           type="number"
           min={1}
@@ -114,17 +116,17 @@ export function WorktreeSetup(props: {
 }
 
 function Steps(props: {
-  readonly title: string;
+  readonly control: SettingsControl;
   readonly items: readonly string[];
   readonly prompt: string;
   readonly pending: boolean;
   readonly onChange: (next: string[]) => void;
 }): ReactNode {
   const [value, setValue] = useState("");
-  const { title, items, prompt, pending, onChange } = props;
+  const { control, items, prompt, pending, onChange } = props;
   return (
-    <div className="meridian-settings-projects__fields">
-      <span>{title}</span>
+    <div className="meridian-settings-projects__fields" {...settingsControlAnchor(control)}>
+      <span>{control.label}</span>
       {items.length === 0 ? (
         <span className="meridian-settings-page__aside">Nothing yet.</span>
       ) : null}

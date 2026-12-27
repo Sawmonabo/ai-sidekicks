@@ -6,6 +6,8 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { settingsControlAnchor } from "../../control/anchor.js";
+import { BROWSER_CONTROLS } from "./controls.js";
 
 /** Only the service can confirm which installed, signed-in tool answers for a host. */
 export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React.JSX.Element {
@@ -33,12 +35,11 @@ export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React
     if (action === "git.host.add") setHost("");
     retry();
   };
+  const control = BROWSER_CONTROLS.host;
   return (
-    <section className="meridian-settings-page__block" aria-label="Self-hosted git hosts">
-      <h3 className="meridian-settings-page__section-head">Self-hosted git hosts</h3>
-      <p className="meridian-settings-page__aside">
-        A self-hosted forge registered here lights the pull-request half of Review.
-      </p>
+    <section className="meridian-settings-page__block" aria-label={control.heading}>
+      <h3 className="meridian-settings-page__section-head">{control.heading}</h3>
+      <p className="meridian-settings-page__aside">{control.hint}</p>
       {reply?.status === "served" ? (
         reply.value.hosts.map((item) => (
           <div className="meridian-settings-site" key={item.host}>
@@ -63,6 +64,7 @@ export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React
         />
       ) : null}
       <form
+        {...settingsControlAnchor(control)}
         className="meridian-settings-site"
         onSubmit={(event) => {
           event.preventDefault();
@@ -86,7 +88,7 @@ export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React
           type="submit"
           disabled={pending || host.trim() === ""}
         >
-          Add host
+          {control.label}
         </button>
       </form>
       {refused ? (

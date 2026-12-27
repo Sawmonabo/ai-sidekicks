@@ -1,4 +1,5 @@
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
 import { BROWSER_CONTROLS } from "./controls.js";
 import { useCallback, useEffect, useState } from "react";
 import type { BrowserChromiumReadResponse } from "@ai-sidekicks/contracts/browser";
@@ -38,24 +39,29 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
     };
   }, [owner, retry]);
   const sites = reply?.status === "served" ? reply.value.sites : [];
+  const canClear = sites.length > 0 && !confirm;
+  const heading = useSettingsPrerequisite(
+    BROWSER_CONTROLS.sites,
+    reply && !canClear ? [BROWSER_CONTROLS.clear] : [],
+  );
   return (
     <section className="meridian-settings-page__block" aria-label={BROWSER_CONTROLS.sites.label}>
       <div className="meridian-settings-site">
         <h3
           className="meridian-settings-page__section-head"
-          tabIndex={-1}
-          {...settingsControlAnchor(BROWSER_CONTROLS.sites)}
+          {...settingsControlAnchor(heading, "self")}
         >
           {BROWSER_CONTROLS.sites.label}
         </h3>
-        {sites.length > 0 && !confirm && (
+        {canClear && (
           <button
+            {...settingsControlAnchor(BROWSER_CONTROLS.clear)}
             type="button"
             className="meridian-settings-page__action meridian-action-button"
             disabled={action.pending}
             onClick={() => setConfirm(true)}
           >
-            Clear all site data
+            {BROWSER_CONTROLS.clear.label}
           </button>
         )}
       </div>
@@ -173,9 +179,17 @@ export function BrowserInUse({ bridge }: BrowserProps): React.JSX.Element {
   const current = reply?.status === "served" ? reply.value : undefined;
   const isFetching = action.pending || current?.fetchingVersion !== undefined;
   const fault = current?.cannotStart;
+  const control = BROWSER_CONTROLS.fetch;
   return (
-    <section className="meridian-settings-page__block" aria-label="Browser in use">
-      <h3 className="meridian-settings-page__section-head">Browser in use</h3>
+    <section className="meridian-settings-page__block" aria-label={control.heading}>
+      <h3
+        className="meridian-settings-page__section-head"
+        {...(reply?.status === "refused" || isFetching
+          ? settingsControlAnchor(control, "self")
+          : {})}
+      >
+        {control.heading}
+      </h3>
       {reply?.status === "refused" ? (
         <InlineRefusal
           code={reply.refusal.code}
@@ -187,6 +201,7 @@ export function BrowserInUse({ bridge }: BrowserProps): React.JSX.Element {
         <div className="meridian-settings-site">
           <span className="meridian-settings-page__aside">{browserName(current, locale)}</span>
           <button
+            {...(isFetching ? {} : settingsControlAnchor(control))}
             className="meridian-settings-page__action meridian-action-button"
             type="button"
             disabled={isFetching}
@@ -196,7 +211,7 @@ export function BrowserInUse({ bridge }: BrowserProps): React.JSX.Element {
               );
             }}
           >
-            Fetch it again
+            {control.label}
           </button>
         </div>
       ) : null}

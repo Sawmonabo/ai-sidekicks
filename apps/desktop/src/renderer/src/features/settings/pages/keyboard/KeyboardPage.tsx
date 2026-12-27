@@ -6,9 +6,7 @@ import type { ReactNode } from "react";
 import type { KeyboardMap } from "#shared/preload-api.js";
 import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
-import { useKeybindingSnapshot } from "#renderer/registries/keybindings/hooks/useKeybindingSnapshot.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
 import { formatChordForPlatform } from "#renderer/lib/chord/format.js";
 import { BoundChordHint, ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
@@ -20,8 +18,8 @@ import { settingsControlAnchor } from "../../control/anchor.js";
 import { CHORDS_HEADING, KEYBOARD_CONTROLS } from "./controls.js";
 import { KeybindingRowBody } from "./components/KeybindingRowBody.js";
 import { ResetAllKeybindings } from "./components/ResetAllKeybindings.js";
+import { useKeyboardRows } from "./hooks/useKeyboardRows.js";
 import {
-  composeKeybindingRows,
   matchKeybindingRows,
   type AppliedChordRecording,
   type KeybindingRow,
@@ -38,28 +36,13 @@ export function KeyboardPage(): ReactNode {
   // A plain title match gives way to ranking when the matcher is ready.
   useFuzzyMatcher(query);
 
-  // The effective table and whether the app keyboard is suspended, read through the same
-  // accessor as the frame so the page cannot draw a different keyboard.
-  const keybindingSnapshot = useKeybindingSnapshot(keybindingOverrides);
+  const { rows, changedRows } = useKeyboardRows(true);
   const { canEdit, canRetryRead, readFailure, overrides } = keybindingOverrides;
   // A write from another window replaces the map and retires our previous result and retry.
   const report = latest?.map === overrides ? latest : undefined;
 
-  // The keyboard snapshot changes on every contribution, including the app's own commands
-  // registered after the page's first render.
-  const shipped = new Set(keybindingSnapshot.shippedBindings.map(({ commandId }) => commandId));
-  const commands = commandRegistry.all().filter((command) => shipped.has(command.id));
   const mac = HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta";
-  const rows = composeKeybindingRows({
-    commands,
-    bindings: keybindingSnapshot.bindings,
-    // The shipped table, so each row can name the chord its reset restores; the effective
-    // table already has the overrides composed onto it.
-    shippedBindings: keybindingSnapshot.shippedBindings,
-    overrides: keybindingOverrides.overrides,
-  });
   const visibleRows = matchKeybindingRows(rows, query);
-  const changedRows = rows.filter((row) => row.overridden);
   // What a person reads for a command: its name, never its id.
   const titleOf = (commandId: string): string =>
     rows.find((row) => row.commandId === commandId)?.title ?? "another command";

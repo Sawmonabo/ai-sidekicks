@@ -26,8 +26,14 @@ import { MachineSettingSwitchRow } from "#renderer/features/settings/components/
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import type { UpdaterCalls, UpdateReading } from "#renderer/store/update/reading.js";
 import { UPDATER_UNREACHABLE_DETAIL } from "#renderer/store/update/unreachable.js";
-import { GENERAL_CONTROLS, UPDATES_HEADING } from "../controls.js";
-import { RESTART_TO_FINISH, updateStateLine } from "./state-words.js";
+import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import {
+  GENERAL_CONTROLS,
+  UPDATE_CONTROLS,
+  UPDATES_HEADING,
+  updateControlFor,
+} from "../controls.js";
+import { updateStateLine } from "./state-words.js";
 import { UpdateReadOut } from "./UpdateReadOut.js";
 
 import "./UpdatesBlock.css";
@@ -69,7 +75,8 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
     "polite",
     { isReadSettlement: true },
   );
-  const status = reading.kind === "state" ? reading.state.status : undefined;
+  const control = updateControlFor(reading);
+  const checking = reading.kind === "state" && reading.state.status === "checking";
   const [controlRefusal, setControlRefusal] = useState<Refusal | undefined>(undefined);
   const press = (request: () => Promise<void>, failedDetail: string): void => {
     setControlRefusal(undefined);
@@ -82,7 +89,12 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
     <section className="meridian-settings-page__block" aria-label={UPDATES_HEADING}>
       <div className="meridian-settings-updates">
         <div className="meridian-settings-updates__status">
-          <h3 className="meridian-settings-page__section-head">{UPDATES_HEADING}</h3>
+          <h3
+            className="meridian-settings-page__section-head"
+            {...(checking ? settingsControlAnchor(UPDATE_CONTROLS.check, "self") : {})}
+          >
+            {UPDATES_HEADING}
+          </h3>
           {reading.kind === "state" && reading.state.staged && (
             <p className="meridian-settings-page__aside">
               Update <WireFigure value={reading.state.staged.version} /> was downloaded. This app is
@@ -103,48 +115,52 @@ export function UpdatesBlock(props: UpdatesBlockProps): ReactNode {
             }}
           />
         </div>
-        {status === "idle" || status === "checking" || status === "rolledBack" ? (
+        {control === UPDATE_CONTROLS.check ? (
           <button
+            {...(checking ? {} : settingsControlAnchor(control))}
             type="button"
             className="meridian-settings-page__action meridian-action-button"
             // A check in flight is not asked for twice.
-            disabled={status === "checking"}
+            disabled={checking}
             onClick={() => {
               press(() => updater.requestCheck(), UPDATER_UNREACHABLE_DETAIL.check);
             }}
           >
-            Check for updates
+            {control.label}
           </button>
         ) : null}
-        {status === "available" ? (
+        {control === UPDATE_CONTROLS.download ? (
           <button
+            {...settingsControlAnchor(control)}
             type="button"
             className="meridian-settings-page__action meridian-action-button"
             onClick={() => {
               press(() => updater.requestDownload(), UPDATER_UNREACHABLE_DETAIL.download);
             }}
           >
-            Download
+            {control.label}
           </button>
         ) : null}
-        {status === "waiting" ? (
+        {control === UPDATE_CONTROLS.cancel ? (
           <button
+            {...settingsControlAnchor(control)}
             type="button"
             className="meridian-settings-page__action meridian-action-button"
             onClick={() => press(() => updater.cancelRestart(), "Couldn't cancel restart")}
           >
-            Cancel
+            {control.label}
           </button>
         ) : null}
-        {status === "ready" ? (
+        {control === UPDATE_CONTROLS.restart ? (
           <button
+            {...settingsControlAnchor(control)}
             type="button"
             className="meridian-settings-page__action meridian-action-button"
             onClick={() => {
               press(() => updater.requestRestart(), UPDATER_UNREACHABLE_DETAIL.restart);
             }}
           >
-            {RESTART_TO_FINISH}
+            {control.label}
           </button>
         ) : null}
       </div>

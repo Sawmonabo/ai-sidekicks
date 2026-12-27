@@ -1,9 +1,19 @@
 import type { AppFacts } from "#shared/app-facts.js";
+import type { UpdateReading } from "#renderer/store/update/reading.js";
 
 import type { SettingsControl } from "../../types.js";
+import { RESTART_TO_FINISH } from "./updates/state-words.js";
 
 /** The section head the update block's rows sit under. */
 export const UPDATES_HEADING = "Updates";
+
+/** Each update action has its own destination, even when the next one takes its place. */
+export const UPDATE_CONTROLS = {
+  check: { id: "check-for-updates", label: "Check for updates", heading: UPDATES_HEADING },
+  download: { id: "download-update", label: "Download", heading: UPDATES_HEADING },
+  cancel: { id: "cancel-restart", label: "Cancel", heading: UPDATES_HEADING },
+  restart: { id: "restart-to-finish", label: RESTART_TO_FINISH, heading: UPDATES_HEADING },
+} as const satisfies Record<string, SettingsControl>;
 
 /** The rows the General page draws that search finds and read alike on every platform. */
 export const GENERAL_CONTROLS: Readonly<
@@ -57,6 +67,25 @@ export const GENERAL_CONTROLS: Readonly<
     hint: "A choice made when a session is created always wins.",
   },
 };
+
+/** Search and the update block expose the action for the updater's reported step. */
+export function updateControlFor(reading: UpdateReading): SettingsControl | undefined {
+  if (reading.kind !== "state") return undefined;
+  switch (reading.state.status) {
+    case "idle":
+    case "checking":
+    case "rolledBack":
+      return UPDATE_CONTROLS.check;
+    case "available":
+      return UPDATE_CONTROLS.download;
+    case "waiting":
+      return UPDATE_CONTROLS.cancel;
+    case "ready":
+      return UPDATE_CONTROLS.restart;
+    default:
+      return undefined;
+  }
+}
 
 /** The page and its search entry use the same name for this machine. */
 export function keepAwakeControlOn(words: AppFacts["hostWords"]): SettingsControl {
