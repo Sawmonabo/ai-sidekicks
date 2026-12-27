@@ -7,10 +7,12 @@ use sidekicks_agent::tools::bridge::{
     AgentHandleArguments, AgentMessageArguments, AgentRunArguments, AgentWaitArguments,
 };
 use sidekicks_contracts::agent::definition::binding::{AgentBindingOverrides, ProviderToken};
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::orchestration::{
     AgentRunCreateRequest, DefinitionRunCreateRequest, LiveAgentRunCreateRequest,
 };
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::session::id::SessionId;
@@ -24,7 +26,7 @@ use sidekicks_provider::driver::native_helpers::{
     AGENT_CLOSE, AGENT_LIST, AGENT_MESSAGE, AGENT_RUN, AGENT_STOP, AGENT_WAIT,
 };
 use sidekicks_queue::error::QueueError;
-use sidekicks_queue::service::AgentRunSender;
+use sidekicks_queue::service::{AgentRunSender, BridgeMessage};
 use sidekicks_session::interventions::mint_client_key;
 use sidekicks_session::queue_store::BridgeTask;
 use sidekicks_session::run::read::read_run_provider;
@@ -44,6 +46,7 @@ struct AuthorizedCall {
     session: SessionId,
     caller: RunId,
     standing: CallbackToolStanding,
+    request_digest: Option<Sha256Hex>,
     cancel: AppendCancellation,
 }
 
@@ -123,6 +126,19 @@ impl AgentBridge {
         if call.acting_level().is_none() {
             return Ok(CallbackToolResult::expired());
         }
+        // A retry must name the same operation and saved target. A one-use
+        // pick is consumed on admission, so its availability is not an input.
+        let request_digest = standing
+            .bridge_request_key
+            .as_ref()
+            .map(|_| {
+                let destination = standing.bridge_target.as_ref().map(|target| {
+                    let agent = &target.agent;
+                    (agent.definition_id, &agent.provider, &agent.updated_at)
+                });
+                digest_canonical_json(&serde_json::json!([tool, arguments, destination]))
+            })
+            .transpose()?;
         let bounded = tool == AGENT_MESSAGE;
         let deadline = WaitDeadline::from_entry(entered, None);
         let standing = standing.clone();
@@ -133,6 +149,7 @@ impl AgentBridge {
                 session,
                 caller,
                 standing,
+                request_digest,
                 cancel,
             };
             bridge
@@ -229,6 +246,16 @@ impl AgentBridge {
                 Operation::Submit(_) | Operation::Stop => closed_handle(&handle),
             });
         }
+        let previous = if matches!(&operation, Operation::Submit(Submission::Message(_)))
+            && let Some(key) = &grant.standing.bridge_request_key
+            && let Some(digest) = &grant.request_digest
+        {
+            self.queue()?
+                .saved_peer_message(session, peer.handle.bridged_agent_id, key, digest)
+                .await?
+        } else {
+            None
+        };
         let text = match operation {
             Operation::Stop | Operation::Close => {
                 match self
@@ -241,27 +268,44 @@ impl AgentBridge {
                     StopOutcome::Canceled => return Ok(CallbackToolResult::expired()),
                 }
             }
-            Operation::Submit(Submission::Message(message)) if !peer.state.is_terminal() => {
-                let item = match self
-                    .queue()?
-                    .steer_peer(
-                        session,
-                        peer.handle.bridged_agent_id,
-                        peer.run_id,
-                        message,
-                        grant.standing.bridge_scope.clone(),
-                        grant.cancel,
-                    )
-                    .await
-                {
-                    Ok(item) => item,
-                    Err(error) if error.is_canceled() => return Ok(CallbackToolResult::expired()),
-                    Err(error) if start_refused(&error) => {
-                        return Ok(CallbackToolResult::Denied {
-                            error: Some(error.to_string()),
-                        });
+            Operation::Submit(Submission::Message(content))
+                if previous.is_some() || !peer.state.is_terminal() =>
+            {
+                let item = if let Some(item) = previous {
+                    item
+                } else {
+                    let message = BridgeMessage {
+                        content,
+                        key: grant
+                            .standing
+                            .bridge_request_key
+                            .clone()
+                            .unwrap_or_else(mint_client_key),
+                        request_digest: grant.request_digest,
+                    };
+                    match self
+                        .queue()?
+                        .steer_peer(
+                            session,
+                            peer.handle.bridged_agent_id,
+                            peer.run_id,
+                            message,
+                            grant.standing.bridge_scope.clone(),
+                            grant.cancel,
+                        )
+                        .await
+                    {
+                        Ok(item) => item,
+                        Err(error) if error.is_canceled() => {
+                            return Ok(CallbackToolResult::expired());
+                        }
+                        Err(error) if start_refused(&error) => {
+                            return Ok(CallbackToolResult::Denied {
+                                error: Some(error.to_string()),
+                            });
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) => return Err(error.into()),
                 };
                 drop(hold);
                 let delivered = tokio::select! {
@@ -270,7 +314,7 @@ impl AgentBridge {
                     result = self.wait_for_delivery(session, item, deadline) => result?,
                 };
                 if delivered {
-                    format!("Delivered to {label} while it works.")
+                    format!("Delivered to {label}.")
                 } else {
                     format!("Queued for {label}; it takes the message at its next step.")
                 }
@@ -292,6 +336,7 @@ impl AgentBridge {
             session,
             caller,
             standing,
+            request_digest,
             cancel,
         } = grant;
         let (name, content, mut task, is_message) = match submission {
@@ -309,6 +354,7 @@ impl AgentBridge {
             Submission::Message(message) => (None, message, BridgeTask::default(), true),
         };
         let destination = standing.bridge_target;
+        let key = standing.bridge_request_key.unwrap_or_else(mint_client_key);
         let request = if let Some(peer) = &peer {
             AgentRunCreateRequest::Agent(LiveAgentRunCreateRequest {
                 session_id: session,
@@ -316,7 +362,7 @@ impl AgentBridge {
                 parent_run_id: Some(caller),
                 config: None,
                 content,
-                client_idempotency_key: mint_client_key(),
+                client_idempotency_key: key,
             })
         } else {
             let Some(selected) = destination.as_deref() else {
@@ -366,7 +412,7 @@ impl AgentBridge {
                 parent_run_id: Some(caller),
                 config: None,
                 content,
-                client_idempotency_key: mint_client_key(),
+                client_idempotency_key: key,
             })
         };
         let queue = self.queue()?;
@@ -376,6 +422,7 @@ impl AgentBridge {
                 request,
                 AgentRunSender::Bridge {
                     task,
+                    request_digest,
                     destination,
                     scope: standing.bridge_scope,
                     cancel,

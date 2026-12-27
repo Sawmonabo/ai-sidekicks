@@ -13,6 +13,7 @@ use sidekicks_contracts::orchestration::{
     AgentRunCreateRequest, AgentRunCreateResponse, AgentRunRejectedPayload,
     LiveAgentRunCreateRequest, OrchestrationRefusalReason,
 };
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::children::{
     AgentChildRunControlRefusedReason, AgentChildRunSteerRequest,
 };
@@ -73,6 +74,8 @@ pub enum AgentRunSender {
     Bridge {
         /// The instructions and per-task choices.
         task: BridgeTask,
+        /// The original operation when its provider gave us a stable call id.
+        request_digest: Option<Sha256Hex>,
         /// The approved saved destination, absent on an existing conversation.
         destination: Option<Arc<BridgeTarget>>,
         /// The tools available to this caller, if restricted.
@@ -80,6 +83,16 @@ pub enum AgentRunSender {
         /// The original calling turn and its permissions.
         cancel: AppendCancellation,
     },
+}
+
+/// A message from a calling agent, addressed to an open conversation.
+pub struct BridgeMessage {
+    /// The caller's instruction.
+    pub content: MessageContent,
+    /// The provider call key or a fresh key for this single send.
+    pub key: ClientUuid,
+    /// The original operation when keyed by the provider.
+    pub request_digest: Option<Sha256Hex>,
 }
 
 // A new turn in an existing child conversation keeps its parent, including a workflow parent.
@@ -277,7 +290,7 @@ impl RunQueue {
             run_id,
             child_handle,
             content,
-            client_idempotency_key,
+            SendKey::internal(client_idempotency_key),
             Some(device_id),
             helper,
         );
@@ -326,7 +339,7 @@ fn child_message(
     run_id: RunId,
     child_handle: ChildHandle,
     content: MessageContent,
-    key: ClientUuid,
+    key: SendKey,
     device_id: Option<DeviceId>,
     followup: Option<Box<HelperFollowup>>,
 ) -> NewQueueItem {
@@ -338,8 +351,8 @@ fn child_message(
         target_run_id: run_id,
         child_handle: Some(child_handle),
         device_id,
-        client_idempotency_key: Some(key),
-        request_digest: None,
+        client_idempotency_key: Some(key.id),
+        request_digest: key.digest,
         body: QueueItemBody::Message(message),
         replaces_queue_item_id: None,
         now: WireInstant::now(),
@@ -347,6 +360,28 @@ fn child_message(
 }
 
 impl RunQueue {
+    /// A steer can be retried after the run finishes. Check its original
+    /// receipt under the bridge's handle hold before choosing a new turn.
+    pub async fn saved_peer_message(
+        &self,
+        session_id: SessionId,
+        agent_id: AgentId,
+        key: &ClientUuid,
+        digest: &Sha256Hex,
+    ) -> Result<Option<QueueItemId>, QueueError> {
+        let key = SendKey {
+            id: key.clone(),
+            digest: Some(digest.clone()),
+        };
+        let Some(item) = key.read_for(&self.pool, session_id, true).await? else {
+            return Ok(None);
+        };
+        if item.device_id.is_some() || item.child_handle != Some(agent_queue_handle(agent_id)) {
+            return Err(queue_item_not_found(item.id).into());
+        }
+        Ok(Some(item.id))
+    }
+
     /// Queues a peer's instruction without recording a user message. The bridge watches this
     /// exact item for the provider's acknowledgement.
     pub async fn steer_peer(
@@ -354,7 +389,7 @@ impl RunQueue {
         session_id: SessionId,
         agent_id: AgentId,
         run_id: RunId,
-        content: MessageContent,
+        message: BridgeMessage,
         scope: Option<Arc<BridgeScope>>,
         cancel: AppendCancellation,
     ) -> Result<QueueItemId, QueueError> {
@@ -375,20 +410,26 @@ impl RunQueue {
         } else {
             cancel
         };
-        let key = sidekicks_session::interventions::mint_client_key();
         let item = child_message(
             session_id,
             run_id,
             agent_queue_handle(agent_id),
-            content,
-            key,
+            message.content,
+            SendKey {
+                id: message.key,
+                digest: message.request_digest,
+            },
             None,
             None,
         );
+        let attempted = item.id;
         let saved = self
             .sends
             .send_child(&hold, item, None, SendRoute::LiveRun, None, Some(cancel))
             .await?;
+        if saved.id != attempted {
+            return Ok(saved.id);
+        }
         let run = read_run_through::<QueueError>(&self.pool, run_id).await?;
         if run.is_some_and(|run| !matches!(run.state, RunState::Queued | RunState::Starting)) {
             self.delivery.accept_send(&hold, &saved, run_id).await?;
@@ -434,6 +475,13 @@ impl RunQueue {
                 request.client_idempotency_key,
             ),
         };
+        let key = match &sender {
+            AgentRunSender::Device(_) => SendKey::internal(key),
+            AgentRunSender::Bridge { request_digest, .. } => SendKey {
+                id: key,
+                digest: request_digest.clone(),
+            },
+        };
         let from_device = matches!(&sender, AgentRunSender::Device(_));
         if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
             return Ok(saved);
@@ -463,6 +511,7 @@ impl RunQueue {
                 destination,
                 scope,
                 cancel,
+                ..
             } => (None, Some(task), Some(cancel), destination, scope),
         };
         let hold = self.session_lock.hold_checked(session_id).await?;
@@ -595,6 +644,7 @@ impl RunQueue {
             |helper| helper.child_handle.clone(),
         );
         let mut item = child_message(session_id, run_id, handle, content, key, device_id, helper);
+        let attempted = item.id;
         if let QueueItemBody::Message(message) = &mut item.body {
             message.bridge_task = task.map(Box::new);
         }
@@ -612,6 +662,10 @@ impl RunQueue {
                 cancel,
             )
             .await?;
+        if saved.id != attempted {
+            // A competing insert already owns execution and its original run.
+            return self.dispatch_receipt(saved).await;
+        }
         self.admission
             .start_child(session_id, run_id, parent, Some(dispatch));
         Ok((
@@ -627,15 +681,22 @@ impl RunQueue {
     async fn saved_dispatch(
         &self,
         session_id: SessionId,
-        key: &ClientUuid,
+        key: &SendKey,
         from_device: bool,
     ) -> Result<Option<(AgentRunCreateResponse, QueueItemRecord)>, QueueError> {
-        let Some(item) = self.read_saved_item(session_id, key).await? else {
+        let Some(item) = key.read_for(&self.pool, session_id, true).await? else {
             return Ok(None);
         };
         if item.device_id.is_some() != from_device {
             return Err(queue_item_not_found(item.id).into());
         }
+        self.dispatch_receipt(item).await.map(Some)
+    }
+
+    async fn dispatch_receipt(
+        &self,
+        item: QueueItemRecord,
+    ) -> Result<(AgentRunCreateResponse, QueueItemRecord), QueueError> {
         let run_id = item
             .target_run_id
             .filter(|_| {
@@ -655,14 +716,14 @@ impl RunQueue {
                 let run = RunStateReader::new(reader)
                     .read_run_parentage(&run_id)?
                     .ok_or(RunRefusal::NotFound { run_id })?;
-                Ok::<_, QueueError>(Some((
+                Ok::<_, QueueError>((
                     AgentRunCreateResponse {
                         run_id,
                         state: RunState::Queued,
                         parent_run_id: run.parent_run_id,
                     },
                     item,
-                )))
+                ))
             })
             .await
     }

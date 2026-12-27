@@ -1,4 +1,4 @@
-//! Bind a lead send to the request as accepted. The stored queue body is
+//! Bind a send to the request as accepted. The stored queue body is
 //! insufficient for comparison after skill expansion, editing or retry.
 
 use serde::Serialize;
@@ -38,7 +38,7 @@ pub(super) enum LeadRequest<'a> {
     Compaction,
 }
 
-/// One queue key and the lead request it identifies. Helper and limit
+/// One queue key and the request it identifies. Helper and limit
 /// continuations have their own routing and never authorize a lead retry.
 #[derive(Clone)]
 pub(crate) struct SendKey {
@@ -71,6 +71,17 @@ impl SendKey {
         pool: &DatabaseReadPool,
         session: SessionId,
     ) -> Result<Option<QueueItemRecord>, QueueError> {
+        self.read_for(pool, session, false).await
+    }
+
+    /// Only the original queue can claim a request digest. A helper's direct
+    /// send can never take the receipt of a lead action with the same key.
+    pub(crate) async fn read_for(
+        &self,
+        pool: &DatabaseReadPool,
+        session: SessionId,
+        child: bool,
+    ) -> Result<Option<QueueItemRecord>, QueueError> {
         let key = self.clone();
         pool.read(ReadLength::Short, move |reader| {
             let Some((item, digest)) = QueueItemReader::new(reader).receipt(&session, &key.id)?
@@ -78,7 +89,7 @@ impl SendKey {
                 return Ok(None);
             };
             if digest.as_deref() != key.digest.as_ref().map(Sha256Hex::as_str)
-                || (key.digest.is_some() && item.child_handle.is_some())
+                || (key.digest.is_some() && item.child_handle.is_some() != child)
             {
                 return Err(queue_item_not_found(item.id).into());
             }

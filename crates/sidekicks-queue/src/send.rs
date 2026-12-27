@@ -744,7 +744,7 @@ impl QueueSends {
                     || SendFailure::Error(Box::new(persistence_unavailable(None).into()));
                 let item = key
                     .ok_or_else(unavailable)?
-                    .read(&self.deps.pool, session_id)
+                    .read_for(&self.deps.pool, session_id, child.is_some())
                     .await
                     .map_err(|error| SendFailure::Error(Box::new(error)))?
                     .ok_or_else(unavailable)?;

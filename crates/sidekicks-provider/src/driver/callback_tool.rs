@@ -18,6 +18,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
@@ -56,6 +57,8 @@ pub struct CallbackToolStanding {
     pub browser_target: Option<BrowserTarget>,
     /// A new conversation's destination. Existing conversations use their own handles.
     pub bridge_target: Option<Arc<BridgeTarget>>,
+    /// Stable queue identity for a provider-authored delegation call, never a transport id.
+    pub bridge_request_key: Option<ClientUuid>,
     /// Only a caller with restricted tools narrows a peer's available effects.
     pub bridge_scope: Option<Arc<BridgeScope>>,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -80,6 +83,7 @@ impl CallbackToolStanding {
             provider_level,
             browser_target: None,
             bridge_target: None,
+            bridge_request_key: None,
             bridge_scope: None,
             current: Arc::new(current),
             withdrawal: CancellationToken::new(),

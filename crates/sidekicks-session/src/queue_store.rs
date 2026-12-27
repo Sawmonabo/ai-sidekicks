@@ -466,7 +466,7 @@ pub struct NewQueueItem {
     pub device_id: Option<DeviceId>,
     /// The deduplication key. Use `QueueItemBody::client_send_key` to expose it to a client.
     pub client_idempotency_key: Option<ClientUuid>,
-    /// The accepted lead request before skill resolution or a retry rewrote the item.
+    /// The accepted lead or bridge request before admission or retry changed the item.
     pub request_digest: Option<Sha256Hex>,
     /// The waiting item an edit replaces.
     pub replaces_queue_item_id: Option<QueueItemId>,

@@ -93,7 +93,7 @@ CREATE TABLE queue_items (
   position               INTEGER NOT NULL CHECK(position BETWEEN 0 AND {MAX_SAFE_INTEGER}),
   -- The send's own key, so a retried send returns the saved item; NULL on the system's own.
   client_idempotency_key TEXT,
-  request_digest         TEXT, -- original lead request, route and caller before skill resolution
+  request_digest         TEXT, -- original lead or bridge request before admission
   -- The mark of the `Send now` in force that handed the item ahead of what its provider held: the
   -- id its answer carries. NULL on every other item, and once a later order moves the item off
   -- first place.
