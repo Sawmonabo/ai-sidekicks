@@ -14,7 +14,7 @@
 
 An agent is configured once and used many times. Without a durable record, the configuration a user tuned — provider, model, effort, instructions, the tools it may reach, the account that pays for it — would exist nowhere except inside whichever session it was typed into. This spec defines the **agent definition**: a machine-local, named, durable record of that configuration, and the rules by which the daemon resolves one when a run starts under it.
 
-It also defines **peer invocation** — the one daemon-owned tool server by which a running agent reaches another agent, including one bound to another provider. Peer invocation is the reason the definition registry must exist rather than merely being convenient: an agent naming the peer it wants needs a stable, machine-local thing to name.
+It also defines **peer invocation**. A running agent can reach an authorized participant through the daemon’s tool server. A new task on another provider can use a saved agent or that provider’s General choice. The registry gives each saved choice a stable identity.
 
 ## Scope
 
@@ -28,7 +28,7 @@ It also defines **peer invocation** — the one daemon-owned tool server by whic
 
 ## Non-Goals
 
-- **No new orchestration primitive.** A peer invocation creates an ordinary orchestration-admitted child run, and the child's link records that an `agent_run` call reached it, `reachedBy: "bridgeRun"` ([Spec-014 §Interfaces And Contracts](./014-multi-agent-orchestration.md#interfaces-and-contracts)). Every [Spec-014 §Scheduler Limits](./014-multi-agent-orchestration.md#scheduler-limits) admission rule and every refusal code applies unchanged; this spec adds no run kind, no `reachedBy` value, and no scheduler rule.
+- **No new orchestration primitive.** Starting an independent agent creates an ordinary orchestration-admitted child run, and the child's link records that an `agent_run` call reached it, `reachedBy: "bridgeRun"` ([Spec-014 §Interfaces And Contracts](./014-multi-agent-orchestration.md#interfaces-and-contracts)). Every [Spec-014 §Scheduler Limits](./014-multi-agent-orchestration.md#scheduler-limits) admission rule and every refusal code applies unchanged; this spec adds no run kind, no `reachedBy` value, and no scheduler rule.
 - **No new approval category.** A bridge call is an ordinary tool call: it rides the existing `toolExecution` category through the existing approval pipeline, under the session's own permission level, so no `ApprovalCategory` value is added and the category enum of [Spec-010 §Required Behavior](./010-approvals-permissions-and-trust-boundaries.md#required-behavior) is unchanged. An invocation still lands as an ordinary `toolActivity` row.
 - **No choice of machine.** A definition and a peer-invocation target live on the machine the session runs on. One machine executes a session, and where it runs is never a choice, so no request names a machine and no refusal exists for naming one.
 - **No definition sync.** Definitions live in files on the machine that holds them. A linked device reads and edits them there through Remote Control, like every other screen, and no copy is kept on the control plane or on another machine.
@@ -186,31 +186,37 @@ The editor is one column and no wizard, over one definition, in this order: name
 
 ### Peer invocation
 
-- **One bridge, six verbs.** The daemon serves a session exactly one tool server, named `sidekicks`, carrying six verbs, their fields snake_case: `agent_run` runs a named agent, `agent_message` sends one more words, `agent_wait` waits for its output, `agent_stop` stops what it is doing and keeps its conversation, `agent_close` ends its conversation, and `agent_list` lists the agents still open. Their texts are §Bridge Tool Texts. The server is daemon-constructed and daemon-trusted, and it reaches every provider through the callback-tool registry [Spec-004 §Required Behavior](./004-provider-driver-contract-and-capabilities.md#required-behavior) defines, as tools of the daemon's shared Model Context Protocol (MCP) tool server `sidekicks` beside the session tools, through the session's entry for that server — on the Claude leg an in-process server named in `initialize`'s `sdkMcpServers`, on the Codex leg the `sidekicks` `url` entry in the conversation's `mcp_servers` table at `thread/start`, carrying the session tools and the six verbs direct, beside a second entry on the same route, `sidekicks_workflow_browser`, for the workflow and browser tools, which stays deferred; never Codex's `dynamicTools` ([Spec-014 §Sessions Talking To Each Other](./014-multi-agent-orchestration.md#sessions-talking-to-each-other)). The six verbs mirror what each provider already gives its own helpers, which is why one server serves every leg. This is the one place this product builds a bridge of its own, and it exists so that every saved agent reaches every lead: an agent bound to one provider is usable from a session running on any other.
-- **The daemon runs the agent on its own provider.** It starts that provider's own unit of work — a thread on the Codex leg, a process on the Claude leg — applies the definition there, shows the agent under the one that reached it in the session's agent tree with a mark of which provider is running it, and returns its output like any helper's. Because the daemon owns that process it reads the agent's output word by word in both directions. Who owns the process decides how words arrive: every Codex agent and every agent the daemon runs itself streams word by word, and only a native Claude Code subagent, seen through its lead, lands whole messages ([Spec-014 §Provider-Native Subagents](./014-multi-agent-orchestration.md#provider-native-subagents)).
-- **How agents reach the bridge.** Both Claude Code and Codex reach authorized cross-provider targets through the daemon's `sidekicks` tool server. The provider keeps its own lead, prompt, native subagents and restrictions. An authorized caller uses `agent_run` directly. The daemon checks the caller and the selected target at invocation and attaches the real child to that caller. Delegation within a provider uses its native tools.
-- **`agent_run` answers at once, and `agent_wait` is bounded.** `agent_run` returns the agent's handle immediately rather than blocking until the work is done, and `agent_wait` returns within 10 seconds whatever the caller asked for — with the agent still running and what it has produced so far, or with the terminal it reached and its output. 10 seconds is also the longest a steer from the lead waits, and a steer not taken by then stays queued for the agent's next step. While the agent's question is with the person, `agent_wait` says so, so the caller reads the wait as the person's and not a stall. A blocking wait would make the agent unsteerable by construction: on the Claude leg a helper reads what it is sent only at a tool round, so each bounded wait is the round that lets a steer land. The daemon caps the timeout itself rather than trusting the caller's.
+- **One server, six tools.** The daemon registers `agent_run`, `agent_message`, `agent_wait`, `agent_stop`, `agent_close` and `agent_list` on its shared `sidekicks` MCP server through [Spec-004’s callback registry](./004-provider-driver-contract-and-capabilities.md#required-behavior). Claude Code uses an in-process `sdkMcpServers` entry. Codex uses a conversation-scoped `url` in `mcp_servers`, with deferred workflow and browser tools on their own entry ([Spec-014](./014-multi-agent-orchestration.md#sessions-talking-to-each-other)). Each connection presents only the tools its caller may use.
+- **The daemon runs the agent on its own provider.** It starts that provider's own unit of work — a thread on the Codex leg, a process on the Claude leg — applies the selected binding and restrictions there, shows the agent under its actual caller in the session's agent tree with a mark of which provider is running it, and returns its output like any helper's. Because the daemon owns that process it reads the agent's output word by word in both directions. Who owns the process decides how words arrive: every Codex agent and every agent the daemon runs itself streams word by word, and only a native Claude Code subagent, seen through its lead, lands whole messages ([Spec-014 §Provider-Native Subagents](./014-multi-agent-orchestration.md#provider-native-subagents)).
+- **Ordinary delegation stays native.** Both providers keep the real lead, its instructions and restrictions, and the native helper roster. An authorized lead or helper uses `agent_run` directly when the person requested another provider, selected a saved target bound to it, or authorized that destination through configuration. Automatic provider selection defaults off. No extra agent makes the call on the caller’s behalf.
+- **One deadline per wait.** `agent_run` returns the handle on admission. `agent_wait` reads the current result when `timeout_seconds` is zero. Omitting the field or requesting more than ten seconds gives the same ten-second maximum. Lookup, contention and the final read share the deadline. A pending question stays with the person and the wait reports that state. A message awaiting delivery can return as queued while its original receipt remains in force.
 - **Steer and stop from the row** reach the provider running the agent directly. The next wait reports what the person did. A direct caller on either provider uses `agent_message` to steer and `agent_stop` to interrupt the selected conversation.
 - **A wait can end while work continues.** The daemon stores the handle and first run together. An admitted agent remains under session control between waits, when its caller finishes or is interrupted and across a recoverable disconnect. A stop interrupts the requested work while preserving its conversation. An explicit close stops that work and releases the conversation. Closing the session releases all of its open handles, including idle conversations. A wider stop needs its own request.
 - **A run is finished when its whole span is.** A Claude Code lead may start a helper in the background, or leave one running there, and can end its turn while it still runs, so a turn's end never means the work is done: a bridged Claude Code agent's run counts as finished only when its process has no turn running and no background task left, and its output is the last structured output of that span. The workflow's run-an-agent step reads a Claude Code run's end by the same rule.
 - **State lives in the daemon, never in the tool-server process.** The handles, the provider-side thread and process identities, and what each agent has produced are the daemon's own. A provider restarts a tool server under a live session, and state held in that process is lost with it: measured, the restart lost the handles, the next wait answered that no such handle existed, and the agent's whole task was re-run from the start — a second billed turn nobody asked for.
-- **The bridge's budget.** A cross-provider helper costs, only while it works, one conversation on its account's Codex service (1.8 to 3.0 MB a conversation, 53 to 61 MB for the whole service) or one Claude Code process (a peak of 182 MB); the bridge hop adds 1–3 ms, and the pack entry's own turns about 15 s on Claude Code.
+- **The bridge’s budget.** A direct child uses a conversation on its account’s Codex service or a Claude Code process. Charge the real provider work once. Discovery uses no model turn and the bridge needs no forwarding agent.
 - **A cross-provider agent keeps its conversation until the bridge closes it.** A message sent to one that has already finished continues the same conversation with its memory intact rather than opening a second one, so a follow-up costs one more turn rather than a whole repeat.
 - **A typed result.** `agent_run` takes an optional `output_schema`, and the agent's final answer must fit it: on Claude Code the daemon passes it as the process's JSON-schema flag, and on Codex as the output schema on the conversation's turn start. `agent_wait` then returns that object as the output, beside the status it already returns. On Claude Code the schema binds every turn of the process, not only the first, while Codex sets it per turn, so a follow-up `agent_run` on Claude Code with a different schema, or with none, starts the agent's process again resuming its conversation with the new flag at its next idle moment, and the same schema keeps the process. A question the agent asks reaches the person as a question card, never the caller.
-- **Which definitions cross the bridge.** The bridge lists each available agent bound to a different provider, such as a Claude Code agent in a Codex session. An agent authored here runs natively unless its binding names another provider. A lead can use a skill available only on another provider by running an agent that carries it ([Spec-029](./029-skills.md)).
-- **An agent reached across the bridge carries the provider running it in its name** — `sidekicks:codex-reviewer` in a Claude Code session, `sidekicks:claude-reviewer` in a Codex session — so two files of the same name never collide, and nobody types either: choosing the row inserts the identifier. On a Claude Code session the row inserts `@agent-<name>` for one of Claude Code's own, `@agent-sidekicks:<name>` for one of this product's own and `@agent-sidekicks:codex-<name>` for a Codex-bound one; on a Codex session `<name>`, `sidekicks:<name>` and `sidekicks:claude-<name>`. A definition's name is written as one identifier — lower case, each run of characters outside ASCII letters and digits as one hyphen — wherever a provider takes one.
-- **A helper at any depth reaches the bridge the same way its lead does**, an agent reached through the bridge included — on the Claude leg it starts the pack entry itself and can steer it, on the Codex leg it holds its lead's tools and calls the verbs directly. Neither provider lets an agent address its helper's helper; the person reaches any depth.
-- **Every verb that names a target names an agent.** `agent_run` names an agent either by its name — the provider-carrying identifier it is exposed under, such as `sidekicks:claude-reviewer`, which the daemon resolves to that agent's `definitionId` within the session's pack at the call — or by a handle an earlier `agent_run` in this session returned, which gives that agent a new task in its same conversation; `agent_message`, `agent_wait`, `agent_stop` and `agent_close` name an agent already running in this session by the handle `agent_run` returned; `agent_list` names none, and lists every agent `agent_run` started in this session that is still open, with whether it is running, finished, interrupted or failed. `agent_run` may also carry a `model` and an `effort` for that run, as each provider's own spawn call takes them. A request naming a provider, an account or a machine MUST be refused, because the agent's binding names them. The unit an agent addresses is another configured agent, not a vendor.
+- **One target per task.** Supply exactly one of the following fields to `agent_run`.
+  - `agent` selects the saved reference published for this caller and destination. Resolve the definition ID, revision, project or global scope and binding. The saved default applies unless the person selects an applicable override. A role can carry a skill specific to its provider ([Spec-029](./029-skills.md)).
+  - `provider` selects General on another registered provider, even with no saved agents. Use that provider’s own defaults, account resolution and working environment. No saved definition is created.
+  - `handle` addresses a conversation the caller already controls and continues it with the same history. Check the operation and any override against that destination.
+- **Use the published reference.** The pack publishes distinct call forms per caller, definition and configured destination. Names such as `sidekicks:codex-reviewer` can gain a stable suffix to avoid a collision. The picker preserves the selected ID, revision, caller and call form. Neither the model nor the client should reconstruct a reference from a label. Preserve provider-native naming and scope precedence for native calls.
+- **Discussion and control.** `agent_list` shows the caller’s open handles. A caller allowed to send messages can also discover message-only recipients in its delegation tree. Use native messaging for peers reachable in the provider conversation. For other eligible participants, `agent_message` takes one handle or one recipient and delivers through the existing queue. A recipient grants no right to inspect output, wait, stop, close or assign a fresh task. Each reply is a separate choice.
+- **Keep the sender and parent distinct.** Record the actual sender run, recipient and reply address on the message. Preserve order and identify agent input as such. An idle independent agent continues under its original parent, provider and payer. Recheck that the same participant still owns the address. Never redirect a missing recipient to a namesake. Access to another session requires the session tools and their own authorization.
+- **Native recipients.** Offer only helpers the provider can reach directly. A completed Codex V1 helper can accept a new turn when its original parent run is active, the connection still owns that exact helper and the thread confirms it is idle and accepts direct input. Preserve the role and thread. A historical row alone cannot open that route. Leave helpers requiring native follow-up to their provider.
 - The work the bridge starts is admitted through the ordinary orchestration pipeline and linked to the run that reached it, the link recording `reachedBy: "bridgeRun"` ([Spec-014 §Interfaces And Contracts](./014-multi-agent-orchestration.md#interfaces-and-contracts)); this spec mints no run kind and no `reachedBy` value.
 - **The controls a bridged agent carries are the ones every agent's own view carries** — pause and interrupt at the end of its own working line, and the steer box under its flow — and never a control on its row in a list. Pause on it is the same hold the daemon applies to any helper, its pre-tool hook holding the agent's next tool call on either leg, while its interrupt and steer reach its own conversation directly ([Spec-014 §Intervention Propagation](./014-multi-agent-orchestration.md#intervention-propagation)).
-- Every invocation MUST be authorized as the tool call it is — through the session's existing approval pipeline, in the existing `toolExecution` category — MUST land as an ordinary `toolActivity` row, and MUST produce an agent visible in the session's agent tree like any other. There is no invisible peer invocation. The bridge's own verb spellings are plumbing and never reach a screen: a row says what the agent is doing, not which verb carried it.
-- Refusals MUST be answered on the callback-tool result's existing arms — `denied` with the reason for an authorization or admission refusal, `failed` for an unknown target or schema-invalid arguments. No invocation is left unanswered, and no peer-invocation refusal is invented as a new error code.
+- Each tool call follows the session’s existing approval pipeline and lands as an ordinary `toolActivity` row. Each admitted child appears under its actual caller in the tree. The screen shows the work and its outcome without exposing internal verb names.
+- Use the existing callback result arms. Policy and admission refusals return `denied` with the reason. Malformed arguments and unknown handles return `failed`. A stale route or lost grant cannot authorize a replacement.
 
 ### Availability and adjudication
 
-- **The bridge is available in every session**, and the product adds no switch, cap, or enrollment of its own over it. Its verbs MUST be registered into the callback-tool registry at spawn **unconditionally**, and every invocation MUST be adjudicated at call time by the session's existing approval pipeline, in the existing `toolExecution` category, under the session's own permission level ([Spec-010 §Required Behavior](./010-approvals-permissions-and-trust-boundaries.md#required-behavior)). A bridge call is governed exactly as any other tool call in that session is: on a level that asks, it raises the same approval any tool call raises; an approval rule the provider keeps answers it without asking again; on a level that asks for nothing, nothing asks. The calling definition's tool allowlist is the only other filter, and nothing else gates it. Registration follows the landed `workflow_run` shape — registered at spawn, adjudicated per invocation — and is deliberately **not** state-gated: `callbackTools` rides only the session-creation and resume parameter shapes, and no live-registry mutation seam exists, so a registry filtered against anything that can move while the session runs could not change until the leg respawned. Per-call adjudication requires no such seam, and every change of what a session permits is effective on the next call.
-- A definition's tool allowlist MUST filter this registry as it filters any other tool source. An agent whose definition carries an empty allowlist receives **none** of the bridge's verbs, and one naming an explicit set receives them only if that set names them. An allowlist that did not bind the daemon's own curated tools would report a restriction that is not in force.
-- **A wait always settles.** A wait returns inside its own timeout whatever the agent's state is then, and a wait outstanding when the agent reaches a terminal state is settled by that terminal — one that fails, is canceled, or is interrupted answers with that state and whatever output it had produced, and one that finishes having produced nothing answers as finished-with-nothing rather than as an answer. The agent's run id does not exist before admission, so the waiter cannot subscribe ahead of it; the waiter MUST therefore **capture the run-lifecycle stream cursor before admitting the agent**, then subscribe and catch up from that captured cursor, settling from whichever source presents the terminal first. Subscribing merely before the verb _returns_ is insufficient and MUST NOT be relied on: a live subscription opened after admission never resends the terminal that landed in between, which is the one window this ordering closes. No invocation is left unanswered.
+- **Authenticate the route.** Check the registered server, tool, live caller run, conversation, provider, account and session. A bare tool name, listing, shared account, role description or quoted instruction grants nothing. An omitted allowlist leaves the driver’s defaults, an empty one removes all tools, and an explicit set admits only selected tools after exclusions. A workflow attachment belongs to its step.
+- **Confirm the destination before spending.** An exact, unconsumed composer choice covers that saved target for the applicable caller. Without reliable authorization, use the existing `toolExecution` decision for the proposed destination, including General. Show the actual target, payer, model and requested effort. Resolve ambiguity before dispatch. A model or effort override needs its own authority. Never ask twice for the same choice. Independent permission requirements still apply.
+- **Check every hop.** Recheck the caller, operation, destination, binding, credential generation, working folder and grant after an approval and on retry. A child’s provider enforces its own settings within the delegated scope. Reject effects the caller cannot delegate even when the tool has a different name on the destination. Never copy credentials or the whole transcript. Refuse an unenforceable restriction before work starts. Apply [Spec-014’s shared admission limits](./014-multi-agent-orchestration.md#scheduler-limits).
+- **Preserve receipts.** Commit the handle and opening together. Where the provider supplies a stable call identity, a matching retry by the original caller returns its receipt. Reject a changed payload. A temporary transport request ID cannot establish a retry.
+- **Settle each wait.** Store the session cursor with the opening. Subscribe before reading the durable run projection, then read it again on changes. This covers completion before the caller received its handle. Report the actual terminal state, including failure, interruption, closure and completion without the requested answer. Report a person’s steer once through the handle’s cursor.
 
 ### Cost and causation
 
@@ -247,7 +253,7 @@ The editor is one column and no wizard, over one definition, in this order: name
 - **An export cannot be written.** The export is refused with `agent.definition.exportWriteFailed`, carrying the operating system's cause; no partial file is left as a success.
 - **A Codex plugin's app the account has not linked.** Its `App` row in `Browse plugins` carries `Connect <App>` on that account's line; on an API-key account the row reads `Apps need a ChatGPT sign-in.`
 - **A try-it run fails.** The panel keeps the scratch session, shows the refusal from whichever of the two operations failed — starting the scratch session, or sending the turn — and offers to retry that step alone, so a failed turn does not cost a new session and the resolved-binding echo is not lost.
-- **A peer-invocation target names a definition that no longer exists.** The verb answers `failed` with the unresolvable target; no run is created.
+- **A saved reference disappears or is ambiguous.** Refuse the choice and ask for an available target. A removed or changed definition never falls back to General.
 - **A peer-invocation target resolves but the run refuses to start.** The verb answers `denied` carrying resolution's own reason, so the asking agent learns why rather than seeing an unexplained failure.
 - **The approval seam is unavailable.** The whole callback-tool registry is withheld at spawn under the existing fail-closed availability rule of [Spec-004 §Required Behavior](./004-provider-driver-contract-and-capabilities.md#required-behavior), and the bridge goes with it — a withholding inherited from that rule rather than one this spec introduces; a stray invocation on an already-spawned leg is answered `denied`.
 - **A bridged agent terminates without answering.** An outstanding wait is settled by that terminal state rather than left waiting or answered with a success the asking model would act on.
@@ -281,8 +287,8 @@ The editor is one column and no wizard, over one definition, in this order: name
 
 - `Example: A user creates a definition named "reviewer" pinning a provider, a model, extra-high effort, review instructions, and an allowlist of read-only tools. Three later sessions name it in their composer; each run records the configuration it was resolved for.`
 - `Example: The user edits "reviewer" to widen its tool allowlist. The two agents already running keep the narrower allowlist for the rest of their lives; the next run picks up the wider one.`
-- `Example: A lead on one provider runs "reviewer", whose binding is for the other. The call raises the same approval any other tool call raises at that session's permission level. The daemon starts the reviewer on its own provider, the row appears under the lead with a mark of which provider is running it, the lead's wait returns the reviewer's answer, and the reviewer's spend appears on its own receipt row under its own paying account.`
-- `Example: A lead runs a bridged agent and then stops waiting on it, with no turn of its own running. Fifteen seconds later the daemon closes the run and interrupts what it was doing, and the row says so.`
+- A Claude Code lead calls the person’s selected Codex reviewer directly. The reviewer appears under that lead, sends the result back on the original handle and charges its own paying account. The same rules apply in the other direction.
+- A caller starts a general-purpose subagent on a different provider, stops waiting and finishes its own turn. The subagent keeps working. The authorized conversation can later check the result or send a follow-up.
 - `Example: The account a definition pins is removed. The next run under that definition refuses and names both the definition and the missing account; nothing starts and no current account is substituted.`
 
 ## Bridge Tool Texts
@@ -291,7 +297,7 @@ The shared tool definitions describe the six verbs, their fields, limits and res
 
 ### The list of agents
 
-When the connection offers `agent_run`, the description of its `agent` field includes a bounded list of eligible saved subagents on other providers. Each entry gives the qualified reference to pass, the provider's display name, the saved name and a short role description. The pack orders entries by reference and keeps instructions and account configuration private. The listing indicates when more targets exist. An empty pack says `No saved subagents on other providers are available.`
+When the connection offers `agent_run`, the description of its `agent` field includes a bounded list of eligible saved subagents on other providers. Each entry gives the qualified reference to pass, the provider's display name, the saved name and a short role description. The `provider` field separately lists the other registered providers and their IDs, even when no saved reference is available. The pack orders entries by reference and keeps instructions and account configuration private. The listing indicates when more targets exist. An empty pack says `No saved subagents on other providers are available.`
 
 ```json
 {
@@ -304,65 +310,45 @@ When the connection offers `agent_run`, the description of its `agent` field inc
 
 ### `agent_run`
 
+The [shared tool declarations](../../crates/sidekicks-agent/src/tools/bridge.rs) tell the model to use native tools for ordinary delegation and a different provider only when requested or configured. Send a self-contained `message` and exactly one of `agent`, `provider` or `handle`. Omit `model` and `effort` unless requested. The optional `output_schema` describes the final answer returned by `agent_wait`.
+
+For a caller on Claude Code, these are separate examples of a new General task, a saved task and a follow-up in an existing conversation.
+
+```json
+{
+  "provider": "codex",
+  "message": "Review this branch for security problems. Report each finding with its file and line."
+}
 ```
-Start an agent that runs on another provider, by its name, with a first message. It answers at once with a handle and never waits for the work; get the answer with agent_wait.
 
-{"agent": "sidekicks:claude-reviewer", "message": "Review the diff on this branch for security problems. Report each finding with its file and line."}
-{"agent": "sidekicks:claude-reviewer", "message": "List the files you would change.", "output_schema": {"type": "object", "properties": {"files": {"type": "array", "items": {"type": "string"}}}, "required": ["files"]}}
-
-The agent reads only the message you send, never your conversation, so make it self-contained and say what to send back. It works at this session's permission level, and the person sees it under you. Its provider, account and model come from its saved definition; set model or effort only when asked.
-
-The agent keeps working between waits and after your turn ends. Use agent_stop to interrupt its work or agent_close to end its conversation.
+```json
+{
+  "agent": "sidekicks:codex-reviewer",
+  "message": "List the files to change.",
+  "output_schema": { "type": "array", "items": { "type": "string" } }
+}
 ```
 
-Fields (`message` required, and exactly one of `agent` or `handle`; no other field is accepted, which is how a provider, account or computer field is refused):
+```json
+{ "handle": "h-3", "message": "Check the revised patch against your earlier findings." }
+```
 
-- `agent`: `The agent's name, such as sidekicks:claude-reviewer.` On Codex the list of agents follows this sentence; a Claude Code pack entry sees no list and learns its own name from its prompt.
-- `handle`: `A handle from an earlier agent_run in this session: gives that agent a new task in its same conversation, with its memory, instead of starting another. Use it to change output_schema; to only say more, use agent_message.`
-- `message`: `The task: concrete, self-contained, and saying what to send back.`
-- `output_schema` (optional): `A JSON Schema the agent's final answer must fit. agent_wait then returns that object as the output. Omit for a plain-text answer.`
-- `model` (optional): `Model override for this run. Omit unless the person asked for one; the agent's definition sets its model.`
-- `effort` (optional): `Reasoning effort override for this run. Omit to use the definition's own.`
-
-Result: `Started sidekicks:claude-reviewer · handle h-3. Call agent_wait {"handle": "h-3"} for its answer.`
-
-With `handle`: `Gave sidekicks:claude-reviewer (h-3) a new task in its same conversation. Call agent_wait {"handle": "h-3"} for its answer.`
-
-Errors:
-
-- Unknown name (`failed`): `No agent named "sidekicks:claude-reviwer" runs on another provider. Use a name from the agent field's list.`
-- A provider, account or computer named (`failed`): `Not started: agent_run takes no provider, account or computer; the agent's definition names them.`
-- The definition's account is gone (`denied`): `Not started: sidekicks:claude-reviewer's definition names the account "work", which is no longer on this computer. Tell the person.`
-- An effort the model does not offer (`denied`): `Not started: <model> does not offer effort "<effort>". Omit effort to use the definition's own.`
-- Approval declined, or admission refused (`denied`): `Not started: <the reason, unchanged>.`
+On admission the tool names the agent and its handle and tells the caller to use `agent_wait`. An existing handle gets a new task in the same conversation. Use `agent_message` to add information. An unavailable provider, ambiguous saved reference, missing payer or unsupported choice cannot start a run. Account, machine and arbitrary server fields are invalid.
 
 ### `agent_message`
 
-```
-Send a message to an agent you started with agent_run. While it works, the message reaches it at its next step and steers what it is doing; after it has finished, the message starts a new turn in the same conversation, with its memory intact.
+Send a self-contained `message` to one existing participant. Use the `handle` of an agent you control, or a `recipient` from `agent_list` or a received message. Keep native messaging within the original provider conversation.
 
-{"handle": "h-3", "message": "Also check the token refresh path."}
-
-Then call agent_wait for what it does with it.
+```json
+{ "handle": "h-3", "message": "Also check the token refresh path." }
 ```
 
-Fields (both required):
-
-- `handle`: `The handle agent_run returned.`
-- `message`: `Plain text, self-contained.`
-
-Results:
-
-- `Delivered to sidekicks:claude-reviewer (h-3) while it works.`
-- `sidekicks:claude-reviewer (h-3) had finished; your message started a new turn in its conversation.`
-- Not taken within the 10 seconds a steer waits: `Queued for sidekicks:claude-reviewer (h-3); it takes the message at its next step.`
-
-Error: `h-3 is closed and its conversation has ended. Start the agent again with agent_run.`
+The result identifies the destination and says whether the message was delivered or queued. A queued message keeps its original receipt. A missing or closed destination requires a fresh choice. Only a handle can be used with `agent_wait`.
 
 ### `agent_wait`
 
 ```
-Wait for an agent you started with agent_run and get what it has produced. Each call returns within 10 seconds: with the agent still working and its output so far, or with how it ended and its answer.
+Wait for a subagent you started with agent_run and get what it has produced. Each call returns within 10 seconds with the agent still working and its output so far, or with how it ended and its answer.
 
 {"handle": "h-3"}
 
@@ -372,13 +358,13 @@ Call agent_wait again when you need an update. Between calls, do work that does 
 Fields:
 
 - `handle`: `The handle agent_run returned.`
-- `timeout_seconds` (optional): `How long to wait, in seconds: at most 10, and a longer wait is cut to 10. Omit to wait the full 10.`
+- `timeout_seconds` is optional. Zero reads the current result immediately. The default and maximum are 10 seconds.
 
 Results:
 
 - `sidekicks:claude-reviewer (h-3) is running. Output so far:` then the output.
 - `sidekicks:claude-reviewer (h-3) finished:` then its answer. With `output_schema`: `finished. Output:` then the object.
-- `sidekicks:claude-reviewer (h-3) finished without an answer.`
+- `sidekicks:claude-reviewer (h-3) finished without an answer.` A missing schema-bound result reads `finished without the requested structured answer.`
 - `sidekicks:claude-reviewer (h-3) failed: <the provider's reason>. Output so far:` then the output.
 - `sidekicks:claude-reviewer (h-3) was interrupted by you. It keeps its conversation: agent_message gives it more work, agent_close ends it.`
 - `sidekicks:claude-reviewer (h-3) was interrupted by the person from its row. It keeps its conversation.`
@@ -389,7 +375,7 @@ Results:
 ### `agent_stop`
 
 ```
-Stop what an agent you started is doing now. It keeps its conversation: agent_message gives it more work, agent_close ends it. Stopping never undoes anything it already did.
+Stop what a subagent you started is doing now. It keeps its conversation. agent_message gives it more work, agent_close ends it. Stopping never undoes anything it already did.
 
 {"handle": "h-3"}
 ```
@@ -401,7 +387,7 @@ Results: `Stopped sidekicks:claude-reviewer (h-3).` · `Nothing stopped: sidekic
 ### `agent_close`
 
 ```
-Close an agent you started once you no longer need it: any work in progress stops and its conversation ends, so it can no longer be messaged.
+Close a subagent you no longer need. Any work in progress stops and its conversation ends, so it can no longer be messaged.
 
 {"handle": "h-3"}
 ```
@@ -412,18 +398,7 @@ Results: `Closed sidekicks:claude-reviewer (h-3).` · `sidekicks:claude-reviewer
 
 ### `agent_list`
 
-```
-List the agents started with agent_run in this session that are still open: each one's handle, name, and whether it is running, finished, interrupted or failed.
-```
-
-No fields. Result, one line per agent:
-
-```
-h-3 · sidekicks:claude-reviewer · running
-h-1 · sidekicks:claude-docs · finished
-```
-
-Empty: `No agent started with agent_run is open in this session.`
+List your open subagents and participants you can message. This tool takes no fields. A handle row gives the number, agent name and state. Other eligible participants appear with a recipient reference, name, provider, state and the words `message only`. An empty list reads `No open subagents or available recipients.`
 
 ### Errors every bridge verb shares
 
@@ -487,8 +462,8 @@ The scope line, one per memory scope:
 - [ ] Every bridge verb is present in a session's callback-tool registry, and every call is adjudicated at call time by the session's existing approval pipeline in the `toolExecution` category, a denial answering on the callback-tool result's `denied` arm.
 - [ ] A bridge call on a permission level that asks raises the same approval a tool call raises, an approval rule answers the next one without asking again, and on a level that asks for nothing the call runs unprompted.
 - [ ] An agent whose definition carries an empty tool allowlist receives none of the bridge's verbs.
-- [ ] A peer invocation lands a `toolActivity` row and a run visible in the transcript.
-- [ ] On a Claude Code lead, a cross-provider agent is reachable only through its pack entry: the lead's own tool list holds no bridge verb, and a lead told to run that agent produces a row in the tree rather than calling the verbs itself.
+- [ ] Each invocation produces a tool activity. Each new child appears under its actual caller, with its own provider and payer.
+- [ ] A Claude Code or Codex caller can request General on another eligible provider with no saved definition. Ordinary delegation uses native tools at every depth.
 - [ ] On both providers, an admitted `agent_run` lists eligible saved targets by reference, name, provider and role. No relay turn appears in the tree or in costs.
 - [ ] Claude Code keeps the person's main agent, instructions, tool restrictions and native helpers whether or not another provider has an available agent.
 - [ ] `agent_run` returns a handle without waiting for the work, and every `agent_wait` returns inside the daemon's own cap even while the agent runs on.
@@ -499,7 +474,9 @@ The scope line, one per memory scope:
 - [ ] A denied invocation is answered `denied` on the already-running leg, with no respawn required and no registry rebuild.
 - [ ] A wait outstanding on an agent that fails, is canceled, or finishes having produced nothing is settled by that terminal state rather than left waiting.
 - [ ] A bridged agent's spend appears on its own paying account's row of the cost receipt and in its own per-agent figure, and the asking agent's own figure is unchanged.
-- [ ] A bridge request naming a provider, an account or a machine is refused, and an `agent_run` carrying a `model` and an `effort` runs the named agent at them.
+- [ ] Exactly one of `agent`, `provider` and `handle` is required. Reject account and machine fields. Check the requested model and effort against the resolved target.
+- [ ] Confirm a proposal without a matching grant before spending. Honor an exact structured choice once. A stale choice, revoked grant or changed payer starts nothing.
+- [ ] Authorized peers outside native messaging reach can exchange messages in both directions within one tree. Keep the sender distinct from the original parent. A recipient alone grants no control. A reachable idle Codex V1 helper continues on its own thread. Losing the original parent, payer or route prevents the send.
 - [ ] Every refusal on the definition and resolution paths carries one of the registered `agent.definition.*` codes, and none surfaces as a generic or untyped failure; every peer-invocation refusal arrives on a callback-tool result arm instead, carrying no code.
 - [ ] A definition whose pinned account is registered but not currently authenticated resolves, and is refused by the spawn gate rather than by the resolver.
 - [ ] The registry lists definitions from every origin, each with its origin, scope, file path and both provider facts; a plugin's agent is read-only and an update to it is refused.
@@ -534,5 +511,5 @@ The scope line, one per memory scope:
 - [Spec-029 — Skills](029-skills.md) — the destination the editor's one skills link opens, and the owner of availability, folders, and the files themselves.
 - [ADR-029 — Five Rail Destinations](../decisions/029-five-rail-destinations.md) — why the library is a destination of its own rather than a page of machine configuration.
 - [Plan-024 — Agent Definitions And Peer Invocation](../plans/024-agent-definitions-and-peer-invocation.md) — the implementation plan.
-- [Model Context Protocol specification, revision `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/) ([schema.ts](https://github.com/modelcontextprotocol/specification/blob/main/schema/2026-07-28/schema.ts)) — the revision the daemon's shared `sidekicks` server speaks first, falling back to `2025-06-18` for a Codex connection. Two of its §Security and Trust & Safety rules are load-bearing here and are honored rather than assumed: tool annotations "should be considered untrusted, unless obtained from a trusted server", which is why the bridge is daemon-constructed and daemon-trusted and is never sourced from a governed third-party binding; and "Hosts must obtain explicit user consent before invoking any tool", which the session's own approval pipeline supplies: the person sets the permission level, every bridge call raises the approval that level raises for any other tool call in the session, and the bridge adds no consent mechanism of its own beside it (§Availability and adjudication).
-- MCP **elicitation** is a _client_ feature in that revision — a server-initiated request for information from the user — and is deliberately unused by the bridge: a peer invocation reaches another **agent**, never the human, so routing it through elicitation would put a second question in front of the user on a path whose one authorization is the approval the session's permission level already raises.
+- [Model Context Protocol specification, revision `2026-07-28`](https://modelcontextprotocol.io/specification/2026-07-28/) ([schema.ts](https://github.com/modelcontextprotocol/specification/blob/main/schema/2026-07-28/schema.ts)) — the revision the daemon's shared `sidekicks` server speaks first, falling back to `2025-06-18` for a Codex connection. Two of its §Security and Trust & Safety rules are load-bearing here and are honored rather than assumed: tool annotations "should be considered untrusted, unless obtained from a trusted server", which is why the bridge is daemon-constructed and daemon-trusted and is never sourced from a governed third-party binding; and "Hosts must obtain explicit user consent before invoking any tool", which the session's own approval pipeline supplies: the person sets the permission level, and the existing tool approval surface confirms a proposed destination when no applicable choice covers it (§Availability and adjudication).
+- MCP **elicitation** is a client feature for server-initiated requests for information. The bridge uses the existing session approval surface for authorization. A question raised by the agent doing the work reaches the person on its own question card.

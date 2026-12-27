@@ -16,24 +16,21 @@ type ChildRunProvenance = "providerSubagent" | "bridgeRun" | "workflowStep"; // 
 // agent.run.stopped's `trigger` instead.
 type InterruptReason = "stepLimit" | "spendLimit" | "workflowPhaseCanceled" | "daemonRestart";
 
-// AgentRunCreate — wire: agent.run.create (admission pipeline D-013-9:
-// agent resolution -> Plan-002 queue admission; zero-residue typed refusal + durable
-// agent.run.rejected on deny). No count bounds admission: the runtime sets no limit on runs,
-// agents, children, nesting depth or queued messages, so a refusal here is the provider's own or a
-// target that does not resolve. A reached spend limit is never a refusal: while it stands no turn
-// starts in the session (Spec-014 §Budget Policies). No console
-// control calls it: its callers are the daemon's own paths (the bridge's `agent_run` verb, agent-definition-payloads.md §Plan-024, and a
-// workflow's run-an-agent node) and the SDK.
-// The target is EITHER an agent already in the session's agents projection, or a saved
-// definition with no live agent yet, which the daemon resolves at the queue insert and records as
-// agent.run.queued's `resolvedAgent` (AgentRunQueuedPayload below).
+// agent.run.create (D-013-9) resolves a live agent or saved definition in this session.
+// Record a new agent’s resolved configuration on agent.run.queued. The desktop has no
+// control for this request. Workflow steps use their own admission. The bridge shares
+// child admission with device calls. It resolves a saved reference, General on another provider
+// or a caller-owned handle internally (agent-definition-payloads.md §Plan-024).
+// Check authority, target and applicable parallel and nesting limits before starting.
+// A refusal leaves no queued work and records agent.run.rejected. A reached spend limit
+// holds work before the turn starts (Spec-014 §Budget Policies).
 type OrchestrationRunTarget =
   | { targetAgentId: AgentId } // must resolve in the agents projection (agent.notFound)
   | { targetDefinitionId: AgentDefinitionId; binding?: AgentBindingOverrides };
 type AgentRunCreateRequest = OrchestrationRunTarget & {
   sessionId: SessionId;
   content: string; // opening instruction recorded with the helper's run and queue item
-  parentRunId?: RunId; // defaults to the session's current lead run; a child may create a child of its own to any depth, and no level is ever refused for being deep
+  parentRunId?: RunId; // defaults to the session’s current lead run. Keep the parent chain for nested starts.
   config?: OrchestrationRunConfig; // per-run override; admission resolves against session defaults and persists the merged result durably on agent.run.queued (effectiveRunConfig — D-013-5 rebuild-stable enforcement)
   clientIdempotencyKey: string; // a UUID: a resend under the same key after a reconnect answers the first run, never a second (return-or-conflict on the call's own record)
 };

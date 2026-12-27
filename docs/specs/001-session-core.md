@@ -81,7 +81,7 @@ A session is placed, related and described in three separate layers, each writte
 
 ## Resource Limits
 
-The runtime adds no count limit of its own: not on runs or agents in a session, and not on how many messages a session may queue. How many agents a provider will run at once, and how deep they may nest, is that provider's own limit under the person's own provider settings; where a provider refuses, its refusal is shown in its own words. A session can carry a spend limit and each run a token limit, both unlimited unless the person sets them.
+Runs and agents can accumulate over the life of a session. [Delegation limits](014-multi-agent-orchestration.md#scheduler-limits) govern concurrent helpers and nesting, including across providers. Blank settings leave provider defaults in force. Show a provider’s refusal in its own words. There is no session-wide count cap on queued messages. A session’s spend limit and each run’s token limit are unlimited unless the person sets them.
 
 ## Interfaces And Contracts
 
@@ -144,7 +144,7 @@ The runtime adds no count limit of its own: not on runs or agents in a session, 
 - [ ] AC4 — A second device opening an existing session receives the same session id and full event history.
 - [ ] AC5 — Opening a session on another device does not silently fork the session, change the session id, or reset existing runs.
 - [ ] AC6 — Reconnecting clients restore session state from the authoritative snapshot plus catch-up events, never from client cache.
-- [ ] AC7 — Concurrent agents and runs are supported without transcript corruption, with no count limit of the runtime's own on either.
+- [ ] AC7 — Concurrent agents and runs retain distinct transcript entries and respect the applicable delegation limits.
 - [ ] AC8 — A session is in at most one group of its project; its links and tags survive a rename; a link the daemon wrote from an event cannot be removed and a `related` link can; a search for a group's name or for `tag:<tag>` finds its sessions; and at 10,000 sessions and 1,000,000 indexed messages a search answers in under 50 ms at p95 and a related list in under 1 ms.
 - [ ] AC9 — A session's shape is read from its binding and its durable discriminator; attaching a folder that is already a project opens that project and mints no second project record for the same origin.
 - [ ] AC10 — A chat converted to a project keeps its session id and its full transcript, its managed workspace and history are kept, and a file the repository already has is left untouched, stays in the managed workspace, is named on the conversion's own transcript row, and is named to the session's agent in one short message.

@@ -251,7 +251,7 @@ Child runs are **independent intervention targets**: a parent state change never
 | `waitingForApproval` | Child runs continue running. The parent blocking on approval does not block children. |
 | `waitingForInput` | Child runs continue running. The parent blocking on input does not block children. |
 
-The runtime adds no depth limit of its own to run nesting — how deep agents may nest is the provider's own limit under the person's own provider settings, and a provider's refusal is shown in its own words ([Spec-014 §Default Behavior](../specs/014-multi-agent-orchestration.md#default-behavior)): a child run may create children of its own, so a "subtree" is every run beneath the parent at any depth, and each row of the table above holds at every level.
+A child can create children of its own under the applicable [delegation limits](../specs/014-multi-agent-orchestration.md#default-behavior). A subtree includes every descendant, even across providers. Each row above applies at every level. A bridge wait expiring ends only that wait. The child remains available until explicitly closed or the session closes.
 
 ## Edge Cases
 
