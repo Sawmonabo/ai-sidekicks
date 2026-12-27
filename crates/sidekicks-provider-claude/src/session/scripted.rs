@@ -183,6 +183,7 @@ pub(crate) fn scripted_live_session(
         tool_conversation: ToolServerConversation::of_session(session_id),
         agent_id: new_agent_id(),
         provider_session_id: SCRIPTED_PROVIDER_SESSION_ID.to_owned(),
+        overlapped_terminal: Default::default(),
         channel,
         document_environment: BTreeMap::new(),
         spawn_binding: ClaudeSpawnBinding {

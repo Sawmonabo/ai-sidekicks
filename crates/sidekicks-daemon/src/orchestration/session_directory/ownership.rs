@@ -132,7 +132,12 @@ impl Publication {
             self.admission.note_run_change(id);
         }
         if let Some(binding) = binding
-            && status.is_some_and(|value| value.writer == ConversationWriter::External)
+            && status.is_some_and(|value| {
+                matches!(
+                    value.writer,
+                    ConversationWriter::External | ConversationWriter::Reconciling
+                )
+            })
         {
             self.idle.release_external(id, binding.leg.clone());
         }

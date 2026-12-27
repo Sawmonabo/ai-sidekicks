@@ -331,7 +331,8 @@ impl ClaudeSessionRestarts {
             .filter(|leg| leg.id == session.binding_id)
             .ok_or_else(missing)?;
         let owner = establishment
-            .saved_writer(id, &leg, WriterRead::Current)
+            .sources
+            .saved_writer(|| Some(self.slots()), id, &leg, WriterRead::Current)
             .await?;
         Ok(require_desktop_writer(id, owner)?)
     }

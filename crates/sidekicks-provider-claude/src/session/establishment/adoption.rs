@@ -397,6 +397,7 @@ impl ClaudeSessionEstablishment {
             tool_conversation,
             agent_id,
             provider_session_id: provider_session_id.clone(),
+            overlapped_terminal: Default::default(),
             channel: Arc::clone(&started.channel),
             document_environment: started.document_environment.clone(),
             spawn_binding,

@@ -87,8 +87,13 @@ impl TerminalSessionQueries for ClaudeDriver {
     ) -> BoxFuture<'read, ConversationWriter> {
         Box::pin(async move {
             match self
-                .establishment
-                .saved_writer(session_id, binding, read)
+                .sources
+                .saved_writer(
+                    || self.composed_parts().map(|parts| parts.slots()),
+                    session_id,
+                    binding,
+                    read,
+                )
                 .await
             {
                 Ok(writer) => writer,

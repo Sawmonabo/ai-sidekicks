@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::ownership::ConversationWriter;
@@ -20,16 +21,17 @@ use crate::inbox::guest::TerminalOperation;
 use crate::lifecycle::internal;
 use crate::live_sessions::conversation_writer;
 use crate::session::conversation_home::read_claude_conversation_home;
-use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::session::slots::ClaudeSessionSlots;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::own_setup::ClaudeConfigAccount;
 
-impl ClaudeSessionEstablishment {
+impl ClaudeSpawnSources {
     /// Resolve the original home, including a retained home after a sign-in change.
-    pub(crate) async fn saved_writer(
+    pub(crate) async fn saved_writer<'slots>(
         &self,
+        slots: impl FnOnce() -> Option<&'slots ClaudeSessionSlots>,
         session_id: SessionId,
         binding: &RuntimeBinding,
         read: WriterRead,
@@ -37,9 +39,9 @@ impl ClaudeSessionEstablishment {
         let Some(native) = &binding.resume_handle else {
             return Ok(ConversationWriter::Available);
         };
-        let sources = &self.sources;
-        let (home, guest, _) = sources.saved_home(session_id, binding, read).await?;
-        let app = self.slots.live_session(session_id);
+        let (home, guest, _) = self.saved_home(session_id, binding, read).await?;
+        // Resolving a home can wait on the guest. Look up current slots only now.
+        let app = slots().and_then(|slots| slots.live_session(session_id));
         if let Some(live) = &app {
             let legs = &live.spawn_bound_legs;
             if live.provider_session_id != *native
@@ -50,14 +52,11 @@ impl ClaudeSessionEstablishment {
                 return Ok(ConversationWriter::Unverified);
             }
         }
-        sources
-            .writer(home, native, guest, app.as_deref(), read)
+        self.writer(home, native, guest, app.as_deref(), read)
             .await
             .map_err(internal)
     }
-}
 
-impl ClaudeSpawnSources {
     /// Resolve the original execution place and configuration for observation and return.
     pub(crate) async fn saved_home(
         &self,
@@ -113,6 +112,11 @@ impl ClaudeSpawnSources {
             }
             None => ConversationWriter::Unverified,
         };
+        if writer == ConversationWriter::External
+            && let Some(live) = app
+        {
+            live.overlapped_terminal.store(true, Ordering::Release);
+        }
         require_desktop_writer(legs.session_id, writer)
     }
 
@@ -173,6 +177,11 @@ impl ClaudeSpawnSources {
             && self.processes.terminal_exit(reference).is_some()
         {
             return Ok(ConversationWriter::External);
+        }
+        if owner == ConversationWriter::Available
+            && app.is_some_and(|live| live.overlapped_terminal.load(Ordering::Acquire))
+        {
+            return Ok(ConversationWriter::Reconciling);
         }
         Ok(owner)
     }

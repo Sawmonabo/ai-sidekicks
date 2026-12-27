@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::directory::{ConversationStatus, SessionActivity};
@@ -183,6 +184,25 @@ impl ClaudeDriver {
                         activity: None,
                     },
                 );
+            }
+            // A terminal can exit before the desktop's current work finishes.
+            // Only this process can carry context from before that overlap.
+            if !writers.is_empty()
+                && let Some(parts) = self.composed_parts()
+            {
+                for live in parts.slots().live_sessions() {
+                    let legs = &live.spawn_bound_legs;
+                    if let Some(folder) = legs.config_folder()
+                        && writers.contains_key(&conversation_reference(
+                            &DESCRIPTOR.provider_id(),
+                            legs.guest.as_ref().map(|guest| &guest.place),
+                            &folder,
+                            &live.provider_session_id,
+                        ))
+                    {
+                        live.overlapped_terminal.store(true, Ordering::Release);
+                    }
+                }
             }
             let unread = members
                 .iter()

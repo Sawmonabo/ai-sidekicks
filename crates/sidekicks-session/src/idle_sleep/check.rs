@@ -178,10 +178,12 @@ impl SessionIdleSleep {
         self.keep_schedules(session_id, &holds.schedules).await;
         if !(holds.prevents_release && holds.is_held)
             && let Some(leg) = leg
-            && driver
-                .conversation_writer(session_id, &leg, WriterRead::Current)
-                .await
-                == ConversationWriter::External
+            && matches!(
+                driver
+                    .conversation_writer(session_id, &leg, WriterRead::Current)
+                    .await,
+                ConversationWriter::External | ConversationWriter::Reconciling
+            )
         {
             if !holds.prevents_release {
                 self.release_external(session_id, leg.id);
@@ -237,9 +239,14 @@ impl SessionIdleSleep {
         if self.begin_stopping(session_id, &reason).is_none() {
             return;
         }
+        let external = matches!(reason, StopReason::External(_));
         let stopped = self.stop_unless_held(session_id, reason).await;
+        let released = external && matches!(stopped, Ok(StopOutcome::Asleep));
         let is_wake_due = self.settle_stop(session_id, stopped);
         drop(held);
+        if released {
+            self.deps.writer_changes.add(session_id);
+        }
         if is_wake_due {
             self.resume(session_id, None).await;
         }
@@ -426,10 +433,14 @@ impl SessionIdleSleep {
             let Some(leg) = leg else {
                 return Ok(StopOutcome::Held);
             };
-            if driver
+            let current = driver
                 .conversation_writer(session_id, &leg, WriterRead::Current)
-                .await
-                != writer
+                .await;
+            // A terminal that exited while the desktop was busy can still have
+            // invalidated this process. A replacement cannot inherit that fact.
+            if current != writer
+                && !(writer == ConversationWriter::External
+                    && current == ConversationWriter::Reconciling)
             {
                 return Ok(StopOutcome::Held);
             }

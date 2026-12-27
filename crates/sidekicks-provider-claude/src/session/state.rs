@@ -282,6 +282,9 @@ pub(crate) struct LiveClaudeSession {
     pub(crate) agent_id: AgentId,
     /// The provider session the process runs under.
     pub(crate) provider_session_id: String,
+    /// Another process shared this conversation. Keep the running work, then
+    /// discard this process's context before accepting another desktop turn.
+    pub(crate) overlapped_terminal: AtomicBool,
     /// The process.
     pub(crate) channel: Arc<dyn ClaudeProcessChannel>,
     /// The `env` of the settings document the process started with, which every `env` patch
