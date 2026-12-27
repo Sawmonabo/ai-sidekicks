@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::device::{
     DeviceListHeldReason, DeviceListReading, DeviceListSnapshot, DeviceListUnreadReason,
+    MachineKeyReplacement,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::registry::{CallOrigin, HandlerError};
@@ -29,20 +30,56 @@ pub(crate) struct DeviceFollower {
 }
 
 #[derive(Clone)]
-pub(super) enum Reading {
+pub(super) struct Reading {
+    displaced: bool,
+    state: State,
+}
+
+#[derive(Clone)]
+enum State {
     Waiting,
     Unread(DeviceListUnreadReason),
     Read {
         list: Arc<DeviceListSnapshot>,
+        key_replacements: Arc<Vec<MachineKeyReplacement>>,
         as_of: WireInstant,
         held: Option<DeviceListHeldReason>,
     },
 }
 
+impl Reading {
+    fn unread(reason: DeviceListUnreadReason) -> Self {
+        Self {
+            displaced: false,
+            state: State::Unread(reason),
+        }
+    }
+}
+
 impl RemoteGrant {
+    /// Whether this signed-in computer's connection is parked at the current key.
+    pub(crate) fn displaced(&self) -> bool {
+        !self.stop.is_cancelled()
+            && lock(&self.list)
+                .upgrade()
+                .is_some_and(|values| values.borrow().displaced)
+    }
+
+    /// Update the same reading used for status and live changes without replacing the list.
+    pub(crate) fn set_displaced(&self, displaced: bool) {
+        if let Some(values) = lock(&self.list).upgrade() {
+            values.send_if_modified(|reading| {
+                std::mem::replace(&mut reading.displaced, displaced) != displaced
+            });
+        }
+    }
+
     /// Open the local reading for one enabled lifetime, before the first registration.
-    pub(crate) fn devices(&self) -> DeviceFollower {
-        let values = Arc::new(watch::Sender::new(Reading::Waiting));
+    pub(crate) fn devices(&self, displaced: bool) -> DeviceFollower {
+        let values = Arc::new(watch::Sender::new(Reading {
+            displaced,
+            state: State::Waiting,
+        }));
         *lock(&self.list) = Arc::downgrade(&values);
         DeviceFollower {
             values,
@@ -54,34 +91,43 @@ impl RemoteGrant {
 impl DeviceFollower {
     /// Keep the last verified list through a failed connection attempt.
     pub(crate) fn unreachable(&self) {
-        self.values.send_if_modified(|reading| match reading {
-            Reading::Read { held, .. } => {
-                held.replace(DeviceListHeldReason::Unreachable)
-                    != Some(DeviceListHeldReason::Unreachable)
-            }
-            Reading::Waiting => {
-                *reading = Reading::Unread(DeviceListUnreadReason::Unreachable);
-                true
-            }
-            Reading::Unread(_) => false,
-        });
+        self.values
+            .send_if_modified(|reading| match &mut reading.state {
+                State::Read { held, .. } => {
+                    held.replace(DeviceListHeldReason::Unreachable)
+                        != Some(DeviceListHeldReason::Unreachable)
+                }
+                State::Waiting => {
+                    reading.state = State::Unread(DeviceListUnreadReason::Unreachable);
+                    true
+                }
+                State::Unread(_) => false,
+            });
     }
 
     pub(super) fn connecting(&self) {
-        self.values.send_if_modified(|reading| match reading {
-            Reading::Read { held, .. } if held.is_some() => {
-                held.replace(DeviceListHeldReason::Connecting)
-                    != Some(DeviceListHeldReason::Connecting)
-            }
-            Reading::Read { .. } | Reading::Waiting | Reading::Unread(_) => false,
-        });
+        self.values
+            .send_if_modified(|reading| match &mut reading.state {
+                State::Read { held, .. } if held.is_some() => {
+                    held.replace(DeviceListHeldReason::Connecting)
+                        != Some(DeviceListHeldReason::Connecting)
+                }
+                State::Read { .. } | State::Waiting | State::Unread(_) => false,
+            });
     }
 
-    pub(super) fn replace(&self, list: DeviceListSnapshot) {
-        self.values.send_replace(Reading::Read {
-            list: Arc::new(list),
-            as_of: WireInstant::now(),
-            held: None,
+    pub(super) fn replace(
+        &self,
+        list: DeviceListSnapshot,
+        key_replacements: Arc<Vec<MachineKeyReplacement>>,
+    ) {
+        self.values.send_modify(|reading| {
+            reading.state = State::Read {
+                list: Arc::new(list),
+                key_replacements,
+                as_of: WireInstant::now(),
+                held: None,
+            }
         });
     }
 }
@@ -91,9 +137,12 @@ impl Drop for DeviceFollower {
         // A slow reader may still be awaiting credit. Remove even its waiting
         // list before closing its feed.
         self.values.send_replace(if self.signed_out.is_cancelled() {
-            Reading::Unread(DeviceListUnreadReason::SignedOut)
+            Reading::unread(DeviceListUnreadReason::SignedOut)
         } else {
-            Reading::Waiting
+            Reading {
+                displaced: false,
+                state: State::Waiting,
+            }
         });
     }
 }
@@ -109,8 +158,8 @@ impl HostedSignIn {
         let deadline = Instant::now() + CALL_TIMEOUT;
         let mut signed_out = None;
         let mut source = match timeout_at(deadline, self.remote_grant()).await {
-            Err(_) => watch::channel(Reading::Unread(DeviceListUnreadReason::Unreachable)).1,
-            Ok(None) => watch::channel(Reading::Unread(DeviceListUnreadReason::SignedOut)).1,
+            Err(_) => watch::channel(Reading::unread(DeviceListUnreadReason::Unreachable)).1,
+            Ok(None) => watch::channel(Reading::unread(DeviceListUnreadReason::SignedOut)).1,
             Ok(Some(grant)) => {
                 signed_out = Some(grant.stop.clone());
                 let follow = || {
@@ -122,12 +171,16 @@ impl HostedSignIn {
                     current
                 } else {
                     let single = match timeout_at(deadline, self.read_once(&grant)).await {
-                        Ok(Some(list)) => Reading::Read {
-                            list: Arc::new(list),
-                            as_of: WireInstant::now(),
-                            held: Some(DeviceListHeldReason::NotFollowing),
+                        Ok(Some((list, key_replacements))) => Reading {
+                            displaced: false,
+                            state: State::Read {
+                                key_replacements,
+                                list: Arc::new(list),
+                                as_of: WireInstant::now(),
+                                held: Some(DeviceListHeldReason::NotFollowing),
+                            },
                         },
-                        _ => Reading::Unread(DeviceListUnreadReason::Unreachable),
+                        _ => Reading::unread(DeviceListUnreadReason::Unreachable),
                     };
                     // If a local approval joined meanwhile, use that same grant's
                     // live reading instead. Otherwise the one-shot sender is gone.
@@ -138,7 +191,7 @@ impl HostedSignIn {
         // The initial dial includes registration. An already held value is immediate.
         let timed_out = timeout_at(
             deadline,
-            source.wait_for(|value| !matches!(value, Reading::Waiting)),
+            source.wait_for(|value| !matches!(value.state, State::Waiting)),
         )
         .await
         .is_err();
@@ -151,26 +204,37 @@ impl HostedSignIn {
             {
                 return ready(Ok(Some(DeviceListReading::Unread {
                     reason: DeviceListUnreadReason::SignedOut,
+                    displaced: false,
                 })));
             }
             let timeout = std::mem::take(&mut first);
-            ready(Ok(match reading {
-                Reading::Waiting if timeout => Some(DeviceListReading::Unread {
+            let displaced = reading.displaced;
+            ready(Ok(match reading.state {
+                State::Waiting if timeout => Some(DeviceListReading::Unread {
                     reason: DeviceListUnreadReason::Unreachable,
+                    displaced,
                 }),
-                Reading::Waiting => None,
-                Reading::Unread(reason) => Some(DeviceListReading::Unread { reason }),
-                Reading::Read {
-                    list, held: None, ..
+                State::Waiting => None,
+                State::Unread(reason) => Some(DeviceListReading::Unread { reason, displaced }),
+                State::Read {
+                    list,
+                    key_replacements,
+                    held: None,
+                    ..
                 } => Some(DeviceListReading::Live {
                     list: Arc::unwrap_or_clone(list),
+                    key_replacements: Arc::unwrap_or_clone(key_replacements),
+                    displaced,
                 }),
-                Reading::Read {
+                State::Read {
                     list,
+                    key_replacements,
                     as_of,
                     held: Some(reason),
                 } => Some(DeviceListReading::Held {
                     list: Arc::unwrap_or_clone(list),
+                    key_replacements: Arc::unwrap_or_clone(key_replacements),
+                    displaced,
                     as_of,
                     reason,
                 }),

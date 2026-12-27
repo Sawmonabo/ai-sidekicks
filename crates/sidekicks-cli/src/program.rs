@@ -30,6 +30,7 @@ use crate::commands::daemon::{
     DaemonCommand, ServiceManager, ServiceRegistrationCommand, run_daemon_command,
 };
 use crate::commands::data::{DataCommand, run_data_command};
+use crate::commands::device::{DeviceArgs, run_device_command};
 use crate::commands::mcp::{McpArgs, run_mcp_command};
 use crate::commands::open::{OpenArgs, open};
 use crate::commands::provider_account::{ProviderCommand, run_provider_command};
@@ -74,6 +75,8 @@ enum Command {
     /// Act on everything the background service keeps.
     #[command(subcommand)]
     Data(DataCommand),
+    /// Manage linked devices and Remote Control.
+    Device(DeviceArgs),
     /// Manage MCP servers and their tools.
     Mcp(McpArgs),
     /// Open a sidekicks:// address in the app.
@@ -304,6 +307,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
                 DaemonCommand::Status(_) | DaemonCommand::Bridge { distribution: None },
             )
             | Command::Data(DataCommand::Export(_))
+            | Command::Device(_)
             | Command::Mcp(_)
             | Command::Open(_)
             | Command::Provider(_)
@@ -318,6 +322,7 @@ fn run_command<Output: Write, ErrorOutput: Write>(
         Command::Crash(command) => run_crash_command(&command, guest, context),
         Command::Daemon(command) => run_daemon_command(&command, guest, context),
         Command::Data(command) => run_data_command(&command, guest, context),
+        Command::Device(args) => run_device_command(&args, guest, context),
         Command::Mcp(args) => run_mcp_command(&args, guest, context),
         Command::Open(args) => open(&args, guest),
         Command::Provider(command) => run_provider_command(&command, guest, context),

@@ -171,6 +171,7 @@ impl HostedSignIn {
                 .as_ref()
                 .map_or_else(Vec::new, RemoteGrant::relay_devices),
             pin_refused: tls.refused(),
+            displaced: reading.remote.as_ref().is_some_and(RemoteGrant::displaced),
         });
         (account, relay)
     }

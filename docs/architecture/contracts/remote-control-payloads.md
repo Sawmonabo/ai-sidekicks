@@ -79,6 +79,8 @@ interface MachineCertificateChallengeUpdateRequest {
 
 The desktop and CLI follow `controlPlane.subscribe` with `{procedure: "device.subscribe", input: {}}`. After the subscription acknowledgment each `DeviceListReading` replaces the previous one. Its `type` is `live` with `list`, `held` with the last `list`, its `asOf` time and `reason` (`connecting`, `unreachable` or `notFollowing`), or `unread` with `reason` (`unreachable` or `signedOut`). The service shares the enabled machine's authenticated stream. Only a local caller can read it. Turning Remote Control off clears the list and closes subscriptions. While signed in with access off, an explicit read takes the first authenticated snapshot and closes the response. It returns `held` with `notFollowing` or an `unread` reason, then ends. It never registers the machine, keeps a list or retries. A device's `appVersion` is required and reads `null` until reported.
 
+Each reading carries `displaced` for this signed-in computer's approved connection. It is true only while the relay holds this copy of its enrolled key for an explicit reconnect. It is independent of a device card's `seenInTwoPlaces`. The `live` and `held` readings also carry `keyReplacements`. Each entry is `{machineId, statement}` for another computer's latest active key if a passkey replaced its previous active key after this computer joined. The statement hash identifies that change across renames and reconnects. Removing a machine and enrolling it again starts a new link.
+
 ### Local device actions
 
 `controlPlane.call` uses the signed-in account on this computer. The service supplies the DPoP proof for each request. Only a local caller can select one of these actions. No signing key or account token reaches the window or CLI.
@@ -114,8 +116,9 @@ The control-plane procedures that keep the person's devices, passkeys and trust 
 | `device.revoke` | `mutation` | `DeviceRevokeRequest` | `EmptyPayload` (`{}`) — posts the `device.revoked` statement (Plan-025 Phase 5) |
 | `device.forget` | `mutation` | `DeviceForgetRequest` `{deviceId, statementHead}` | `EmptyPayload` (`{}`) — removes a revoked device's row; its `device.revoked` stays in the chain (Plan-025 Phase 5) |
 | `device.statement.list` | `query` | `DeviceStatementListRequest` `{after}` | `DeviceStatementListResponse` — the caller's account's statements after `after` in chain order, from the chain's opening when `after` is `null`; an `after` that is no statement of the account's chain is refused `device.statement.notFound` (404); served to a signed-in caller by `crates/sidekicks-control-plane/src/account/statement_chain.rs` (`list_statements`), not counted against a rate limit (Plan-025 Phase 2) |
-| `device.pushAddress.update` | `mutation` | `DevicePushAddressUpdateRequest` `{platform: "apns" \| "webPush", address}` | `EmptyPayload` (`{}`) — stored as `devices.push_address`, dropped at revoke (Plan-025 Phase 5) |
-| `device.push.send` | `mutation` | `DevicePushSendRequest` | `EmptyPayload` (`{}`) — **daemon-called**: the machine hands over a notice it sealed, and the control plane delivers it through the person's own APNs or VAPID credentials, storing nothing about it; every push expires after 24 hours (Plan-025 Phase 5) |
+| `device.pushKey.read` | `query` | `EmptyPayload` | `DevicePushKeyReadResponse` `{applicationServerKey}` — the uncompressed P-256 VAPID public point in unpadded base64url for a linked browser subscribing to Web Push |
+| `device.pushAddress.update` | `mutation` | `DevicePushAddressUpdateRequest` `{platform: "apns" \| "webPush", address}` | `EmptyPayload` (`{}`) — the signed-in device replaces its own address. Revocation and permanent provider expiration clear that registration. |
+| `device.push.send` | `mutation` | `DevicePushSendRequest` | `EmptyPayload` (`{}`) — an enabled machine submits one [sealed notice](./attention-payloads.md#sealed-push-notice) for a linked device on its own account. The control plane sends it once with the operator's APNs or VAPID credentials, without storing it. |
 
 **The link proof.** The initiating client appends `/#/link/<pairingId>/<secret>` to the HTTPS account origin. Both parts in the fragment are unpadded base64url. The fresh 32-byte secret stays on the two clients. Expired or used links return `device.link.expired` (410). The proposal binds the pairing, recipient, host kind, identity and channel keys, name, platform and app version. Its `mac` is HMAC-SHA256 under the link secret over the RFC 8785 bytes of `{proposal, proofKeyThumbprint}`, omitting `mac` from `proposal`. The original client verifies this proof against the actual redeeming key thumbprint and checks the machine keys against the signed chain. The displayed digits never travel to the issuer.
 
@@ -126,7 +129,8 @@ The control-plane procedures that keep the person's devices, passkeys and trust 
 // the control plane and the push services carry bytes they cannot open.
 interface DevicePushSendRequest {
   deviceId: DeviceId;
-  sealed: string; // standard base64, 1 to 4096 decoded bytes: every platform's 4 KB payload limit
+  delivery: "apnsAlert" | "apnsWithdrawal" | "webPush";
+  sealed: string; // standard base64. The complete provider payload must fit in 4096 bytes.
   // Derived from the moment's stable id, so a later notice for the same moment replaces the earlier
   // one in place; 1 to 32 base64url characters, Web Push's `Topic` limit.
   collapseId: string;
@@ -134,6 +138,8 @@ interface DevicePushSendRequest {
   expiresAt: string; // ISO-8601 with offset; 24 hours after the moment
 }
 ```
+
+Web Push sends the decoded RFC 8291 body with `aes128gcm`. APNs receives `{aps, sealed}` with a mutable fallback alert or a background-only withdrawal. Each replacement uses the same collapse id. The issuer refuses expired notices, a mismatched platform or an unavailable push service with `device.push.refused`. It never follows a redirect.
 
 ### Terminal Control Method Registry
 

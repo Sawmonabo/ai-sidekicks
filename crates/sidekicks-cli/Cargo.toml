@@ -7,12 +7,6 @@ description = "The `sidekicks` command line."
 license.workspace = true
 publish.workspace = true
 
-[package.metadata.cargo-shear]
-ignored = [
-  # The QR code `sidekicks device link` draws in the terminal.
-  "fast_qr",
-]
-
 [[bin]]
 name = "sidekicks"
 path = "src/main.rs"
@@ -31,6 +25,8 @@ anstream.workspace = true
 anstyle-query.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+# Draw the one-use device link in a terminal without passing it to another process.
+fast_qr.workspace = true
 futures.workspace = true
 garde.workspace = true
 jiff.workspace = true
@@ -53,10 +49,6 @@ rstest.workspace = true
 # The stand-in for the daemon's program the offline mode tests run.
 sidekicks-platforms = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
-
-# Resolve the terminal QR code dependency until the device command uses it.
-[target."cfg(false)".dependencies]
-fast_qr.workspace = true
 
 [features]
 # Enables the isolated CLI scope used with the daemon's test-support build.

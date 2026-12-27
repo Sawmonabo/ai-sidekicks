@@ -153,6 +153,8 @@ pub enum EndedKey<'a> {
 /// The latest `machine.added` for one machine id, which a key change at sign-in is read against.
 #[derive(Clone, Copy, Debug)]
 pub struct LatestMachineAdded<'a> {
+    /// A passkey replaced a key that was still active on this same computer.
+    pub replaced_active: bool,
     /// The statement's position in the chain.
     pub position: usize,
     /// The statement.
@@ -361,6 +363,7 @@ impl<'a> ChainWalk<'a> {
         self.latest_machine_added.insert(
             machine_id,
             LatestMachineAdded {
+                replaced_active: false,
                 position: 0,
                 statement,
             },
@@ -436,9 +439,12 @@ impl<'a> ChainWalk<'a> {
                 name,
                 ..
             } => {
-                if let Some(entry) = self.machines.get(machine_id)
-                    && entry.is_trusted
-                {
+                let prior = self
+                    .machines
+                    .get(machine_id)
+                    .filter(|entry| entry.is_trusted);
+                let replaced_active = prior.is_some();
+                if let Some(entry) = prior {
                     if !is_by_passkey_only {
                         return Err(ChainBreak::ReplacementWithoutPasskey);
                     }
@@ -458,6 +464,7 @@ impl<'a> ChainWalk<'a> {
                 self.latest_machine_added.insert(
                     machine_id,
                     LatestMachineAdded {
+                        replaced_active,
                         position,
                         statement,
                     },

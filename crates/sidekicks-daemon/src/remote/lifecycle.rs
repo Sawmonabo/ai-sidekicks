@@ -102,6 +102,7 @@ impl RemoteControl {
                     .await
                     .ok_or_else(not_signed_in)?;
                 let _change = remote.changes.lock().await;
+                let key = remote.account.registration_key(&grant).await?;
                 remote
                     .account
                     .with_grant(&grant, async {
@@ -115,11 +116,12 @@ impl RemoteControl {
                         remote
                             .file
                             .change_remote(|approvals| {
-                                approvals
-                                    .displaced
-                                    .retain(|entry| entry.owner != grant.identity);
+                                approvals.displaced.retain(|entry| {
+                                    entry.owner != grant.identity || entry.key != key
+                                });
                             })
                             .await?;
+                        grant.set_displaced(false);
                         remote.changed.send_replace(());
                         Ok(EmptyPayload {})
                     })
@@ -315,11 +317,11 @@ impl RemoteControl {
             let enabled = settings.borrow_and_update().remote_control;
             let pin_refused = *refused.borrow_and_update();
             let ready = self.reconcile(grant, enabled, pin_refused).await;
-            let result = if matches!(ready, Ok(true)) {
+            let result = if let Ok(Some(devices)) = ready {
                 let connected = self.connected.lock().await;
                 drop(change);
                 let outcome = self
-                    .active(grant, settings, services, stop, &mut refused)
+                    .active(grant, devices, settings, services, stop, &mut refused)
                     .await;
                 drop(connected);
                 if outcome.as_ref().is_err_and(|error| is_off(error)) {
@@ -364,7 +366,7 @@ impl RemoteControl {
         grant: &RemoteGrant,
         enabled: bool,
         pin_refused: bool,
-    ) -> Result<bool, HandlerError> {
+    ) -> Result<Option<DeviceFollower>, HandlerError> {
         let approvals = self.file.remote_approvals().await?;
         let same = approvals.active.as_ref() == Some(&grant.identity);
         if enabled && !same {
@@ -376,18 +378,31 @@ impl RemoteControl {
         // Keep both local decisions while the issuer is unreachable. Only an
         // explicit key replacement can release the connection or send a pending off.
         if pin_refused {
-            return Ok(false);
+            return Ok(None);
         }
         if approvals.pending_off.contains(&grant.identity) {
             self.send_off(grant).await?;
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(enabled && same)
+        if !enabled || !same {
+            return Ok(None);
+        }
+        // A durable displacement must still be visible before an offline registration.
+        let held = approvals
+            .displaced
+            .iter()
+            .find(|entry| entry.owner == grant.identity);
+        let displaced = match held {
+            None => false,
+            Some(entry) => entry.key == self.account.registration_key(grant).await?,
+        };
+        Ok(Some(grant.devices(displaced)))
     }
 
     async fn active(
         &self,
         grant: &RemoteGrant,
+        devices: DeviceFollower,
         settings: &mut watch::Receiver<MachineSettings>,
         services: &Arc<GatewayServices>,
         stop: &CancellationToken,
@@ -405,7 +420,6 @@ impl RemoteControl {
             }
         };
         tokio::pin!(end);
-        let devices = grant.devices();
         let mut retry = 0;
         loop {
             let opened = tokio::select! {
@@ -494,12 +508,13 @@ impl RemoteControl {
                 .change_remote(|approvals| {
                     approvals
                         .displaced
-                        .retain(|entry| entry.owner != grant.identity);
+                        .retain(|entry| entry.owner != grant.identity || entry.key == key);
                 })
                 .await?;
             displaced = None;
         }
         loop {
+            grant.set_displaced(displaced.is_some());
             let direct = Mutex::new(DirectPeers::new(watch.receiver()));
             let result = async {
                 let dial = self.available(
@@ -527,7 +542,7 @@ impl RemoteControl {
                         _ = changes.changed(), if displaced.is_some() => {
                             let approvals = self.file.remote_approvals().await?;
                             if !approvals.displaced.iter()
-                                .any(|entry| entry.owner == grant.identity)
+                                .any(|entry| entry.owner == grant.identity && entry.key == key)
                             {
                                 return Ok(SessionChange::Reconnect);
                             }

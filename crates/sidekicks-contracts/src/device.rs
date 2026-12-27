@@ -592,6 +592,16 @@ pub enum DeviceListUnreadReason {
     SignedOut,
 }
 
+/// A verified passkey replacement of an active key since this computer joined.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MachineKeyReplacement {
+    /// The other computer that changed keys.
+    pub machine_id: MachineId,
+    /// Hash of the replacement statement. A rename leaves this unchanged.
+    pub statement: TrustStatementHash,
+}
+
 /// One complete reading, replacing any earlier list and its connection state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(
@@ -606,12 +616,24 @@ pub enum DeviceListReading {
         /// Each update carries the whole list.
         #[garde(dive)]
         list: DeviceListSnapshot,
+        /// Key replacements at this verified head.
+        #[garde(skip)]
+        key_replacements: Vec<MachineKeyReplacement>,
+        /// This computer's own connection is held until the person chooses to reconnect.
+        #[garde(skip)]
+        displaced: bool,
     },
     /// The last successful read while reconnecting.
     Held {
         /// Reachability and connection indicators in this list are historical.
         #[garde(dive)]
         list: DeviceListSnapshot,
+        /// Key replacements at this verified head.
+        #[garde(skip)]
+        key_replacements: Vec<MachineKeyReplacement>,
+        /// This computer's own connection is held until the person chooses to reconnect.
+        #[garde(skip)]
+        displaced: bool,
         /// When this list was read.
         #[garde(dive)]
         as_of: WireInstant,
@@ -624,6 +646,9 @@ pub enum DeviceListReading {
         /// Why no list can be shown.
         #[garde(skip)]
         reason: DeviceListUnreadReason,
+        /// Local connection holds remain visible when the issuer cannot supply a list.
+        #[garde(skip)]
+        displaced: bool,
     },
 }
 
@@ -704,6 +729,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ControlPlaneSubscribeRequest>(),
         Definition::read::<DeviceListHeldReason>(),
         Definition::read::<DeviceListUnreadReason>(),
+        Definition::read::<MachineKeyReplacement>(),
         Definition::read::<DeviceListReading>(),
         Definition::read::<ControlPlaneCallResponse>(),
         Definition::read::<PushPlatform>(),

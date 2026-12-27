@@ -102,6 +102,27 @@ pub(crate) enum CommandFailure {
     /// The saved agent selected for deletion no longer appears in the library.
     #[error("No saved agent has ID {0}")]
     AgentMissing(AgentDefinitionId),
+    /// Starting a link requires a private prompt and the six-digit comparison.
+    #[error("Run sidekicks device link in a terminal to compare both screens")]
+    DeviceLinkTerminal,
+    /// The link expired before both screens could be compared.
+    #[error("This link expired. Make a new link to try again.")]
+    DeviceLinkExpired,
+    /// No machine or device in the list matches the requested operation.
+    #[error("No match · Check the name or ID with sidekicks device list")]
+    DeviceMissing,
+    /// The signed operation needs one exact destination.
+    #[error("More than one match · Use an ID from sidekicks device list")]
+    DeviceAmbiguous,
+    /// No matching account can authorize a device operation.
+    #[error("Sign in with sidekicks account login to manage devices")]
+    DeviceSignInRequired,
+    /// No device list is available from the service.
+    #[error("Couldn’t load devices · The relay cannot be reached")]
+    DeviceListUnavailable,
+    /// Turning on Remote Control always requires a local choice.
+    #[error("Turn on Remote Control at that computer with sidekicks device reach on")]
+    ReachOnlyHere,
     /// The service reported a failed sign-in attempt.
     #[error("{ACCOUNT_SIGN_IN_UNFINISHED}\n{}", reason.message())]
     SignInFailed {
@@ -389,9 +410,12 @@ impl CommandFailure {
             | Self::SystemServiceNotRunning { .. }
             | Self::SecretsKeychainLocked(_)
             | Self::AddressHandlerMissing
+            | Self::DeviceListUnavailable
             | Self::SessionFeedEnded
             | Self::McpWatchEnded => ExitCode::Unavailable,
-            Self::ConfirmationUnavailable | Self::InputTerminal(_) => ExitCode::Usage,
+            Self::DeviceLinkTerminal | Self::ConfirmationUnavailable | Self::InputTerminal(_) => {
+                ExitCode::Usage
+            }
             Self::AppOwnsService
             | Self::TurnedOffInLoginItems
             | Self::AppServiceTurnedOff
@@ -401,14 +425,19 @@ impl CommandFailure {
             | Self::AgentRunsOtherProgram
             | Self::SystemServiceRunsOtherProgram
             | Self::HomeUnreadable
+            | Self::DeviceLinkExpired
+            | Self::DeviceAmbiguous
             | Self::HostedAccountRequired => ExitCode::Configuration,
             Self::RegistrationRefused(_) => ExitCode::Software,
             Self::SignInInputMissing(_)
             | Self::CredentialUnreadable(_)
             | Self::InputUnreadable(..)
+            | Self::DeviceMissing
             | Self::AgentMissing(_) => ExitCode::NoInput,
             Self::LoggedOutServiceRefused { cause, .. } => cause.exit_code(),
-            Self::SystemServiceNeedsRoot
+            Self::ReachOnlyHere
+            | Self::DeviceSignInRequired
+            | Self::SystemServiceNeedsRoot
             | Self::SystemServiceStartNeedsRoot
             | Self::SystemServiceRestartNeedsRoot => ExitCode::NoPermission,
             Self::SystemServiceKept(cause) => cause.exit_code(),

@@ -26,6 +26,8 @@ pub(crate) enum MissingGateway {
     Login { no_browser: bool },
     /// Windows owns a sign-out when the service itself needs to start.
     Logout,
+    /// Windows owns this computer's switch even when the service is stopped.
+    Reach { enabled: bool, json: bool },
 }
 
 enum Destination {
@@ -155,6 +157,17 @@ async fn connect(
                             host,
                             vec!["account".into(), "logout".into()],
                         ));
+                    }
+                    MissingGateway::Reach { enabled, json } => {
+                        let mut arguments = vec![
+                            "device".into(),
+                            "reach".into(),
+                            crate::commands::on_off(enabled).into(),
+                        ];
+                        if json {
+                            arguments.push("--json".into());
+                        }
+                        return Ok(Destination::Windows(host, arguments));
                     }
                     MissingGateway::Status { .. } | MissingGateway::Start => {
                         return Err(error.into());

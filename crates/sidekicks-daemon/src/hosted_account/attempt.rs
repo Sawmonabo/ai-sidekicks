@@ -546,7 +546,7 @@ impl HostedSignIn {
         session.attempt = None;
         session.remote = super::RemoteGrant::new(&self.services, &record);
         if let Some(remote) = &mut session.remote {
-            remote.publish(trust.head, trust.peers);
+            remote.publish(trust.head, trust.peers, trust.key_replacements);
         }
         session.record = Some(record);
         session.client.get_or_init(|| {

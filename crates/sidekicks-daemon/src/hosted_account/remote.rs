@@ -7,7 +7,7 @@ use std::time::SystemTime;
 
 use sidekicks_contracts::account::sign_in::{AccountSelection, AccountSignOutCause};
 use sidekicks_contracts::channel::PeerId;
-use sidekicks_contracts::device::AppVersion;
+use sidekicks_contracts::device::{AppVersion, MachineKeyReplacement};
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
@@ -61,6 +61,7 @@ pub(crate) struct RemoteGrant {
     resources: TaskTracker,
     // Only the session's copy is authoritative. A caller's grant is a selection.
     head: Option<TrustStatementHash>,
+    key_replacements: Arc<Vec<MachineKeyReplacement>>,
     list: feed::DeviceList,
     links: link::Links,
     revocations: broadcast::Sender<Arc<TrustStatement>>,
@@ -82,6 +83,7 @@ impl RemoteGrant {
             peers: watch::Sender::new(Arc::default()),
             resources: TaskTracker::new(),
             head: None,
+            key_replacements: Arc::default(),
             list: feed::DeviceList::default(),
             links: link::Links::default(),
             revocations: broadcast::Sender::new(MAX_CALLS_IN_FLIGHT),
@@ -100,8 +102,14 @@ impl RemoteGrant {
     }
 
     /// Publish only after the verified continuation has committed.
-    pub(super) fn publish(&mut self, head: TrustStatementHash, peers: HashMap<PeerId, Peer>) {
+    pub(super) fn publish(
+        &mut self,
+        head: TrustStatementHash,
+        peers: HashMap<PeerId, Peer>,
+        key_replacements: Vec<MachineKeyReplacement>,
+    ) {
         self.head = Some(head);
+        self.key_replacements = Arc::new(key_replacements);
         self.peers.send_if_modified(|current| {
             if **current == peers {
                 return false;
@@ -260,7 +268,8 @@ impl HostedSignIn {
         Arc::clone(&self.services.identity)
     }
 
-    async fn registration_key(
+    /// The current registration key. End access if the selected grant lost its key.
+    pub(crate) async fn registration_key(
         self: &Arc<Self>,
         grant: &RemoteGrant,
     ) -> Result<MachineIdentityKey, HandlerError> {

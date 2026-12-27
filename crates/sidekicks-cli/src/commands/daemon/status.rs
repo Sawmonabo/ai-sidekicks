@@ -28,6 +28,7 @@ use sidekicks_contracts::daemon::status::{
     DaemonWslDistributionStatus,
 };
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
+use sidekicks_contracts::machine::settings::MachineSettingsRead;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::process_identity::ProcessIdentity;
@@ -45,7 +46,7 @@ use crate::commands::daemon::registration::{LoginStart, read_login_start};
 use crate::commands::daemon::service_status::{
     StopRecordReader, describe_cannot_start, describe_failed_stop, read_status_file,
 };
-use crate::commands::one_line;
+use crate::commands::{on_off, one_line};
 use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::ExitCode;
 use crate::local::LocalClock;
@@ -61,7 +62,10 @@ pub(crate) struct StatusArgs {
 /// The status reply as the service sent it, and whether this command speaks its protocol.
 enum StatusReply {
     /// The service speaks this command's protocol.
-    Compatible(Box<RawValue>),
+    Compatible {
+        json: Box<RawValue>,
+        remote_control: Option<bool>,
+    },
     /// The service speaks another protocol, named.
     Incompatible {
         json: Box<RawValue>,
@@ -86,7 +90,7 @@ pub(crate) fn show_status<Output: Write, ErrorOutput: Write>(
         &context.instance,
         guest,
         MissingGateway::Status { json: args.json },
-        async |connection, cancel| read_status(connection, cancel).await,
+        async |connection, cancel| read_status(connection, cancel, !args.json).await,
     ) {
         Ok(reply) => reply,
         Err(failure) if guest.is_some() => return Err(failure),
@@ -213,6 +217,7 @@ fn read_status_login_start(
 async fn read_status(
     connection: &DaemonConnection,
     cancel: &CancellationToken,
+    show_switch: bool,
 ) -> anyhow::Result<StatusReply> {
     let request = RawRequest {
         descriptor: const { &<DaemonStatusRead as Method>::DESCRIPTOR },
@@ -222,7 +227,24 @@ async fn read_status(
     let reply = connection.client().call_raw(request, cancel).await?;
     let handshake = connection.initialize_response();
     Ok(if handshake.compatible {
-        StatusReply::Compatible(reply.json)
+        // A degraded service can still report its status when settings are unavailable.
+        let remote_control = if show_switch {
+            match connection
+                .client()
+                .call_current::<MachineSettingsRead>(&EmptyPayload {}, cancel)
+                .await
+            {
+                Ok(reading) => Some(reading.settings.remote_control),
+                Err(ClientError::Canceled) => return Err(ClientError::Canceled.into()),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        StatusReply::Compatible {
+            json: reply.json,
+            remote_control,
+        }
     } else {
         StatusReply::Incompatible {
             json: reply.json,
@@ -242,7 +264,10 @@ fn write_status(
     stdout: &mut impl Write,
 ) -> anyhow::Result<ExitCode> {
     let (mut text, code, identity) = match reply {
-        StatusReply::Compatible(json) => {
+        StatusReply::Compatible {
+            json,
+            remote_control,
+        } => {
             let response = serde_json::from_str::<DaemonStatusReadResponse>(json.get())
                 .context("the background service's status does not read")?;
             response
@@ -250,7 +275,7 @@ fn write_status(
                 .context("the background service's status breaks its contract")?;
             let text = match clock {
                 None => format!("{}\n", json.get()),
-                Some(clock) => describe_status(&response, clock),
+                Some(clock) => describe_status(&response, clock, *remote_control),
             };
             (
                 text,
@@ -362,8 +387,17 @@ fn report_missing_listener<Output: Write, ErrorOutput: Write>(
 
 /// The status as text on `clock`: the service's own lines, then each block it carries, a blank
 /// line between blocks.
-fn describe_status(response: &DaemonStatusReadResponse, clock: &LocalClock) -> String {
-    let mut blocks = vec![describe_service(response, clock)];
+fn describe_status(
+    response: &DaemonStatusReadResponse,
+    clock: &LocalClock,
+    remote_control: Option<bool>,
+) -> String {
+    let mut service = describe_service(response, clock);
+    service.push(format!(
+        "Remote Control: {}",
+        remote_control.map_or("unavailable", on_off)
+    ));
+    let mut blocks = vec![service];
     if let DaemonHostedAccount::SignedOut { cause: Some(cause) } = &response.hosted_account {
         blocks.push(vec![describe_sign_out(*cause)]);
     }
@@ -506,13 +540,17 @@ fn describe_recovery_session(session: &DaemonRecoverySession, clock: &LocalClock
     format!("  {}", parts.join(" · "))
 }
 
-/// The relay block: each linked device, then the refused pin; `None` with neither, since the block
-/// is never printed empty.
+/// Show a displacement even when no devices are connected. Never print an empty block.
 fn describe_relay(relay: &DaemonRelayStatus) -> Option<Vec<String>> {
-    if relay.devices.is_empty() && !relay.pin_refused {
+    if relay.devices.is_empty() && !relay.pin_refused && !relay.displaced {
         return None;
     }
-    let mut lines = vec!["Relay".to_owned()];
+    let title = if relay.displaced {
+        "relay: stopped · connected somewhere else too"
+    } else {
+        "Relay"
+    };
+    let mut lines = vec![title.to_owned()];
     lines.extend(relay.devices.iter().map(describe_relay_device));
     if relay.pin_refused {
         lines.push(
@@ -526,7 +564,7 @@ fn describe_relay(relay: &DaemonRelayStatus) -> Option<Vec<String>> {
 /// A direct channel can keep carrying frames while the relay is disconnected.
 fn describe_relay_device(device: &DaemonRelayDevice) -> String {
     let mut parts = vec![
-        device.name.as_str().to_owned(),
+        one_line(device.name.as_str()),
         if device.connected {
             "connected"
         } else {
@@ -722,9 +760,10 @@ mod tests {
             "hostedAccount": { "state": "signedOut" }
         }"#,
         );
-        let reply = StatusReply::Compatible(
-            RawValue::from_string(sent.to_owned()).expect("the reply is JSON"),
-        );
+        let reply = StatusReply::Compatible {
+            json: RawValue::from_string(sent.to_owned()).expect("the reply is JSON"),
+            remote_control: None,
+        };
         let mut stdout = Vec::new();
 
         let code = write_status(&reply, None, None, &mut stdout).expect("the status is written");

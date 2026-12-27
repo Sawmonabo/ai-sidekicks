@@ -196,6 +196,8 @@ pub struct DaemonRelayStatus {
     pub devices: Vec<DaemonRelayDevice>,
     /// The pinned relay presented a key other than the one pinned when it was linked.
     pub pin_refused: bool,
+    /// This signed-in computer's active connection is waiting for an explicit reconnect.
+    pub displaced: bool,
 }
 
 /// Where one WSL 2 distribution stands: running, stopped, or not answering since the time WSL

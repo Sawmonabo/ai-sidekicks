@@ -237,6 +237,8 @@ interface DaemonStatusReadResponse {
     // The pinned relay presented a key other than the one pinned when it was linked
     // (`relay.pin.refused` in session-event-payloads.md).
     pinRefused: boolean;
+    // This signed-in computer's approved connection awaits an explicit reconnect.
+    displaced: boolean;
   };
 }
 

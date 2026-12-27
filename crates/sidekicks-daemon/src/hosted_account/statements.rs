@@ -16,7 +16,9 @@ use sidekicks_contracts::account::sign_in::{
 };
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::channel::PeerId;
-use sidekicks_contracts::device::{DeviceStatementList, DeviceStatementListRequest};
+use sidekicks_contracts::device::{
+    DeviceStatementList, DeviceStatementListRequest, MachineKeyReplacement,
+};
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::id::UserId;
@@ -201,6 +203,8 @@ pub(super) struct VerifiedTrust<T> {
     pub(super) head: TrustStatementHash,
     /// Active machine and device keys at this head, for the current relay connection.
     pub(super) peers: HashMap<PeerId, Peer>,
+    /// Only active replacements of keys already trusted when this computer was linked.
+    pub(super) key_replacements: Vec<MachineKeyReplacement>,
     /// The caller's selection at this same head.
     pub(super) view: T,
 }
@@ -322,6 +326,19 @@ pub(super) async fn verify_trust<T>(
         Some(_) => Some(AccountSignOutCause::MachineKeyChanged),
         None => Some(AccountSignOutCause::MachineRemoved),
     };
+    let key_replacements = trusted
+        .machines
+        .iter()
+        .filter_map(|machine| {
+            let added = trusted.latest_machine_added.get(machine.machine_id)?;
+            (added.replaced_active && added.position > latest.position).then(|| {
+                MachineKeyReplacement {
+                    machine_id: machine.machine_id.clone(),
+                    statement: statement_hash(added.statement),
+                }
+            })
+        })
+        .collect();
     let peers = Peer::trusted(&trusted);
     let head = trusted.head_hash.clone();
     let view = project(trusted, &statements, keys.identity_key);
@@ -333,6 +350,7 @@ pub(super) async fn verify_trust<T>(
         ended,
         head,
         peers,
+        key_replacements,
         view,
     })
 }

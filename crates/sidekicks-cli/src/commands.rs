@@ -20,6 +20,7 @@ pub(crate) mod agent;
 pub(crate) mod crash;
 pub(crate) mod daemon;
 pub(crate) mod data;
+pub(crate) mod device;
 mod input;
 pub(crate) mod mcp;
 pub(crate) mod open;
@@ -27,6 +28,18 @@ pub(crate) mod provider_account;
 pub(crate) mod relay;
 pub(crate) mod session;
 pub(crate) mod workflow;
+
+/// An explicit on or off argument.
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
+}
+
+/// The spelling used by the terminal and the Windows CLI.
+pub(crate) const fn on_off(enabled: bool) -> &'static str {
+    if enabled { "on" } else { "off" }
+}
 
 /// One connected command with cancellation, terminal-safe refusals and a choice of output.
 struct CommandClient<'a> {

@@ -124,6 +124,29 @@ impl StartArgs {
     }
 }
 
+/// Start the service before a local change that must work on a stopped computer.
+/// Propagate startup failures and report any limitation on staying up after logout.
+pub(crate) fn start_if_needed(
+    instance: &DaemonInstance,
+    stderr: &mut impl Write,
+) -> anyhow::Result<()> {
+    let mut repair = RepairLine::new(stderr);
+    let started = start_daemon(instance, None, HANDSHAKE_DEADLINE, |details| {
+        repair.show(details);
+    });
+    repair.finish()?;
+    if let DaemonStart::Started {
+        scope_refused: Some(error),
+    } = started?
+    {
+        writeln!(
+            stderr,
+            "The background service stops when you log out: {error}"
+        )?;
+    }
+    Ok(())
+}
+
 /// Starts the background service unless it is running, and answers 0 once it answers: the repair's
 /// line on stderr while it repairs its database file, then on stdout `started_line` where this
 /// command started it, with the cause after it where the service could not leave this login's

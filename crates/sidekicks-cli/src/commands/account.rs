@@ -6,7 +6,6 @@ use anyhow::Context as _;
 use clap::Subcommand;
 use futures::StreamExt as _;
 use garde::Validate as _;
-use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
 use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_contracts::account::methods::{AccountNameUpdate, AccountNameUpdateRequest};
 use sidekicks_contracts::account::sign_in::{
@@ -20,7 +19,7 @@ use self::login::login;
 use self::show::{current_state, show};
 use super::{CommandClient, one_line};
 use crate::command_context::CommandContext;
-use crate::commands::daemon::start::{DaemonStart, RepairLine, start_daemon};
+use crate::commands::daemon::start::start_if_needed;
 use crate::confirmation::{ConfirmationArgs, confirm};
 use crate::connected_command::{MissingGateway, run_connected};
 use crate::exit_codes::{CommandFailure, ExitCode};
@@ -88,20 +87,7 @@ pub(crate) fn run_account_command<Output: Write, ErrorOutput: Write>(
             AccountCommand::Login { .. } | AccountCommand::Logout
         )
     {
-        let mut repair = RepairLine::new(stderr);
-        let started = start_daemon(&context.instance, None, HANDSHAKE_DEADLINE, |details| {
-            repair.show(details);
-        });
-        repair.finish()?;
-        if let DaemonStart::Started {
-            scope_refused: Some(error),
-        } = started?
-        {
-            writeln!(
-                stderr,
-                "The background service stops when you log out: {error}"
-            )?;
-        }
+        start_if_needed(&context.instance, stderr)?;
     }
     let result = run_connected(
         &context.instance,

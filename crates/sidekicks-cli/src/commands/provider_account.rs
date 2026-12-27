@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use clap::{ArgGroup, Args, Subcommand, ValueEnum};
+use clap::{ArgGroup, Args, Subcommand};
 use serde::de::DeserializeOwned;
 use serde::de::value::{Error, StrDeserializer};
 use sidekicks_client::error::ClientError;
@@ -23,7 +23,7 @@ use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::wsl::GuestCli;
 
-use super::{CommandClient, one_line};
+use super::{CommandClient, OnOff, one_line};
 use crate::command_context::CommandContext;
 use crate::confirmation::ConfirmationArgs;
 use crate::connected_command::{MissingGateway, run_connected};
@@ -110,7 +110,7 @@ enum AccountCommand {
     /// Turn Keep accounts fresh on or off for all eligible accounts.
     Observe {
         #[arg(value_enum)]
-        setting: Observation,
+        setting: OnOff,
     },
     /// Show the saved quota reading for each limit and window of an account.
     Quota {
@@ -131,12 +131,6 @@ enum AccountCommand {
         #[arg(long, value_parser = argument::<ProviderAccountUsageGrouping>)]
         group_by: Option<ProviderAccountUsageGrouping>,
     },
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum Observation {
-    On,
-    Off,
 }
 
 #[derive(Debug, Args)]
@@ -229,7 +223,7 @@ pub(crate) fn run_provider_command<Output: Write, ErrorOutput: Write>(
                     sign_in::cancel(&client, attempt_id).await?
                 }
                 AccountCommand::Observe { setting } => {
-                    observe(&client, matches!(setting, Observation::On)).await?
+                    observe(&client, matches!(setting, OnOff::On)).await?
                 }
                 AccountCommand::Quota { account_id } => usage::quota(&client, account_id).await?,
                 AccountCommand::Spend {

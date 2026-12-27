@@ -9,7 +9,9 @@ use std::time::Duration;
 use futures::stream::{self, BoxStream};
 use futures::{FutureExt as _, StreamExt as _};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
-use sidekicks_contracts::device::{DeviceListEvent, DeviceListSnapshot, DeviceSubscribe};
+use sidekicks_contracts::device::{
+    DeviceListEvent, DeviceListSnapshot, DeviceSubscribe, MachineKeyReplacement,
+};
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::registration::{
@@ -40,6 +42,16 @@ type Events = BoxStream<'static, Result<DeviceListEvent, ()>>;
 struct Live {
     events: Events,
     renew_at: Instant,
+}
+
+impl super::Session {
+    fn replacements_at(
+        &self,
+        head: &TrustStatementHash,
+    ) -> Option<Arc<Vec<MachineKeyReplacement>>> {
+        let remote = self.remote.as_ref()?;
+        (remote.head.as_ref() == Some(head)).then(|| Arc::clone(&remote.key_replacements))
+    }
 }
 
 impl HostedSignIn {
@@ -158,7 +170,7 @@ impl HostedSignIn {
     pub(super) async fn read_once(
         self: &Arc<Self>,
         grant: &RemoteGrant,
-    ) -> Option<DeviceListSnapshot> {
+    ) -> Option<(DeviceListSnapshot, Arc<Vec<MachineKeyReplacement>>)> {
         let _hold = grant.hold()?;
         grant
             .stop
@@ -166,7 +178,12 @@ impl HostedSignIn {
                 let (calls, _) = self.verified_calls(grant, false).await.ok()?;
                 let (_, list) = Self::first_list(calls).await.ok()?;
                 let head = list.statement_head.clone()?;
-                self.confirm_head(grant, head).await.then_some(list)
+                if !self.confirm_head(grant, head.clone()).await {
+                    return None;
+                }
+                let session = self.session.lock().await;
+                grant.check(&session).ok()?;
+                Some((list, session.replacements_at(&head)?))
             })
             .await
             .flatten()
@@ -245,15 +262,10 @@ impl HostedSignIn {
         // Never publish the previous list over the newly committed head.
         let session = self.session.lock().await;
         grant.check(&session)?;
-        if session
-            .remote
-            .as_ref()
-            .and_then(|remote| remote.head.as_ref())
-            != Some(head)
-        {
+        let Some(replacements) = session.replacements_at(head) else {
             return Ok(false);
-        }
-        devices.replace(list);
+        };
+        devices.replace(list, replacements);
         Ok(true)
     }
 
