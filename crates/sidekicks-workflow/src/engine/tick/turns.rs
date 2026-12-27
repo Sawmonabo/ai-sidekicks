@@ -653,12 +653,15 @@ fn by_run<T>(
 /// held queue while a sibling park stands. A settled, canceled or dispatched step drops out.
 fn still_ready(live: &mut LiveRun, step: WorkflowStepKey) -> Option<ReadyStep> {
     let index = step.execution_index.get();
-    let live_step = live.steps.get(&index)?;
+    let live_step = live
+        .steps
+        .get(&index)
+        .filter(|step| is_undispatched(step))?;
     if live.is_parked() && live.awaits_tool_recovery(&step) {
         live.held.dispatches.push(step);
         return None;
     }
-    is_undispatched(live_step).then(|| ReadyStep {
+    Some(ReadyStep {
         step,
         run_index: live_step.run_index,
         inputs: live_step.inputs.clone(),

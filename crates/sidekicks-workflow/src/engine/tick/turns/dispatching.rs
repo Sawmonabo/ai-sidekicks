@@ -88,12 +88,14 @@ impl EngineTick {
                     let answered = self.dispatch.dispatch(&live.scope, &snapshot, readied);
                     for (execution_index, dispatched) in execution_indices.into_iter().zip(answered)
                     {
-                        live.steps
+                        let attempt = live
+                            .steps
                             .get_mut(&execution_index)
-                            .expect("a dispatched step is live")
-                            .cancel = Some(dispatched.cancel);
-                        // Its driver takes back the run it made before the stop.
-                        live.taken_back.remove(&execution_index);
+                            .expect("a dispatched step is live");
+                        attempt.cancel = Some(dispatched.cancel);
+                        if !live.scope.is_mcp_step(&attempt.step) {
+                            live.taken_back.remove(&execution_index);
+                        }
                         live.next_batch.extend(dispatched.reports);
                     }
                 }

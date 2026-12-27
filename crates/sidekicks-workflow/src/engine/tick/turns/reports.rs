@@ -79,13 +79,14 @@ impl EngineTick {
         let Some(mut report) = offer_to_waves(live, &mut turn.follow_ups, report).await else {
             return;
         };
-        // A held step a merge's win canceled records that cause; every other step a person's
-        // cancel stops fails as canceled with its run.
         if let StepReportKind::Settled(StepSettlement::Canceled {
             cancellation_reason,
             ..
         }) = &mut report.kind
         {
+            if live.hold_interrupted_tool(&report.step) {
+                return;
+            }
             let is_merge_canceled = live
                 .steps
                 .get(&report.step.execution_index.get())
@@ -693,7 +694,7 @@ pub(super) async fn stop_steps(
     }
 }
 
-/// Cancels undispatched losers now, except an interrupted tool held through a sibling park.
+/// Cancels losers, keeping recovered tool attempts through a sibling park.
 /// Returns the drivers to cancel and the waiting steps the caller may need to stop.
 /// A merge win cancels even a held tool. Settled and winding-down steps stay as they are.
 pub(super) async fn sort_losers(
@@ -706,7 +707,7 @@ pub(super) async fn sort_losers(
 ) -> Vec<RunSibling> {
     let merge_cause = is_merge_win.then_some(WorkflowPhaseCancellationReason::MergeFirstToArrive);
     // A park's cancels are run again by the person's Resume.
-    let is_parked = live.is_parked();
+    let is_parked = !is_merge_win && live.is_parked();
     let mut siblings = Vec::new();
     for step in steps {
         if let Some(readied) = turn
@@ -722,13 +723,13 @@ pub(super) async fn sort_losers(
             }
             continue;
         }
-        if is_parked && !is_merge_win && live.awaits_tool_recovery(&step) {
+        if is_parked && live.park_recovering_tool(&step) {
             continue;
         }
         let Some(live_step) = live.steps.get_mut(&step.execution_index.get()) else {
             continue;
         };
-        if live_step.is_winding_down {
+        if live_step.is_winding_down || live_step.is_merge_canceled {
             continue;
         }
         let state = match (live_step.status, &live_step.cancel) {

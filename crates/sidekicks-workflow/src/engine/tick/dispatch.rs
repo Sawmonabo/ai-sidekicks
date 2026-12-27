@@ -118,7 +118,7 @@ impl ReadyStep {
     // A pending step can already have a receipt if the service stopped between executing
     // the tool and committing its admission. Keep admission reporting separate from recovery.
     fn recovering_tool(&self, scope: &RunScope) -> bool {
-        (self.is_taken_back || self.is_continuing) && scope.is_mcp_step(&self.step)
+        self.is_taken_back && scope.is_mcp_step(&self.step)
     }
 
     /// A failure before the step can launch, retaining any earlier admission.

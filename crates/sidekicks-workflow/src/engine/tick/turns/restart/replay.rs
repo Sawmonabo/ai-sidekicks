@@ -306,6 +306,8 @@ impl Replay<'_> {
                 let step = step_key!(canceled);
                 self.forget(&step);
                 let is_parked = self.run.live.ending.is_none()
+                    && canceled.cancellation_reason
+                        != Some(WorkflowPhaseCancellationReason::MergeFirstToArrive)
                     && (self.run.live.stop == Some(RunStop::Park) || !self.failing.is_empty());
                 let live = &mut self.run.live;
                 // A step the walk canceled itself never stayed in it.
@@ -546,19 +548,19 @@ impl Replay<'_> {
         self.run.waves.retain(|wave| !wave.members.is_empty());
     }
 
-    /// Keeps what the walk answered: each reused skip's outputs as its step's, and each loser of a
-    /// win the run followed, which a stopped run does not. A readied step stays in the walk until
-    /// the log settles it; the losers of a win and the steps the walk canceled follow as their own
-    /// cancels.
+    /// Keeps reused outputs and the losers of wins the run followed. A park can keep
+    /// interrupted tools live, so they can still lose to a timer before Resume.
     fn take(&mut self, walked: WalkTurn) {
         let WalkTurn { skipped, wins, .. } = walked;
-        if self.run.live.stop.is_none() {
-            for win in wins {
-                let losers = win.losers.iter().map(|loser| loser.execution_index.get());
-                self.run.merge_losers.extend(losers);
-            }
-        }
         let live = &mut self.run.live;
+        for win in wins {
+            let losers = win.losers.iter().filter(|step| {
+                live.stop.is_none() || (live.is_parked() && live.scope.is_mcp_step(step))
+            });
+            self.run
+                .merge_losers
+                .extend(losers.map(|loser| loser.execution_index.get()));
+        }
         for mut skip in skipped {
             if let WalkSkipReason::Reused(reused) = &mut skip.reason {
                 live.record_reused_step(&skip.step, &skip.sources, reused);

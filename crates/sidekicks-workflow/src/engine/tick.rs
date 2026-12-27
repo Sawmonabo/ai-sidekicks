@@ -200,10 +200,9 @@ pub(crate) struct ReadyStep {
     pub(crate) inputs: Vec<Vec<WorkflowItem>>,
     /// The input exactly as the pending row stored it, which `workflow.step.started` repeats.
     pub(crate) input_ref: WorkflowPayloadRef,
-    /// Whether the restart took the step back undispatched, so an agent step takes again the run
-    /// it made before the stop, where it made one, rather than making a second.
+    /// Whether dispatch must recover an earlier agent run or check each tool receipt.
     pub(crate) is_taken_back: bool,
-    /// A child workflow step already admitted and started before it was held or reloaded.
+    /// A child workflow or tool step already admitted before it was held or reloaded.
     pub(crate) is_continuing: bool,
 }
 

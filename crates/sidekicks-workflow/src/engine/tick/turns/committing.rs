@@ -87,7 +87,6 @@ impl EngineTick {
         let reports = held_first(&mut live.held.reports, reports);
         let resumes = held_first(&mut live.held.resumes, resumes);
         let cancels = held_first(&mut live.held.cancels, cancels);
-        let mut held_dispatches = std::mem::take(&mut live.held.dispatches);
         let asks = std::mem::take(&mut live.pausing);
         let mut turn = RunTurn {
             commit: RunTurnCommit::new(
@@ -147,6 +146,8 @@ impl EngineTick {
             self.apply_cancel(&mut live, &mut turn, intake).await;
             self.apply_follow_ups(&mut live, &mut turn).await;
         }
+        // Include interrupted tool drivers that reported after a Resume lifted the park.
+        let mut held_dispatches = std::mem::take(&mut live.held.dispatches);
         let check_chain = std::mem::take(&mut live.needs_chain_check);
         let ask_chain = if check_chain {
             self.check_chain(&mut live, &mut turn, &mut held_dispatches)

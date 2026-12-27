@@ -170,12 +170,16 @@ impl EngineTick {
                 next,
             });
         }
-        // A stopped run's own wave already holds every running step, so its wins are not
-        // followed.
-        if is_stopped {
-            return;
-        }
-        for win in wins {
+        for mut win in wins {
+            // A park already stopped the other siblings. A timer can still win against
+            // an interrupted tool that would otherwise be released on Resume.
+            if is_stopped {
+                win.losers
+                    .retain(|step| live.is_parked() && live.awaits_tool_recovery(step));
+                if win.losers.is_empty() {
+                    continue;
+                }
+            }
             let losers =
                 reports::sort_losers(&self.dispatch, live, turn, win.losers, &at, true).await;
             let mut branch_losers = Vec::with_capacity(losers.len());

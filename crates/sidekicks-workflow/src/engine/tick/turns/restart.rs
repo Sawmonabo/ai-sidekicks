@@ -264,12 +264,28 @@ impl EngineTick {
                 WorkflowStepStatus::Running if live_step.is_winding_down => {
                     canceling.push(live_step.step.clone());
                 }
+                WorkflowStepStatus::Running if live.scope.is_mcp_step(&live_step.step) => {
+                    // A held loser may have been admitted after the merge won, without
+                    // joining a running wave. It must never start again.
+                    let is_lost = merge_losers.contains(&index);
+                    if is_lost || live.ending.is_some() {
+                        live_step.is_merge_canceled = is_lost;
+                        live_step.is_winding_down = true;
+                        live.next_batch.push(canceled_report(
+                            live_step.step.clone(),
+                            WireInstant::now(),
+                            None,
+                        ));
+                    } else {
+                        live.taken_back.insert(index);
+                        live.held.dispatches.push(live_step.step.clone());
+                    }
+                }
                 WorkflowStepStatus::Running
-                    if live.scope.is_mcp_step(&live_step.step)
-                        || live.scope.nodes[&live_step.step.node_id].kind.0.as_str()
-                            == crate::kinds::execute::KIND =>
+                    if live.scope.nodes[&live_step.step.node_id].kind.0.as_str()
+                        == crate::kinds::execute::KIND =>
                 {
-                    // Reattach to a child or a tool call by this execution’s durable identity.
+                    // Reattach to a child by this execution’s durable identity.
                     live.held.dispatches.push(live_step.step.clone());
                 }
                 WorkflowStepStatus::Running => stopping.push(live_step.step.clone()),

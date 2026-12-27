@@ -105,8 +105,8 @@ pub(crate) struct LiveRun {
     pub(crate) withdrawn_cards: Vec<(WorkflowStepKey, UuidTextForm)>,
     /// What reached the run while it paused, taken by the turn its last pause point's end opens.
     pub(crate) held: HeldTurn,
-    /// The execution indexes of the steps the restart took back undispatched, whose dispatch takes
-    /// again the agent run each made before the stop.
+    /// Executions taken back on restart. Dispatch takes ownership of a stored agent run.
+    /// An MCP step keeps its identity until settlement, across all of its item receipts.
     pub(crate) taken_back: HashSet<u64>,
     /// The run's hold as under way, let go when the tick drops the run, so the leftover sweep
     /// of a session reloaded beside it leaves what its turns reserve alone.
@@ -184,7 +184,7 @@ pub(crate) struct LiveStep {
     pub(crate) cancel: Option<CancellationToken>,
     /// Whether it was asked to stop and is winding down, or the restart's sweep queued its cancel.
     pub(crate) is_winding_down: bool,
-    /// Whether a park of its run canceled it, so a Resume runs it again.
+    /// Whether a park canceled its driver. Resume keeps a recovered tool's receipt keys.
     pub(crate) is_park_canceled: bool,
     /// The agent run it waits on while its account is spent, kept for the account's resume and
     /// stopped when the step is canceled.
@@ -342,18 +342,58 @@ impl LiveRun {
         self.stop == Some(RunStop::Park) && self.ending.is_none()
     }
 
-    /// An interrupted tool without a driver must keep its original execution index.
-    /// Finishing its row would erase its saved answers and let Resume issue a new call.
+    /// A recovered tool keeps its original execution index until settlement. Finishing its
+    /// row on a sibling park would erase its saved answers and let Resume issue a new call.
     pub(super) fn awaits_tool_recovery(&self, step: &WorkflowStepKey) -> bool {
         let index = step.execution_index.get();
-        self.steps.get(&index).is_some_and(|attempt| {
-            attempt.cancel.is_none()
-                && !attempt.is_winding_down
-                && (attempt.status == WorkflowStepStatus::Running
-                    || (attempt.status == WorkflowStepStatus::Pending
-                        && self.taken_back.contains(&index)))
-                && self.scope.is_mcp_step(step)
-        })
+        self.taken_back.contains(&index)
+            && self.scope.is_mcp_step(step)
+            && self.steps.get(&index).is_some_and(|attempt| {
+                !attempt.is_winding_down
+                    && !attempt.is_merge_canceled
+                    && matches!(
+                        attempt.status,
+                        WorkflowStepStatus::Running | WorkflowStepStatus::Pending
+                    )
+            })
+    }
+
+    /// Stop a recovered tool's work on a sibling park. Its driver still owns the attempt
+    /// until it reports, even if a Resume arrives first. A queued result can still settle.
+    pub(super) fn park_recovering_tool(&mut self, step: &WorkflowStepKey) -> bool {
+        if !self.awaits_tool_recovery(step) {
+            return false;
+        }
+        let attempt = self
+            .steps
+            .get_mut(&step.execution_index.get())
+            .expect("a recovering tool is live");
+        if let Some(cancel) = &attempt.cancel
+            && !cancel.is_cancelled()
+        {
+            attempt.is_park_canceled = true;
+            cancel.cancel();
+        }
+        true
+    }
+
+    /// Return a driver canceled by the park to the held queue with its receipt keys intact.
+    /// Ending the run or losing a merge still settles the cancel.
+    pub(super) fn hold_interrupted_tool(&mut self, step: &WorkflowStepKey) -> bool {
+        if self.ending.is_some() || !self.awaits_tool_recovery(step) {
+            return false;
+        }
+        let attempt = self
+            .steps
+            .get_mut(&step.execution_index.get())
+            .expect("a recovering tool is live");
+        if !attempt.is_park_canceled {
+            return false;
+        }
+        attempt.is_park_canceled = false;
+        attempt.cancel = None;
+        self.held.dispatches.push(step.clone());
+        true
     }
 
     /// Numbers approvals in suspension order, even when a later report in the turn cancels the
@@ -390,6 +430,12 @@ impl LiveRun {
             .get_mut(&execution_index)
             .expect("a step the turn moved is live");
         live_step.status = status;
+        if matches!(
+            status,
+            WorkflowStepStatus::Failed | WorkflowStepStatus::Stopped
+        ) {
+            self.taken_back.remove(&execution_index);
+        }
         live_step.wait_cause = wait_cause;
         let cleared = leave_wait(live_step);
         self.clear_deadline(cleared);
@@ -518,7 +564,7 @@ impl LiveRun {
         dispatch: &StepDispatch,
         step: &WorkflowStepKey,
     ) {
-        if self.taken_back.remove(&step.execution_index.get()) {
+        if self.taken_back.remove(&step.execution_index.get()) && !self.scope.is_mcp_step(step) {
             dispatch.stop_stored_run(&self.record, step).await;
         }
     }
