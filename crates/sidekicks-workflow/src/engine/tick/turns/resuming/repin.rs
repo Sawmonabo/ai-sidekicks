@@ -15,10 +15,12 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLe
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 
 use super::RunResumeRefusal;
+use crate::definitions::errors::DefinitionRefusal;
+use crate::definitions::store::read_latest_version;
 use crate::definitions::stored_document::{StoredDocumentError, parse_stored_workflow_body};
 use crate::definitions::versions::history::{WorkflowVersions, WorkflowVersionsError};
 use crate::engine::partial_run::{PartialRunPlanError, plan_repin};
-use crate::engine::start::check_run_graph;
+use crate::engine::start::{check_run_graph, package_refusal};
 use crate::engine::tick::RunGraph;
 use crate::engine::tick::commit::RunLiveStep;
 use crate::engine::tick::live_runs::LiveRun;
@@ -28,8 +30,8 @@ use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
 
 /// The statements a re-pin prepares on the tick's read connection: the target version's read,
 /// which also reads each version that computed a kept step's data, the nodes whose outputs the run
-/// holds, and the run's steps of one node.
-pub(crate) const REPIN_STATEMENT_CAPACITY: usize = 3;
+/// holds, the run's steps of one node, the latest publication and the package locks.
+pub(crate) const REPIN_STATEMENT_CAPACITY: usize = 5;
 
 // The nodes of a run with a step that succeeded or was skipped, whose outputs the run holds.
 const HELD_NODES_SQL: &str = "SELECT DISTINCT node_id FROM workflow_steps
@@ -99,11 +101,16 @@ impl EngineTick {
         target: WorkflowVersionId,
     ) -> Result<RepinTarget, RunResumeRefusal> {
         let run_id = live.scope.run_id;
-        let (version, held_nodes) = self
+        let definition_id = live.scope.workflow_id;
+        let (version, latest, held_nodes) = self
             .pool
             .read(ReadLength::Short, move |connection| {
                 let version = WorkflowVersions::new(connection).read_version(target);
-                Ok::<_, RepinReadError>((version, read_held_nodes(connection, run_id)?))
+                Ok::<_, RepinReadError>((
+                    version,
+                    read_latest_version(connection, definition_id)?,
+                    read_held_nodes(connection, run_id)?,
+                ))
             })
             .await
             .map_err(RunResumeRefusal::Unread)?;
@@ -121,6 +128,20 @@ impl EngineTick {
             }
             Err(error) => return Err(RunResumeRefusal::Unread(error.into())),
         };
+        let Some(latest_version_number) = latest else {
+            let missing = WorkflowNotFound::Definition { definition_id };
+            return Err(RunResumeRefusal::Target(missing.into()));
+        };
+        if version.version_number != latest_version_number {
+            return Err(RunResumeRefusal::Target(
+                DefinitionRefusal::VersionStale {
+                    definition_id,
+                    expected_version_number: version.version_number,
+                    latest_version_number,
+                }
+                .into(),
+            ));
+        }
         let body = parse_stored_workflow_body(&version.definition_body)
             .map_err(|error| RunResumeRefusal::Unread(error.into()))?;
         if let Some(refusal) = repin_refusal(live.live_steps(), settled_in_turn, &held_nodes, &body)
@@ -134,6 +155,12 @@ impl EngineTick {
             live.scope.provider.is_some(),
         )
         .map_err(RunResumeRefusal::Target)?;
+        if let Some(refusal) = package_refusal(&self.pool, target, &body.nodes)
+            .await
+            .map_err(|error| RunResumeRefusal::Unread(error.into()))?
+        {
+            return Err(RunResumeRefusal::Target(refusal));
+        }
         let graph = Arc::new(graph);
         let planned = Arc::clone(&graph);
         let plan = self

@@ -29,6 +29,7 @@ use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 
 use super::{RunEnding, RunTurnCommit};
+use crate::definitions::versions::history::current_version_guard;
 use crate::engine::results::RunResults;
 use crate::engine::tick::run_status::{
     GoingRunStatus, RunStatusChange, going_run_status, person_wait_after, run_status_change,
@@ -201,6 +202,8 @@ impl RunTurnCommit {
             repinned_from = Some(self.keys.workflow_version_id);
             joined_version = Some(joined);
             self.keys.workflow_version_id = joined;
+            self.statements
+                .push(current_version_guard(self.keys.definition_id, joined));
             self.statements
                 .push(run_version_statement(self.run_id, joined));
             kept_steps = kept

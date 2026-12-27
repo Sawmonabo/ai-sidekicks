@@ -87,7 +87,7 @@ pub(crate) mod reload;
 mod retry;
 mod stored_payloads;
 
-pub(crate) use self::check::check_run_graph;
+pub(crate) use self::check::{check_run_graph, package_refusal};
 pub(crate) use self::errors::WorkflowRunStartError;
 pub(crate) use self::node_run::{StartedNodeRun, StartedReusedStep};
 #[cfg(test)]

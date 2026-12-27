@@ -730,7 +730,7 @@ methods! {
             result: WorkflowRunCancelResponse,
             refusals: [WorkflowRunNotFound, WorkflowRunNotCancelable],
         },
-        /// Resumes a parked run on its pinned version or the requested version.
+        /// Resumes a parked run on its pinned version or the explicitly selected current version.
         WorkflowRunResume = mutation "workflow.run.resume" {
             mutating: true,
             params: WorkflowRunResumeRequest,
@@ -738,6 +738,9 @@ methods! {
             refusals: [
                 WorkflowRunNotFound,
                 WorkflowVersionNotFound,
+                WorkflowDefinitionNotFound,
+                WorkflowVersionStale,
+                WorkflowCodePackagesNotLocked,
                 WorkflowRunResumeNotParked,
                 WorkflowRunResumeAwaitsAnswer,
                 WorkflowRunRepairAttemptInFlight,

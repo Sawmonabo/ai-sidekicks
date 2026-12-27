@@ -36,16 +36,16 @@ pub(crate) enum DefinitionRefusal {
         /// Each fault, at least one.
         issues: Vec<Issue>,
     },
-    /// The version the save was based on is no longer the latest (`workflow.version.stale`).
+    /// The requested version is no longer the latest (`workflow.version.stale`).
     #[error(
-        "Workflow {definition_id} is at version {}, not {}; nothing was saved.",
+        "Workflow {definition_id} is at version {}. You selected version {}.",
         .latest_version_number.get(),
         .expected_version_number.get()
     )]
     VersionStale {
         /// The workflow saved.
         definition_id: WorkflowDefinitionId,
-        /// The version the save was based on.
+        /// The version the caller selected.
         expected_version_number: SafeInt<1>,
         /// The workflow's latest version.
         latest_version_number: SafeInt<1>,

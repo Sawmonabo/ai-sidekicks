@@ -26,6 +26,7 @@ use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEvent
 
 use super::paused::QueuedFire;
 use super::{TriggerServices, webhook};
+use crate::definitions::versions::history::current_version_guard;
 use crate::engine::ports::PortError;
 
 const DEFINITION_SQL: &str = "
@@ -335,19 +336,7 @@ impl TriggerServices {
         id: WorkflowDefinitionId,
         version: WorkflowVersionId,
     ) -> Result<(), HandlerError> {
-        let mut statements = vec![WriteStatement {
-            sql: "SELECT 1 FROM workflow_definitions
-                WHERE id=@id AND deleted_at IS NULL AND @version=(
-                    SELECT id FROM workflow_versions WHERE definition_id=@id
-                    ORDER BY version_number DESC LIMIT 1
-                )"
-            .into(),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@id", id.text().as_str()),
-                text_binding("@version", version.text().as_str()),
-            ]),
-            expected_row_count: Some(1),
-        }];
+        let mut statements = vec![current_version_guard(id, version)];
         statements.extend(disarm_statements(id));
         statements.push(webhook::settle_waiting(
             id,

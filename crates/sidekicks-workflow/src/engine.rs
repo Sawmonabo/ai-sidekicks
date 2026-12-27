@@ -283,6 +283,7 @@ impl WorkflowEngine {
             Arc::clone(&ports.payloads),
         );
         let tick = EngineTick::new(EngineTickDependencies {
+            version_changes: Arc::clone(&definitions.version_changes),
             dispatch,
             event_log,
             pool,

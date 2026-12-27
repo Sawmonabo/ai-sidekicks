@@ -21,6 +21,7 @@ use sidekicks_contracts::workflow::definition::versions::{
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, closed_word, optional_text_column, safe_int_column, text_column,
 };
@@ -105,7 +106,8 @@ pub(crate) struct VersionRow {
     workflow_version_id: WorkflowVersionId,
     /// The workflow the version belongs to.
     pub(crate) definition_id: WorkflowDefinitionId,
-    version_number: SafeInt<1>,
+    /// The version number within this definition.
+    pub(crate) version_number: SafeInt<1>,
     content_hash: WorkflowContentHash,
     schema_version: String,
     /// The version's canonical body.
@@ -120,6 +122,26 @@ pub(crate) struct VersionRow {
 pub(crate) struct WorkflowVersions<'connection> {
     /// A read-only connection.
     reader: &'connection Connection,
+}
+
+/// Guards a decision that only applies to the latest version of a live definition.
+pub(crate) fn current_version_guard(
+    id: WorkflowDefinitionId,
+    version: WorkflowVersionId,
+) -> WriteStatement {
+    WriteStatement {
+        sql: "SELECT 1 FROM workflow_definitions
+                WHERE id=@id AND deleted_at IS NULL AND @version=(
+                    SELECT id FROM workflow_versions WHERE definition_id=@id
+                    ORDER BY version_number DESC LIMIT 1
+                )"
+        .into(),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", id.text().as_str()),
+            text_binding("@version", version.text().as_str()),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 impl<'connection> WorkflowVersions<'connection> {

@@ -105,6 +105,7 @@ impl DaemonLife {
         );
         let (inbox, received) = mpsc::channel(4);
         let tick = EngineTick::new(EngineTickDependencies {
+            version_changes: Arc::default(),
             dispatch,
             event_log: Arc::clone(&log.service),
             pool: Arc::new(DatabaseReadPool::new(

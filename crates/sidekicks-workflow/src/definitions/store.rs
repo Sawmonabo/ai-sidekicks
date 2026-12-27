@@ -31,6 +31,7 @@ use sidekicks_contracts::workflow::definition::methods::{
 };
 use sidekicks_contracts::workflow::definition::versions::WorkflowVersionSavedBy;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -241,6 +242,8 @@ pub(crate) struct WorkflowDefinitionStore {
     /// The store a deleted workflow's kept artifacts are deleted through.
     payloads: Arc<dyn StepPayloadArtifacts>,
     packages: Arc<CodePackages>,
+    /// Serializes publication and retirement of a version with a parked run joining it.
+    pub(crate) version_changes: Arc<KeyedLock<WorkflowDefinitionId>>,
     /// A committed definition change wakes the trigger scheduler.
     pub(crate) changes: watch::Sender<()>,
     /// Committed library and schedule changes, including settings that need no trigger reload.
@@ -283,6 +286,7 @@ impl WorkflowDefinitionStore {
             shell_line_bound,
             payloads,
             packages,
+            version_changes: Arc::default(),
             changes: watch::Sender::new(()),
             changes_for_clients: crate::subscription::WorkflowChanges::default(),
         }
@@ -585,8 +589,11 @@ impl WorkflowDefinitionStore {
         if author.is_user() && request.builder_save == Some(WorkflowBuilderSave::Draft) {
             statements.push(clear_workflow_draft_statement(Some(definition_id)));
         }
+        let publication = self.version_changes.acquire(definition_id).await;
         crate::agent_tools::admit(cancel.as_ref()).map_err(DefinitionRefusal::Expired)?;
-        let results = match self.writer.write(statements).await {
+        let result = self.writer.write(statements).await;
+        drop(publication);
+        let results = match result {
             Ok(results) => results,
             Err(WriteError::Refused {
                 statement_index: NAME_CHECK_INDEX,
@@ -834,8 +841,8 @@ fn saved_version_of(results: &[StatementResult]) -> SavedVersion {
     }
 }
 
-// The workflow's latest version number, or `None` for a workflow not in the library.
-fn read_latest_version(
+/// The workflow's latest version number, or `None` for a workflow not in the library.
+pub(crate) fn read_latest_version(
     connection: &Connection,
     definition_id: WorkflowDefinitionId,
 ) -> rusqlite::Result<Option<SafeInt<1>>> {

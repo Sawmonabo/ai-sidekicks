@@ -30,7 +30,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::authorizer::PolicyDecision;
 use sidekicks_policy::workflow_start::{WorkflowAction, WorkflowTarget};
-use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_workspace::project::records::read_project_root_on;
 use sidekicks_workspace::repo::errors::RepoRefusal;
@@ -237,16 +237,9 @@ impl WorkflowRunStarter {
             }))
             .into());
         }
-        if body.nodes.iter().any(|node| Program::of(node).is_some()) {
-            let locks = self
-                .pool
-                .read(ReadLength::Short, move |connection| {
-                    Ok::<_, WorkflowRunStartError>(
-                        WorkflowVersions::new(connection).locks(workflow_version_id)?,
-                    )
-                })
-                .await?;
-            locks.check(&body.nodes)?;
+        if let Some(refusal) = package_refusal(&self.pool, workflow_version_id, &body.nodes).await?
+        {
+            return Err(refusal.into());
         }
         let pins = hash_run_pins(pin_data_json.as_deref(), pins_mode, &graph)?;
         Ok(CheckedStart {
@@ -268,6 +261,23 @@ impl WorkflowRunStarter {
             provider,
         })
     }
+}
+
+/// A start and a repair must both refuse unresolved Code steps before running any node.
+pub(crate) async fn package_refusal(
+    pool: &DatabaseReadPool,
+    version: WorkflowVersionId,
+    nodes: &[WorkflowNode],
+) -> Result<Option<DomainError>, WorkflowVersionsError> {
+    if !nodes.iter().any(|node| Program::of(node).is_some()) {
+        return Ok(None);
+    }
+    let locks = pool
+        .read(ReadLength::Short, move |connection| {
+            Ok::<_, WorkflowVersionsError>(WorkflowVersions::new(connection).locks(version)?)
+        })
+        .await?;
+    Ok(locks.check(nodes).err())
 }
 
 /// The nodes of `body`, its trigger's among them, by id, and its run graph over `kinds`, for a run

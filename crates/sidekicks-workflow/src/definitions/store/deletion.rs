@@ -74,7 +74,10 @@ impl WorkflowDefinitionStore {
             },
         ]);
         statements.extend(retire_webhook(definition_id, None));
-        let results = match self.writer.write(statements).await {
+        let publication = self.version_changes.acquire(definition_id).await;
+        let result = self.writer.write(statements).await;
+        drop(publication);
+        let results = match result {
             Ok(results) => results,
             Err(WriteError::Refused { .. }) => {
                 return Err(WorkflowNotFound::Definition { definition_id }.into());

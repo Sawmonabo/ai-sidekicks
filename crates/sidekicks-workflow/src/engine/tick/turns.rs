@@ -10,13 +10,16 @@ use std::time::Duration;
 
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::workflow::definition::document::{WorkflowNode, WorkflowVersionId};
+use sidekicks_contracts::workflow::definition::document::{
+    WorkflowDefinitionId, WorkflowNode, WorkflowVersionId,
+};
 use sidekicks_contracts::workflow::definition::item::{WorkflowItem, WorkflowStepError};
 use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
 use sidekicks_contracts::workflow::run::status::WorkflowStepStatus;
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::scheduler::armed_instant::InstantJob as _;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -95,6 +98,8 @@ pub(crate) enum EngineTickInput {
 
 /// What an [`EngineTick`] drives runs through, reads, writes and is woken by.
 pub(crate) struct EngineTickDependencies {
+    /// A re-pin holds its selected definition current through the turn's write.
+    pub(crate) version_changes: Arc<KeyedLock<WorkflowDefinitionId>>,
     /// The one dispatch every run's steps go through.
     pub(crate) dispatch: StepDispatch,
     /// The event log each turn's write is appended to.
@@ -129,6 +134,7 @@ pub(crate) struct EngineTickDependencies {
 
 /// The engine's tick: the live runs and the one loop that drives them.
 pub(crate) struct EngineTick {
+    version_changes: Arc<KeyedLock<WorkflowDefinitionId>>,
     dispatch: StepDispatch,
     appender: SessionEventAppender,
     pool: Arc<DatabaseReadPool>,
@@ -238,6 +244,7 @@ impl EngineTick {
     /// The tick over `dependencies`, with no live run.
     pub(crate) fn new(dependencies: EngineTickDependencies) -> Self {
         let EngineTickDependencies {
+            version_changes,
             dispatch,
             event_log,
             pool,
@@ -255,6 +262,7 @@ impl EngineTick {
             release,
         } = dependencies;
         Self {
+            version_changes,
             dispatch,
             appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
             pool,

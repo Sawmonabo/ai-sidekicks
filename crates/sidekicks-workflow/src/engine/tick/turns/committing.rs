@@ -128,6 +128,16 @@ impl EngineTick {
             self.apply_report(&mut live, &mut turn, report).await;
             self.apply_follow_ups(&mut live, &mut turn).await;
         }
+        // A rejected turn drops its live run. Keep a concurrent save or delete from
+        // invalidating a re-pin between checking the target and committing this turn.
+        let publication = if resumes.iter().any(|resume| resume.version_repin.is_some()) {
+            let hold = self.version_changes.acquire(live.scope.workflow_id).await;
+            // A caller can have left after queuing its write but before it committed.
+            self.writer.flush().await;
+            Some(hold)
+        } else {
+            None
+        };
         for intake in resumes {
             self.apply_resume(&mut live, &mut turn, intake).await;
             self.capture_start(&mut live, &mut turn).await;
@@ -160,10 +170,11 @@ impl EngineTick {
             resume_replies,
             ..
         } = turn;
-        match commit
+        let result = commit
             .append(&self.appender, &self.pool, &live.record, live.live_steps())
-            .await
-        {
+            .await;
+        drop(publication);
+        match result {
             Ok(committed) => {
                 // The replaced kept values' artifacts go while the run's record can still take
                 // what was left behind.
