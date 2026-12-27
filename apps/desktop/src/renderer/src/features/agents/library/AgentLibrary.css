@@ -36,6 +36,8 @@
 }
 .meridian-agent-card {
   position: relative;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 10rem;
   display: grid;
   grid-template-rows: auto auto 1fr auto;
   min-inline-size: 0;

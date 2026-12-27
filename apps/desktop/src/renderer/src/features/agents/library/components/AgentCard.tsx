@@ -105,6 +105,18 @@ export function AgentCard(props: {
               }
               onKeyDown={(event) => {
                 if (
+                  props.selected !== undefined &&
+                  event.shiftKey &&
+                  !event.ctrlKey &&
+                  !event.metaKey &&
+                  !event.altKey &&
+                  (event.key === " " || event.key === "Enter")
+                ) {
+                  event.preventDefault();
+                  if (!event.repeat) props.onSelect(true);
+                  return;
+                }
+                if (
                   event.key === "Delete" &&
                   canDelete &&
                   !busy &&

@@ -18,7 +18,7 @@ import type { AgentDefinitionReading } from "#renderer/store/agents/hooks/useAge
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import { definitionChanged } from "../definitions/selection.js";
+import { definitionChanged, definitionSelection } from "../definitions/selection.js";
 import { DeleteQuestion } from "../components/DeleteQuestion.js";
 import { definitionPath, nativeProviderOf } from "../library/view.js";
 import { DefinitionFields } from "./components/DefinitionFields.js";
@@ -237,6 +237,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
           <button
             type="button"
             className="meridian-link-button"
+            disabled={busy || leaving || deleting}
             onClick={() => {
               setEdit(undefined);
               setFailure(undefined);
@@ -249,7 +250,11 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
       {(!unavailable || dirty) && (
         <div className="meridian-agent-editor" inert={leaving || deleting || busy}>
           <div className="meridian-agent-scroll" ref={scrollbar}>
-            <div className="meridian-agent-fields">
+            {/* A replacement starts with fresh field state, including the Markdown undo history. */}
+            <div
+              className="meridian-agent-fields"
+              key={saved && JSON.stringify(definitionSelection(saved))}
+            >
               {readOnly && (
                 <span>
                   Installed by a plugin · Update or remove it in{" "}

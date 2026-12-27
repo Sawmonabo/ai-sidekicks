@@ -97,26 +97,29 @@ export function AgentLibrary(props: {
   );
   const allSelected = live.length > 0 && selected.length === live.length;
   useLayoutEffect(() => {
-    if (selection !== undefined && selected.length !== selection.size) {
-      setSelection(new Set(selected));
-      if (anchor !== undefined && !selected.includes(anchor)) setAnchor(undefined);
-    }
-  }, [selection, selected, anchor]);
-  const active = live.find((entry) => entry.definitionId === focus) ?? live[0];
+    if (list === undefined || selection === undefined) return;
+    if (selected.length !== selection.size) setSelection(new Set(selected));
+    if (anchor !== undefined && !visible.has(anchor)) setAnchor(undefined);
+  }, [list, selection, selected, anchor, visible]);
+  const activeIndex = Math.max(
+    0,
+    live.findIndex((entry) => entry.definitionId === focus),
+  );
+  const active = live[activeIndex];
   const now = useRelativeTimesNow(
     clock,
     live.flatMap((entry) => list?.lastUsedAt?.[entry.definitionId] ?? []),
   );
   useLayoutEffect(() => {
     if (props.returnTo === undefined || list === undefined) return;
-    const target = Array.from(
-      grid.current?.querySelectorAll<HTMLButtonElement>("[data-open-agent]") ?? [],
-    ).find((button) => button.dataset["openAgent"] === props.returnTo);
-    if (target !== undefined) {
+    const index = live.findIndex((entry) => entry.definitionId === props.returnTo);
+    const target =
+      grid.current?.children[index]?.querySelector<HTMLButtonElement>("[data-open-agent]");
+    if (target) {
       target.focus();
       props.onFocused();
     }
-  }, [list, props.returnTo, props.onFocused]);
+  }, [list, live, props.returnTo, props.onFocused]);
   function leaveSelection(): void {
     setSelection(undefined);
     setAnchor(undefined);
@@ -133,18 +136,18 @@ export function AgentLibrary(props: {
       search.current?.select();
       return;
     }
-    const rows = Array.from(
-      grid.current?.querySelectorAll<HTMLButtonElement>("[data-open-agent]") ?? [],
-    );
-    const index = rows.findIndex((button) => button === event.target);
+    if (event.key !== "Home" && event.key !== "End" && !event.key.startsWith("Arrow")) return;
+    const rows = grid.current?.children;
+    if (!rows?.length) return;
+    const opener = (index: number) =>
+      rows[index]?.querySelector<HTMLButtonElement>("[data-open-agent]");
+    const fromSearch = event.target === search.current;
     if (
-      !rows.length ||
-      (index < 0 &&
-        (event.target !== search.current || (event.key !== "ArrowUp" && event.key !== "ArrowDown")))
+      fromSearch
+        ? event.key !== "ArrowUp" && event.key !== "ArrowDown"
+        : event.target !== opener(activeIndex)
     )
       return;
-    const top = rows[0]?.closest("li")?.offsetTop;
-    const step = rows.findIndex((row) => row.closest("li")?.offsetTop !== top);
     let next: number;
     switch (event.key) {
       case "Home":
@@ -154,24 +157,30 @@ export function AgentLibrary(props: {
         next = rows.length - 1;
         break;
       case "ArrowUp":
-        next = index < 0 ? rows.length - 1 : index - (step < 0 ? rows.length : step);
+      case "ArrowDown": {
+        const up = event.key === "ArrowUp";
+        if (fromSearch) {
+          next = up ? rows.length - 1 : 0;
+          break;
+        }
+        const top = rows[0]?.getBoundingClientRect().top;
+        let columns = 1;
+        while (columns < rows.length && rows[columns]?.getBoundingClientRect().top === top)
+          columns++;
+        next = activeIndex + (up ? -columns : columns);
         break;
-      case "ArrowDown":
-        next = index < 0 ? 0 : index + (step < 0 ? rows.length : step);
-        break;
+      }
       case "ArrowLeft":
-        if (index < 0) return;
-        next = index - 1;
+        next = activeIndex - 1;
         break;
       case "ArrowRight":
-        if (index < 0) return;
-        next = index + 1;
+        next = activeIndex + 1;
         break;
       default:
         return;
     }
     event.preventDefault();
-    rows[Math.min(rows.length - 1, Math.max(0, next))]?.focus();
+    opener(Math.min(rows.length - 1, Math.max(0, next)))?.focus();
   });
 
   async function transfer(ids?: readonly AgentDefinitionId[]): Promise<void> {
@@ -263,7 +272,7 @@ export function AgentLibrary(props: {
           if (selection === undefined) return;
           const next = toggleSelection(live, definitionId, selection, range ? anchor : undefined);
           setSelection(next);
-          setAnchor(next.has(definitionId) ? definitionId : [...next].at(-1));
+          setAnchor(definitionId);
         }}
       />
     );
@@ -405,7 +414,7 @@ export function AgentLibrary(props: {
           </>
         )}
       </CatalogList>
-      {selection !== undefined && (
+      {list !== undefined && selection !== undefined && (
         <footer className="meridian-agent-export">
           <span>{formatCount(selected.length)} selected</span>
           <button

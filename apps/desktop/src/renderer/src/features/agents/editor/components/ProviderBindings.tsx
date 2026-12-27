@@ -190,17 +190,39 @@ export function BindingAxes({
     providerAccountId !== null && reading.accounts !== undefined && account === undefined;
   const missing =
     !inherited && report?.models !== undefined && modelId !== "" && current === undefined;
+  const unsupportedEffort =
+    current !== undefined && effort !== null && !levels.includes(effort) ? (
+      <span className="meridian-agent-warning">
+        Stored effort · {effortWord(effort)}.{" "}
+        {levels.length === 0
+          ? "This model lists no effort levels"
+          : `Available · ${levels.map(effortWord).join(", ")}.`}{" "}
+        {change !== undefined && (
+          <button
+            type="button"
+            className="meridian-link-button"
+            onClick={() => change({ ...binding, effort: null })}
+          >
+            Use default
+          </button>
+        )}
+      </span>
+    ) : null;
   const fallbackAccount =
     providerAccountId === null
       ? "Default"
-      : (account?.label ?? (unknownAccount ? "Removed account" : "Loading…"));
+      : (account?.label ??
+        (unknownAccount ? "Removed account" : reading.accountError ? "Unavailable" : "Loading…"));
   if (change === undefined)
     return (
       <>
         <span>
           Model · {inherited ? "Default" : current === undefined ? modelId : modelLabel(current)}
         </span>
-        <span>Effort · {effort === null ? "Default" : effortWord(effort)}</span>
+        {unsupportedEffort ??
+          ((levels.length > 0 || effort !== null) && (
+            <span>Effort · {effort === null ? "Default" : effortWord(effort)}</span>
+          ))}
         <span>Account · {fallbackAccount}</span>
       </>
     );
@@ -281,21 +303,7 @@ export function BindingAxes({
           onValueChange={(next) => change({ ...binding, effort: next || null })}
         />
       )}
-      {current !== undefined && effort !== null && !levels.includes(effort) && (
-        <span className="meridian-agent-warning">
-          Stored effort · {effortWord(effort)}.{" "}
-          {levels.length === 0
-            ? "This model lists no effort levels"
-            : `Available · ${levels.map(effortWord).join(", ")}.`}{" "}
-          <button
-            type="button"
-            className="meridian-link-button"
-            onClick={() => change({ ...binding, effort: null })}
-          >
-            Use default
-          </button>
-        </span>
-      )}
+      {unsupportedEffort}
     </>
   );
 }
