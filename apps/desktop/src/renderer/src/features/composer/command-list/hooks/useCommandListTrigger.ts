@@ -1,4 +1,6 @@
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useBrowserBack } from "#renderer/hooks/useBrowserBack.js";
+import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { ComposerControlsContext } from "#renderer/hooks/useComposerControls.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
 import { mentionAtCaret } from "#renderer/store/session/mentions.js";
@@ -58,6 +60,10 @@ export function useCommandListTrigger(
     dismissAnswer?.();
   }, [read, draftStore, draftKey, start, dismissAnswer]);
   const isOpen = mention !== undefined || prefix !== undefined || dismissAnswer !== undefined;
+  useBrowserBack(
+    "list",
+    isOpen ? () => (isVisibleKeyTarget(region.current) ? dismiss : undefined) : undefined,
+  );
   useLayoutEffect(
     () => (isOpen ? controls?.onCardOpen(dismiss) : undefined),
     [controls, dismiss, isOpen],

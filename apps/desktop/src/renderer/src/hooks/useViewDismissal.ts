@@ -24,7 +24,9 @@ export class ViewDismissals {
     };
   }
 
-  public first(event: KeyboardEvent): { step: Step; dismiss: () => void } | undefined {
+  public first(
+    event: Pick<KeyboardEvent, "target">,
+  ): { step: Step; dismiss: () => void } | undefined {
     const newest = [...this.#entries].reverse();
     for (const step of ORDER) {
       for (const entry of newest) {
@@ -39,7 +41,7 @@ export class ViewDismissals {
 
 type Step = (typeof ORDER)[number];
 
-type ReadDismissal = (event: KeyboardEvent) => (() => void) | undefined;
+type ReadDismissal = (event: Pick<KeyboardEvent, "target">) => (() => void) | undefined;
 
 interface Dismissal {
   readonly step: Step;

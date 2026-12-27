@@ -6,7 +6,8 @@ import type {
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { isPlainEscape } from "#renderer/lib/editable-target.js";
+import { useBrowserBack } from "#renderer/hooks/useBrowserBack.js";
+import { isPlainEscape, isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import "./BasePicker.css";
 
 const BRANCH_ROWS = 8;
@@ -71,6 +72,12 @@ export function BasePicker({
     setFilter(undefined);
     trigger.current?.focus();
   }
+  useBrowserBack(
+    "list",
+    filter === undefined
+      ? undefined
+      : () => (isVisibleKeyTarget(trigger.current) ? close : undefined),
+  );
   return (
     <div
       onKeyDown={(event) => {

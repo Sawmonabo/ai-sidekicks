@@ -160,7 +160,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
   const route = useWindowStore(frameStore, (state) => state.route);
   const lastOpenedSessionId = useWindowStore(frameStore, (state) => state.lastOpenedSessionId);
 
-  useHashRouteBinding(frameStore, hash, ownerWindow);
+  useHashRouteBinding(frameStore, hash, ownerWindow, bridge.source === "web");
 
   useGoneSessionReturn(frameStore, appStores.sessionStoreRegistry);
 

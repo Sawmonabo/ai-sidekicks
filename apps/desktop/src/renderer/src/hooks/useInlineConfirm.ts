@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
-import { INLINE_CONFIRM_ATTRIBUTE, isPlainEscape } from "#renderer/lib/editable-target.js";
+import { useBrowserBack } from "./useBrowserBack.js";
+import {
+  INLINE_CONFIRM_ATTRIBUTE,
+  isPlainEscape,
+  isVisibleKeyTarget,
+} from "#renderer/lib/editable-target.js";
 
 /** What an inline confirm's group element takes: its ref and its key handler. */
 export interface InlineConfirmBinding {
@@ -21,6 +26,7 @@ export function useInlineConfirm(
   focusOn: InlineConfirmFocus = "first-button",
 ): InlineConfirmBinding {
   const ref = useRef<HTMLDivElement>(null);
+  useBrowserBack("list", () => (isVisibleKeyTarget(ref.current) ? onCancel : undefined));
   useLayoutEffect(() => {
     const group = ref.current;
     group?.setAttribute(INLINE_CONFIRM_ATTRIBUTE, "");

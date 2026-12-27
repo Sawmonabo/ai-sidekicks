@@ -42,6 +42,7 @@ import { useReorderDrag, type ReorderDragSettings } from "#renderer/hooks/useReo
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { type PaneRegistry } from "#renderer/registries/panes/registry.js";
+import { useBrowserBack } from "#renderer/hooks/useBrowserBack.js";
 import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import {
@@ -433,6 +434,19 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     [inspector],
   );
 
+  useBrowserBack(
+    "pane",
+    !isFrameFolded && isCommandTarget && state.panes.length > 0
+      ? () => {
+          const id = focusedPaneId ?? state.panes.at(-1)?.paneId;
+          if (!id) return undefined;
+          return () => {
+            layout.focus(id);
+            acts.closeFocusedPane();
+          };
+        }
+      : undefined,
+  );
   const leaveFullWidth = useViewDismissal("fullWidth", (event) => {
     if (fullWidth === undefined) return undefined;
     // Ordinary pane fields keep Escape. Preview yields it after discarding typed text, and a

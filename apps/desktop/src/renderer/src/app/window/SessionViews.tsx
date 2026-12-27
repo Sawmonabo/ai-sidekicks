@@ -18,6 +18,7 @@ import { revealInRow } from "#renderer/lib/scroll/chokepoint.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type ScreenContext } from "#renderer/registries/screens/context.js";
+import { useBrowserBack } from "#renderer/hooks/useBrowserBack.js";
 import { ViewDismissalsContext } from "#renderer/hooks/useViewDismissal.js";
 import { useSessionDismissals } from "#renderer/registries/keybindings/hooks/useSessionDismissals.js";
 import { useActiveSessionStore } from "#renderer/store/session/hooks/useActiveSessionStore.js";
@@ -166,6 +167,12 @@ function View({
   const node = useRef<HTMLDivElement>(null);
   const preview = useRef<ViewSplit | undefined>(undefined);
   const dismissals = useSessionDismissals(node);
+  useBrowserBack(
+    "view",
+    isFocused && actions.isCommandTarget
+      ? () => dismissals.view.dismissals.first({ target: null })?.dismiss
+      : undefined,
+  );
   const attach = useCallback(
     (element: HTMLDivElement | null) => {
       node.current = element;

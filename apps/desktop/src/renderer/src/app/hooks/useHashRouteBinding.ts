@@ -16,11 +16,13 @@
 // Back keeps the entry it would have returned to. A yes then steps back over that entry to the
 // address the change named, so the window's history holds no copy of it and the next Back moves.
 
-import { useEffect, useRef } from "react";
+import { useContext, useEffect, useRef } from "react";
 
 import { formatRoute } from "#renderer/routing/routes.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { type WindowStore } from "#renderer/store/window/store.js";
+import { BrowserBackContext } from "#renderer/hooks/useBrowserBack.js";
+import { bindBrowserBack, replaceBrowserAddress } from "../browser-back.js";
 
 /**
  * Bind `ownerWindow`'s location hash to its route, in both directions.
@@ -32,6 +34,7 @@ export function useHashRouteBinding(
   frameStore: WindowStore,
   hash: string,
   ownerWindow: Window,
+  web = false,
 ): void {
   // The hash this binding wrote and has not yet heard back; a ref, since nothing renders from it.
   const unheardWrite = useRef<string | undefined>(undefined);
@@ -40,6 +43,11 @@ export function useHashRouteBinding(
   const restoredEntry = useRef<string | undefined>(undefined);
 
   const route = useWindowStore(frameStore, (state) => state.route);
+  const back = useContext(BrowserBackContext);
+  useEffect(
+    () => (web && back ? bindBrowserBack(ownerWindow, frameStore, back) : undefined),
+    [web, ownerWindow, frameStore, back],
+  );
 
   useEffect(() => {
     const echo = unheardWrite.current;
@@ -59,8 +67,9 @@ export function useHashRouteBinding(
     }
     putBack.hash = formatRoute(shown);
     unheardWrite.current = putBack.hash;
-    ownerWindow.location.hash = putBack.hash;
-  }, [frameStore, hash, ownerWindow]);
+    if (web) replaceBrowserAddress(ownerWindow, putBack.hash);
+    else ownerWindow.location.hash = putBack.hash;
+  }, [frameStore, hash, ownerWindow, web]);
 
   // Route → hash. A `not-found` route is left unpublished: formatting it back would destroy
   // the text the person typed before they could fix it.
@@ -77,7 +86,9 @@ export function useHashRouteBinding(
       return;
     }
     unheardWrite.current = desired;
-    if (
+    if (web) {
+      replaceBrowserAddress(ownerWindow, desired);
+    } else if (
       (restored !== undefined && ownerWindow.location.hash === restored) ||
       routeHistoryWrite === "back"
     ) {
@@ -91,5 +102,5 @@ export function useHashRouteBinding(
     } else {
       ownerWindow.location.hash = desired;
     }
-  }, [frameStore, route, ownerWindow]);
+  }, [frameStore, route, ownerWindow, web]);
 }

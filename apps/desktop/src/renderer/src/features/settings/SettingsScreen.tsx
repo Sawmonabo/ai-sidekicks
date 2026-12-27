@@ -27,6 +27,8 @@ import type { SettingsSearchHit } from "./search.js";
 import { SETTINGS_PAGE_IDS, type SettingsPageId } from "#renderer/routing/settings-page-ids.js";
 import { useCommitEditedFieldOnLeave } from "./hooks/useCommitEditedFieldOnLeave.js";
 import { useFocusShownPane } from "./hooks/useFocusShownPane.js";
+import { useBrowserBack } from "#renderer/hooks/useBrowserBack.js";
+import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useLastSettingsPageId } from "./hooks/useLastSettingsPageId.js";
 import { SettingsRouteContext } from "./hooks/useSettingsControlLanding.js";
@@ -99,6 +101,12 @@ export function SettingsScreen(props: SettingsScreenProps): React.JSX.Element {
 
   const pageScrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
   const search = useSettingsSearch(pages, context, openSearchHit);
+  useBrowserBack(
+    "list",
+    search.isSearching
+      ? () => (isVisibleKeyTarget(listPane) ? () => search.setQuery("") : undefined)
+      : undefined,
+  );
   const { arrangement, shownPane, pageRoute, isPageOpen } = useSettingsPaneArrangement({
     screen,
     pagePane,
