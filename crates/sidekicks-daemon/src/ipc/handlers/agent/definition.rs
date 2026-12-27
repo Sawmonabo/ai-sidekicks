@@ -1,6 +1,7 @@
 //! Saved agents across windows. A subscriber takes the initial whole list and each subsequent
 //! revision, folding the two optional usage readings at delivery time.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -13,13 +14,16 @@ use sidekicks_contracts::agent::methods::{
 use sidekicks_contracts::session::controls::methods::{
     SessionAcknowledgment, SessionDefinitionReload,
 };
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_session::directory::lookups::session_exists;
-use sidekicks_session::run::ids::last_definition_uses;
+use sidekicks_session::run::ids::{has_saved_agent, last_definition_uses};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_workflow::definitions::usage::agent_usage;
+use tokio::sync::watch;
 
 mod pages;
 
@@ -31,6 +35,10 @@ pub(crate) struct DefinitionMethods {
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// The node kinds in the active engine.
     pub(crate) kinds: Vec<WorkflowNodeKindSpec>,
+    /// Workflow edits can change a card's reference count without touching the agent.
+    pub(crate) workflow_changes: watch::Receiver<()>,
+    /// A queued session or workflow run can change the order of the library.
+    pub(crate) followers: Arc<SessionEventFollowers>,
 }
 
 /// Serves the saved-agent library and the session's explicit reload.
@@ -107,6 +115,21 @@ pub(crate) fn register_definitions(
 }
 
 impl DefinitionMethods {
+    async fn uses_definitions(&self, sessions: HashSet<SessionId>) -> bool {
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(has_saved_agent(
+                    reader, sessions,
+                )?)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                // Let the full read decide which optional facts it can supply.
+                tracing::warn!(%error, "Could not check for saved agents in the changed sessions");
+                true
+            })
+    }
+
     async fn list(
         self: &Arc<Self>,
         entries: Arc<Vec<AgentDefinitionListEntry>>,
@@ -126,7 +149,7 @@ impl DefinitionMethods {
                     }
                 };
                 let last = match last_definition_uses(&transaction) {
-                    Ok(usage) => Some(usage),
+                    Ok(usage) => Some(usage.into_iter().collect()),
                     Err(error) => {
                         tracing::warn!(
                             error = &error as &(dyn std::error::Error + 'static),

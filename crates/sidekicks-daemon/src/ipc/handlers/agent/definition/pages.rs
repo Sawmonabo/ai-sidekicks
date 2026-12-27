@@ -18,6 +18,7 @@ use sidekicks_contracts::agent::definition::requests::{
 };
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentDefinitionListEntry};
 use sidekicks_contracts::agent::methods::{AgentDefinitionPage, AgentDefinitionSubscribe};
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::wire::attachment::Bytes;
@@ -29,6 +30,8 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::events::session::followers::FollowerAttachment;
+use sidekicks_store::events::session::pending::PendingSessions;
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -36,6 +39,7 @@ use super::DefinitionMethods;
 
 type Key = (TransportId, SubscriptionId);
 type Entries = Arc<Vec<AgentDefinitionListEntry>>;
+type LastUses = Arc<[(AgentDefinitionId, WireInstant)]>;
 
 /// Live subscriptions on their original authenticated connections.
 #[derive(Default)]
@@ -60,8 +64,85 @@ struct Subscription {
     subscriptions: Arc<Subscriptions>,
     delivery: Arc<Delivery>,
     methods: Arc<DefinitionMethods>,
-    entries: Option<watch::Receiver<Entries>>,
+    changes: Option<Changes>,
     sequence: SafeInt<0>,
+}
+
+// Only a live watch listens for usage changes. Keep each input attached while
+// the recipient is draining a page, then read all facts in the next snapshot.
+struct Changes {
+    entries: watch::Receiver<Entries>,
+    workflows: watch::Receiver<()>,
+    pending: Arc<PendingSessions>,
+    _attachment: FollowerAttachment,
+    last: Option<LastUses>,
+}
+
+impl Changes {
+    fn follow(methods: &DefinitionMethods) -> Self {
+        let mut entries = methods.registry.subscribe();
+        entries.mark_changed();
+        let mut workflows = methods.workflow_changes.clone();
+        workflows.mark_unchanged();
+        let pending = Arc::new(PendingSessions::default());
+        let starts = Arc::clone(&pending);
+        let attachment = methods.followers.follow_all(move |event| {
+            if event.envelope.event_type() == SessionEventType::AgentRunQueued
+                && !event.envelope.payload().contains_key("providerChild")
+            {
+                starts.add(event.envelope.session_id());
+            }
+            Ok(())
+        });
+        Self {
+            entries,
+            workflows,
+            pending,
+            _attachment: attachment,
+            last: None,
+        }
+    }
+
+    async fn next(
+        &mut self,
+        methods: &Arc<DefinitionMethods>,
+        gate: &dyn SendGate,
+    ) -> Result<Option<Snapshot>, HandlerError> {
+        loop {
+            let changed = tokio::select! {
+                biased;
+                result = self.entries.changed() => {
+                    if result.is_err() { return Ok(None); }
+                    None
+                }
+                Ok(()) = self.workflows.changed() => None,
+                sessions = self.pending.take() => Some(sessions),
+            };
+            if gate.ready().await.is_err() {
+                return Ok(None);
+            }
+            let only_runs = changed.is_some();
+            if let Some(sessions) = changed
+                && !methods.uses_definitions(sessions).await
+            {
+                continue;
+            }
+            // Leave any newer registry edit pending when only a run woke the watch.
+            let entries = if only_runs {
+                self.entries.borrow().clone()
+            } else {
+                self.workflows.mark_unchanged();
+                self.entries.borrow_and_update().clone()
+            };
+            let snapshot = methods.list(entries).await?;
+            // A general lead may share a session with a saved helper.
+            if only_runs && snapshot.last == self.last {
+                continue;
+            }
+            self.last.clone_from(&snapshot.last);
+            return Ok(Some(snapshot));
+        }
+    }
 }
 
 /// The service's result, kept in its original order without encoding the whole library.
@@ -72,7 +153,7 @@ pub(super) struct Snapshot {
     /// Workflow counts when their store could be read.
     pub(super) usage: Option<BTreeMap<AgentDefinitionId, SafeInt<0>>>,
     /// Use times when the run history could be read.
-    pub(super) last: Option<BTreeMap<AgentDefinitionId, WireInstant>>,
+    pub(super) last: Option<LastUses>,
     /// Files omitted by this import, in order.
     pub(super) skipped: std::vec::IntoIter<SkippedImportFile>,
 }
@@ -98,11 +179,9 @@ impl Subscriptions {
         builder.register_subscription::<AgentDefinitionSubscribe, _>(
             move |request, context, subscription_id| {
                 let key = (context.transport_id, subscription_id);
-                let (entries, state) = match request {
+                let (changes, state) = match request {
                     AgentDefinitionSubscribeRequest::Watch {} => {
-                        let mut entries = methods.registry.subscribe();
-                        entries.mark_changed();
-                        (Some(entries), State::Spent)
+                        (Some(Changes::follow(&methods)), State::Spent)
                     }
                     AgentDefinitionSubscribeRequest::Delivery {} => (None, State::Available),
                 };
@@ -118,7 +197,7 @@ impl Subscriptions {
                         subscriptions: Arc::clone(&opens),
                         delivery,
                         methods: Arc::clone(&methods),
-                        entries,
+                        changes,
                         sequence: SafeInt::ZERO,
                     });
                 async move { Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed)) }
@@ -167,17 +246,15 @@ impl Feed for Subscription {
         gate: &'a dyn SendGate,
     ) -> BoxFuture<'a, Result<Option<Self::Emission>, HandlerError>> {
         async move {
-            let Some(entries) = &mut self.entries else {
+            let Some(changes) = &mut self.changes else {
                 return std::future::pending().await;
             };
             if self.sequence != SafeInt::ZERO {
                 self.delivery.drained.notified().await;
             }
-            if entries.changed().await.is_err() || gate.ready().await.is_err() {
+            let Some(snapshot) = changes.next(&self.methods, gate).await? else {
                 return Ok(None);
-            }
-            let selected = entries.borrow_and_update().clone();
-            let snapshot = self.methods.list(selected).await?;
+            };
             let sequence = self.sequence;
             self.sequence = SafeInt::new(sequence.get() + 1).ok_or_else(unavailable)?;
             Ok(Some(self.delivery.pin(snapshot, sequence)))
@@ -205,7 +282,7 @@ impl Delivery {
         let item_count = snapshot.entries.len()
             + snapshot.skipped.len()
             + snapshot.usage.as_ref().map_or(0, BTreeMap::len)
-            + snapshot.last.as_ref().map_or(0, BTreeMap::len);
+            + snapshot.last.as_ref().map_or(0, |last| last.len());
         let receipt = AgentDefinitionReceipt {
             subscription_id: self.id,
             sequence,
@@ -304,11 +381,15 @@ impl Cursor {
                 count,
             });
         }
-        snapshot
+        let (definition_id, at) = snapshot
             .last
-            .as_mut()?
-            .pop_first()
-            .map(|(definition_id, at)| AgentDefinitionItem::LastUsedAt { definition_id, at })
+            .as_ref()?
+            .get(self.entry - snapshot.entries.len())?;
+        self.entry += 1;
+        Some(AgentDefinitionItem::LastUsedAt {
+            definition_id: *definition_id,
+            at: at.clone(),
+        })
     }
 
     fn next_page(&mut self) -> Result<AgentDefinitionPageResponse, HandlerError> {

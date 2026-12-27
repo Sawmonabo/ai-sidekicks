@@ -482,19 +482,8 @@ pub(crate) async fn register_method_inputs(
         work_stop.clone(),
     )
     .await?;
-    let definitions = crate::ipc::handlers::agent::definition::DefinitionMethods {
-        registry: sidekicks_agent::definition::registry::DefinitionRegistry::start(
-            Arc::clone(&skills),
-            Arc::clone(&reads),
-            Arc::clone(&database.writer),
-            data_folder.to_path_buf(),
-            work_stop,
-        )
-        .await
-        .map_err(MethodInputsError::Definitions)?,
-        reads: Arc::clone(&reads),
-        kinds: workflows.engine.kinds().kinds,
-    };
+    let definitions =
+        skills::definitions(&skills, database, &workflows.engine, data_folder, work_stop).await?;
     mcp_sign_ins.service.start_signed_in_seed();
     let shells = Arc::new(
         build_shell_table(ShellTableStart {

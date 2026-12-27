@@ -81,6 +81,23 @@ pub(crate) fn read_agent_run_ids(
         .collect()
 }
 
+/// A queued run can change the library only in a session with a saved agent.
+/// Seek the changed sessions before reading the history of all saved agents.
+pub fn has_saved_agent(
+    reader: &Connection,
+    sessions: impl IntoIterator<Item = SessionId>,
+) -> rusqlite::Result<bool> {
+    let mut query = reader.prepare(
+        "SELECT 1 FROM agents WHERE session_id = ?1 AND resolved_from_definition_id IS NOT NULL",
+    )?;
+    for session in sessions {
+        if query.exists([session.text().as_str()])? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Last queued run of each saved agent, including repeated lead runs and workflow steps.
 /// A provider child names its parent's agent for routing and never counts as another use.
 /// Seek each session's queue events once, only in sessions with a saved agent.

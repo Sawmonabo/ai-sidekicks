@@ -6,6 +6,7 @@ use std::sync::Arc;
 use sidekicks_agent::skill::pack::register_skill_packs;
 use sidekicks_agent::skill::{SkillLibrary, SkillLibraryStart};
 use sidekicks_store::data_folder::data_folder;
+use sidekicks_workflow::engine::WorkflowEngine;
 use sidekicks_workspace::project::records::ProjectRecords;
 use tokio_util::sync::CancellationToken;
 
@@ -14,6 +15,7 @@ use crate::daemon::process::database::DatabaseFile;
 use crate::daemon::process::provider_accounts::ProviderAccountPlane;
 use crate::daemon::process::providers::Providers;
 use crate::daemon::process::repo_services::RepoServices;
+use crate::ipc::handlers::agent::definition::DefinitionMethods;
 
 /// Opens the records and joins the shared project watch before registering the provider port.
 #[expect(
@@ -62,4 +64,29 @@ pub(super) async fn start(
         stop,
     );
     Ok(skills)
+}
+
+/// Open saved agents on the same home and project watch, with both sources of usage changes.
+pub(super) async fn definitions(
+    skills: &Arc<SkillLibrary>,
+    database: &DatabaseFile,
+    workflows: &WorkflowEngine,
+    data_folder: &Path,
+    work_stop: CancellationToken,
+) -> Result<DefinitionMethods, MethodInputsError> {
+    Ok(DefinitionMethods {
+        registry: sidekicks_agent::definition::registry::DefinitionRegistry::start(
+            Arc::clone(skills),
+            Arc::clone(&database.pool),
+            Arc::clone(&database.writer),
+            data_folder.to_path_buf(),
+            work_stop,
+        )
+        .await
+        .map_err(MethodInputsError::Definitions)?,
+        reads: Arc::clone(&database.pool),
+        kinds: workflows.kinds().kinds,
+        workflow_changes: workflows.watch_definition_changes(),
+        followers: Arc::clone(&database.followers),
+    })
 }
