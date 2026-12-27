@@ -1,19 +1,23 @@
 //! A caller can abandon a guest write before the guest finishes. Keep its
-//! owner protected until the final reply or that exact server's retirement.
+//! owner protected until the guest confirms completion or that exact server retires.
 
 use std::future::poll_fn;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::place::WslPlace;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{Channel, GuestWrites, LaunchPolicy, connect, host, live_channel, lock, stopping};
+use super::{
+    Channel, GuestWrites, LaunchPolicy, StreamKind, connect, host, live_channel, lock, stopping,
+};
 use crate::Spawner;
+use crate::wsl::stream::AwaitPublisher;
 use crate::wsl::{CALL_DEADLINE, Operation, WslSender, WslStream};
 
 /// A relocation needs the existing server and exclusive access to its owner.
@@ -21,8 +25,11 @@ use crate::wsl::{CALL_DEADLINE, Operation, WslSender, WslStream};
 pub enum WritePolicy {
     /// A foreground action may start the distribution.
     AllowBoot,
+    /// Verify publisher support and the single-frame inputs before admission.
+    Prepare,
     /// A foreground publisher holds its checkout until this exact operation
-    /// finishes or its server retires. Each admission check has its own bound.
+    /// finishes or its server retires. The guest reads the proposal with
+    /// [WslStream::read_publication]. Each admission check has its own bound.
     Publish,
     /// Maintenance uses only the current live channel.
     RunningOnly,
@@ -180,8 +187,8 @@ impl Receipt {
 
 impl Drop for Receipt {
     fn drop(&mut self) {
-        // Only an unsent or acknowledged request can release the owner.
-        // A lost reply leaves a count that only server retirement can clear.
+        // Only an unsent or settled request can release the owner. Without
+        // a final reply or publisher confirmation, wait for server retirement.
         let Ok(host) = host(&self.spawner) else {
             return;
         };
@@ -206,7 +213,7 @@ impl Drop for Receipt {
 }
 
 /// Sends a write under an admitted data-relative owner. The guest reads the optional
-/// payload as a second frame and sends its one reply after the final file call.
+/// payload and sends its one reply after the final file call.
 /// A lost caller or a deadline cannot release deletion while that reply is missing.
 pub async fn write_request<T: DeserializeOwned + Send + 'static>(
     spawner: &Spawner,
@@ -351,19 +358,27 @@ where
     T: Send + 'static,
     Read: Future<Output = (bool, io::Result<T>)> + Send + 'static,
 {
-    let observing = matches!(policy, WritePolicy::Relocate | WritePolicy::RunningOnly);
-    let channel = if observing {
+    let kind = match policy {
+        WritePolicy::Prepare | WritePolicy::Publish => StreamKind::Publisher,
+        WritePolicy::AllowBoot => StreamKind::Foreground,
+        WritePolicy::Relocate | WritePolicy::RunningOnly => StreamKind::Observer,
+    };
+    let channel = if kind == StreamKind::Observer {
         live_channel(spawner, place).ok_or(io::ErrorKind::NotConnected)?
     } else {
         connect(spawner, place, LaunchPolicy::AllowBoot, None).await?
     };
     let mut receipt = Receipt::reserve(spawner, &channel, owner, policy == WritePolicy::Relocate)?;
     let deadline = Instant::now() + CALL_DEADLINE;
-    let mut stream = channel.open(operation, observing).await?;
+    let mut stream = channel.open(operation, kind).await?;
     if let Some((control, body)) = payload {
         channel
             .checked(deadline, async {
-                stream.reply(control).await?;
+                if policy == WritePolicy::Publish {
+                    stream.send_publication(control).await?;
+                } else {
+                    stream.reply(control).await?;
+                }
                 if let Some(bytes) = body {
                     stream.reply_bytes(bytes).await?;
                 }
@@ -374,55 +389,87 @@ where
     // The final frame was handed straight to h2. Continue reading that same
     // stream past any caller deadline, including through a long pack or fold.
     receipt.sent = true;
+    let publisher = (kind == StreamKind::Publisher).then(|| (Arc::clone(&channel), stream.id()));
+    let disconnected = channel.disconnect_token();
     let mut reply = tokio::spawn(async move {
         let (received, result) = tokio::select! {
             result = read(stream, deadline) => result,
             () = receipt.retired.cancelled() => (false, Err(io::ErrorKind::BrokenPipe.into())),
+            () = disconnected.cancelled(), if publisher.is_some() =>
+                (false, Err(io::ErrorKind::BrokenPipe.into())),
         };
-        receipt.sent = !received;
+        if !received && let Some((channel, id)) = publisher {
+            // Keep this exact receipt alive while the guest finishes a blocking
+            // write, even if our caller abandons the response.
+            settle_publisher(&receipt, &channel, id).await?;
+            receipt.sent = false;
+        } else {
+            receipt.sent = !received;
+        }
         drop(receipt);
-        (received, result)
+        result
     });
-    if policy != WritePolicy::Publish {
-        return channel.checked(deadline, async { reply.await?.1 }).await;
+    if kind != StreamKind::Publisher {
+        return channel.checked(deadline, async { reply.await? }).await;
     }
     // A call deadline can expire in a single blocking file operation. Keep
-    // polling the same reader and checking transport health, never dispatch
-    // another publication or let the caller release its checkout in between.
+    // checking the transport while the same receipt owns the checkout.
     let mut bound = deadline;
-    let result = loop {
+    loop {
         match channel
-            .checked(bound, async { Ok((&mut reply).await?) })
+            .checked(bound, async { Ok((&mut reply).await) })
             .await
         {
-            Ok((true, result)) => return result,
-            Ok((false, result)) => break result,
+            Ok(result) => return result?,
             Err(error) if error.kind() == io::ErrorKind::TimedOut => {
                 bound = Instant::now() + CALL_DEADLINE;
             }
-            Err(error) => break Err(error),
-        }
-    };
-    let shutdown = &host(spawner)?.shutdown;
-    // A reset on a live stream must never stop unrelated guest work. Only
-    // attempt retirement after this exact transport has disconnected.
-    if channel.is_live() {
-        let disconnected = channel.disconnect_token();
-        tokio::select! {
-            () = disconnected.cancelled() => {}
-            () = channel.retired.cancelled() => return result,
-            () = shutdown.cancelled() => return Err(stopping()),
+            Err(_) => return reply.await?,
         }
     }
-    if has_pending(spawner, &channel, Some(owner))
-        && let Err(error) = confirm_writes(spawner, Some(owner)).await
-        && has_pending(spawner, &channel, Some(owner))
-    {
-        tracing::warn!(%error, "waiting for the WSL publisher to retire");
+}
+
+// A reset affects one stream, not necessarily the channel. Ask only that
+// same server whether its dispatch is done. If the transport is gone, the
+// existing retirement proof remains authoritative. A busy launch guard or
+// failed stop is retried without touching a live replacement.
+async fn settle_publisher(receipt: &Receipt, channel: &Channel, id: u32) -> io::Result<()> {
+    let shutdown = &host(&receipt.spawner)?.shutdown;
+    let mut delay = Duration::from_millis(50);
+    loop {
+        let check = async {
+            if channel.is_live() {
+                let reply: AwaitPublisher = channel
+                    .call(
+                        &AwaitPublisher(id),
+                        StreamKind::Observer,
+                        Instant::now() + CALL_DEADLINE,
+                        WslStream::read_reply,
+                    )
+                    .await?;
+                if reply.0 == id {
+                    return Ok(());
+                }
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            confirm_writes(&receipt.spawner, Some(&receipt.owner)).await
+        };
         tokio::select! {
-            () = channel.retired.cancelled() => {}
+            () = receipt.retired.cancelled() => return Ok(()),
             () = shutdown.cancelled() => return Err(stopping()),
+            result = check => match result {
+                Ok(()) => return Ok(()),
+                Err(error) => tracing::warn!(
+                    error = &error as &dyn std::error::Error,
+                    "waiting for the WSL publisher to settle"
+                ),
+            }
         }
+        tokio::select! {
+            () = receipt.retired.cancelled() => return Ok(()),
+            () = shutdown.cancelled() => return Err(stopping()),
+            () = tokio::time::sleep(delay) => {},
+        }
+        delay = (delay * 2).min(Duration::from_secs(2));
     }
-    result
 }

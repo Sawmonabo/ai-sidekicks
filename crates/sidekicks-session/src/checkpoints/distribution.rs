@@ -266,9 +266,15 @@ pub(super) async fn prepare(
 ) -> io::Result<Batch> {
     let owner = session_storage_folder(Path::new(""), &plan.session_id);
     wsl::confirm_writes(git.spawner(), Some(&owner)).await?;
-    let mut stream = wsl::open(git.spawner(), place, &Request(Work::Prepare)).await?;
-    stream.reply(plan).await?;
-    stream.read_reply().await
+    wsl::write_request(
+        git.spawner(),
+        place,
+        &owner,
+        &Request(Work::Prepare),
+        Some(plan),
+        wsl::WritePolicy::Prepare,
+    )
+    .await
 }
 
 /// A timed-out guest may still be writing. Settle it before examining any receipt.
@@ -424,7 +430,7 @@ pub async fn serve(
             stream.reply(&batch).await
         }
         Work::Apply => {
-            let (mut plan, mut batch): (FilePlan, Batch) = stream.read_reply().await?;
+            let (mut plan, mut batch): (FilePlan, Batch) = stream.read_publication().await?;
             let work = OwnerFolderWork::default();
             if let Err(error) = plan.verify_pending(git, &batch, &work).await {
                 return stream
@@ -435,6 +441,7 @@ pub async fn serve(
             let (mut stream, result) = work
                 .run_blocking(move || {
                     let mut lost = false;
+                    let mut unanswered = false;
                     let result = plan.publish(
                         &git,
                         &data,
@@ -442,6 +449,7 @@ pub async fn serve(
                         &mut batch,
                         Some(&mut |change| {
                             lost = true;
+                            unanswered = true;
                             let allowed = tokio::runtime::Handle::current().block_on(async {
                                 tokio::time::timeout(
                                     wsl::CALL_DEADLINE,
@@ -462,6 +470,7 @@ pub async fn serve(
                             if !allowed {
                                 return Err(io::ErrorKind::Interrupted.into());
                             }
+                            unanswered = false;
                             Ok(())
                         }),
                     );
@@ -469,15 +478,21 @@ pub async fn serve(
                     if lost {
                         return Err(io::ErrorKind::BrokenPipe.into());
                     }
-                    Ok::<_, io::Error>((stream, result))
+                    // The host may have persisted this step even when a late
+                    // answer was negative. Report an interrupted exchange so
+                    // the holder reconciles the durable path before release.
+                    let reply = if unanswered {
+                        result.map(Ok)
+                    } else {
+                        Ok(result.map_err(|error| error.to_string()))
+                    };
+                    Ok::<_, io::Error>((stream, reply))
                 })
                 .await??;
-            stream
-                .finish_write::<Change, _>(Ok(result.map_err(|error| error.to_string())))
-                .await
+            stream.finish_write::<Change, _>(result).await
         }
         Work::RestoreFork => {
-            let (plan, fork): (FilePlan, ForkRestore) = stream.read_reply().await?;
+            let (plan, fork): (FilePlan, ForkRestore) = stream.read_publication().await?;
             let restored = plan
                 .restore_fork(git, data, fork, &OwnerFolderWork::default())
                 .await

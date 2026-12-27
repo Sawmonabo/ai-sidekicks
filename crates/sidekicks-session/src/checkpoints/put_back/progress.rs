@@ -1,6 +1,7 @@
 //! The original file decision and the progress of each path survive a lost reply.
 //! Only the session owner acknowledges a reservation or a verified completion.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::io;
 use std::path::Path;
@@ -343,6 +344,21 @@ impl CheckpointFiles {
             let mut fresh = self.read(point, None, files.copies.clone()).await?;
             fresh.apply_consent(point, &files.compared, &files.included);
             plan.limit_to_frozen_writes(fresh);
+        }
+        if distribution_place(plan.place.as_ref()).is_some() {
+            // Consent is settled per writer. The guest consumes only excluded_paths,
+            // so send each exclusion once, even after many new writers. Leave
+            // the stored selection and the branch-move reason intact.
+            let mut remaining = plan
+                .versions
+                .iter()
+                .map(|stored| &stored.version.path)
+                .collect::<HashSet<_>>();
+            plan.branch_moved.retain(|path| remaining.contains(path));
+            plan.also_changed_by.retain_mut(|other| {
+                other.paths.retain(|path| remaining.remove(path));
+                !other.paths.is_empty()
+            });
         }
         // Keep the same checkout hold and frozen selection across a lost
         // acknowledgment. A second pass only visits unverified paths and

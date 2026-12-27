@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::place::WslPlace;
 use tokio::net::TcpStream;
 
+use super::channel::StreamKind;
 use super::{Operation, WslStream};
 use crate::Spawner;
 
@@ -122,7 +123,7 @@ impl Endpoint {
         let channel =
             super::client::live_channel(spawner, place).ok_or(io::ErrorKind::NotConnected)?;
         let stream = channel
-            .open(&Request(Target::Listener(self)), false)
+            .open(&Request(Target::Listener(self)), StreamKind::Foreground)
             .await?;
         connected(stream).await
     }

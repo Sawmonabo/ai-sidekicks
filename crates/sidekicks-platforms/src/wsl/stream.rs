@@ -19,8 +19,25 @@ use super::invalid_data;
 /// Maximum encoded JSON message size, in bytes. Raw streams use the flow windows alone.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+// A plan and its preflight response can each occupy a full frame. A resumed
+// publication also carries refreshed exclusions and the per-path stage proofs.
+// Keep a separate aggregate bound without enlarging the normal frame limit.
+const MAX_PUBLICATION_BYTES: usize = 16 * MAX_FRAME_BYTES;
+
 const FAILURE: u32 = 1 << 31;
 const WRITE_CHUNK: usize = 64 * 1024;
+
+// A guest must echo this header before receiving a publisher's operation.
+// An older runtime can refuse the stream without closing the channel.
+pub(super) const PUBLISHER: &str = "sidekicks-publisher";
+pub(super) const PUBLISHER_VERSION: &str = "1";
+
+#[derive(Serialize, serde::Deserialize)]
+pub(super) struct AwaitPublisher(pub u32);
+
+impl super::Operation for AwaitPublisher {
+    const SERVICE: &'static str = "await-publisher";
+}
 
 /// One bidirectional request. Each end may send framed JSON or transfer raw bytes.
 #[derive(Debug)]
@@ -51,6 +68,10 @@ struct Output {
 }
 
 impl WslStream {
+    pub(super) fn id(&self) -> u32 {
+        self.receiver.body.stream_id().as_u32()
+    }
+
     pub(super) fn new(reader: RecvStream, writer: SendStream<Bytes>) -> Self {
         Self {
             receiver: WslReceiver {
@@ -104,6 +125,38 @@ impl WslStream {
     /// Reads a JSON frame or the peer's error. Canceling the read preserves its partial frame.
     pub async fn read_reply<T: DeserializeOwned>(&mut self) -> io::Result<T> {
         self.receiver.read_reply().await
+    }
+
+    pub(super) async fn send_publication(&mut self, value: &impl Serialize) -> io::Result<()> {
+        let mut message = Frame::<MAX_PUBLICATION_BYTES>(Vec::new());
+        serde_json::to_writer(&mut message, value).map_err(invalid_data)?;
+        self.reply(&message.0.len()).await?;
+        for chunk in message.0.chunks(MAX_FRAME_BYTES) {
+            self.reply_bytes(chunk).await?;
+        }
+        Ok(())
+    }
+
+    /// Read a publisher's entire proposal before dispatching any file work.
+    /// Refuse an oversized, truncated, stalled or incorrectly framed transfer.
+    pub async fn read_publication<T: DeserializeOwned>(&mut self) -> io::Result<T> {
+        let message = tokio::time::timeout(super::CALL_DEADLINE, async {
+            let size: usize = self.read_reply().await?;
+            if size > MAX_PUBLICATION_BYTES {
+                return Err(invalid_data("the publication exceeds its size limit"));
+            }
+            let mut message = Vec::new();
+            while message.len() < size {
+                let chunk = self.read_bytes_reply().await?;
+                if chunk.len() != (size - message.len()).min(MAX_FRAME_BYTES) {
+                    return Err(invalid_data("unexpected publication chunk length"));
+                }
+                message.extend_from_slice(&chunk);
+            }
+            Ok(message)
+        })
+        .await??;
+        serde_json::from_slice(&message).map_err(invalid_data)
     }
 
     /// Send one bounded binary reply. Discard the stream on error or cancellation
@@ -269,7 +322,10 @@ async fn write_with_flags(
     output.write_all(&encode(value, flags)?.0).await
 }
 
-fn encode(value: &(impl Serialize + ?Sized), flags: u32) -> io::Result<Frame> {
+fn encode(
+    value: &(impl Serialize + ?Sized),
+    flags: u32,
+) -> io::Result<Frame<{ MAX_FRAME_BYTES + size_of::<u32>() }>> {
     let mut message = Frame(Vec::with_capacity(256));
     message.0.extend_from_slice(&[0; size_of::<u32>()]);
     serde_json::to_writer(&mut message, value).map_err(invalid_data)?;
@@ -278,11 +334,11 @@ fn encode(value: &(impl Serialize + ?Sized), flags: u32) -> io::Result<Frame> {
     Ok(message)
 }
 
-struct Frame(Vec<u8>);
+struct Frame<const LIMIT: usize>(Vec<u8>);
 
-impl io::Write for Frame {
+impl<const LIMIT: usize> io::Write for Frame<LIMIT> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_FRAME_BYTES + size_of::<u32>() - self.0.len() {
+        if bytes.len() > LIMIT - self.0.len() {
             return Err(invalid_data("the message exceeds its size limit"));
         }
         self.0.extend_from_slice(bytes);

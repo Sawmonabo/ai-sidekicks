@@ -19,7 +19,7 @@ use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, watch};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
-use super::channel::Channel;
+use super::channel::{Channel, StreamKind};
 use super::{Availability, DRAIN, Distribution, Operation, RuntimeConfig, WslStream};
 use crate::Spawner;
 
@@ -588,7 +588,7 @@ pub async fn open<R: Operation>(
     operation: &R,
 ) -> io::Result<WslStream> {
     let channel = connect(spawner, place, LaunchPolicy::AllowBoot, None).await?;
-    channel.open(operation, false).await
+    channel.open(operation, StreamKind::Foreground).await
 }
 
 /// Opens a background stream on a live guest. It neither starts that guest nor keeps it awake.
@@ -600,7 +600,10 @@ pub async fn observe<R: Operation>(
     let Some(channel) = live_channel(spawner, place) else {
         return Ok(None);
     };
-    channel.open(operation, true).await.map(Some)
+    channel
+        .open(operation, StreamKind::Observer)
+        .await
+        .map(Some)
 }
 
 /// Sends a one-reply operation through the distribution's channel.
@@ -613,7 +616,7 @@ pub async fn request<T: DeserializeOwned>(
     channel
         .call(
             operation,
-            false,
+            StreamKind::Foreground,
             Instant::now() + super::CALL_DEADLINE,
             WslStream::read_reply,
         )
@@ -636,7 +639,10 @@ pub async fn request_for_check<T: DeserializeOwned>(
     channel
         .call(
             operation,
-            policy == LaunchPolicy::RunningOnly,
+            match policy {
+                LaunchPolicy::RunningOnly => StreamKind::Observer,
+                LaunchPolicy::AllowBoot => StreamKind::Foreground,
+            },
             deadline,
             WslStream::read_reply,
         )
@@ -664,7 +670,12 @@ pub async fn request_if_running_with<T>(
         return Ok(None);
     };
     channel
-        .call(operation, true, Instant::now() + super::CALL_DEADLINE, read)
+        .call(
+            operation,
+            StreamKind::Observer,
+            Instant::now() + super::CALL_DEADLINE,
+            read,
+        )
         .await
         .map(Some)
 }

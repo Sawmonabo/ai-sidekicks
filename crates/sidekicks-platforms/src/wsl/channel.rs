@@ -18,6 +18,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::stream::{PUBLISHER, PUBLISHER_VERSION};
 use super::{
     CALL_DEADLINE, CONNECTION_WINDOW, CONTROL, Control, DRAIN, FRAME_BUDGET, MountChallenge,
     MountProof, OBSERVE, Operation, READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
@@ -26,6 +27,13 @@ use crate::{PipeChild, ProcessRecord, Spawner};
 
 const READY_LIMIT: u64 = 64 * 1024;
 const PING_DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StreamKind {
+    Foreground,
+    Observer,
+    Publisher,
+}
 
 // The launch owner holds both guest scripts across the cancellable setup.
 // Only a new mount has a pending decision. A verified existing one stays put.
@@ -188,7 +196,7 @@ pub(super) async fn handshake(
             ),
         }
     }));
-    let mut control = open_stream(sender.clone(), CONTROL, false).await?;
+    let mut control = open_stream(sender.clone(), CONTROL, StreamKind::Foreground).await?;
     // The guest now holds both roots. A copy made during installation or
     // an earlier launch attempt cannot answer this channel's fresh check.
     let selected = Arc::clone(&marker);
@@ -410,17 +418,14 @@ impl Channel {
     pub(super) async fn open<R: Operation>(
         &self,
         operation: &R,
-        observing: bool,
+        kind: StreamKind,
     ) -> io::Result<WslStream> {
-        self.checked(
-            Instant::now() + CALL_DEADLINE,
-            self.send(operation, observing),
-        )
-        .await
+        self.checked(Instant::now() + CALL_DEADLINE, self.send(operation, kind))
+            .await
     }
 
-    async fn send<R: Operation>(&self, operation: &R, observing: bool) -> io::Result<WslStream> {
-        let mut stream = open_stream(self.sender.clone(), R::SERVICE, observing).await?;
+    async fn send<R: Operation>(&self, operation: &R, kind: StreamKind) -> io::Result<WslStream> {
+        let mut stream = open_stream(self.sender.clone(), R::SERVICE, kind).await?;
         stream.reply(operation).await?;
         Ok(stream)
     }
@@ -428,12 +433,12 @@ impl Channel {
     pub(super) async fn call<T>(
         &self,
         operation: &impl Operation,
-        observing: bool,
+        kind: StreamKind,
         deadline: Instant,
         read: impl AsyncFnOnce(&mut WslStream) -> io::Result<T>,
     ) -> io::Result<T> {
         self.checked(deadline, async {
-            let mut stream = self.send(operation, observing).await?;
+            let mut stream = self.send(operation, kind).await?;
             stream.shutdown().await?;
             read(&mut stream).await
         })
@@ -444,17 +449,19 @@ impl Channel {
 async fn open_stream(
     sender: SendRequest<Bytes>,
     service: &str,
-    observing: bool,
+    kind: StreamKind,
 ) -> io::Result<WslStream> {
     let mut sender = sender.ready().await.map_err(io::Error::other)?;
-    let query = if observing {
+    let query = if kind == StreamKind::Observer {
         format!("?{OBSERVE}")
     } else {
         String::new()
     };
-    let request = Request::post(format!("http://wsl/{service}{query}"))
-        .body(())
-        .map_err(invalid_data)?;
+    let mut request = Request::post(format!("http://wsl/{service}{query}"));
+    if kind == StreamKind::Publisher {
+        request = request.header(PUBLISHER, PUBLISHER_VERSION);
+    }
+    let request = request.body(()).map_err(invalid_data)?;
     let (response, output) = sender
         .send_request(request, false)
         .map_err(io::Error::other)?;
@@ -464,6 +471,17 @@ async fn open_stream(
             "WSL returned {}",
             response.status()
         )));
+    }
+    if kind == StreamKind::Publisher
+        && response
+            .headers()
+            .get(PUBLISHER)
+            .is_none_or(|value| value != PUBLISHER_VERSION)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "The WSL runtime cannot confirm file restoration.",
+        ));
     }
     Ok(WslStream::new(response.into_body(), output))
 }

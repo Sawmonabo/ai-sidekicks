@@ -600,7 +600,11 @@ impl Stage {
         }
         let mut found = false;
         parent.retire_copy_while(&work.folder, name, copy.directory, |file, facts| {
-            work.require_original()?;
+            if original.is_some() {
+                work.require_checkout()?;
+            } else {
+                work.require_original()?;
+            }
             let proof = Proof::read(file)?;
             if !copy.owns(proof)
                 || proof.facts != facts
@@ -639,7 +643,7 @@ impl Stage {
                     original,
                     work.name,
                     || {
-                        work.require_original()?;
+                        work.require_checkout()?;
                         parent.require_identity(&work.folder, self.parent)?;
                         let expected = eligible.original.ok_or(io::ErrorKind::InvalidData)?;
                         let current = Proof::read(original)?;

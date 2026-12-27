@@ -1,10 +1,11 @@
 //! The guest end of the private stdio channel. There is no listening address. Closing the
 //! control stream ends every operation, including one whose caller stopped reading its output.
 
+use std::collections::HashMap;
 use std::future::poll_fn;
 use std::io::{self, Read as _};
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use h2::server;
@@ -18,10 +19,12 @@ use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
+use tokio_util::sync::CancellationToken;
 
+use super::stream::{AwaitPublisher, PUBLISHER, PUBLISHER_VERSION};
 use super::{
     CONNECTION_WINDOW, CONTROL, Control, FRAME_BUDGET, GuestFolders, MARKER_PREFIX, MOUNT_FOLDER,
-    MountProof, OBSERVE, READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
+    MountProof, OBSERVE, Operation, READY_PREFIX, Ready, STREAM_WINDOW, WslStream, invalid_data,
 };
 use crate::{HeldFolder, LoginEnvironment, Spawner, StopRequest, real_path};
 
@@ -230,7 +233,10 @@ where
         result = timeout(super::READY_DEADLINE, handshake) => result?.map_err(io::Error::other)?,
     };
     let dispatch = Arc::new(dispatch);
-    let mut tasks: JoinSet<(bool, io::Result<()>)> = JoinSet::new();
+    let mut tasks: JoinSet<(bool, Option<u32>, io::Result<()>)> = JoinSet::new();
+    // Stream IDs are unique on this authenticated connection. Register each
+    // publisher before acknowledging its headers and keep no completion log.
+    let publishers = Arc::new(Mutex::new(HashMap::<u32, CancellationToken>::new()));
     let mut foreground = 0_usize;
     let (start, incoming) = oneshot::channel();
     let mut start = Some(start);
@@ -261,9 +267,14 @@ where
                 return Ok(());
             }
             completed = tasks.join_next(), if !tasks.is_empty() => {
-                let (observing, result) = completed
+                let (observing, publisher, result) = completed
                     .ok_or_else(|| io::Error::other("the WSL task set ended"))?
                     .map_err(io::Error::other)?;
+                if let Some(id) = publisher {
+                    let done = publishers.lock().unwrap_or_else(PoisonError::into_inner)
+                        .remove(&id).expect("this stream registered a publisher");
+                    done.cancel();
+                }
                 if let Err(error) = result {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error, "a WSL operation ended early"
@@ -289,9 +300,35 @@ where
                     || (service == CONTROL) != start.is_some() {
                     return Err(invalid_data("unexpected WSL request"));
                 }
-                let body = respond
-                    .send_response(Response::new(()), false)
-                    .map_err(io::Error::other)?;
+                let mut response = Response::new(());
+                let mut publisher = None;
+                if service != CONTROL && !observing && request.headers().get(PUBLISHER)
+                    .is_some_and(|value| value == PUBLISHER_VERSION)
+                {
+                    let id = request.body().stream_id().as_u32();
+                    publishers.lock().unwrap_or_else(PoisonError::into_inner)
+                        .insert(id, CancellationToken::new());
+                    publisher = Some(id);
+                    response.headers_mut().insert(
+                        PUBLISHER, http::HeaderValue::from_static(PUBLISHER_VERSION)
+                    );
+                }
+                let body = match respond.send_response(response, false) {
+                    Ok(body) => body,
+                    // A reset before the response can surface as an invalid
+                    // stream state. The connection driver owns channel errors.
+                    Err(error) if service != CONTROL => {
+                        if let Some(id) = publisher {
+                            publishers.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                        }
+                        tracing::warn!(
+                            error = &error as &dyn std::error::Error,
+                            "the WSL request closed before dispatch"
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(io::Error::other(error)),
+                };
                 let mut stream = WslStream::new(request.into_body(), body);
                 if service == CONTROL {
                     start.take().ok_or_else(|| invalid_data("duplicate WSL control stream"))?
@@ -300,17 +337,33 @@ where
                 }
                 foreground += usize::from(!observing);
                 let handle = Arc::clone(&dispatch);
+                let active = Arc::clone(&publishers);
                 tasks.spawn(async move {
                     let completion = stream.completion();
                     let operation = async {
                         let arguments = timeout(super::CALL_DEADLINE, stream.read_reply()).await??;
+                        if service == AwaitPublisher::SERVICE {
+                            let wait: AwaitPublisher = serde_json::from_value(arguments)?;
+                            if !observing || wait.0 >= stream.id() {
+                                return Err(invalid_data("invalid WSL publisher"));
+                            }
+                            let done = active.lock().unwrap_or_else(PoisonError::into_inner)
+                                .get(&wait.0).cloned();
+                            if let Some(done) = done {
+                                done.cancelled().await;
+                            }
+                            return stream.reply(&wait).await;
+                        }
                         handle(service, arguments, stream).await
                     };
+                    // Dropping a dispatch future cannot cancel a blocking file
+                    // call. Wait for it even if the peer reset this one stream.
                     let result = tokio::select! {
                         result = operation => result,
-                        canceled = completion.canceled() => return (observing, canceled),
+                        canceled = completion.canceled(), if publisher.is_none() =>
+                            return (observing, publisher, canceled),
                     };
-                    (observing, completion.finish(result).await)
+                    (observing, publisher, completion.finish(result).await)
                 });
             }
         }

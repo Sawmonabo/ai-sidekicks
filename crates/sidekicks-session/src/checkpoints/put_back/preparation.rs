@@ -247,6 +247,12 @@ impl FilePlan {
 impl PathWork<'_> {
     pub(super) fn require_original(&self) -> io::Result<()> {
         self.data.verify_binding()?;
+        self.require_checkout()
+    }
+
+    // Returning the same unpublished file to its vacant name needs only
+    // checkout authority. No captured bytes participate in that rename.
+    pub(super) fn require_checkout(&self) -> io::Result<()> {
         for index in self.origins {
             let checkout = self
                 .plan
@@ -344,10 +350,11 @@ impl PathWork<'_> {
             } => {
                 let image = self.plan.open_clone(self.data, *shadow_id)?;
                 let proof = Proof::read(&image.file)?;
-                let lines = match line_count {
-                    Some(lines) => *lines,
-                    None => copy_counting_lines(&image, &mut io::sink())?,
-                };
+                // A cached count is no proof that the clone is still readable.
+                let lines = copy_counting_lines(&image, &mut io::sink())?;
+                if line_count.is_some_and(|cached| cached != lines) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
                 image.verify()?;
                 (Some(proof), lines, file_mode_of(&image.file)?)
             }
