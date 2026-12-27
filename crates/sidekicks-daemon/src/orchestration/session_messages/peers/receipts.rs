@@ -28,22 +28,22 @@ fn terminal_turn(row: &Delivery, record: &str) -> Result<TerminalTurn, SessionSe
 }
 
 impl SessionMessageService {
-    /// Only a recorded terminal turn can supply the answer after a restart.
-    /// Never hand off a second time to compensate for a lost terminal receipt.
+    /// True when no driver owns the observation and a registry change can
+    /// supply missing evidence. A restart never authorizes a second handoff.
     pub(super) async fn resume_terminal_receipt(
         &self,
         row: &Delivery,
-    ) -> Result<(), SessionSendError> {
+    ) -> Result<bool, SessionSendError> {
         let id = row.binding.route.message_id;
         let _hold = self.deliveries.acquire(row.local).await;
         if self.states.context(&id.to_string()).is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let Some(latest) = self.delivery(id).await? else {
-            return Ok(());
+            return Ok(false);
         };
         if latest.finished {
-            return Ok(());
+            return Ok(false);
         }
         let binding = &latest.binding;
         if binding.outgoing
@@ -68,6 +68,10 @@ impl SessionMessageService {
                 .terminal_provider
                 .as_ref()
                 .ok_or(SessionSendError::Denied)?;
+            let conversation = binding
+                .terminal_conversation
+                .clone()
+                .ok_or(SessionSendError::Denied)?;
             let driver = self.directory.providers.lookup(provider)?;
             let context = super::SendContext::peer(
                 binding.peer,
@@ -79,29 +83,42 @@ impl SessionMessageService {
             );
             // A driver can publish a later observation while the first read is returning.
             if !self.states.restore_peer_terminal(&latest, context) {
-                return Ok(());
+                return Ok(false);
             }
             let result = driver
-                .terminal_message_receipt(latest.local, id, true, turn)
+                .terminal_message_receipt(
+                    latest.local,
+                    id,
+                    true,
+                    conversation,
+                    turn.map(|turn| turn.turn),
+                )
                 .await;
             let result = match result {
                 Ok(receipt) => receipt,
                 Err(error) => {
                     self.states.close(&id.to_string());
                     tracing::warn!(%id, %error, "could not confirm a peer terminal receipt");
-                    return Ok(());
+                    return Ok(true);
                 }
             };
+            if !matches!(
+                result,
+                SessionMessageReceipt::Observing | SessionMessageReceipt::OpeningUnconfirmed { .. }
+            ) {
+                self.states.close(&id.to_string());
+            }
             match result {
-                SessionMessageReceipt::Unconfirmed => return Ok(()),
+                SessionMessageReceipt::Observing => return Ok(false),
+                SessionMessageReceipt::Unconfirmed => return Ok(true),
                 SessionMessageReceipt::OpeningUnconfirmed { .. } => {
                     // An immediate observation and later evidence use the same ordered path.
                     if let Some(reading) = result.reading(id.to_string(), true) {
                         self.publish(reading);
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
-                SessionMessageReceipt::Absent if latest.terminal_turn.is_some() => return Ok(()),
+                SessionMessageReceipt::Absent if latest.terminal_turn.is_some() => return Ok(true),
                 SessionMessageReceipt::Absent => (State::NotDelivered, None),
                 SessionMessageReceipt::Delivered { turn_record } => {
                     if let Some(record) = &turn_record {
@@ -118,12 +135,12 @@ impl SessionMessageService {
                 }
             }
         };
-        self.states.close(&id.to_string());
         self.write_private(vec![
             super::peers::progress(&id.to_string(), true, Some(state), record.as_deref())
                 .map_err(super::encode)?,
         ])
-        .await
+        .await?;
+        Ok(false)
     }
     pub(super) async fn original(
         &self,

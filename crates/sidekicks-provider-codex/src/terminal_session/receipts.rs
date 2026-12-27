@@ -89,7 +89,10 @@ impl TerminalReceipt {
                 }
             }
         });
-        first
+        match first {
+            SessionMessageReceipt::Unconfirmed => SessionMessageReceipt::Observing,
+            first => first,
+        }
     }
 
     fn remember(&mut self, record: &str) {

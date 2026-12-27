@@ -128,21 +128,13 @@ impl TerminalSessionQueries for CodexDriver {
         reference: SessionId,
         message: QueueItemId,
         prompt: bool,
-        recorded: Option<TerminalTurn>,
+        conversation: String,
+        observed: Option<String>,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
         async move {
-            if recorded
-                .as_ref()
-                .is_some_and(|turn| !turn.belongs_to(reference, &crate::DESCRIPTOR.provider_id()))
-            {
-                return Ok(SessionMessageReceipt::Unconfirmed);
-            }
             let selected = self
                 .registry
-                .terminal_service_for_thread(
-                    reference.text().as_str(),
-                    recorded.as_ref().map(|turn| turn.conversation.as_str()),
-                )
+                .terminal_service_for_thread(reference.text().as_str(), Some(&conversation))
                 .await?;
             let registry = Arc::clone(&self.registry);
             let readings = Arc::clone(&self.ports.session_message_readings);
@@ -157,25 +149,22 @@ impl TerminalSessionQueries for CodexDriver {
                 readings,
             };
             if let Some((service, thread)) = selected {
-                return Ok(receipt(service, thread, recorded.map(|turn| turn.turn))
-                    .read()
-                    .await);
+                return Ok(receipt(service, thread, observed).read().await);
             }
-            if let Some(turn) = recorded {
-                // A missing service cannot block recovery of the remaining sends.
-                let registry = Arc::clone(&self.registry);
-                self.parts()?.tasks.spawn(async move {
-                    if let Some(service) = registry
-                        .await_terminal_owner(reference, &turn.conversation)
-                        .await
-                    {
-                        let pending = receipt(service, turn.conversation, Some(turn.turn));
-                        let first = pending.read().await;
-                        pending.publish(first, None, &pending.service.dependencies().tasks);
-                    }
-                });
-            }
-            Ok(SessionMessageReceipt::Unconfirmed)
+            // The qualified native id survives an unload, even when the daemon
+            // stopped before learning the turn. Wait without blocking other sends.
+            let registry = Arc::clone(&self.registry);
+            self.parts()?.tasks.spawn(async move {
+                if let Some(service) = registry
+                    .await_terminal_owner(reference, &conversation)
+                    .await
+                {
+                    let pending = receipt(service, conversation, observed);
+                    let first = pending.read().await;
+                    pending.publish(first, None, &pending.service.dependencies().tasks);
+                }
+            });
+            Ok(SessionMessageReceipt::Observing)
         }
         .boxed()
     }

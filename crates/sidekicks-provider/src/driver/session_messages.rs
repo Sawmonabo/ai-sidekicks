@@ -233,8 +233,10 @@ pub enum SessionMessageReceipt {
     },
     /// Complete idle history omits this message.
     Absent,
-    /// The receiver cannot yet prove either result.
+    /// The receiver cannot yet prove either result. Check again when it becomes available.
     Unconfirmed,
+    /// The provider owns a live observation and will publish further evidence.
+    Observing,
 }
 
 impl SessionMessageReceipt {
@@ -262,7 +264,7 @@ impl SessionMessageReceipt {
                 turn_record: None,
             },
             Self::Absent => SessionMessageReading::NotDelivered { message_id },
-            Self::Unconfirmed => return None,
+            Self::Unconfirmed | Self::Observing => return None,
         })
     }
 }
@@ -420,13 +422,15 @@ pub trait TerminalSessionQueries {
         question: String,
     ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>>;
 
-    /// Inspect an existing send without opening or writing to a new conversation.
+    /// Inspect an existing send in its original native conversation. Verify the
+    /// reference against that conversation's home even when no turn was observed.
     fn terminal_message_receipt(
         &self,
         reference: SessionId,
         message: QueueItemId,
         prompt: bool,
-        recorded: Option<TerminalTurn>,
+        conversation: String,
+        observed: Option<String>,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>>;
 
     /// Resolve a read position within one qualified conversation. The native
@@ -465,7 +469,8 @@ impl TerminalSessionQueries for super::contract::MockProviderDriver {
         _reference: SessionId,
         _message: QueueItemId,
         _prompt: bool,
-        _recorded: Option<TerminalTurn>,
+        _conversation: String,
+        _observed: Option<String>,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
         unreachable!("terminal receipts need a terminal session")
     }

@@ -105,8 +105,7 @@ use crate::spawn::settings::private_file::{
     compose_claude_private_files_folder, remove_left_claude_private_files,
 };
 
-use crate::DESCRIPTOR;
-use crate::pricing;
+use crate::{DESCRIPTOR, pricing};
 
 /// Claude Code reads priority messages at the next step and keeps `later` messages for the
 /// next turn, ahead of any job that came due meanwhile.
@@ -874,6 +873,14 @@ impl ProviderDriver for ClaudeDriver {
             return ready(None).boxed();
         }
         self.calling_run(session_id, route, call_meta).boxed()
+    }
+
+    fn when_terminal_sessions_change(&self) -> BoxFuture<'static, ()> {
+        let mut guests = sidekicks_platforms::wsl::running_distributions(&self.sources.spawner);
+        let mut installs = self.sources.ports.installation_changes.subscribe();
+        Box::pin(async move {
+            tokio::select! { _ = guests.changed() => {}, _ = installs.changed() => {} }
+        })
     }
 
     fn list_standalone_terminal_sessions(

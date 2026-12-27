@@ -7,6 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use futures::future::{BoxFuture, pending};
 use futures::stream::{FuturesUnordered, StreamExt as _};
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
@@ -52,11 +53,12 @@ impl SessionMessageService {
         &self,
         grant: Option<&RemoteGrant>,
         active: &HashMap<QueueItemId, Arc<AtomicBool>>,
-    ) -> Result<Vec<(Delivery, Endpoint)>, SessionSendError> {
+    ) -> Result<(Vec<(Delivery, Endpoint)>, bool), SessionSendError> {
         let mut next = Vec::new();
+        let mut awaiting_terminal = false;
         let mut sending = HashSet::new();
         if grant.is_some_and(|owner| owner.active_machines().is_none()) {
-            return Ok(next);
+            return Ok((next, false));
         }
         let mut targets = HashSet::new();
         for id in self.pending_routes().await? {
@@ -74,7 +76,7 @@ impl SessionMessageService {
                     self.withdraw_peer(&row).await?;
                 } else if row.binding.terminal {
                     if self.states.context(&id.to_string()).is_none() {
-                        self.resume_terminal_receipt(&row).await?;
+                        awaiting_terminal |= self.resume_terminal_receipt(&row).await?;
                     }
                 } else if targets.insert(row.local) {
                     self.schedule_delivery(row.local);
@@ -105,7 +107,7 @@ impl SessionMessageService {
                 next.push((row, endpoint));
             }
         }
-        Ok(next)
+        Ok((next, awaiting_terminal))
     }
 
     /// The device-list follower owns all work here. Leaving that scope drops
@@ -118,11 +120,18 @@ impl SessionMessageService {
         let mut reads = FuturesUnordered::new();
         let mut active = HashMap::new();
         let mut scan = true;
+        let mut availability: BoxFuture<'static, ()> = Box::pin(pending());
         loop {
             if scan {
                 peers.files.reconcile(grant);
+                let changed = self.terminal_changes();
                 match self.reconcile(Some(grant), &active).await {
-                    Ok(rows) => {
+                    Ok((rows, awaiting_terminal)) => {
+                        availability = if awaiting_terminal {
+                            changed
+                        } else {
+                            Box::pin(pending())
+                        };
                         for (row, endpoint) in rows {
                             let accepted = Arc::new(AtomicBool::new(row.attempted));
                             active.insert(row.binding.route.message_id, Arc::clone(&accepted));
@@ -137,6 +146,10 @@ impl SessionMessageService {
                 ()=grant.stop.cancelled()=>return,
                 ()=peers.files.expire(grant)=>{},
                 _=changed.changed()=>scan=true,
+                ()=&mut availability=> {
+                    availability = Box::pin(pending());
+                    scan = true;
+                }
                 Some((id,result))=reads.next(),if !reads.is_empty()=>{
                     active.remove(&id);
                     if result.is_ok() && self.delivery(id).await.is_ok_and(|slot| slot.is_none_or(|entry|entry.finished)){scan=true;}

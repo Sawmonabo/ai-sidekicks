@@ -121,6 +121,25 @@ impl SessionMessageService {
         })
     }
 
+    /// Listen before looking up a terminal. A provider that starts its own
+    /// observer takes over immediately. Others can be checked after a registry
+    /// change or a new directory ownership reading.
+    pub(super) fn terminal_changes(&self) -> futures::future::BoxFuture<'static, ()> {
+        let mut changes = self
+            .directory
+            .providers
+            .drivers()
+            .map(|(_, driver)| driver.when_terminal_sessions_change())
+            .collect::<Vec<_>>();
+        let mut refreshes = self.list_feed.refreshes();
+        changes.push(Box::pin(async move {
+            let _closed = refreshes.changed().await;
+        }));
+        Box::pin(async move {
+            drop(futures::future::select_all(changes).await);
+        })
+    }
+
     /// Resume the startup snapshot only. Calls admitted since then own their own observers.
     pub(crate) async fn recover(
         self: &std::sync::Arc<Self>,
@@ -139,45 +158,82 @@ impl SessionMessageService {
         if !pending.is_empty() {
             let service = std::sync::Arc::clone(self);
             tokio::spawn(async move {
-                let mut delivered = Vec::new();
-                for mut send in pending {
-                    if matches!(
-                        send.state,
-                        SessionMessageState::Sent
-                            | SessionMessageState::Held
-                            | SessionMessageState::Queued
-                    ) {
-                        match service
-                            .stop
-                            .run_until_cancelled(service.recheck(&mut send))
-                            .await
-                        {
-                            None => return,
-                            Some(Ok(())) => {}
-                            Some(Err(error)) => {
-                                tracing::warn!(
-                                    error = &error as &(dyn std::error::Error + 'static),
-                                    "could not confirm a session message after restart"
-                                );
-                                continue;
+                let mut remaining = pending
+                    .into_iter()
+                    .map(|mut send| {
+                        let message =
+                            matches!(send.content, Some(SessionMessageKind::Message { .. }));
+                        // Only the original route and kind are needed between terminal readings.
+                        if send.is_terminal_target {
+                            send.content = None;
+                            send.attachments.clear();
+                        }
+                        (send, message)
+                    })
+                    .collect::<Vec<_>>();
+                while !remaining.is_empty() {
+                    let changed = service.terminal_changes();
+                    let mut delivered = Vec::new();
+                    let mut awaiting_terminal = Vec::new();
+                    for (mut send, message) in remaining {
+                        if matches!(
+                            send.state,
+                            SessionMessageState::Sent
+                                | SessionMessageState::Held
+                                | SessionMessageState::Queued
+                        ) {
+                            match service
+                                .stop
+                                .run_until_cancelled(service.recheck(&mut send, message))
+                                .await
+                            {
+                                None => return,
+                                Some(Ok(true)) => {
+                                    awaiting_terminal.push((send, message));
+                                    continue;
+                                }
+                                Some(Ok(false)) => {}
+                                Some(Err(error)) => {
+                                    tracing::warn!(
+                                        error = &error as &(dyn std::error::Error + 'static),
+                                        "could not confirm a session message after restart"
+                                    );
+                                    if send.is_terminal_target
+                                        && matches!(
+                                            send.state,
+                                            SessionMessageState::Sent
+                                                | SessionMessageState::Held
+                                                | SessionMessageState::Queued
+                                        )
+                                    {
+                                        awaiting_terminal.push((send, message));
+                                    }
+                                    continue;
+                                }
                             }
                         }
-                    }
-                    if send.state == SessionMessageState::Delivered
-                        && send.starts_turn
-                        && matches!(send.content, Some(SessionMessageKind::Message { .. }))
-                    {
-                        if let Some(run) = send.receiver_run_id
-                            && let Some(SessionMessageKind::Message { hop_chain, .. }) =
-                                &send.content
+                        if send.state == SessionMessageState::Delivered
+                            && send.starts_turn
+                            && message
                         {
-                            service.track_chain(send.target_session_id, run, hop_chain.clone());
+                            if let Some(run) = send.receiver_run_id
+                                && let Some(SessionMessageKind::Message { hop_chain, .. }) =
+                                    &send.content
+                            {
+                                service.track_chain(send.target_session_id, run, hop_chain.clone());
+                            }
+                            delivered.push(send);
                         }
-                        delivered.push(send);
                     }
-                }
-                for send in delivered {
-                    service.follow_answer(send);
+                    for send in delivered {
+                        service.follow_answer(send);
+                    }
+                    remaining = awaiting_terminal;
+                    if remaining.is_empty()
+                        || service.stop.run_until_cancelled(changed).await.is_none()
+                    {
+                        return;
+                    }
                 }
             });
         }
@@ -186,17 +242,17 @@ impl SessionMessageService {
         Ok(())
     }
 
-    // A normal send never goes back through dispatch here. A missing listing, a
-    // changed route or an incomplete read leaves the original receipt open.
+    // A normal send never goes back through dispatch here.
+    // True means the original terminal is awaiting a future availability reading.
     async fn recheck(
         &self,
         send: &mut SessionMessageUpdatedPayload,
-    ) -> Result<(), SessionSendError> {
+        message: bool,
+    ) -> Result<bool, SessionSendError> {
         let message_id = send.message_id.clone();
         let Some(context) = self.states.context(&message_id) else {
-            return Ok(());
+            return Ok(false);
         };
-        let message = matches!(send.content, Some(SessionMessageKind::Message { .. }));
         let target = send.target_session_id;
         let id = QueueItemId::new(&message_id)
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
@@ -204,7 +260,7 @@ impl SessionMessageService {
         let mut receipt = None;
         if !send.is_terminal_target {
             if (self.directory.read_damaged_from_sequence)(&target).is_some() {
-                return Ok(());
+                return Ok(false);
             }
             let bound =
                 session_read_bound(&*self.directory.read_damaged_from_sequence, &target, None);
@@ -217,7 +273,7 @@ impl SessionMessageService {
                 })
                 .await?
             else {
-                return Ok(());
+                return Ok(false);
             };
             opening = run;
             match row.state {
@@ -240,9 +296,9 @@ impl SessionMessageService {
                     if let Some(change) = self.states.read(&reading, Some(send)) {
                         self.advance(change).await?;
                     }
-                    return Ok(());
+                    return Ok(false);
                 }
-                SessionMessageState::Queued | SessionMessageState::Replied => return Ok(()),
+                SessionMessageState::Queued | SessionMessageState::Replied => return Ok(false),
             }
         }
         if send.is_terminal_target
@@ -251,7 +307,7 @@ impl SessionMessageService {
             // A previously observed message can still lack opening evidence.
             // Use its original provider, home and native thread even after unload.
             let Ok(turn) = serde_json::from_str::<TerminalTurn>(record) else {
-                return Ok(());
+                return Ok(false);
             };
             if !message
                 || context.selected_conversation != Some(turn.reference)
@@ -261,12 +317,18 @@ impl SessionMessageService {
                     .peer_id()
                     .is_none_or(|id| id == turn.reference || id == target)
             {
-                return Ok(());
+                return Ok(false);
             }
             let driver = self.directory.providers.lookup(&turn.provider)?;
             receipt = Some(
                 driver
-                    .terminal_message_receipt(turn.reference, id, message, Some(turn))
+                    .terminal_message_receipt(
+                        turn.reference,
+                        id,
+                        message,
+                        turn.conversation,
+                        Some(turn.turn),
+                    )
                     .await?,
             );
         }
@@ -277,11 +339,14 @@ impl SessionMessageService {
                     .await?
             }
         };
+        if send.is_terminal_target && matches!(receipt, SessionMessageReceipt::Unconfirmed) {
+            return Ok(true);
+        }
         let Some(reading) = receipt.reading(message_id, message) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(change) = self.states.read(&reading, Some(send)) else {
-            return Ok(());
+            return Ok(false);
         };
         send.state = change.state;
         send.starts_turn = change.starts_turn;
@@ -293,7 +358,8 @@ impl SessionMessageService {
                 .as_deref()
                 .and_then(|id| RunId::new(id).ok());
         }
-        self.advance(change).await
+        self.advance(change).await?;
+        Ok(false)
     }
 
     /// The queue transfer already committed the receipt and wait binding.
@@ -345,11 +411,13 @@ impl SessionMessageService {
         };
         let driver = self.directory.providers.lookup(&entry.provider)?;
         if context.is_terminal_target {
-            let Some(reference) = context.selected_conversation else {
+            let (Some(reference), Some(conversation)) =
+                (context.selected_conversation, entry.native_id())
+            else {
                 return Ok(SessionMessageReceipt::Unconfirmed);
             };
             return Ok(driver
-                .terminal_message_receipt(reference, id, message, None)
+                .terminal_message_receipt(reference, id, message, conversation.to_owned(), None)
                 .await?);
         }
         // A first prompt may have had no conversation yet. Its own
