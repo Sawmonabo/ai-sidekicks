@@ -84,6 +84,24 @@ impl SessionToolExecutor {
                     super::start::prompt_error(saved.created.as_deref(), send_error(error))
                 });
         }
+        if let Some(saved) = &prior
+            && saved.created.is_none()
+            && let Some(key) = &saved.creation_key
+        {
+            // A failed checkout may have left a real session. Recover its id
+            // before opening a fresh tool row, listing targets or checking files.
+            let created = self
+                .actions
+                .forks
+                .creation
+                .read_creation(key.clone())
+                .await
+                .map_err(super::tool_error)?;
+            return Err(AgentToolError::Refused(match created {
+                Some(session) => format!("Session {} created · First message not sent", session.session_id),
+                None => "The previous start could not be confirmed. Check session_list before starting another session.".into(),
+            }));
+        }
         if prior.is_none()
             && let Some(result) = messages
                 .previous_submission(call.session_id, id, &digest)
@@ -95,7 +113,12 @@ impl SessionToolExecutor {
         if let Some(opening) = opening {
             self.write_row(call, opening.clone())
                 .await
-                .map_err(AgentToolError::Failed)?;
+                .map_err(|error| {
+                    super::start::prompt_error(
+                        prior.as_ref().and_then(|saved| saved.created.as_deref()),
+                        AgentToolError::Failed(error),
+                    )
+                })?;
             *row = Some(opening);
         }
         Ok(Submission::Submit {

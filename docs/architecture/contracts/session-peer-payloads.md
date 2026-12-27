@@ -16,7 +16,7 @@ The [machine methods](../../../crates/sidekicks-contracts/src/session/peer.rs) c
 
 ## Starting and organizing sessions
 
-- `session.peer.start` takes the source session id, original message id, permission level, optional copy target and named settings. The receiving computer checks its own projects, worktrees, providers and choices. A refusal gives its reason. A creation result identifies the actual target, name, provider, model, project, optional copy source and `opening`. The opening records the chosen level and, where applicable, a checkout digest, branch and new tree id. Creation alone does not deliver the first message.
+- `session.peer.start` takes the source session id, original message id, permission level, optional copy target and named settings. The receiving computer checks its own projects, worktrees, providers and choices. A refusal gives its reason and, if the session already exists, its id in `created`. A creation result identifies the actual target, name, provider, model, project, optional copy source and `opening`. The opening records the chosen level and, where applicable, a checkout digest, branch and new tree id. The caller saves the creation result with the original request digest before preparing the first message. Creation alone does not deliver that message.
 - `session.peer.update` changes one hosted session. Each link end must resolve to a selected conversation on that computer. Only related links can be removed.
 - `session.peer.group` organizes hosted sessions in a single project on the receiving computer. The owner resolves every member before changing the group.
 

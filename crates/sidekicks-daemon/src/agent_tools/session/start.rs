@@ -129,28 +129,12 @@ impl SessionToolExecutor {
                 .message_files(call, request.files.take().unwrap_or_default())
                 .await?;
             let (started, target) = if let Some(previous) = prior {
-                let key = previous.creation_key.ok_or_else(|| {
-                    AgentToolError::Refused(
+                let (Some(_), Some(session), Some(result)) =
+                    (previous.creation_key, previous.target, previous.created)
+                else {
+                    return Err(AgentToolError::Refused(
                         "This request already belongs to another action.".into(),
-                    )
-                })?;
-                let (Some(session), Some(result)) = (previous.target, previous.created) else {
-                    let creation = self
-                        .actions
-                        .forks
-                        .creation
-                        .read_creation(key)
-                        .await
-                        .map_err(tool_error)?;
-                    return Err(AgentToolError::Refused(match creation {
-                        Some(session) => format!(
-                            "Session {} created · First message not sent",
-                            session.session_id
-                        ),
-                        None => "The previous start could not be confirmed. Check session_list \
-                             before starting another session."
-                            .into(),
-                    }));
+                    ));
                 };
                 let target = listing
                     .entries
@@ -201,9 +185,20 @@ impl SessionToolExecutor {
                     )])
                     .await
                     .map_err(AgentToolError::failed)?;
-                let (started, target) = self
-                    .create_start(&Authority::Tool(call), creation, row.as_mut())
-                    .await?;
+                let mut confirmed = None;
+                let prepared = self
+                    .create_start(
+                        &Authority::Tool(call),
+                        creation,
+                        row.as_mut(),
+                        &mut confirmed,
+                    )
+                    .await;
+                let (started, target) = prepared.inspect_err(|_| {
+                    created = confirmed.map(|session| {
+                        format!("Session {session} created · First message not sent")
+                    });
+                })?;
                 let result = started.result.to_string();
                 created = Some(result.clone());
                 let checkout = started
@@ -309,12 +304,30 @@ impl SessionToolExecutor {
         })
     }
 
+    // Provisioning can fail after committing the create or fork. Check its own
+    // key before returning the failure, without attempting another creation.
+    async fn creation_result<T>(
+        &self,
+        key: ClientUuid,
+        result: ToolResult<T>,
+        confirmed: &mut Option<SessionId>,
+    ) -> ToolResult<T> {
+        if result.is_err() {
+            match self.actions.forks.creation.read_creation(key).await {
+                Ok(record) => *confirmed = record.map(|created| created.session_id),
+                Err(error) => tracing::warn!(%error, "could not verify session creation"),
+            }
+        }
+        result
+    }
+
     /// Both callers use the owner's project, native fork, provider and folder services.
     pub(super) async fn create_start(
         &self,
         authority: &Authority<'_>,
         creation: Creation<'_>,
         row: Option<&mut SessionToolUpdatedPayload>,
+        confirmed: &mut Option<SessionId>,
     ) -> ToolResult<(StartedSession, SessionDirectoryEntry)> {
         let Creation {
             key,
@@ -357,7 +370,7 @@ impl SessionToolExecutor {
                         session_id,
                         anchor_cursor,
                         name: request.name.take(),
-                        client_idempotency_key: key,
+                        client_idempotency_key: key.clone(),
                     },
                     Some(SessionForkSettings {
                         caller_level: level,
@@ -366,8 +379,10 @@ impl SessionToolExecutor {
                     }),
                 )
                 .await
-                .map_err(tool_error)?;
-            let (id, tree) = copy_for_prompt(copied, row, authority)?;
+                .map_err(tool_error);
+            let copied = self.creation_result(key, copied, confirmed).await?;
+            let (id, tree) = copy_for_prompt(copied, row, authority, confirmed)?;
+            *confirmed = Some(id);
             if self.stored_level(id).await? != level {
                 origin = LevelOrigin::CopiedSession {
                     name: source.label_or(&authority.display_id(session_id).to_string()),
@@ -407,7 +422,7 @@ impl SessionToolExecutor {
             choice.apply(&mut lead);
             let create = if let Some(project_id) = project {
                 SessionCreateRequest::Project(SessionCreateProjectRequest {
-                    client_idempotency_key: key,
+                    client_idempotency_key: key.clone(),
                     binding: SessionProjectBinding {
                         kind: ProjectBindingKind::Value,
                         project_id,
@@ -428,7 +443,7 @@ impl SessionToolExecutor {
                     ));
                 }
                 SessionCreateRequest::Chat(SessionCreateChatRequest {
-                    client_idempotency_key: key,
+                    client_idempotency_key: key.clone(),
                     binding: SessionChatBinding {
                         kind: ChatBindingKind::Value,
                     },
@@ -441,14 +456,18 @@ impl SessionToolExecutor {
                 })
             };
             authority.check()?;
-            let id = self
+            let result = self
                 .actions
                 .forks
                 .creation
                 .create(create, None)
                 .await
-                .map_err(tool_error)?
+                .map_err(tool_error);
+            let id = self
+                .creation_result(key, result, confirmed)
+                .await?
                 .session_id;
+            *confirmed = Some(id);
             if let Some(name) = request.name.take() {
                 self.rename_session(authority, id, name).await?;
             }
@@ -659,6 +678,7 @@ fn copy_for_prompt(
     copy: SessionForkResponse,
     row: Option<&mut SessionToolUpdatedPayload>,
     authority: &Authority<'_>,
+    confirmed: &mut Option<SessionId>,
 ) -> ToolResult<(SessionId, Option<WorktreeId>)> {
     const RESULT: &str = "Fork created · First message not sent";
     let (session_id, worktree_id, files, failure) = match copy {
@@ -674,11 +694,11 @@ fn copy_for_prompt(
     if failure.is_none() && skipped.is_empty() {
         return Ok((session_id, Some(worktree_id)));
     }
-    let session_id = authority.display_id(session_id);
     if matches!(authority, Authority::Peer { .. }) {
-        return Err(AgentToolError::Refused(format!(
-            "{RESULT} · {session_id}\nCheck the copied files on the receiving computer."
-        )));
+        *confirmed = Some(session_id);
+        return Err(AgentToolError::Refused(
+            "Check the copied files on the receiving computer.".into(),
+        ));
     }
     let mut report = format!("{RESULT} · {session_id}\n");
     let body_limit = READ_PAGE_MAX_BYTES - report.len();

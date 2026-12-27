@@ -210,9 +210,10 @@ impl SessionMessageService {
         &self,
         owner: SessionId,
         id: QueueItemId,
+        digest: &str,
     ) -> Result<(), SessionSendError> {
         let _hold = self.deliveries.acquire(owner).await;
-        self.write_private(vec![peers::reserve_start(id, owner)])
+        self.write_private(vec![peers::reserve_start(id, owner, digest)])
             .await
     }
 
@@ -233,54 +234,82 @@ impl SessionMessageService {
         else {
             return Ok(None);
         };
+        if claim
+            .start_digest
+            .as_deref()
+            .is_some_and(|digest| digest != hash)
+        {
+            return Err(SessionSendError::Denied);
+        }
         let Some(row) = claim.delivery else {
+            if let Some(created) = claim.created {
+                return Err(SessionSendError::Refused(format!(
+                    "{created}\nFirst message not sent."
+                )));
+            }
             return Err(SessionSendError::Refused(
                 "This start was already requested. Check session_list before starting another \
                  session. No first message was queued by this retry."
                     .into(),
             ));
         };
-        if row.local != local || !row.binding.outgoing || row.binding.digest != hash {
+        if row.local != local
+            || !row.binding.outgoing
+            || row.binding.digest != hash
+            || row.binding.opening.is_some() != claim.created.is_some()
+        {
             return Err(SessionSendError::Denied);
         }
-        let state = if let Some(state) = row.terminal_state {
-            state
-        } else {
-            let send = self.original(&row).await?;
-            if send.waiting {
-                let bound = sidekicks_store::events::session::read::session_read_bound(
-                    &*self.directory.read_damaged_from_sequence,
-                    &local,
-                    None,
-                );
-                let state = send.state;
-                if let Some(answer) = self
-                    .directory
-                    .pool
-                    .read(ReadLength::Short, move |reader| {
-                        sidekicks_session::messaging::receipts::wait_result(reader, &send, bound)
-                            .map_err(SessionSendError::from)
-                    })
-                    .await?
-                {
-                    return Ok(Some(answer));
-                }
+        let replay = async {
+            let state = if let Some(state) = row.terminal_state {
                 state
             } else {
-                send.state
+                let send = self.original(&row).await?;
+                if send.waiting {
+                    let bound = sidekicks_store::events::session::read::session_read_bound(
+                        &*self.directory.read_damaged_from_sequence,
+                        &local,
+                        None,
+                    );
+                    let state = send.state;
+                    if let Some(answer) = self
+                        .directory
+                        .pool
+                        .read(ReadLength::Short, move |reader| {
+                            sidekicks_session::messaging::receipts::wait_result(
+                                reader, &send, bound,
+                            )
+                            .map_err(SessionSendError::from)
+                        })
+                        .await?
+                    {
+                        return Ok(Some(answer));
+                    }
+                    state
+                } else {
+                    send.state
+                }
+            };
+            let words = super::super::send::replay_words(state)?;
+            Ok(Some(match &claim.created {
+                Some(created) => format!("{created}\n{words}"),
+                None => words.into(),
+            }))
+        }
+        .await;
+        match (replay, claim.created) {
+            (Err(error), Some(created)) => {
+                let reason = match error {
+                    SessionSendError::Refused(reason) => reason,
+                    other => {
+                        tracing::warn!(%id, %other, "could not read the first peer message");
+                        "Could not confirm the first message. Check session_list.".into()
+                    }
+                };
+                Err(SessionSendError::Refused(format!("{created}\n{reason}")))
             }
-        };
-        let words = super::super::send::replay_words(state).map_err(|error| match error {
-            SessionSendError::Refused(reason) if row.binding.opening.is_some() => {
-                SessionSendError::Refused(format!("Started session {}. {reason}", row.binding.peer))
-            }
-            other => other,
-        })?;
-        Ok(Some(if row.binding.opening.is_some() {
-            format!("Started session {}. {words}", row.binding.peer)
-        } else {
-            words.into()
-        }))
+            (result, _) => result,
+        }
     }
 
     /// Publish acceptance only after the original tool event and route commit.

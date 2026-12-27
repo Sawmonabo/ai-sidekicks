@@ -85,6 +85,10 @@ pub fn pending(reader: &Connection) -> rusqlite::Result<Vec<QueueItemId>> {
 /// One claimed operation. A remote start has no delivery until the receiving
 /// host returns the new session and the caller admits its first message.
 pub struct Claim {
+    /// Original tool request, including caller identity, before creating a peer session.
+    pub start_digest: Option<String>,
+    /// The owner's creation result, independent of delivery of the first message.
+    pub created: Option<String>,
     /// Absent for a create with no confirmed admission.
     pub delivery: Option<Delivery>,
 }
@@ -99,17 +103,24 @@ pub fn find(reader: &Connection, id: QueueItemId) -> rusqlite::Result<Option<Del
 pub fn read_claim(reader: &Connection, id: QueueItemId) -> rusqlite::Result<Option<Claim>> {
     reader
         .prepare_cached(
-            "SELECT session_id, binding, terminal_state, terminal_turn, attempted, finished
+            "SELECT session_id, binding, terminal_state, terminal_turn, attempted, finished,
+                start_digest, creation_result
          FROM session_peer_deliveries WHERE message_id=?1",
         )?
         .query_row([id.text().as_str()], |row| {
             let owner = text_column(row, 0, |s| SessionId::new(&s))?;
+            let start_digest = row.get(6)?;
+            let created = row.get(7)?;
             let Some(binding) =
                 sidekicks_store::database::stored_column::optional_text_column(row, 1, |s| {
                     serde_json::from_str::<Binding>(&s)
                 })?
             else {
-                return Ok(Claim { delivery: None });
+                return Ok(Claim {
+                    start_digest,
+                    created,
+                    delivery: None,
+                });
             };
             let local = if binding.outgoing {
                 binding.route.source
@@ -119,6 +130,8 @@ pub fn read_claim(reader: &Connection, id: QueueItemId) -> rusqlite::Result<Opti
                 owner
             };
             Ok(Claim {
+                start_digest,
+                created,
                 delivery: Some(Delivery {
                     local,
                     owner,
@@ -139,15 +152,34 @@ pub fn read_claim(reader: &Connection, id: QueueItemId) -> rusqlite::Result<Opti
 
 /// Reserve the operation before asking another computer to create a session.
 /// A lost reply leaves no routable message and cannot authorize another start.
-pub fn reserve_start(id: QueueItemId, owner: SessionId) -> WriteStatement {
+pub fn reserve_start(id: QueueItemId, owner: SessionId, digest: &str) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
             "INSERT INTO session_peer_deliveries
-            (message_id, session_id, attempted, finished) VALUES (@message,@session,1,1)",
+            (message_id, session_id, start_digest, attempted, finished) VALUES (@message,@session,@digest,1,1)",
         ),
         bindings: StatementBindings::Named(vec![
             text_binding("@message", id.text().as_str()),
             text_binding("@session", owner.text().as_str()),
+            text_binding("@digest", digest),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Keep the creation proof before selecting files or registering a wait.
+pub fn created(id: QueueItemId, owner: SessionId, digest: &str, result: &str) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE session_peer_deliveries SET creation_result=@result
+                WHERE message_id=@message AND session_id=@session AND start_digest=@digest
+                  AND binding IS NULL AND creation_result IS NULL",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@message", id.text().as_str()),
+            text_binding("@session", owner.text().as_str()),
+            text_binding("@digest", digest),
+            text_binding("@result", result),
         ]),
         expected_row_count: Some(1),
     }
@@ -173,8 +205,9 @@ impl Delivery {
         Ok(WriteStatement {
             sql: Cow::Borrowed(if self.binding.outgoing && self.binding.opening.is_some() {
                 "UPDATE session_peer_deliveries SET binding=@binding, terminal_state=@state,
-                    attempted=0, finished=0
-                 WHERE message_id=@message AND session_id=@session AND binding IS NULL"
+                    start_digest=NULL, attempted=0, finished=0
+                 WHERE message_id=@message AND session_id=@session AND binding IS NULL
+                   AND start_digest=json_extract(@binding,'$.digest') AND creation_result IS NOT NULL"
             } else {
                 "INSERT INTO session_peer_deliveries
                  (message_id, session_id, binding, terminal_state)

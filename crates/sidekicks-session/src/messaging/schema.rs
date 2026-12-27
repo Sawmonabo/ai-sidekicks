@@ -88,14 +88,17 @@ CREATE TABLE session_paused_message_queue (
 CREATE INDEX idx_paused_messages_source ON session_paused_message_queue(source_session_id);
 
 -- One id on both computers. Hosted messages retain their original session event.
--- An external terminal has no local session log. Retain only its state and turn key.
+-- A terminal stores delivery state and a turn key without saving prompt or answer text.
 CREATE TABLE session_peer_deliveries (
   sequence       INTEGER PRIMARY KEY,
   message_id     TEXT NOT NULL UNIQUE,
   session_id     TEXT NOT NULL,
-  -- Only an unresolved peer start has no recipient. Never drain or report it as sent.
-  binding        TEXT CHECK ((binding IS NOT NULL AND json_valid(binding)) OR
-                   (binding IS NULL AND attempted = 1 AND finished = 1
+  -- Keep creation proof even when first delivery fails. On admission the
+  -- original request digest moves into the immutable delivery binding.
+  start_digest   TEXT,
+  creation_result TEXT,
+  binding        TEXT CHECK ((binding IS NOT NULL AND json_valid(binding) AND start_digest IS NULL) OR
+                   (binding IS NULL AND start_digest IS NOT NULL AND attempted = 1 AND finished = 1
                      AND terminal_state IS NULL AND terminal_turn IS NULL)),
   terminal_state TEXT,
   terminal_turn  TEXT,

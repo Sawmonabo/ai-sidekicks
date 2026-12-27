@@ -51,10 +51,24 @@ pub(super) fn register(
             let authority = call.authority();
             let key = creation_key(&call.endpoint, request.source, request.message_id);
             let _hold = starts.acquire(key.clone()).await;
-            peer_result(
-                call.executor.start_here(&authority, key, request).await,
-                |words| SessionPeerStartResponse::Refused { words },
-            )
+            let mut created = None;
+            let result = call
+                .executor
+                .start_here(&authority, key, request, &mut created)
+                .await;
+            let result = match result {
+                Err(AgentToolError::Failed(error)) if created.is_some() => {
+                    tracing::warn!(%error, "could not finish preparing the peer session");
+                    Err(AgentToolError::Refused(
+                        "Could not prepare the first message.".into(),
+                    ))
+                }
+                result => result,
+            };
+            peer_result(result, |words| SessionPeerStartResponse::Refused {
+                created,
+                words,
+            })
         })
     })
 }
@@ -128,7 +142,7 @@ impl SessionToolExecutor {
         }
         acting_level(call)?;
         messages
-            .reserve_peer_start(local, id)
+            .reserve_peer_start(local, id, hash)
             .await
             .map_err(send_error)?;
         let response = tokio::select! {
@@ -143,9 +157,22 @@ impl SessionToolExecutor {
                 ))
             })?,
         };
-        let (target, started, opening) = match response {
-            SessionPeerStartResponse::Refused { words } => {
+        let (created, prepared) = match response {
+            SessionPeerStartResponse::Refused {
+                words,
+                created: None,
+            } => {
                 return Err(AgentToolError::Refused(words));
+            }
+            SessionPeerStartResponse::Refused {
+                words,
+                created: Some(session),
+            } => {
+                let scoped = scoped_id(&owner.endpoint.machine, owner.endpoint.key, session);
+                (
+                    format!("Session {scoped} created"),
+                    Err(AgentToolError::Refused(words)),
+                )
             }
             SessionPeerStartResponse::Created {
                 target,
@@ -173,24 +200,33 @@ impl SessionToolExecutor {
                         LevelOrigin::CopiedSession { name }
                     }),
                 };
-                (target, started, *opening)
+                (started.to_string(), Ok((target, started.name, *opening)))
             }
         };
-        if opening.level > level {
-            return Err(AgentToolError::Refused(format!(
-                "Session {} created with a different permission level. First message not sent.",
-                started.id
-            )));
-        }
-        // Keep the exact registration even when the computer goes offline
-        // between answering the create and admitting the first message.
-        let endpoint = owner
-            .endpoint
-            .refreshed(&owner.grant)
-            .ok_or_else(unavailable)?;
         let wait = request.wait.unwrap_or_default();
-        let answer = self
-            .send_to_peer(
+        let answer = async {
+            // This proof belongs to the original invocation even when authority
+            // to post the first message disappears between the two effects.
+            messages
+                .writer
+                .write(vec![sidekicks_session::messaging::peers::created(
+                    id, local, hash, &created,
+                )])
+                .await
+                .map_err(AgentToolError::failed)?;
+            let (target, name, opening) = prepared?;
+            if opening.level > level {
+                return Err(AgentToolError::Refused(
+                    "The permission level changed. First message not sent.".into(),
+                ));
+            }
+            // Keep the exact registration even when the computer goes offline
+            // between answering the create and admitting the first message.
+            let endpoint = owner
+                .endpoint
+                .refreshed(&owner.grant)
+                .ok_or_else(unavailable)?;
+            self.send_to_peer(
                 call,
                 listing,
                 PeerPrompt {
@@ -201,7 +237,7 @@ impl SessionToolExecutor {
                         source: call.session_id,
                         target,
                     },
-                    name: started.name.clone(),
+                    name,
                     digest: hash.into(),
                     body: request.message.clone(),
                     files,
@@ -209,14 +245,13 @@ impl SessionToolExecutor {
                     opening: Some(opening),
                 },
             )
-            .await;
+            .await
+        }
+        .await;
         match answer {
             Ok(answer) if wait => Ok(Some(answer)),
-            Ok(answer) => Ok(Some(format!("{started}\n{answer}"))),
-            Err(error) => Err(super::super::start::prompt_error(
-                Some(&started.to_string()),
-                error,
-            )),
+            Ok(answer) => Ok(Some(format!("{created}\n{answer}"))),
+            Err(error) => Err(super::super::start::prompt_error(Some(&created), error)),
         }
     }
 
@@ -310,17 +345,18 @@ impl SessionToolExecutor {
         authority: &Authority<'_>,
         key: ClientUuid,
         request: SessionPeerStartRequest,
+        confirmed: &mut Option<SessionId>,
     ) -> ToolResult<SessionPeerStartResponse> {
         authority.check()?;
-        if self
+        if let Some(original) = self
             .actions
             .forks
             .creation
             .read_creation(key.clone())
             .await
             .map_err(tool_error)?
-            .is_some()
         {
+            *confirmed = Some(original.session_id);
             return Err(AgentToolError::Refused(
                 "This start was already requested. Check session_list for the original session."
                     .into(),
@@ -342,7 +378,9 @@ impl SessionToolExecutor {
             level: request.level,
             settings: request.settings,
         };
-        let (started, target) = self.create_start(authority, creation, None).await?;
+        let (started, target) = self
+            .create_start(authority, creation, None, confirmed)
+            .await?;
         let result = started.result;
         let opening = PeerOpening {
             level: result.level,

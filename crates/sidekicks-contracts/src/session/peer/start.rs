@@ -194,6 +194,14 @@ pub enum SessionPeerStartResponse {
     },
     /// The destination could not make a session ready for the prompt.
     Refused {
+        /// Session already created when its checkout or another preparation failed.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "SessionId")]
+        created: Option<SessionId>,
         /// The owner's explanation.
         words: String,
     },
