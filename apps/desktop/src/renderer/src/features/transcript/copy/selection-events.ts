@@ -85,9 +85,17 @@ export class SelectionEventSpanRecord {
   /**
    * The span noted for the record's ends, an end of the conversation's last event being
    * `conversationEnd`; `undefined` when either end's row was never held, or the end of the
-   * conversation is not known.
+   * conversation is not known. A whole copy always uses the two conversation ends.
    */
-  public readSpan(conversationEnd: SelectionEndEvent | undefined): SelectionEventSpan | undefined {
+  public readSpan(
+    conversationEnd: SelectionEndEvent | undefined,
+    whole = false,
+  ): SelectionEventSpan | undefined {
+    if (whole) {
+      return conversationEnd === undefined
+        ? undefined
+        : { start: CONVERSATION_START_EVENT, end: conversationEnd };
+    }
     const start = this.#start;
     const end = this.#end;
     if (start === undefined || end === undefined) {
@@ -294,7 +302,11 @@ async function readBackward(
     const page = readTranscriptPage(reply);
     pages.push(page.events.filter((event) => event.sequence >= downToSequence));
     const reachedStart = page.events.some((event) => event.sequence <= downToSequence);
-    next = reachedStart || !page.edge.hasMore ? undefined : page.edge.cursor;
+    if (reachedStart || !page.edge.hasMore) break;
+    if (page.edge.cursor === undefined || page.edge.cursor === next) {
+      throw new Error("The conversation page has no earlier cursor.");
+    }
+    next = page.edge.cursor;
   }
   return pages.reverse().flat();
 }

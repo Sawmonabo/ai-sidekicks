@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
@@ -6,6 +6,10 @@ import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboard
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
+import { useRegisterCommands } from "#renderer/registries/commands/hooks/useRegisterCommands.js";
+import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
+import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
+import { TRANSCRIPT_COMMAND_GROUP } from "../../contributions/commands.js";
 import { ForkPrompt } from "../../rows/ForkPrompt.js";
 import { classifyTranscriptRow } from "../../rows/kind.js";
 import { joinReplyText, drawnFlavorOf } from "../../copy/hooks/useReplyText.js";
@@ -18,13 +22,32 @@ import type { TranscriptWindowModel } from "../../window/transcript-window.js";
 /** A command addresses the same visible replies and latest forkable message as the transcript. */
 export function TranscriptCommands({
   session,
+  copyConversation,
   transcript,
   reveal,
 }: {
   readonly session: SessionStore;
+  readonly copyConversation: (() => Promise<void>) | undefined;
   readonly transcript: TranscriptWindowModel;
   readonly reveal: RowRevealContextValue;
 }): React.JSX.Element | null {
+  const palette = useMemo<readonly CommandDefinition[]>(
+    () =>
+      copyConversation === undefined
+        ? []
+        : [
+            {
+              id: "transcript.copyConversation",
+              title: "Copy conversation",
+              group: TRANSCRIPT_COMMAND_GROUP,
+              when: WHEN_SESSION_ACTIVE,
+              takesChord: false,
+              run: copyConversation,
+            },
+          ],
+    [copyConversation],
+  );
+  useRegisterCommands("transcript-copy", palette);
   const [fork, setFork] = useState<{ cursor: EventCursor; name: string }>();
   const sessionId = readSessionId(session.sessionId);
   const parts = useRef<readonly DrawnRowText[]>([]);

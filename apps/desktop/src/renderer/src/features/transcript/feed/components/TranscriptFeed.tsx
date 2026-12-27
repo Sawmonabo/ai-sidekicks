@@ -502,7 +502,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
         : { sessionStore: props.sessionStore, readPage, deriveRowSourceWindows },
     [props.sessionStore, readPage, deriveRowSourceWindows],
   );
-  const readSelection = useConversationCopy({
+  const { readSelection, copyConversation } = useConversationCopy({
     selectionTracker: viewport.selectionTracker,
     selectedRowKeys: viewport.selectedRowKeys,
     rowSourceWindows: { unfurledWindow: windows.unfurledWindow, transcriptWindow },
@@ -515,6 +515,11 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     history: copyHistory,
   });
 
+  const hasConversation =
+    transcriptWindow.viewportRows.length > 0 ||
+    history?.state.earlier.hasMore ||
+    history?.state.later.hasMore ||
+    history?.state.inside.hasMore;
   const hasActiveTurn =
     props.child === undefined
       ? transcriptWindow.liveRunIds.size > 0
@@ -553,6 +558,11 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       <div className="meridian-transcript-feed__head">
         {props.child === undefined && props.isActive !== false ? (
           <TranscriptCommands
+            copyConversation={
+              isDrawable && copyHistory !== undefined && hasConversation
+                ? copyConversation
+                : undefined
+            }
             session={props.sessionStore}
             transcript={windows.unfurledWindow}
             reveal={revealChannel}
