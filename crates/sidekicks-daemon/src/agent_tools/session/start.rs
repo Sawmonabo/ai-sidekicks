@@ -95,7 +95,9 @@ impl SessionToolExecutor {
         let source = request
             .from_session
             .as_ref()
-            .map(|reference| listing.resolve(call, reference, CallerReference::AnySession))
+            .map(|reference| {
+                listing.resolve(&call.session_id, reference, CallerReference::AnySession)
+            })
             .transpose()?;
         let files = self
             .message_files(call, request.files.take().unwrap_or_default())

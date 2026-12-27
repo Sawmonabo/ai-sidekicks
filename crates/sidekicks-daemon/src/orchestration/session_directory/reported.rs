@@ -5,8 +5,7 @@ use sidekicks_agent::tools::session::SessionReference;
 use sidekicks_agent::tools::session::errors::{SharedNameHolder, shared_name};
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::peer::PeerTarget;
-use sidekicks_contracts::session::peer::list::SessionListLine;
+use sidekicks_contracts::session::peer::{PeerTarget, ReportedSession};
 
 use super::{NO_PROJECT, SessionDirectoryEntry, SessionDirectoryListing};
 
@@ -36,24 +35,25 @@ impl SessionDirectoryListing {
 
     /// Match local ids and aliases before names, exactly like the local resolver.
     /// On a collision print all eligible ids rather than preferring one computer.
-    pub(crate) fn reported<'a, T>(
+    pub(crate) fn reported<'a, T: Copy>(
         &self,
         reference: &SessionReference,
-        sessions: &'a [T],
-        line: impl Fn(&T) -> (&SessionListLine, bool),
+        sessions: impl Iterator<Item = T> + Clone,
+        report: impl Fn(T) -> &'a ReportedSession,
         complete: bool,
-    ) -> Result<Option<&'a T>, String> {
+    ) -> Result<Option<T>, String> {
         let text = reference.as_str();
         let by_id = self.entries.iter().any(|entry| entry.matches_id(text))
-            || sessions.iter().any(|s| line(s).0.id == text);
+            || sessions
+                .clone()
+                .any(|session| report(session).line.id == text);
         let mut matches = sessions
-            .iter()
             .filter(|session| {
-                let (row, named) = line(session);
+                let row = report(*session);
                 if by_id {
-                    row.id == text
+                    row.line.id == text
                 } else {
-                    named && row.name == text
+                    row.named && row.line.name == text
                 }
             })
             .peekable();
@@ -78,7 +78,7 @@ impl SessionDirectoryListing {
             })
             .collect();
         holders.extend(matches.map(|entry| {
-            let (row, _) = line(entry);
+            let row = &report(entry).line;
             SharedNameHolder {
                 name: text,
                 id: &row.id,

@@ -19,7 +19,7 @@ use sidekicks_workspace::wsl::{distribution_place, join};
 
 use super::start::StartedSession;
 use super::{
-    CallerReference, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
+    CallerReference, Selected, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
     ToolResult,
 };
 use crate::agent_tools::AgentToolError;
@@ -54,7 +54,7 @@ impl SessionToolExecutor {
         if let Some(answer) = self.send_elsewhere(call, listing, &request).await? {
             return Ok(answer);
         }
-        let target = listing.resolve(call, &request.to, policy)?;
+        let target = listing.resolve(&call.session_id, &request.to, policy)?;
         let prompt = Prompt {
             body: request.message.into_string(),
             files: self
@@ -227,18 +227,17 @@ impl SessionToolExecutor {
         request: SessionStopArguments,
         origins: StopOrigins,
     ) -> ToolResult {
-        if let Some(choice) = self
-            .reports(call)
-            .await?
-            .resolve(listing, &request.session)?
-        {
-            return choice.stop(call, &origins).await;
-        }
-        let other = listing.resolve(
-            call,
+        let reports = self.reports(call).await?;
+        let other = match listing.select(
+            &reports,
+            &call.session_id,
             &request.session,
             CallerReference::Refused(not_stopped_self),
-        )?;
+        )? {
+            Selected::Peer(choice) => return choice.stop(call, &origins).await,
+            Selected::Local(other) => other,
+        };
+        drop(reports);
         self.stop_selected(&super::remote::Authority::Tool(call), other, origins)
             .await
     }

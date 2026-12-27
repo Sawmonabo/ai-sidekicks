@@ -16,12 +16,12 @@ use sidekicks_provider::driver::callback_tool::{
 };
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
-use super::directory::{Choice, Reports, unavailable};
+use super::directory::{Reports, unavailable};
 use super::{AgentToolError, PeerCall, Peers, SessionToolExecutor, ToolResult, answer};
 use crate::agent_tools::session::{
-    CallerReference, SessionDirectoryEntry, SessionDirectoryListing, acting_level,
+    CallerReference, Selected, SessionDirectoryEntry, SessionDirectoryListing, acting_level,
 };
-use crate::orchestration::session_directory::{THIS_SESSION, reported::scoped_id};
+use crate::orchestration::session_directory::reported::scoped_id;
 
 /// Authority at each write. A peer has the authenticated machine's grant only.
 pub(in crate::agent_tools::session) enum Authority<'a> {
@@ -41,11 +41,6 @@ pub(in crate::agent_tools::session) enum Authority<'a> {
 enum Operation<T> {
     Update(SessionUpdateArguments<T>),
     Group(SessionGroupArguments<T>),
-}
-
-enum Selected<'a> {
-    Local(&'a SessionDirectoryEntry),
-    Other(&'a Choice),
 }
 
 /// Register owner-only mutations. Duplicate registration fails startup.
@@ -96,17 +91,20 @@ impl<T> Operation<T> {
 impl Operation<SessionReference> {
     // The caller's own metadata never needs a network lookup.
     fn needs_reports(&self) -> bool {
+        let other = |reference: &SessionReference| {
+            !CallerReference::ThisNamesCaller.names_caller(reference.as_str())
+        };
         match self {
             Self::Update(update) => std::iter::once(&update.session)
                 .chain(&update.link)
                 .chain(&update.unlink)
-                .any(|r| r.as_str() != THIS_SESSION),
+                .any(other),
             Self::Group(group) => group
                 .project_session
                 .iter()
                 .chain(group.add.iter().flatten())
                 .chain(group.remove.iter().flatten())
-                .any(|r| r.as_str() != THIS_SESSION),
+                .any(other),
         }
     }
 
@@ -155,19 +153,20 @@ impl SessionToolExecutor {
         let mut owner = None;
         let mixed = request.mixed();
         let selected = request.resolve(|reference| {
-            if reference.as_str() != THIS_SESSION
-                && let Some(choice) = reports.resolve(listing, &reference)?
-            {
+            let selected = listing.select(
+                &reports,
+                &call.session_id,
+                &reference,
+                CallerReference::ThisNamesCaller,
+            )?;
+            if let Selected::Peer(choice) = selected {
                 owner.get_or_insert(choice);
-                return Ok(Selected::Other(choice));
             }
-            listing
-                .resolve(call, &reference, CallerReference::ThisNamesCaller)
-                .map(Selected::Local)
+            Ok(selected)
         })?;
         if let Some(peer) = owner {
             let request = selected.resolve(|item| match item {
-                Selected::Other(row) if peer.same_owner(row) => Ok(row.session.target),
+                Selected::Peer(row) if peer.same_owner(row) => Ok(row.session.target),
                 _ => Err(AgentToolError::Refused(mixed.into())),
             })?;
             acting_level(call)?;
@@ -181,7 +180,7 @@ impl SessionToolExecutor {
         }
         let request = selected.resolve(|item| match item {
             Selected::Local(entry) => Ok(entry),
-            Selected::Other(_) => Err(unavailable()),
+            Selected::Peer(_) => Err(unavailable()),
         })?;
         self.apply_organization(&Authority::Tool(call), request)
             .await

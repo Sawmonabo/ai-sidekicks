@@ -15,7 +15,7 @@ use sidekicks_provider::driver::session_control::{AskSideQuestionParams, SideQue
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::{
-    CallerReference, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
+    CallerReference, Selected, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
     ToolResult, tool_error,
 };
 use crate::agent_tools::AgentToolError;
@@ -36,17 +36,18 @@ impl SessionToolExecutor {
             self.reports(call).await?
         };
         let caller = self.actions.tasks.caller_of(call).await?;
-        let (name, copy, link) =
-            if let Some(selected) = reports.resolve(listing, &request.session)? {
+        let (name, copy, link) = match listing.select(
+            &reports,
+            &call.session_id,
+            &request.session,
+            CallerReference::Refused(not_asked_self),
+        )? {
+            Selected::Peer(selected) => {
                 let name = selected.session.line.name.clone();
                 let copy = selected.clone().ask_copy(request.question);
                 (name, Either::Left(copy), None)
-            } else {
-                let other = listing.resolve(
-                    call,
-                    &request.session,
-                    CallerReference::Refused(not_asked_self),
-                )?;
+            }
+            Selected::Local(other) => {
                 let copy = self
                     .prepare_question(other, request.question.into_string())
                     .await?;
@@ -56,7 +57,8 @@ impl SessionToolExecutor {
                     None
                 };
                 (other.label(), Either::Right(copy), link)
-            };
+            }
+        };
         // A background task retains only its chosen computer. Its cancellation drops
         // the one outstanding request, including after the original tool call returns.
         drop(reports);

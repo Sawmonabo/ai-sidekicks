@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::peer::SessionPeerStop;
 use sidekicks_contracts::session::peer::stop::SessionPeerStopRequest;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
@@ -21,12 +20,11 @@ impl Choice {
         origins: &StopOrigins,
     ) -> ToolResult {
         acting_level(call)?;
-        let id = SessionId::new(&self.session.line.id).map_err(|_| unavailable())?;
         self.answer::<SessionPeerStop>(
             &SessionPeerStopRequest {
                 source: call.session_id,
                 target: self.session.target,
-                turn: origins.remote_turn(id),
+                turn: origins.remote_turn(self.session_id()),
             },
             call.standing.as_ref(),
         )

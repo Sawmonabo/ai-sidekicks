@@ -9,14 +9,13 @@ use sidekicks_agent::tools::session::wait::{SessionWaitArguments, not_waiting_se
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_provider::driver::session_messages::{AwaitedSession, SessionWaitWording};
 use sidekicks_session::messaging::waits::WaitTarget;
 
-use super::remote::discovery::{Choice, unavailable, until_lost};
+use super::remote::discovery::{unavailable, until_lost};
 use super::{
-    CallerReference, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
+    CallerReference, Selected, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
     ToolResult, tool_error,
 };
 use crate::agent_tools::AgentToolError;
@@ -30,12 +29,6 @@ pub(super) struct WaitingCall {
 
 pub(super) fn wake_id() -> QueueItemId {
     QueueItemId::try_from(sidekicks_contracts::wire::id::mint_uuid_v7()).expect("a minted wake id")
-}
-
-#[derive(Clone, Copy)]
-enum Selected<'a> {
-    Local(&'a SessionDirectoryEntry),
-    Peer(&'a Choice),
 }
 
 impl SessionDirectoryEntry {
@@ -101,18 +94,15 @@ impl SessionToolExecutor {
         let mut seen = HashSet::new();
         let mut selected = Vec::new();
         for reference in references {
-            let (id, target) = if let Some(choice) = reports.resolve(listing, &reference)? {
-                (
-                    SessionId::new(&choice.session.line.id).map_err(AgentToolError::failed)?,
-                    Selected::Peer(choice),
-                )
-            } else {
-                let entry = listing.resolve(
-                    call,
-                    &reference,
-                    CallerReference::Refused(not_waiting_self),
-                )?;
-                (entry.session_id()?, Selected::Local(entry))
+            let target = listing.select(
+                &reports,
+                &call.session_id,
+                &reference,
+                CallerReference::Refused(not_waiting_self),
+            )?;
+            let id = match target {
+                Selected::Peer(choice) => choice.session_id(),
+                Selected::Local(entry) => entry.session_id()?,
             };
             if seen.insert(id) {
                 selected.push((id, target));

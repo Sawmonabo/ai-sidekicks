@@ -199,27 +199,27 @@ impl Reports {
         reference: &SessionReference,
     ) -> ToolResult<Option<Destination>> {
         self.check_owners()?;
-        let mut destinations = self.offline;
-        for choice in self.sessions {
-            let owner = &choice.owner;
-            destinations.push(Destination {
-                endpoint: owner.endpoint.clone(),
-                grant: owner.grant.clone(),
-                session: choice.session,
-            });
-        }
+        // Match borrowed addresses before cloning a grant for the one chosen send.
+        let offline = self
+            .offline
+            .iter()
+            .map(|row| (&row.endpoint, &row.grant, &row.session));
+        let live = self
+            .sessions
+            .iter()
+            .map(|choice| (&choice.owner.endpoint, &choice.owner.grant, &choice.session));
         let selected = listing
             .reported(
                 reference,
-                &destinations,
-                |entry| (&entry.session.line, entry.session.named),
+                offline.chain(live),
+                |(_, _, session)| session,
                 self.unread.is_empty(),
             )
             .map_err(AgentToolError::Refused)?;
-        Ok(selected.map(|entry| Destination {
-            endpoint: entry.endpoint.clone(),
-            grant: entry.grant.clone(),
-            session: entry.session.clone(),
+        Ok(selected.map(|(endpoint, grant, session)| Destination {
+            endpoint: endpoint.clone(),
+            grant: grant.clone(),
+            session: session.clone(),
         }))
     }
 
@@ -232,8 +232,8 @@ impl Reports {
         listing
             .reported(
                 reference,
-                &self.sessions,
-                |choice| (&choice.session.line, choice.session.named),
+                self.sessions.iter(),
+                |choice| &choice.session,
                 self.unread.is_empty(),
             )
             .map_err(AgentToolError::Refused)
@@ -356,6 +356,11 @@ impl Owner {
 }
 
 impl Choice {
+    /// The verified id used in waits and stop receipts, independent of display text.
+    pub(in crate::agent_tools::session) fn session_id(&self) -> SessionId {
+        self.scope(self.session.target.session_id)
+    }
+
     /// Bind continuation to this exact computer and key without exposing either.
     pub(in crate::agent_tools::session) fn scope(&self, caller: SessionId) -> SessionId {
         scoped_id(

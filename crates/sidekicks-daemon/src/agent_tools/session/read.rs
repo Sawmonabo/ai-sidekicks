@@ -34,9 +34,7 @@ use sidekicks_store::transcript::whole_patch::{
 
 use crate::agent_tools::AgentToolError;
 use crate::agent_tools::session::read::output::{LineCursor, LineCursorKey, LinePlace};
-use crate::orchestration::session_directory::{
-    CallerReference, SessionDirectory, resolve_session_reference,
-};
+use crate::orchestration::session_directory::{CallerReference, SessionDirectory};
 
 pub(crate) mod output;
 mod terminal;
@@ -116,20 +114,19 @@ pub(crate) async fn read_session(
         .read_entries()
         .await
         .map_err(AgentToolError::failed)?;
-    if let Some(choice) = peers.resolve(&listing, &arguments.session)? {
-        return choice.read(arguments, standing).await;
-    }
-    let target = resolve_session_reference(
-        &listing.entries,
-        &listing.unread,
+    match listing.select(
+        &peers,
         caller,
         &arguments.session,
         CallerReference::Refused(|name| {
             format!("{name} is this session. Choose another session to read.")
         }),
-    )
-    .map_err(AgentToolError::Refused)?;
-    read_selected(directory, sessions, cursor_key, target, arguments).await
+    )? {
+        super::Selected::Peer(choice) => choice.read(arguments, standing).await,
+        super::Selected::Local(target) => {
+            read_selected(directory, sessions, cursor_key, target, arguments).await
+        }
+    }
 }
 
 /// Read only the conversation resolved on its owning machine.

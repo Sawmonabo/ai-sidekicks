@@ -27,11 +27,11 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use crate::agent_tools::AgentToolError;
 use crate::agent_tools::session::list::{ListedSession, ListedSessions, read_listed_sessions};
 use crate::orchestration::session_directory::{
-    CallerReference, SessionDirectory, SessionDirectoryListing, resolve_session_reference,
+    CallerReference, SessionDirectory, SessionDirectoryListing,
 };
 
 use super::{
-    SessionToolExecutor, ToolResult,
+    Selected, SessionToolExecutor, ToolResult,
     remote::discovery::{self, Choice},
 };
 
@@ -88,22 +88,15 @@ async fn combined(
             entries: listed.iter().map(|s| s.entry.clone()).collect(),
             unread,
         };
-        if let Some(choice) = reports.resolve(&listing, reference)? {
-            let rows = reports
-                .by_owner()
-                .find(|rows| rows[0].same_owner(choice))
-                .expect("the resolved choice belongs to these reports");
-            sources.push(Source::Peer(rows, Some(choice.session.target)));
-        } else {
-            let entry = resolve_session_reference(
-                &listing.entries,
-                &listing.unread,
-                &caller,
-                reference,
-                CallerReference::AnySession,
-            )
-            .map_err(AgentToolError::Refused)?;
-            sources.push(Source::Local(Some(entry.hosted_id()?)));
+        match listing.select(&reports, &caller, reference, CallerReference::AnySession)? {
+            Selected::Peer(choice) => {
+                let rows = reports
+                    .by_owner()
+                    .find(|rows| rows[0].same_owner(choice))
+                    .expect("the resolved choice belongs to these reports");
+                sources.push(Source::Peer(rows, Some(choice.session.target)));
+            }
+            Selected::Local(entry) => sources.push(Source::Local(Some(entry.hosted_id()?))),
         }
     } else {
         sources.push(Source::Local(None));

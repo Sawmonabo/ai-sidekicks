@@ -62,21 +62,38 @@ pub(crate) struct SessionActions {
 
 type ToolResult<T = String> = Result<T, AgentToolError>;
 
+/// A local entry can use this computer's readers. A peer choice retains the
+/// connection and the exact conversation selected by its owner.
+#[derive(Clone, Copy)]
+enum Selected<'local, 'peer> {
+    Local(&'local SessionDirectoryEntry),
+    Peer(&'peer remote::discovery::Choice),
+}
+
 impl SessionDirectoryListing {
+    fn select<'local, 'peer>(
+        &'local self,
+        reports: &'peer remote::Reports,
+        caller: &SessionId,
+        reference: &SessionReference,
+        policy: CallerReference,
+    ) -> ToolResult<Selected<'local, 'peer>> {
+        if !policy.names_caller(reference.as_str())
+            && let Some(choice) = reports.resolve(self, reference)?
+        {
+            return Ok(Selected::Peer(choice));
+        }
+        self.resolve(caller, reference, policy).map(Selected::Local)
+    }
+
     fn resolve(
         &self,
-        call: &CallbackToolInvocation,
+        caller: &SessionId,
         reference: &SessionReference,
         policy: CallerReference,
     ) -> ToolResult<&SessionDirectoryEntry> {
-        resolve_session_reference(
-            &self.entries,
-            &self.unread,
-            &call.session_id,
-            reference,
-            policy,
-        )
-        .map_err(AgentToolError::Refused)
+        resolve_session_reference(&self.entries, &self.unread, caller, reference, policy)
+            .map_err(AgentToolError::Refused)
     }
 
     fn caller(&self, call: &CallbackToolInvocation) -> Option<&SessionDirectoryEntry> {

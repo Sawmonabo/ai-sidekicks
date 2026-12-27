@@ -150,6 +150,13 @@ impl SessionDirectoryEntry {
     }
 }
 
+impl CallerReference {
+    /// Only tools that reserve "this" bypass ordinary directory matching.
+    pub(crate) fn names_caller(self, reference: &str) -> bool {
+        matches!(self, Self::ThisNamesCaller) && reference == THIS_SESSION
+    }
+}
+
 /// Resolve a caller rule and both forms of id before considering a name. No choice
 /// between multiple records can depend on the order in which providers answered.
 pub(crate) fn resolve_session_reference<'directory>(
@@ -171,7 +178,7 @@ pub(crate) fn resolve_session_reference<'directory>(
                 .unwrap_or(reference),
         ));
     }
-    let this = matches!(policy, CallerReference::ThisNamesCaller) && reference == THIS_SESSION;
+    let this = policy.names_caller(reference);
     let mut matches: Vec<_> = entries
         .iter()
         .filter(|entry| {
