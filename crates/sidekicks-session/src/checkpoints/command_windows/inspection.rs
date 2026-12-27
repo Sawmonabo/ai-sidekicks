@@ -366,10 +366,11 @@ impl Inspection {
                     && changed.contains(&shadow.shadow_id)
             })
             .filter_map(|(shadow, _)| {
-                match files
-                    .open(shadow)
-                    .and_then(|mut file| copy_counting_lines(&mut file, &mut io::sink()))
-                {
+                match files.open(shadow).and_then(|file| {
+                    let lines = copy_counting_lines(&file, &mut io::sink())?;
+                    file.verify()?;
+                    Ok(lines)
+                }) {
                     Ok(lines) => Some((shadow.shadow_id, lines)),
                     Err(error) => {
                         tracing::warn!(

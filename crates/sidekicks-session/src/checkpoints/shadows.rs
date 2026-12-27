@@ -543,15 +543,43 @@ pub fn compare_shadow(shadow: &Shadow, now: Option<FileFacts>) -> ShadowComparis
 const SHADOW_PREFIX_BYTES: usize = 4096;
 
 /// The session's clone locations for inspection and Undo.
+#[derive(Clone, Copy)]
 pub(super) struct ShadowFiles<'a> {
     pub(super) data: &'a CaptureRoot,
     pub(super) session: SessionId,
     pub(super) volumes: &'a [VolumeFolder],
 }
 
-impl ShadowFiles<'_> {
+/// The original handle, facts and session selection for a large saved file.
+pub(super) struct SelectedClone<'a> {
+    pub(super) file: File,
+    facts: FileFacts,
+    files: ShadowFiles<'a>,
+    shadow: &'a Shadow,
+}
+
+impl SelectedClone<'_> {
+    /// Reject truncation, growth or displacement before publication.
+    pub(super) fn verify(&self) -> io::Result<()> {
+        let current = self.files.open(self.shadow)?;
+        if current.facts != self.facts || file_facts_of(&self.file)? != self.facts {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    }
+
+    /// Bound reads to the selected size and fail on early EOF.
+    pub(super) fn copy_to(&self, output: &mut dyn io::Write) -> io::Result<()> {
+        if io::copy(&mut (&self.file).take(self.facts.size), output)? != self.facts.size {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
+    }
+}
+
+impl<'a> ShadowFiles<'a> {
     /// Open the shadow's own name through the selected folder on the owning disk.
-    pub(super) fn open(&self, shadow: &Shadow) -> io::Result<File> {
+    pub(super) fn open(&self, shadow: &'a Shadow) -> io::Result<SelectedClone<'a>> {
         let ShadowContent::Cloned {
             clone_path,
             volume_id,
@@ -598,15 +626,19 @@ impl ShadowFiles<'_> {
                 &self.session,
             )))?
         };
-        if let Some(facts) = &shadow.facts
-            && file.metadata()?.len() != facts.size
-        {
+        let facts = file_facts_of(&file)?;
+        if facts.link_count != 1 || shadow.facts.is_none_or(|saved| saved.size != facts.size) {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "The saved clone is damaged",
             ));
         }
-        Ok(file)
+        Ok(SelectedClone {
+            file,
+            facts,
+            shadow,
+            files: *self,
+        })
     }
 }
 
@@ -641,8 +673,9 @@ pub(super) fn compare_shadow_prefix(
     }
     let mut previous = [0; SHADOW_PREFIX_BYTES];
     let mut current = [0; SHADOW_PREFIX_BYTES];
-    before.read_exact(&mut previous[..bytes])?;
+    before.file.read_exact(&mut previous[..bytes])?;
     after.read_exact(&mut current[..bytes])?;
+    before.verify()?;
     if file_facts_of(&after)? != facts {
         return Ok(ShadowComparison::Unverified);
     }

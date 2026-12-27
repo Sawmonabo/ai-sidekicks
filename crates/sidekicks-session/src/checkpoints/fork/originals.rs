@@ -242,7 +242,7 @@ impl CloneOriginal {
             session: self.parent,
             volumes: &self.original_volumes,
         };
-        let file = source.open(&self.original)?;
+        let image = source.open(&self.original)?;
         let root = &self.checkout.checkout_root;
         let path = Path::new(self.destination.as_str());
         let relative = path.strip_prefix(root).map_err(io::Error::other)?;
@@ -255,7 +255,7 @@ impl CloneOriginal {
             .take_shadow(
                 root,
                 relative,
-                Ok(RegularFileOpen::Opened(file)),
+                Ok(RegularFileOpen::Opened(image.file.try_clone()?)),
                 self.destination.clone(),
                 self.original.taken_at,
                 &mut |folder| {
@@ -272,6 +272,7 @@ impl CloneOriginal {
         if !matches!(clone.content, ShadowContent::Cloned { .. }) {
             return Err(io::Error::other("The saved large file could not be cloned"));
         }
+        image.verify()?;
         data.verify()?;
         self.checkout.require_original()?;
         Ok(clone)

@@ -2,7 +2,7 @@
 //! Applying the same plan checks the live checkout again before touching each path.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read as _, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,7 +46,7 @@ use super::command_windows::{CommandWindowSettleError, CommandWindows};
 use super::copies::{COPIES_LOCK, copies_folder};
 use super::restore_cuts::FilesPutBack;
 use super::schema::{CheckpointVersionContent, NotKeptReason};
-use super::shadows::{CaptureRoot, ShadowFiles};
+use super::shadows::{CaptureRoot, SelectedClone, ShadowFiles};
 use super::store::files::{CopyHold, FilePlan, FileRead, read_file_plan};
 use super::store::shadows::ShadowId;
 use super::store::{Checkpoint, CheckpointBoundary, CheckpointVersion};
@@ -658,7 +658,11 @@ impl FilePlan {
                     if file_facts_of(&file)? == *facts
                         && AfterImage::of(&file)? == current
                         && match &proof {
-                            Some(clone) => sidekicks_std::file::same_contents(&file, clone)?,
+                            Some(clone) => {
+                                let same = sidekicks_std::file::same_contents(&file, &clone.file)?;
+                                clone.verify()?;
+                                same
+                            }
                             None => true,
                         } =>
                 {
@@ -738,21 +742,25 @@ impl FilePlan {
                 shadow_id,
                 line_count,
             } => {
-                let mut image = self.open_clone(data, *shadow_id)?;
+                let image = self.open_clone(data, *shadow_id)?;
                 let mut lines = *line_count;
                 if !replace_regular_file_while(
                     target,
                     relative,
-                    ReplacementMode::Exact(file_mode_of(&image)?),
+                    ReplacementMode::Exact(file_mode_of(&image.file)?),
                     |file| {
                         if lines.is_some() {
-                            io::copy(&mut image, file)?;
+                            image.copy_to(file)?;
                         } else {
-                            lines = Some(copy_counting_lines(&mut image, file)?);
+                            lines = Some(copy_counting_lines(&image, file)?);
                         }
                         Ok(())
                     },
-                    check_current,
+                    || {
+                        let change = check_current()?;
+                        image.verify()?;
+                        Ok(change)
+                    },
                 )? {
                     return Ok(changed);
                 }
@@ -762,7 +770,11 @@ impl FilePlan {
         Ok(PathResult::Restored(lines))
     }
 
-    fn open_clone(&self, data: &CaptureRoot, id: ShadowId) -> io::Result<File> {
+    fn open_clone<'a>(
+        &'a self,
+        data: &'a CaptureRoot,
+        id: ShadowId,
+    ) -> io::Result<SelectedClone<'a>> {
         let shadow = self
             .shadows
             .get(&id)
@@ -807,15 +819,15 @@ fn parents_stand(target: &Path, parent: &Path) -> io::Result<bool> {
 }
 
 /// Stream a clone into the destination while counting its lines.
-pub(super) fn copy_counting_lines(image: &mut File, file: &mut dyn Write) -> io::Result<u64> {
+pub(super) fn copy_counting_lines(
+    image: &SelectedClone<'_>,
+    file: &mut dyn Write,
+) -> io::Result<u64> {
     let mut count = LineCount::default();
-    io::copy(
-        image,
-        &mut CountedFile {
-            file,
-            count: &mut count,
-        },
-    )?;
+    image.copy_to(&mut CountedFile {
+        file,
+        count: &mut count,
+    })?;
     Ok(count.lines())
 }
 
