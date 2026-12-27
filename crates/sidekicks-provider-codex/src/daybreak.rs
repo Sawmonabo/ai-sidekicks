@@ -376,16 +376,12 @@ pub(crate) async fn command(
     };
     let service = &source.service;
     let account = &source.provider_account_id;
-    let Some(connection) = source.connection.upgrade() else {
-        return Ok(None);
-    };
-    if !matches!(
-        service.kind(),
-        CodexServiceKind::Account | CodexServiceKind::Transient
-    ) || !service.serves_account_on(account, &connection)
-    {
+    if !service.kind().uses_app_settings() {
         return Ok(None);
     }
+    let Some(connection) = source.current_connection() else {
+        return Ok(None);
+    };
     let _payer = service.hold_payer(account, &connection)?;
     let folder = source.working_directory.as_deref().map(Path::new);
     let (choice, provider, live) = match target {

@@ -145,15 +145,10 @@ pub(crate) fn read_terminal_service_hooks(
 /// hook switch is composed here.
 pub(crate) fn compose_codex_service_arguments(input: &CodexServiceCommandLineInput) -> Vec<String> {
     let mut overrides = Vec::new();
-    if matches!(
-        input.kind,
-        CodexServiceKind::Account | CodexServiceKind::Transient
-    ) {
+    if input.kind.uses_app_settings() {
         overrides.push(compose_thread_unload_override(CODEX_THREAD_UNLOAD_DELAY));
         // A managed session's compaction bound is a share of the whole window.
         overrides.push("model_auto_compact_token_limit_scope=\"total\"".to_owned());
-    }
-    if input.kind.is_codex_browser_off() {
         overrides.push(CODEX_BROWSER_OFF_OVERRIDE.to_owned());
     }
     overrides.extend_from_slice(&input.additional_config_overrides);

@@ -637,13 +637,7 @@ impl CodexDriver {
                 params.session_id,
                 params.binding.provider_account_id.clone(),
                 |source, cache, live| async move {
-                    let listed = cache.compose_provider_command_list(&source, live).await?;
-                    Ok(listed
-                        .bindings
-                        .into_vec()
-                        .into_iter()
-                        .flat_map(|group| group.entries)
-                        .collect())
+                    Ok(cache.command_entries(&source, live).await?)
                 },
             )
             .await?;
@@ -704,7 +698,7 @@ impl CodexDriver {
             return Ok(known);
         };
         let service = &writer.source.service;
-        let Ok(connection) = service.connection() else {
+        let Some(connection) = writer.source.current_connection() else {
             return Ok(known);
         };
         let Some(payment) = service.current_payment(account, &connection) else {

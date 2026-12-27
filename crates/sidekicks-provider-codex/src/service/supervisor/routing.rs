@@ -34,7 +34,6 @@ use crate::delivery::rows::{CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND}
 use crate::event_normalizer::{CODEX_ITEM_METHOD_PREFIX, resolve_codex_frame_emission_route};
 use crate::hooks::tools::CodexHookTools;
 use crate::service::config_warnings::CodexConfigWarnings;
-use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::rate_limit_readings::CodexRateLimitReadings;
 use crate::service::supervisor::running_turns::CodexRunningTurns;
@@ -472,10 +471,7 @@ impl CodexService {
         // Held as any other after, since a helper's frame can come ahead of its spawn item; a
         // conversation the last terminal listing named is a terminal's, so its frame is taken.
         if TERMINAL_WATCHED_METHODS.contains(&method)
-            && matches!(
-                self.kind(),
-                CodexServiceKind::Terminal | CodexServiceKind::Joined
-            )
+            && !self.kind().uses_app_settings()
             && self.session_of_thread(&thread_id).is_none()
         {
             let is_remembered = self.terminal_conversations().remembers(&thread_id);

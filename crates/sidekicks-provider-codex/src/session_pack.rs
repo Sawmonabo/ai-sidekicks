@@ -57,34 +57,35 @@ pub(crate) async fn refresh_session(
     services: &CodexServiceRegistry,
     force_reload: bool,
 ) -> Result<bool, CodexError> {
-    let pack = record.service.load_skill_pack(record.session_id).await?;
+    let connection = record.service.connection()?;
+    let account = &record.provider_account_id;
+    let service = &record.service;
+    let pack = service
+        .load_skill_pack(record.session_id, account, &connection)
+        .await?;
     let prior = &record.thread_settings.skill_pack;
     let changed = pack.revision != prior.revision;
     let needs_fork = pack.disabled_paths != prior.disabled_paths;
     let disabled = pack.disabled_plugin_ids();
-    if changed || record.excluded_plugin_count != disabled.len() {
-        let params = json!({"threadId":record.thread_id,"disabledPluginIds":disabled});
-        record
-            .service
-            .connection()?
-            .request(THREAD_SETTINGS_UPDATE_METHOD, &params)
-            .await?;
-        record.excluded_plugin_count = disabled.len();
-    }
-    if changed || force_reload {
-        request_skills(
-            record.service.connection()?.as_ref(),
-            Some(
-                record
-                    .thread_settings
-                    .working_directory
-                    .to_string_lossy()
-                    .into_owned(),
-            ),
-            true,
-        )
-        .await?;
-        record.thread_settings.skill_pack = pack;
+    let update = changed || record.excluded_plugin_count != disabled.len();
+    if update || force_reload {
+        let _payer = service.hold_payer(account, &connection)?;
+        if update {
+            let params = json!({"threadId":record.thread_id,"disabledPluginIds":disabled});
+            connection
+                .request(THREAD_SETTINGS_UPDATE_METHOD, &params)
+                .await?;
+            record.excluded_plugin_count = disabled.len();
+        }
+        if changed || force_reload {
+            let folder = record
+                .thread_settings
+                .working_directory
+                .to_string_lossy()
+                .into_owned();
+            request_skills(&connection, Some(folder), true).await?;
+            record.thread_settings.skill_pack = pack;
+        }
     }
     let native = crate::agent_list::native_agents_changed(record, services).await;
     let callbacks = crate::agent_list::refresh_callback_agents(record).await;
@@ -142,13 +143,14 @@ impl CodexDriver {
                 .as_ref()
                 .map(|guest| &guest.place)
                 == place.as_ref()
-                && service.is_serving()
-                && service.provider_account_id().as_ref() == Some(&current)
+                && service.serves_account(&current)
         }) else {
             return Ok(Vec::new());
         };
+        let connection = service.connection()?;
+        let _payer = service.hold_payer(&current, &connection)?;
         let reply = request_skills(
-            service.connection()?.as_ref(),
+            &connection,
             Some(folder.to_string_lossy().into_owned()),
             force_reload,
         )

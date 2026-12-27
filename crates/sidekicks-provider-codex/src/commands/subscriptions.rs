@@ -158,10 +158,13 @@ impl CodexProviderCommandCache {
         if let Some(source) = (self.source_for)(session_id) {
             let cache = Arc::clone(self);
             tokio::spawn(async move {
-                let read = cache.compose_provider_command_list(&source, true).await;
+                let read = cache
+                    .command_entries(&source, true)
+                    .await
+                    .map(|entries| source.list(entries));
                 let list = cache
                     .settle_list_read(session_id, read.map_err(Into::into))
-                    .unwrap_or_else(|| source.list(source.binding(), Vec::new()));
+                    .unwrap_or_else(|| source.list(Vec::new()));
                 cache.deliver(session_id, listener_id, ticket, list);
             });
             return;
@@ -279,7 +282,8 @@ impl CodexProviderCommandCache {
                     CommandThread::Dormant
                 }
             });
-            Ok::<_, DriverError>(self.compose_provider_command_list(&source, false).await?)
+            let entries = self.command_entries(&source, false).await?;
+            Ok::<_, DriverError>(source.list(entries))
         };
         let result = if follows
             && let Some(service) = self.registry.serving_switching_service(guest.as_deref())

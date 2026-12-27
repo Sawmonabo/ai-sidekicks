@@ -233,11 +233,9 @@ impl CodexServiceKind {
         }
     }
 
-    /// Whether a service of this kind starts with Codex's own browser tool off: the daemon's own
-    /// service, whose sessions browse through the daemon's browser tools; never the terminal
-    /// service on the person's own Codex folder, whose terminals keep what the person chose, nor
-    /// one the daemon only joins.
-    pub(crate) const fn is_codex_browser_off(self) -> bool {
+    /// Account services and temporary readers use the app's settings. Terminal
+    /// services and connections to the person's own daemon retain their settings.
+    pub(crate) const fn uses_app_settings(self) -> bool {
         match self {
             Self::Account | Self::Transient => true,
             Self::Terminal | Self::Joined => false,

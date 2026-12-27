@@ -143,9 +143,8 @@ impl CodexDriver {
             .read_with_command_source(
                 session_id,
                 provider_account_id,
-                |source, cache, _| async move {
-                    let pack = source.service.load_skill_pack(session_id).await?;
-                    let listing = cache.read_listing(&source, &pack, true).await?;
+                |source, cache, live| async move {
+                    let (pack, listing) = cache.resolve_skills(&source, live).await?;
                     Ok::<_, DriverError>((pack, listing.skill_files))
                 },
             )

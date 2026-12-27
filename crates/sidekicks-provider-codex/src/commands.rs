@@ -37,7 +37,6 @@ use tokio::task::AbortHandle;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{SKILLS_LIST_METHOD, SkillsListParams};
 use crate::mcp::proxy::CodexProxy;
-use crate::service::home::CodexServiceKind;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
@@ -89,14 +88,10 @@ impl CodexCommandSource {
         })
     }
 
-    fn list(
-        &self,
-        binding: ProviderCommandBinding,
-        entries: Vec<ProviderCommandEntry>,
-    ) -> ProviderCommandListResponse {
+    fn list(&self, entries: Vec<ProviderCommandEntry>) -> ProviderCommandListResponse {
         let group = ProviderCommandBindingGroup {
             run_id: self.run_id,
-            binding,
+            binding: self.binding(),
             entries,
         };
         ProviderCommandListResponse {
@@ -104,21 +99,16 @@ impl CodexCommandSource {
         }
     }
 
-    fn is_current(&self) -> bool {
-        self.connection
-            .upgrade()
-            .is_some_and(|dial| match self.service.kind() {
-                CodexServiceKind::Account | CodexServiceKind::Transient => self
-                    .service
-                    .serves_account_on(&self.provider_account_id, &dial),
-                CodexServiceKind::Terminal | CodexServiceKind::Joined => {
-                    !dial.is_closed()
-                        && self
-                            .service
-                            .connection()
-                            .is_ok_and(|current| Arc::ptr_eq(&current, &dial))
-                }
-            })
+    /// Never follow a reconnect or payer switch with a request prepared from an old view.
+    pub(crate) fn current_connection(&self) -> Option<Arc<CodexAppServerConnection>> {
+        self.connection.upgrade().filter(|dial| {
+            if self.service.kind().uses_app_settings() {
+                self.service
+                    .serves_account_on(&self.provider_account_id, dial)
+            } else {
+                self.service.is_current_connection(dial)
+            }
+        })
     }
 
     /// The source of a session with no live process: `service` on `provider_account_id`'s
@@ -303,20 +293,19 @@ impl CodexProviderCommandCache {
         })
     }
 
-    /// The whole command list of one session: a live session's held listing, read once, or for a
-    /// session with no live process a fresh read held nowhere.
-    pub(crate) async fn compose_provider_command_list(
+    /// Add current prompts and provider commands to a live session's cached skills
+    /// or an uncached read on its recorded home. Reject a displaced source.
+    pub(crate) async fn command_entries(
         &self,
         source: &CodexCommandSource,
         live: bool,
-    ) -> Result<ProviderCommandListResponse, CodexError> {
+    ) -> Result<Vec<ProviderCommandEntry>, CodexError> {
         let binding = source.binding();
         let registration = source.prompt_registration();
         let mut entries = if live {
             self.held_listing_for(source).await?
         } else {
-            let pack = source.service.load_skill_pack(source.session_id).await?;
-            self.read_listing(source, &pack, false).await?
+            self.read_listing(source, false).await?.1
         }
         .entries;
         entries.extend(
@@ -327,11 +316,16 @@ impl CodexProviderCommandCache {
         );
         if let (Some(port), Some(registration)) = (self.server_prompts.port(), registration) {
             entries.extend(
-                port.read_prompts(source.session_id, binding.clone(), registration)
+                port.read_prompts(source.session_id, binding, registration)
                     .await,
             );
         }
-        if !source.is_current()
+        self.check_source(source, live)?;
+        Ok(entries)
+    }
+
+    fn check_source(&self, source: &CodexCommandSource, live: bool) -> Result<(), CodexError> {
+        if source.current_connection().is_none()
             || (live
                 && (self.source_for)(source.session_id).is_none_or(|now| {
                     !source.connection.ptr_eq(&now.connection)
@@ -344,28 +338,47 @@ impl CodexProviderCommandCache {
         {
             return Err(CodexError::Driver(crate::account::switch::changed_service()));
         }
-        Ok(source.list(binding, entries))
+        Ok(())
     }
 
-    /// Reads the provider after installing `pack`. A pick can arrive before a live list refresh.
-    pub(crate) async fn read_listing(
+    /// Resolve picks from the same fresh, authorized pack that produced their listing.
+    pub(crate) async fn resolve_skills(
         &self,
         source: &CodexCommandSource,
-        pack: &SkillPack,
+        live: bool,
+    ) -> Result<(Arc<SkillPack>, CodexSkillListing), CodexError> {
+        let read = self.read_listing(source, true).await?;
+        self.check_source(source, live)?;
+        Ok(read)
+    }
+
+    async fn read_listing(
+        &self,
+        source: &CodexCommandSource,
         force_reload: bool,
-    ) -> Result<CodexSkillListing, CodexError> {
-        let reply = request_skills(
-            source.service.connection()?.as_ref(),
-            source.working_directory.clone(),
-            force_reload,
-        )
-        .await?;
-        self.read_reply(
+    ) -> Result<(Arc<SkillPack>, CodexSkillListing), CodexError> {
+        let connection = source
+            .current_connection()
+            .ok_or_else(|| CodexError::Driver(crate::account::switch::changed_service()))?;
+        let service = &source.service;
+        let account = &source.provider_account_id;
+        let pack = service
+            .load_skill_pack(source.session_id, account, &connection)
+            .await?;
+        let _payer = service
+            .kind()
+            .uses_app_settings()
+            .then(|| service.hold_payer(account, &connection))
+            .transpose()?;
+        let reply =
+            request_skills(&connection, source.working_directory.clone(), force_reload).await?;
+        let listing = self.read_reply(
             source.session_id,
             &reply,
             source.provider_account_id.clone(),
-            pack,
-        )
+            &pack,
+        )?;
+        Ok((pack, listing))
     }
 
     /// Clears a session's listing and generation together; a read in flight then stores nothing.
@@ -396,11 +409,10 @@ impl CodexProviderCommandCache {
                 .entry(source.session_id)
                 .or_insert_with(|| self.next_generation.fetch_add(1, Ordering::Relaxed))
         };
-        let pack = source.service.load_skill_pack(source.session_id).await?;
-        let listing = self.read_listing(source, &pack, false).await?;
-        let current = source.is_current();
+        let (_, listing) = self.read_listing(source, false).await?;
+        self.check_source(source, true)?;
         let mut state = lock(&self.state);
-        if current && state.generation_by_session.get(&source.session_id) == Some(&generation) {
+        if state.generation_by_session.get(&source.session_id) == Some(&generation) {
             state.listings.insert(source.session_id, listing.clone());
         }
         Ok(listing)

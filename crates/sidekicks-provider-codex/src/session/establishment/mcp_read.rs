@@ -157,7 +157,9 @@ impl<'a> CodexCall<'a> {
         // Only a connection serving a managed publication can install a pack.
         // A replacement without one cannot inherit the old account's grants.
         settings.skill_pack = if self.connection.files.is_some() {
-            self.service.load_skill_pack(session_id).await?
+            self.service
+                .load_skill_pack(session_id, self.account, self.connection)
+                .await?
         } else {
             Arc::default()
         };

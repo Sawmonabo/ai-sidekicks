@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use serde_json::json;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::wsl::process_path;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -35,6 +36,8 @@ impl CodexService {
     pub(crate) async fn load_skill_pack(
         &self,
         session_id: SessionId,
+        account: &ProviderAccountId,
+        expected: &CodexAppServerConnection,
     ) -> Result<Arc<SkillPack>, CodexError> {
         if !accounts::managed(self, &self.launch_personal_home()) {
             return Ok(Arc::default());
@@ -54,7 +57,10 @@ impl CodexService {
         let mut installed = self.installed_skills.lock().await;
         let pack = prepare.await.map_err(CodexError::Driver)?;
         let connection = self.connection()?;
-        let (payer, login) = self.hold_settings_payer(&connection)?;
+        if !std::ptr::eq(connection.as_ref(), expected) {
+            return Err(crate::service::command::changed_command_home());
+        }
+        let (payer, login) = self.hold_settings_payer(account, &connection)?;
         let personal = self.launch_personal_home();
         let first = !installed.connection.ptr_eq(&Arc::downgrade(&connection));
         let install = first || installed.revisions.get(&pack.name) != Some(&pack.plugin_revision);
@@ -143,7 +149,13 @@ impl CodexService {
     ) -> Result<(), CodexError> {
         let _installed = self.installed_skills.lock().await;
         let connection = self.connection()?;
-        let (_payer, login) = self.hold_settings_payer(&connection)?;
+        let account = self
+            .provider_account_id()
+            .ok_or_else(|| CodexError::Transport {
+                detail: "Codex has not confirmed the account for this service.".to_owned(),
+                cause: None,
+            })?;
+        let (_payer, login) = self.hold_settings_payer(&account, &connection)?;
         self.refresh_settings(&connection, &login, reconcile, false)
             .await?;
         Ok(())
@@ -153,15 +165,10 @@ impl CodexService {
     // payer's policy without switching or replacing the connection.
     fn hold_settings_payer(
         &self,
+        account: &ProviderAccountId,
         connection: &CodexAppServerConnection,
     ) -> Result<(CodexTurnLease, CancellationToken), CodexError> {
-        let account = self
-            .provider_account_id()
-            .ok_or_else(|| CodexError::Transport {
-                detail: "Codex has not confirmed the account for this service.".to_owned(),
-                cause: None,
-            })?;
-        let payer = self.hold_payer(&account, connection)?;
+        let payer = self.hold_payer(account, connection)?;
         Ok((payer, self.settings_admission()?))
     }
 
