@@ -376,7 +376,7 @@ async fn terminal_items(
               WHERE run.id = ?1 AND json_extract(edge.value, '$.sourceHandle') LIKE 'outputs/main/%'
             )
             SELECT step.output_ref FROM workflow_steps AS step
-            WHERE step.workflow_run_id = ?1 AND step.status IN (?2, ?3)
+            WHERE step.workflow_run_id = ?1 AND step.is_active AND step.status IN (?2, ?3)
               AND step.node_id NOT IN (SELECT node_id FROM sources)
             ORDER BY step.execution_index",
             )?;

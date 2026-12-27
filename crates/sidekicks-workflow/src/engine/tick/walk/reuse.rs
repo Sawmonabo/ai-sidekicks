@@ -56,6 +56,27 @@ impl RunWalk {
         walk
     }
 
+    /// Resolves a node run's sealed target against a new graph. Losing the target would
+    /// turn a partial run into a whole run, so only a whole run can return no target.
+    pub(crate) fn repin_target(&self, graph: &RunGraph) -> Result<Option<usize>, WorkflowNodeId> {
+        // A repair keeps the original input. Reusing its trigger id for a regular node
+        // would run a different trigger and feed that input to the wrong node.
+        let trigger = &self.graph.node(self.graph.trigger()).id;
+        if trigger != &graph.node(graph.trigger()).id {
+            return Err(trigger.clone());
+        }
+        self.sealed
+            .map(|place| {
+                let id = &self.graph.node(place).id;
+                if graph.is_on_main_flow(id) {
+                    Ok(graph.place(id))
+                } else {
+                    Err(id.clone())
+                }
+            })
+            .transpose()
+    }
+
     /// The walk of this walk's run over `graph`, another version's, readying no place outside
     /// `covered`, by place, sealing a node run's target where `graph` holds it, and settling again
     /// each step of `kept`, in execution order, the next one each time the walk readies its node;
@@ -66,13 +87,10 @@ impl RunWalk {
         &self,
         graph: Arc<RunGraph>,
         covered: Arc<[bool]>,
+        sealed: Option<usize>,
         kept: Vec<KeptStep>,
         again: &[WorkflowStepKey],
     ) -> Self {
-        // A node run's target stays sealed where the version holds it.
-        let sealed = self
-            .sealed
-            .and_then(|place| graph.find_place(&self.graph.node(place).id));
         let mut walk = Self::reusing(graph, self.run_id, Some(covered), sealed, Vec::new());
         walk.next_execution_index = self.next_execution_index;
         for step in kept {

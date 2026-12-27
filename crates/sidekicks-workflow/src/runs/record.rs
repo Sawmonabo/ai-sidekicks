@@ -162,6 +162,10 @@ pub(crate) struct StoredWorkflowStep {
     pub(crate) execution_index: SafeInt<0>,
     /// Per input slot, the feed that fed it, or `None` for a slot nothing fed.
     pub(crate) source: Vec<Option<WorkflowStepSource>>,
+    /// The run's pin when this execution was readied.
+    pub(crate) workflow_version_id: WorkflowVersionId,
+    /// Whether a later repair has kept this execution in the walk.
+    pub(crate) is_active: bool,
     /// The version whose step originally produced this reused output.
     pub(crate) reused_version_id: Option<WorkflowVersionId>,
     /// The hash of the pinned output, including one given by a reused step.
@@ -557,6 +561,7 @@ pub(crate) fn stored_run_from_row(row: &Row<'_>) -> rusqlite::Result<StoredWorkf
 pub(crate) const STEP_COLUMNS: &str = "step.node_id AS step_node_id,
   step.attempt AS step_attempt, step.execution_index AS step_execution_index,
   step.source_json AS step_source_json, step.status AS step_status,
+  step.workflow_version_id AS step_version_id, step.is_active AS step_is_active,
   json_extract(step.reused_from_json, '$.workflowVersionId') AS step_reused_version_id,
   step.pin_hash AS step_pin_hash,
   step.permission_level AS step_permission_level,
@@ -582,6 +587,10 @@ pub(crate) fn stored_step_from_row(
         attempt: safe_int_column(row, column(row, "step_attempt")?)?,
         execution_index: safe_int_column(row, column(row, "step_execution_index")?)?,
         source: json_column(row, "step_source_json")?,
+        workflow_version_id: text_column(row, column(row, "step_version_id")?, |text| {
+            WorkflowVersionId::new(&text)
+        })?,
+        is_active: row.get(column(row, "step_is_active")?)?,
         reused_version_id: optional_text_column(
             row,
             column(row, "step_reused_version_id")?,

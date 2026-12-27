@@ -49,7 +49,9 @@ static ACTION_SQL: LazyLock<String> = LazyLock::new(|| {
         fix.session_id AS fix_session_id, fix.execution_index AS fix_position,
         request.client_idempotency_key AS fix_key, {FIX_SENT} AS sent
       FROM workflow_runs AS run
-      JOIN workflow_versions AS version ON version.id = run.workflow_version_id
+      LEFT JOIN workflow_steps AS execution
+        ON execution.workflow_run_id = run.id AND execution.execution_index = @execution_index
+      JOIN workflow_versions AS version ON version.id = COALESCE(execution.workflow_version_id, run.workflow_version_id)
       LEFT JOIN run_execution_contexts AS root ON root.run_id = run.id
       LEFT JOIN workspaces AS workspace ON workspace.id = root.workspace_id
       LEFT JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id

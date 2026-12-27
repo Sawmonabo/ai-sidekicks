@@ -6,8 +6,9 @@
 
 use super::WorkflowEngine;
 use super::ports::StepPayloadArtifacts;
+use super::tick::run_status::{KEPT_SUMMARY_SQL, kept_indices};
 use futures::FutureExt as _;
-use rusqlite::OptionalExtension as _;
+use rusqlite::{OptionalExtension as _, named_params};
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -32,7 +33,9 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
-use sidekicks_contracts::workflow::run::events::WorkflowResultsPostedPayload;
+use sidekicks_contracts::workflow::run::events::{
+    WorkflowResultsPostedPayload, WorkflowRunResumedPayload,
+};
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
 use sidekicks_ipc::domain_error::DomainError;
@@ -178,14 +181,36 @@ impl RunResults {
         pool: &DatabaseReadPool,
         artifacts: Arc<dyn StepPayloadArtifacts>,
         run_id: WorkflowRunId,
+        resumed: Option<&WorkflowRunResumedPayload>,
     ) -> Result<Self, WorkflowResultsPostError> {
+        let repair = resumed.and_then(|event| {
+            Some((
+                event.repinned_to_workflow_version_id?,
+                kept_indices(&event.kept_steps),
+            ))
+        });
         pool.read(ReadLength::Short, move |reader| {
             let snapshot = reader.unchecked_transaction()?;
-            let result = Self::from_snapshot(&snapshot, &*artifacts, run_id)?.ok_or(
+            let mut result = Self::from_snapshot(&snapshot, &*artifacts, run_id)?.ok_or(
                 WorkflowNotFound::Run {
                     workflow_run_id: run_id,
                 },
             )?;
+            if let Some((version, kept)) = repair {
+                // A repair can end the walk immediately, before its new pin is committed.
+                let sql = format!(
+                    "SELECT json_extract(version.definition_body, '$.name'), {}
+                     FROM workflow_runs AS run JOIN workflow_versions AS version
+                       ON version.id = @version WHERE run.id = @id",
+                    *KEPT_SUMMARY_SQL
+                );
+                (result.name, result.summary) = snapshot.query_row(
+                    &sql,
+                    named_params! { "@id": run_id.text().as_str(), "@version": version.text().as_str(), "@kept": kept },
+                    |row| Ok((text_column(row, 0, closed_word)?, optional_text_column(row, 1, closed_word)?)),
+                )?;
+                result.version_id = version;
+            }
             snapshot.commit()?;
             Ok::<_, WorkflowResultsPostError>(result)
         })
@@ -288,8 +313,13 @@ impl WorkflowResultsPoster {
         &self,
         workflow_run_id: WorkflowRunId,
     ) -> Result<RunResults, HandlerError> {
-        let source =
-            RunResults::read(&self.pool, Arc::clone(&self.artifacts), workflow_run_id).await?;
+        let source = RunResults::read(
+            &self.pool,
+            Arc::clone(&self.artifacts),
+            workflow_run_id,
+            None,
+        )
+        .await?;
         if source.finished_at.is_none() {
             return Err(WorkflowResultsPostError::Unfinished { workflow_run_id }.into());
         }

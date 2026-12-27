@@ -433,6 +433,10 @@ CREATE INDEX idx_human_phase_form_state_step ON human_phase_form_state(workflow_
 -- re-armed from the row when the daemon starts.
 CREATE TABLE workflow_steps (
   workflow_run_id   TEXT NOT NULL REFERENCES workflow_runs(id),
+  -- The pin when this execution was readied never changes. A repair retires earlier
+  -- executions that it did not keep, leaving them readable in the run's history.
+  workflow_version_id TEXT NOT NULL REFERENCES workflow_versions(id),
+  is_active         INTEGER NOT NULL DEFAULT 1 CHECK(is_active IN (0, 1)),
   node_id           TEXT NOT NULL,                 -- the node in the pinned version
   attempt           INTEGER NOT NULL,              -- from 1; a retry of the node at one point
   -- Per run, a total order: what happened when, whatever the graph's shape.

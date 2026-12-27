@@ -26,6 +26,7 @@ import type { RunControlAvailability } from "#renderer/features/workflows/runs/c
 import {
   nodeExecution,
   nodePasses,
+  stepDataVersionId,
   executionWords,
 } from "#renderer/features/workflows/runs/steps.js";
 import type { HeldStepAnswer } from "../held-answer.js";
@@ -149,7 +150,7 @@ function StepBody(
   const [selectedTab, setTab] = useState<StepTab>();
   const tab = selectedTab ?? (step.status === "failed" ? "error" : "output");
   const [view, setView] = useState<StepPayloadView>("table");
-  const versionId = step.reusedVersionId ?? run.workflowVersionId;
+  const versionId = stepDataVersionId(step);
   const document = props.documents?.versions.get(versionId);
   const versionNumber = props.documents?.versionNumbers.get(versionId);
   const node = findDocumentNode(document, step.nodeId);
@@ -166,6 +167,16 @@ function StepBody(
     );
   } else if (step.pinHash !== undefined) {
     sources.unshift(["This step used pinned data."]);
+  }
+  if (
+    step.workflowVersionId !== run.workflowVersionId &&
+    versionNumber !== undefined &&
+    step.reusedVersionId === undefined
+  ) {
+    sources.unshift([
+      step.isActive ? "Kept from version v" : "Ran on version v",
+      { wire: formatCount(versionNumber) },
+    ]);
   }
   const childRunId = step.childWorkflowRunId;
   const label = `${STEP_TAB_LABELS[tab]} of ${currentName}`;

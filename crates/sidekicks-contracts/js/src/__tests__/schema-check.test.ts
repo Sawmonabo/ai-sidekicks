@@ -159,6 +159,8 @@ describe("the generated checks of tagged unions", () => {
 // and a member no arm declares is still refused.
 const WAITING_STEP = {
   status: "waiting",
+  workflowVersionId: "019b7a40-0280-75e5-8510-ada11a5a7002",
+  isActive: true,
   workflowRunId: "9b2f1c3e-4d5a-4b6c-8d7e-0f1a2b3c4d5e",
   nodeId: "review",
   attempt: 1,
@@ -167,6 +169,7 @@ const WAITING_STEP = {
   startedAt: "2026-11-09T06:00:00.000Z",
   inputRef: { kind: "inline", items: [] },
   outputRef: { kind: "inline", items: [] },
+  outputItemCounts: [],
   logRef: { kind: "inline", items: [] },
   totalMemoryWaitMs: 0,
 };

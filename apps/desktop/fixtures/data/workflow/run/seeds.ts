@@ -16,6 +16,7 @@ import type {
   WorkflowDefinitionId,
   WorkflowDocument,
   WorkflowNodeId,
+  WorkflowVersionId,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import {
   type WorkflowRunStatus,
@@ -143,13 +144,19 @@ export function singleOutput(
   return { outputRef, outputItemCounts: [count] };
 }
 
-function steps(runId: WorkflowRunId, seeds: readonly StepSeed[]): WorkflowStep[] {
+function steps(
+  runId: WorkflowRunId,
+  workflowVersionId: WorkflowVersionId,
+  seeds: readonly StepSeed[],
+): WorkflowStep[] {
   return seeds.map((seed, index): WorkflowStep => {
     const previous = seeds[index - 1];
     const stopped = seed.status === "stopped";
     const finished = seed.finishedMinutesAgo !== undefined;
     return {
       workflowRunId: runId,
+      workflowVersionId,
+      isActive: true,
       nodeId: seed.nodeId as WorkflowNodeId,
       attempt: seed.attempt ?? 1,
       executionIndex: index,
@@ -330,7 +337,7 @@ export function buildRunRecord(seed: RunSeed): WorkflowRunRecord {
       `run ${seed.id} names ${workflowVersionId}, which ${definitionName} lacks`,
     );
   }
-  const runSteps = steps(workflowRunId, seed.steps);
+  const runSteps = steps(workflowRunId, workflowVersionId, seed.steps);
   const spent = runSteps.reduce((total, step) => total + (step.cost?.total.usdMicros ?? 0), 0);
   const isCaptured = seed.executionContextCaptured ?? true;
   return {

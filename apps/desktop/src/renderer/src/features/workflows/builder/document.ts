@@ -25,6 +25,7 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/definition/refusals";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
+import { stepDataVersionId } from "../runs/steps.js";
 import { latestStepByNode } from "../runs/page/graph/node-views.js";
 import { workflowNodes } from "../canvas/nodes.js";
 import { kindOf } from "../canvas/kinds.js";
@@ -334,7 +335,9 @@ export function dirtyNodes(
         for (const edge of downstream.get(node) ?? [])
           if (parseWorkflowHandle(edge.sourceHandle).type === "tool") changed.add(edge.target);
       }
-      if ((latest.get(node)?.reusedVersionId ?? run.workflowVersionId) === id) dirty.add(node);
+      const step = latest.get(node);
+      if ((step === undefined ? run.workflowVersionId : stepDataVersionId(step)) === id)
+        dirty.add(node);
     }
   }
   for (const { id } of nodes) {

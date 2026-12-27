@@ -444,9 +444,9 @@ fn insert_step_row(connection: &Connection, run_id: &str, row: &StepRow<'_>) {
             "INSERT INTO workflow_steps (workflow_run_id, node_id, attempt, execution_index, \
              status, wait_cause, wait_account_id, resume_at, wait_started_at, wait_id, \
              started_at, finished_at, source_json, output_item_counts_json, input_ref, \
-             output_ref, log_ref, pin_hash, reused_from_json) \
+             output_ref, log_ref, pin_hash, reused_from_json, workflow_version_id) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?15, \
-             ?16, ?17)",
+             ?16, ?17, (SELECT workflow_version_id FROM workflow_runs WHERE id = ?1))",
             params![
                 run_id,
                 row.node_id,

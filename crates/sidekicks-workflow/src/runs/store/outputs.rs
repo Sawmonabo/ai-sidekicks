@@ -17,21 +17,21 @@ use super::{WorkflowRunStore, WorkflowRunStoreError};
 use crate::not_found::WorkflowNotFound;
 
 // Keep the run's row even when it has no matching step, distinguishing an empty list from a
-// missing run. The pinned version determines which nodes are agent or human steps.
+// missing run. Each execution's own version determines which nodes are agent or human steps.
 static OUTPUTS_SQL: LazyLock<String> = LazyLock::new(|| {
     let succeeded = <&'static str>::from(WorkflowStepStatus::Succeeded);
     let failed = <&'static str>::from(WorkflowStepStatus::Failed);
     format!(
         "SELECT step.node_id, step.execution_index, step.status, step.finished_at, step.output_ref
        FROM workflow_runs AS run
-       JOIN workflow_versions AS version ON version.id = run.workflow_version_id
        LEFT JOIN workflow_steps AS step
          ON step.workflow_run_id = run.id AND step.status IN ('{succeeded}', '{failed}')
         AND step.node_id IN (
           SELECT json_extract(node.value, '$.id')
-            FROM json_each(version.definition_body, '$.nodes') AS node
-           WHERE json_extract(node.value, '$.kind') GLOB 'agent.*'
-              OR json_extract(node.value, '$.kind') GLOB 'human.*'
+            FROM workflow_versions AS version, json_each(version.definition_body, '$.nodes') AS node
+           WHERE version.id = step.workflow_version_id
+             AND (json_extract(node.value, '$.kind') GLOB 'agent.*'
+               OR json_extract(node.value, '$.kind') GLOB 'human.*')
         )
       WHERE run.id = @run_id
       ORDER BY step.execution_index, step.attempt"

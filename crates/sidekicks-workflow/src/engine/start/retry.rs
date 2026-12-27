@@ -74,12 +74,12 @@ static SOURCE_START_SQL: LazyLock<String> =
 
 // The status of a node's latest step in a run: its last execution, then its last attempt.
 const LATEST_STEP_STATUS_SQL: &str = "SELECT status FROM workflow_steps
-  WHERE workflow_run_id = @run_id AND node_id = @node_id
+  WHERE workflow_run_id = @run_id AND node_id = @node_id AND is_active
   ORDER BY execution_index DESC, attempt DESC LIMIT 1";
 
 // The input a node's first step in a run started on.
 const FIRST_STEP_INPUT_SQL: &str = "SELECT input_ref FROM workflow_steps
-  WHERE workflow_run_id = @run_id AND node_id = @node_id
+  WHERE workflow_run_id = @run_id AND node_id = @node_id AND is_active
   ORDER BY execution_index, attempt LIMIT 1";
 
 /// A retry from a named step: the run it retries, the node whose failed step runs again, and who

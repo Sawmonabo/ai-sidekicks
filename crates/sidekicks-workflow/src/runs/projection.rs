@@ -36,7 +36,7 @@ use sidekicks_store::events::projection::{
 
 use crate::engine::chain::kept_going_statement;
 use crate::engine::tick::run_status::{
-    RunPersonWait, RunStatusChange, person_wait_after, run_status_statement, run_version_statement,
+    RunPersonWait, RunStatusChange, person_wait_after, repin_statements, run_status_statement,
     whole_milliseconds_between,
 };
 use crate::runs::cancellation::cancel_steps_statement;
@@ -196,7 +196,7 @@ impl SessionProjectionFold for WorkflowRunsFold {
             SessionEvent::WorkflowRunResumed(resumed) => {
                 let run_id = resumed.workflow_run_id;
                 if let Some(joined) = resumed.repinned_to_workflow_version_id {
-                    statements.push(run_version_statement(run_id, joined));
+                    statements.extend(repin_statements(run_id, joined, &resumed.kept_steps));
                 }
                 self.move_run(run_id, RunStatusChange::Resumed, &at, statements)?;
                 ready(run_id, &resumed.readied, &at, statements);

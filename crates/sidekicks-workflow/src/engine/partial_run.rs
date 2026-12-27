@@ -61,7 +61,7 @@ static SOURCE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
   FROM workflow_versions AS version
   JOIN workflow_runs AS run ON run.workflow_version_id = version.id
   JOIN workflow_steps AS step ON step.workflow_run_id = run.id
-  WHERE version.definition_id = @definition_id AND step.node_id = @node_id
+  WHERE version.definition_id = @definition_id AND step.node_id = @node_id AND step.is_active
     AND (step.status IN ({settled})
       OR (step.status = '{canceled}' AND step.cancellation_reason = '{merge}'))
     AND CASE WHEN run.folder_run_id IS NULL AND run.chat_mount_id IS NULL THEN COALESCE(
@@ -76,17 +76,17 @@ static SOURCE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Every step of a node in one run, in execution order. A reused step's data was computed by the
-// version its `reusedFrom` names, not by its own run's version.
+// Active steps of one node in execution order. A reused step's data comes from the version
+// named by its `reusedFrom`.
 const NODE_STEPS_SQL: &str = "SELECT step.workflow_run_id, step.attempt, step.execution_index,
     step.status,
-    COALESCE(json_extract(step.reused_from_json, '$.workflowVersionId'), run.workflow_version_id),
+    COALESCE(json_extract(step.reused_from_json, '$.workflowVersionId'), step.workflow_version_id),
     run.session_id, step.source_json, step.input_ref, step.output_ref,
     step.output_item_counts_json, step.pin_hash, step.reused_from_json, step.cancellation_reason,
     step.run_variables_ref
   FROM workflow_runs AS run
   JOIN workflow_steps AS step ON step.workflow_run_id = run.id
-  WHERE run.id = @run_id AND step.node_id = @node_id
+  WHERE run.id = @run_id AND step.node_id = @node_id AND step.is_active
   ORDER BY step.execution_index";
 
 /// What a partial run does with each node it covers: the nodes it executes, and the nodes whose
@@ -109,7 +109,7 @@ impl PartialRunPlan {
     /// Makes every node a partial run on `target` covers over `graph` execute, in execution order,
     /// as a run whose trigger executes must: every covered node descends from the trigger.
     pub(crate) fn execute_covered(&mut self, graph: &RunGraph, target: &WorkflowNodeId) {
-        self.executed = covered_places(graph, graph.place(target))
+        self.executed = covered_places(graph, Some(graph.place(target)))
             .into_iter()
             .map(|place| graph.node(place).id.clone())
             .collect();
@@ -190,7 +190,7 @@ pub(crate) struct SettledStep {
     /// Where it stands: succeeded, skipped, or canceled by a first-to-arrive merge.
     pub(crate) status: WorkflowStepStatus,
     /// The version that computed its data: the one its `reused_from` names for a reused skip, its
-    /// run's own for any other step.
+    /// pin at the time of execution for any other step.
     pub(crate) workflow_version_id: WorkflowVersionId,
     /// The session its run belongs to.
     pub(crate) session_id: SessionId,
@@ -361,7 +361,7 @@ pub(crate) fn plan_partial_run(
     project: Option<&ProjectId>,
 ) -> Result<PartialRunPlan, PartialRunPlanError> {
     let target_place = graph.place(target);
-    let covered = covered_places(graph, target_place);
+    let covered = covered_places(graph, Some(target_place));
     let mut settled = read_settled_steps(
         connection,
         target_version.definition_id,
@@ -412,13 +412,17 @@ pub(crate) fn plan_partial_run(
     Ok(plan)
 }
 
-/// The places a partial run on the node at `target` covers, in either scope, in execution order: a
+/// The places a run covers in execution order, all of them when there is no target: a
 /// node after every node that feeds it along forward main edges, siblings lowest place first. They
 /// are the target and its ancestors, then the body of every covered loop, each node that joins
 /// bringing its own ancestors, until nothing joins. Each node joins once, and no descendant of the
 /// target joins, so a target inside a loop's body leaves the body after it out.
-pub(crate) fn covered_places(graph: &RunGraph, target: usize) -> Vec<usize> {
+fn covered_places(graph: &RunGraph, target: Option<usize>) -> Vec<usize> {
     let mut covered = FixedBitSet::with_capacity(graph.node_count());
+    let Some(target) = target else {
+        covered.insert_range(..);
+        return in_execution_order(graph, covered);
+    };
     let mut joining = vec![target];
     while let Some(place) = joining.pop() {
         if covered.contains(place) || graph.ancestors(place).any(|ancestor| ancestor == target) {
@@ -433,6 +437,18 @@ pub(crate) fn covered_places(graph: &RunGraph, target: usize) -> Vec<usize> {
         }
     }
     in_execution_order(graph, covered)
+}
+
+/// Rebuilds a walk's coverage from its original target on this version's graph.
+pub(crate) fn covered_mask(graph: &RunGraph, target: Option<usize>) -> Arc<[bool]> {
+    if target.is_none() {
+        return Arc::from(vec![true; graph.node_count()]);
+    }
+    let mut covered = vec![false; graph.node_count()];
+    for place in covered_places(graph, target) {
+        covered[place] = true;
+    }
+    Arc::from(covered)
 }
 
 /// The places of `places` in execution order: a node after every node of `places` that feeds it
@@ -482,14 +498,22 @@ pub(crate) fn plan_retry(
             })
     };
     let mut needs_execution = FixedBitSet::with_capacity(graph.node_count());
+    let places = covered_places(graph, None);
     let settled = read_run_settled_steps(
         connection,
         graph,
+        &places,
         source_run_id,
         &mut needs_execution,
         is_retried,
     )?;
-    Ok(plan_over_run(graph, settled, needs_execution, false))
+    Ok(plan_over_run(
+        graph,
+        places,
+        settled,
+        needs_execution,
+        false,
+    ))
 }
 
 /// The plan of a run of `run_id` moved to `target_version`, whose run graph is `graph`: each node
@@ -504,18 +528,26 @@ pub(crate) fn plan_repin(
     target_version: &VersionRow,
     graph: &RunGraph,
     run_id: WorkflowRunId,
+    target: Option<usize>,
 ) -> Result<PartialRunPlan, PartialRunPlanError> {
+    let places = covered_places(graph, target);
     let mut needs_execution = FixedBitSet::with_capacity(graph.node_count());
-    let settled =
-        read_run_settled_steps(connection, graph, run_id, &mut needs_execution, |_| false)
-            .map_err(PartialRunPlanError::SettledSteps)?;
+    let settled = read_run_settled_steps(
+        connection,
+        graph,
+        &places,
+        run_id,
+        &mut needs_execution,
+        |_| false,
+    )
+    .map_err(PartialRunPlanError::SettledSteps)?;
     let trigger_id = &graph.node(graph.trigger()).id;
     for node_id in read_dirty_nodes(connection, target_version, graph, &settled)? {
         if &node_id != trigger_id {
             needs_execution.insert(graph.place(&node_id));
         }
     }
-    Ok(plan_over_run(graph, settled, needs_execution, true))
+    Ok(plan_over_run(graph, places, settled, needs_execution, true))
 }
 
 /// The settled steps in `run_id` of each node of `graph`, each in execution order, for a node
@@ -526,13 +558,14 @@ pub(crate) fn plan_repin(
 fn read_run_settled_steps(
     connection: &Connection,
     graph: &RunGraph,
+    places: &[usize],
     run_id: WorkflowRunId,
     needs_execution: &mut FixedBitSet,
     is_retried: impl Fn(usize) -> bool,
 ) -> rusqlite::Result<HashMap<WorkflowNodeId, Vec<SettledStep>>> {
     let mut node_steps = connection.prepare_cached(NODE_STEPS_SQL)?;
     let mut settled = HashMap::new();
-    for place in 0..graph.node_count() {
+    for &place in places {
         let node_id = &graph.node(place).id;
         let steps = node_steps
             .query_map(
@@ -560,13 +593,14 @@ fn read_run_settled_steps(
     Ok(settled)
 }
 
-/// The plan over every node of `graph` reusing steps of one run, given each node's `settled` steps
+/// The plan over the covered places of `graph` reusing steps of one run, given each node's `settled` steps
 /// in it and `needs_execution`, the places that cannot reuse theirs: a node whose steps were not
 /// fed by the steps the plan keeps for its feeders executes too, with what [`executing_places`]
 /// adds, a loop lifted whole only where `lifts_loops`; every other node with settled steps reuses
 /// them, and a node with none executes once the walk reaches it.
 fn plan_over_run(
     graph: &RunGraph,
+    places: Vec<usize>,
     mut settled: HashMap<WorkflowNodeId, Vec<SettledStep>>,
     mut needs_execution: FixedBitSet,
     lifts_loops: bool,
@@ -576,9 +610,6 @@ fn plan_over_run(
             needs_execution.insert(graph.place(node_id));
         }
     }
-    let mut every_place = FixedBitSet::with_capacity(graph.node_count());
-    every_place.insert_range(..);
-    let places = in_execution_order(graph, every_place);
     let executing = executing_places(graph, &places, needs_execution, lifts_loops);
     let mut plan = PartialRunPlan {
         executed: Vec::new(),

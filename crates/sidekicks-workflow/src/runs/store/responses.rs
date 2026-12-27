@@ -262,6 +262,8 @@ pub(super) fn step_response(
                 execution_index: step.execution_index,
                 attempt: step.attempt,
                 source: step.source,
+                workflow_version_id: step.workflow_version_id,
+                is_active: step.is_active,
                 reused_version_id: step.reused_version_id,
                 pin_hash: step.pin_hash,
                 permission_level: step.permission_level,
@@ -461,15 +463,16 @@ fn count_edge_items(
     edges: Vec<WorkflowEdge>,
     steps: &[StoredWorkflowStep],
 ) -> Result<Vec<WorkflowEdgeItemCount>, ReadError> {
-    let outputs: HashMap<_, _> = steps
-        .iter()
+    let active = steps.iter().filter(|step| step.is_active);
+    let outputs: HashMap<_, _> = active
+        .clone()
         .map(|step| (step.execution_index, &step.output_item_counts))
         .collect();
     let mut counts = HashMap::new();
     // A retry can consume the same feed again. A loop or an edited upstream step
     // produces a new execution even when the receiving step keeps its attempt number.
     let mut deliveries = HashSet::new();
-    for step in steps {
+    for step in active {
         for (slot, source) in step.source.iter().enumerate() {
             let Some(source) = source else {
                 continue;

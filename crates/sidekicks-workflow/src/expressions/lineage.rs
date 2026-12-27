@@ -1,7 +1,7 @@
 //! The steps a run has taken so far, as an expression reads them, and the walk back through each
 //! item's `pairedItem` from the current item to the item of an earlier node that it came from.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -67,10 +67,18 @@ impl StepOutputs {
         }
     }
 
-    /// Labels the run's nodes as `nodes` say, each a node's id and label, keeping every execution
-    /// recorded: a run moved to another version reads its labels.
-    pub(crate) fn relabel(&mut self, nodes: impl IntoIterator<Item = (WorkflowNodeId, String)>) {
+    /// Relabels the graph and removes superseded executions from expression lookups.
+    pub(crate) fn repin(
+        &mut self,
+        nodes: impl IntoIterator<Item = (WorkflowNodeId, String)>,
+        kept: impl IntoIterator<Item = u64>,
+    ) {
         self.labels = Self::new(nodes).labels;
+        let kept: HashSet<_> = kept.into_iter().collect();
+        self.steps.retain(|_, executions| {
+            executions.retain(|index, _| kept.contains(index));
+            !executions.is_empty()
+        });
     }
 
     /// Records what the execution `key` read and wrote, replacing what it held.

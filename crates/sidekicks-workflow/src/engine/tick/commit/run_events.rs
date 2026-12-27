@@ -32,8 +32,8 @@ use super::{RunEnding, RunTurnCommit};
 use crate::definitions::versions::history::current_version_guard;
 use crate::engine::results::RunResults;
 use crate::engine::tick::run_status::{
-    GoingRunStatus, RunStatusChange, going_run_status, person_wait_after, run_status_change,
-    run_status_statement, run_version_statement,
+    GoingRunStatus, RunStatusChange, going_run_status, person_wait_after, repin_statements,
+    run_status_change, run_status_statement,
 };
 use crate::runs::cancellation::cancel_steps_statement;
 use crate::runs::gate_resolution::{ApprovalCardAnswer, WorkflowGateAnswer, gate_resolved_payload};
@@ -204,8 +204,6 @@ impl RunTurnCommit {
             self.keys.workflow_version_id = joined;
             self.statements
                 .push(current_version_guard(self.keys.definition_id, joined));
-            self.statements
-                .push(run_version_statement(self.run_id, joined));
             kept_steps = kept
                 .iter()
                 .map(|step| WorkflowResumedStep {
@@ -214,6 +212,8 @@ impl RunTurnCommit {
                     execution_index: step.execution_index,
                 })
                 .collect();
+            self.statements
+                .extend(repin_statements(self.run_id, joined, &kept_steps));
         }
         self.push(
             at,

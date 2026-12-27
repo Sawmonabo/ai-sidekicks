@@ -236,7 +236,10 @@ interface WorkflowStep {
   attempt: number;
   executionIndex: number;
   source: Array<{ nodeId: WorkflowNodeId; outputIndex: number; executionIndex: number } | null>;
-  // A reused output keeps the version that computed it. Other steps use the run's pinned version.
+  // A repair preserves the execution's own version and leaves replaced steps in history.
+  workflowVersionId: WorkflowVersionId;
+  isActive: boolean; // Kept by the latest repair or readied since it. True before any repair.
+  // A reused output keeps the version that computed it.
   reusedVersionId?: WorkflowVersionId;
   // The content hash of the pinned items this step or its source actually returned.
   pinHash?: string;

@@ -4,6 +4,7 @@
 use crate::engine::results::RunResults;
 use sidekicks_contracts::approval::ApprovalDecision;
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
@@ -242,7 +243,15 @@ impl RunTurnCommit {
         let (run_status, ending_event) = match self.ending.take() {
             Some(ending) => {
                 let results = if self.posts_results {
-                    match RunResults::read(pool, self.payloads.clone(), self.run_id).await {
+                    let resumed = self.resumed_event.and_then(|index| {
+                        if let SessionEvent::WorkflowRunResumed(event) = &self.events[index].event {
+                            Some(event)
+                        } else {
+                            None
+                        }
+                    });
+                    match RunResults::read(pool, self.payloads.clone(), self.run_id, resumed).await
+                    {
                         Ok(snapshot) => Some(snapshot),
                         Err(error) => {
                             return Err(RunTurnCommitFailure {

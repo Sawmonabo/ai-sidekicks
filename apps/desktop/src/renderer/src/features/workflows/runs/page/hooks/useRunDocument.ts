@@ -12,6 +12,7 @@ import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { stepDataVersionId } from "../../steps.js";
 import { recordedReadFailure } from "../read-failure.js";
 
 /** Where the run's pinned version stands: being read, read, or refused. */
@@ -34,7 +35,7 @@ export interface RunDocumentHold {
 
 /**
  * Read the pinned version even after its workflow is deleted. Where a caller passes steps,
- * resolve the versions that supplied their reused outputs from the same version list.
+ * resolve the versions that supplied their outputs from the same version list.
  */
 export function useRunDocument(
   bridge: PlatformBridge,
@@ -47,8 +48,7 @@ export function useRunDocument(
     const versions = new Set<WorkflowVersionId>();
     if (workflowVersionId === undefined) return versions;
     versions.add(workflowVersionId);
-    for (const step of steps ?? [])
-      if (step.reusedVersionId !== undefined) versions.add(step.reusedVersionId);
+    for (const step of steps ?? []) versions.add(stepDataVersionId(step));
     return versions;
   }, [workflowVersionId, steps]);
   const [readRevision, setReadRevision] = useState(0);

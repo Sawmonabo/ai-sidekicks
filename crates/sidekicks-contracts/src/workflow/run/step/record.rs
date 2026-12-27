@@ -379,7 +379,11 @@ macro_rules! workflow_step {
             pub struct $name {
                 /// Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
                 pub source: Vec<Option<WorkflowStepSource>>,
-                /// The version that computed a reused output. Other steps use their run's version.
+                /// The workflow version pinned when the step was readied, even after a repair.
+                pub workflow_version_id: WorkflowVersionId,
+                /// Whether this execution still belongs to the run's current walk.
+                pub is_active: bool,
+                /// The original version that computed a reused output.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",

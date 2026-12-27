@@ -25,8 +25,8 @@ use crate::engine::tick::live_runs::{LiveRun, LiveStep, ParkCanceledStep};
 
 mod repin;
 
-pub(super) use self::repin::RepinTarget;
 pub(crate) use self::repin::{REPIN_STATEMENT_CAPACITY, RepinReadError, RepinRefusal};
+pub(super) use self::repin::{RepinTarget, kept_variables};
 
 /// The reply to a person's Resume: once the write that resumes the run commits, the version the
 /// run left where it moved to another, or why the tick did not take it.
@@ -216,6 +216,8 @@ pub(super) fn move_run(
         nodes,
         graph,
         covered,
+        sealed,
+        variables,
         kept,
     } = repin;
     let mut again: Vec<WorkflowStepKey> = parked_steps
@@ -236,12 +238,14 @@ pub(super) fn move_run(
         .filter(|(id, _)| graph.can_pin(id))
         .map(|(id, pin)| (id.clone(), pin.clone()))
         .collect();
-    live.walk = live.walk.rebuilt(graph, covered, kept, &again);
-    live.outputs.relabel(
+    live.run_variables = variables;
+    live.outputs.repin(
         nodes
             .values()
             .map(|node| (node.id.clone(), node.name.as_str().to_owned())),
+        kept.iter().map(|step| step.step.execution_index.get()),
     );
+    live.walk = live.walk.rebuilt(graph, covered, sealed, kept, &again);
     let scope = Arc::clone(&live.scope);
     live.scope = Arc::new(RunScope {
         page: Arc::clone(&scope.page),

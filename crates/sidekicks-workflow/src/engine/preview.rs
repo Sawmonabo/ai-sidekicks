@@ -8,7 +8,6 @@ use futures::FutureExt as _;
 use jiff::tz::TimeZone;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value};
-use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -175,7 +174,7 @@ impl PreviewSource {
              JOIN workflow_steps AS step ON step.workflow_run_id = run.id
              LEFT JOIN run_execution_contexts AS context ON context.run_id = run.id
              LEFT JOIN workspaces AS workspace ON workspace.id = context.workspace_id
-             WHERE version.definition_id = ?1 AND step.node_id = ?2
+             WHERE version.definition_id = ?1 AND step.node_id = ?2 AND step.is_active
                AND (step.status NOT IN (?3, ?4, ?5) OR step.reused_from_json IS NOT NULL)
              ORDER BY run.started_at DESC, run.id DESC, step.execution_index DESC LIMIT 1",
                 (
@@ -216,7 +215,8 @@ impl PreviewSource {
         if !nodes.iter().any(|current| current.id == *node) {
             return Ok(None);
         }
-        let run = WorkflowRunStore::new(connection).read(run_id)?;
+        let mut run = WorkflowRunStore::new(connection).read(run_id)?;
+        run.steps.retain(|step| step.is_active);
         let session = &run.run.session_id;
         let environment_rows = match mount {
             Some(mount) => read_mount_environment_rows(connection, mount)?,
@@ -226,15 +226,13 @@ impl PreviewSource {
             .into_values()
             .flatten()
             .filter_map(|event| {
-                let (index, assignments) =
-                    if let SessionEvent::WorkflowStepCompleted(step) = event.event {
-                        (step.execution_index, step.run_variables_ref)
-                    } else if let SessionEvent::WorkflowStepSkipped(step) = event.event {
-                        (step.execution_index, step.run_variables_ref)
-                    } else {
-                        return None;
-                    };
-                assignments.filter(|_| index.get() < execution_index)
+                let (index, assignments) = event.assignments()?;
+                (index < execution_index
+                    && run
+                        .steps
+                        .binary_search_by_key(&index, |step| step.execution_index.get())
+                        .is_ok())
+                .then(|| assignments.clone())
             })
             .collect();
         Ok(Some(Self {

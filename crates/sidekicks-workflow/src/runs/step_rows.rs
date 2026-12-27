@@ -37,10 +37,11 @@ pub(crate) const CLEAR_WAIT_COLUMNS_SQL: &str = "wait_cause = NULL, resume_at = 
 // A step the walk readied or skipped: its row is new, written at the event's instant.
 const INSERT_STEP_SQL: &str = "INSERT INTO workflow_steps (workflow_run_id, node_id, attempt,
     execution_index, source_json, status, started_at, finished_at, input_ref, output_ref, log_ref,
-    output_item_counts_json, pin_hash, reused_from_json, run_variables_ref)
+    output_item_counts_json, pin_hash, reused_from_json, run_variables_ref, workflow_version_id)
   VALUES (@workflow_run_id, @node_id, @attempt, @execution_index, @source_json, @status,
     @started_at, @finished_at, @input_ref, @output_ref, @log_ref, @output_item_counts_json,
-    @pin_hash, @reused_from_json, @run_variables_ref)";
+    @pin_hash, @reused_from_json, @run_variables_ref,
+    (SELECT workflow_version_id FROM workflow_runs WHERE id = @workflow_run_id))";
 
 static HOLD_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
     let waiting_memory = <&'static str>::from(WorkflowStepStatus::WaitingMemory);

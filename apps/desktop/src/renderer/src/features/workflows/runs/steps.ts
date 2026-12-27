@@ -2,7 +2,10 @@
 // node a step belongs to, and whether a wait needs a person. The header, the step panel, the
 // status chip and the graph all ask, so each rule is written once here.
 
-import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type {
+  WorkflowDocument,
+  WorkflowVersionId,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
 import { attachedToolIds } from "../canvas/nodes.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { WorkflowWaitCause } from "@ai-sidekicks/contracts/workflow/run/status";
@@ -14,6 +17,11 @@ export interface NodePass {
   readonly step: WorkflowStep;
   /** One-based: a loop's third pass is `3`, whatever attempts that pass took. */
   readonly pass: number;
+}
+
+/** Resolve the version that produced a step's data, including a reuse from another run. */
+export function stepDataVersionId(step: WorkflowStep): WorkflowVersionId {
+  return step.reusedVersionId ?? step.workflowVersionId;
 }
 
 /** Whether this wait needs a person. Spent accounts and timers resume by themselves. */
@@ -40,6 +48,7 @@ export function blockingStep(run: WorkflowRunReadResponse): WorkflowStep | undef
   let latest: WorkflowStep | undefined;
   for (const step of run.steps) {
     if (
+      step.isActive &&
       step.status === run.status &&
       (nodeId === undefined || step.nodeId === nodeId) &&
       isLaterStep(step, latest)

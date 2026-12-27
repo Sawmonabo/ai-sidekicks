@@ -4,7 +4,6 @@
 //! with the ending a cancel or a failure decided and each wave of branches it canceled.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 use serde_json::Value;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -24,7 +23,8 @@ use sidekicks_contracts::workflow::run::step::events::{
 };
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
 
-use super::super::resuming::{RepinTarget, move_run};
+use super::super::resuming::{RepinTarget, kept_variables, move_run};
+use crate::engine::partial_run::covered_mask;
 use crate::engine::ports::StepPayloadArtifacts;
 use crate::engine::start::{ReloadedRepin, ReloadedStep, ReplayedEvent, StartedReusedStep};
 use crate::engine::tick::commit::RunEnding;
@@ -97,6 +97,7 @@ struct Replay<'run> {
     failing: Option<WorkflowStepKey>,
     output_lengths: HashMap<u64, Vec<usize>>,
     repins: std::vec::IntoIter<ReloadedRepin>,
+    events: &'run [ReplayedEvent],
     payloads: &'run dyn StepPayloadArtifacts,
 }
 
@@ -188,6 +189,7 @@ pub(super) async fn replay_run(
         failing: None,
         output_lengths: HashMap::new(),
         repins: repins.into_iter(),
+        events,
         payloads,
     };
     for replayed in events {
@@ -339,7 +341,7 @@ impl Replay<'_> {
                     return Err("a Resume does not open the parked run's next execution".to_owned());
                 }
                 if let Some(joined) = resumed.repinned_to_workflow_version_id {
-                    return self.repin(resumed, joined);
+                    return self.repin(resumed, joined).await;
                 }
                 let live = &mut self.run.live;
                 live.epoch = resumed.epoch;
@@ -437,7 +439,7 @@ impl Replay<'_> {
     /// rebuilt on the version's graph over the steps the event kept, and its failed parks and the
     /// steps its park canceled run again. Fails when the re-pin's version was not read or a kept
     /// step's outputs are not the run's.
-    fn repin(
+    async fn repin(
         &mut self,
         resumed: &WorkflowRunResumedPayload,
         joined: WorkflowVersionId,
@@ -486,8 +488,28 @@ impl Replay<'_> {
             nodes,
             graph,
         } = target;
-        // A re-pin covers every place of its version.
-        let covered = Arc::from(vec![true; graph.node_count()]);
+        let sealed = live.walk.repin_target(&graph).map_err(|node_id| {
+            format!(
+                "a repair cannot reach the run's target {}",
+                node_id.as_str()
+            )
+        })?;
+        let covered = covered_mask(&graph, sealed);
+        for step in &kept {
+            if !graph
+                .find_place(&step.step.node_id)
+                .is_some_and(|place| covered[place])
+            {
+                return Err("a repair keeps a step outside the run's target".to_owned());
+            }
+        }
+        self.output_lengths.retain(|index, _| {
+            kept.binary_search_by_key(index, |step| step.step.execution_index.get())
+                .is_ok()
+        });
+        let variables = kept_variables(self.events, &kept, self.payloads)
+            .await
+            .map_err(|error| error.to_string())?;
         move_run(
             live,
             RepinTarget {
@@ -496,6 +518,8 @@ impl Replay<'_> {
                 nodes,
                 graph,
                 covered,
+                sealed,
+                variables,
                 kept,
             },
             &parked_steps,

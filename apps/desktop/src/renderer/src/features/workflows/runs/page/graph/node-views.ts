@@ -101,7 +101,7 @@ export function flowingEdgeIds(
 export function latestStepByNode(steps: readonly WorkflowStep[]): Map<string, WorkflowStep> {
   const latest = new Map<string, WorkflowStep>();
   for (const step of steps) {
-    if (isLaterStep(step, latest.get(step.nodeId))) {
+    if (step.isActive && isLaterStep(step, latest.get(step.nodeId))) {
       latest.set(step.nodeId, step);
     }
   }

@@ -60,7 +60,7 @@ use crate::definitions::kept_values::{WorkflowKeptValueError, WorkflowKeptValueS
 use crate::definitions::stored_document::parse_stored_workflow_body;
 use crate::definitions::versions::history::{WorkflowVersions, WorkflowVersionsError};
 use crate::engine::event_record::{EngineFault, EngineRecorder};
-use crate::engine::partial_run::covered_places;
+use crate::engine::partial_run::covered_mask;
 use crate::engine::payload_reservations::{LEFT_PAYLOADS_SQL, forget_payloads};
 use crate::engine::ports::{PortError, StepPayloadArtifacts};
 use crate::engine::results::run_posts_results;
@@ -196,6 +196,19 @@ pub(crate) struct ReplayedEvent {
     pub(crate) at: WireInstant,
     /// The event.
     pub(crate) event: SessionEvent,
+}
+
+impl ReplayedEvent {
+    /// The assignment payload of a completion or a reused skip, in settlement order.
+    pub(crate) fn assignments(&self) -> Option<(u64, &WorkflowPayloadRef)> {
+        if let SessionEvent::WorkflowStepCompleted(step) = &self.event {
+            Some((step.execution_index.get(), step.run_variables_ref.as_ref()?))
+        } else if let SessionEvent::WorkflowStepSkipped(step) = &self.event {
+            Some((step.execution_index.get(), step.run_variables_ref.as_ref()?))
+        } else {
+            None
+        }
+    }
 }
 
 /// What a reloaded run runs on: its scope, its pinned version's graph, and for a node run the
@@ -629,6 +642,14 @@ fn read_session_runs(
         }
         let built = version_graph(&version.definition_body).and_then(|built| {
             let repins = repins.into_iter().collect::<Result<Vec<_>, _>>()?;
+            if let Some(node_run) = &row.node_run
+                && !built.2.is_on_main_flow(&node_run.node_id)
+            {
+                return Err(Box::new(uncoded_step_error(format!(
+                    "The workflow cannot reach the run's target {}.",
+                    node_run.node_id.as_str()
+                ))));
+            }
             match hash_pin_data(pin_data.unwrap_or_default(), &built.2) {
                 Ok(pins) => Ok((built, pins, repins)),
                 Err(error) => Err(Box::new(uncoded_step_error(error.to_string()))),
@@ -639,17 +660,11 @@ fn read_session_runs(
             .map(|mount| read_held_chat_folder(connection, &session_id, mount))
             .transpose()?;
         let drive = built.map(|((workflow_name, nodes, graph), pins, repins)| {
-            let covered = row.node_run.as_ref().map(|node_run| {
-                let mut covered = vec![false; graph.node_count()];
-                for place in covered_places(&graph, graph.place(&node_run.node_id)) {
-                    covered[place] = true;
-                }
-                Arc::from(covered)
-            });
             let sealed = row
                 .node_run
                 .as_ref()
                 .map(|node_run| graph.place(&node_run.node_id));
+            let covered = sealed.map(|place| covered_mask(&graph, Some(place)));
             let root = row
                 .execution_root
                 .as_ref()
@@ -675,7 +690,7 @@ fn read_session_runs(
                 session_id,
                 run_id: row.run_id,
                 workflow_id: version.definition_id,
-                workflow_version_id: row.workflow_version_id,
+                workflow_version_id: started_version,
                 workflow_name,
                 mode: row.mode,
                 retried_mode,

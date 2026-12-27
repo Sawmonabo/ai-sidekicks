@@ -69,6 +69,7 @@ export function retryAvailability(
   if (step.status !== "failed" && step.status !== "stopped") {
     return { kind: "refused", reason: "Retry · this step did not fail" };
   }
+  if (!step.isActive) return { kind: "refused", reason: "Retry · this step was replaced" };
   const isSuperseded = run.steps.some(
     (other) => other.nodeId === step.nodeId && isLaterStep(other, step),
   );

@@ -4,10 +4,12 @@
 //! from the log, read the same answers, so the run row follows the log.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use rusqlite::types::Value;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::WorkflowVersionId;
+use sidekicks_contracts::workflow::run::events::WorkflowResumedStep;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{
     WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
@@ -15,6 +17,7 @@ use sidekicks_contracts::workflow::run::status::{
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 /// What the status rules read of a going run's steps, kept as counts so a write or the fold keeps
 /// them as it applies each change rather than scanning the run again.
@@ -276,25 +279,71 @@ pub(crate) fn run_status_statement(
     }
 }
 
-// A re-pin moves only a going or parked run's row to the version it joins.
-const RUN_VERSION_SQL: &str = "UPDATE workflow_runs SET workflow_version_id = @workflow_version_id
-  WHERE id = @id AND finished_at IS NULL";
+/// The last summary publication in settlement order among the executions a repair keeps.
+/// Also used when that same turn ends the run and posts results before the row changes.
+pub(crate) static KEPT_SUMMARY_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "CASE WHEN run.summary IS NOT NULL THEN (
+           SELECT json_extract(event.payload, '$.publication.text')
+             FROM session_events AS event
+            WHERE event.session_id = run.session_id AND event.workflow_run_id = run.id
+              AND event.type = 'workflow.step.completed'
+              AND json_extract(event.payload, '$.publication.kind') = 'summary'
+              AND json_extract(event.payload, '$.executionIndex') IN (SELECT value FROM json_each(@kept))
+              AND {}
+            ORDER BY event.sequence DESC LIMIT 1) END",
+        outside_skipped_ranges_sql("event")
+    )
+});
 
-/// The statement that moves run `run_id`'s row to version `workflow_version_id`, refusing the
-/// write unless the run is still going or parked: what a re-pinned Resume writes and what a rebuild
-/// writes from its `workflow.run.resumed`.
-pub(crate) fn run_version_statement(
+static REPIN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE workflow_runs AS run SET workflow_version_id = @workflow_version_id, summary = {}
+         WHERE id = @id AND finished_at IS NULL",
+        *KEPT_SUMMARY_SQL
+    )
+});
+
+/// One JSON array keeps the number of SQL parameters independent of the run's length.
+pub(crate) fn kept_indices(kept: &[WorkflowResumedStep]) -> String {
+    let indices = kept
+        .iter()
+        .map(|step| step.execution_index)
+        .collect::<Vec<_>>();
+    serde_json::to_string(&indices).expect("execution indices serialize as integers")
+}
+
+/// Projects a repair before inserting any new attempts. Only the kept execution indices
+/// survive from the previous walk. Each index identifies exactly one step within this run.
+pub(crate) fn repin_statements(
     run_id: WorkflowRunId,
     workflow_version_id: WorkflowVersionId,
-) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(RUN_VERSION_SQL),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@workflow_version_id", workflow_version_id.text().as_str()),
-            text_binding("@id", run_id.text().as_str()),
-        ]),
-        expected_row_count: Some(1),
-    }
+    kept: &[WorkflowResumedStep],
+) -> [WriteStatement; 2] {
+    let indices = kept_indices(kept);
+    [
+        WriteStatement {
+            sql: Cow::Borrowed(&REPIN_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@kept", &indices),
+                text_binding("@workflow_version_id", workflow_version_id.text().as_str()),
+                text_binding("@id", run_id.text().as_str()),
+            ]),
+            expected_row_count: Some(1),
+        },
+        WriteStatement {
+            sql: Cow::Borrowed(
+                "UPDATE workflow_steps SET is_active = 0
+                 WHERE workflow_run_id = @id AND is_active
+                   AND execution_index NOT IN (SELECT value FROM json_each(@kept))",
+            ),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@id", run_id.text().as_str()),
+                text_binding("@kept", &indices),
+            ]),
+            expected_row_count: None,
+        },
+    ]
 }
 
 /// The whole milliseconds from `from` to `to`; 0 where `to` is earlier or either does not read.

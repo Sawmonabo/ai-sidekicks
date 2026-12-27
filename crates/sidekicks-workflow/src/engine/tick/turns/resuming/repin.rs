@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use rusqlite::Connection;
+use serde_json::{Map, Value};
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDocumentHashedBody, WorkflowName, WorkflowNode, WorkflowNodeId, WorkflowVersionId,
 };
@@ -20,22 +21,27 @@ use crate::definitions::store::read_latest_version;
 use crate::definitions::stored_document::{StoredDocumentError, parse_stored_workflow_body};
 use crate::definitions::versions::history::{WorkflowVersions, WorkflowVersionsError};
 use crate::engine::partial_run::{PartialRunPlanError, plan_repin};
-use crate::engine::start::{check_run_graph, package_refusal};
+use crate::engine::ports::StepPayloadArtifacts;
+use crate::engine::start::reload::{RunReloadError, read_run_events};
+use crate::engine::start::{ReplayedEvent, check_run_graph, package_refusal};
 use crate::engine::tick::RunGraph;
 use crate::engine::tick::commit::RunLiveStep;
 use crate::engine::tick::live_runs::LiveRun;
 use crate::engine::tick::turns::EngineTick;
 use crate::engine::tick::walk::KeptStep;
+use crate::kinds::records::apply_run_variables;
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
+use crate::runs::step_payload::{StepPayloadReadError, read_run_variables};
 
 /// The statements a re-pin prepares on the tick's read connection: the target version's read,
 /// which also reads each version that computed a kept step's data, the nodes whose outputs the run
-/// holds, the run's steps of one node, the latest publication and the package locks.
-pub(crate) const REPIN_STATEMENT_CAPACITY: usize = 5;
+/// holds, the run's steps of one node, the latest publication, package locks and the run's
+/// event stream when a kept step assigned variables.
+pub(crate) const REPIN_STATEMENT_CAPACITY: usize = 6;
 
 // The nodes of a run with a step that succeeded or was skipped, whose outputs the run holds.
 const HELD_NODES_SQL: &str = "SELECT DISTINCT node_id FROM workflow_steps
-  WHERE workflow_run_id = ?1 AND status IN ('succeeded', 'skipped')";
+  WHERE workflow_run_id = ?1 AND is_active AND status IN ('succeeded', 'skipped')";
 
 /// A run's move to another version of its workflow as its Resume takes it: the version, its name,
 /// its nodes, the trigger's among them, its run graph, and the run's steps its rebuilt walk
@@ -51,6 +57,10 @@ pub(in crate::engine::tick::turns) struct RepinTarget {
     pub(in crate::engine::tick::turns) graph: Arc<RunGraph>,
     /// The places of the graph the rebuilt walk covers, by place.
     pub(in crate::engine::tick::turns) covered: Arc<[bool]>,
+    /// The original node target's place in the new graph, absent only on whole runs.
+    pub(in crate::engine::tick::turns) sealed: Option<usize>,
+    /// The kept steps' assignments in settlement order, independent of execution order.
+    pub(in crate::engine::tick::turns) variables: Arc<Map<String, Value>>,
     /// The run's steps the rebuilt walk settles again under their own keys, in execution order.
     pub(in crate::engine::tick::turns) kept: Vec<KeptStep>,
 }
@@ -64,6 +74,12 @@ pub(crate) enum RepinReadError {
     /// The run's steps did not read.
     #[error("the run's steps did not read")]
     Rows(#[from] rusqlite::Error),
+    /// The settlement order for the kept assignments did not read.
+    #[error(transparent)]
+    Events(#[from] RunReloadError),
+    /// A kept assignment did not read.
+    #[error(transparent)]
+    Assignments(#[from] StepPayloadReadError),
     /// The target version did not read.
     #[error(transparent)]
     Version(#[from] WorkflowVersionsError),
@@ -155,6 +171,9 @@ impl EngineTick {
             live.scope.provider.is_some(),
         )
         .map_err(RunResumeRefusal::Target)?;
+        let sealed = live.walk.repin_target(&graph).map_err(|node_id| {
+            RunResumeRefusal::Repin(RepinRefusal::ResumeNodesMissing(vec![node_id]))
+        })?;
         if let Some(refusal) = package_refusal(&self.pool, target, &body.nodes)
             .await
             .map_err(|error| RunResumeRefusal::Unread(error.into()))?
@@ -163,14 +182,26 @@ impl EngineTick {
         }
         let graph = Arc::new(graph);
         let planned = Arc::clone(&graph);
-        let plan = self
+        let session_id = live.scope.session_id;
+        let (covered, replayed, events) = self
             .pool
             .read(ReadLength::Long, move |connection| {
-                Ok::<_, RepinReadError>(plan_repin(connection, &version, &planned, run_id)?)
+                let plan = plan_repin(connection, &version, &planned, run_id, sealed)?;
+                let (covered, replayed) = plan.replayed(&planned);
+                let events = if replayed
+                    .iter()
+                    .any(|step| step.settled.run_variables_ref.is_some())
+                {
+                    read_run_events(connection, &session_id, &[run_id])?
+                        .remove(&run_id)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                Ok::<_, RepinReadError>((covered, replayed, events))
             })
             .await
             .map_err(RunResumeRefusal::Unread)?;
-        let (covered, replayed) = plan.replayed(&graph);
         let mut kept: Vec<KeptStep> = replayed
             .into_iter()
             .map(|replayed| KeptStep {
@@ -179,15 +210,40 @@ impl EngineTick {
             })
             .collect();
         kept.sort_by_key(|kept| kept.step.execution_index.get());
+        let variables = kept_variables(&events, &kept, &*self.payloads)
+            .await
+            .map_err(|error| RunResumeRefusal::Unread(error.into()))?;
         Ok(RepinTarget {
             workflow_version_id: target,
             workflow_name: body.name,
             nodes,
             graph,
             covered,
+            sealed,
+            variables,
             kept,
         })
     }
+}
+
+/// Parallel steps can finish out of order. Replay only the kept assignments in log order,
+/// without publishing any of their values again. Both paths supply sorted execution indices.
+pub(in crate::engine::tick::turns) async fn kept_variables(
+    events: &[ReplayedEvent],
+    kept: &[KeptStep],
+    payloads: &dyn StepPayloadArtifacts,
+) -> Result<Arc<Map<String, Value>>, StepPayloadReadError> {
+    let mut variables = Arc::new(Map::new());
+    for (index, reference) in events.iter().filter_map(ReplayedEvent::assignments) {
+        if kept
+            .binary_search_by_key(&index, |step| step.step.execution_index.get())
+            .is_ok()
+        {
+            let assignments = read_run_variables(payloads, Some(reference)).await?;
+            apply_run_variables(&mut variables, assignments);
+        }
+    }
+    Ok(variables)
 }
 
 /// The nodes of `run_id` whose outputs the run holds, each with a step that succeeded or was
