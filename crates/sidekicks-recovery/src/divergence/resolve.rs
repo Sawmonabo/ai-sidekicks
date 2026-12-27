@@ -11,9 +11,11 @@ use sidekicks_contracts::run::control::{
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::restore::SessionRestoreRequest;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
+use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
 use sidekicks_session::run::engine::undo::{RollbackCheckError, RollbackCompanions};
 use sidekicks_session::run::read::{LiveRun, RunStateReader, read_run_through, safe_run_version};
 use sidekicks_session::run::recovery::RecoveryRequest;
@@ -37,6 +39,27 @@ pub struct RunRecoveryAnswer<'a> {
 }
 
 impl RecoveryDecisions {
+    /// Hold a resolved undo against another answer while the undo order authenticates
+    /// its original receipt and resumes the remaining files or returns the saved outcome.
+    pub async fn recorded_undo(
+        &self,
+        run_id: RunId,
+        question_id: ClientUuid,
+    ) -> Result<(KeyHold<'_, RunId>, SessionRestoreRequest), RecoveryDecisionError> {
+        let hold = self.runs.acquire(run_id).await;
+        let request = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let run = RunStateReader::new(reader)
+                    .read_run(&run_id)?
+                    .ok_or(RecoveryDecisionError::NotFound)?;
+                RestoreIdentity::recovery_request(reader, run.session_id, &question_id)?
+                    .ok_or(RecoveryDecisionError::Stale)
+            })
+            .await?;
+        Ok((hold, request))
+    }
+
     /// Reads the run before its question, refusing a stale or unrelated answer before a driver call.
     pub async fn answer(
         &self,

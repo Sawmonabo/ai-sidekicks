@@ -18,7 +18,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_queue::admission::QueueAdmission;
 use sidekicks_queue::provider_session::hand_over::RecoveryHandOver;
-use sidekicks_queue::service::undo::order::UndoService;
+use sidekicks_queue::service::undo::order::{RecoveryUndo, UndoService};
 use sidekicks_recovery::divergence::resolve::RunRecoveryAnswer;
 use sidekicks_recovery::divergence::{RecoveryDecisionError, RecoveryDecisions};
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
@@ -58,14 +58,14 @@ impl RunRecovery {
         self.review(&answer).await
     }
 
-    /// Answers only the question the run still holds. A failed provider act refuses the call.
+    /// Only a recorded cut can resume after its answer closed the original question.
     pub(super) async fn resolve(
         &self,
         request: AgentRunRecoveryResolveRequest,
         device: DeviceId,
     ) -> Result<AgentRunRecoveryResolveResponse, DomainError> {
         let choice = request.choice;
-        let answer = self
+        let answer = match self
             .decisions
             .answer(
                 request.run_id,
@@ -74,7 +74,39 @@ impl RunRecovery {
                 request.revision.as_ref().map(|revision| revision.as_str()),
             )
             .await
-            .map_err(refusal)?;
+        {
+            Ok(answer) => answer,
+            Err(RecoveryDecisionError::Stale)
+                if choice == RunRecoveryChoice::UndoToAgreed && request.revision.is_none() =>
+            {
+                let consent = request
+                    .undo
+                    .ok_or_else(|| refusal(RecoveryDecisionError::Stale))?;
+                let (_hold, restore) = self
+                    .decisions
+                    .recorded_undo(request.run_id, request.question_id)
+                    .await
+                    .map_err(refusal)?;
+                let result = self
+                    .undo
+                    .restore(
+                        restore,
+                        device,
+                        Arc::clone(&self.files),
+                        Some(RecoveryUndo {
+                            run_id: request.run_id,
+                            consent,
+                            settlement: None,
+                        }),
+                    )
+                    .await
+                    .map_err(failed)?;
+                return Ok(AgentRunRecoveryResolveResponse::Undo {
+                    result: Box::new(result),
+                });
+            }
+            Err(error) => return Err(refusal(error)),
+        };
         match choice {
             RunRecoveryChoice::UndoToAgreed => {
                 let consent = request
@@ -228,7 +260,11 @@ impl RunRecovery {
                 },
                 device,
                 Arc::clone(&self.files),
-                Some((consent, answer.rollback().map_err(refusal)?)),
+                Some(RecoveryUndo {
+                    run_id: answer.question().run_id,
+                    consent,
+                    settlement: Some(answer.rollback().map_err(refusal)?),
+                }),
             )
             .await
             .map_err(failed)?;

@@ -44,6 +44,17 @@ use self::steps::recorded_cut;
 /// How long an undo waits out a pause or a resume of the session's lead already under way.
 pub const UNDO_PAUSE_WAIT_BOUND: Duration = Duration::from_secs(60);
 
+/// A reviewed recovery belongs to its original run. Only a still-open question can
+/// supply a settlement and authorize a new cut.
+pub struct RecoveryUndo {
+    /// The run that asked this question.
+    pub run_id: RunId,
+    /// The exact preview, file choice and any restart agreement.
+    pub consent: RunRecoveryUndo,
+    /// Absent on replay of an already settled question.
+    pub settlement: Option<RollbackCompanions>,
+}
+
 /// The files leg of an undo, which the caller that puts files back supplies for the one undo, each
 /// call handed the checkpoint the files go back to: the reach's, or on a retry the one its key
 /// recorded with the cut.
@@ -401,7 +412,7 @@ async fn run_undo<Steps: UndoSteps>(
     request: &SessionRestoreRequest,
     device_id: DeviceId,
     files: &dyn UndoFiles,
-    recovery: Option<(RunRecoveryUndo, RollbackCompanions)>,
+    recovery: Option<RecoveryUndo>,
 ) -> Result<SessionRestoreOutcome, UndoError> {
     let session_id = request.session_id;
     let _one_undo = undos.acquire(session_id).await;
@@ -411,8 +422,10 @@ async fn run_undo<Steps: UndoSteps>(
     {
         return Err(UndoError::BringBackScope);
     }
-    let (consent, companions) = recovery.unzip();
-    let identity = RestoreIdentity::new(request, &device_id, consent.as_ref());
+    let consent = recovery
+        .as_ref()
+        .map(|answer| (answer.run_id, &answer.consent));
+    let identity = RestoreIdentity::new(request, &device_id, consent);
     let undo_key = identity.key.clone();
     if let Some(saved) = steps.read_outcome(identity.clone()).await? {
         return Ok(saved);
@@ -428,8 +441,13 @@ async fn run_undo<Steps: UndoSteps>(
     };
     // Only a committed conversation cut takes this statement. StopsChanged and
     // RestartRequired leave the person free to accept a new preview.
-    let mut companions = companions.unwrap_or_default();
-    companions.write.statements.push(identity.record(None));
+    let mut companions = match recovery {
+        Some(answer) => answer.settlement,
+        None => Some(RollbackCompanions::default()),
+    };
+    if let Some(settlement) = &mut companions {
+        settlement.write.statements.push(identity.record(None));
+    }
     let is_resend_kept = request.resend.is_some();
     let mut hold = steps.hold(session_id, undo_key.clone()).await;
     let mut selected = None;
@@ -502,7 +520,7 @@ async fn run_held<Steps: UndoSteps>(
     hold: &mut Steps::Hold,
     request: &SessionRestoreRequest,
     scope: UndoScope<'_>,
-    companions: RollbackCompanions,
+    companions: Option<RollbackCompanions>,
     selected: &mut Option<i64>,
 ) -> Result<HeldUndo, UndoError> {
     let session_id = request.session_id;
@@ -542,6 +560,7 @@ async fn run_held<Steps: UndoSteps>(
                 });
             }
         },
+        None if companions.is_none() => return Err(UndoError::Superseded),
         None => steps
             .read_point(
                 session_id,
@@ -686,7 +705,7 @@ async fn run_held<Steps: UndoSteps>(
             session_id,
             scope,
             undo_key,
-            companions,
+            companions: companions.unwrap_or_default(),
             point,
             conversation,
             live_turn,

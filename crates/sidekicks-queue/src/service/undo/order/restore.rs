@@ -11,7 +11,6 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::run::control::RunRecoveryUndo;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
@@ -25,7 +24,6 @@ use sidekicks_session::checkpoints::put_back::CheckpointFiles;
 use sidekicks_session::checkpoints::restore_cuts::FilesPutBack;
 use sidekicks_session::checkpoints::store::Checkpoint;
 use sidekicks_session::queue_store::summary::read_attachment_summaries;
-use sidekicks_session::run::engine::undo::RollbackCompanions;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::{
     SessionEventReads, readable_event_sql, session_read_bound,
@@ -33,7 +31,7 @@ use sidekicks_store::events::session::read::{
 use tokio::time::timeout;
 
 use super::outcome::{queue_refusal, reason_of};
-use super::{UndoError, UndoFiles, UndoService, UndoSteps, live_turn, run_undo};
+use super::{RecoveryUndo, UndoError, UndoFiles, UndoService, UndoSteps, live_turn, run_undo};
 use crate::error::QueueError;
 use crate::service::undo::reach::{QueuedOpeningKind, ReachRead, TurnOpening};
 use crate::undo::UNDO_STOP_END_BOUND;
@@ -170,13 +168,13 @@ impl UndoService {
 
     /// Runs the complete undo on a task that the queue waits for at shutdown. The hold, file work,
     /// recorded outcome and resend therefore survive a caller disconnect. Recovery supplies
-    /// the accepted preview and its settlement together, keyed by the original question.
+    /// the reviewed inputs and, only for the first cut, its question settlement.
     pub async fn restore(
         self: &Arc<Self>,
         request: SessionRestoreRequest,
         device_id: DeviceId,
         files: Arc<CheckpointFiles>,
-        recovery: Option<(RunRecoveryUndo, RollbackCompanions)>,
+        recovery: Option<RecoveryUndo>,
     ) -> Result<SessionRestoreOutcome, UndoError> {
         let service = Arc::clone(self);
         self.queue

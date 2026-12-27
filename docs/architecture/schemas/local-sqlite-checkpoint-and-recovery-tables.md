@@ -231,7 +231,8 @@ CREATE INDEX idx_checkpoint_versions_moving ON checkpoint_versions(checkpoint_id
 CREATE TABLE session_restores (
   session_id              TEXT NOT NULL,
   client_idempotency_key  TEXT NOT NULL,
-  request_digest          TEXT NOT NULL,        -- canonical request, device and any recovery consent
+  request_digest          TEXT NOT NULL,        -- request, device and any recovery run and consent
+  recovery_request        TEXT,                 -- reviewed inputs on a committed recovery cut only
   outcome                 TEXT,                 -- JSON result, NULL while the cut awaits completion
   created_at              TEXT NOT NULL,
   PRIMARY KEY (session_id, client_idempotency_key)

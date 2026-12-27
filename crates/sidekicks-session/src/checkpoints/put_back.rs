@@ -57,7 +57,7 @@ mod fork;
 pub use super::store::files::HeldFilePlan;
 
 /// The prepared reads for restore metadata, copies, coverage and a saved retry.
-pub const RESTORE_STATEMENT_CAPACITY: usize = 21;
+pub const RESTORE_STATEMENT_CAPACITY: usize = 22;
 
 /// Counts complete lines and the final unterminated line across chunks of one image.
 #[derive(Default)]

@@ -2,30 +2,34 @@
 //! no cut. Only that request can resume the remaining work or read the saved draft.
 
 use std::borrow::Cow;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::control::RunRecoveryUndo;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::{SessionRestoreOutcome, SessionRestoreRequest};
+use sidekicks_contracts::session::restore::{
+    SessionRestoreOutcome, SessionRestoreRequest, SessionRestoreScope,
+};
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::{StoredJsonFault, optional_text_column};
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, optional_text_column, text_column,
+};
 
 use crate::queue_store::QueueItemReader;
 
 static RECORD: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO session_restores
-           (session_id, client_idempotency_key, request_digest, outcome, created_at)
-         VALUES (@sessionId, @key, @digest, @outcome, {DATABASE_NOW_SQL})
+           (session_id, client_idempotency_key, request_digest, recovery_request, outcome, created_at)
+         VALUES (@sessionId, @key, @digest, @recovery, @outcome, {DATABASE_NOW_SQL})
          ON CONFLICT (session_id, client_idempotency_key) DO UPDATE SET outcome = excluded.outcome
          WHERE request_digest = excluded.request_digest AND outcome IS NULL
            AND excluded.outcome IS NOT NULL"
@@ -49,6 +53,7 @@ pub struct RestoreIdentity {
     pub key: ClientUuid,
     digest: Sha256Hex,
     resends: bool,
+    recovery_request: Option<Arc<str>>,
 }
 
 /// Whether the caller can proceed, replay a result or do neither.
@@ -67,7 +72,7 @@ impl RestoreIdentity {
     pub fn new(
         request: &SessionRestoreRequest,
         device: &DeviceId,
-        recovery: Option<&RunRecoveryUndo>,
+        recovery: Option<(RunId, &RunRecoveryUndo)>,
     ) -> Self {
         Self {
             session_id: request.session_id,
@@ -75,6 +80,9 @@ impl RestoreIdentity {
             digest: digest_canonical_json(&serde_json::json!([request, device, recovery]))
                 .expect("a restore request has bounded nesting"),
             resends: request.resend.is_some(),
+            recovery_request: recovery.filter(|_| request.resend.is_none()).map(|_| {
+                Arc::from(serde_json::to_string(request).expect("a restore request is JSON"))
+            }),
         }
     }
 
@@ -92,7 +100,36 @@ impl RestoreIdentity {
             digest: digest_canonical_json(&serde_json::json!(["interrupt", run, id, device]))
                 .expect("an intervention identity has bounded nesting"),
             resends: false,
+            recovery_request: None,
         }
+    }
+
+    /// Recover the parameters derived from a preview that the cut itself removed. This
+    /// never authorizes a retry. Check the digest against its run, consent and caller in
+    /// the ordinary restore order before returning a result or acting on the files.
+    pub fn recovery_request(
+        reader: &Connection,
+        session_id: SessionId,
+        key: &ClientUuid,
+    ) -> rusqlite::Result<Option<SessionRestoreRequest>> {
+        let request: Option<SessionRestoreRequest> = reader
+            .prepare_cached(
+                "SELECT recovery_request FROM session_restores
+                 WHERE session_id = ? AND client_idempotency_key = ?
+                   AND recovery_request IS NOT NULL",
+            )?
+            .query_row([session_id.text().as_str(), key.as_str()], |row| {
+                text_column(row, 0, |text| {
+                    serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                })
+            })
+            .optional()?;
+        Ok(request.filter(|request| {
+            request.session_id == session_id
+                && &request.client_idempotency_key == key
+                && request.scope == SessionRestoreScope::ConversationAndFiles
+                && request.resend.is_none()
+        }))
     }
 
     /// Check the original grant before returning a draft or allowing the queue to take its hold.
@@ -135,6 +172,12 @@ impl RestoreIdentity {
     /// Record a pending cut or finish the original request once. A conflicting write
     /// refuses the whole rollback or completion append.
     pub fn record(&self, outcome: Option<&SessionRestoreOutcome>) -> WriteStatement {
+        // The question resolves with the cut only. A direct failure leaves it open.
+        let recovery = if outcome.is_none() {
+            self.recovery_request.as_deref()
+        } else {
+            None
+        };
         let outcome = outcome.map(|value| serde_json::to_string(value).expect("a restore is JSON"));
         WriteStatement {
             sql: Cow::Borrowed(RECORD.as_str()),
@@ -142,6 +185,7 @@ impl RestoreIdentity {
                 text_binding("@sessionId", self.session_id.text().as_str()),
                 text_binding("@key", self.key.as_str()),
                 text_binding("@digest", self.digest.as_str()),
+                nullable_text_binding("@recovery", recovery),
                 nullable_text_binding("@outcome", outcome.as_deref()),
             ]),
             expected_row_count: Some(1),
