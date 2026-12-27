@@ -502,7 +502,7 @@ pub enum ProviderObservation {
 /// each part empty or absent where the provider said nothing of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProviderAccountFigures {
-    /// Every quota window the read named.
+    /// All windows on a complete read, including an explicit empty set. Token turns are sparse.
     pub windows: Vec<ProviderQuotaWindow>,
     /// Who the provider says the account is.
     pub identity: ObservedAccountIdentity,
@@ -661,15 +661,15 @@ pub trait ProviderWindowTurnLegs: Send + Sync {
     /// Sends one short message to the provider's smallest model on `provider_account_id`'s
     /// account, using `auth_mode` to select its credential in `folders`. Require
     /// [`WindowTurnReceipt::begin_turn`] at the paid handoff. Confirm the answer on
-    /// `receipt` before any remaining waits. The caller bounds the turn. Fails on launch, a
-    /// missing answer or a failed folder check.
+    /// `receipt` before any remaining waits. Return only the sparse quota updates the turn
+    /// reported. The caller bounds the turn. Fails on launch, no answer or a failed folder check.
     fn start_window(
         &self,
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
         auth_mode: Option<ProviderAuthMode>,
         receipt: WindowTurnReceipt,
-    ) -> BoxFuture<'_, Result<(), DriverError>>;
+    ) -> BoxFuture<'_, Result<Vec<ProviderQuotaWindow>, DriverError>>;
 }
 
 /// A provider's read of a pasted token's limits, which the token's own scope cannot read, by one

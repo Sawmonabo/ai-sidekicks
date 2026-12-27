@@ -9,7 +9,6 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeSignedInt;
-use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::number::Number;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
@@ -20,9 +19,6 @@ use crate::usage_record::reads::{
     StoredQuotaWindow, read_credential_generation, read_stored_windows,
 };
 use crate::usage_record::{UsageRecord, UsageRecordError};
-
-// The windows of an account's whole set, as each window's row carries them.
-type UsageRateLimitWholeSet = BoundedVec<UsageRateLimitWindowKey, 1, { usize::MAX }>;
 
 impl UsageRecord {
     // Files each window as one row under the machine's sentinel session, stamped with the
@@ -36,7 +32,7 @@ impl UsageRecord {
         windows: Vec<ProviderQuotaWindow>,
         is_whole_set: bool,
     ) -> Result<(), UsageRecordError> {
-        if windows.is_empty() {
+        if windows.is_empty() && !is_whole_set {
             return Ok(());
         }
         let whole_set = if is_whole_set {
@@ -59,7 +55,7 @@ impl UsageRecord {
                 ))
             })
             .await?;
-        let rows = windows
+        let mut rows = windows
             .into_iter()
             .map(|window| {
                 quota_window_row(
@@ -74,6 +70,20 @@ impl UsageRecord {
         if stored.is_some_and(|stored| is_stored_set(&rows, &stored)) {
             return Ok(());
         }
+        // A changed empty set needs its own event so a rebuild retires the same windows.
+        if rows.is_empty() {
+            rows.push(UsageRateLimitUpdatedPayload {
+                provider,
+                provider_account_id,
+                credential_generation,
+                whole_set,
+                limit_id: None,
+                window_mins: None,
+                label: None,
+                used_percent: None,
+                resets_at: None,
+            });
+        }
         for row in rows {
             self.dispatch
                 .dispatch(InboundDelivery::MachineEvent {
@@ -85,12 +95,11 @@ impl UsageRecord {
     }
 }
 
-// Every window of a non-empty set, by its limit and its length or label, as each of its rows
-// names the set.
+// Every window of a complete read, by its limit and its length or label.
 fn whole_set_keys(
     windows: &[ProviderQuotaWindow],
-) -> Result<UsageRateLimitWholeSet, UsageRecordError> {
-    let keys = windows
+) -> Result<Vec<UsageRateLimitWindowKey>, UsageRecordError> {
+    windows
         .iter()
         .map(|window| {
             let unfit = || UsageRecordError::QuotaWindowUnfit {
@@ -103,8 +112,7 @@ fn whole_set_keys(
                 label,
             })
         })
-        .collect::<Result<Vec<_>, UsageRecordError>>()?;
-    Ok(BoundedVec::new(keys).expect("the caller hands a set of at least one window"))
+        .collect()
 }
 
 // What names `window` within its limit on the wire: its length, and its label where it has one.
@@ -146,7 +154,9 @@ fn is_stored_set(rows: &[UsageRateLimitUpdatedPayload], stored: &[StoredQuotaWin
                 window.limit_id == limit_id
                     && window.window_mins == row.window_mins.map(SafeSignedInt::get)
                     && window.label.as_deref() == row.label.as_ref().map(FreeFormText::as_str)
-                    && window.used_percent.to_bits() == row.used_percent.get().to_bits()
+                    && row
+                        .used_percent
+                        .is_some_and(|used| window.used_percent.to_bits() == used.get().to_bits())
                     && window.resets_at.as_deref()
                         == row.resets_at.as_ref().map(WireInstant::as_str)
                     && window.credential_generation == row.credential_generation
@@ -160,7 +170,7 @@ fn quota_window_row(
     provider: ProviderId,
     provider_account_id: ProviderAccountId,
     credential_generation: CredentialGeneration,
-    whole_set: Option<UsageRateLimitWholeSet>,
+    whole_set: Option<Vec<UsageRateLimitWindowKey>>,
 ) -> Result<UsageRateLimitUpdatedPayload, UsageRecordError> {
     let (window_mins, label) = window_name(&window)?;
     let ProviderQuotaWindow {
@@ -182,7 +192,7 @@ fn quota_window_row(
         credential_generation,
         window_mins,
         label,
-        used_percent: Number::new(used_percent).ok_or_else(unfit)?,
+        used_percent: Some(Number::new(used_percent).ok_or_else(unfit)?),
         resets_at,
         limit_id: Some(BoundedText::new(limit_id.clone()).ok_or_else(unfit)?),
         whole_set,

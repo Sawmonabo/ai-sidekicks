@@ -13,7 +13,7 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
 use crate::account::errors::ProviderAccountRegistryError;
-use crate::account::observer::{ObserverShared, ladder};
+use crate::account::observer::{ObserverShared, READ_BOUND, ladder};
 use crate::account::registry::{RegisteredAccount, refusal_or_failure};
 use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::contract::account::WindowScope;
@@ -181,9 +181,9 @@ impl AccountWindows {
         scheduled: bool,
         account_only: bool,
     ) -> Result<Option<Reservation>, ProviderAccountRegistryError> {
-        let now = observer.wall_clock.now();
-        let sent = ladder::wire_instant(now);
-        let now = ladder::timestamp(now);
+        let started = observer.wall_clock.now();
+        let sent = ladder::wire_instant(started);
+        let now = ladder::timestamp(started);
         let mut earliest = None;
         let mut scope = WindowScope::Account;
         if scheduled {
@@ -207,6 +207,41 @@ impl AccountWindows {
         let mut next: Option<Timestamp> = None;
         let mut reserve = Vec::new();
         let mut release = Vec::new();
+        // Even a paid health check with no known windows needs a durable reservation.
+        if observer.token_limits_legs_of(account).is_some() {
+            // Until settlement, cover even a crash at the last possible handoff.
+            let latest = ladder::wire_instant(started + READ_BOUND);
+            let bindings = vec![
+                text_binding("@id", account.account_id.as_str()),
+                credential_generation_binding("@generation", account.credential_generation),
+                text_binding("@sent", latest.as_str()),
+                nullable_text_binding(
+                    "@previous",
+                    account
+                        .token_check_pending_at
+                        .as_ref()
+                        .map(WireInstant::as_str),
+                ),
+            ];
+            reserve.push(WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE provider_accounts SET token_check_pending_at = @sent
+                     WHERE account_id = @id AND credential_generation = @generation
+                       AND removal_intent = 0 AND token_check_pending_at IS @previous",
+                ),
+                bindings: StatementBindings::Named(bindings.clone()),
+                expected_row_count: Some(1),
+            });
+            release.push(WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE provider_accounts SET token_check_pending_at = @previous
+                     WHERE account_id = @id AND credential_generation = @generation
+                       AND token_check_pending_at = @sent",
+                ),
+                bindings: StatementBindings::Named(bindings),
+                expected_row_count: None,
+            });
+        }
         for reset in self
             .unpaid_resets()
             .filter(|reset| reset.scope == WindowScope::Account || reset.scope == scope)

@@ -234,12 +234,14 @@ fn push_window_statements(
                     "@observed_credential_generation",
                     updated.credential_generation,
                 ),
-                text_binding("@whole_set", &compose_named_windows(whole_set.as_slice())),
+                text_binding("@whole_set", &compose_named_windows(whole_set)),
             ]),
             expected_row_count: None,
         });
     }
-    let used_percent = updated.used_percent.get();
+    let Some(used_percent) = updated.used_percent.map(|used| used.get()) else {
+        return;
+    };
     let is_named = match updated.window_mins {
         Some(window_mins) => window_mins.get() > 0,
         None => updated.label.is_some(),

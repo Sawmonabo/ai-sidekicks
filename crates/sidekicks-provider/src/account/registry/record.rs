@@ -47,7 +47,10 @@ static ACCOUNT_COLUMNS_SQL: LazyLock<String> = LazyLock::new(|| {
          (SELECT outcome FROM provider_memory_imports WHERE provider = provider_accounts.provider),
          distribution_homes,
          sign_in_needed_at_estimate, credential_home_identity,
-         CASE WHEN token_replacement_pending = 0 THEN reset_credits_available END
+         CASE WHEN token_replacement_pending = 0 THEN reset_credits_available END,
+         CASE WHEN token_replacement_pending = 0 THEN limits_read_at END,
+         CASE WHEN token_replacement_pending = 0 THEN token_check_pending_at END,
+         CASE WHEN token_replacement_pending = 0 THEN token_check_read_at END
     FROM provider_accounts
    WHERE removal_intent = 0"
     )
@@ -246,6 +249,7 @@ impl RegisteredAccount {
                     observed_auth_mode: self.observed_auth_mode,
                     signed_in_at: self.signed_in_at.clone(),
                     last_refresh_observed_at: self.last_refresh_observed_at.clone(),
+                    limits_read_at: self.limits_read_at.clone(),
                     sign_in_needed_at_estimate: self.sign_in_needed_at_estimate.clone(),
                     reset_credits_available: self.reset_credits_available,
                     memory_import: self.memory_import.clone(),
@@ -311,6 +315,9 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {
         sign_in_needed_at_estimate: optional_text_column(row, 18, WireInstant::try_from)?,
         last_refresh_observed_at: optional_text_column(row, 15, WireInstant::try_from)?,
         reset_credits_available: row.get(20)?,
+        limits_read_at: optional_text_column(row, 21, WireInstant::try_from)?,
+        token_check_pending_at: optional_text_column(row, 22, WireInstant::try_from)?,
+        token_check_read_at: optional_text_column(row, 23, WireInstant::try_from)?,
         memory_import: optional_text_column(row, 16, |text| serde_json::from_str(&text))?,
     })
 }

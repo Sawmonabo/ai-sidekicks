@@ -257,6 +257,12 @@ pub struct RegisteredAccount {
     pub sign_in_needed_at_estimate: Option<WireInstant>,
     /// When the credential was last seen renewed, `None` for none seen.
     pub last_refresh_observed_at: Option<WireInstant>,
+    /// A whole-account reading can explicitly name no windows.
+    pub(super) limits_read_at: Option<WireInstant>,
+    /// The paid token check reserved before handoff, until confirmed or withdrawn.
+    pub(super) token_check_pending_at: Option<WireInstant>,
+    /// A confirmed paid check, independent of the complete limits read.
+    pub(super) token_check_read_at: Option<WireInstant>,
     /// The number of available usage resets known on this sign-in.
     pub reset_credits_available: Option<u32>,
     /// The provider's latest memory import, `None` until it has run.

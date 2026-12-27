@@ -44,10 +44,19 @@ pub(super) fn register_provider_account_probe(
                 drop(publication);
                 let held_until = match &answer {
                     AccountReadAnswer::Held { until } => Some(until.clone()),
-                    AccountReadAnswer::Read(_) | AccountReadAnswer::NotNow { .. } => None,
+                    AccountReadAnswer::Read(_)
+                    | AccountReadAnswer::RecentPaidCheck(_)
+                    | AccountReadAnswer::NotNow { .. } => None,
                 };
                 let outcome = match answer {
                     AccountReadAnswer::Held { .. } => ProviderAccountProbeOutcome::Held,
+                    AccountReadAnswer::RecentPaidCheck(generation) => {
+                        if generation == Some(account.credential_generation) {
+                            ProviderAccountProbeOutcome::Checked
+                        } else {
+                            ProviderAccountProbeOutcome::Unanswered
+                        }
+                    }
                     AccountReadAnswer::NotNow { .. } => ProviderAccountProbeOutcome::Busy,
                     AccountReadAnswer::Read(reading) => match reading.observation {
                         Some(

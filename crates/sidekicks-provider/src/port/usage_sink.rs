@@ -34,7 +34,7 @@ pub struct ProviderQuotaWindow {
     pub limit_id: String,
     /// The window's length in minutes; `None` where the provider sent none.
     pub window_mins: Option<i64>,
-    /// The label that names a window sent with no length.
+    /// The provider's display label, required on a window sent with no length.
     pub label: Option<String>,
     /// The share of the window used, in percent.
     pub used_percent: f64,
@@ -168,7 +168,7 @@ pub trait UsageSink: Send + Sync {
 
     /// Records the whole set of quota windows the account's own limits read answered for
     /// `provider_account_id`'s account: each window is marked with the set, so a stored window the
-    /// set does not name is gone. An empty set records nothing. Fails as the windows cannot be
+    /// set does not name is gone. An empty set clears prior windows. Fails as the windows cannot be
     /// written.
     fn record_whole_quota_windows(
         &self,

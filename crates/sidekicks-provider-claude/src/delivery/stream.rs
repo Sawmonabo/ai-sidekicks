@@ -820,11 +820,11 @@ impl ClaudeDeliveryStream {
             return;
         };
         let provider_account_id = session.provider_account_id();
-        let windows = read_claude_quota_windows(
-            members,
-            &self.dependencies.usage_probe_models,
-            &provider_account_id,
-        );
+        let model = self
+            .dependencies
+            .usage_probe_models
+            .model_of(&provider_account_id);
+        let windows = read_claude_quota_windows(members, model.as_deref());
         if let Err(error) = sink
             .record_quota_windows(DESCRIPTOR.provider_id(), provider_account_id, windows)
             .await

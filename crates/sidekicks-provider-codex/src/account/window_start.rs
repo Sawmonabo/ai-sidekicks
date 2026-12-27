@@ -19,6 +19,7 @@ use sidekicks_provider::driver::contract::account::{
     ProviderWindowTurnLegs, WindowScope, WindowTurnAnswer, WindowTurnReceipt, WindowTurnSpend,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
 use sidekicks_provider::usage_delta_accountant::compose_window_turn_spend;
 
 use crate::DESCRIPTOR;
@@ -315,8 +316,10 @@ impl ProviderWindowTurnLegs for CodexAccountLegs {
         folders: ProviderAccountFolders,
         auth_mode: Option<ProviderAuthMode>,
         receipt: WindowTurnReceipt,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        start_codex_window(self, provider_account_id, folders, auth_mode, receipt).boxed()
+    ) -> BoxFuture<'_, Result<Vec<ProviderQuotaWindow>, DriverError>> {
+        start_codex_window(self, provider_account_id, folders, auth_mode, receipt)
+            .map(|result| result.map(|()| Vec::new()))
+            .boxed()
     }
 }
 

@@ -14,11 +14,42 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
 use sidekicks_std::mutex_lock::lock;
 
-/// The five-hour window's length in minutes.
-pub(crate) const SESSION_WINDOW_MINUTES: i64 = 300;
+/// The same meter must keep its identity and display name on both usage reads and turns.
+pub(crate) enum ClaudeLimit<'a> {
+    /// The account's five-hour window.
+    Session,
+    /// The weekly window across models.
+    Weekly,
+    /// A distinct weekly window named by the provider.
+    Model(&'a str),
+}
 
-/// A weekly window's length in minutes.
-pub(crate) const WEEKLY_WINDOW_MINUTES: i64 = 10_080;
+impl ClaudeLimit<'_> {
+    /// Attach a percentage and optional provider reset to this meter.
+    pub(crate) fn window(
+        self,
+        used_percent: f64,
+        resets_at: Option<Timestamp>,
+    ) -> ProviderQuotaWindow {
+        const WEEK: i64 = 7 * 24 * 60;
+        let (limit_id, minutes, label) = match self {
+            Self::Session => ("session".to_owned(), 5 * 60, None),
+            Self::Weekly => ("weekly_all".to_owned(), WEEK, None),
+            Self::Model(name) => (
+                compose_scoped_limit_id("weekly_scoped", name),
+                WEEK,
+                Some(name.to_owned()),
+            ),
+        };
+        ProviderQuotaWindow {
+            limit_id,
+            window_mins: Some(minutes),
+            label,
+            used_percent,
+            resets_at,
+        }
+    }
+}
 
 /// The model display name each account's latest limits read named for its weekly window over one
 /// model, which every process on the account reads its events' windows by.
@@ -36,23 +67,17 @@ impl ClaudeUsageProbeModels {
         lock(&self.0).remove(account);
     }
 
-    fn model_of(&self, account: &ProviderAccountId) -> Option<String> {
+    /// The display name for a turn that reports the scoped meter without its model name.
+    pub(crate) fn model_of(&self, account: &ProviderAccountId) -> Option<String> {
         lock(&self.0).get(account).cloned()
     }
 }
 
-/// The quota windows of one `rate_limit_event`'s members, sent on `account`; a window with no
-/// utilization, or one Claude Code names that is no account limit, is left out. The window over one
-/// model takes the display name `account`'s latest limits read named, and is left out before any
-/// read named one, since a guessed name would make a window no later read matches. `members` is
-/// untrusted provider output.
+/// Read one turn's sparse quota updates. Omit a model meter unless its display name is known.
 pub(crate) fn read_claude_quota_windows(
     members: &Map<String, Value>,
-    probe_models: &ClaudeUsageProbeModels,
-    account: &ProviderAccountId,
+    scoped_model: Option<&str>,
 ) -> Vec<ProviderQuotaWindow> {
-    let scoped_model = probe_models.model_of(account);
-    let scoped_model = scoped_model.as_deref();
     let Some(info) = members.get("rate_limit_info").and_then(Value::as_object) else {
         return Vec::new();
     };
@@ -77,27 +102,23 @@ fn read_window(
     window: &Map<String, Value>,
     scoped_model: Option<&str>,
 ) -> Option<ProviderQuotaWindow> {
-    let (limit_id, window_mins) = match name {
-        "five_hour" => ("session".to_owned(), SESSION_WINDOW_MINUTES),
-        "seven_day" => ("weekly_all".to_owned(), WEEKLY_WINDOW_MINUTES),
-        "seven_day_overage_included" => (
-            compose_scoped_limit_id("weekly_scoped", scoped_model?),
-            WEEKLY_WINDOW_MINUTES,
-        ),
+    let limit = match name {
+        "five_hour" => ClaudeLimit::Session,
+        "seven_day" => ClaudeLimit::Weekly,
+        "seven_day_overage_included" => ClaudeLimit::Model(scoped_model?),
         _ => return None,
     };
-    let utilization = window
-        .get("utilization")
-        .and_then(Value::as_f64)
-        .filter(|share| share.is_finite())?;
-    Some(ProviderQuotaWindow {
-        limit_id,
-        window_mins: Some(window_mins),
-        label: None,
-        used_percent: utilization * 100.0,
-        resets_at: window
-            .get("resetsAt")
-            .and_then(Value::as_i64)
-            .and_then(|seconds| Timestamp::from_second(seconds).ok()),
-    })
+    let percent = window.get("utilization")?.as_f64()? * 100.0;
+    if !percent.is_finite() || percent < 0.0 {
+        return None;
+    }
+    Some(
+        limit.window(
+            percent,
+            window
+                .get("resetsAt")
+                .and_then(Value::as_i64)
+                .and_then(|seconds| Timestamp::from_second(seconds).ok()),
+        ),
+    )
 }

@@ -5,17 +5,20 @@
 //! turn reserves any expired ordinary meter on the original credential before dispatch.
 //! Only its confirmed requests are written as usage rows.
 
+use std::borrow::Cow;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 
 use crate::account::observer::window_start::TurnPurpose;
 use crate::account::observer::{
     AccountReading, ObserverShared, ProviderAccountObserverError, ladder, log_read_failure,
 };
-use crate::account::registry::RegisteredAccount;
+use crate::account::registry::{RegisteredAccount, refusal_or_failure};
 use crate::account::token_custody::TokenCustodyError;
+use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::account::{ProviderObservation, ProviderTokenLimitsLegs};
 
@@ -44,6 +47,7 @@ impl ObserverShared {
     ) -> Result<Option<AccountReading>, ProviderAccountObserverError> {
         let writer = purpose.writer();
         let mut spend_failure = None;
+        let mut sent = false;
         let observation = match self.token_custody.read_token(&account.account_id).await {
             Ok(token) => {
                 let answer = self
@@ -54,6 +58,7 @@ impl ObserverShared {
                 let ControlFlow::Continue((observation, receipt)) = answer else {
                     return Ok(None);
                 };
+                sent = receipt.sent_at().is_some();
                 let spend = self.record_window_turn(account, &receipt).await;
                 // The driver can lose its ordinary return during exit, folder verification
                 // or cleanup. Its terminal refusal still belongs to this home's token.
@@ -85,6 +90,26 @@ impl ObserverShared {
             return Err(error);
         }
         health?;
+        if sent && !matches!(reading.observation, Some(ProviderObservation::Figures(_))) {
+            // An unanswered turn still spent its interval. Replace the crash
+            // bound with the actual completion time without claiming success.
+            self.database_writer
+                .write(vec![WriteStatement {
+                    sql: Cow::Borrowed(
+                        "UPDATE provider_accounts SET token_check_pending_at = @at
+                         WHERE account_id = @id AND credential_generation = @generation
+                           AND token_check_pending_at IS NOT NULL",
+                    ),
+                    bindings: StatementBindings::Named(vec![
+                        text_binding("@id", account.account_id.as_str()),
+                        credential_generation_binding("@generation", account.credential_generation),
+                        text_binding("@at", reading.read_at.as_str()),
+                    ]),
+                    expected_row_count: None,
+                }])
+                .await
+                .map_err(refusal_or_failure)?;
+        }
         Ok(Some(reading))
     }
 }

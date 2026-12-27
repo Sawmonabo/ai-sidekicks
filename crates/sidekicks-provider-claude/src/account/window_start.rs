@@ -35,7 +35,7 @@ use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::stream::CLAUDE_LOGIN_REFUSAL;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::pricing::stated_figure;
-use crate::rate_limit_windows::{ClaudeUsageProbeModels, read_claude_quota_windows};
+use crate::rate_limit_windows::read_claude_quota_windows;
 use crate::session::process::{
     CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken, ClaudeProcessEnd, ClaudeProcessListener,
     ClaudeProcessOutput, ClaudeStreamFrame,
@@ -87,7 +87,8 @@ const CLAUDE_WINDOW_TURN_FOLDER: [&str; 2] = ["claude", "window-start"];
 struct SmallestTurn {
     receipt: WindowTurnReceipt,
     model_id: Mutex<Option<String>>,
-    token_account: Option<ProviderAccountId>,
+    is_token: bool,
+    scoped_model: Option<String>,
     windows: Mutex<Vec<ProviderQuotaWindow>>,
     messages: Mutex<ClaudeOneTurnSpend>,
     overflow: CancellationToken,
@@ -274,7 +275,7 @@ impl ProviderWindowTurnLegs for ClaudeAccountLegs {
                 WINDOW_MODELS
                     .into_iter()
                     .find(|model| model.eq_ignore_ascii_case(display))
-                    .map(|model| WindowScope::Model(model.to_owned()))
+                    .map(|_| WindowScope::Model(display.to_owned()))
             }
         }
     }
@@ -285,11 +286,9 @@ impl ProviderWindowTurnLegs for ClaudeAccountLegs {
         folders: ProviderAccountFolders,
         _auth_mode: Option<ProviderAuthMode>,
         receipt: WindowTurnReceipt,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+    ) -> BoxFuture<'_, Result<Vec<ProviderQuotaWindow>, DriverError>> {
         async move {
-            run_claude_smallest_turn(self, &provider_account_id, &folders, None, receipt)
-                .await
-                .map(|_| ())
+            run_claude_smallest_turn(self, &provider_account_id, &folders, None, receipt).await
         }
         .boxed()
     }
@@ -303,13 +302,26 @@ impl ProviderTokenLimitsLegs for ClaudeAccountLegs {
         token: &'call SecretString,
         receipt: WindowTurnReceipt,
     ) -> BoxFuture<'call, Result<ProviderObservation, DriverError>> {
-        run_claude_smallest_turn(
-            self,
-            provider_account_id,
-            folders,
-            Some(token.clone()),
-            receipt,
-        )
+        async move {
+            let windows = run_claude_smallest_turn(
+                self,
+                provider_account_id,
+                folders,
+                Some(token.clone()),
+                receipt.clone(),
+            )
+            .await?;
+            Ok(if receipt.token_refused() {
+                ProviderObservation::SignInGone { reason: None }
+            } else if windows.is_empty() {
+                ProviderObservation::Unanswered
+            } else {
+                ProviderObservation::Figures(ProviderAccountFigures {
+                    windows,
+                    ..ProviderAccountFigures::default()
+                })
+            })
+        }
         .boxed()
     }
 }
@@ -323,7 +335,7 @@ async fn run_claude_smallest_turn(
     folders: &ProviderAccountFolders,
     token: Option<SecretString>,
     receipt: WindowTurnReceipt,
-) -> Result<ProviderObservation, DriverError> {
+) -> Result<Vec<ProviderQuotaWindow>, DriverError> {
     legs.read_on_account_store(
         folders,
         &CLAUDE_WINDOW_TURN_FOLDER,
@@ -351,7 +363,7 @@ async fn run_claude_smallest_turn(
                 .into_iter()
                 .filter(|alias| match receipt.scope() {
                     WindowScope::Account => true,
-                    WindowScope::Model(required) => required.as_str() == *alias,
+                    WindowScope::Model(required) => required.eq_ignore_ascii_case(alias),
                 })
                 .filter_map(|alias| {
                     let offered = catalog.offered_model(alias)?;
@@ -394,10 +406,18 @@ async fn run_claude_smallest_turn(
                 arguments.push(flag.to_owned());
             }
             arguments.push(CLAUDE_WINDOW_TURN_LINE.to_owned());
+            let scoped_model = match receipt.scope() {
+                WindowScope::Model(display) => Some(display.clone()),
+                WindowScope::Account if token.is_none() => {
+                    legs.usage_probe_models.model_of(provider_account_id)
+                }
+                WindowScope::Account => None,
+            };
             let turn = Arc::new(SmallestTurn {
                 receipt,
                 model_id: Mutex::default(),
-                token_account: token.as_ref().map(|_| provider_account_id.clone()),
+                is_token: token.is_some(),
+                scoped_model,
                 windows: Mutex::default(),
                 messages: Mutex::default(),
                 overflow: CancellationToken::new(),
@@ -435,7 +455,7 @@ async fn run_claude_smallest_turn(
             // The final assistant error outranks earlier quota events. The listener
             // and its message fallback settle any reported usage independently.
             if turn.receipt.token_refused() {
-                return Ok(ProviderObservation::SignInGone { reason: None });
+                return Ok(Vec::new());
             }
             if turn.receipt.answer().is_none() {
                 return Err(ClaudeLaunchError::Unanswered {
@@ -443,15 +463,7 @@ async fn run_claude_smallest_turn(
                 }
                 .into());
             }
-            let windows = std::mem::take(&mut *lock(&turn.windows));
-            Ok(if windows.is_empty() {
-                ProviderObservation::Unanswered
-            } else {
-                ProviderObservation::Figures(ProviderAccountFigures {
-                    windows,
-                    ..ProviderAccountFigures::default()
-                })
-            })
+            Ok(std::mem::take(&mut *lock(&turn.windows)))
         },
     )
     .await
@@ -467,7 +479,7 @@ impl ClaudeProcessListener for SmallestTurn {
             return;
         }
         let kind = ClaudeWireFrameKind::read(&frame.observation.frame_kind);
-        if self.token_account.is_some()
+        if self.is_token
             && kind == Some(ClaudeWireFrameKind::Assistant)
             && let Ok(message) = serde_json::from_str::<ClaudeMessageFrame>(&frame.text)
             && message.error() == Some(CLAUDE_LOGIN_REFUSAL)
@@ -506,20 +518,14 @@ impl ClaudeProcessListener for SmallestTurn {
                     .filter(|model| !model.is_empty());
             }
             Some(ClaudeWireFrameKind::RateLimitEvent) => {
-                let Some(account) = &self.token_account else {
-                    return;
-                };
                 let Ok(members) = serde_json::from_str::<Map<String, Value>>(&frame.text) else {
                     return;
                 };
-                // A pasted token has no direct limits read to name a weekly model.
-                let windows = read_claude_quota_windows(
-                    &members,
-                    &ClaudeUsageProbeModels::default(),
-                    account,
-                );
-                if !windows.is_empty() {
-                    *lock(&self.windows) = windows;
+                let windows = read_claude_quota_windows(&members, self.scoped_model.as_deref());
+                let mut held = lock(&self.windows);
+                for window in windows {
+                    held.retain(|prior| prior.limit_id != window.limit_id);
+                    held.push(window);
                 }
             }
             Some(kind) if kind.is_result() && self.receipt.answer().is_none() => {

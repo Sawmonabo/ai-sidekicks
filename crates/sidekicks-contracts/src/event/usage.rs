@@ -495,14 +495,19 @@ pub fn compose_scoped_limit_id(kind: &str, model_display_name: &str) -> String {
     format!("{kind}:{model_display_name}")
 }
 
-/// The `usage.rateLimit.updated` payload: a snapshot of one of an account's quotas, keyed by the
-/// account, `limitId` and `windowMins`, or `label` where the provider sent no length. It names no
-/// session and no run; the envelope binds it to the machine's sentinel session, and its
-/// `occurredAt` is when the quota was read. A display reading only, never an input to a security
-/// or admission decision.
+/// A quota reading or the account's explicit empty set, recorded on the machine's sentinel
+/// session. The envelope's `occurredAt` is when the quota was read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
+#[schemars(extend("allOf" = [{
+    "if": { "required": ["wholeSet"], "properties": {
+        "wholeSet": { "type": "array", "maxItems": 0 }
+    }},
+    "then": { "properties": { "usedPercent": false, "limitId": false,
+        "windowMins": false, "label": false, "resetsAt": false }},
+    "else": { "required": ["usedPercent"] }
+}]))]
 pub struct UsageRateLimitUpdatedPayload {
     /// The provider.
     pub provider: ProviderId,
@@ -537,8 +542,22 @@ pub struct UsageRateLimitUpdatedPayload {
     )]
     #[schemars(with = "FreeFormText<PROVIDER_QUOTA_LABEL_MAX_LEN>")]
     pub label: Option<FreeFormText<PROVIDER_QUOTA_LABEL_MAX_LEN>>,
-    /// The share of the window used, in percent as the provider gave it.
-    pub used_percent: Number,
+    /// The provider's percentage. Only an empty whole set carries no window.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Number")]
+    #[garde(custom(|used: &Option<Number>, (): &()| {
+        let empty = self.whole_set.as_ref().is_some_and(Vec::is_empty);
+        if empty == used.is_some() || (empty && (self.limit_id.is_some()
+            || self.window_mins.is_some() || self.label.is_some() || self.resets_at.is_some())) {
+            return Err(garde::Error::new("only an empty quota set omits the window"));
+        }
+        Ok(())
+    }))]
+    pub used_percent: Option<Number>,
     /// When the window resets, absent when the provider did not say.
     #[serde(
         default,
@@ -548,16 +567,15 @@ pub struct UsageRateLimitUpdatedPayload {
     #[schemars(with = "WireInstant")]
     #[garde(dive)]
     pub resets_at: Option<WireInstant>,
-    /// Every window the account's own limits read named, this one among them, on a reading that
-    /// read: the account's whole standing, so a stored window it does not name is gone. Absent on
-    /// what the provider pushes during a turn, which names only the windows that moved.
+    /// A complete read retires omitted windows. An empty list retires them all.
+    /// A sparse turn update omits this field.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "BoundedVec<UsageRateLimitWindowKey, 1, { usize::MAX }>")]
-    pub whole_set: Option<BoundedVec<UsageRateLimitWindowKey, 1, { usize::MAX }>>,
+    #[schemars(with = "Vec<UsageRateLimitWindowKey>")]
+    pub whole_set: Option<Vec<UsageRateLimitWindowKey>>,
 }
 
 /// Why a provider retried a request mid-run, in the vocabulary every provider's retry is read

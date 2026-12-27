@@ -93,6 +93,10 @@ CREATE TABLE provider_accounts (
   -- the account's whole set, so each stored window reads as read no earlier, and a read that
   -- changed no window writes only this, never an event.
   limits_read_at            TEXT,
+  -- A paid check reserves its interval before dispatch. Only a confirmed reading
+  -- replaces the attempt, so a crash or an uncertain reply cannot invite another turn.
+  token_check_pending_at    TEXT,
+  token_check_read_at       TEXT,
   -- An account's redeemable limit resets from its last limits read; NULL where the read
   -- carried none.
   reset_credits_available   INTEGER
@@ -232,6 +236,9 @@ CREATE TRIGGER trg_provider_accounts_retire_window_attempts
   WHEN NEW.credential_generation != OLD.credential_generation
 BEGIN
   DELETE FROM provider_account_window_attempts WHERE account_id = NEW.account_id;
+  UPDATE provider_accounts
+     SET token_check_pending_at = NULL, token_check_read_at = NULL, limits_read_at = NULL
+   WHERE account_id = NEW.account_id;
 END;
 
 -- One row per usage reading. Session readings are keyed by the token event id. The observer

@@ -403,7 +403,7 @@ impl ObserverShared {
             {
                 return Ok(());
             }
-            self.schedule.restart(&account.account_id)?;
+            self.schedule.restart(&account.account_id, None)?;
             return self.refresh_windows(&account.account_id).await.map(drop);
         }
         let answer = self
@@ -416,8 +416,21 @@ impl ObserverShared {
                 )
             })
             .await?;
-        if let ControlFlow::Continue((_, receipt)) = answer {
+        if let ControlFlow::Continue((updates, receipt)) = answer {
             self.record_window_turn(&account, &receipt).await?;
+            if let Some(updates) = updates.filter(|windows| !windows.is_empty())
+                && account.same_payer_as(&self.registry.read(account.account_id.clone()).await?)
+            {
+                // The committed push publishes these sparse updates and rearms their resets.
+                self.usage
+                    .record_quota_windows(
+                        account.provider.clone(),
+                        account.account_id.clone(),
+                        updates,
+                    )
+                    .await
+                    .map_err(ProviderAccountObserverError::WindowsNotRecorded)?;
+            }
         }
         Ok(())
     }

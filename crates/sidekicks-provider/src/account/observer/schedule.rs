@@ -143,16 +143,22 @@ impl ObservationSchedule {
         })
     }
 
-    /// Starts `account_id`'s interval again from now, where it is watched. Refused once the
-    /// scheduler has stopped.
-    pub(super) fn restart(&self, account_id: &ProviderAccountId) -> Result<(), ScheduleError> {
+    /// Restart a watched account for a full interval, or wait out a paid check's
+    /// remaining interval only if the same job still holds it. Fails after stop.
+    pub(super) fn restart(
+        &self,
+        account_id: &ProviderAccountId,
+        remaining: Option<(&Weak<()>, Duration)>,
+    ) -> Result<(), ScheduleError> {
         // A concurrent opt-out must not be undone between the lookup and replacement.
         if let Some(job) = lock(&self.jobs)
             .as_mut()
             .and_then(|jobs| jobs.get_mut(account_id))
             && !job.recovering
+            && remaining.is_none_or(|(claim, _)| claim.strong_count() != 0)
         {
-            let next = self.schedule(account_id, OBSERVATION_INTERVAL)?;
+            let delay = remaining.map_or(OBSERVATION_INTERVAL, |(_, delay)| delay);
+            let next = self.schedule(account_id, delay)?;
             std::mem::replace(job, next).handle.cancel();
         }
         Ok(())

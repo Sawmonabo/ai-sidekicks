@@ -1,17 +1,16 @@
-import { useMemo, type ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
 import {
   formatClockTime,
   formatDateTime,
-  formatDuration,
-  formatWholeDuration,
   formatZonedDateTime,
 } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
-import { MILLISECONDS_PER_MINUTE, parseInstant } from "#renderer/lib/instant.js";
+import { parseInstant } from "#renderer/lib/instant.js";
 import { quotaKey } from "#renderer/store/provider-accounts/fold.js";
+import { QuotaName } from "./QuotaName.js";
 import type { AccountQuotaRow } from "../quota-rows.js";
 
 /**
@@ -29,10 +28,26 @@ export function QuotaTable(props: {
   readonly now: number;
   readonly label: string;
   readonly readsByTurn: boolean;
+  readonly limitsReadAt: string | undefined;
 }): ReactNode {
   const clockLocale = useClockLocale();
+  const tableId = useId();
   if (props.rows.length === 0) {
-    return <p className="meridian-settings-page__aside">No usage limits reported yet.</p>;
+    return (
+      <p className="meridian-settings-page__aside">
+        {props.limitsReadAt === undefined ? (
+          "Not read yet"
+        ) : (
+          <>
+            No usage limits reported · read{" "}
+            <WireFigure
+              value={formatClockTime(props.limitsReadAt, clockLocale)}
+              hoverLabel={formatZonedDateTime(props.limitsReadAt, clockLocale)}
+            />
+          </>
+        )}
+      </p>
+    );
   }
   return (
     <table className="meridian-accounts__quota" aria-label={`Usage · ${props.label}`}>
@@ -46,7 +61,8 @@ export function QuotaTable(props: {
         </tr>
       </thead>
       <tbody>
-        {props.rows.map(({ window }) => {
+        {props.rows.map(({ window }, index) => {
+          const nameId = `${tableId}-limit-${String(index)}`;
           const reset = window.resetsAt === undefined ? undefined : parseInstant(window.resetsAt);
           const hasReset =
             reset !== undefined &&
@@ -55,14 +71,12 @@ export function QuotaTable(props: {
           const used = hasReset ? 0 : window.usedPercent;
           return (
             <tr key={quotaKey(window)}>
-              <th scope="row">
-                {window.label && <span>{window.label}</span>}
-                {window.label && window.windowMins !== undefined ? " · " : null}
-                <WindowLength window={window} />
+              <th scope="row" id={nameId}>
+                <QuotaName window={window} />
               </th>
               <td>
                 <progress
-                  aria-label={window.label ?? "Usage"}
+                  aria-labelledby={nameId}
                   className="meridian-accounts__quota-bar"
                   max={UTILIZATION_BAR_FULL_SCALE}
                   value={Math.min(used / 100, UTILIZATION_BAR_FULL_SCALE)}
@@ -100,24 +114,4 @@ export function QuotaTable(props: {
       )}
     </table>
   );
-}
-
-/**
- * How long a window runs, read as a duration, with the minutes the provider reported in its hover
- * label; nothing for a window the provider sent with no length.
- */
-function WindowLength(props: { readonly window: AccountQuotaRow["window"] }): ReactNode {
-  const { windowMins } = props.window;
-  return windowMins === undefined ? null : <WindowMinutes windowMins={windowMins} />;
-}
-
-// A window's length in minutes, read as a duration with the minutes in its hover label.
-function WindowMinutes(props: { readonly windowMins: number }): React.JSX.Element {
-  const { windowMins } = props;
-  const duration = useMemo(
-    () => formatDuration(windowMins * MILLISECONDS_PER_MINUTE),
-    [windowMins],
-  );
-  const minutes = useMemo(() => formatWholeDuration(windowMins, "minute"), [windowMins]);
-  return <WireFigure value={duration} hoverLabel={minutes} />;
 }

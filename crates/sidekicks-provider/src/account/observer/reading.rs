@@ -8,6 +8,7 @@ use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::{
     ProviderAccountId, ProviderAccountNotification,
 };
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::mutex_lock::lock;
 
@@ -118,19 +119,16 @@ impl ObserverShared {
         {
             return Ok(ControlFlow::Break(AccountReadAnswer::Held { until }));
         }
-        // A prior interval's paid check may have landed after the job was rearmed.
-        // Check its age at the first staggered slot, including after the provider queue.
+        // A paid interval is checked under the home hold, so callers still join
+        // an in-flight read and a restarted timer waits out only its remainder.
         let floor = match asker {
+            ReadAsker::FirstCadence if self.token_limits_legs_of(account).is_some() => None,
             ReadAsker::FirstCadence => Some(OBSERVATION_INTERVAL),
             ReadAsker::CheckNow | ReadAsker::Switch => Some(CHECK_NOW_FLOOR),
             ReadAsker::Cadence | ReadAsker::TurnEnd | ReadAsker::Dictation => None,
         };
         if let (Some(floor), Some(last)) = (floor, &last)
-            && let Some(read_at) = last.read_at.timestamp()
-            && now
-                .duration_since(SystemTime::from(read_at))
-                .unwrap_or_default()
-                < floor
+            && remaining_floor(now, &last.read_at, floor).is_some()
         {
             return Ok(ControlFlow::Break(AccountReadAnswer::Read(last.clone())));
         }
@@ -227,6 +225,32 @@ impl ObserverShared {
                 read_at: health.observed_at.clone(),
             }));
         }
+        let token_limits = self.token_limits_legs_of(&account);
+        if token_limits.is_some()
+            && let Some(at) = account
+                .token_check_pending_at
+                .as_ref()
+                .or(account.token_check_read_at.as_ref())
+        {
+            let floor = if asker == ReadAsker::CheckNow {
+                CHECK_NOW_FLOOR
+            } else {
+                OBSERVATION_INTERVAL
+            };
+            if let Some(remaining) = remaining_floor(self.wall_clock.now(), at, floor) {
+                if let Some(claim) = interval.as_ref() {
+                    self.schedule
+                        .restart(&account.account_id, Some((claim, remaining)))?;
+                }
+                let confirmed = account
+                    .token_check_pending_at
+                    .is_none()
+                    .then_some(account.credential_generation);
+                return Ok(ControlFlow::Break(AccountReadAnswer::RecentPaidCheck(
+                    confirmed,
+                )));
+            }
+        }
         let folders = match self
             .account_reader
             .resolve_account_folders(account.account_id.clone())
@@ -243,7 +267,7 @@ impl ObserverShared {
             }
             Err(error) => return Err(ProviderAccountObserverError::Folders(error)),
         };
-        if let Some(token_limits) = self.token_limits_legs_of(&account) {
+        if let Some(token_limits) = token_limits {
             let Some(reading) = self
                 .read_token_limits(
                     &account,
@@ -298,6 +322,17 @@ impl ObserverShared {
             }
         }
     }
+}
+
+// A backwards clock cannot make an earlier paid check due again.
+fn remaining_floor(now: SystemTime, at: &WireInstant, floor: Duration) -> Option<Duration> {
+    let due = SystemTime::from(at.timestamp()?).checked_add(floor)?;
+    // A reservation may cover a pending handoff. Recheck large clock shifts
+    // within one interval rather than trusting a distant deadline.
+    due.duration_since(now)
+        .ok()
+        .filter(|delay| !delay.is_zero())
+        .map(|delay| delay.min(floor))
 }
 
 // Whether nothing stands at `home`'s path; a link or a file in its place, or a path that cannot

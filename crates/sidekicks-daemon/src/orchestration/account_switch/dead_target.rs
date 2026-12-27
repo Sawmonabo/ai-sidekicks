@@ -34,7 +34,11 @@ impl AccountSwitch {
                 Some(ProviderObservation::SignInGone { reason }) => reason,
                 _ => None,
             },
-            Ok(AccountReadAnswer::Held { .. } | AccountReadAnswer::NotNow { .. }) => None,
+            Ok(
+                AccountReadAnswer::Held { .. }
+                | AccountReadAnswer::RecentPaidCheck(_)
+                | AccountReadAnswer::NotNow { .. },
+            ) => None,
             Err(error) => {
                 tracing::warn!(
                     account_id = account_id.as_str(),

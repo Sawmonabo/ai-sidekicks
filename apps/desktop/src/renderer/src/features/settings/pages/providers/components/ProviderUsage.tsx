@@ -8,25 +8,21 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFigure.js";
 import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
-import { MILLISECONDS_PER_MINUTE, parseInstant } from "#renderer/lib/instant.js";
+import { parseInstant } from "#renderer/lib/instant.js";
 import {
   type ListedProviderAccount,
   SPEND_MODE_WORDS,
 } from "#renderer/lib/provider-accounts/listing.js";
 import { PROVIDER_READINESS_STATE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
-import {
-  dayClockChangesAt,
-  formatCount,
-  formatDuration,
-  formatUsdMicros,
-} from "#renderer/lib/wire/figures.js";
+import { dayClockChangesAt, formatCount, formatUsdMicros } from "#renderer/lib/wire/figures.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useAccountUsage } from "../hooks/useAccountUsage.js";
 import type { ReadAccountList } from "../account-readout.js";
 import { accountQuotaRowsFrom } from "../quota-rows.js";
 import { AccountRow, accountRowTimes } from "./Account/AccountRow.js";
 import { AccountSpendLine, TokenCount, UsageFailure } from "./Account/AccountSpendLine.js";
+import { QuotaName } from "./QuotaName.js";
 import { QuotaTable } from "./QuotaTable.js";
 
 /** One provider read covers every account. The registry still owns the live quota readings. */
@@ -136,6 +132,7 @@ function AccountList({
                 now={now}
                 label={account.label}
                 readsByTurn={account.observedAuthMode === "oauthToken"}
+                limitsReadAt={account.limitsReadAt}
               />
             )}
             {resets && (
@@ -166,11 +163,7 @@ function AccountList({
             {tightest && payer && (
               <span>
                 Closest to limit · {hasMultipleAccounts && `${payer.label} · `}
-                {tightest.label ??
-                  (tightest.windowMins === undefined
-                    ? "Usage"
-                    : formatDuration(tightest.windowMins * MILLISECONDS_PER_MINUTE))}{" "}
-                <WirePercentFigure percent={tightest.usedPercent} />
+                <QuotaName window={tightest} /> <WirePercentFigure percent={tightest.usedPercent} />
               </span>
             )}
           </div>

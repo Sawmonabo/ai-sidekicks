@@ -227,6 +227,22 @@ fn merge_registration(
 // Refresh retires every backup marker. Carry only the exact live credential's
 // attempts to its new generation, including when the account was added after backup.
 fn restore_window_attempts(store: &Connection, reader: &Connection, id: &str) -> Result<()> {
+    let (pending, checked) = reader.query_row(
+        "SELECT token_check_pending_at, token_check_read_at FROM provider_accounts
+         WHERE account_id = ?1 AND removal_intent = 0",
+        [id],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        },
+    )?;
+    store.execute(
+        "UPDATE provider_accounts SET token_check_pending_at = ?2, token_check_read_at = ?3
+         WHERE account_id = ?1",
+        (id, pending, checked),
+    )?;
     let mut query = reader.prepare(
         "SELECT limit_id, window_key, last_sent
          FROM provider_account_window_attempts JOIN provider_accounts

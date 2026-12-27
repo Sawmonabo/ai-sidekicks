@@ -33,6 +33,8 @@ static RECORD_READ_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET limits_read_at = @read_at,
+         token_check_read_at = @token_read_at,
+         token_check_pending_at = NULL,
          observed_account_email = COALESCE(@email, observed_account_email),
          observed_account_plan = COALESCE(@plan, observed_account_plan),
          observed_account_org_id = COALESCE(@org_id, observed_account_org_id),
@@ -62,7 +64,7 @@ impl ObserverShared {
             account.account_id.clone(),
             figures.windows.clone(),
         );
-        let is_whole = self.token_limits_legs_of(account).is_none() && !windows.is_empty();
+        let is_whole = self.token_limits_legs_of(account).is_none();
         let recorded = if is_whole {
             self.usage
                 .record_whole_quota_windows(provider, account_id, windows)
@@ -79,6 +81,7 @@ impl ObserverShared {
             credential_generation_binding("@generation", generation),
             // A sparse read says nothing about windows the provider omitted.
             nullable_text_binding("@read_at", is_whole.then_some(read_at.as_str())),
+            nullable_text_binding("@token_read_at", (!is_whole).then_some(read_at.as_str())),
             nullable_text_binding(
                 "@refreshed_at",
                 figures.refreshed_at.as_ref().map(WireInstant::as_str),

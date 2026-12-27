@@ -368,14 +368,14 @@ impl ProviderWindowTurnLegs for ScriptedTurns {
         _folders: ProviderAccountFolders,
         _auth_mode: Option<ProviderAuthMode>,
         receipt: WindowTurnReceipt,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
+    ) -> BoxFuture<'_, Result<Vec<ProviderQuotaWindow>, DriverError>> {
         async move {
             receipt
                 .begin_turn()
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
             self.window_starts.fetch_add(1, Ordering::SeqCst);
             receipt.confirm(WindowTurnAnswer::Spent(vec![turn_spend()]));
-            Ok(())
+            Ok(Vec::new())
         }
         .boxed()
     }
@@ -657,7 +657,9 @@ pub(super) fn new_clock() -> Arc<TestClock> {
 pub(super) fn read_reading(answer: AccountReadAnswer) -> super::AccountReading {
     match answer {
         AccountReadAnswer::Read(reading) => reading,
-        other @ (AccountReadAnswer::Held { .. } | AccountReadAnswer::NotNow { .. }) => {
+        other @ (AccountReadAnswer::RecentPaidCheck(_)
+        | AccountReadAnswer::Held { .. }
+        | AccountReadAnswer::NotNow { .. }) => {
             panic!("a read was taken, not {other:?}")
         }
     }

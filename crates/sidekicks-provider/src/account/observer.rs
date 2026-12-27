@@ -23,9 +23,7 @@
 //! - A turn-end read restarts the account's interval only once it answers figures; one asked
 //!   while a turn on the account still reads as live, as a provider's last usage comes before its
 //!   run ends, is owed and runs once a turn closes.
-//! - A pasted token whose own scope cannot read its limits is read by a turn instead, and each
-//!   account's closed usage windows are started by one, each turn written as a usage row of its
-//!   own.
+//! - Paid token reads and window starts each record their own sessionless usage.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -154,6 +152,8 @@ pub enum AccountReadAnswer {
     /// The read taken, joined in flight, or, for `Check now`, the last one while under a minute
     /// old.
     Read(AccountReading),
+    /// A paid check is within its interval. Only a confirmed answer names its credential.
+    RecentPaidCheck(Option<CredentialGeneration>),
     /// The throttle ladder holds the account's reads until this instant.
     Held {
         /// When the hold ends.
@@ -720,7 +720,7 @@ impl ObserverShared {
             ..
         }) = answer
         {
-            self.schedule.restart(&provider_account_id)?;
+            self.schedule.restart(&provider_account_id, None)?;
         }
         Ok(())
     }

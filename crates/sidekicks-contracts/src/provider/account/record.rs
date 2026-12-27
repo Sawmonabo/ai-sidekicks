@@ -424,6 +424,15 @@ macro_rules! provider_account_arm {
             #[schemars(with = "crate::wire::NullableSchema<WireInstant>")]
             #[garde(dive)]
             pub last_refresh_observed_at: Option<WireInstant>,
+            /// The last complete limits read on this credential, even if it named no meters.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "WireInstant")]
+            #[garde(dive)]
+            pub limits_read_at: Option<WireInstant>,
             /// An estimate of when sign-in will be needed again, shown as approximate; `null`
             /// when the issue time or the mode is.
             #[serde(deserialize_with = "crate::wire::nullable")]

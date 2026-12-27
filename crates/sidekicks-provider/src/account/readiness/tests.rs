@@ -55,6 +55,9 @@ fn row(
         signed_in_at: None,
         sign_in_needed_at_estimate: None,
         last_refresh_observed_at: None,
+        limits_read_at: None,
+        token_check_pending_at: None,
+        token_check_read_at: None,
         reset_credits_available: None,
         memory_import: None,
     }
