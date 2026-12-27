@@ -124,4 +124,16 @@ export function blockedCommand(
   return name && recognized(name) ? commandUnavailable(name, reason).refusal : undefined;
 }
 
+/** Scratch messages and steers can address a native goal, but have no lead controls. */
+export function blockedSecondaryCommand(
+  line: string,
+  provider: ProviderSection | undefined,
+  reason: string,
+): Refusal | undefined {
+  return blockedCommand(line, reason, (name) => {
+    const match = resolveCommand(name, commandScope(provider?.provider, provider));
+    return match.kind !== "typed" && !(match.kind === "control" && match.word === "goal");
+  });
+}
+
 type CommandRow = SessionProviderCommandList["commands"][number];

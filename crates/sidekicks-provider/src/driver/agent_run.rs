@@ -364,7 +364,7 @@ pub fn initial_goal_warning(
 ) -> Option<SessionNotice> {
     let (explanation, details) = match result {
         Ok(DriverGoalResult::Applied {}) => return None,
-        Ok(DriverGoalResult::Read { .. }) => (None, None),
+        Ok(DriverGoalResult::Read { .. } | DriverGoalResult::Edit(_)) => (None, None),
         Ok(DriverGoalResult::Degraded { fallback_action }) => {
             (fallback_action.map(|words| words.into_string()), None)
         }

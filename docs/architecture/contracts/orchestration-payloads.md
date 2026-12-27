@@ -247,6 +247,18 @@ interface SessionGoalUpdateRequest {
   sessionId: SessionId;
   agentId: AgentId; // the agent whose provider holds the goal
   goal: SessionGoal;
+  editRevision?: Sha256Hex; // Only when saving the literal objective from an open edit.
+}
+interface SessionGoalEdit {
+  goal: SessionGoal;
+  revision: Sha256Hex;
+}
+type SessionGoalEditResult =
+  | { kind: "draft"; draft: SessionGoalEdit; summary?: string } // Warn if a file reference couldn't be expanded.
+  | { kind: "saved"; summary: string; draft?: never };
+interface SessionGoalUpdateResponse {
+  sessionId: SessionId;
+  edit?: SessionGoalEditResult;
 }
 interface SessionGoalClearRequest {
   sessionId: SessionId;
@@ -752,7 +764,7 @@ interface OrchestrationRunLinkCarrier {
 | `agent.childRunLink.list` | `query` | `AgentChildRunLinkListRequest` → `AgentChildRunLinkListResponse` | A read of the daemon's parent-to-child index for the whole session: both kinds of child, their head facts, the badge counts, and event-folded `rejectedCreates` (zero-residue refusals, I-013-7) |
 | `session.budget.read` | `query` | `SessionBudgetReadRequest` → `SessionBudgetState` | Committed spend and the per-agent spend, in micro-dollars |
 | `session.costReceipt.read` | `query` | `SessionCostReceiptReadRequest` → `SessionCostReceipt` | Read-only decomposition of the committed-spend fold (D-013-16 — shapes below); served from the same accountant accessor as `session.budget.read`, so the two can never disagree |
-| `session.goal.update` | `mutation` | `SessionGoalUpdateRequest` → `SessionAcknowledgment` | [Spec-014 §Session Goals](../../specs/014-multi-agent-orchestration.md#session-goals). Provider events report the accepted change, including Claude Code’s clear aliases |
+| `session.goal.update` | `mutation` | `SessionGoalUpdateRequest` → `SessionGoalUpdateResponse` | [Spec-014 §Session Goals](../../specs/014-multi-agent-orchestration.md#session-goals). Codex opens an edit without a change. Provider events report accepted changes, including Claude Code’s clear aliases |
 | `session.goal.clear` | `mutation` | `SessionGoalClearRequest` → `SessionAcknowledgment` | An accepted clear emits `session.goal.cleared` (clearing is the distinct operation — an update without a goal is malformed) |
 | `session.goal.control` | `mutation` | `SessionGoalControlRequest` → `SessionAcknowledgment` | A read posts one `goalRead` notice with `sessionId`, `agentId` and `output`. Pause and resume change status on the existing Codex thread. |
 | `agent.config.update` | `mutation` | `AgentConfigUpdateRequest` → `AgentConfigUpdateResponse` | The running agent's model, window, effort, speed, session options and provider; never the account, which is `provider.account.current.update` (provider-account-payloads.md §Plan-023). Settles with `agent.providerBinding.changed` or `agent.providerBinding.changeFailed` |

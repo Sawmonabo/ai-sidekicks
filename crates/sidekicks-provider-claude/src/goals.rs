@@ -149,6 +149,13 @@ impl ClaudeGoalCommands {
         let action = action.resolve_status();
         let reading = matches!(action, SessionGoalAction::Control(SessionGoalControl::Read));
         let goal_text = match &action {
+            SessionGoalAction::Edit(_) => {
+                return Ok(DriverGoalResult::Degraded {
+                    fallback_action: bound_provider_words(
+                        "This conversation doesn’t support editing a goal",
+                    ),
+                });
+            }
             SessionGoalAction::PauseSelected { .. }
             | SessionGoalAction::Control(SessionGoalControl::Pause | SessionGoalControl::Resume) => {
                 return Ok(DriverGoalResult::Degraded {

@@ -4,10 +4,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::HeldFolder;
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::app_server_protocol::{
     FS_CREATE_UNIQUE_DIRECTORY_METHOD, FS_GET_METADATA_METHOD, FS_REMOVE_METHOD,
@@ -24,6 +29,10 @@ use crate::transport::connection::{
 
 // Codex counts Unicode scalar values, including in the reference itself.
 const OBJECTIVE_LIMIT: usize = 4_000;
+const ATTACHMENTS: &str = "attachments";
+const FILE_NAME: &str = "goal-objective.md";
+const PREFIX: &str = "Read the Codex goal objective file at ";
+const SUFFIX: &str = " before continuing.";
 
 #[derive(Deserialize)]
 struct Created {
@@ -40,7 +49,7 @@ struct Metadata {
 #[derive(Deserialize)]
 struct Written {}
 
-/// The only paths this attempt can abandon. Never parse paths from past objectives.
+/// Only this attempt's own paths can be abandoned.
 pub(super) struct GoalFile<'a> {
     service: &'a CodexService,
     account: &'a ProviderAccountId,
@@ -50,6 +59,58 @@ pub(super) struct GoalFile<'a> {
     parent: String,
     folder: String,
     path: String,
+}
+
+/// Expand only the exact native reference in this service's selected home.
+/// An objective is untrusted text. Rebuild the path from the UUID and open
+/// the file through its held parent so an alias cannot expose another file.
+/// Return None for an unreadable objective on the still-verified service.
+pub(super) async fn for_edit(
+    service: &CodexService,
+    account: &ProviderAccountId,
+    connection: &CodexAppServerConnection,
+    objective: &FreeFormText<{ usize::MAX }>,
+) -> Result<Option<FreeFormText<{ usize::MAX }>>, CodexError> {
+    let Some(path) = objective
+        .as_str()
+        .strip_prefix(PREFIX)
+        .and_then(|line| line.strip_suffix(SUFFIX))
+    else {
+        return Ok(Some(objective.clone()));
+    };
+    let (rules, home, folders, payment) =
+        service.conversation_home_path(account, connection).await?;
+    let Some(id) = path
+        .rsplit(rules.separator())
+        .nth(1)
+        .filter(|id| !id.contains(':') && Uuid::parse_str(id).is_ok())
+    else {
+        return Ok(Some(objective.clone()));
+    };
+    let parent = rules.join(&home, ATTACHMENTS);
+    if rules.join(&rules.join(&parent, id), FILE_NAME) != path {
+        return Ok(Some(objective.clone()));
+    }
+    let root = service.home().codex_home.clone();
+    let parent = root.join(ATTACHMENTS).join(id);
+    let content = read_within_ceiling(&parent, move |parent| {
+        let held = HeldFolder::open_stored(&root, parent)?;
+        let file = FileSnapshot::read_isolated(&held, &parent.join(FILE_NAME), MAX_MESSAGE_BYTES)?
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        String::from_utf8(file.bytes).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error())
+        })
+    })
+    .await;
+    folders.verify().await.map_err(unreadable_file)?;
+    if payment.is_cancelled() {
+        return Err(super::controls::goal_refused("Session settings changed"));
+    }
+    Ok(content.ok().and_then(|text| FreeFormText::new(text).ok()))
+}
+
+fn unreadable_file(cause: impl std::error::Error + Send + Sync + 'static) -> CodexError {
+    super::controls::goal_failure("Couldn’t read the Codex goal file", cause)
 }
 
 /// Materialize the entire condition before any clear or set. The server claims the UUID
@@ -66,10 +127,10 @@ pub(super) async fn prepare<'a>(
     }
     let (rules, home, folders, payment) =
         service.conversation_home_path(account, connection).await?;
-    let parent = rules.join(&home, "attachments");
+    let parent = rules.join(&home, ATTACHMENTS);
     let folder = rules.join(&parent, &mint_uuid_v7().to_string());
-    let path = rules.join(&folder, "goal-objective.md");
-    let reference = format!("Read the Codex goal objective file at {path} before continuing.");
+    let path = rules.join(&folder, FILE_NAME);
+    let reference = format!("{PREFIX}{path}{SUFFIX}");
     if reference.chars().count() > OBJECTIVE_LIMIT {
         return Err(super::controls::goal_refused(
             "The Codex goal file path is too long",

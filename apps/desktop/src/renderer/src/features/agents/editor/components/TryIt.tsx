@@ -63,6 +63,7 @@ export function TryIt(props: {
         setBusy(false);
         return;
       }
+      if (sessionStoreRegistry.isDisposed) return;
       setScratch(created.value);
       setItem(undefined);
       message = {
@@ -75,9 +76,9 @@ export function TryIt(props: {
           sessionMode: created.value.sessionMode,
         },
       };
-      const command = controls.goalCommand(
+      const command = controls.command(
         bridge,
-        message.sessionId,
+        sessionStoreRegistry.open(message.sessionId),
         created.value.agentId,
         message.content,
         reading.sections.find((section) => section.provider === created.value.lead.providerName),

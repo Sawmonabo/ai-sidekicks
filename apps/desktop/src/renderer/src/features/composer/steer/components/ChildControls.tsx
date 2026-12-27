@@ -17,6 +17,7 @@ import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.j
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { WorkingLine } from "../../components/WorkingLine.js";
+import { GoalEditorDialog } from "../../command-list/components/GoalEditorDialog.js";
 import { PendingApprovals } from "../../approval/components/PendingApprovals.js";
 import { focusChildBackground } from "../../background-requests.js";
 import { useCanMoveHelpers } from "../../hooks/useMoveToBackground.js";
@@ -172,6 +173,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         />
       )}
       <PendingApprovals runId={child.childRunId} />
+      {child.kind === "run" ? <GoalEditorDialog bridge={bridge} session={sessionStore} /> : null}
       {!child.head.canSteer ? null : (
         <SteerBox
           sessionStore={sessionStore}

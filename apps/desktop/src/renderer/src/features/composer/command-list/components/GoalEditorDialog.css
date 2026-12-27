@@ -1,0 +1,6 @@
+.meridian-goal-edit {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-4);
+}

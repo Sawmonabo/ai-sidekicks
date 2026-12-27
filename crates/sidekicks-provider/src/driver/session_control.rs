@@ -35,7 +35,9 @@ use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::controls::methods::{
     PermissionLevel, SessionMode, SideQuestionId,
 };
-use sidekicks_contracts::session::goal::SessionGoalControl;
+use sidekicks_contracts::session::goal::{
+    SessionGoalControl, SessionGoalEdit, SessionGoalEditResult,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -420,6 +422,8 @@ pub struct UpdatePermissionLevelParams {
 /// The provider's reply to one addressed goal command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DriverGoalResult {
+    /// The native editor's draft or confirmed change.
+    Edit(SessionGoalEditResult),
     /// A confirmed read for the addressed transcript, without a goal change.
     Read {
         /// The provider's answer.
@@ -445,9 +449,11 @@ pub struct SessionGoalTarget {
     pub independent_agent: Option<AgentId>,
 }
 
-/// A native goal operation. Only a set can supply a new objective.
+/// A native goal operation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionGoalAction {
+    /// Save a literal objective in place on the goal opened for editing.
+    Edit(SessionGoalEdit),
     /// A new or replacement objective.
     Set {
         /// The condition supplied to the provider.

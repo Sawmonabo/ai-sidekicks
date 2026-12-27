@@ -44,6 +44,7 @@ import {
 import { applyComposerControl, applySpeedCommand } from "./command-list/console/lead.js";
 import { readSlashCommandName, splitFirstWord } from "./slash-command-syntax.js";
 import { CommandChoices, CommandList } from "./command-list/components/CommandList.js";
+import { GoalEditorDialog } from "./command-list/components/GoalEditorDialog.js";
 import { useComposerCommandLineHandlers } from "./command-list/hooks/useComposerCommandLineHandlers.js";
 import { ProviderCommandEnumeration } from "./command-list/provider/enumeration.js";
 import { WorkflowRepositoryQuestion } from "./command-list/workflow/components/WorkflowRepositoryQuestion.js";
@@ -130,21 +131,28 @@ export function MessageComposer(
       {...{ regionRef, regular, editor, lineCaret, leadRunControls }}
     />
   );
-  return props.scratch === undefined ? (
-    body
-  ) : (
-    <ScratchControls
-      {...props.scratch}
-      dispatchState={leadRunControls.dispatchState}
-      needsLine={
-        editor !== undefined ||
-        leadRunControls.returning !== undefined ||
-        regular.reading.files.length !== 0 ||
-        regular.reading.saveRefusal !== undefined
-      }
-    >
-      {body}
-    </ScratchControls>
+  const composer =
+    props.scratch === undefined ? (
+      body
+    ) : (
+      <ScratchControls
+        {...props.scratch}
+        dispatchState={leadRunControls.dispatchState}
+        needsLine={
+          editor !== undefined ||
+          leadRunControls.returning !== undefined ||
+          regular.reading.files.length !== 0 ||
+          regular.reading.saveRefusal !== undefined
+        }
+      >
+        {body}
+      </ScratchControls>
+    );
+  return (
+    <>
+      {composer}
+      <GoalEditorDialog bridge={props.bridge} session={props.sessionStore} />
+    </>
   );
 }
 

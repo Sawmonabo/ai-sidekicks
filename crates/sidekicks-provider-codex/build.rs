@@ -88,7 +88,8 @@ const CODEX_SENT_TYPES: &[&str] = &[
 /// The sent types generated code cannot carry, each written by hand where its path names: those
 /// whose members carry absent, `null` and a value as three meanings, which it would fold into two,
 /// and the login's, whose credentials it would hold as plain strings.
-const CODEX_HAND_WRITTEN_TYPES: [(&str, &str); 3] = [
+const CODEX_HAND_WRITTEN_TYPES: [(&str, &str); 4] = [
+    ("ThreadGoalSetParams", "crate::goals::ThreadGoalSetParams"),
     (
         "TurnStartParams",
         "crate::thread::settings::CodexTurnStartParams",

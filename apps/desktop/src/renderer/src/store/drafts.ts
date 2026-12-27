@@ -6,6 +6,7 @@ import { HeldValueKey, HeldValues } from "./session/held-values.js";
 /** Input beyond the line itself, such as files still being copied into a draft. */
 interface TemporaryInput {
   hasChanges?: () => boolean;
+  hasGoalEdit?: () => boolean;
   hasApprovalInput?: () => boolean;
 }
 
@@ -216,8 +217,12 @@ export function temporaryInput(values: HeldValues): TemporaryInput {
   return values.valueOf(TEMPORARY_INPUT, () => ({}));
 }
 
-/** Approval edits live alongside the draft, including while the composer is unmounted. */
+/** Approval and goal edits stay with the draft even while the composer is unmounted. */
 export function hasTemporaryChanges(values: HeldValues, hasDraft?: () => boolean): boolean {
   const input = temporaryInput(values);
-  return input.hasApprovalInput?.() || (input.hasChanges?.() ?? hasDraft?.() ?? false);
+  return (
+    input.hasApprovalInput?.() ||
+    input.hasGoalEdit?.() ||
+    (input.hasChanges?.() ?? hasDraft?.() ?? false)
+  );
 }

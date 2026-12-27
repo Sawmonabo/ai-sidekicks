@@ -149,12 +149,12 @@ export interface ScratchControlProps extends ComposerProps {
   readonly conversation: React.ReactNode;
 }
 
-/** A scratch chat uses the same run controls and addressed goal commands as the full composer. */
+/** A scratch chat uses the same run controls and protects commands before queuing text. */
 export const scratchControls: SingleEntryRegistry<{
   readonly open: (props: ScratchControlProps) => React.ReactNode;
-  readonly goalCommand: (
+  readonly command: (
     bridge: PlatformBridge,
-    sessionId: SessionId,
+    session: SessionStore,
     agentId: AgentId,
     line: string,
     provider: ProviderSection | undefined,

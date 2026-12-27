@@ -12,8 +12,8 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FALLBACK_ACTI
 use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::controls::methods::SessionAcknowledgment;
 use sidekicks_contracts::session::goal::{
-    SessionGoalClearRequest, SessionGoalControl, SessionGoalControlRequest,
-    SessionGoalUpdateRequest,
+    SessionGoalClearRequest, SessionGoalControl, SessionGoalControlRequest, SessionGoalEdit,
+    SessionGoalEditResult, SessionGoalUpdateRequest, SessionGoalUpdateResponse,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -83,26 +83,34 @@ pub(crate) enum SessionGoalError {
 }
 
 impl SessionGoals {
-    /// Acknowledges the provider's accepted command. Only its events report the resulting goal.
+    /// A provider may open its editor instead of applying a change. A save always
+    /// carries the original selection and can never be reinterpreted as a command.
     pub(crate) async fn update(
         &self,
         request: SessionGoalUpdateRequest,
-    ) -> Result<SessionAcknowledgment, SessionGoalError> {
+    ) -> Result<SessionGoalUpdateResponse, SessionGoalError> {
         let SessionGoalUpdateRequest {
             session_id,
             agent_id,
             goal,
+            edit_revision,
         } = request;
-        self.run(
-            session_id,
-            agent_id,
-            SessionGoalAction::Set {
+        let action = match edit_revision {
+            Some(revision) => SessionGoalAction::Edit(SessionGoalEdit { goal, revision }),
+            None => SessionGoalAction::Set {
                 text: goal.text.into_string(),
                 is_saved: false,
             },
-        )
-        .await?;
-        Ok(SessionAcknowledgment { session_id })
+        };
+        let result = self.run(session_id, agent_id, action).await?;
+        let edit = match result {
+            DriverGoalResult::Edit(edit) => Some(edit),
+            DriverGoalResult::Applied {} => None,
+            DriverGoalResult::Read { .. } | DriverGoalResult::Degraded { .. } => {
+                return Err(not_applied(None).into());
+            }
+        };
+        Ok(SessionGoalUpdateResponse { session_id, edit })
     }
 
     /// Clears an agent's goal, succeeding when the lead has no conversation yet.
@@ -127,7 +135,7 @@ impl SessionGoals {
             agent_id,
             control,
         } = request;
-        if let Some(output) = self
+        if let DriverGoalResult::Read { output } = self
             .run(session_id, agent_id, SessionGoalAction::Control(control))
             .await?
         {
@@ -148,7 +156,7 @@ impl SessionGoals {
         session_id: SessionId,
         agent_id: AgentId,
         action: SessionGoalAction,
-    ) -> Result<Option<FreeFormText<{ usize::MAX }>>, SessionGoalError> {
+    ) -> Result<DriverGoalResult, SessionGoalError> {
         let (row, is_lead) = self.read_agent_of_session(session_id, agent_id).await?;
         if row.pending_switch.is_some() {
             return Err(settings_changed());
@@ -163,6 +171,14 @@ impl SessionGoals {
         };
         let action = action.resolve_status();
         let reading = matches!(action, SessionGoalAction::Control(SessionGoalControl::Read));
+        let direct = matches!(
+            action,
+            SessionGoalAction::Set {
+                is_saved: false,
+                ..
+            }
+        );
+        let editing = matches!(action, SessionGoalAction::Edit(_));
         let mut params = SessionGoalParams { target, action };
         let pausing = matches!(
             params.action,
@@ -216,14 +232,16 @@ impl SessionGoals {
             driver.run_session_goal(params).await?
         };
         match answer {
-            DriverGoalResult::Read { output } if reading => Ok(Some(output)),
-            DriverGoalResult::Applied {} if !reading => Ok(None),
+            DriverGoalResult::Read { .. } if reading => Ok(answer),
+            DriverGoalResult::Edit(SessionGoalEditResult::Draft { .. }) if direct => Ok(answer),
+            DriverGoalResult::Edit(SessionGoalEditResult::Saved { .. }) if editing => Ok(answer),
+            DriverGoalResult::Applied {} if !reading && !editing => Ok(answer),
             DriverGoalResult::Degraded { fallback_action } => {
                 Err(not_applied(fallback_action).into())
             }
-            DriverGoalResult::Read { .. } | DriverGoalResult::Applied {} => {
-                Err(not_applied(None).into())
-            }
+            DriverGoalResult::Applied {}
+            | DriverGoalResult::Edit(_)
+            | DriverGoalResult::Read { .. } => Err(not_applied(None).into()),
         }
     }
 
@@ -588,6 +606,7 @@ mod tests {
                 session_id,
                 agent_id,
                 goal: goal(),
+                edit_revision: None,
             })
             .await;
         let cleared = goals
@@ -631,6 +650,7 @@ mod tests {
                 session_id: fixture.session_id,
                 agent_id: fixture.lead,
                 goal: goal(),
+                edit_revision: None,
             })
             .await;
         let cleared = goals
@@ -693,6 +713,7 @@ mod tests {
                 session_id: fixture.session_id,
                 agent_id,
                 goal: goal(),
+                edit_revision: None,
             })
             .await
             .expect("the provider takes the goal");

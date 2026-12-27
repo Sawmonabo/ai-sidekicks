@@ -19,6 +19,7 @@ import { composerDraftKey } from "../draft-line/draft-key.js";
 import { draftLineIn } from "../draft-line/caret.js";
 import { sessionComposition } from "../hooks/useHeldDraft.js";
 import { goalCommand } from "../command-list/goal.js";
+import { blockedSecondaryCommand } from "../command-list/console/recognizer.js";
 import { firstComposition, promoteDraft } from "../draft-line/send/first.js";
 import { DraftComposer, MessageComposer } from "../Composer.js";
 import { ComposerRestingSpace } from "../components/ComposerRestingSpace.js";
@@ -39,7 +40,15 @@ export function registerComposerView(
           sessionStore: props.sessionStore,
           children: createElement(MessageComposer, { ...props, scratch: props }),
         }),
-      goalCommand,
+      command: (bridge, session, agent, line, provider) => {
+        const refusal = blockedSecondaryCommand(
+          line,
+          provider,
+          "This command isn’t available in Try it",
+        );
+        if (refusal) return () => Promise.resolve({ status: "refused" as const, refusal });
+        return goalCommand(bridge, session, agent, line, provider);
+      },
     },
   });
   childControls.register({

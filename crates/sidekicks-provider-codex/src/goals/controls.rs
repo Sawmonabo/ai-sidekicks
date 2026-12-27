@@ -3,11 +3,11 @@
 
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::session::goal::SessionGoalControl;
+use sidekicks_contracts::session::goal::{SessionGoalControl, SessionGoalEdit};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::search as words;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -22,7 +22,7 @@ use tokio::time::Instant;
 use super::{CodexSessionGoals, HeldGoal, ThreadGoalAnswer, not_applied, prepare_goal, read_goal};
 use crate::app_server_protocol::{
     THREAD_GOAL_CLEAR_METHOD, THREAD_GOAL_GET_METHOD, THREAD_GOAL_SET_METHOD,
-    ThreadGoalClearParams, ThreadGoalMutationOrigin, ThreadGoalSetParams, ThreadGoalStatus,
+    ThreadGoalClearParams, ThreadGoalMutationOrigin, ThreadGoalStatus,
 };
 use crate::config_read::read_feature_switch;
 use crate::delivery::frames::CodexFrameDelivery;
@@ -38,6 +38,60 @@ use crate::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAnswerHook, CodexAppServerConnection, CodexRequests,
     read_codex_object, unreadable_reply,
 };
+
+/// Codex distinguishes an omitted budget (keep) from a null edit budget (use current policy).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ThreadGoalSetParams {
+    /// The original conversation.
+    pub(super) thread_id: String,
+    /// Only an explicit user action authorizes an objective.
+    pub(super) origin: ThreadGoalMutationOrigin,
+    /// Omitted for pause and resume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) objective: Option<String>,
+    /// The requested status.
+    pub(super) status: ThreadGoalStatus,
+    /// The native budget, including explicit null on an unbudgeted edit.
+    #[serde(skip_serializing_if = "GoalBudget::omitted")]
+    pub(super) token_budget: GoalBudget,
+}
+
+/// The same omitted member can request native policy on a new goal or require
+/// an exact unbudgeted restoration. Keep that distinction through confirmation.
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+pub(super) enum GoalBudget {
+    /// Leave the service default or the current goal's budget alone.
+    Default,
+    /// Only an exact match can confirm recovery of the previous goal.
+    Restore(Option<i64>),
+    /// Send the current budget, including explicit null for native policy.
+    Edit(Option<i64>),
+}
+
+impl GoalBudget {
+    fn omitted(&self) -> bool {
+        matches!(self, Self::Default | Self::Restore(None))
+    }
+
+    fn accepts(&self, budget: Option<i64>) -> bool {
+        match self {
+            Self::Default | Self::Edit(None) => true,
+            Self::Restore(previous) | Self::Edit(previous) => budget == *previous,
+        }
+    }
+}
+
+/// A command on an existing conversation, never a replacement objective.
+pub(super) enum Command {
+    /// Remove the objective.
+    Clear,
+    /// Read or change its status.
+    Control(SessionGoalControl),
+    /// Open or save the native editor.
+    Edit(Option<SessionGoalEdit>),
+}
 
 impl HeldGoal {
     /// Link a confirmed pause to the same native revision on replay. The two
@@ -111,7 +165,11 @@ impl CodexDriver {
         };
         Ok(parts
             .goals
-            .control(target, Some(SessionGoalControl::Pause), Some(leg))
+            .control(
+                target,
+                Command::Control(SessionGoalControl::Pause),
+                Some(leg),
+            )
             .await?)
     }
 }
@@ -207,12 +265,11 @@ impl CodexSessionGoals {
         Ok(current.as_ref() == Some(selected))
     }
 
-    /// A read, status change or clear (no control) can only use the selected conversation.
-    /// Resuming can dispatch work, so it must pass the same authority check as a new goal.
+    /// A command can only use the selected conversation.
     pub(super) async fn control(
         &self,
         target: SessionGoalTarget,
-        control: Option<SessionGoalControl>,
+        control: Command,
         selected: Option<&RuntimeBinding>,
     ) -> Result<DriverGoalResult, CodexError> {
         let session_id = target.session_id;
@@ -240,22 +297,31 @@ impl CodexSessionGoals {
                 return Ok(not_applied("Session settings changed".to_owned()));
             }
             let status = match control {
-                None => {
+                Command::Clear => {
                     clear_goal(&connection, thread_id, ClearIntent::Remove(None)).await?;
                     return Ok(DriverGoalResult::Applied {});
                 }
-                Some(SessionGoalControl::Read) => {
+                Command::Control(SessionGoalControl::Read) => {
                     let goal = read_goal(&connection, &thread_id).await?;
                     return read_result(goal);
                 }
-                Some(SessionGoalControl::Pause) => ThreadGoalStatus::Paused,
-                Some(SessionGoalControl::Resume) => {
-                    require_goal_tools(&connection, &thread_id).await?;
-                    if reading.needs_repair
-                        || matches!(
-                            prepare_goal(&inbound, &connection, &thread_id, None, true).await?,
-                            CodexTurnAuthority::ForkOwed
-                        )
+                Command::Edit(edit) => {
+                    return super::edit::Editor {
+                        target,
+                        service: &reading.service,
+                        account: &reading.provider_account_id,
+                        connection: &connection,
+                        thread_id: &thread_id,
+                        inbound: &inbound,
+                        needs_repair: reading.needs_repair,
+                    }
+                    .run(edit)
+                    .await;
+                }
+                Command::Control(SessionGoalControl::Pause) => ThreadGoalStatus::Paused,
+                Command::Control(SessionGoalControl::Resume) => {
+                    if !can_dispatch(&inbound, &connection, &thread_id, reading.needs_repair)
+                        .await?
                     {
                         return Ok(not_applied("Session settings pending".to_owned()));
                     }
@@ -268,15 +334,38 @@ impl CodexSessionGoals {
     }
 }
 
+/// Resuming and editing an active goal can both dispatch work on the original thread.
+pub(super) async fn can_dispatch(
+    inbound: &CodexSessionInboundSender,
+    connection: &Arc<CodexAppServerConnection>,
+    thread_id: &str,
+    needs_repair: bool,
+) -> Result<bool, CodexError> {
+    require_goal_tools(connection, thread_id).await?;
+    Ok(!needs_repair
+        && matches!(
+            prepare_goal(inbound, connection, thread_id, None, true).await?,
+            CodexTurnAuthority::Ready
+        ))
+}
+
 /// Explain a confirmed command refusal at the driver boundary, where a transport error
 /// would lose this detail.
 pub(super) fn goal_refused(reason: &'static str) -> CodexError {
+    goal_failure(reason, std::io::Error::other(reason))
+}
+
+/// Explain a provider-side failure while keeping the original error for diagnosis.
+pub(super) fn goal_failure(
+    reason: &'static str,
+    cause: impl std::error::Error + Send + Sync + 'static,
+) -> CodexError {
     CodexError::Driver(
         actionable_refusal(
             &crate::DESCRIPTOR.provider_id(),
             reason,
             RefusalCode::ProviderUnavailable,
-            std::io::Error::other(reason),
+            cause,
         )
         .into(),
     )
@@ -294,20 +383,24 @@ pub(super) async fn require_goal_tools(
     Ok(())
 }
 
+impl HeldGoal {
+    /// The status in a reply to a person's command.
+    pub(super) fn status_label(&self) -> &'static str {
+        match self.status {
+            ThreadGoalStatus::Active => "Goal active",
+            ThreadGoalStatus::Paused => words::GOAL_PAUSED_LABEL,
+            ThreadGoalStatus::Blocked => words::GOAL_BLOCKED_LABEL,
+            ThreadGoalStatus::BudgetLimited => words::GOAL_BUDGET_LABEL,
+            ThreadGoalStatus::UsageLimited => words::GOAL_USAGE_LABEL,
+            ThreadGoalStatus::Complete => words::GOAL_COMPLETED_LABEL,
+        }
+    }
+}
+
 fn read_result(goal: Option<HeldGoal>) -> Result<DriverGoalResult, CodexError> {
     let text = goal.map_or_else(
         || "No goal set".to_owned(),
-        |goal| {
-            let state = match goal.status {
-                ThreadGoalStatus::Active => "Goal active",
-                ThreadGoalStatus::Paused => words::GOAL_PAUSED_LABEL,
-                ThreadGoalStatus::Blocked => words::GOAL_BLOCKED_LABEL,
-                ThreadGoalStatus::BudgetLimited => words::GOAL_BUDGET_LABEL,
-                ThreadGoalStatus::UsageLimited => words::GOAL_USAGE_LABEL,
-                ThreadGoalStatus::Complete => words::GOAL_COMPLETED_LABEL,
-            };
-            format!("{state} · {}", goal.objective.as_str())
-        },
+        |goal| format!("{} · {}", goal.status_label(), goal.objective.as_str()),
     );
     let output = FreeFormText::new(text).map_err(|_| unreadable_reply(THREAD_GOAL_GET_METHOD))?;
     Ok(DriverGoalResult::Read { output })
@@ -328,10 +421,10 @@ async fn set_status<'a>(
 ) -> Result<DriverGoalResult, CodexError> {
     let params = ThreadGoalSetParams {
         thread_id: thread_id.to_owned(),
-        origin: Some(ThreadGoalMutationOrigin::User),
+        origin: ThreadGoalMutationOrigin::User,
         objective: None,
-        token_budget: None,
-        status: Some(status),
+        token_budget: GoalBudget::Default,
+        status,
     };
     let goal = match requests().request(THREAD_GOAL_SET_METHOD, &params).await {
         Ok(answer) => read_codex_object::<ThreadGoalAnswer>(answer.get())
@@ -438,10 +531,18 @@ pub(super) fn confirmed_goal(params: &ThreadGoalSetParams, answer: &RawValue) ->
     matches_set(&goal, params).then_some(goal)
 }
 
-fn matches_set(goal: &HeldGoal, params: &ThreadGoalSetParams) -> bool {
+/// A null edit budget lets Codex apply its current policy. The service may
+/// immediately stop a reopened goal if its existing usage exhausts that budget.
+pub(super) fn matches_set(goal: &HeldGoal, params: &ThreadGoalSetParams) -> bool {
+    let exhausted = matches!(params.token_budget, GoalBudget::Edit(_))
+        && params.status == ThreadGoalStatus::Active
+        && goal.status == ThreadGoalStatus::BudgetLimited
+        && goal
+            .token_budget
+            .is_some_and(|budget| goal.tokens_used >= budget);
     Some(goal.objective.as_str()) == params.objective.as_deref()
-        && Some(&goal.status) == params.status.as_ref()
-        && goal.token_budget == params.token_budget
+        && (goal.status == params.status || exhausted)
+        && params.token_budget.accepts(goal.token_budget)
 }
 
 impl CodexSessionGoals {

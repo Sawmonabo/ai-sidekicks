@@ -39,11 +39,12 @@ use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
-use self::controls::{ClearIntent, clear_goal};
+pub(crate) use self::controls::ThreadGoalSetParams;
+use self::controls::{ClearIntent, Command, GoalBudget, clear_goal};
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     THREAD_GOAL_GET_METHOD, THREAD_GOAL_SET_METHOD, THREAD_GOAL_UPDATED_METHOD,
-    ThreadGoalGetParams, ThreadGoalMutationOrigin, ThreadGoalSetParams, ThreadGoalStatus,
+    ThreadGoalGetParams, ThreadGoalMutationOrigin, ThreadGoalStatus,
 };
 use crate::run::control::interrupt_codex_run;
 use crate::run::routes::{CodexGoalReplace, CodexGoalReplaceEnd, CodexRunBinding, CodexRunRoutes};
@@ -62,6 +63,7 @@ use crate::transport::connection::{
 };
 
 mod controls;
+mod edit;
 mod files;
 
 /// Reads and changes each session's goal on its conversation.
@@ -81,9 +83,7 @@ struct ThreadGoalAnswer {
     goal: Value,
 }
 
-// The turn a goal set on a session with no process ran in: the one Codex started for the goal,
-// routed to the goal's run by its claim; one Codex started by itself before the claim, whether or
-// not a run of its own took it; or none in time.
+// A cold goal can claim its turn, encounter a turn already started, or time out.
 enum CodexGoalRunTurn {
     Claimed,
     Unclaimed,
@@ -110,7 +110,11 @@ impl HeldGoal {
     pub(crate) fn read(raw: &Value, thread_id: &str) -> Option<Self> {
         raw.get("tokenBudget")?;
         let goal = Self::deserialize(raw).ok()?;
-        (goal.thread_id == thread_id).then_some(goal)
+        (goal.thread_id == thread_id
+            && goal.token_budget.is_none_or(|limit| limit > 0)
+            && goal.tokens_used >= 0
+            && goal.time_used_seconds >= 0)
+            .then_some(goal)
     }
 }
 
@@ -143,27 +147,25 @@ impl CodexSessionGoals {
         params: SessionGoalParams,
     ) -> Result<DriverGoalResult, CodexError> {
         let SessionGoalParams { target, action } = params;
-        match action.resolve_status() {
+        let command = match action.resolve_status() {
             SessionGoalAction::Set {
                 text,
                 is_saved: false,
-            } if text.trim().eq_ignore_ascii_case("edit") => Ok(not_applied(
-                "Open Codex to edit the existing goal".to_owned(),
-            )),
+            } if text.trim().eq_ignore_ascii_case("edit") => Command::Edit(None),
+            SessionGoalAction::Edit(edit) => Command::Edit(Some(edit)),
             SessionGoalAction::Set {
                 text,
                 is_saved: false,
-            } if text.trim().eq_ignore_ascii_case("clear") => {
-                self.control(target, None, None).await
-            }
-            SessionGoalAction::Set { text, .. } => self.set(target, text).await,
-            SessionGoalAction::Clear => self.control(target, None, None).await,
+            } if text.trim().eq_ignore_ascii_case("clear") => Command::Clear,
+            SessionGoalAction::Set { text, .. } => return self.set(target, text).await,
+            SessionGoalAction::Clear => Command::Clear,
             // The driver checks a pause against the binding selected before the queue wait.
             SessionGoalAction::PauseSelected { .. } => {
-                Err(no_live_session_refusal(target.session_id))
+                return Err(no_live_session_refusal(target.session_id));
             }
-            SessionGoalAction::Control(control) => self.control(target, Some(control), None).await,
-        }
+            SessionGoalAction::Control(control) => Command::Control(control),
+        };
+        self.control(target, command, None).await
     }
 
     // A new objective has to reach a running turn. If its turn never starts, restore
@@ -768,10 +770,10 @@ fn not_applied(words: String) -> DriverGoalResult {
 fn new_goal_params(thread_id: String, goal_text: String) -> ThreadGoalSetParams {
     ThreadGoalSetParams {
         thread_id,
-        origin: Some(ThreadGoalMutationOrigin::User),
+        origin: ThreadGoalMutationOrigin::User,
         objective: Some(goal_text),
-        status: Some(ThreadGoalStatus::Active),
-        token_budget: None,
+        status: ThreadGoalStatus::Active,
+        token_budget: GoalBudget::Default,
     }
 }
 
@@ -863,14 +865,14 @@ async fn held_goal_params(
     Ok((
         ThreadGoalSetParams {
             thread_id: thread_id.to_owned(),
-            origin: Some(ThreadGoalMutationOrigin::User),
+            origin: ThreadGoalMutationOrigin::User,
             objective: Some(goal.objective.as_str().to_owned()),
-            status: Some(if pause_reason.is_some() {
+            status: if pause_reason.is_some() {
                 ThreadGoalStatus::Paused
             } else {
                 goal.status
-            }),
-            token_budget: goal.token_budget,
+            },
+            token_budget: GoalBudget::Restore(goal.token_budget),
         },
         pause_reason,
     ))

@@ -53,7 +53,7 @@ export function sessionActions({
     return commandUnavailable(line.commandName, "This voice action isn’t available");
   });
   actions.set("goal", async (line) =>
-    settled(await runGoalCommand(bridge, sessionId, lead(), line.text)),
+    settled(await runGoalCommand(bridge, sessionStore, lead(), line.text)),
   );
   actions.set("btw", async (line) => {
     const question = splitFirstWord(line.text).rest.trim();
@@ -253,7 +253,7 @@ export function autoCompactCommand(
 interface SessionActions {
   readonly controls?: ComposerControls;
   readonly bridge: PlatformBridge;
-  readonly sessionStore?: ComposerProps["sessionStore"];
+  readonly sessionStore: ComposerProps["sessionStore"];
   readonly sessionId: SessionId;
   readonly lead: () => string | undefined;
 }

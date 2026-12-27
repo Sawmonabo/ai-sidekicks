@@ -8,9 +8,11 @@ use serde::{Deserialize, Serialize};
 use crate::agent::definition::AgentId;
 use crate::method::methods;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use crate::release_manifest::Sha256Hex;
 use crate::session::controls::methods::SessionAcknowledgment;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::Never;
 use crate::wire::text::FreeFormText;
 
 /// A goal's condition, as the person wrote it. `text` has no length cap of the app's own; it is
@@ -45,7 +47,17 @@ pub enum SessionGoalStatus {
     Impossible,
 }
 
-/// Sets or replaces the goal of one agent in the session. The last write wins.
+/// A provider's editable objective and the selection to recheck before saving it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionGoalEdit {
+    /// The full condition, including the contents of a native goal file.
+    pub goal: SessionGoal,
+    /// Identifies the original conversation and goal without exposing provider handles.
+    pub revision: Sha256Hex,
+}
+
+/// Sets or replaces one agent's goal, or edits the goal the person opened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -56,6 +68,63 @@ pub struct SessionGoalUpdateRequest {
     pub agent_id: AgentId,
     /// The goal.
     pub goal: SessionGoal,
+    /// Present only on save from the native editor. The condition is then literal.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Sha256Hex")]
+    pub edit_revision: Option<Sha256Hex>,
+}
+
+/// The provider's response to opening or saving an existing objective.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum SessionGoalEditResult {
+    /// No change has been made.
+    Draft {
+        /// The objective and its original selection.
+        draft: SessionGoalEdit,
+        /// A read failure leaves the literal reference available to edit.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<{ usize::MAX }>")]
+        summary: Option<FreeFormText<{ usize::MAX }>>,
+    },
+    /// The provider confirmed the change.
+    Saved {
+        /// Its reported status, usage and budget.
+        summary: FreeFormText<{ usize::MAX }>,
+        /// Only opening the editor supplies the draft.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        draft: Option<Never>,
+    },
+}
+
+/// Acknowledges an applied change, or supplies the result of an explicit edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionGoalUpdateResponse {
+    /// The addressed session.
+    pub session_id: SessionId,
+    /// Only for a native editor command or its save.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionGoalEditResult")]
+    pub edit: Option<SessionGoalEditResult>,
 }
 
 /// Removes one agent's goal. With no goal set it succeeds, as a provider's own clear does.
@@ -145,11 +214,11 @@ pub struct SessionGoalClearedPayload {
 methods! {
     /// The goal methods' wire contract: name, procedure type and types.
     pub const SESSION_GOAL_METHOD_DESCRIPTORS = [
-        /// Sets or replaces one agent's goal.
+        /// Sets, replaces or edits one agent's goal.
         SessionGoalUpdate = mutation "session.goal.update" {
             mutating: true,
             params: SessionGoalUpdateRequest,
-            result: SessionAcknowledgment,
+            result: SessionGoalUpdateResponse,
             refusals: [
                 SessionNotFound,
                 AgentNotFound,
@@ -191,7 +260,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<SessionGoal>(),
         Definition::read::<SessionGoalStatus>(),
+        Definition::read::<SessionGoalEdit>(),
+        Definition::read::<SessionGoalEditResult>(),
         Definition::read::<SessionGoalUpdateRequest>(),
+        Definition::read::<SessionGoalUpdateResponse>(),
         Definition::read::<SessionGoalClearRequest>(),
         Definition::read::<SessionGoalControl>(),
         Definition::read::<SessionGoalControlRequest>(),

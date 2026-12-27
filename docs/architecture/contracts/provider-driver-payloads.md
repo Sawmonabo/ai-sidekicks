@@ -754,6 +754,7 @@ interface SessionGoalParams {
   target: SessionGoalTarget;
   action:
     | { set: { text: string; isSaved: boolean } }
+    | { edit: SessionGoalEdit } // Literal save after rechecking the addressed goal.
     | "clear"
     | { control: "read" | "pause" | "resume" }
     | { pauseSelected: { agentId: AgentId; selected: GoalConversation; start?: StartAccount } };
@@ -761,10 +762,9 @@ interface SessionGoalParams {
 
 type DriverGoalResult =
   | { status: "read"; output: string } // Only the requested read posts a transcript notice.
-  // `applied` = the provider took the change for the target agent, and for a set a turn works on
-  // the goal, the one running or the one the goal starts (both V1 legs deliver it natively) — a
-  // fallback narrative on a successful application is unrepresentable.
-  | { status: "applied" } // success carries no fallback field
+  | { status: "edit"; edit: SessionGoalEditResult } // Draft or confirmed save, never a replacement.
+  // For a set, the provider took the objective on the current turn or a turn it started.
+  | { status: "applied" }
   // `degraded` = it did not, Codex answering a set whose turn never starts within the turn start's
   // time limit included. An unconfirmed result never supplies an objective.
   | { status: "degraded"; fallbackAction?: string };
