@@ -1,3 +1,4 @@
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { readPort } from "#renderer/lib/port.js";
 import { useState } from "react";
@@ -7,6 +8,7 @@ import { useRuntimeSetting, type RuntimeConfig } from "./useRuntimeResource.js";
 
 /** Keep the field's draft and refusal local. Read the actual bind after a successful save. */
 export function useWorkflowPort(config: RuntimeConfig) {
+  const owner = useOwnerWindow();
   const [revision, setRevision] = useState(0);
   const [draft, setDraft] = useState<string>();
   const [isInvalid, setIsInvalid] = useState(false);
@@ -26,7 +28,7 @@ export function useWorkflowPort(config: RuntimeConfig) {
       edit();
       return;
     }
-    if (await pendingSaves.setting(setting.save({ workflowListenerPort: port }), Boolean)) {
+    if (await pendingSaves.setting(setting.save({ workflowListenerPort: port }), Boolean, owner)) {
       setRevision((current) => current + 1);
       edit();
     }

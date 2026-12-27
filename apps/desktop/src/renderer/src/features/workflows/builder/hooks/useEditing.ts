@@ -34,6 +34,7 @@ import type {
 import type { WorkflowVersionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/versions";
 import type { WorkflowGraphCheckInput } from "@ai-sidekicks/contracts/workflow/definition/refusals";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { answerLost, callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
@@ -75,8 +76,8 @@ export interface WorkflowEditing {
   readonly setFieldSample: (sample: FieldSample | undefined) => void;
   readonly connectionRefusal: string | undefined;
   readonly showConnectionRefusal: (reason: string | undefined) => void;
-  readonly failure: string | undefined;
-  readonly draftFailure: string | undefined;
+  readonly failure: { readonly words: string } | undefined;
+  readonly draftFailure: { readonly words: string } | undefined;
   readonly unsaved: string | undefined;
   readonly saving: boolean;
   readonly unfinished: ReadonlyMap<string, string>;
@@ -128,6 +129,7 @@ interface History {
 }
 
 const HISTORY_LIMIT = 200;
+const MISSING_AGENT = { words: "A sidekick was removed. Review the affected steps before saving." };
 
 /** Keep local editing atomic and serialize draft writes ahead of a version commit. */
 export function useEditing(
@@ -141,6 +143,7 @@ export function useEditing(
     definitionId,
   } = location;
   const announce = useAnnounce();
+  const owner = useOwnerWindow();
   const [initial] = useState<Revision>(() => ({
     document: localDraft(start.document, start.saved),
     fields: start.fields,
@@ -197,14 +200,23 @@ export function useEditing(
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [saved, setSaved] = useState(start.saved);
   const [saving, setSaving] = useState(false);
-  const [failure, report] = useState<string>();
+  const [failure, setFailure] = useState<WorkflowEditing["failure"]>();
+  const report = useCallback((words: string | undefined) => {
+    setFailure(words === undefined ? undefined : { words });
+  }, []);
   const [saveIssues, setSaveIssues] = useState<WorkflowIssue[]>([]);
   const [connectionRefusal, showConnectionRefusal] = useState<string>();
   const [leave, setLeave] = useState<ResolveLeave>();
   const [unfinished, setUnfinished] = useState<ReadonlyMap<string, string>>(new Map());
-  const [draftFailure, setDraftFailure] = useState<string>();
+  const [draftFailure, setDraftFailure] = useState<WorkflowEditing["draftFailure"]>();
   const writer = useMemo(
-    () => new WorkflowDraftWriter(bridge, clock, setDraftFailure),
+    () =>
+      new WorkflowDraftWriter(bridge, clock, (words, explicit) => {
+        setDraftFailure((previous) => {
+          if (words === undefined) return undefined;
+          return !explicit && previous?.words === words ? previous : { words };
+        });
+      }),
     [bridge, clock],
   );
   const promoted = useRef<string | undefined>(undefined);
@@ -258,7 +270,8 @@ export function useEditing(
     () => matchingUpdate(unanswered, reading.state, lastWrite),
     [unanswered, reading.state, lastWrite],
   );
-  const { state: chain } = useVersionList(bridge, candidate?.workflowVersionId);
+  const chainRead = useVersionList(bridge, candidate?.workflowVersionId);
+  const chain = chainRead.state;
   const latest = chain.kind === "loaded" ? chain.value.versions.at(-1) : undefined;
   useEffect(() => {
     if (
@@ -287,11 +300,28 @@ export function useEditing(
           future: [],
         }),
       }));
+    } else {
+      // The save may have cleared even a later draft written from this editor.
+      // Record the current revision against the version just proved durable.
+      writer.rebase(draftRequest(candidate, current));
     }
     // The version is durable. A missing reply cannot authorize launching or leaving now.
     announce(`Version ${candidate.versionNumber} is saved`);
     location.refresh();
-  }, [unanswered, candidate, saving, saved, latest, writer, edit, start.kinds, announce, location]);
+  }, [
+    unanswered,
+    candidate,
+    saving,
+    saved,
+    latest,
+    writer,
+    edit,
+    current,
+    start.kinds,
+    announce,
+    location,
+    report,
+  ]);
   const status = useLatestRef({
     edit,
     saving,
@@ -304,7 +334,7 @@ export function useEditing(
   const keepDraft = useCallback(() => {
     const { saved, revision, draftFailure } = status.current;
     if (draftFailure !== undefined) writer.schedule(draftRequest(saved, revision), true);
-    return writer.flush();
+    return writer.flush(true);
   }, [status, writer]);
   useEffect(() => {
     if (start.keepDraft && start.saved !== undefined) {
@@ -317,13 +347,13 @@ export function useEditing(
         if (!(await writer.flush())) throw new Error("The workflow draft could not be saved.");
       },
       () => writer.isSaved,
-      frameStore,
+      owner,
     );
     return () => {
       unregister();
-      if (!writer.isSaved) void pendingSaves.setting(writer.flush(), Boolean);
+      if (!writer.isSaved) void pendingSaves.setting(writer.flush(), Boolean, owner);
     };
-  }, [writer, frameStore]);
+  }, [writer, owner]);
   useEffect(
     () =>
       frameStore.leaveGuard.register({
@@ -505,6 +535,11 @@ export function useEditing(
     try {
       const { pinData: _savedPins, ...body } = ready;
       const restoredBody = restored === undefined ? undefined : withLayout(body, start.kinds);
+      // Even a draft conflict may mean that the original update was committed.
+      if (unanswered) {
+        reading.retry();
+        if (chain.kind === "failed" && chain.retryStanding === "spent") chainRead.retry();
+      }
       if (!(await keepDraft())) {
         // The writer already reports a failed save beside Save and Leave.
         return restored === undefined
@@ -528,10 +563,9 @@ export function useEditing(
           ...(retry || source === undefined ? {} : { restoredVersionNumber: source }),
         };
         const reply = await callDaemon(bridge, "workflow.definition.update", request);
-        if (answerLost(reply)) {
+        if (answerLost(reply) && !unanswered) {
+          writer.checkSave();
           setUnanswered({ request, edit, before: reading.state, draft: writer.lastWrite });
-          reading.retry();
-        } else if (reply.status === "refused" && unanswered) {
           reading.retry();
         }
         const { pinData, ...version } = unwrapDaemonReply(reply);
@@ -625,11 +659,7 @@ export function useEditing(
     connectionRefusal,
     showConnectionRefusal,
     draftFailure,
-    failure:
-      failure ??
-      (missingAgent
-        ? "A sidekick was removed. Review the affected steps before saving."
-        : undefined),
+    failure: failure ?? (missingAgent ? MISSING_AGENT : undefined),
     unsaved,
     saving,
     canSave,

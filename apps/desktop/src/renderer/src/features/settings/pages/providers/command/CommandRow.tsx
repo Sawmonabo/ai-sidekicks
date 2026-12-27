@@ -1,3 +1,4 @@
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useMemo, useState, type ReactNode } from "react";
@@ -32,6 +33,7 @@ export function CommandRow({
   readonly reading: ProviderPlaceReading;
   readonly isStopped: boolean;
 }): ReactNode {
+  const owner = useOwnerWindow();
   const bridge = usePlatformBridge();
   const locale = useClockLocale();
   const { provider, name } = section;
@@ -77,6 +79,7 @@ export function CommandRow({
               commandPath: value.trim() === "" ? null : value,
             }),
             (reply) => reply.status === "served",
+            owner,
           );
         case "check":
           return callDaemon(bridge, "provider.probe", request);

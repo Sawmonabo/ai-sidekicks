@@ -1,3 +1,4 @@
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { useId, useRef, useState, type ReactNode } from "react";
 
@@ -25,6 +26,7 @@ export function LimitField(props: {
   readonly discardRefusal?: (() => void) | undefined;
   readonly save: (value: number | null) => Promise<boolean>;
 }): ReactNode {
+  const owner = useOwnerWindow();
   const { kind, control, value, disabled, hint = control.hint, isRequired, save } = props;
   const id = useId();
   const placeholder = props.placeholder ?? (isRequired ? "Size" : "Unlimited");
@@ -44,7 +46,8 @@ export function LimitField(props: {
       return;
     }
     setError(undefined);
-    if (next === value || (await pendingSaves.setting(save(next), Boolean))) setDraft(undefined);
+    if (next === value || (await pendingSaves.setting(save(next), Boolean, owner)))
+      setDraft(undefined);
   };
   return (
     <PreferenceRow

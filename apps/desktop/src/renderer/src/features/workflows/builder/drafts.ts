@@ -1,6 +1,8 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
 import type {
   WorkflowDraftUpdateRequest,
+  WorkflowDraftUpdateResponse,
   WorkflowDraft,
 } from "@ai-sidekicks/contracts/workflow/definition/builder";
 import type {
@@ -8,21 +10,28 @@ import type {
   WorkflowLayout,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 
 /** Serialize draft and layout writes. A Save drains them before the daemon clears the draft. */
 export class WorkflowDraftWriter {
   readonly #bridge: PlatformBridge;
   readonly #clock: Clock;
-  readonly #report: (failure: string | undefined) => void;
+  readonly #report: (failure: string | undefined, explicit: boolean) => void;
   #draft: WorkflowDraftUpdateRequest | undefined;
   #layout: { definitionId: WorkflowDefinitionId; layout: WorkflowLayout } | undefined;
   #pending: Promise<void> | undefined;
   #failure: string | undefined;
   #lastWrite: WorkflowDraft | undefined;
   #timer: ScheduledHandle | undefined;
-  constructor(bridge: PlatformBridge, clock: Clock, report: (failure: string | undefined) => void) {
+  #recovery: "checking" | "rebasing" | undefined;
+  #explicit = false;
+  constructor(
+    bridge: PlatformBridge,
+    clock: Clock,
+    report: (failure: string | undefined, explicit: boolean) => void,
+  ) {
     this.#bridge = bridge;
     this.#clock = clock;
     this.#report = report;
@@ -48,7 +57,18 @@ export class WorkflowDraftWriter {
         void this.flush();
       }, 300);
   }
-  public async flush(): Promise<boolean> {
+  /** Later edits must not replace another window's draft while the save is uncertain. */
+  public checkSave(): void {
+    this.#recovery = "checking";
+  }
+  /** Replace even an already scheduled revision. A prior write may still be settling. */
+  public rebase(draft: WorkflowDraftUpdateRequest): void {
+    this.#recovery = "rebasing";
+    this.#draft = draft;
+    void this.flush();
+  }
+  public async flush(explicit = false): Promise<boolean> {
+    if (explicit && !this.isSaved) this.#explicit = true;
     if (this.#timer !== undefined) {
       this.#clock.cancel(this.#timer);
       this.#timer = undefined;
@@ -63,6 +83,7 @@ export class WorkflowDraftWriter {
     return this.#failure === undefined;
   }
   public saved(): void {
+    this.#recovery = undefined;
     this.#failure = undefined;
     this.#layout = undefined;
     this.#lastWrite = undefined;
@@ -73,20 +94,53 @@ export class WorkflowDraftWriter {
     this.#draft = undefined;
     const layout = this.#layout;
     this.#layout = undefined;
-    const draft = await callDaemon(this.#bridge, "workflow.draft.update", request);
-    if (draft.status === "served") this.#lastWrite = { ...request, ...draft.value };
+    const recovery = this.#recovery;
+    const draft = await this.#update(request, recovery !== undefined);
+    if (draft.status === "served") {
+      this.#lastWrite = { ...request, ...draft.value };
+      if (recovery === "rebasing") this.#recovery = undefined;
+    }
     const moved =
-      layout === undefined
+      layout === undefined || (recovery !== undefined && draft.status === "refused")
         ? undefined
         : await callDaemon(this.#bridge, "workflow.layout.update", layout);
     // A later draft-only edit must also retry a refused layout, unless a newer one is waiting.
-    if (moved?.status === "refused") this.#layout ??= layout;
+    if (moved?.status !== "served") this.#layout ??= layout;
     this.#failure =
       draft.status === "refused"
         ? refusedActWords("keep this draft", draft.refusal)
         : moved?.status === "refused"
           ? refusedActWords("save the layout", moved.refusal)
           : undefined;
-    this.#report(this.#failure);
+    if (this.#draft === undefined) {
+      this.#report(this.#failure, this.#explicit);
+      this.#explicit = false;
+    }
+  }
+  async #update(
+    request: WorkflowDraftUpdateRequest,
+    recovering: boolean,
+  ): Promise<DaemonReply<WorkflowDraftUpdateResponse>> {
+    if (!recovering || request.definitionId === undefined)
+      return callDaemon(this.#bridge, "workflow.draft.update", request);
+    // Read after any previous write from this editor. The daemon checks this
+    // snapshot and the version again in the same transaction as its replacement.
+    const read = await callDaemon(this.#bridge, "workflow.draft.read", {
+      definitionId: request.definitionId,
+    });
+    if (read.status === "refused") return read;
+    const held = read.value.draft;
+    if (
+      held !== null &&
+      (held.definitionId !== request.definitionId ||
+        (!deepEqual(held, this.#lastWrite) &&
+          !deepEqual(held, { ...request, updatedAt: held.updatedAt })))
+    ) {
+      return {
+        status: "refused",
+        refusal: refuse("workflows", "draft-changed", "The workflow draft changed"),
+      };
+    }
+    return callDaemon(this.#bridge, "workflow.draft.update", { ...request, expectedDraft: held });
   }
 }

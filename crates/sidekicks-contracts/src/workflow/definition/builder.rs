@@ -256,6 +256,7 @@ macro_rules! workflow_draft_arms {
         $(#[doc = $new_doc:literal])+
         pub struct $new:ident;
         { $($members:tt)* }
+        $(saved { $($saved_only:tt)* } new { $($new_only:tt)* })?
     ) => {
         $(#[doc = $saved_doc])+
         #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -284,6 +285,7 @@ macro_rules! workflow_draft_arms {
             #[garde(dive)]
             pub document: WorkflowDraftDocument,
             $($members)*
+            $($($saved_only)*)?
         }
 
         $(#[doc = $new_doc])+
@@ -319,6 +321,7 @@ macro_rules! workflow_draft_arms {
             #[garde(dive)]
             pub document: WorkflowDraftDocument,
             $($members)*
+            $($($new_only)*)?
         }
     };
 }
@@ -329,6 +332,28 @@ workflow_draft_arms! {
     /// The new workflow's draft as `workflow.draft.update` sends it.
     pub struct NewWorkflowDraftUpdateRequest;
     {}
+    saved {
+        /// During recovery, replace only this draft (or none for `null`) while
+        /// `basedOnVersionNumber` is current. Omitted for ordinary edits.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "serde_with::rust::double_option"
+        )]
+        #[schemars(with = "crate::wire::NullableSchema<SavedWorkflowDraft>")]
+        #[garde(dive)]
+        pub expected_draft: Option<Option<Box<SavedWorkflowDraft>>>,
+    }
+    new {
+        /// A new workflow has no saved version to recover against.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub expected_draft: Option<Never>,
+    }
 }
 
 workflow_draft_arms! {

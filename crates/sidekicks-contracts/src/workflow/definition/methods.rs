@@ -758,7 +758,7 @@ methods! {
             mutating: true,
             params: WorkflowDraftUpdateRequest,
             result: WorkflowDraftUpdateResponse,
-            refusals: [WorkflowDefinitionNotFound],
+            refusals: [WorkflowDefinitionNotFound, WorkflowDraftChanged],
         },
         /// Reads the held draft back after a reload; a workflow with no draft held reads as none.
         WorkflowDraftRead = query "workflow.draft.read" {

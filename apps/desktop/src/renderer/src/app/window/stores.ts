@@ -324,7 +324,7 @@ export class WindowStores {
       return;
     }
     const { store } = current;
-    const since = pendingSaves.failures;
+    const since = pendingSaves.failuresFor(current.openWindow.window);
     this.#closing.add(id);
     void (async () => {
       try {
@@ -347,7 +347,7 @@ export class WindowStores {
     const bodies = affected.map(({ openWindow }) => openWindow.window.document.body);
     if (bodies.some((body) => this.#suspended.has(body)))
       throw new Error("A window is already saving changes.");
-    const saving = pendingSaves.flush("flush", since, only?.store);
+    const saving = pendingSaves.flush("flush", since, only?.openWindow.window);
     for (const body of bodies) {
       this.#suspended.set(body, body.inert);
       body.inert = true;

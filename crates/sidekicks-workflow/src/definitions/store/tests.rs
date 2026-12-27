@@ -416,6 +416,7 @@ async fn hold_draft(drafts: &WorkflowDraftStore, definition_id: WorkflowDefiniti
         .update(&WorkflowDraftUpdateRequest::Saved(
             SavedWorkflowDraftUpdateRequest {
                 definition_id,
+                expected_draft: None,
                 based_on_version_number: SafeInt::new(1),
                 restored_version_number: SafeInt::new(1),
                 document: serde_json::from_value(held).expect("the test's draft reads"),

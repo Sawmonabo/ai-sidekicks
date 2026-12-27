@@ -6,15 +6,17 @@ use std::sync::Arc;
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::builder::{
-    NewWorkflowDraft, SavedWorkflowDraft, WorkflowDraft, WorkflowDraftReadResponse,
-    WorkflowDraftUpdateRequest, WorkflowDraftUpdateResponse,
+    NewWorkflowDraft, SavedWorkflowDraft, SavedWorkflowDraftUpdateRequest, WorkflowDraft,
+    WorkflowDraftReadResponse, WorkflowDraftUpdateRequest, WorkflowDraftUpdateResponse,
 };
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowDraftDocument, WorkflowNodeId,
 };
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -35,6 +37,18 @@ const NEW_WORKFLOW_DRAFT_KEY: &str = "";
 const SELECT_DRAFT_SQL: &str = "SELECT based_on_version_number, restored_version_number,
     document_json, updated_at
   FROM workflow_drafts WHERE definition_id = @definition_id";
+
+// The left join represents an absent draft with all NULLs. Every stored draft has a
+// document and a timestamp, so an explicit expectation of absence never matches one.
+const CHECK_DRAFT_SQL: &str = "SELECT 1
+  FROM (SELECT MAX(version_number) AS latest FROM workflow_versions
+    WHERE definition_id = @definition_id)
+  LEFT JOIN workflow_drafts AS held ON held.definition_id = @definition_id
+  WHERE latest = @version
+    AND held.based_on_version_number IS @expected_base
+    AND held.restored_version_number IS @expected_restored
+    AND held.document_json IS @expected_document
+    AND held.updated_at IS @expected_time";
 
 const UPSERT_DRAFT_SQL: &str = "INSERT INTO workflow_drafts
     (definition_id, based_on_version_number, restored_version_number, document_json, updated_at)
@@ -77,6 +91,9 @@ pub(crate) enum WorkflowDraftError {
     /// The saved workflow the draft names is not in the library (`workflow.definition.notFound`).
     #[error(transparent)]
     NotFound(#[from] WorkflowNotFound),
+    /// Recovery found a newer version or a draft different from the one it read.
+    #[error("The workflow or its draft changed")]
+    Changed,
     /// The writer did not keep the draft.
     #[error("the workflow draft's write was not kept")]
     Write(#[from] WriteError),
@@ -90,8 +107,8 @@ pub(crate) enum WorkflowDraftError {
 }
 
 /// Holds the builder's drafts in `workflow_drafts`, reading through the daemon's read pool and
-/// writing through its writer. Each update replaces the draft it names whole, so the last write
-/// wins and a retried update needs no key.
+/// writing through its writer. Ordinary edits replace the draft whole. Recovery can require
+/// the saved version and the exact draft it observed to still be current.
 pub(crate) struct WorkflowDraftStore {
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
@@ -120,7 +137,8 @@ impl WorkflowDraftStore {
     }
 
     /// Replaces the draft the request names and answers when it was stored, once committed. Fails
-    /// with [`WorkflowDraftError::NotFound`] for a saved workflow that is not in the library, and
+    /// with [`WorkflowDraftError::NotFound`] for a saved workflow that is not in the library,
+    /// with [`WorkflowDraftError::Changed`] for a recovery whose inputs changed and
     /// with [`WorkflowDraftError::Write`] when the write is not kept.
     pub(crate) async fn update(
         &self,
@@ -158,27 +176,80 @@ impl WorkflowDraftStore {
             ]),
             expected_row_count: None,
         };
-        match definition_id {
-            None => {
+        match request {
+            WorkflowDraftUpdateRequest::New(_) => {
                 self.writer.write(vec![upsert]).await?;
             }
-            // The library check and the upsert are one write, so a delete cannot land between them.
-            Some(definition_id) => {
-                match self
-                    .writer
-                    .write(vec![live_definition_statement(definition_id), upsert])
-                    .await
-                {
+            WorkflowDraftUpdateRequest::Saved(saved) => {
+                let definition_id = saved.definition_id;
+                let mut statements = vec![live_definition_statement(definition_id)];
+                if let Some(held) = &saved.expected_draft {
+                    statements.push(check_draft_statement(saved, held.as_deref())?);
+                }
+                statements.push(upsert);
+                match self.writer.write(statements).await {
                     Ok(_) => {}
-                    Err(WriteError::Refused { .. }) => {
+                    Err(WriteError::Refused {
+                        statement_index: 0, ..
+                    }) => {
                         return Err(WorkflowNotFound::Definition { definition_id }.into());
                     }
+                    Err(WriteError::Refused { .. }) => return Err(WorkflowDraftError::Changed),
                     Err(error) => return Err(error.into()),
                 }
             }
         }
         Ok(WorkflowDraftUpdateResponse { updated_at })
     }
+}
+
+// Check inside the upsert's transaction so neither a concurrent save nor another
+// editor's draft can land between recovery's comparison and replacement.
+fn check_draft_statement(
+    saved: &SavedWorkflowDraftUpdateRequest,
+    held: Option<&SavedWorkflowDraft>,
+) -> Result<WriteStatement, WorkflowDraftError> {
+    let version = saved
+        .based_on_version_number
+        .ok_or(WorkflowDraftError::Changed)?;
+    if held.is_some_and(|draft| draft.definition_id != saved.definition_id) {
+        return Err(WorkflowDraftError::Changed);
+    }
+    Ok(WriteStatement {
+        sql: Cow::Borrowed(CHECK_DRAFT_SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@definition_id", saved.definition_id.text().as_str()),
+            (
+                Cow::Borrowed("@version"),
+                Value::Integer(i64::from(version)),
+            ),
+            (
+                Cow::Borrowed("@expected_base"),
+                Value::from(
+                    held.and_then(|draft| draft.based_on_version_number)
+                        .map(i64::from),
+                ),
+            ),
+            (
+                Cow::Borrowed("@expected_restored"),
+                Value::from(
+                    held.and_then(|draft| draft.restored_version_number)
+                        .map(i64::from),
+                ),
+            ),
+            (
+                Cow::Borrowed("@expected_document"),
+                Value::from(held.map(|draft| {
+                    serde_json::to_string(&draft.document).expect("a draft document writes as JSON")
+                })),
+            ),
+            (
+                Cow::Borrowed("@expected_time"),
+                Value::from(held.map(|draft| draft.updated_at.as_str().to_owned())),
+            ),
+        ]),
+        expected_row_count: Some(1),
+    })
 }
 
 /// The held draft `definition_id` names, or the new workflow's with none.
@@ -217,11 +288,14 @@ pub(crate) fn read_draft(
 }
 
 impl From<WorkflowDraftError> for HandlerError {
-    /// A draft of a workflow not in the library answers its not-found refusal; any other failure
-    /// is a fault in the daemon.
+    /// Failed preconditions are refusals. Storage failures are faults in the daemon.
     fn from(error: WorkflowDraftError) -> Self {
         match error {
             WorkflowDraftError::NotFound(not_found) => Self::Refused(not_found.into()),
+            WorkflowDraftError::Changed => Self::Refused(DomainError::new(
+                error.to_string(),
+                RefusalCode::WorkflowDraftChanged,
+            )),
             fault @ (WorkflowDraftError::Write(_)
             | WorkflowDraftError::Database(_)
             | WorkflowDraftError::Pool(_)) => Self::Internal(Box::new(fault)),

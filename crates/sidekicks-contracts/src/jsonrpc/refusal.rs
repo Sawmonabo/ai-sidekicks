@@ -764,8 +764,7 @@ refusal_codes! {
     WorkflowCodeOverBudget = "workflow.code.overBudget" (ResourceExhausted, 422);
     /// A start, or a node run, of a workflow version whose Code steps' packages are not locked.
     WorkflowCodePackagesNotLocked = "workflow.code.packagesNotLocked" (FailedPrecondition, 409);
-    /// A `workflow.run.list`, `workflow.step.read` or `workflow.definition.list` `cursor` the
-    /// daemon did not write, or one past the end of what it pages; nothing is read.
+    /// A workflow list or step cursor the daemon did not issue or that points past the end.
     WorkflowCursorUnresolvable = "workflow.cursorUnresolvable" (InvalidArgument, 400);
     /// An import whose schema version is unknown.
     WorkflowDefinitionImportSchemaUnknown = "workflow.definition.importSchemaUnknown"
@@ -774,10 +773,11 @@ refusal_codes! {
     WorkflowDefinitionNotFound = "workflow.definition.notFound" (NotFound, 404);
     /// A saved or imported document the daemon's own re-check refuses.
     WorkflowDefinitionRefused = "workflow.definition.refused" (InvalidArgument, 422);
+    /// A draft or its saved version changed before a guarded draft update.
+    WorkflowDraftChanged = "workflow.draft.changed" (Aborted, 409);
     /// A form draft save or a form submit carrying a revision that is no longer current.
     WorkflowHumanFormRevisionStale = "workflow.humanForm.revisionStale" (Aborted, 409);
-    /// A retry requires a failed or stopped step, a results post requires a finished run,
-    /// and a fix session requires a failed step.
+    /// The step or run is ineligible for a retry, a results post or a fix session.
     WorkflowInvalidTransition = "workflow.invalidTransition" (FailedPrecondition, 409);
     /// A node run whose target is missing from the version's main flow.
     WorkflowNodeNotFound = "workflow.node.notFound" (NotFound, 404);

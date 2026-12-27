@@ -184,15 +184,16 @@ export class MachineSettingsStore implements ReadTriggerTarget {
   public async choose<Member extends MachineSettingsMember>(
     member: Member,
     value: MachineSettingsChanges[Member],
+    owner?: Window,
   ): Promise<void> {
     // A key known only as a type parameter widens the literal to an index signature, so the one
     // change arm `member` keys is named here.
     const change = { [member]: value } as Extract<MachineSettingsChange, Record<Member, unknown>>;
-    await this.#write(member, change);
+    await this.#write(member, change, owner);
   }
 
   /** Send a refused member's change again; a member with no refusal standing sends nothing. */
-  public async retry(member: MachineSettingsMember): Promise<void> {
+  public async retry(member: MachineSettingsMember, owner?: Window): Promise<void> {
     const change = this.#refusedChanges.get(member);
     if (
       member === "wakeForWindowStart" &&
@@ -205,11 +206,15 @@ export class MachineSettingsStore implements ReadTriggerTarget {
       return;
     }
     if (change !== undefined) {
-      await this.#write(member, change);
+      await this.#write(member, change, owner);
     }
   }
 
-  async #write(member: MachineSettingsMember, change: MachineSettingsChange): Promise<void> {
+  async #write(
+    member: MachineSettingsMember,
+    change: MachineSettingsChange,
+    owner?: Window,
+  ): Promise<void> {
     if (
       this.#disposed ||
       ((member === "backup" || member === "voice" || member === "notifications") &&
@@ -230,7 +235,7 @@ export class MachineSettingsStore implements ReadTriggerTarget {
     let written: MachineSettings | undefined;
     let refusal: MachineSettingsWriteRefusal | undefined;
     try {
-      written = await pendingSaves.writing(this.#machineSettings.write(change));
+      written = await pendingSaves.writing(this.#machineSettings.write(change), undefined, owner);
     } catch (error) {
       const failure = normalizeWireRejection(
         MACHINE_SETTINGS_WRITE_ORIGIN,

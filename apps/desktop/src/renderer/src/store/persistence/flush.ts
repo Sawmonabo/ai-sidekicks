@@ -1,5 +1,4 @@
 import type { Unsubscribe, WindowSaveAction } from "#shared/preload-api.js";
-import type { WindowStore } from "../window/store.js";
 
 /** The switch prompt alone can explicitly discard a draft still held in its composer. */
 export class UnsavedDraft extends Error {}
@@ -10,33 +9,43 @@ type Save = (action: WindowSaveAction) => Promise<unknown> | void;
 class PendingSaves {
   readonly #owners = new Map<
     Save,
-    { isSaved: (() => boolean) | undefined; owner: WindowStore | undefined }
+    { isSaved: (() => boolean) | undefined; owner: Window | undefined }
   >();
-  readonly #writes = new Map<Promise<unknown>, string | undefined>();
+  readonly #writes = new Map<
+    Promise<unknown>,
+    { partition: string | undefined; owner: Window | undefined }
+  >();
+  readonly #windowFailures = new WeakMap<Window, number>();
 
   #failures = 0;
+  #sharedFailure = 0;
 
   /** Capture before focusing a prompt. A blur write may end before the final flush starts. */
   public get failures(): number {
     return this.#failures;
   }
 
+  /** A close watches the newest refusal in this window or from shared state. */
+  public failuresFor(owner: Window): number {
+    return Math.max(this.#sharedFailure, this.#windowFailures.get(owner) ?? 0);
+  }
+
   /** Window-local editors participate in their own close and every whole-console handoff. */
-  public register(save: Save, isSaved?: () => boolean, owner?: WindowStore): Unsubscribe {
+  public register(save: Save, isSaved?: () => boolean, owner?: Window): Unsubscribe {
     this.#owners.set(save, { isSaved, owner });
     return () => {
       this.#owners.delete(save);
     };
   }
 
-  public async writing<T>(write: Promise<T>, layoutPartition?: string): Promise<T> {
-    this.#writes.set(write, layoutPartition);
+  public async writing<T>(write: Promise<T>, partition?: string, owner?: Window): Promise<T> {
+    this.#writes.set(write, { partition, owner });
     try {
       const value = await write;
-      if (value === REFUSED) this.#failures += 1;
+      if (value === REFUSED) this.#failed(owner);
       return value;
     } catch (failure) {
-      if (!(failure instanceof UnsavedDraft)) this.#failures += 1;
+      if (!(failure instanceof UnsavedDraft)) this.#failed(owner);
       throw failure;
     } finally {
       this.#writes.delete(write);
@@ -44,8 +53,16 @@ class PendingSaves {
   }
 
   /** A blur write reports its refusal on the field. Also refuse a close waiting on that write. */
-  public async setting<T>(write: Promise<T>, saved: (result: T) => boolean): Promise<T> {
-    await this.writing(write.then((result) => (saved(result) ? undefined : REFUSED)));
+  public async setting<T>(
+    write: Promise<T>,
+    saved: (result: T) => boolean,
+    owner: Window,
+  ): Promise<T> {
+    await this.writing(
+      write.then((result) => (saved(result) ? undefined : REFUSED)),
+      undefined,
+      owner,
+    );
     return write;
   }
 
@@ -53,28 +70,29 @@ class PendingSaves {
   public async beforeLayoutRead(partition: string): Promise<void> {
     // Each writer includes its coalesced tail. A new edit can wait on this read, so
     // only join writers that were already present when the read began.
-    const pending = [...this.#writes].flatMap(([write, key]) => (key === partition ? [write] : []));
+    const pending = [...this.#writes].flatMap(([write, held]) =>
+      held.partition === partition ? [write] : [],
+    );
     if (pending.length) await Promise.all(pending);
   }
 
-  public async flush(
-    action: WindowSaveAction,
-    since = this.#failures,
-    only?: WindowStore,
-  ): Promise<void> {
+  public async flush(action: WindowSaveAction, since?: number, only?: Window): Promise<void> {
+    const failuresNow = () => (only ? this.failuresFor(only) : this.#failures);
+    const initial = since ?? failuresNow();
+    const applies = (owner: Window | undefined) => !only || !owner || owner === only;
+    const pending = () =>
+      [...this.#writes].flatMap(([write, { owner }]) => (applies(owner) ? [write] : []));
     const results = await Promise.allSettled([
-      ...[...this.#owners]
-        .filter(([, { owner }]) => !only || !owner || owner === only)
-        .map(([save]) => save(action)),
-      ...this.#writes.keys(),
+      ...[...this.#owners].filter(([, { owner }]) => applies(owner)).map(([save]) => save(action)),
+      ...pending(),
     ]);
-    while (this.#writes.size > 0) {
-      results.push(...(await Promise.allSettled(this.#writes.keys())));
+    for (let writes = pending(); writes.length > 0; writes = pending()) {
+      results.push(...(await Promise.allSettled(writes)));
     }
     const failures = results.filter((result) => result.status === "rejected");
     const failure = failures.find((result) => !(result.reason instanceof UnsavedDraft));
     if (failure) throw failure.reason;
-    if (this.#failures !== since) throw new Error("A change could not be saved.");
+    if (failuresNow() !== initial) throw new Error("A change could not be saved.");
     if (failures[0]) throw failures[0].reason;
     // An earlier write can succeed while another owner is still saving newer edits.
     if (import.meta.env.DEV && action === "flushForReload") {
@@ -82,6 +100,12 @@ class PendingSaves {
         if (isSaved?.() === false) throw new Error("The desktop changed while saving.");
       }
     }
+  }
+
+  #failed(owner: Window | undefined): void {
+    this.#failures += 1;
+    if (owner) this.#windowFailures.set(owner, this.#failures);
+    else this.#sharedFailure = this.#failures;
   }
 }
 

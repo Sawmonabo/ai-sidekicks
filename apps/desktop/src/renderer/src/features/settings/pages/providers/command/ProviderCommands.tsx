@@ -1,3 +1,4 @@
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { useContext, useId, useState, type ReactNode } from "react";
 import type {
@@ -56,6 +57,7 @@ export function ProviderCommands({
   readonly readiness: ProviderReadiness | undefined;
 }): ReactNode {
   const stopped = useStoppedDistributions();
+  const owner = useOwnerWindow();
   const bridge = usePlatformBridge();
   const [saving, setSaving] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -111,6 +113,7 @@ export function ProviderCommands({
         : await pendingSaves.setting(
             callDaemon(bridge, "provider.update", request),
             (reply) => reply.status === "served",
+            owner,
           );
     setSaving(false);
     if (reply.status === "refused") setFailure(reply.refusal);

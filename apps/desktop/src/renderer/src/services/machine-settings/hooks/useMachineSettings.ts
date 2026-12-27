@@ -65,10 +65,10 @@ export function useMachineSettings(bridge: PlatformBridge): MachineSettingsBindi
       // Acquire rather than read: a press must move a store, and an event handler runs after
       // the passive effect that acquired it. The write never rejects: a refusal lands in the
       // snapshot.
-      void machineSettingsHolder.acquireIfLive(bridge)?.choose(member, value);
+      void machineSettingsHolder.acquireIfLive(bridge)?.choose(member, value, ownerWindow);
     },
     retry: (member) => {
-      void machineSettingsHolder.acquireIfLive(bridge)?.retry(member);
+      void machineSettingsHolder.acquireIfLive(bridge)?.retry(member, ownerWindow);
     },
     readAgain: () => {
       machineSettingsHolder.acquireIfLive(bridge)?.readAgain();

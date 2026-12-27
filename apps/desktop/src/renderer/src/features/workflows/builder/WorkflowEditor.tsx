@@ -248,12 +248,22 @@ export function WorkflowEditor(props: {
       {providerFailure && <InlineRefusal isQuiet {...providerFailure} />}
       {editing.failure !== undefined && (
         <strong>
-          <AnnouncedLine element="span" politeness="assertive" words={editing.failure} />
+          <AnnouncedLine
+            element="span"
+            politeness="assertive"
+            words={editing.failure.words}
+            attempt={editing.failure}
+          />
         </strong>
       )}
       {editing.draftFailure !== undefined && (
         <strong>
-          <AnnouncedLine element="span" politeness="assertive" words={editing.draftFailure} />
+          <AnnouncedLine
+            element="span"
+            politeness="assertive"
+            words={editing.draftFailure.words}
+            attempt={editing.draftFailure}
+          />
         </strong>
       )}
     </>

@@ -1,3 +1,4 @@
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { Collapsible } from "@base-ui/react/collapsible";
 import { useId, useState, type ReactNode } from "react";
@@ -174,6 +175,7 @@ function Overrides(
     readonly controls: ActiveProjectControls;
   },
 ): ReactNode {
+  const owner = useOwnerWindow();
   const { project, bridge, settings, projects } = props;
   const { projectId, branchPattern } = project;
   const environment = useRowEdit();
@@ -191,6 +193,7 @@ function Overrides(
             pendingSaves.setting(
               callDaemon(bridge, "project.environment.update", { projectId, environmentRows }),
               (reply) => reply.status === "served",
+              owner,
             ),
           )
         }
@@ -221,6 +224,7 @@ function Overrides(
                   pattern: pattern === "" ? null : pattern,
                 }),
                 (reply) => reply.status === "served",
+                owner,
               ),
             )
           }
