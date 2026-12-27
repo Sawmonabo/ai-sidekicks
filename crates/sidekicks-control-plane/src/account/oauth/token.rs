@@ -22,6 +22,7 @@ use sidekicks_contracts::trust_statement::{
     MachineAddedStatement, MachineIdentityKey, TrustStatementSignature,
 };
 
+use crate::account::devices::Changes;
 use crate::account::oauth::OAUTH_TOKEN_PATH;
 use crate::account::oauth::refusal::{OAuthFormPairs, OAuthRefusal, add_no_store, refuse_proof};
 use crate::account::settings::AccountSettings;
@@ -97,11 +98,13 @@ where
                 OAuthRefusal::refuse_internal_failure(request_id.as_ref(), &error)
             })?;
             routes
-                .store
-                .run_step(move |store: &S::Store| -> TokenStepOutcome<Response> {
-                    let reply = redeem_code(store, &settings, &form, proof, addition, now)?;
-                    Ok(reply.map(|reply| Json(reply).into_response()))
-                })
+                .run_update(
+                    move |store: &S::Store, changes| -> TokenStepOutcome<Response> {
+                        let reply =
+                            redeem_code(store, changes, &settings, &form, proof, addition, now)?;
+                        Ok(reply.map(|reply| Json(reply).into_response()))
+                    },
+                )
                 .await
         }
         Some(REFRESH_TOKEN_GRANT) => {
@@ -114,27 +117,36 @@ where
                 return Err(OAuthRefusal::refuse(OAuthErrorCode::InvalidDpopProof));
             }
             routes
-                .store
-                .run_step(move |store: &S::Store| -> TokenStepOutcome<Response> {
-                    if !record_proof_jti(store, &proof, now)? {
-                        let refusal = OAuthRefusal::refuse(OAuthErrorCode::InvalidDpopProof);
-                        return Ok(Err(refusal));
-                    }
-                    Ok(
-                        match trade_refresh_token(store, &settings.token_keys, &presented, now)? {
-                            RefreshTrade::Traded(pair) => {
-                                let reply = OAuthRefreshTokenResponse {
-                                    access_token: pair.access_token,
-                                    token_type: OAuthTokenTypeDpop::Value,
-                                    expires_in: read_access_token_lifetime(),
-                                    refresh_token: pair.refresh_token,
-                                };
-                                Ok(Json(reply).into_response())
-                            }
-                            RefreshTrade::Refused { description } => Err(refuse_grant(description)),
-                        },
-                    )
-                })
+                .run_update(
+                    move |store: &S::Store, changes| -> TokenStepOutcome<Response> {
+                        if !record_proof_jti(store, &proof, now)? {
+                            let refusal = OAuthRefusal::refuse(OAuthErrorCode::InvalidDpopProof);
+                            return Ok(Err(refusal));
+                        }
+                        Ok(
+                            match trade_refresh_token(
+                                store,
+                                changes,
+                                &settings.token_keys,
+                                &presented,
+                                now,
+                            )? {
+                                RefreshTrade::Traded(pair) => {
+                                    let reply = OAuthRefreshTokenResponse {
+                                        access_token: pair.access_token,
+                                        token_type: OAuthTokenTypeDpop::Value,
+                                        expires_in: read_access_token_lifetime(),
+                                        refresh_token: pair.refresh_token,
+                                    };
+                                    Ok(Json(reply).into_response())
+                                }
+                                RefreshTrade::Refused { description } => {
+                                    Err(refuse_grant(description))
+                                }
+                            },
+                        )
+                    },
+                )
                 .await
         }
         Some(_) => return Err(OAuthRefusal::refuse(OAuthErrorCode::UnsupportedGrantType)),
@@ -236,6 +248,7 @@ async fn verify_addition<S: SharedAccountStore, V: PasskeyVerifier, L>(
 // The code grant's one write step, including enrollment and token issuance.
 fn redeem_code<S: AccountStore>(
     store: &S,
+    changes: &mut Changes,
     settings: &AccountSettings,
     form: &OAuthAuthorizationCodeRequest,
     proof: Result<CheckedProof, ProofFault>,
@@ -255,7 +268,13 @@ fn redeem_code<S: AccountStore>(
     };
     if let Some(family_id) = row.issued_family_id {
         // A code presented again: the sign-in it made may have been stolen, so it ends.
-        revoke_family(store, &family_id, FamilyRevokeReason::CodeReuse, now)?;
+        revoke_family(
+            store,
+            changes,
+            &family_id,
+            FamilyRevokeReason::CodeReuse,
+            now,
+        )?;
         let refusal = OAuthRefusal::refuse(OAuthErrorCode::InvalidGrant);
         return Ok(Err(refusal));
     }
@@ -355,10 +374,10 @@ fn redeem_code<S: AccountStore>(
         return changed();
     }
     if let Some(statement) = &addition {
-        append_verified(store, &user_id, head, &[statement.clone().into()])?;
+        append_verified(store, changes, &user_id, head, &[statement.clone().into()])?;
     }
     if replacing {
-        end_old_sign_ins(store, &user_id, &row.machine_id, now)?;
+        end_old_sign_ins(store, changes, &user_id, &row.machine_id, now)?;
     }
     if replacing || enrolled.is_none() {
         store.execute(
@@ -367,7 +386,7 @@ fn redeem_code<S: AccountStore>(
              VALUES (?1, ?2, ?3, 'ed25519', ?4, ?5, ?6, ?7) \
              ON CONFLICT(machine_id) DO UPDATE SET public_key = excluded.public_key, \
              platform = excluded.platform, service_version = excluded.service_version, \
-             remote_control = 0",
+             remote_control = 0, applied_statement_head = NULL",
             &[
                 SqlValue::Text(row.machine_id.clone()),
                 SqlValue::Text(user_id.clone()),
@@ -408,6 +427,7 @@ fn redeem_code<S: AccountStore>(
 
 fn end_old_sign_ins<S: AccountStore>(
     store: &S,
+    changes: &mut Changes,
     user_id: &str,
     machine_id: &str,
     now: Timestamp,
@@ -426,6 +446,7 @@ fn end_old_sign_ins<S: AccountStore>(
     for family in families {
         revoke_family(
             store,
+            changes,
             &family.family_id,
             FamilyRevokeReason::MachineKeyChanged,
             now,

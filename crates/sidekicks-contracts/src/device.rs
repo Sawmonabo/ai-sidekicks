@@ -84,8 +84,10 @@ pub struct DeviceEntry {
     pub name: TrustName,
     /// Its platform.
     pub platform: PlatformDescription,
-    /// Its app's version.
-    pub app_version: AppVersion,
+    /// The app version once reported by the device.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<AppVersion>")]
+    pub app_version: Option<AppVersion>,
     /// Whether the device holds a relay connection now.
     pub connected: bool,
     /// The end of its last relay connection; `null` while it has never connected.

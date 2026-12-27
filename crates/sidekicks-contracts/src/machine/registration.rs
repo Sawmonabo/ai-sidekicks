@@ -10,6 +10,7 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::trust_statement::{
     MachineIdentityKey, MachineRemovedStatement, MachineRenamedStatement, PlatformDescription,
+    TrustStatementHash,
 };
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::text::pattern_text;
@@ -60,6 +61,15 @@ pub struct MachineRemoteControlUpdateRequest {
 pub struct MachineRemoteControlResponse {
     /// Whether the account allows the machine to connect.
     pub enabled: bool,
+}
+
+/// The latest statement the signed-in machine has verified and applied locally.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct MachineStatementAcknowledgeRequest {
+    /// The account chain head that the machine has applied.
+    pub statement_head: TrustStatementHash,
 }
 
 /// A rename, as the `machine.renamed` statement a trusted key signs.
@@ -133,6 +143,13 @@ methods! {
             result: EmptyPayload,
             refusals: [MachineKeyChanged, MachinePermissionDenied, MachineRemoteControlOff],
         },
+        /// Records how far this machine has applied pending revocations.
+        MachineStatementAcknowledge = mutation "machine.statement.acknowledge" {
+            mutating: true,
+            params: MachineStatementAcknowledgeRequest,
+            result: EmptyPayload,
+            refusals: [MachinePermissionDenied, DeviceStatementNotFound],
+        },
         /// Renames the machine.
         MachineRename = mutation "machine.rename" {
             mutating: true,
@@ -167,6 +184,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<MachineRemoteControlReadRequest>(),
         Definition::read::<MachineRemoteControlUpdateRequest>(),
         Definition::read::<MachineRemoteControlResponse>(),
+        Definition::read::<MachineStatementAcknowledgeRequest>(),
         Definition::read::<MachineRenameRequest>(),
         Definition::read::<MachineRemoveRequest>(),
         Definition::read::<CertificateChallengeName>(),

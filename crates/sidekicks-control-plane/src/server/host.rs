@@ -13,7 +13,7 @@ use axum::extract::Request;
 use axum::http::{HeaderValue, Response};
 use axum::response::IntoResponse;
 use axum::routing::on;
-use futures_util::future::{Either, select};
+use futures::future::{Either, select};
 use tower_service::Service;
 use worker::send::{SendFuture, SendWrapper};
 use worker::{Delay, Env, HttpRequest};

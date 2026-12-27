@@ -270,6 +270,7 @@ CREATE TABLE machines (
   platform           TEXT NOT NULL,               -- the operating system the service runs on, as registered
   service_version    TEXT NOT NULL,               -- the service's semver version, as registered
   remote_control     INTEGER NOT NULL DEFAULT 0 CHECK(remote_control IN (0, 1)),
+  applied_statement_head TEXT,                    -- last head this enrollment acknowledged after local verification
   registered_at      INTEGER NOT NULL DEFAULT (unixepoch()),
   last_connected_at  INTEGER
 ) STRICT;
@@ -294,6 +295,8 @@ CREATE TABLE trust_statements (
 CREATE UNIQUE INDEX idx_trust_statements_opening ON trust_statements(user_id)
   WHERE previous_hash IS NULL;
 ```
+
+**Revocation progress.** The machine's signed `machine.statement.acknowledge` advances only its own enrollment in chain order. A revoked device lists the machines enrolled at revocation whose acknowledgements have yet to reach that statement. Neither registration nor a successful read clears it. Replacing the machine key clears the prior acknowledgement.
 
 **Append-only.** A statement is never updated or deleted while the account exists; a forgotten device's `devices` row goes, and its `device.revoked` stays in the chain. Every channel open carries the chain head each side holds, and a machine that sees a newer head fetches the missing statements, so a control plane that withholds a statement from one machine is caught at the next connection of any honest device. For one person with a few machines and devices the chain stays under a hundred statements a year, about 30 KB.
 

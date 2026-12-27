@@ -14,9 +14,10 @@ use sidekicks_contracts::account::methods::{
     AccountChainOpen, AccountExport, AccountNameUpdate, AccountRead,
 };
 use sidekicks_contracts::account::sign_in::AccountDelete;
-use sidekicks_contracts::device::DeviceStatementList;
+use sidekicks_contracts::device::{DeviceStatementList, DeviceSubscribe};
 use sidekicks_contracts::machine::registration::{
     MachineRegister, MachineRemoteControlRead, MachineRemoteControlUpdate,
+    MachineStatementAcknowledge,
 };
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::webauthn::ceremony::{
@@ -47,9 +48,11 @@ use crate::server::router::{ControlPlaneRefusal, RequestId};
 pub mod aasa;
 pub(crate) mod client_metadata;
 mod delete;
+mod devices;
 mod export;
 mod machine;
 mod oauth;
+mod records;
 pub mod settings;
 mod statement_chain;
 pub mod token;
@@ -66,6 +69,7 @@ pub struct AccountRoutes<S, V, L> {
     authenticator_list: L,
     settings: Result<Arc<AccountSettings>, Arc<SettingError>>,
     clock: Clock,
+    devices: devices::DeviceUpdates,
 }
 
 /// A failure inside an account route, which its caller reads only as the logged 500.
@@ -106,6 +110,7 @@ impl<S, V, L> AccountRoutes<S, V, L> {
             store,
             verifier,
             authenticator_list,
+            devices: devices::DeviceUpdates::default(),
             settings: settings.map(Arc::new).map_err(Arc::new),
             clock,
         }
@@ -158,6 +163,8 @@ where
         (_, permission_read),
         (_, permission_update),
         (_, machine_register),
+        (_, machine_acknowledge),
+        (_, device_subscribe),
     ] = list_account_route_paths();
     let router = Router::new()
         .route(
@@ -220,7 +227,9 @@ where
             &permission_update,
             post(machine::update_permission::<S, V, L>),
         )
-        .route(&machine_register, post(machine::register::<S, V, L>));
+        .route(&machine_register, post(machine::register::<S, V, L>))
+        .route(&machine_acknowledge, post(machine::acknowledge::<S, V, L>))
+        .route(&device_subscribe, post(devices::subscribe::<S, V, L>));
     router.with_state(routes)
 }
 
@@ -236,7 +245,7 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
 }
 
 /// The methods and path of each account route, in the order [`build_account_router`] serves them.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 20] {
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 22] {
     [
         (
             MethodFilter::POST,
@@ -279,6 +288,11 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 20] {
             route_path::<MachineRemoteControlUpdate>(),
         ),
         (MethodFilter::POST, route_path::<MachineRegister>()),
+        (
+            MethodFilter::POST,
+            route_path::<MachineStatementAcknowledge>(),
+        ),
+        (MethodFilter::POST, route_path::<DeviceSubscribe>()),
     ]
 }
 

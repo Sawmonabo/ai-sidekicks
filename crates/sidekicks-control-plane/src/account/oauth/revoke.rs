@@ -8,6 +8,7 @@ use jiff::{SignedDuration, Timestamp};
 use sidekicks_contracts::account::oauth::OAuthRevokeRequest;
 
 use crate::account::AccountRoutes;
+use crate::account::devices::Change;
 use crate::account::oauth::refusal::{OAuthForm, OAuthRefusal, add_no_store};
 use crate::account::token::issuer::{
     AccessClaims, open_refresh_token, read_access_token_lifetime, verify_access_token,
@@ -35,15 +36,23 @@ where
         .map_err(|error| OAuthRefusal::refuse_internal_failure(request_id.as_ref(), &error))?;
     let revoked = if let Ok(refresh) = open_refresh_token(&settings.token_keys, token) {
         routes
-            .store
-            .run_step(move |store| {
-                revoke_family(store, &refresh.family_id, FamilyRevokeReason::SignOut, now)
+            .run_update(move |store, changes| {
+                revoke_family(
+                    store,
+                    changes,
+                    &refresh.family_id,
+                    FamilyRevokeReason::SignOut,
+                    now,
+                )
             })
             .await
     } else if let Ok(access) = verify_access_token(&settings.token_keys, token) {
         routes
-            .store
-            .run_step(move |store| revoke_access_token(store, &access, now))
+            .run_update(move |store, changes| {
+                revoke_access_token(store, &access, now)?;
+                changes.record(&access.user_id, Change::TokenEnded(access.jti));
+                Ok(())
+            })
             .await
     } else {
         Ok(())

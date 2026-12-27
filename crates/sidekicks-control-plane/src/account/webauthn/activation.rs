@@ -16,6 +16,7 @@ use sidekicks_contracts::webauthn::credential::{
 
 use super::credential::{insert_credential, read_credential, revoke_credential};
 use super::verifier::{PasskeyVerifier, RegisteredPasskey};
+use crate::account::devices::Changes;
 use crate::account::statement_chain::{append_verified, verify_chain};
 use crate::account::{AccountRoutes, RouteOutcome, settle};
 use crate::account_store::{
@@ -191,8 +192,8 @@ async fn apply_change<S: SharedAccountStore, V: PasskeyVerifier, L>(
         return Ok(Err(ControlPlaneRefusal::refuse_statement()));
     }
     caller
-        .run_step(&routes.store, move |store, caller| {
-            commit_change(store, caller, change, statement, previous, clock)
+        .run_update(routes, move |store, caller, changes| {
+            commit_change(store, changes, caller, change, statement, previous, clock)
         })
         .await
 }
@@ -201,6 +202,7 @@ async fn apply_change<S: SharedAccountStore, V: PasskeyVerifier, L>(
 // pending transaction once more before making both changes in the same writer step.
 fn commit_change<S: AccountStore>(
     store: &S,
+    changes: &mut Changes,
     caller: &SignedInUser,
     change: Change,
     statement: TrustStatement,
@@ -252,6 +254,6 @@ fn commit_change<S: AccountStore>(
         }
         Change::Remove(removal) => revoke_credential(store, removal.passkey_id.as_str(), user)?,
     }
-    append_verified(store, user, Some(previous), &[statement])?;
+    append_verified(store, changes, user, Some(previous), &[statement])?;
     Ok(Ok(EmptyPayload {}))
 }

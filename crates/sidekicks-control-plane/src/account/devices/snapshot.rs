@@ -1,0 +1,229 @@
+//! The signed list combines registration metadata with the statements already verified
+//! on append. Only a live relay connection can establish presence.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sidekicks_contracts::device::{DeviceEntry, DeviceListSnapshot, MachineEntry, PasskeyEntry};
+use sidekicks_contracts::machine::id::MachineId;
+use sidekicks_contracts::trust_statement::{
+    DeviceId, IdentityPublicKey, MachineIdentityKey, TrustSigner, TrustStatement,
+    TrustStatementHash, TrustStatementSignature,
+};
+
+use crate::account::records::{read_devices, read_machines};
+use crate::account_store::{AccountStore, AccountStoreError, map_chain};
+
+/// The active connections and repeated displacements belonging to one account.
+#[derive(Clone, Default)]
+pub(super) struct Presence {
+    /// Machines retaining their listening sockets.
+    pub(super) machines: BTreeSet<MachineId>,
+    devices: BTreeSet<DeviceId>,
+    displaced: BTreeSet<DeviceId>,
+}
+
+struct Link {
+    key: IdentityPublicKey,
+    signer: TrustSigner,
+    revoked: Option<usize>,
+}
+
+struct Progress {
+    machine_id: MachineId,
+    enrolled: usize,
+    applied: Option<usize>,
+}
+
+#[derive(Default)]
+struct List {
+    head: Option<TrustStatementHash>,
+    positions: BTreeMap<TrustStatementHash, usize>,
+    enrollments: BTreeMap<MachineId, (MachineIdentityKey, usize)>,
+    links: BTreeMap<DeviceId, Link>,
+    passkeys: Vec<PasskeyEntry>,
+}
+
+impl Presence {
+    /// Whether the relay holds no state for this account.
+    pub(super) fn is_empty(&self) -> bool {
+        self.machines.is_empty() && self.devices.is_empty() && self.displaced.is_empty()
+    }
+}
+
+impl List {
+    fn read(store: &impl AccountStore, user: &str) -> Result<Self, AccountStoreError> {
+        let mut list = Self::default();
+        let rows = map_chain(store, user, |hash, statement| (hash, statement))?;
+        for (position, (hash, statement)) in rows.into_iter().enumerate() {
+            list.head = Some(hash.clone());
+            list.positions.insert(hash, position);
+            match statement {
+                TrustStatement::MachineAdded {
+                    machine_id,
+                    identity_key,
+                    ..
+                } => {
+                    list.enrollments
+                        .insert(machine_id, (identity_key, position));
+                }
+                TrustStatement::MachineRemoved { machine_id, .. } => {
+                    list.enrollments.remove(&machine_id);
+                }
+                TrustStatement::DeviceLinked {
+                    device_id,
+                    identity_key,
+                    signatures,
+                    ..
+                } => {
+                    list.links.insert(
+                        device_id,
+                        Link {
+                            key: identity_key,
+                            signer: signer(signatures.as_slice()),
+                            revoked: None,
+                        },
+                    );
+                }
+                TrustStatement::DeviceRevoked { device_id, .. } => {
+                    if let Some(link) = list.links.get_mut(&device_id) {
+                        link.revoked = Some(position);
+                    }
+                }
+                TrustStatement::AccountPasskeyAdded {
+                    passkey_id,
+                    platform,
+                    issued_at,
+                    signatures,
+                    ..
+                } => {
+                    list.passkeys.push(PasskeyEntry {
+                        passkey_id,
+                        platform,
+                        added_at: issued_at,
+                        added_by: signer(signatures.as_slice()),
+                    });
+                }
+                TrustStatement::AccountPasskeyRemoved { passkey_id, .. } => {
+                    list.passkeys.retain(|entry| entry.passkey_id != passkey_id);
+                }
+                // The registration rows carry the current names.
+                TrustStatement::MachineRenamed { .. } | TrustStatement::DeviceRenamed { .. } => {}
+            }
+        }
+        Ok(list)
+    }
+}
+
+/// Resolve an acknowledgement in the same ordering used to show pending revocations.
+/// A hash outside this enrollment is unknown. Retries and late arrivals never regress it.
+pub(in crate::account) fn advances(
+    store: &impl AccountStore,
+    user: &str,
+    machine_id: &MachineId,
+    previous: Option<&TrustStatementHash>,
+    proposed: &TrustStatementHash,
+) -> Result<Option<bool>, AccountStoreError> {
+    let list = List::read(store, user)?;
+    let Some((_, enrolled)) = list.enrollments.get(machine_id) else {
+        return Ok(None);
+    };
+    let previous = previous.and_then(|hash| list.positions.get(hash));
+    Ok(list
+        .positions
+        .get(proposed)
+        .filter(|position| *position >= enrolled)
+        .map(|position| previous.is_none_or(|prior| position > prior)))
+}
+
+/// Read the whole account at one writer boundary. A machine created by the first
+/// sign-in is visible only once its key has actually opened the chain.
+pub(super) fn read_snapshot(
+    store: &impl AccountStore,
+    user: &str,
+    presence: &Presence,
+) -> Result<DeviceListSnapshot, AccountStoreError> {
+    let list = List::read(store, user)?;
+    let mut machines = Vec::new();
+    let mut progress = Vec::new();
+    for row in read_machines(store, user)? {
+        let applied = row
+            .applied_statement_head
+            .as_ref()
+            .and_then(|hash| list.positions.get(hash).copied());
+        let machine = row.export()?;
+        let Some((key, enrolled)) = list.enrollments.get(&machine.machine_id) else {
+            continue;
+        };
+        if *key != machine.identity_key {
+            continue;
+        }
+        progress.push(Progress {
+            machine_id: machine.machine_id.clone(),
+            enrolled: *enrolled,
+            applied,
+        });
+        machines.push(MachineEntry {
+            reachable: presence.machines.contains(&machine.machine_id),
+            machine_id: machine.machine_id,
+            name: machine.name,
+            platform: machine.platform,
+            service_version: machine.service_version,
+            remote_control: machine.remote_control,
+            last_seen_at: machine.last_connected_at,
+        });
+    }
+    let mut devices = Vec::new();
+    for row in read_devices(store, user)? {
+        let Some(link) = list.links.get(&row.device_id).filter(|link| {
+            link.key == row.identity_key && link.revoked.is_some() == row.revoked_at.is_some()
+        }) else {
+            return Err(AccountStoreError::Row(serde::de::Error::custom(
+                "stored device does not match its verified link",
+            )));
+        };
+        let mut pending = Vec::new();
+        if let Some(revoked) = link.revoked {
+            for machine in &progress {
+                if machine.enrolled < revoked && machine.applied.is_none_or(|head| head < revoked) {
+                    pending.push(machine.machine_id.clone());
+                }
+            }
+        }
+        devices.push(DeviceEntry {
+            connected: presence.devices.contains(&row.device_id),
+            seen_in_two_places: presence.displaced.contains(&row.device_id),
+            device_id: row.device_id,
+            name: row.name,
+            platform: row.platform,
+            app_version: row.app_version,
+            last_seen_at: row.last_seen_at,
+            linked_at: row.linked_at,
+            linked_by: link.signer.clone(),
+            revoked_at: row.revoked_at,
+            revoke_pending_on_machine_ids: pending,
+        });
+    }
+    Ok(DeviceListSnapshot {
+        statement_head: list.head,
+        machines,
+        devices,
+        passkeys: list.passkeys,
+    })
+}
+
+fn signer(signatures: &[TrustStatementSignature]) -> TrustSigner {
+    match signatures
+        .first()
+        .expect("signed statements require at least one signature")
+    {
+        TrustStatementSignature::Device { device_id, .. } => TrustSigner::Device {
+            device_id: device_id.clone(),
+        },
+        TrustStatementSignature::Machine { machine_id, .. } => TrustSigner::Machine {
+            machine_id: machine_id.clone(),
+        },
+        TrustStatementSignature::Passkey { passkey_id, .. } => TrustSigner::Passkey {
+            passkey_id: passkey_id.clone(),
+        },
+    }
+}

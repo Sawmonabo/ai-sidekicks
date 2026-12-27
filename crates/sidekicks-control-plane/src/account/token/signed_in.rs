@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use sidekicks_contracts::dpop::DPOP_AUTHORIZATION_SCHEME;
 
 use super::refresh_family::{LiveFamily, live_family};
+use crate::account::devices::Changes;
 use crate::account::token::dpop_proof::{
     CheckedProof, ProofForm, check_dpop_proof, record_proof_jti,
 };
@@ -129,14 +130,33 @@ impl SignedInUser {
     ) -> RouteOutcome<T> {
         let caller = self.clone();
         store
-            .run_step(move |store| {
-                if !caller.authorized(store)? {
-                    return Ok(Err(ControlPlaneRefusal::Unauthenticated(
-                        AuthenticationFault::TokenInvalid,
-                    )));
-                }
-                action(store, &caller)
-            })
+            .run_step(move |store| caller.with_grant(store, || action(store, &caller)))
             .await
+    }
+
+    /// A signed-in step whose changes reach listeners only after commit. Ended grants
+    /// give the same refusal as a read and a storage failure rolls back the step.
+    pub(in crate::account) fn run_update<S: SharedAccountStore, V, L, T: Send + 'static>(
+        &self,
+        routes: &AccountRoutes<S, V, L>,
+        action: impl FnOnce(&S::Store, &Self, &mut Changes) -> RouteOutcome<T> + Send + 'static,
+    ) -> impl Future<Output = RouteOutcome<T>> + Send {
+        let caller = self.clone();
+        routes.run_update(move |store, changes| {
+            caller.with_grant(store, || action(store, &caller, changes))
+        })
+    }
+
+    fn with_grant<S: AccountStore, T>(
+        &self,
+        store: &S,
+        action: impl FnOnce() -> RouteOutcome<T>,
+    ) -> RouteOutcome<T> {
+        if !self.authorized(store)? {
+            return Ok(Err(ControlPlaneRefusal::Unauthenticated(
+                AuthenticationFault::TokenInvalid,
+            )));
+        }
+        action()
     }
 }

@@ -13,6 +13,7 @@ use sidekicks_contracts::trust_statement::{
     ChannelPublicKey, MachineIdentityKey, TrustStatement, TrustStatementHash,
 };
 
+use crate::account::devices::{Change, Changes};
 use crate::account::settings::AccountSettings;
 use crate::account::webauthn::verifier::{PasskeyVerifier, VerifierError, verify_assertion};
 use crate::account::{AccountRoutes, RouteOutcome, settle};
@@ -64,9 +65,9 @@ where
             ControlPlaneRefusal::refuse_internal_failure(request_id.as_ref(), &error)
         })?;
     let outcome = caller
-        .run_step(
-            &routes.store,
-            move |store, _| -> RouteOutcome<EmptyPayload> {
+        .run_update(
+            &routes,
+            move |store, _, changes| -> RouteOutcome<EmptyPayload> {
                 let opening = store.query::<serde_json::Value>(
                     "SELECT 1 FROM trust_statements WHERE user_id = ?1 AND previous_hash IS NULL",
                     &parameters[..1],
@@ -92,7 +93,7 @@ where
                 {
                     return Ok(Err(ControlPlaneRefusal::refuse_statement()));
                 }
-                append_verified(store, &user_id, None, &statements)?;
+                append_verified(store, changes, &user_id, None, &statements)?;
                 Ok(Ok(EmptyPayload {}))
             },
         )
@@ -125,8 +126,9 @@ pub(crate) async fn verify_chain<V: PasskeyVerifier>(
 
 /// Writes a verified suffix in the same transaction that checked its predecessor is still
 /// the head. A failed insert aborts the whole transaction.
-pub(crate) fn append_verified<S: AccountStore>(
+pub(super) fn append_verified<S: AccountStore>(
     store: &S,
+    changes: &mut Changes,
     user_id: &str,
     mut previous: Option<TrustStatementHash>,
     statements: &[TrustStatement],
@@ -147,6 +149,7 @@ pub(crate) fn append_verified<S: AccountStore>(
                 SqlValue::Blob(serde_json::to_vec(statement)?),
             ],
         )?;
+        changes.record(user_id, Change::Statement(Box::new(statement.clone())));
         previous = Some(hash);
     }
     Ok(())

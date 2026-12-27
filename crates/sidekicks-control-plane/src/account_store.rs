@@ -164,6 +164,7 @@ CREATE TABLE machines (
   platform           TEXT NOT NULL,
   service_version    TEXT NOT NULL,
   remote_control     INTEGER NOT NULL DEFAULT 0 CHECK(remote_control IN (0, 1)),
+  applied_statement_head TEXT,
   registered_at      INTEGER NOT NULL DEFAULT (unixepoch()),
   last_connected_at  INTEGER
 ) STRICT;
@@ -276,7 +277,22 @@ pub trait SharedAccountStore: Clone + Send + Sync + 'static {
     where
         R: Send + 'static,
         E: From<AccountStoreError> + Send + 'static,
-        F: FnOnce(&Self::Store) -> Result<R, E> + Send + 'static;
+        F: FnOnce(&Self::Store) -> Result<R, E> + Send + 'static,
+    {
+        self.run_step_then(step, |_, result| result)
+    }
+
+    /// After a successful commit, publish its effects before yielding the writer, even
+    /// if the client disconnected. Failed steps return their error without publishing.
+    fn run_step_then<R, T, E>(
+        &self,
+        step: impl FnOnce(&Self::Store) -> Result<R, E> + Send + 'static,
+        committed: impl FnOnce(&Self::Store, R) -> T + Send + 'static,
+    ) -> impl Future<Output = Result<T, E>> + Send
+    where
+        R: Send + 'static,
+        T: Send + 'static,
+        E: From<AccountStoreError> + Send + 'static;
 }
 
 /// Builds the whole schema in one step when the database holds none; a database that holds it is
@@ -367,6 +383,16 @@ pub(crate) fn list_chain<S: AccountStore>(
     store: &S,
     user_id: &str,
 ) -> Result<Vec<TrustStatement>, AccountStoreError> {
+    map_chain(store, user_id, |_, statement| statement)
+}
+
+/// Project the verified statements alongside their stored hashes in chain order.
+/// A malformed statement fails the whole read.
+pub(crate) fn map_chain<S: AccountStore, T>(
+    store: &S,
+    user_id: &str,
+    project: impl FnMut(TrustStatementHash, TrustStatement) -> T,
+) -> Result<Vec<T>, AccountStoreError> {
     read_chain_statements(
         store,
         "WITH RECURSIVE chain(statement_hash, statement, position) AS (\
@@ -376,8 +402,9 @@ pub(crate) fn list_chain<S: AccountStore>(
            SELECT next.statement_hash, next.statement, chain.position + 1 \
            FROM chain JOIN trust_statements AS next \
            ON next.user_id = ?1 AND next.previous_hash = chain.statement_hash) \
-         SELECT statement FROM chain ORDER BY position",
+         SELECT statement_hash, statement FROM chain ORDER BY position",
         &[SqlValue::Text(user_id.to_owned())],
+        project,
     )
 }
 
@@ -412,30 +439,36 @@ pub(crate) fn list_statements_after<S: AccountStore>(
            SELECT next.statement_hash, next.statement, chain.position + 1 \
            FROM chain JOIN trust_statements AS next \
            ON next.user_id = ?1 AND next.previous_hash = chain.statement_hash) \
-         SELECT statement FROM chain ORDER BY position",
+         SELECT statement_hash, statement FROM chain ORDER BY position",
         &[user, hash],
+        |_, statement| statement,
     )
     .map(Some)
 }
 
 // Runs a chain walk whose rows hold each statement's bytes as its signer wrote them, and reads
 // each as the statement it is.
-fn read_chain_statements<S: AccountStore>(
+fn read_chain_statements<S: AccountStore, T>(
     store: &S,
     query: &str,
     parameters: &[SqlValue],
-) -> Result<Vec<TrustStatement>, AccountStoreError> {
+    mut project: impl FnMut(TrustStatementHash, TrustStatement) -> T,
+) -> Result<Vec<T>, AccountStoreError> {
     #[serde_as]
     #[derive(Deserialize)]
     struct StoredStatement {
+        statement_hash: TrustStatementHash,
         #[serde_as(as = "serde_with::Bytes")]
         statement: Vec<u8>,
     }
 
     let rows: Vec<StoredStatement> = store.query(query, parameters)?;
     rows.into_iter()
-        .map(|StoredStatement { statement }| {
-            serde_json::from_slice(&statement).map_err(AccountStoreError::from)
+        .map(|row| {
+            Ok(project(
+                row.statement_hash,
+                serde_json::from_slice(&row.statement)?,
+            ))
         })
         .collect()
 }
@@ -534,11 +567,15 @@ mod file {
     impl SharedAccountStore for Arc<Mutex<Connection>> {
         type Store = Connection;
 
-        fn run_step<R, E, F>(&self, step: F) -> impl Future<Output = Result<R, E>> + Send
+        fn run_step_then<R, T, E>(
+            &self,
+            step: impl FnOnce(&Connection) -> Result<R, E> + Send + 'static,
+            committed: impl FnOnce(&Connection, R) -> T + Send + 'static,
+        ) -> impl Future<Output = Result<T, E>> + Send
         where
             R: Send + 'static,
+            T: Send + 'static,
             E: From<AccountStoreError> + Send + 'static,
-            F: FnOnce(&Connection) -> Result<R, E> + Send + 'static,
         {
             let file = Arc::clone(self);
             async move {
@@ -546,7 +583,9 @@ mod file {
                     // A step that panicked rolled its transaction back as it unwound, so the file
                     // is whole.
                     let connection = file.lock().unwrap_or_else(PoisonError::into_inner);
-                    connection.write_step(step)
+                    connection
+                        .write_step(step)
+                        .map(|output| committed(&connection, output))
                 })
                 .await
                 .map_err(AccountStoreError::from)?
@@ -621,14 +660,18 @@ mod object {
     impl SharedAccountStore for AccountObjectStore {
         type Store = Self;
 
-        fn run_step<R, E, F>(&self, step: F) -> impl Future<Output = Result<R, E>> + Send
+        fn run_step_then<R, T, E>(
+            &self,
+            step: impl FnOnce(&Self) -> Result<R, E> + Send + 'static,
+            committed: impl FnOnce(&Self, R) -> T + Send + 'static,
+        ) -> impl Future<Output = Result<T, E>> + Send
         where
             R: Send + 'static,
+            T: Send + 'static,
             E: From<AccountStoreError> + Send + 'static,
-            F: FnOnce(&Self) -> Result<R, E> + Send + 'static,
         {
             // The object runs one request's step at a time on its one thread.
-            std::future::ready(self.write_step(step))
+            std::future::ready(self.write_step(step).map(|output| committed(self, output)))
         }
     }
 

@@ -9,6 +9,7 @@ use sidekicks_contracts::account::sign_in::UNUSED_SIGN_IN_DAYS;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
+use crate::account::devices::{Change, Changes};
 use crate::account::token::issuer::{
     RefreshClaims, TokenIssueError, TokenKeys, TokenPair, mint_into_family,
 };
@@ -114,8 +115,9 @@ pub(super) fn live_family<S: AccountStore>(
 
 /// Trades the opened refresh token `presented` at `now` inside the caller's step: every read and
 /// the write that depends on it run here, with the new pair minted inside.
-pub(crate) fn trade_refresh_token<S: AccountStore>(
+pub(in crate::account) fn trade_refresh_token<S: AccountStore>(
     store: &S,
+    changes: &mut Changes,
     keys: &TokenKeys,
     presented: &RefreshClaims,
     now: Timestamp,
@@ -150,6 +152,7 @@ pub(crate) fn trade_refresh_token<S: AccountStore>(
     if now.as_second() - last_used > UNUSED_FAMILY_LIMIT.as_secs() {
         revoke_family(
             store,
+            changes,
             &presented.family_id,
             FamilyRevokeReason::UnusedExpiry,
             now,
@@ -198,6 +201,7 @@ pub(crate) fn trade_refresh_token<S: AccountStore>(
     }
     revoke_family(
         store,
+        changes,
         &presented.family_id,
         FamilyRevokeReason::RefreshReuse,
         now,
@@ -209,8 +213,9 @@ pub(crate) fn trade_refresh_token<S: AccountStore>(
 
 /// Ends the live family `family_id` for `reason` at `now` inside the caller's step: its row is
 /// deleted and its revoked row written. An already ended family stays ended.
-pub(crate) fn revoke_family<S: AccountStore>(
+pub(in crate::account) fn revoke_family<S: AccountStore>(
     store: &S,
+    changes: &mut Changes,
     family_id: &str,
     reason: FamilyRevokeReason,
     now: Timestamp,
@@ -227,6 +232,7 @@ pub(crate) fn revoke_family<S: AccountStore>(
     let Some(ended) = ended.into_iter().next() else {
         return Ok(());
     };
+    changes.record(&ended.user_id, Change::FamilyEnded(family_id.to_owned()));
     store.execute(
         "INSERT INTO revoked_token_families (family_id, user_id, revoked_at, reason) \
          VALUES (?1, ?2, ?3, ?4) ON CONFLICT(family_id) DO NOTHING",

@@ -77,6 +77,8 @@ pub(crate) enum TokenIssueError {
 /// What a verified access token says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AccessClaims {
+    /// The signed deadline. Live subscriptions end here even if the family stays active.
+    pub(crate) expires_at: Timestamp,
     /// The account.
     pub(crate) user_id: String,
     /// The token's id, which a revocation lists.
@@ -206,6 +208,9 @@ pub(crate) fn verify_access_token(
         .map_err(|error| refuse_paseto_error(&error))?;
     let claims = trusted.payload_claims().ok_or(TokenRefusal::Invalid)?;
     Ok(AccessClaims {
+        expires_at: read_text_claim(claims, "exp")?
+            .parse()
+            .map_err(|_error| TokenRefusal::Invalid)?,
         user_id: read_text_claim(claims, "sub")?,
         jti: read_text_claim(claims, "jti")?,
         jkt: read_jkt(claims)?,

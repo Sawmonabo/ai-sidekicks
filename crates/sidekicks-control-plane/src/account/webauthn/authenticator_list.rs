@@ -99,7 +99,7 @@ mod worker_list {
     use std::pin::pin;
     use std::time::Duration;
 
-    use futures_util::future::{Either, select};
+    use futures::future::{Either, select};
     use worker::send::SendFuture;
     use worker::{CfProperties, Delay, Fetch, Method, Request, RequestInit};
 

@@ -7,6 +7,7 @@ use axum::Json;
 use axum::extract::{Extension, State};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 
+use crate::account::devices::Change;
 use crate::account::{AccountRoutes, settle};
 use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
 use crate::server::received_json::ReceivedJson;
@@ -36,8 +37,9 @@ where
     S: SharedAccountStore,
 {
     let outcome = caller
-        .run_step(&routes.store, |store, caller| {
+        .run_update(&routes, |store, caller, changes| {
             erase_user(store, &caller.claims.user_id)?;
+            changes.record(&caller.claims.user_id, Change::AccountEnded);
             Ok(Ok(()))
         })
         .await;
