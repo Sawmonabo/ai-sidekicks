@@ -1,9 +1,8 @@
 // One session's reads of the large bodies a person opened. A body too large to travel with its row
 // is first read when its control is pressed, never because its row was drawn, and lands on the
-// row's own event in the store, so the row draws it as it draws any stored body and lets it go
-// with the row. An opened body stays opened: when its row is drawn again carrying its size alone,
-// as it is once the store let it go and read it back, the body is read again through the same
-// client. A copy reads a body in full through the same client without opening it or keeping it.
+// row's own event in the store. Opened tool bodies share those packed objects across the session's
+// panes while the budget allows. After eviction and for other kinds of row the client restores an
+// opened body from the daemon. Copy alone never opens a body.
 // A body longer than one page comes in parts, each asked for at the offset the last one names, and
 // is joined in order before it lands or is copied; a part that fails fails the whole read.
 // Every read ends with the session's pane: one still out is abandoned, never parsed. A refused
@@ -18,20 +17,31 @@ import type {
   TranscriptBodySource,
 } from "@ai-sidekicks/contracts/transcript/operations";
 
+import type { ByteBoundedCache } from "#renderer/lib/byte-bounded-cache.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { measureUtf8ByteLength } from "#renderer/lib/text/utf8-byte-length.js";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import type { DaemonReply, DaemonReplyRefusalCode } from "#renderer/services/daemon/reply.js";
 import type { TranscriptBodyRead } from "#renderer/services/daemon/transcript/body.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
-import { joinBlockStarts } from "#renderer/store/session/entities/projected-content.js";
+import {
+  joinBlockStarts,
+  projectedContentOf,
+} from "#renderer/store/session/entities/projected-content.js";
+import type {
+  ProjectedFullBody,
+  ProjectedSessionEvent,
+} from "#renderer/store/session/entities/vocabulary.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { FullOutputReading } from "./bodies/FullOutputControl.js";
+import { type OpenedToolBody, type ToolBodyBudget, toolBodyKey } from "./tool-body-budget.js";
 
 /** Reads and opens one session's large bodies, and tells a body's control where its read stands. */
 export class FullBodyReads {
   readonly #sessionStore: SessionStore;
   readonly #readBody: TranscriptBodyRead;
+  readonly #budget: ToolBodyBudget | undefined;
+  #bodies: ByteBoundedCache<OpenedToolBody> | undefined;
   /** The rows a person opened, by id, for the session's life. */
   readonly #openedRowIds = new Set<string>();
   /** The rows whose read is out. */
@@ -76,8 +86,8 @@ export class FullBodyReads {
   };
 
   /**
-   * Read one row's large body in full, every part joined in order, for a copy, which neither opens
-   * it nor keeps it: the row still draws its control. Resolves the refusal in place of a body that
+   * Read one row's large body in full, every part joined in order, for a copy, without opening
+   * its control. Resolves the refusal in place of a body that
    * could not be read, a part's refusal when any part could not, a `reply-unreadable` refusal for
    * parts that do not follow one another within the body's stated length, and a `read-abandoned`
    * refusal once the pane went.
@@ -88,6 +98,65 @@ export class FullBodyReads {
   ): Promise<DaemonReply<TranscriptBodyReadResponse>> => {
     const source: TranscriptBodySource =
       typeof row === "string" ? { kind: "stored", rowId: row } : row;
+    const key =
+      source.kind === "stored" && !this.isDisposed && !signal?.aborted
+        ? toolBodyKey(this.#event(source.rowId))
+        : undefined;
+    const body = key === undefined ? undefined : this.#toolBodies()?.get(key);
+    if (body) {
+      return {
+        status: "served",
+        value: { ...body, body: body.body.slice(0), offset: 0, nextOffset: null },
+      };
+    }
+    const reply = await this.#readPages(source, signal);
+    if (
+      key !== undefined &&
+      !this.isDisposed &&
+      !signal?.aborted &&
+      reply.status === "served" &&
+      reply.value.status === "available"
+    ) {
+      this.#packedBody(key, reply.value);
+    }
+    return reply;
+  };
+
+  public constructor(
+    sessionStore: SessionStore,
+    readBody: TranscriptBodyRead,
+    budget?: ToolBodyBudget,
+  ) {
+    this.#sessionStore = sessionStore;
+    this.#readBody = readBody;
+    this.#budget = budget;
+  }
+
+  /** Whether the pane went, ending these reads. */
+  public get isDisposed(): boolean {
+    return this.#lifetime.signal.aborted;
+  }
+
+  /** Abandons every read still out, as the session's pane goes; terminal. */
+  public dispose(): void {
+    this.#lifetime.abort();
+    this.#bodies = undefined;
+    this.#listeners.clear();
+  }
+
+  #event(rowId: string): ProjectedSessionEvent | undefined {
+    return this.#sessionStore.snapshot().transcript.find((event) => event.id === rowId);
+  }
+
+  #toolBodies(): ByteBoundedCache<OpenedToolBody> | undefined {
+    this.#bodies ??= this.#budget?.acquire(this.#sessionStore.sessionId, this.#lifetime.signal);
+    return this.#bodies;
+  }
+
+  async #readPages(
+    source: TranscriptBodySource,
+    signal?: AbortSignal,
+  ): Promise<DaemonReply<TranscriptBodyReadResponse>> {
     const sessionId = heldIdAsWireId<SessionId>(this.#sessionStore.sessionId);
     const lifetime = this.#lifetime.signal;
     const options = {
@@ -132,36 +201,43 @@ export class FullBodyReads {
       parts.push(part);
     }
     return { status: "served", value: joinedBodyOf(first, parts) };
-  };
-
-  public constructor(sessionStore: SessionStore, readBody: TranscriptBodyRead) {
-    this.#sessionStore = sessionStore;
-    this.#readBody = readBody;
   }
 
-  /** Whether the pane went, ending these reads. */
-  public get isDisposed(): boolean {
-    return this.#lifetime.signal.aborted;
-  }
-
-  /** Abandons every read still out, as the session's pane goes; terminal. */
-  public dispose(): void {
-    this.#lifetime.abort();
-    this.#listeners.clear();
+  // A copy or another pane may have finished first. Keep exactly one sealed handle.
+  #packedBody(key: string | undefined, value: TranscriptBodyReadResponse): ProjectedFullBody {
+    const existing = key === undefined ? undefined : this.#bodies?.get(key);
+    if (existing) return existing;
+    const body = projectedContentOf(value);
+    if (key !== undefined && body.status === "available") this.#bodies?.set(key, body);
+    return body;
   }
 
   #read(rowId: string): void {
-    if (this.#readingRowIds.has(rowId)) {
-      return;
-    }
-    this.#readingRowIds.add(rowId);
-    void this.readFullBody(rowId).then((reply) => {
-      if (this.isDisposed) {
+    if (this.isDisposed || this.#readingRowIds.has(rowId)) return;
+    const key = toolBodyKey(this.#event(rowId));
+    if (key !== undefined) {
+      const held = this.#toolBodies()?.get(key);
+      if (held) {
+        this.#sessionStore.admitFullBody(rowId, held);
         return;
       }
+    }
+    this.#readingRowIds.add(rowId);
+    void this.#readPages({ kind: "stored", rowId }).then((reply) => {
+      if (this.isDisposed) return;
       this.#readingRowIds.delete(rowId);
+      if (key !== undefined) {
+        // The window may have released the event during the read. A replacement
+        // under the same id must never receive the earlier event's response.
+        const event = this.#event(rowId);
+        if (event && toolBodyKey(event) !== key) {
+          if (event.content?.status !== "available") this.#openedRowIds.delete(rowId);
+          this.#notify();
+          return;
+        }
+      }
       if (reply.status === "served") {
-        this.#sessionStore.admitFullBody(rowId, reply.value);
+        this.#sessionStore.admitFullBody(rowId, this.#packedBody(key, reply.value));
       } else {
         recordRejectedRequest(
           FULL_BODY_READS_SOURCE,

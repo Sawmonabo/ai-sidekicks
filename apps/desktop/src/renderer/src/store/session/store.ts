@@ -14,7 +14,6 @@
 import { createStore } from "zustand/vanilla";
 import type { StoreApi } from "zustand/vanilla";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
-import type { TranscriptBodyReadResponse } from "@ai-sidekicks/contracts/transcript/operations";
 
 import {
   readPerformanceMeterTime,
@@ -54,6 +53,7 @@ import { admitKeptRunFacts, admitServedRunFacts } from "./events/run/facts.js";
 import {
   emptyPartitions,
   type EntityProjectorTable,
+  type ProjectedFullBody,
   type ProjectedSessionEvent,
   type StoredEntity,
 } from "./entities/vocabulary.js";
@@ -579,7 +579,7 @@ export class SessionStore {
    * window has let go of, or one holding no large body, is left as it is. Not a second apply
    * chokepoint, on the terms of {@link prependEarlierEvents}.
    */
-  public admitFullBody(eventId: string, body: TranscriptBodyReadResponse): void {
+  public admitFullBody(eventId: string, body: ProjectedFullBody): void {
     const next = admitFullBody(this.#store.getState(), eventId, body);
     if (next !== undefined) {
       this.#store.setState(next);

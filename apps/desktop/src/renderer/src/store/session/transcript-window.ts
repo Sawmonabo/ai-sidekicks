@@ -24,14 +24,10 @@
 // each kind whatever order rows arrive in.
 
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
-import type {
-  TranscriptBodyReadResponse,
-  TranscriptRunFacts,
-} from "@ai-sidekicks/contracts/transcript/operations";
+import type { TranscriptRunFacts } from "@ai-sidekicks/contracts/transcript/operations";
 
 import { AgentHueAllocator } from "#renderer/styles/agent-hue.js";
-import { projectedContentOf } from "./entities/projected-content.js";
-import type { ProjectedSessionEvent } from "./entities/vocabulary.js";
+import type { ProjectedFullBody, ProjectedSessionEvent } from "./entities/vocabulary.js";
 import { markOmittedAccountMoves, showsAccountMove } from "./events/account-switch.js";
 import { admitServedRunFacts } from "./events/run/facts.js";
 import { WaitingOnPersonRegister } from "./waiting-on-person/register.js";
@@ -486,7 +482,7 @@ export function releasedStretchesHeldIn(
 export function admitFullBody(
   current: SessionStoreState,
   eventId: string,
-  body: TranscriptBodyReadResponse,
+  body: ProjectedFullBody,
 ): SessionStoreState | undefined {
   const { transcript } = current;
   const index = transcript.findIndex((event) => event.id === eventId);
@@ -496,7 +492,7 @@ export function admitFullBody(
   }
   return {
     ...current,
-    transcript: transcript.with(index, { ...event, content: projectedContentOf(body) }),
+    transcript: transcript.with(index, { ...event, content: body }),
     revision: current.revision + 1,
   };
 }

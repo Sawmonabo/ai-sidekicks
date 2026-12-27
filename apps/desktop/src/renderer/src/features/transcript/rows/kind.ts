@@ -102,6 +102,11 @@ export function classifyTranscriptRow(row: ProjectedTranscriptRow): RowKindDescr
   return kind === undefined ? undefined : DESCRIPTORS_BY_ROW_KIND[kind];
 }
 
+/** Whether the event owns a tool input or result, even when another row draws it. */
+export function isToolBodyEvent(kind: string): boolean {
+  return ROW_KIND_BY_EVENT_TYPE.get(kind) === "tool-call";
+}
+
 /** The descriptor for a row kind named directly, for a caller that already has one. */
 export function describeRowKind<TKind extends TranscriptRowKind>(kind: TKind): DescriptorOf<TKind> {
   return DESCRIPTORS_BY_ROW_KIND[kind];

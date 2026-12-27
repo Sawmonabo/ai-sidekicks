@@ -113,7 +113,7 @@ export function LargeBody(props: LargeBodyProps): React.JSX.Element {
   const reading = useSyncExternalStore(fullBodyReads.subscribe, () =>
     fullBodyReads.readingOf(rowId),
   );
-  // Drawn again with its size alone, an opened body is read again, as the store let it go.
+  // Restore a body already opened when its row comes back carrying just the size.
   useEffect(() => {
     fullBodyReads.readOpenedBody(rowId);
   }, [fullBodyReads, rowId]);

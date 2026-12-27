@@ -5,10 +5,10 @@ import { describe, expect, it, vi } from "vitest";
 
 import { PAGE_MAX_BYTES } from "@ai-sidekicks/contracts/jsonrpc/page";
 import { storedBodyContentOf } from "@ai-sidekicks/contracts/transcript/content";
-import type { TranscriptBodyReadResponse } from "@ai-sidekicks/contracts/transcript/operations";
 
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { TranscriptBodyRead } from "#renderer/services/daemon/transcript/body.js";
+import type { ProjectedFullBody } from "#renderer/store/session/entities/vocabulary.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import { FullBodyReads } from "./full-body-reads.js";
 
@@ -41,7 +41,7 @@ function pagedBody(): { readonly readBody: TranscriptBodyRead; readonly offsets:
 }
 
 function sessionStoreAdmitting(
-  admitFullBody: (rowId: string, body: TranscriptBodyReadResponse) => void,
+  admitFullBody: (rowId: string, body: ProjectedFullBody) => void,
 ): SessionStore {
   const store = new SessionStore({ sessionId: "session-1" });
   vi.spyOn(store, "admitFullBody").mockImplementation(admitFullBody);
@@ -57,7 +57,7 @@ function drawnOffsetsOf(blockStarts: Uint8Array | undefined): number[] {
 describe("a body longer than one page", () => {
   it("copies and shows all three parts joined in order", async () => {
     const { readBody, offsets } = pagedBody();
-    const admitFullBody = vi.fn<(rowId: string, body: TranscriptBodyReadResponse) => void>();
+    const admitFullBody = vi.fn<(rowId: string, body: ProjectedFullBody) => void>();
     const fullBodyReads = new FullBodyReads(sessionStoreAdmitting(admitFullBody), readBody);
 
     const copied = await fullBodyReads.readFullBody(ROW_ID);
@@ -76,7 +76,7 @@ describe("a body longer than one page", () => {
     });
     const [admittedRowId, admitted] = admitFullBody.mock.calls[0] ?? [];
     expect(admittedRowId).toBe(ROW_ID);
-    expect(admitted?.status === "available" && admitted.body === BODY).toBe(true);
+    expect(admitted?.status === "available" && admitted.body.slice(0) === BODY).toBe(true);
   });
 
   it("reads as the failed body when its second part is refused", async () => {
@@ -90,7 +90,7 @@ describe("a body longer than one page", () => {
       request.offset === undefined
         ? servedPages(request, options)
         : Promise.resolve({ status: "refused", refusal });
-    const admitFullBody = vi.fn<(rowId: string, body: TranscriptBodyReadResponse) => void>();
+    const admitFullBody = vi.fn<(rowId: string, body: ProjectedFullBody) => void>();
     const fullBodyReads = new FullBodyReads(sessionStoreAdmitting(admitFullBody), readBody);
 
     await expect(fullBodyReads.readFullBody(ROW_ID)).resolves.toStrictEqual({
