@@ -118,6 +118,8 @@ pub(crate) enum ClaudeToolServerSources<'a> {
 
 /// What one spawn's command line is composed from.
 pub(crate) struct ClaudeArgumentsRequest<'a> {
+    /// An explicitly selected role in this process's private initialization map.
+    pub(crate) main_agent: Option<&'a str>,
     /// Instructions and tool choices frozen when the agent started.
     pub(crate) agent: Option<&'a AgentSettings>,
     /// The model to pass unless the conversation leaves the choice to Claude Code.
@@ -171,7 +173,9 @@ pub(crate) fn compose_claude_arguments(
     arguments.push(<&str>::from(request.permission_mode).to_owned());
     let model = request.conversation.launch_model(request.model);
     add_model_arguments(&mut arguments, model, request.effort);
-    if let Some(instructions) = request.agent.map(AgentSettings::instructions)
+    if let Some(name) = request.main_agent {
+        arguments.push(format!("--agent={name}"));
+    } else if let Some(instructions) = request.agent.map(AgentSettings::instructions)
         && !instructions.is_empty()
     {
         arguments.extend([
@@ -378,6 +382,7 @@ mod tests {
 
         let (arguments, _) = compose_claude_arguments(&ClaudeArgumentsRequest {
             agent: None,
+            main_agent: None,
             model: "claude-opus-4-1",
             effort: effort.as_ref(),
             permission_mode: ClaudePermissionMode::Default,

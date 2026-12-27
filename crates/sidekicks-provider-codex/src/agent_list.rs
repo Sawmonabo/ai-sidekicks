@@ -1,6 +1,5 @@
 //! Codex learns the other providers' agents from the name field of the tool that calls them.
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
@@ -51,7 +50,7 @@ impl CodexCallbackTools {
         let agents = tools
             .iter()
             .any(|tool| tool.name == AGENT_RUN)
-            .then(|| list_agents(agents));
+            .then(|| PackAgent::listing(agents));
         Self {
             allows_page_tools: caller.is_none_or(|agent| agent.tool_allowlist.is_none()),
             tools,
@@ -60,28 +59,6 @@ impl CodexCallbackTools {
             proxy: Arc::new(crate::mcp::proxy::CodexProxy::new(status)),
         }
     }
-}
-
-fn list_agents(agents: &[PackAgent]) -> Arc<str> {
-    if agents.is_empty() {
-        return "No agent in this session runs on another provider.".into();
-    }
-    let mut listing = String::new();
-    // The pack is in qualified name order, so every provider's roles sit together.
-    for group in agents.chunk_by(|left, right| left.provider == right.provider) {
-        let provider = &group[0].provider_display_name;
-        if !listing.is_empty() {
-            listing.push_str("\n\n");
-        }
-        write!(listing, "Agents that run on {provider}. Run one by its name with agent_run. \
-                         It works in its own {provider} conversation and answers through agent_wait.\
-                         \n\nAvailable agents:").expect("writing a string is infallible");
-        for agent in group {
-            write!(listing, "\n{}: {{\n{}\n}}", agent.name, agent.description)
-                .expect("writing a string is infallible");
-        }
-    }
-    listing.into()
 }
 
 /// Check the existing grants and the native definitions before preparing any new roles.
@@ -158,7 +135,7 @@ pub(crate) async fn refresh_callback_agents(
         .agents(record.session_id, DESCRIPTOR.provider_id())
         .await
         .map_err(CodexError::Driver)?;
-    let listing = list_agents(&agents);
+    let listing = PackAgent::listing(&agents);
     if *current == listing {
         return Ok(false);
     }

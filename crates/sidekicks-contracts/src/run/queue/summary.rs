@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::hand_back::QueueItemHandBackReason;
 use super::{
     MessageText, PlanMessage, QueueItemId, QueueItemNotDeliveredReason, QueueItemState,
-    QueuedSkillPick, queue_item_by_state,
+    QueuedAgentPick, QueuedSkillPick, queue_item_by_state,
 };
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
@@ -115,6 +115,9 @@ queue_item_summary_by_state! {
         /// Relative paths picked in the text, for display only.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         file_mentions: Vec<FilesystemPath>,
+        /// A waiting message can still be edited with its original, unused selection.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agents: Vec<QueuedAgentPick>,
         /// The person's original skill picks, in composer order.
         #[serde(
             default,

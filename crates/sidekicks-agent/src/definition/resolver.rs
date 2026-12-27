@@ -1,8 +1,8 @@
 //! Select one provider binding and check it against the account registry and the driver's catalog.
 
 use sidekicks_contracts::agent::definition::binding::{
-    AgentBindingOverrides, AgentListedProviderBinding, AgentProviderBinding, INHERIT_MODEL,
-    ProviderToken, SupportedListedBinding,
+    AgentBindingOverrides, AgentListedBindings, AgentListedProviderBinding, AgentProviderBinding,
+    INHERIT_MODEL, ProviderToken, SupportedListedBinding,
 };
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentId};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -151,6 +151,18 @@ pub(super) async fn resolve_binding(
     Ok((binding, account_pin))
 }
 
+/// Discovery and explicit selection use the same configured providers, default first.
+pub(super) fn configured_bindings(
+    bindings: &AgentListedBindings,
+) -> impl Iterator<Item = &SupportedListedBinding> {
+    std::iter::once(&bindings.default)
+        .chain(&bindings.overrides)
+        .filter_map(|binding| match binding {
+            AgentListedProviderBinding::Supported(row) => Some(row),
+            AgentListedProviderBinding::Unsupported(_) => None,
+        })
+}
+
 /// Check the actual target before exposing any of the saved configuration.
 pub(super) fn select_binding(
     definition: Option<&StoredDefinition>,
@@ -168,15 +180,7 @@ pub(super) fn select_binding(
             ));
         };
         let binding = bindings.and_then(|bindings| {
-            std::iter::once(&bindings.default)
-                .chain(&bindings.overrides)
-                .find_map(|binding| match binding {
-                    AgentListedProviderBinding::Supported(row) if row.provider_name == provider => {
-                        Some(row)
-                    }
-                    AgentListedProviderBinding::Supported(_)
-                    | AgentListedProviderBinding::Unsupported(_) => None,
-                })
+            configured_bindings(bindings).find(|row| row.provider_name == provider)
         });
         (provider, binding)
     } else {

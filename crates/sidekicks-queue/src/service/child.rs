@@ -1,5 +1,7 @@
 //! Messages to one helper, identified by its handle within the session.
 
+use std::sync::Arc;
+
 use sidekicks_agent::definition::run_start_resolution::{
     AgentResolutionError, AgentResolutionTarget, resolve_agent,
 };
@@ -29,6 +31,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_provider::driver::callback_tool::{BridgeScope, BridgeTarget};
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
 use sidekicks_session::agent_tree::controls::ChildRunControlError;
@@ -69,7 +72,18 @@ pub enum AgentRunSender {
     Device(DeviceId),
     /// An agent invoking a peer. Dropping the registration before the handle is ready
     /// prevents the run from starting without an owner.
-    Bridge(BridgeTask, oneshot::Receiver<()>, AppendCancellation),
+    Bridge {
+        /// The instructions and per-task choices.
+        task: BridgeTask,
+        /// The approved saved destination, absent on an existing conversation.
+        destination: Option<Arc<BridgeTarget>>,
+        /// The tools available to this caller, if restricted.
+        scope: Option<Arc<BridgeScope>>,
+        /// Confirmation that the caller now owns the handle.
+        registered: oneshot::Receiver<()>,
+        /// The original calling turn and its permissions.
+        cancel: AppendCancellation,
+    },
 }
 
 // A new turn in an existing child conversation keeps its parent, including a workflow parent.
@@ -345,9 +359,26 @@ impl RunQueue {
         agent_id: AgentId,
         run_id: RunId,
         content: MessageContent,
+        scope: Option<Arc<BridgeScope>>,
         cancel: AppendCancellation,
     ) -> Result<QueueItemId, QueueError> {
         let hold = self.session_lock.hold_checked(session_id).await?;
+        let cancel = if let Some(scope) = scope {
+            let agent = self
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    let row =
+                        RunAgentReader::new(reader).read_agent_binding(&session_id, &run_id)?;
+                    if row.agent_id != agent_id {
+                        return Err(QueueError::Canceled);
+                    }
+                    Ok(compose_agent_entry(row, ObservedBinding::default()))
+                })
+                .await?;
+            scope.guard(&self.providers, &agent, cancel)?
+        } else {
+            cancel
+        };
         let key = sidekicks_session::interventions::mint_client_key();
         let item = child_message(
             session_id,
@@ -412,28 +443,39 @@ impl RunQueue {
             return Ok(saved);
         }
         self.refuse_unchangeable(session_id).await?;
-        let (device_id, mut task, registered, cancel) = match sender {
-            AgentRunSender::Device(id) => (Some(id), None, None, None),
-            AgentRunSender::Bridge(task, registered, cancel) => {
-                (None, Some(task), Some(registered), Some(cancel))
-            }
-        };
         let preparation = self.resolve_dispatch(
             session_id,
             requested_parent,
             target,
             definition,
-            task.as_ref().zip(cancel.as_ref()),
+            &sender,
             followup.as_ref().map(|followup| followup.previous),
         );
         // Account, model and tool discovery can each suspend inside the resolver.
         // Stop polling it on caller loss, but always settle an admitted queue write.
-        let prepared = match &cancel {
-            Some(guard) => guard
+        let prepared = match &sender {
+            AgentRunSender::Bridge { cancel, .. } => cancel
                 .prepare(preparation)
                 .await
                 .ok_or(QueueError::Canceled)?,
-            None => preparation.await,
+            AgentRunSender::Device(_) => preparation.await,
+        };
+        let (device_id, mut task, registered, cancel, destination, scope) = match sender {
+            AgentRunSender::Device(id) => (Some(id), None, None, None, None, None),
+            AgentRunSender::Bridge {
+                task,
+                destination,
+                scope,
+                registered,
+                cancel,
+            } => (
+                None,
+                Some(task),
+                Some(registered),
+                Some(cancel),
+                destination,
+                scope,
+            ),
         };
         let hold = self.session_lock.hold_checked(session_id).await?;
         if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
@@ -486,6 +528,31 @@ impl RunQueue {
             }
         };
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        if let Some(destination) = destination
+            && let Some(opening) = destination.picked_on
+        {
+            // The session lock spans this read and the child receipt. Concurrent
+            // calls cannot both spend the same choice before either commits.
+            let available = self
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>(QueueItemReader::new(reader).available_agent_pick(
+                        session_id,
+                        parent,
+                        &destination.agent,
+                    )?)
+                })
+                .await?;
+            if available != Some(opening) {
+                return Err(QueueError::Canceled);
+            }
+        }
+        let cancel = match (scope, cancel) {
+            (Some(scope), Some(cancel)) => {
+                Some(scope.guard(&self.providers, &dispatch.agent, cancel)?)
+            }
+            (_, cancel) => cancel,
+        };
         let parent_run_id = Some(parent);
         let reached_by = Some(ChildRunProvenance::BridgeRun);
         let effective_run_config = match config {
@@ -619,7 +686,7 @@ impl RunQueue {
         requested_parent: Option<RunId>,
         target: Option<AgentId>,
         definition: Option<(AgentDefinitionId, Option<AgentBindingOverrides>)>,
-        bridge: Option<(&BridgeTask, &AppendCancellation)>,
+        sender: &AgentRunSender,
         previous: Option<RunId>,
     ) -> Result<(RunId, Dispatch), QueueError> {
         let (parent, ancestry, agent) = self
@@ -670,7 +737,21 @@ impl RunQueue {
                 Ok((parent, ancestry, agent))
             })
             .await?;
-        let (task, cancel) = bridge.unzip();
+        let (task, destination, cancel, narrow) = match sender {
+            AgentRunSender::Bridge {
+                task,
+                destination,
+                cancel,
+                scope,
+                ..
+            } => (
+                Some(task),
+                destination.as_deref(),
+                Some(cancel),
+                scope.as_deref().filter(|_| target.is_none()),
+            ),
+            AgentRunSender::Device(_) => (None, None, None, None),
+        };
         QueueError::check_admission(cancel)?;
         let agent = if let Some(agent) = agent {
             agent
@@ -681,7 +762,15 @@ impl RunQueue {
                 &self.pool,
                 &self.providers,
                 if task.is_some() {
-                    AgentResolutionTarget::Bridge(session_id, definition)
+                    let selected = &destination.ok_or(QueueError::Canceled)?.agent;
+                    if definition != selected.definition_id {
+                        return Err(QueueError::Canceled);
+                    }
+                    AgentResolutionTarget::Bridge(
+                        session_id,
+                        definition,
+                        selected.updated_at.clone(),
+                    )
                 } else {
                     AgentResolutionTarget::Run(session_id, Some(definition))
                 },
@@ -691,6 +780,11 @@ impl RunQueue {
             .map_err(AgentResolutionError::into_refusal)?
             .agent;
             QueueError::check_admission(cancel)?;
+            if destination
+                .is_some_and(|selected| selected.agent.provider != agent.binding.provider_name)
+            {
+                return Err(QueueError::Canceled);
+            }
             agent.ancestry = ancestry;
             agent
         };
@@ -699,7 +793,7 @@ impl RunQueue {
             .await?;
         let dispatch = self
             .admission
-            .prepare_dispatch(session_id, agent, None, task, cancel)
+            .prepare_dispatch(session_id, agent, None, task, cancel, narrow)
             .await?;
         Ok((parent, dispatch))
     }

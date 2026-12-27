@@ -6,16 +6,22 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
-use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentNativeAccess, ToolName};
+use sidekicks_contracts::agent::definition::{
+    AgentDefinitionId, AgentDefinitionOrigin, AgentNativeAccess, AgentNativeRole, ToolName,
+};
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_DESCRIPTION_MAX_LEN;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
+use sidekicks_contracts::run::queue::{MessageContent, QueueItemId, QueuedAgentPick};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_std::text_cut::cut_to_code_points;
 
 use super::attachments::{AttachmentResolver, compose_message_text, resolve_message_attachments};
 use super::contract::error::DriverError;
@@ -54,8 +60,6 @@ pub const BRIDGE_TOOLS: [&str; 6] = [
 pub struct BridgeListing {
     /// Only an unrestricted agent can take new tools from a page it opens.
     pub allows_page_tools: bool,
-    /// Names of the verbs admitted for this conversation.
-    pub offered: Vec<&'static str>,
     /// Session tools this connection can list and call.
     pub callbacks: Vec<String>,
     /// One run's own targets and argument schema, absent outside a workflow.
@@ -73,7 +77,7 @@ impl BridgeListing {
         use crate::callback_tools::host::CallbackToolAdmission;
         match admission {
             CallbackToolAdmission::Admitted { tools } => {
-                Self::for_spawn(tools, |_| true, true, agents)
+                Self::for_spawn(tools, |_| true, true, || agents)
             }
             CallbackToolAdmission::Withheld { .. } => Self::default(),
         }
@@ -84,17 +88,13 @@ impl BridgeListing {
         tools: &[SessionCallbackTool],
         allows: impl Fn(&str) -> bool,
         allows_page_tools: bool,
-        agents: Option<Arc<str>>,
+        agents: impl FnOnce() -> Option<Arc<str>>,
     ) -> Self {
         let allowed = |tool: &&SessionCallbackTool| allows(&tool.name);
         let callbacks: Vec<_> = tools
             .iter()
             .filter(allowed)
             .map(|tool| tool.name.clone())
-            .collect();
-        let offered = BRIDGE_TOOLS
-            .into_iter()
-            .filter(|name| callbacks.iter().any(|tool| tool.as_str() == *name))
             .collect();
         let workflow = tools
             .iter()
@@ -103,10 +103,13 @@ impl BridgeListing {
             .cloned();
         Self {
             allows_page_tools: !callbacks.is_empty() && allows_page_tools,
-            offered,
+            agents: callbacks
+                .iter()
+                .any(|name| name == AGENT_RUN)
+                .then(agents)
+                .flatten(),
             callbacks,
             workflow,
-            agents,
         }
     }
 }
@@ -211,10 +214,60 @@ pub struct PackAgent {
     pub description: String,
     /// The definition to resolve at invocation.
     pub definition_id: AgentDefinitionId,
+    /// The definition revision offered for this invocation.
+    pub updated_at: WireInstant,
+    /// The source of this definition.
+    pub origin: AgentDefinitionOrigin,
+    /// The project that owns it, absent for a global definition.
+    pub project_id: Option<ProjectId>,
     /// The provider that runs this agent.
     pub provider: ProviderId,
     /// The provider's name as it appears in the model's instructions.
     pub provider_display_name: String,
+}
+
+impl PackAgent {
+    /// Match the exact binding the person picked, including the then-current spelling.
+    pub fn matches_pick(&self, pick: &QueuedAgentPick) -> bool {
+        self.definition_id == pick.definition_id
+            && self.updated_at == pick.updated_at
+            && self.provider == pick.form.target_provider
+            && self.name == pick.form.identifier.as_str()
+    }
+
+    /// The public fields of the eligible pack, in qualified-name order. The list is
+    /// metadata for the tool's agent argument, never a prompt or a delegation grant.
+    pub fn listing(agents: &[Self]) -> Arc<str> {
+        const MORE: &str = "\nMore subagents are available.";
+        const ROLE_PREVIEW: usize = 256;
+        if agents.is_empty() {
+            return "No saved subagents on other providers are available.".into();
+        }
+        let mut listing = String::from(
+            "Saved subagents on other providers. Use the reference as the agent argument.",
+        );
+        let mut remaining = PROVIDER_TOOL_DESCRIPTION_MAX_LEN - listing.len() - MORE.len();
+        for agent in agents {
+            // Quoting keeps a multi-line role from adding entries or changing references.
+            let description = agent.description.lines().next().unwrap_or_default();
+            let short = cut_to_code_points(description, ROLE_PREVIEW);
+            let row = serde_json::json!({
+                "reference": agent.name,
+                "provider": agent.provider_display_name,
+                "name": agent.display_name,
+                "description": short,
+            })
+            .to_string();
+            let Some(left) = remaining.checked_sub(row.chars().count() + 1) else {
+                listing.push_str(MORE);
+                break;
+            };
+            remaining = left;
+            listing.push('\n');
+            listing.push_str(&row);
+        }
+        listing.into()
+    }
 }
 
 /// The admitted callback's name in this provider's native tool list.
@@ -223,9 +276,27 @@ pub type NativeCallbackSelector =
 
 /// How a provider reaches a helper after an interruption or the end of its turn.
 pub trait NativeHelpers {
+    /// Capture the provider fields that apply when this role leads its own
+    /// conversation. A portable file cannot enable a role on another driver.
+    fn native_role(
+        &self,
+        _name: String,
+        _description: &str,
+        _native: &NativeAgentOptions,
+        _revision: Option<&str>,
+    ) -> Result<Option<AgentNativeRole>, DriverError> {
+        Ok(None)
+    }
+
     /// A driver that reads its own file's selectors takes responsibility for interpreting
     /// those names. Application lists still require a catalog entry.
     fn native_callback_selector(&self) -> Option<NativeCallbackSelector> {
+        None
+    }
+
+    /// Keep a rule for this server. Without a rule, qualify a whole server
+    /// that the destination's own native role names explicitly.
+    fn native_server_rule(&self, _server: &str, _rule: Option<&str>) -> Option<String> {
         None
     }
 

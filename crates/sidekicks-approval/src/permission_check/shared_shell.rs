@@ -150,6 +150,7 @@ impl PermissionCheck {
         };
         let verdict = self
             .ask_by_daemon_card(DaemonCardAsk {
+                confirm_once: false,
                 prompt,
                 terminal: Some(TerminalDirection {
                     action: operation,

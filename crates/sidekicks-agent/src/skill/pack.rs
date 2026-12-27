@@ -15,8 +15,9 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::skill::{SkillListEntry, SkillListResponse};
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::native_helpers::PackAgent;
+use sidekicks_provider::driver::native_helpers::{HelperServer, PackAgent};
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::driver::session_pack::{
@@ -34,7 +35,7 @@ use super::{SkillLibrary, refresh};
 use crate::plugin::PluginRoot;
 use crate::session_pack::OWN_PLUGIN;
 use crate::wsl::{self, Descriptors, Work};
-use sidekicks_contracts::agent::definition::AgentDefinitionOrigin;
+use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentDefinitionOrigin};
 use sidekicks_ipc::registry::HandlerError;
 
 mod copies;
@@ -132,6 +133,50 @@ impl SessionPackSource for PackLibrary {
                 scope.project,
                 &scope.provider,
                 &skills,
+            )
+            .await
+            .map_err(DriverError::Internal)
+        })
+    }
+
+    fn published_role_name(
+        &self,
+        provider: &ProviderId,
+        definition_id: AgentDefinitionId,
+        revision: &WireInstant,
+    ) -> Option<String> {
+        let registry = self.library().ok()?.agents.get()?.upgrade()?;
+        let entry = registry.published(definition_id).ok()?;
+        if entry.updated_at != *revision {
+            return None;
+        }
+        entry
+            .call_forms
+            .as_map()
+            .get(provider)?
+            .iter()
+            .find(|form| &form.target_provider == provider)
+            .map(|form| form.identifier.as_str().to_owned())
+    }
+
+    fn role_servers(
+        &self,
+        session_id: SessionId,
+        provider: ProviderId,
+        definition_id: AgentDefinitionId,
+        revision: String,
+    ) -> BoxFuture<'_, Result<Vec<HelperServer>, DriverError>> {
+        Box::pin(async move {
+            let skills = self
+                .library()
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            crate::definition::pack::role_servers(
+                &self.reads,
+                &skills,
+                session_id,
+                provider,
+                definition_id,
+                &revision,
             )
             .await
             .map_err(DriverError::Internal)

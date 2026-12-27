@@ -24,11 +24,12 @@ use strum::IntoStaticStr;
 
 use crate::driver::callback_tool::{
     BrowserToolCall, CallbackToolInvocation, CallbackToolResult, CallbackToolSessionLink,
+    CallbackToolStanding,
 };
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
-use crate::run::posture::{PendingToolAccess, SharedShellAccess};
+use crate::run::posture::SharedShellAccess;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_host;
@@ -77,8 +78,8 @@ pub enum CallbackToolDecision {
     Acting {
         /// The approval that covered this exact call.
         basis: CallbackToolApprovalBasis,
-        /// Revoked when the calling run or its grant changes.
-        access: PendingToolAccess,
+        /// Original caller and selected destination, revoked if the run or grant changes.
+        standing: Box<CallbackToolStanding>,
     },
     /// An authorized command in a particular run's terminal.
     Shell(SharedShellAccess),
@@ -562,17 +563,8 @@ impl CallbackToolHost {
             CallbackToolDecision::Ordinary(CallbackToolApprovalOutcome::Allow { basis }) => {
                 (basis, None)
             }
-            CallbackToolDecision::Acting { basis, access } => {
-                let Some(standing) = invocation.standing.take() else {
-                    let record = activity_of(
-                        &invocation,
-                        CallbackToolActivityDisposition::DeniedByPolicy,
-                        Some(basis),
-                    );
-                    self.record_activity(provider, &record).await;
-                    return CallbackToolResult::expired();
-                };
-                invocation.standing = Some(standing.under(access));
+            CallbackToolDecision::Acting { basis, standing } => {
+                invocation.standing = Some(*standing);
                 (basis, None)
             }
             CallbackToolDecision::Shell(access) => {

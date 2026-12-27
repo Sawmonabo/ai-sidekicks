@@ -7,7 +7,7 @@ use std::path::Path;
 use sidekicks_contracts::agent::definition::binding::{AgentBindingOverrides, ProviderToken};
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionResolutionRefusedCode;
 use sidekicks_contracts::agent::definition::{
-    AgentDefinitionId, AgentId, AgentResolvedConfiguration, ToolName,
+    AgentDefinitionId, AgentId, AgentNativeRole, AgentResolvedConfiguration, ToolName,
 };
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -30,7 +30,7 @@ use sidekicks_provider::driver::session_control::{CreateSessionParams, SessionAc
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
 use sidekicks_workspace::wsl::native_place;
 
-use super::resolver::{resolve_binding, select_binding};
+use super::resolver::{configured_bindings, resolve_binding, select_binding};
 use super::store::{AgentDefinitionStore, AgentDefinitionStoreError};
 use super::tool_catalog::find_unlisted_tools;
 use crate::errors::AgentDefinitionRefusal;
@@ -125,14 +125,13 @@ impl AgentResolutionError {
 
 /// An independent run takes its resolved account for the run. A session keeps only an explicit
 /// account pin in its live binding so it can follow a later change to the current account.
-#[derive(Clone, Copy)]
 pub enum AgentResolutionTarget {
     /// The saved definition leading a new conversation.
     Lead(AgentDefinitionId),
     /// An independent helper or workflow step, including General.
     Run(SessionId, Option<AgentDefinitionId>),
-    /// The chosen bridge entry must still run on the provider named by its pack.
-    Bridge(SessionId, AgentDefinitionId),
+    /// A bridge choice names a configured binding at the selected revision.
+    Bridge(SessionId, AgentDefinitionId, WireInstant),
 }
 
 /// The name and description the lead reads when choosing a saved helper for a task.
@@ -147,7 +146,7 @@ pub async fn helper_description(
     Ok((saved.fields.name, saved.fields.description))
 }
 
-async fn read_available(
+pub(super) async fn read_available(
     pool: &DatabaseReadPool,
     definition_id: AgentDefinitionId,
     session_id: Option<SessionId>,
@@ -183,6 +182,39 @@ async fn read_available(
     Ok(stored)
 }
 
+// Provider files and plugin entries keep their original names. A portable
+// copy can acquire a suffix where its packed name belongs to another role.
+fn capture_native_role(
+    providers: &ProviderRegistry,
+    stored: &super::store::StoredDefinition,
+) -> Result<Option<AgentNativeRole>, AgentResolutionError> {
+    let Some(native) = &stored.fields.native else {
+        return Ok(None);
+    };
+    let provider = &native.access.provider_name;
+    let Ok(driver) = providers.lookup(provider) else {
+        return Ok(None);
+    };
+    let name = if stored.place.origin.native_to(provider) {
+        super::pack::native_name(&stored.place.origin, stored.fields.name.as_str())
+    } else {
+        let Some(name) = providers.session_packs.port().and_then(|library| {
+            library.published_role_name(provider, stored.definition_id, &stored.updated_at)
+        }) else {
+            return Ok(None);
+        };
+        name
+    };
+    driver
+        .native_role(
+            name,
+            &stored.fields.description,
+            native,
+            stored.source_revision.as_deref(),
+        )
+        .map_err(AgentResolutionError::Provider)
+}
+
 /// The snapshot and any location required by the saved definition.
 pub struct ResolvedAgent {
     /// The agent to record in the session.
@@ -204,20 +236,20 @@ pub async fn resolve_agent(
     let (definition, session_id) = match start {
         AgentResolutionTarget::Lead(id) => (Some(id), None),
         AgentResolutionTarget::Run(session, id) => (id, Some(session)),
-        AgentResolutionTarget::Bridge(session, id) => (Some(id), Some(session)),
+        AgentResolutionTarget::Bridge(session, id, _) => (Some(id), Some(session)),
     };
     let agent_id = AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id");
     let saved = match definition {
         Some(definition_id) => {
             let stored = read_available(pool, definition_id, session_id).await?;
-            if matches!(start, AgentResolutionTarget::Bridge(..)) {
-                let expected = binding
+            if let AgentResolutionTarget::Bridge(_, _, revision) = &start {
+                let selected = binding
                     .as_ref()
-                    .and_then(|request| request.provider_name.as_ref());
-                let current = stored.fields.bindings.default.provider_name();
-                if expected
-                    .zip(current)
-                    .is_none_or(|(expected, current)| expected.as_str() != current.as_str())
+                    .and_then(|request| request.provider_name.as_ref())
+                    .map(ProviderToken::as_str);
+                if revision != &stored.updated_at
+                    || !configured_bindings(&stored.fields.bindings)
+                        .any(|row| Some(row.provider_name.as_str()) == selected)
                 {
                     return Err(AgentResolutionError::TargetChanged);
                 }
@@ -251,6 +283,7 @@ pub async fn resolve_agent(
             stored.fields.name.clone(),
             Some(AgentResolvedConfiguration {
                 resolved_from_definition_id: stored.definition_id,
+                native_role: capture_native_role(providers, &stored)?,
                 native_access: stored.fields.native.map(|native| native.access),
                 resolved_binding: binding.clone(),
                 accent_hue: stored.fields.accent_hue,

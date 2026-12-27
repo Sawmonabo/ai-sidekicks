@@ -411,6 +411,7 @@ impl ClaudeDriver {
             &legs,
             ToolServerConversation::mint(),
             callback_tools.dispatcher(),
+            None,
         ) {
             Ok(servers) => servers,
             Err(error) => {
@@ -432,7 +433,6 @@ impl ClaudeDriver {
                 has_hand_off_plan: false,
                 confirm_model_for: None,
                 spawn: ClaudeSessionSpawn {
-                    agent_pack: &[],
                     legs: &legs,
                     session_rules: &[],
                     step_bound: None,

@@ -282,6 +282,7 @@ impl ClaudeDriver {
         };
         legs.agent_settings = Some(AgentSettings {
             native_access: None,
+            native_role: None,
             tool_allowlist: Some(tools),
             hooks: None,
             memory: None,
@@ -646,7 +647,6 @@ async fn run_hidden_turn(
             staged: None,
             hook,
             spawn: ClaudeSessionSpawn {
-                agent_pack: &[],
                 legs,
                 session_rules: &[],
                 step_bound: None,

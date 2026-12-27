@@ -258,6 +258,7 @@ impl ClaudeSessionEstablishment {
             &legs,
             tool_conversation,
             callback_tools.dispatcher(),
+            Some(&requested_spawn.agent_pack),
         ) {
             Ok(tool_servers) => tool_servers,
             Err(error) => {
@@ -290,13 +291,6 @@ impl ClaudeSessionEstablishment {
                 confirm_model_for: matches!(model_check, super::ClaudeModelCheck::Requested(_))
                     .then_some(agent_id),
                 spawn: ClaudeSessionSpawn {
-                    agent_pack: if crate::agent_list::bridge_listing(&legs).offered.len()
-                        == sidekicks_provider::driver::native_helpers::BRIDGE_TOOLS.len()
-                    {
-                        &requested_spawn.agent_pack
-                    } else {
-                        &[]
-                    },
                     legs: &legs,
                     session_rules: &session_rules,
                     step_bound: step_bound

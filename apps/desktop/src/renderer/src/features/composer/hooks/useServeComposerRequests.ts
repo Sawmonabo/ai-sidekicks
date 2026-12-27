@@ -128,12 +128,14 @@ function editComposition(
     const draftStore = new DraftStore({ maximumDraftCount: 1 });
     const heldDraft = new ComposerHeldDraft({ draftKey, draftStore });
     const { skills, outputSpeedForTurn, fileMentions } = edit.original;
+    const agents = edit.queueItemId === undefined ? undefined : edit.original.agents;
     const workspaceId = edit.queueItemId === undefined ? undefined : edit.original.workspaceId;
     const attachments = edit.attachments.map((file) => file.artifactId);
     const extras: SessionDraftExtras = {
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(workspaceId === undefined ? {} : { workspaceId }),
       ...(skills === undefined ? {} : { skills }),
+      ...(agents === undefined ? {} : { agents }),
       ...(fileMentions === undefined ? {} : { fileMentions }),
       ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
     };

@@ -5,14 +5,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::AgentDefinitionId;
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::driver::contract::error::DriverError;
-use crate::driver::native_helpers::PackAgent;
+use crate::driver::native_helpers::{HelperServer, PackAgent};
 use crate::driver::session_control::SubagentDefinition;
 
 /// A listed skill and the name the target provider uses in its own inventory.
@@ -104,6 +106,24 @@ pub trait SessionPackSource: Send + Sync {
         session_id: SessionId,
         provider: ProviderId,
     ) -> BoxFuture<'_, Result<Vec<PackAgent>, DriverError>>;
+
+    /// A portable definition's published name can have a collision suffix.
+    /// Read the exact revision without loading a helper roster.
+    fn published_role_name(
+        &self,
+        provider: &ProviderId,
+        definition_id: AgentDefinitionId,
+        revision: &WireInstant,
+    ) -> Option<String>;
+
+    /// Private declarations for one captured native role, verified again at launch.
+    fn role_servers(
+        &self,
+        session_id: SessionId,
+        provider: ProviderId,
+        definition_id: AgentDefinitionId,
+        revision: String,
+    ) -> BoxFuture<'_, Result<Vec<HelperServer>, DriverError>>;
 
     /// The provider's own definitions for a launch, idle change or crossing plan.
     fn native_agents(

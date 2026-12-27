@@ -22,7 +22,7 @@ CREATE TABLE agent_bridge_handles (
   number            INTEGER NOT NULL CHECK(number >= 1),
   -- The agent the handle reaches; that agent's newest run is the handle's run.
   bridged_agent_id  TEXT NOT NULL,
-  caller_agent_id   TEXT NOT NULL,  -- the agent whose agent_run minted it
+  caller_run_id     TEXT NOT NULL,  -- the run whose agent_run minted it
   opened_at         TEXT NOT NULL,
   reported_sequence INTEGER NOT NULL DEFAULT -1,
   closed_at         TEXT,           -- NULL while the handle is open

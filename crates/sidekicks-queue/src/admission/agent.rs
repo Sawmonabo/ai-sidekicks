@@ -21,6 +21,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_provider::driver::callback_tool::BridgeScope;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -139,6 +140,7 @@ impl QueueAdmission {
         admitted: Option<ProviderAccountId>,
         task: Option<&BridgeTask>,
         cancel: Option<&AppendCancellation>,
+        narrow: Option<&BridgeScope>,
     ) -> Result<Dispatch, QueueError> {
         QueueError::check_admission(cancel)?;
         if let Some(task) = task {
@@ -213,6 +215,9 @@ impl QueueAdmission {
         QueueError::check_admission(cancel)?;
         let session = &mut prepared.create_params;
         session.output_schema = task.and_then(|task| task.output_schema.clone());
+        if let Some(scope) = narrow {
+            scope.narrow(&self.deps.providers, &mut agent, session)?;
+        }
         prepare_agent_tools(
             &self.deps.pool,
             &self.deps.providers,
@@ -517,7 +522,7 @@ impl QueueAdmission {
                     ))
                 })
                 .await?;
-            self.prepare_dispatch(session_id, agent, Some(account), task.as_ref(), None)
+            self.prepare_dispatch(session_id, agent, Some(account), task.as_ref(), None, None)
                 .await?
         };
         let is_continue = read_run_through::<QueueError>(&self.deps.pool, run_id)

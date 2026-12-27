@@ -24,10 +24,9 @@ use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAtt
 use crate::artifacts::id::ArtifactId;
 use crate::cloud::CloudTaskLink;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
-use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
+use crate::free_form_string::FilesystemPath;
 use crate::internal::branded::branded_uuid_id;
 use crate::method::KeyedRequest;
-use crate::place::WslPlace;
 use crate::plan::PlanId;
 use crate::provider::driver::compaction::CompactionNotApplied;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -50,8 +49,11 @@ use crate::wire::{Never, literal};
 
 pub mod hand_back;
 pub mod moved;
+mod picks;
 pub mod refusals;
 pub mod summary;
+
+pub use picks::{QueuedAgentPick, QueuedSkillPick};
 
 branded_uuid_id! {
     /// Identifies one queued message.
@@ -199,26 +201,6 @@ pub fn read_message_words(text: &MessageText) -> Option<MessageContent> {
     MessageContent::new(text.as_str().to_owned()).ok()
 }
 
-/// One skill a send picked: its front-matter name and its folder, as `skill.list` gives them. A
-/// provider that takes a skill as its own input item receives the `SKILL.md` path its own skill
-/// list gives for that name in that folder.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct QueuedSkillPick {
-    /// The skill's front-matter name.
-    pub name: FreeFormText<FILE_PATH_MAX_LEN>,
-    /// The skill's folder.
-    pub folder_path: FilesystemPath,
-    /// The distribution that owns the selected folder. Shared files have no distribution.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "WslPlace")]
-    pub place: Option<WslPlace>,
-}
-
 /// A live session mentioned by the person, preserving its spelling through later name changes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -304,6 +286,9 @@ pub struct AgentQueueItemCreateRequest {
     /// Relative paths picked in the text, for display only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mentions: Vec<FilesystemPath>,
+    /// Explicit cross-provider choices from the person's composer for this submission only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<QueuedAgentPick>,
     /// Binds the run a send starts to its repository.
     #[serde(
         default,
@@ -850,6 +835,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<QueueItemNotDeliveredReason>(),
         Definition::read::<QueueItemHandBackReason>(),
         Definition::read::<SessionMention>(),
+        Definition::read::<QueuedAgentPick>(),
         Definition::read::<QueuedSkillPick>(),
         Definition::read::<FirstSendDestination>(),
         Definition::read::<LeadTurnRetry>(),

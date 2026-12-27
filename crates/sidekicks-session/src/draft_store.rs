@@ -386,8 +386,8 @@ pub fn returned_messages_statement(
     })
 }
 
-/// The person's messages as a single input, in prompt order, including every staged file and
-/// pick. A retry and an interrupt returning the same turn must recover the same input.
+/// Return the same words, files and skill picks on retry and interrupt. Cross-provider
+/// approval belongs to the original submission alone.
 pub fn draft_of_messages(messages: &[&QueueMessageBody]) -> SessionDraft {
     let text = messages
         .iter()
@@ -403,6 +403,8 @@ pub fn draft_of_messages(messages: &[&QueueMessageBody]) -> SessionDraft {
         .flat_map(|message| message.skill_picks.iter().flatten().cloned())
         .collect();
     let extras = SessionDraftExtras {
+        // A returned input must never transfer permission from the earlier turn.
+        agents: Vec::new(),
         file_mentions: messages
             .iter()
             .flat_map(|message| message.file_mentions.iter().cloned())

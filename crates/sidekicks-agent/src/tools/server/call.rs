@@ -181,7 +181,13 @@ impl AgentToolServer {
             }
         }
         let (browser, standing) = match tool {
-            Some(_) => (None, caller.standing),
+            Some(_) => {
+                let mut standing = caller.standing;
+                if let Some(scope) = &mut standing.bridge_scope {
+                    Arc::make_mut(scope).restrict_callbacks(&route.entry.bridge.callbacks);
+                }
+                (None, standing)
+            }
             None => {
                 let (browser, standing) = context
                     .ct

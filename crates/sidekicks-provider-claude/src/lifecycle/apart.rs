@@ -244,7 +244,7 @@ impl ClaudeDriver {
             self.agents.find_map(sender)?
         };
         let (run_id, standing) = live
-            .mcp_tool_caller(&parts.run_start, tool_use_id, opening)
+            .mcp_tool_caller(&parts.run_start, tool_use_id, opening, &route.target)
             .await?;
         Some(AgentToolCaller {
             run_id,

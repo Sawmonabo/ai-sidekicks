@@ -5,7 +5,7 @@
 
 import { pickedFiles } from "#renderer/store/session/mentions.js";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
-import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
+import type { QueuedAgentPick, QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionDraft, SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
 /** Every queued pick keeps its original disk and folder across edits and restores. */
@@ -22,10 +22,7 @@ export function mergeDrafts(
   const text = mergeTexts(held.text, own.text);
   return {
     text,
-    extras: withFileMentions(mergeExtras(held.extras, own.extras, previous?.extras), text, [
-      ...(held.extras.fileMentions ?? []),
-      ...(own.extras.fileMentions ?? []),
-    ]),
+    extras: withPickedMentions(mergeExtras(held.extras, own.extras, previous?.extras), text),
   };
 }
 
@@ -48,17 +45,50 @@ export function orderedAttachments(
   return ordered;
 }
 
-/** Merge only the picked paths that still occur in these words. */
-export function withFileMentions(
+/** Keep explicit file and binding choices only while their complete spelling remains. */
+export function withPickedMentions(
   extras: SessionDraftExtras,
   text: string,
-  added: readonly string[] = [],
+  ...added: readonly (SessionDraftExtras | undefined)[]
 ): SessionDraftExtras {
-  if (!extras.fileMentions && added.length === 0) return extras;
-  const fileMentions = pickedFiles(text, [...(extras.fileMentions ?? []), ...added]);
-  if (sameList(fileMentions, extras.fileMentions ?? [])) return extras;
-  const { fileMentions: _removed, ...rest } = extras;
-  return fileMentions.length ? { ...rest, fileMentions } : rest;
+  const sources = [extras, ...added];
+  if (!sources.some((source) => source?.fileMentions || source?.agents)) return extras;
+  const paths = sources.flatMap((source) => source?.fileMentions ?? []);
+  const fileMentions = paths.length ? pickedFiles(text, paths) : [];
+  const selected = new Map<string, QueuedAgentPick>();
+  for (const source of sources) {
+    for (const pick of source?.agents ?? []) selected.set(pick.form.text, pick);
+  }
+  const agents = new Set<QueuedAgentPick>();
+  if (selected.size) {
+    for (const match of text.matchAll(/\S+/gu)) {
+      const pick = selected.get(match[0]);
+      if (pick) agents.add(pick);
+    }
+  }
+  if (
+    sameList(fileMentions, extras.fileMentions ?? []) &&
+    sameList([...agents].map(agentPickKey), (extras.agents ?? []).map(agentPickKey))
+  )
+    return extras;
+  const { fileMentions: _removed, agents: _dropped, ...rest } = extras;
+  return {
+    ...rest,
+    ...(fileMentions.length ? { fileMentions } : {}),
+    ...(agents.size ? { agents: [...agents] } : {}),
+  };
+}
+
+/** A consumed choice cannot grant another send even if the same words are still present. */
+export function unsentMentions(
+  text: string,
+  extras: SessionDraftExtras,
+  sent: SessionDraftExtras | undefined,
+): SessionDraftExtras {
+  if (!sent?.agents?.length) return withPickedMentions({}, text, extras);
+  const taken = new Set(sent.agents.map(agentPickKey));
+  const agents = (extras.agents ?? []).filter((pick) => !taken.has(agentPickKey(pick)));
+  return withPickedMentions({}, text, { ...extras, agents });
 }
 
 /** Whether two drafts carry the same words and the same extras. */
@@ -66,6 +96,10 @@ export function sameDraft(left: SessionDraft, right: SessionDraft): boolean {
   const [leftExtras, rightExtras] = [left.extras, right.extras];
   return (
     left.text === right.text &&
+    sameList(
+      (leftExtras.agents ?? []).map(agentPickKey),
+      (rightExtras.agents ?? []).map(agentPickKey),
+    ) &&
     sameList(leftExtras.fileMentions ?? [], rightExtras.fileMentions ?? []) &&
     sameList(leftExtras.attachments ?? [], rightExtras.attachments ?? []) &&
     sameList(
@@ -88,18 +122,35 @@ function mergeTexts(held: string, own: string): string {
   return `${held}\n\n${own}`;
 }
 
-/** Keep concurrent picks without resurrecting a removed or covered file. */
+/** An explicit removal in either window wins over the other's older copy. */
+function retainedPicks<T>(
+  held: readonly T[] | undefined,
+  own: readonly T[] | undefined,
+  previous: readonly T[] | undefined,
+  key: (item: T) => string,
+): T[] {
+  const before = new Set(previous?.map(key));
+  const theirs = new Map(held?.map((item) => [key(item), item] as const));
+  const ours = new Map(own?.map((item) => [key(item), item] as const));
+  return [...new Map([...theirs, ...ours])]
+    .filter(([id]) => !before.has(id) || (theirs.has(id) && ours.has(id)))
+    .map(([, item]) => item);
+}
+
+/** Keep concurrent picks without resurrecting a removed file or a submitted choice. */
 function mergeExtras(
   held: SessionDraftExtras,
   own: SessionDraftExtras,
   previous: SessionDraftExtras | undefined,
 ): SessionDraftExtras {
-  const before = new Set(previous?.attachments);
-  const theirs = new Set(held.attachments);
-  const ours = new Set(own.attachments);
-  const attachments = [...new Set([...theirs, ...ours])].filter(
-    (id) => !before.has(id) || (theirs.has(id) && ours.has(id)),
+  const attachments = retainedPicks(
+    held.attachments,
+    own.attachments,
+    previous?.attachments,
+    (id) => id,
   );
+  const agents = retainedPicks(held.agents, own.agents, previous?.agents, agentPickKey);
+  const fileMentions = [...(held.fileMentions ?? []), ...(own.fileMentions ?? [])];
   const skills = [...(held.skills ?? [])];
   for (const pick of own.skills ?? []) {
     if (!skills.some((kept) => skillPickKey(kept) === skillPickKey(pick))) {
@@ -110,10 +161,23 @@ function mergeExtras(
   const workspaceId = held.workspaceId ?? own.workspaceId;
   return {
     ...(attachments.length === 0 ? {} : { attachments }),
+    ...(agents.length === 0 ? {} : { agents }),
+    ...(fileMentions.length === 0 ? {} : { fileMentions }),
     ...(skills.length === 0 ? {} : { skills }),
     ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
     ...(workspaceId === undefined ? {} : { workspaceId }),
   };
+}
+
+function agentPickKey(pick: QueuedAgentPick): string {
+  return JSON.stringify([
+    pick.callerProvider,
+    pick.definitionId,
+    pick.updatedAt,
+    pick.form.targetProvider,
+    pick.form.identifier,
+    pick.form.text,
+  ]);
 }
 
 /** Whether two lists hold the same values in the same order. */

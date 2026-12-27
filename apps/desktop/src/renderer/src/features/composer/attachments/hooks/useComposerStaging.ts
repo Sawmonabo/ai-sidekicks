@@ -98,7 +98,7 @@ export function useComposerStaging(
       const before = left + (/\S$/u.test(left) ? " " : "") + fileMention(folder.path) + " ";
       const value = before + (right.startsWith(" ") ? right.slice(1) : right);
       draftStore.write(draftKey, value);
-      heldDraft.updateFileMentions(value, folder.path);
+      heldDraft.updateMentions(value, { fileMentions: [folder.path] });
       lineCaret.place(
         () =>
           line.isConnected && line.value === value

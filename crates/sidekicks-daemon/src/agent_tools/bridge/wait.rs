@@ -103,7 +103,7 @@ impl WaitDeadline {
     }
 }
 
-/// Includes handle lookup in the time a caller keeps its agent alive.
+/// Only a wait by the conversation that opened this handle keeps the agent alive.
 pub(super) struct WaitGuard(watch::Sender<usize>);
 
 impl Drop for WaitGuard {

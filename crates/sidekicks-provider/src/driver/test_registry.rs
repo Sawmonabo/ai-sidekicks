@@ -18,7 +18,7 @@ use futures::future::BoxFuture;
 use rusqlite::params;
 use secrecy::SecretString;
 use serde_json::{Map, Value};
-use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentId};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountId, ProviderAuthMode,
@@ -30,6 +30,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemNotDeliveredReason};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::caller_process::provider_services::ProviderServiceProcesses;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 use sidekicks_platforms::Spawner;
@@ -56,7 +57,7 @@ use crate::driver::attachments::{AttachmentReadError, AttachmentResolver, Provid
 use crate::driver::child_records::UnrecordedChildren;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::{MockProviderDriver, ProviderDriver};
-use crate::driver::native_helpers::PackAgent;
+use crate::driver::native_helpers::{HelperServer, PackAgent};
 use crate::driver::ports::DriverPorts;
 use crate::driver::ports::{
     ContinueGivenBackListener, MessageDispatch, MessageGivenBackListener, MessageReceipt,
@@ -308,6 +309,28 @@ impl SessionPackSource for TestPack {
         _provider: ProviderId,
     ) -> BoxFuture<'_, Result<Vec<PackAgent>, DriverError>> {
         std::future::ready(Ok(Vec::new())).boxed()
+    }
+
+    fn published_role_name(
+        &self,
+        _provider: &ProviderId,
+        _definition_id: AgentDefinitionId,
+        _revision: &WireInstant,
+    ) -> Option<String> {
+        None
+    }
+
+    fn role_servers(
+        &self,
+        _session_id: SessionId,
+        _provider: ProviderId,
+        _definition_id: AgentDefinitionId,
+        _revision: String,
+    ) -> BoxFuture<'_, Result<Vec<HelperServer>, DriverError>> {
+        std::future::ready(Err(DriverError::Internal(
+            "The test pack has no private agent files.".into(),
+        )))
+        .boxed()
     }
 
     fn native_agents(

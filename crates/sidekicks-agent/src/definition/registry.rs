@@ -154,7 +154,11 @@ impl DefinitionRegistry {
         Ok((rows, self.entries.borrow().clone()))
     }
 
-    fn published(&self, id: AgentDefinitionId) -> Result<AgentDefinitionListEntry, HandlerError> {
+    /// The current published copy, including its provider-specific call forms.
+    pub(crate) fn published(
+        &self,
+        id: AgentDefinitionId,
+    ) -> Result<AgentDefinitionListEntry, HandlerError> {
         self.entries
             .borrow()
             .iter()

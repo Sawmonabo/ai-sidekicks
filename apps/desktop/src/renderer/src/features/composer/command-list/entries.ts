@@ -1,4 +1,7 @@
-import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import type {
+  AgentDefinitionCallForm,
+  AgentDefinitionListEntry,
+} from "@ai-sidekicks/contracts/agent/definition";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
@@ -7,7 +10,7 @@ import type { SessionServerPrompt } from "@ai-sidekicks/contracts/session/contro
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 
 import { isAvailableInPlace, isDisabledInProject } from "#renderer/store/catalog-origin.js";
-import { definitionLoadError } from "#renderer/store/agents/definitions.js";
+import { definitionLoadError, listedBinding } from "#renderer/store/agents/definitions.js";
 import type { ProviderAccountState } from "#renderer/services/provider-accounts/reading.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { aliasesOf, consoleWord } from "./console/words.js";
@@ -34,7 +37,8 @@ export type CommandListEntry = Row &
     | {
         readonly source: "agent";
         readonly agent: AgentDefinitionListEntry;
-        readonly callForm: string;
+        readonly caller: ProviderId;
+        readonly form: AgentDefinitionCallForm;
       }
     | { readonly source: "prompt"; readonly prompt: SessionServerPrompt }
     | { readonly source: "argument"; readonly text: string; readonly path?: string }
@@ -212,12 +216,11 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
       .map((account) => [account.provider, account.accountId]),
   );
   const payer = input.payer === null ? defaults.get(providerName) : input.payer;
-  const accountError = (agent: AgentDefinitionListEntry) => {
+  const accountError = (agent: AgentDefinitionListEntry, target: ProviderId) => {
     if (input.accounts.kind !== "loaded")
       return input.accounts.kind === "not-loaded" ? "Reading accounts…" : "Couldn’t read accounts";
-    const binding = agent.bindings.default;
-    const target = binding.providerName;
-    if (target === undefined) return "Provider unavailable";
+    const binding = listedBinding(agent, target);
+    if (binding === undefined) return "Provider unavailable";
     if (target === providerName && input.payer === undefined)
       return "Checking the session account…";
     const inherits =
@@ -228,19 +231,8 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
       return "This Sidekick needs a different account";
     return undefined;
   };
-  const local = new Set(
-    input.definitions
-      .filter(
-        (entry) =>
-          entry.scope === "project" &&
-          entry.projectId === projectId &&
-          !entry.orphaned &&
-          !isDisabledInProject(entry, projectId) &&
-          definitionLoadError(entry) === undefined &&
-          isAvailableInPlace(entry, input.place),
-      )
-      .map((entry) => entry.callForms[providerName]?.text),
-  );
+  const local = new Set<string>();
+  const candidates: Extract<CommandListEntry, { source: "agent" }>[] = [];
   for (const agent of input.definitions) {
     if (
       agent.orphaned ||
@@ -249,18 +241,26 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
       (agent.scope === "project" && agent.projectId !== projectId)
     )
       continue;
-    const callForm = agent.callForms[providerName]?.text;
-    if (callForm === undefined || (agent.scope === "global" && local.has(callForm))) continue;
-    commands.push({
-      source: "agent",
-      group: "Sidekicks",
-      key: "agent:" + agent.definitionId,
-      name: agent.name,
-      description: agent.description,
-      agent,
-      callForm,
-      loadError: definitionLoadError(agent)?.reason ?? accountError(agent),
-    });
+    for (const form of agent.callForms[providerName] ?? []) {
+      const target = form.targetProvider;
+      const failure = definitionLoadError(agent, target);
+      if (agent.scope === "project" && failure === undefined) local.add(form.identifier);
+      candidates.push({
+        source: "agent",
+        group: "Sidekicks",
+        key: JSON.stringify(["agent", agent.definitionId, target]),
+        name: agent.name,
+        description: agent.description,
+        agent,
+        caller: providerName,
+        form,
+        loadError: failure?.reason ?? accountError(agent, target),
+      });
+    }
+  }
+  for (const candidate of candidates) {
+    if (candidate.agent.scope === "project" || !local.has(candidate.form.identifier))
+      commands.push(candidate);
   }
   for (const prompt of list?.serverPrompts ?? []) {
     commands.push({
@@ -298,7 +298,7 @@ export function filterCommandList(
         words.push(entry.callForm.slice(1));
         break;
       case "agent":
-        words.push(entry.callForm);
+        words.push(entry.form.text, entry.form.targetProvider + " " + entry.name);
         break;
       case "prompt":
         words.push(entry.prompt.serverName + ":" + entry.name);

@@ -121,16 +121,17 @@ CREATE INDEX idx_agent_tree_nodes_parent ON agent_tree_nodes(parent_child_handle
 
 -- The agent verbs' handles: one row per `h-<number>` an agent's `agent_run` answered, numbered from
 -- 1 within its session in the order minted, so a handle resolves after a tool-server or daemon
--- restart. Row-canonical daemon state, never rebuilt from the log. The agents a row names are kept
--- by value with no `REFERENCES agents`, since a rebuild of `agents` deletes its rows; the handle's
+-- restart. Row-canonical daemon state, never rebuilt from the log. The ids are kept by value so
+-- rebuilding the agent and run projections preserves the original caller. The handle's
 -- run is the bridged agent's newest run, read from the run link and the `agents` row, never copied
 -- here. A session's purge deletes its rows with the session's other rows.
 CREATE TABLE agent_bridge_handles (
   session_id        TEXT NOT NULL,
   number            INTEGER NOT NULL CHECK(number >= 1), -- minted as the session's highest + 1 in the insert
   bridged_agent_id  TEXT NOT NULL,                       -- the agent the handle reaches
-  caller_agent_id   TEXT NOT NULL,                       -- the agent whose agent_run minted it
+  caller_run_id     TEXT NOT NULL,                       -- the run whose agent_run minted it
   opened_at         TEXT NOT NULL,
+  reported_sequence INTEGER NOT NULL DEFAULT -1,          -- most recent steer reported to the caller
   closed_at         TEXT,                                -- NULL while the handle is open
   close_reason      TEXT CHECK(close_reason IN ('callerClosed', 'closeClockRanOut', 'callerExited',
                                                 'sessionEnded')),

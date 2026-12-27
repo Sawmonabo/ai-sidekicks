@@ -23,7 +23,7 @@ use crate::method::methods;
 use crate::provider::driver::commands::McpConnectionOrigin;
 use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::WorkspaceId;
-use crate::run::queue::QueuedSkillPick;
+use crate::run::queue::{QueuedAgentPick, QueuedSkillPick};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
@@ -44,6 +44,9 @@ pub struct SessionDraftExtras {
     /// Relative paths picked in the text, for display only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mentions: Vec<FilesystemPath>,
+    /// Saved bindings picked for this draft. Typed names alone grant nothing.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<QueuedAgentPick>,
     /// The files, in staging order, by artifact id. A returned message's files stay here as the
     /// artifacts they are and go out as the next send's `attachments`.
     #[serde(
@@ -84,6 +87,7 @@ impl SessionDraftExtras {
     pub fn is_empty(&self) -> bool {
         let Self {
             file_mentions,
+            agents,
             attachments,
             skills,
             output_speed_for_turn,
@@ -94,6 +98,7 @@ impl SessionDraftExtras {
             .is_none_or(|attachments| attachments.0.is_empty())
             && skills.as_ref().is_none_or(Vec::is_empty)
             && file_mentions.is_empty()
+            && agents.is_empty()
             && output_speed_for_turn.is_none()
             && workspace_id.is_none()
     }

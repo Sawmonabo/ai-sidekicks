@@ -14,7 +14,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
-use sidekicks_provider::driver::native_helpers::PackAgent;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::native_helpers::{BRIDGE_TOOLS, HelperServer, PackAgent};
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
 use sidekicks_provider::port::in_process_tool_servers::{
@@ -24,7 +25,7 @@ use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolSe
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
 use crate::DESCRIPTOR;
-use crate::hooks::registration::compose_claude_initialize_request;
+use crate::hooks::registration::{MainAgent, compose_claude_initialize_request};
 use crate::mcp::config::{
     ClaudeLaunchProbe, list_claude_session_config_homes, read_claude_session_tool_servers,
     record_unread_switches,
@@ -69,8 +70,6 @@ use crate::tools::ClaudeAgentTools;
 pub(crate) struct ClaudeSessionSpawn<'a> {
     /// The legs the process starts with.
     pub(crate) legs: &'a ClaudeSpawnBoundLegs,
-    /// The helpers this process can reach on another provider.
-    pub(crate) agent_pack: &'a [PackAgent],
     /// The session's own standing rules, sent right after its `initialize`.
     pub(crate) session_rules: &'a [ProviderAskRule],
     /// The session's step bound, `None` where it sets none.
@@ -162,6 +161,56 @@ pub(crate) struct ClaudeBroughtUp {
     pub(crate) settings_readback: ClaudeSettingsReadback,
     /// The rules and sandbox it holds from its launch.
     pub(crate) launch_held_rules: ClaudeLaunchHeldRules,
+}
+
+// Auxiliary launches never select a main agent. A real conversation may have
+// helpers turned off, so its private declarations cannot depend on that pack.
+async fn selected_main<'a>(
+    legs: &'a ClaudeSpawnBoundLegs,
+    sources: Option<&ClaudeSpawnSources>,
+    accepts_inline: bool,
+) -> Result<Option<MainAgent<'a>>, DriverError> {
+    let Some(settings) = legs.agent_settings.as_ref() else {
+        return Ok(None);
+    };
+    let (Some(access), Some((id, role))) = (
+        crate::tools::native_access(settings),
+        settings.native_role.as_ref(),
+    ) else {
+        return Ok(None);
+    };
+    let servers = if let Some(revision) = role.inline_revision.as_ref().filter(|_| accepts_inline) {
+        let sources = sources.ok_or_else(|| {
+            DriverError::Internal(
+                "The selected sidekick's tool servers could not be checked.".into(),
+            )
+        })?;
+        let library = sources
+            .ports
+            .session_packs
+            .require_port()
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        Some(
+            library
+                .role_servers(
+                    legs.session_id,
+                    DESCRIPTOR.provider_id(),
+                    *id,
+                    revision.clone(),
+                )
+                .await?,
+        )
+    } else {
+        role.servers
+            .as_ref()
+            .map(|names| names.iter().cloned().map(HelperServer::Named).collect())
+    };
+    Ok(Some(MainAgent {
+        role,
+        settings,
+        access,
+        servers,
+    }))
 }
 
 /// Brings one session process up on `executable`, the build resolved at this spawn, so a relaunch
@@ -293,7 +342,18 @@ pub(crate) async fn bring_up_claude_process(
     // binds the channel then, so a fork that fails leaves it on the predecessor's process.
     let binds_command_channel =
         !matches!(request.conversation, ClaudeConversationStart::Fork { .. });
+    let main = if request.turn_holds.is_some() {
+        selected_main(
+            legs,
+            spawn.config_sources,
+            persons_servers.is_some() && !has_managed_mcp_file,
+        )
+        .await?
+    } else {
+        None
+    };
     let (mut arguments, private_rules) = compose_claude_arguments(&ClaudeArgumentsRequest {
+        main_agent: main.as_ref().map(|selection| selection.role.name.as_str()),
         agent: legs.agent_settings.as_ref(),
         model: &legs.model,
         effort: legs.effort.as_ref(),
@@ -311,8 +371,6 @@ pub(crate) async fn bring_up_claude_process(
     });
     if tool_free_worker {
         settings.hooks = None;
-    } else {
-        crate::agent_list::restrict_lead(&mut arguments, legs);
     }
     if offers_tools {
         crate::session_pack::apply_pack(
@@ -377,7 +435,6 @@ pub(crate) async fn bring_up_claude_process(
     } else {
         compose_claude_initialize_request(
             legs,
-            spawn.agent_pack,
             persons_servers
                 .as_ref()
                 .filter(|_| offers_tools)
@@ -387,6 +444,7 @@ pub(crate) async fn bring_up_claude_process(
                     rejected: &read.disabled_mcpjson_server_names,
                     managed: has_managed_mcp_file,
                 }),
+            main,
             in_process_servers,
             legs.command_channel.is_some(),
             request.has_hand_off_plan,
@@ -610,12 +668,21 @@ pub(crate) fn open_claude_tool_servers(
     legs: &ClaudeSpawnBoundLegs,
     conversation: ToolServerConversation,
     dispatcher: &CallbackToolDispatcher,
+    agents: Option<&[PackAgent]>,
 ) -> Result<Option<Arc<dyn SpawnInProcessToolServers>>, ToolServerSecretError> {
     servers
         .map(|servers| {
+            let mut bridge = crate::agent_list::bridge_listing(legs, agents);
+            // Staged review and task cleanup use fresh routes without a caller's
+            // delegation scope. A real conversation may have an empty eligible pack.
+            if agents.is_none() {
+                bridge
+                    .callbacks
+                    .retain(|name| !BRIDGE_TOOLS.contains(&name.as_str()));
+            }
             servers.open(ToolServerSpawn {
                 session_id: legs.session_id,
-                bridge: crate::agent_list::bridge_listing(legs),
+                bridge,
                 conversation,
                 provider: DESCRIPTOR.provider_id(),
                 dispatcher: Arc::clone(dispatcher),

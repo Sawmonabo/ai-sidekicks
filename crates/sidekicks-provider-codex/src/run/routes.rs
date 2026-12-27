@@ -1,11 +1,7 @@
-//! The run routes of the Codex driver: which session each run's live turns are on, which run each
-//! live lead turn belongs to, the runtime binding, agent and step bound each run's deliveries are
-//! attributed with, the level a run alone was asked to run at, until the run ends, the
-//! conversation each helper's child run runs on, until the helper ends, the run each session's
-//! next turn Codex starts by itself is claimed for, until that turn starts or the claim is taken
-//! back, each goal's run whose claim was taken back, until it ended, and each session whose goal
-//! the driver is replacing, until the update of the goal a replace's set or put-back answered
-//! arrives, or the put-back fails.
+//! Codex run routes bind each turn to its session, agent, tool permissions,
+//! step limit and delivery. Helpers keep their own conversations and parent
+//! runs. The same routes track pending claims on provider-started turns and
+//! goal replacements until the corresponding update, failure or run end.
 
 use std::collections::HashMap;
 use std::pin::pin;
@@ -152,8 +148,10 @@ enum HookRegistration {
 /// The native turn that admitted a callback. A helper can resume under the same run id.
 #[derive(PartialEq, Eq)]
 pub(crate) struct CodexCallbackTurn {
-    /// The gate to consult for this turn.
+    /// The run supplying the callback grant.
     pub(crate) run_id: RunId,
+    /// The selected tools on that turn.
+    pub(crate) tools: Option<CodexToolAccess>,
     turn_id: String,
     helper: Option<McpBindingLifetime>,
 }
@@ -562,11 +560,13 @@ impl CodexRunRoutes {
         else {
             return None;
         };
-        if run.tools.is_some_and(|tools| !tools.permits(target)) {
+        let tools = run.tools;
+        if tools.as_ref().is_some_and(|grant| !grant.permits(target)) {
             return None;
         }
         Some(CodexCallbackTurn {
             run_id: run.run_id,
+            tools,
             turn_id: turn.to_owned(),
             helper,
         })

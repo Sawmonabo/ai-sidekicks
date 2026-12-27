@@ -126,19 +126,30 @@ impl AgentBridge {
         session_read_bound(&*self.damage, &session_id, None)
     }
 
-    async fn peer(&self, session_id: SessionId, handle: BridgeHandle) -> BridgeResult<Peer> {
+    // A handle stays with the conversation that opened it. Native helpers share an agent
+    // id with their parent, and a later turn can have a different run id.
+    async fn peer(
+        &self,
+        session_id: SessionId,
+        caller: RunId,
+        handle: BridgeHandle,
+    ) -> BridgeResult<Option<Peer>> {
         let bound = self.bound(session_id);
         self.reads
             .read(ReadLength::Short, move |reader| {
+                let agents = RunAgentReader::new(reader);
+                if !agents.same_conversation(&session_id, &caller, &handle.caller_run_id)? {
+                    return Ok::<_, CallbackToolPortError>(None);
+                }
                 let (run_id, state, _) =
                     latest_child_run(reader, session_id, handle.bridged_agent_id, bound)?
                         .ok_or("the handle has no run")?;
-                let agent = RunAgentReader::new(reader).read_agent_binding(&session_id, &run_id)?;
+                let agent = agents.read_agent_binding(&session_id, &run_id)?;
                 let parent = RunStateReader::new(reader)
                     .read_run_parentage(&run_id)?
                     .and_then(|run| run.parent_run_id)
                     .ok_or("a bridged run has no parent")?;
-                Ok::<_, CallbackToolPortError>(Peer {
+                Ok(Some(Peer {
                     session_id,
                     handle,
                     run_id,
@@ -151,7 +162,7 @@ impl AgentBridge {
                         agent.name.as_str().escape_debug(),
                         agent.binding.provider_name
                     ),
-                })
+                }))
             })
             .await
     }

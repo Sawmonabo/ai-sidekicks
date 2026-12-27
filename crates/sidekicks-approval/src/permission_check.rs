@@ -10,6 +10,7 @@
 //!   running, allowed at the levels that never ask, answered by the session rule over the tool the
 //!   daemon keeps where one is in force, and else its card is raised, offering that rule. A
 //!   provider's ask reads only the rules the providers keep, and a tool call only the daemon's.
+//!   A new cross-provider destination or override needs the person's own choice.
 //! - A workflow start is decided by the machine's workflow rules, under the asking run's posture.
 //! - A workflow step's file write, tool call, command or program is gated by the run's level as its
 //!   table has it, and where that asks, answered by the daemon's session rule over the words its
@@ -83,6 +84,7 @@ use crate::rules::{ApprovalRuleError, ApprovalRules};
 use crate::service::{ApprovalService, ApprovalServiceError, RaisedCard, RaisedCardKey};
 use crate::store::StoredApprovalRequest;
 
+mod callback;
 mod corrections;
 mod shared_shell;
 pub(crate) mod step_action;
@@ -216,6 +218,8 @@ struct DaemonCardAsk {
     holder: ApprovalHolder,
     category: ApprovalCategory,
     action: ProviderAskAction,
+    // A cross-provider choice or override needs a decision for this call alone.
+    confirm_once: bool,
     // The words the card shows.
     card_words: String,
     // The words a rule over the action names, which the card offers where the wire carries them
@@ -377,62 +381,6 @@ impl PermissionCheck {
         Ok(ProviderAskVerdict::CardRaised(card))
     }
 
-    /// Apply the acting run's own level. At levels that ask, a matching provider
-    /// decision covers this call. Otherwise the daemon looks up the rule or card.
-    pub(crate) async fn check_tool_call(
-        &self,
-        invocation: &CallbackToolInvocation,
-        access: &PendingToolAccess,
-        covered: Option<PermissionLevel>,
-        standing: &CallbackToolStanding,
-    ) -> Result<ToolCallVerdict, PermissionCheckError> {
-        let session_id = invocation.session_id;
-        let level = access.level();
-        let asks = match level {
-            PermissionLevel::Sandboxed | PermissionLevel::Yolo => false,
-            PermissionLevel::Readonly | PermissionLevel::Ask | PermissionLevel::Reviewed => {
-                covered != Some(level)
-            }
-        };
-        if !asks {
-            return Ok(ToolCallVerdict::Settled(
-                CallbackToolApprovalOutcome::Allow {
-                    basis: CallbackToolApprovalBasis::Policy,
-                },
-            ));
-        }
-        let tool_name = invocation.tool_name.as_str();
-        self.ask_by_daemon_card(DaemonCardAsk {
-            terminal: None,
-            prompt: None,
-            standing: Some(standing.clone()),
-            step_cancel: None,
-            session_id,
-            holder: ApprovalHolder::Run {
-                run_id: invocation.run_id,
-            },
-            category: ApprovalCategory::ToolExecution,
-            action: ProviderAskAction::Tool {
-                tool_name: tool_name.to_owned(),
-            },
-            card_words: tool_name.to_owned(),
-            rule_subject: Some(tool_name.to_owned()),
-            tool_server: None,
-            requested_by: None,
-            tool_call_id: Some(invocation.tool_call_id.clone()),
-            input_digest: digest_call_input(
-                tool_name,
-                match &standing.browser_target {
-                    Some(target) => {
-                        serde_json::json!([target.identity.to_string(), invocation.arguments])
-                    }
-                    None => Value::Object(invocation.arguments.clone()),
-                },
-            ),
-        })
-        .await
-    }
-
     /// Bind the tool to this session's run before a provider answer or card can stand.
     pub(crate) fn capture_tool_access(
         &self,
@@ -516,6 +464,7 @@ impl PermissionCheck {
             )),
             StepGate::Card => {
                 self.ask_by_daemon_card(DaemonCardAsk {
+                    confirm_once: false,
                     terminal: None,
                     prompt: None,
                     standing: None,
@@ -564,7 +513,8 @@ impl PermissionCheck {
             }
             None => None,
         };
-        let may_allow_stand = may_allow_stand_over(ask.category, ask.rule_subject.as_deref());
+        let may_allow_stand =
+            !ask.confirm_once && may_allow_stand_over(ask.category, ask.rule_subject.as_deref());
         let basis = CallbackToolApprovalBasis::RememberedRule;
         match rule.map(|rule| rule.sense) {
             Some(RememberedRuleSense::Block) => {
@@ -679,10 +629,10 @@ impl PermissionCheck {
             return Ok(None);
         }
         let approvals = &self.deps.approvals;
-        let browser = ask
-            .standing
-            .as_ref()
-            .is_some_and(|standing| standing.browser_target.is_some());
+        let bound_target = ask.confirm_once
+            || ask.standing.as_ref().is_some_and(|standing| {
+                standing.browser_target.is_some() || standing.bridge_target.is_some()
+            });
         let is_same_action = |card: &StoredApprovalRequest| {
             card.ask_id.is_none()
                 && card.resource_descriptor.terminal.is_none()
@@ -692,7 +642,7 @@ impl PermissionCheck {
         let is_same_call = |card: &StoredApprovalRequest| {
             is_same_action(card)
                 && card.input_digest == ask.input_digest
-                && (!browser || ask.input_digest.is_some())
+                && (!bound_target || ask.input_digest.is_some())
         };
         let pending = approvals
             .read_pending_call_requests(run_id, ask.tool_call_id.clone(), ask.input_digest.clone())
@@ -704,9 +654,9 @@ impl PermissionCheck {
                 approval_request_id,
             };
             if !is_same_call(&card) {
-                // A disconnected browser card cannot follow a replacement document.
+                // A disconnected card cannot follow a replacement target.
                 // Retire only an unclaimed wait for this exact provider call.
-                if browser
+                if bound_target
                     && ask.tool_call_id.is_some()
                     && card.tool_call_id == ask.tool_call_id
                     && let Ok(_wait) = approvals.arm_card(key, None)

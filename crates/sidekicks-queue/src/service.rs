@@ -84,6 +84,7 @@ use crate::session_lock::{QueueSessionLock, UnreleasedInterrupts};
 
 pub use crate::recorder::PlanVerdictWrite;
 
+mod agent_picks;
 pub mod answer_continue;
 mod cancel;
 mod child;
@@ -480,6 +481,7 @@ impl RunQueue {
         let (provider, provider_account_id, driver) =
             self.admission.admit_new_work(session_id).await?;
         let run_config = self.admission.lead_run_config(session_id).await?;
+        self.check_agent_picks(&request, &provider, source).await?;
         let skills = self
             .admission
             .resolve_skill_picks(
@@ -512,6 +514,7 @@ impl RunQueue {
                     bridge_task: None,
                     content: request.content,
                     file_mentions: request.file_mentions,
+                    agent_picks: request.agents,
                     attachments: request.attachments,
                     skills,
                     skill_picks: request.skills,

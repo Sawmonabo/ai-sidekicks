@@ -364,6 +364,11 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
         "icon": null,
         "accentHue": null,
         "bindings": { "default": claude, "overrides": [] },
+        "callForms": { "claude": [{
+            "targetProvider": "claude",
+            "identifier": "review-kit:reviewer",
+            "text": "@agent-review-kit:reviewer",
+        }] },
         "instructions": "Review the change.",
         "goal": null,
         "toolAllowlist": null,

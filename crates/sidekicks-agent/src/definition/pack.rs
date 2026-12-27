@@ -4,8 +4,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::path::Path;
 
-use sidekicks_contracts::agent::definition::binding::{AgentListedProviderBinding, INHERIT_MODEL};
-use sidekicks_contracts::agent::definition::{AgentDefinitionCallForm, AgentDefinitionId};
+use sidekicks_contracts::agent::definition::binding::INHERIT_MODEL;
+use sidekicks_contracts::agent::definition::{
+    AgentDefinitionCallForm, AgentDefinitionId, AgentDefinitionOrigin,
+};
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
@@ -22,9 +24,24 @@ use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::driver::session_pack::NativeAgentRead;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
+use super::resolver::configured_bindings;
 use super::store::{DefinitionOrigin, DefinitionPlace, StoredDefinition};
 use crate::session_pack::{OWN_PLUGIN, packed_name};
 use crate::skill::SkillLibrary;
+
+type CallForms = Record<ProviderId, Vec<AgentDefinitionCallForm>>;
+
+// Keep each complete definition only once, even when several bindings are callable.
+struct ActiveDefinitions {
+    sources: HashMap<AgentDefinitionId, StoredDefinition>,
+    names: BTreeMap<String, Target>,
+}
+
+struct Target {
+    definition_id: AgentDefinitionId,
+    provider: ProviderId,
+    origin: AgentDefinitionOrigin,
+}
 
 fn identifier(name: &str) -> String {
     let parts = name
@@ -87,8 +104,8 @@ impl<'a> Occupied<'a> {
 pub(super) fn call_forms(
     providers: &ProviderRegistry,
     rows: &[StoredDefinition],
-) -> HashMap<AgentDefinitionId, Record<ProviderId, AgentDefinitionCallForm>> {
-    let mut forms = HashMap::<_, BTreeMap<_, _>>::new();
+) -> HashMap<AgentDefinitionId, CallForms> {
+    let mut forms = HashMap::<_, BTreeMap<_, Vec<AgentDefinitionCallForm>>>::new();
     for (provider, _) in providers.drivers() {
         let prefix = &providers
             .descriptor(provider)
@@ -96,24 +113,29 @@ pub(super) fn call_forms(
             .agent_call_prefix;
         let mut ordered = rows
             .iter()
-            .filter_map(|row| {
-                let target = row.fields.bindings.default.provider_name()?;
-                providers.descriptor(target).ok()?;
-                let fixed = target == provider && row.place.origin.native_to(provider);
-                Some((row, target, fixed))
+            .flat_map(|row| {
+                configured_bindings(&row.fields.bindings)
+                    .enumerate()
+                    .filter_map(move |(index, binding)| {
+                        let target = &binding.provider_name;
+                        providers.descriptor(target).ok()?;
+                        let fixed = target == provider && row.place.origin.native_to(provider);
+                        Some((row, target, fixed, index))
+                    })
             })
             .collect::<Vec<_>>();
-        ordered.sort_unstable_by_key(|(row, _, fixed)| {
+        ordered.sort_unstable_by_key(|(row, _, fixed, index)| {
             (
                 !*fixed,
                 !row.place.shared(),
                 row.place.project_id.is_some(),
                 row.definition_id,
+                *index,
             )
         });
         let mut used = HashMap::<String, Occupied>::new();
         let mut globals = HashMap::new();
-        for (row, target, fixed) in ordered {
+        for (row, target, fixed, _) in ordered {
             let place = &row.place;
             let raw = row.fields.name.as_str();
             let mut name = if fixed {
@@ -150,13 +172,16 @@ pub(super) fn call_forms(
                 used.entry(name.clone()).or_default().claim(place);
             }
             let text = format!("{prefix}{name}");
-            forms.entry(row.definition_id).or_default().insert(
-                provider.clone(),
-                AgentDefinitionCallForm {
+            forms
+                .entry(row.definition_id)
+                .or_default()
+                .entry(provider.clone())
+                .or_default()
+                .push(AgentDefinitionCallForm {
+                    target_provider: target.clone(),
                     identifier: NonEmptyText::new(name).expect("agent names are nonempty"),
                     text: NonEmptyText::new(text).expect("agent names are nonempty"),
-                },
-            );
+                });
         }
     }
     forms
@@ -176,7 +201,7 @@ async fn active_definitions(
     provider: &ProviderId,
     library: &SkillLibrary,
     handoff: bool,
-) -> Result<BTreeMap<String, StoredDefinition>, Box<dyn Error + Send + Sync>> {
+) -> Result<ActiveDefinitions, Box<dyn Error + Send + Sync>> {
     let registry = library
         .agents
         .get()
@@ -198,7 +223,8 @@ async fn active_definitions(
     if handoff {
         for row in &definitions {
             if matches!(&row.place.origin, DefinitionOrigin::Provider(id) if id == provider)
-                && row.fields.bindings.default.provider_name() == Some(provider)
+                && configured_bindings(&row.fields.bindings)
+                    .any(|row| &row.provider_name == provider)
                 && row.source_path.extension().is_some_and(|ext| ext == "toml")
                 && row.load_failed_on(provider)
                 && !super::registry::scan::duplicate_name(row)
@@ -208,29 +234,42 @@ async fn active_definitions(
         }
     }
     let mut selected = BTreeMap::new();
-    let mut rows = definitions
+    let rows = definitions
         .into_iter()
         .map(|row| (row.definition_id, row))
         .collect::<HashMap<_, _>>();
     for entry in entries.iter() {
-        let Some(row) = rows.remove(&entry.definition_id) else {
+        let Some(row) = rows.get(&entry.definition_id) else {
             continue;
         };
-        let Some(form) = entry.call_forms.as_map().get(provider) else {
-            continue;
-        };
-        let Some(target) = row.fields.bindings.default.provider_name() else {
-            continue;
-        };
-        if entry.updated_at != row.updated_at || row.load_failed_on(target) {
+        if row.is_orphaned || entry.updated_at != row.updated_at {
             continue;
         }
-        let name = form.identifier.as_str();
-        if row.place.project_id.is_some() || !selected.contains_key(name) {
-            selected.insert(name.to_owned(), row);
+        let Some(forms) = entry.call_forms.as_map().get(provider) else {
+            continue;
+        };
+        for form in forms {
+            let target = &form.target_provider;
+            if row.load_failed_on(target) {
+                continue;
+            }
+            let name = form.identifier.as_str();
+            if row.place.project_id.is_some() || !selected.contains_key(name) {
+                selected.insert(
+                    name.to_owned(),
+                    Target {
+                        definition_id: row.definition_id,
+                        provider: target.clone(),
+                        origin: entry.origin,
+                    },
+                );
+            }
         }
     }
-    Ok(selected)
+    Ok(ActiveDefinitions {
+        sources: rows,
+        names: selected,
+    })
 }
 
 /// Lists the session's active agents on other providers in identifier order, with project names
@@ -243,10 +282,8 @@ pub(crate) async fn other_agents(
 ) -> Result<Vec<PackAgent>, Box<dyn Error + Send + Sync>> {
     let definitions = active_definitions(session_id, project, provider, library, false).await?;
     let mut agents = Vec::new();
-    for (name, definition) in definitions {
-        let Some(target) = definition.fields.bindings.default.provider_name() else {
-            continue;
-        };
+    for (name, entry) in definitions.names {
+        let target = &entry.provider;
         if target == provider {
             continue;
         }
@@ -254,16 +291,57 @@ pub(crate) async fn other_agents(
             // A stored binding may name a provider no longer installed on this computer.
             continue;
         };
+        let definition = &definitions.sources[&entry.definition_id];
         agents.push(PackAgent {
             name,
             display_name: definition.fields.name.as_str().to_owned(),
-            description: definition.fields.description,
+            description: definition.fields.description.clone(),
             definition_id: definition.definition_id,
-            provider: target.clone(),
+            origin: entry.origin,
+            project_id: definition.place.project_id,
+            updated_at: definition.updated_at.clone(),
+            provider: entry.provider,
             provider_display_name: descriptor.name.to_owned(),
         });
     }
     Ok(agents)
+}
+
+/// Reopen the private part of one explicitly chosen role. Names and newer
+/// revisions never stand in for the selected source.
+pub(crate) async fn role_servers(
+    pool: &DatabaseReadPool,
+    library: &SkillLibrary,
+    session: SessionId,
+    provider: ProviderId,
+    definition_id: AgentDefinitionId,
+    revision: &str,
+) -> Result<Vec<HelperServer>, Box<dyn Error + Send + Sync>> {
+    let row =
+        super::run_start_resolution::read_available(pool, definition_id, Some(session)).await?;
+    if !matches!(&row.place.origin, DefinitionOrigin::Provider(id) if *id == provider)
+        || row.source_revision.as_deref() != Some(revision)
+        || !row.fields.native.as_ref().is_some_and(|fields| {
+            fields.has_inline_servers && fields.access.provider_name == provider
+        })
+    {
+        return Err("The selected sidekick's tool servers changed.".into());
+    }
+    read_private_servers(library, &row).await
+}
+
+async fn read_private_servers(
+    library: &SkillLibrary,
+    definition: &StoredDefinition,
+) -> Result<Vec<HelperServer>, Box<dyn Error + Send + Sync>> {
+    let registry = library
+        .agents
+        .get()
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or("The agent registry stopped.")?;
+    let text = registry.selected_text(definition).await?;
+    super::file::claude::scoped_servers(&text)
+        .ok_or_else(|| "The selected sidekick's tool servers could not be read.".into())
 }
 
 /// Names and launch settings for native helpers. A project's definition wins over a global
@@ -285,7 +363,7 @@ pub(crate) async fn native_agents(
 ) -> Result<Vec<SubagentDefinition>, Box<dyn Error + Send + Sync>> {
     let provider = &payer.provider_name;
     let driver = library.providers().lookup(provider)?;
-    let definitions = active_definitions(
+    let mut definitions = active_definitions(
         session_id,
         project,
         provider,
@@ -303,14 +381,19 @@ pub(crate) async fn native_agents(
         return Ok(Vec::new());
     };
     let mut agents = Vec::new();
-    for (name, definition) in definitions {
-        let AgentListedProviderBinding::Supported(binding) = &definition.fields.bindings.default
+    for (name, entry) in definitions.names {
+        if entry.provider != *provider {
+            continue;
+        }
+        let definition = definitions
+            .sources
+            .remove(&entry.definition_id)
+            .ok_or("A sidekick has more than one binding for the same provider.")?;
+        let Some(binding) = configured_bindings(&definition.fields.bindings)
+            .find(|binding| binding.provider_name == *provider)
         else {
             continue;
         };
-        if binding.provider_name != *provider {
-            continue;
-        }
         // Native helpers share their parent's credentials. A provider's own unpinned
         // file inherits those credentials. An unpinned saved binding follows the mark.
         let inherits = definition.place.origin.native_to(provider);
@@ -338,16 +421,7 @@ pub(crate) async fn native_agents(
             {
                 continue;
             }
-            let registry = library
-                .agents
-                .get()
-                .and_then(std::sync::Weak::upgrade)
-                .ok_or("The agent registry stopped.")?;
-            let text = registry.selected_text(&definition).await?;
-            Some(
-                super::file::claude::scoped_servers(&text)
-                    .ok_or("The selected sidekick's tool servers could not be read.")?,
-            )
+            Some(read_private_servers(library, &definition).await?)
         } else {
             native
                 .as_ref()

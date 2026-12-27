@@ -596,6 +596,7 @@ impl ClaudeSessionControls {
                     &legs,
                     ToolServerConversation::mint(),
                     callback_tools.dispatcher(),
+                    None,
                 ),
                 ClaudeOneTurnReach::Plan | ClaudeOneTurnReach::LockedDown { .. } => Ok(None),
             };
@@ -642,7 +643,6 @@ impl ClaudeSessionControls {
                     staged,
                     hook: None,
                     spawn: ClaudeSessionSpawn {
-                        agent_pack: &[],
                         legs: &legs,
                         session_rules: &session_rules,
                         step_bound: None,

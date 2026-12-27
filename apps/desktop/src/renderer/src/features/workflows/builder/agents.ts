@@ -12,7 +12,7 @@ import type {
   WorkflowParamSpec,
 } from "@ai-sidekicks/contracts/workflow/kind";
 import { kindOf } from "../canvas/kinds.js";
-import { definitionLoadError } from "#renderer/store/agents/definitions.js";
+import { definitionLoadError, listedBinding } from "#renderer/store/agents/definitions.js";
 import type { WorkflowIssue } from "./document.js";
 
 /** Resolve the selected provider against this agent alone, including a team member's own setup. */
@@ -39,11 +39,9 @@ export function agentChoice(
   const loadError =
     selected === undefined ? undefined : definitionLoadError(selected, providerName);
   const saved =
-    providerName === undefined || loadError !== undefined
+    selected === undefined || providerName === undefined || loadError !== undefined
       ? undefined
-      : defaults?.providerName === providerName
-        ? defaults
-        : selected?.bindings.overrides.find((row) => row.providerName === providerName);
+      : listedBinding(selected, providerName);
   const issue =
     loadError?.reason ??
     (selected === undefined && !general

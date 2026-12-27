@@ -39,7 +39,7 @@ use crate::run::stored_leg::read_agent_runtime_binding;
 
 mod opening;
 
-pub use opening::{read_composer_start, record_opening};
+pub use opening::{LeadOpening, read_composer_start, record_opening};
 
 /// The agent of the run whose `agent.run.queued` row is aliased `queued`, as SQL: the agent the row
 /// names, the one minted from a saved definition with it, else the session's lead.
@@ -77,38 +77,6 @@ static SELECT_RUN_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT json_extract(payload, '$.admittedProviderAccountId')
    FROM session_events
   WHERE session_id = @session_id AND type = '{run_queued}' AND run_id = @run_id"
-    )
-});
-
-// Only a running lead with a queue opening reaches saved-goal installation. A daemon command
-// such as a local goal read may run before that first send. A fork already has a conversation,
-// and a goal the person changed or cleared takes precedence over the original definition.
-static NEEDS_INITIAL_GOAL_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT NOT EXISTS (
-             SELECT 1 FROM session_events AS started
-               JOIN runs ON runs.run_id = started.run_id
-              WHERE started.session_id = @session_id AND started.type = '{running}'
-                AND runs.parent_run_id IS NULL
-                AND EXISTS (
-                    SELECT 1 FROM queue_items AS opening
-                     WHERE opening.session_id = started.session_id
-                       AND opening.target_run_id = started.run_id
-                       AND opening.child_handle IS NULL
-                )
-         ) AND NOT EXISTS (
-             SELECT 1 FROM session_events
-              WHERE session_id = @session_id AND type IN ('{updated}', '{cleared}')
-                AND json_extract(payload, '$.agentId') = @agent_id
-         ) AND NOT EXISTS (
-             SELECT 1 FROM session_events
-              WHERE session_id = @session_id AND type = '{created}'
-                AND json_extract(payload, '$.parent') IS NOT NULL
-         )",
-        running = SessionEventType::AgentRunRunning.as_str(),
-        updated = SessionEventType::SessionGoalUpdated.as_str(),
-        cleared = SessionEventType::SessionGoalCleared.as_str(),
-        created = SessionEventType::SessionCreated.as_str(),
     )
 });
 
@@ -512,7 +480,7 @@ pub(crate) fn is_agent_named(
 }
 
 /// Statements for the run's agent, its row and admitted account, the session's
-/// lead, model origin, draft destination and whether its first turn should set the saved goal.
+/// lead, model origin, draft destination and the lead's first prompt and saved goal.
 pub const RUN_AGENT_STATEMENT_CAPACITY: usize = 7;
 
 /// Why the agent of a run, or a session's lead, could not be read.
@@ -699,29 +667,6 @@ impl<'connection> RunAgentReader<'connection> {
                 agent_id,
             })?;
         Ok((agent, helper))
-    }
-
-    /// A saved lead's goal for the first actual turn. A start refused before running still
-    /// leaves it for the next attempt. Fails if the session's history cannot be read.
-    pub fn read_initial_goal(&self, lead: &AgentRow) -> rusqlite::Result<Option<String>> {
-        let Some(goal) = lead
-            .resolved_configuration
-            .as_ref()
-            .and_then(|saved| saved.goal.as_ref())
-        else {
-            return Ok(None);
-        };
-        let needed: bool = self
-            .reader
-            .prepare_cached(&NEEDS_INITIAL_GOAL_SQL)?
-            .query_row(
-                named_params! {
-                    "@session_id": lead.session_id.text().as_str(),
-                    "@agent_id": lead.agent_id.text().as_str(),
-                },
-                |row| row.get(0),
-            )?;
-        Ok(needed.then(|| goal.clone()))
     }
 
     /// The account the run was admitted against, as its `agent.run.queued` names it. Fails with

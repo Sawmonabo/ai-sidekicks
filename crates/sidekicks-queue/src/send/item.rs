@@ -15,6 +15,7 @@ pub(super) fn message_extras(body: &QueueMessageBody) -> Vec<&'static str> {
     [
         ("attachments", body.attachments.is_some()),
         ("skills", body.skills.is_some()),
+        ("agents", !body.agent_picks.is_empty()),
         ("answersQuestionId", body.answers_question_id.is_some()),
         ("outputSpeedForTurn", body.output_speed_for_turn.is_some()),
     ]

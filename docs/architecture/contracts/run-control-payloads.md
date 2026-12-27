@@ -13,15 +13,13 @@ type ChildHandle = string & { readonly __brand: "ChildHandle" };
 // `agent.queueItem.create` sends a message to the lead whether or not a turn is running.
 interface AgentQueueItemCreateRequest {
   sessionId: SessionId;
-  // addresses another session instead: the message arrives there as that session's own row
-  to?: SessionId;
+  to?: SessionId; // another session receives this as its own row
   // Each named session writes a `mentioned` link. An unknown id refuses with `session.notFound`.
   mentions?: { sessionId: SessionId; text: string }[];
-  // The picked paths name labels on the queue item and on `user.message.sent`. They give no
-  // file access. The provider sees the person's original words.
+  // Queue and `user.message.sent` labels only. No file access or changes to provider input.
   fileMentions?: string[];
-  // Binds the run a send starts to its repository; it never reorders what the person sees, which is
-  // the daemon's order (`agent.queueItem.reorder`).
+  agents?: QueuedAgentPick[]; // explicit cross-provider selections for this submission only
+  // Binds the run to a repository without changing the order set by `agent.queueItem.reorder`.
   workspaceId?: WorkspaceId;
   // A UUID scoped to the destination (`to` or `sessionId`). After a lost reply, repeating the
   // request with this key returns the saved item. The queue and `user.message.sent` echo the key.
@@ -163,8 +161,8 @@ type QueueItemSummary =
 // A queued message: its words and files, and the child whose queue holds it.
 type QueueMessageSummary = QueueItemByState<{
   content: string;
-  // A retry or edit keeps these choices with the message, even across a restart.
-  fileMentions?: string[];
+  fileMentions?: string[]; // retained across retries, edits and restarts
+  agents?: QueuedAgentPick[]; // only while queued for an edit
   skills?: QueuedSkillPick[];
   outputSpeedForTurn?: string;
   workspaceId?: WorkspaceId;
@@ -390,7 +388,10 @@ interface SessionRestoreRequest {
   // The same call sends the edited message once the undo has applied.
   resend?: SessionRestoreResend;
 }
-type SessionRestoreResend = { content: string } & Omit<SessionDraftExtras, "workspaceId">;
+type SessionRestoreResend = { content: string } & Omit<
+  SessionDraftExtras,
+  "workspaceId" | "agents"
+>;
 type SessionRestoreOutcome =
   | {
       outcome: "restoreFinished";

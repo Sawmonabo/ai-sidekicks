@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
@@ -21,7 +22,19 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use tokio_util::sync::CancellationToken;
 
+use crate::driver::native_helpers::PackAgent;
 use crate::run::posture::PendingToolAccess;
+
+mod delegation;
+pub use delegation::BridgeScope;
+
+/// One saved cross-provider destination, fixed before the permission wait.
+pub struct BridgeTarget {
+    /// The exact definition and provider binding to recheck at admission.
+    pub agent: PackAgent,
+    /// The opening that grants this one start, absent when the person decides on a card.
+    pub picked_on: Option<QueueItemId>,
+}
 
 /// Who handles explicit caller withdrawal after an approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +54,10 @@ pub struct CallbackToolStanding {
     pub provider_level: Option<PermissionLevel>,
     /// The live document or registration covered by the browser approval.
     pub browser_target: Option<BrowserTarget>,
+    /// A new conversation's destination. Existing conversations use their own handles.
+    pub bridge_target: Option<Arc<BridgeTarget>>,
+    /// Only a caller with restricted tools narrows a peer's available effects.
+    pub bridge_scope: Option<Arc<BridgeScope>>,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     withdrawal: CancellationToken,
     request_lost: CancellationToken,
@@ -62,6 +79,8 @@ impl CallbackToolStanding {
         Self {
             provider_level,
             browser_target: None,
+            bridge_target: None,
+            bridge_scope: None,
             current: Arc::new(current),
             withdrawal: CancellationToken::new(),
             request_lost: CancellationToken::new(),

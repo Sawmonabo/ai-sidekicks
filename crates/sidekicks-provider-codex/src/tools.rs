@@ -18,10 +18,12 @@ use sidekicks_contracts::provider::driver::tools::{IdempotencyClass, ProviderToo
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::agent_run::{AgentSettings, is_task_control};
 use sidekicks_provider::driver::agent_tools::AgentToolTarget;
+use sidekicks_provider::driver::callback_tool::BridgeScope;
 use sidekicks_provider::driver::mcp_server::status::{
     McpListedTool, McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
     bound_mcp_server_status_emission,
 };
+use sidekicks_std::mutex_lock::lock;
 
 use crate::app_server_protocol::{
     COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, COMMAND_EXECUTION_ITEM_TYPE, FILE_CHANGE_ITEM_TYPE,
@@ -75,6 +77,30 @@ impl CodexToolAccess {
             AgentToolTarget::Page => false,
             AgentToolTarget::Server(binding) => !self.denies(binding.server_name().as_str()),
         }
+    }
+
+    /// Capture only this turn's own capabilities. A switched or replaced
+    /// declaration cannot authorize a server after an approval wait.
+    pub(crate) fn bridge_scope(&self, proxy: &Arc<crate::mcp::proxy::CodexProxy>) -> BridgeScope {
+        let bindings = lock(&proxy.bindings).values().cloned().collect::<Vec<_>>();
+        let servers = bindings
+            .into_iter()
+            .filter(|binding| {
+                self.permits(&AgentToolTarget::Server(binding.clone())) && proxy.admits(binding)
+            })
+            .collect();
+        let original = Arc::downgrade(proxy);
+        BridgeScope::new(
+            &crate::DESCRIPTOR,
+            |name| !self.denies(name),
+            self.0.iter().cloned(),
+            servers,
+            move |binding| {
+                original
+                    .upgrade()
+                    .is_some_and(|proxy| proxy.admits(binding))
+            },
+        )
     }
 
     /// Tells the model which built-ins are unavailable, including tools Codex still advertises.

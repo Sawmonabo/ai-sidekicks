@@ -22,7 +22,7 @@ use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::run::queue::hand_back::QueueItemHandBackReason;
 use sidekicks_contracts::run::queue::{
     MessageContent, MessageText, PlanMessage, PlanMessageKind, QueueItemId,
-    QueueItemNotDeliveredReason, QueueItemState, QueuedSkillPick,
+    QueueItemNotDeliveredReason, QueueItemState, QueuedAgentPick, QueuedSkillPick,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
@@ -330,6 +330,9 @@ pub struct QueueMessageBody {
     /// Relative paths picked for display in the message, never opened or attached.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_mentions: Vec<FilesystemPath>,
+    /// The person's explicit choices, limited to this message and its own caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_picks: Vec<QueuedAgentPick>,
     /// A native helper reached through the conversation that started it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followup: Option<Box<HelperFollowup>>,
@@ -370,6 +373,7 @@ impl QueueMessageBody {
         Self {
             content: content.into(),
             file_mentions: Vec::new(),
+            agent_picks: Vec::new(),
             followup: None,
             bridge_task: None,
             attachments: None,

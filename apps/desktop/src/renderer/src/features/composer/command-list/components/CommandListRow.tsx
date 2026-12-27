@@ -43,7 +43,16 @@ export function CommandListRow(props: {
       onClick={disabled ? undefined : props.onActivate}
     >
       {entry.source === "agent" ? (
-        <AgentIdentity definition={entry.agent} origin={catalogOrigin(entry.agent, sections)} />
+        <AgentIdentity
+          definition={entry.agent}
+          origin={[
+            ...(entry.agent.originProvider === entry.form.targetProvider
+              ? []
+              : [providerNameOf(sections, entry.form.targetProvider)]),
+            catalogOrigin(entry.agent, sections),
+            ...(entry.agent.origin === "plugin" ? [entry.agent.scope] : []),
+          ].join(" · ")}
+        />
       ) : (
         <>
           {entry.source === "argument" && entry.path !== undefined ? (

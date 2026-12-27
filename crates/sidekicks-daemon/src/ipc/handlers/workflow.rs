@@ -221,6 +221,7 @@ async fn open_fix_session(
                         to: None,
                         mentions: Vec::new(),
                         file_mentions: Vec::new(),
+                        agents: Vec::new(),
                         workspace_id: None,
                         client_idempotency_key: key,
                         content: fix.message,

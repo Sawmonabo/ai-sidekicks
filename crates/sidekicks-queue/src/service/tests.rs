@@ -751,6 +751,7 @@ impl Fixture {
                     to: None,
                     mentions: Vec::new(),
                     file_mentions: Vec::new(),
+                    agents: Vec::new(),
                     workspace_id: None,
                     client_idempotency_key: key.clone(),
                     content: MessageText::new("Look again".to_owned()).expect("a test message"),

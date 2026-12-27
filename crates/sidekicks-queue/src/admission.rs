@@ -50,7 +50,7 @@ use tracing::Instrument as _;
 
 use self::compactions::{CompactionsRun, QueuedCompactions};
 use self::gate::{LeadAdmission, Placed};
-use self::opening::DriverOpening;
+use self::opening::{DriverOpening, OpeningItem};
 use self::queued_run_end::opening_delivery;
 use self::refused_turn_cut::RefusedTurnCuts;
 use self::run_changes::SessionRunChanges;
@@ -460,7 +460,7 @@ impl QueueAdmission {
                 let hold = self.deps.session_lock.hold_session(session_id).await;
                 return self.yield_queued_run(&hold, run_id).await;
             }
-            let (binding, goal) = match self.settle_before_run(session_id, run_id).await {
+            let (binding, initial) = match self.settle_before_run(session_id, run_id).await {
                 Err(error @ QueueError::Switch(_))
                     if !DaemonStopRefusal::is_among_causes(&error) =>
                 {
@@ -476,7 +476,7 @@ impl QueueAdmission {
                     session_id,
                     run_id,
                     &binding.target,
-                    goal.is_some(),
+                    initial.goal.is_some(),
                     &mut spend,
                 )
                 .await;
@@ -560,6 +560,18 @@ impl QueueAdmission {
                         pending = self.pending_reservation(run_id);
                     }
                     Some(opening) => {
+                        if let Some((source, prompt)) = &initial.prompt
+                            && *source == provider
+                            && binding.hand_over.is_none()
+                            && opening.child_handle.is_none()
+                            && opening.person_message().is_some()
+                        {
+                            self.deps.delivery.keep_after_prompt(run_id, &candidates);
+                            break (
+                                Some(opening),
+                                DriverOpening::for_initial_prompt(prompt.clone()),
+                            );
+                        }
                         if binding.hand_over.is_some()
                             && matches!(opening.body, QueueItemBody::Review { .. })
                         {
@@ -610,6 +622,11 @@ impl QueueAdmission {
                 None
             };
             let hand_over = binding.hand_over.clone();
+            // The original item remains reserved through setup. Only its own
+            // turn can spend its attachments, choices and delivery receipt.
+            let dispatched = opening
+                .as_ref()
+                .filter(|_| !matches!(driver_opening.item, OpeningItem::InitialPrompt(_)));
             let mut receipt = None;
             let output_speed = driver_opening
                 .output_speed_for_turn
@@ -627,10 +644,10 @@ impl QueueAdmission {
                         execution_posture,
                         Some(Arc::new(binding)),
                     ),
-                    opening_words: opening.as_ref().and_then(|item| opening_words(&item.body)),
+                    opening_words: dispatched.and_then(|item| opening_words(&item.body)),
                     provider,
                     output_speed,
-                    running_companions: opening.as_ref().and_then(|item| {
+                    running_companions: dispatched.and_then(|item| {
                         opening_delivery(item, run_id, hand_over.is_some(), &mut receipt)
                     }),
                 })
@@ -688,18 +705,20 @@ impl QueueAdmission {
                 return Err(start_error.into());
             }
             drop(switch_hold);
-            // The running record prevents reconnect from applying the goal again.
-            if let Some(goal) = goal {
+            // A private first prompt leaves the goal for the queued opening.
+            if let Some(goal) = initial.goal
+                && (dispatched.is_some() || opening.is_none())
+            {
                 self.deps
                     .provider_sessions
                     .set_initial_goal(session_id, driver.as_ref(), goal)
                     .await;
             }
-            if let Some(opening) = opening {
+            if let Some(opening) = dispatched {
                 if let Some(receipt) = receipt {
-                    self.deps.recorder.raise_outcome(&opening, &receipt);
+                    self.deps.recorder.raise_outcome(opening, &receipt);
                 } else {
-                    self.record_admitted(&opening, run_id).await?;
+                    self.record_admitted(opening, run_id).await?;
                 }
             }
             self.deps.openings.remove(run_id);

@@ -417,7 +417,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           return;
         }
       }
-      const { workspaceId: _workspace, ...extras } = heldDraft.extrasFor(body);
+      const { workspaceId: _workspace, agents: _agents, ...extras } = heldDraft.extrasFor(body);
       if (!carriesNothing(body, extras)) {
         await edit.resend({ content: body, ...extras });
       }

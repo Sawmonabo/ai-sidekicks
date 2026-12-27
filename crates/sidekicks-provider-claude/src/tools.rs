@@ -19,6 +19,7 @@ use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
     bound_mcp_server_status_emission,
 };
+use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::mcp::tool_name::{TOOL_SERVER_TOOL_PREFIX, compose_tool_server_tool_name};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
@@ -185,6 +186,116 @@ impl<'a> ClaudeAgentTools<'a> {
         }) || self.selected_servers().any(|server| {
             is_claude_tool_server_rule(name, &compose_claude_tool_server_name(server))
         })
+    }
+}
+
+/// A helper can only narrow its conversation's selection. The native role
+/// uses qualified selectors, while the shared picker names each callback.
+pub(crate) struct BridgeTools<'a> {
+    conversation: Option<ClaudeAgentTools<'a>>,
+    helper: Option<&'a SubagentDefinition>,
+}
+
+impl<'a> BridgeTools<'a> {
+    /// Borrow the exact role admitted at launch, even after a library edit.
+    pub(crate) fn for_call(
+        legs: &'a ClaudeSpawnBoundLegs,
+        helper: Option<&'a SubagentDefinition>,
+    ) -> Self {
+        Self {
+            conversation: ClaudeAgentTools::of(legs),
+            helper,
+        }
+    }
+
+    /// Default access imposes no further restrictions on an approved destination.
+    pub(crate) fn restricted(&self) -> bool {
+        self.conversation.is_some()
+            || self.helper.is_some_and(|role| {
+                role.tools.is_some()
+                    || role.native.as_ref().is_some_and(|native| {
+                        native
+                            .access
+                            .disallowed_tools
+                            .as_ref()
+                            .is_some_and(|list| !list.is_empty())
+                    })
+            })
+    }
+
+    fn helper_allows(&self, shared: &str, wire: &str) -> bool {
+        self.helper.is_none_or(|role| match &role.native {
+            Some(native) => {
+                !excluded(&native.access, wire)
+                    && role
+                        .tools
+                        .as_ref()
+                        .is_none_or(|rules| rules.iter().any(|rule| selects(rule, wire)))
+            }
+            None => role
+                .tools
+                .as_ref()
+                .is_none_or(|tools| tools.iter().any(|tool| tool == shared)),
+        })
+    }
+
+    /// The daemon's own registration, distinct from a similarly named external tool.
+    pub(crate) fn allows_callback(&self, name: &str) -> bool {
+        let wire = compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, name);
+        self.helper_allows(name, &wire)
+            && self
+                .conversation
+                .as_ref()
+                .is_none_or(|tools| tools.allows(&wire))
+    }
+
+    fn exclusions(&self) -> impl Iterator<Item = &str> {
+        let caller = self
+            .conversation
+            .as_ref()
+            .and_then(|tools| native_access(tools.agent));
+        let role = self
+            .helper
+            .and_then(|role| role.native.as_ref())
+            .map(|native| &native.access);
+        caller
+            .into_iter()
+            .chain(role)
+            .flat_map(|access| access.disallowed_tools.iter().flatten())
+            .map(|rule| rule.as_str())
+    }
+
+    /// A scoped native exclusion cannot become an unrestricted effect on a
+    /// different provider, including through another tool with the same effect.
+    pub(crate) fn allows_builtin(&self, name: &str) -> bool {
+        let effect = |tool: &str| {
+            CLAUDE_BUILT_IN_TOOLS
+                .iter()
+                .find_map(|&(own, effect)| (own == tool).then_some(effect))
+        };
+        self.helper_allows(name, name)
+            && self
+                .conversation
+                .as_ref()
+                .is_none_or(|tools| tools.allows(name))
+            && !self.exclusions().any(|rule| {
+                effect(rule.split_once('(').map_or(rule, |(tool, _)| tool)) == effect(name)
+            })
+    }
+
+    /// The receiving picker names a whole server. One named tool or a
+    /// partially excluded group cannot authorize the rest of that server.
+    pub(crate) fn allows_server(&self, name: &str) -> bool {
+        let server = compose_claude_tool_server_name(name);
+        let all = compose_tool_server_tool_name(&server, "*");
+        self.helper_allows(name, &all)
+            && self
+                .conversation
+                .as_ref()
+                .is_none_or(|tools| tools.allows_server(name) && tools.allows(&all))
+            && !self
+                .exclusions()
+                .any(|rule| is_claude_tool_server_rule(rule, &server))
     }
 }
 

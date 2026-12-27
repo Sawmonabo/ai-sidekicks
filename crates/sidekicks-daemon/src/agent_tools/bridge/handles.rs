@@ -9,6 +9,7 @@ use std::sync::LazyLock;
 use rusqlite::types::Value;
 use rusqlite::{OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -28,13 +29,13 @@ pub(crate) const BRIDGE_HANDLES_STATEMENT_CAPACITY: usize = 5;
 // The session's next number is taken in the insert itself, so two mints never share one.
 const MINT_HANDLE_SQL: &str = "
   INSERT INTO agent_bridge_handles
-    (session_id, number, bridged_agent_id, caller_agent_id, opened_at)
-  SELECT @sessionId, COALESCE(MAX(number), 0) + 1, @bridgedAgentId, @callerAgentId, @openedAt
+    (session_id, number, bridged_agent_id, caller_run_id, opened_at)
+  SELECT @sessionId, COALESCE(MAX(number), 0) + 1, @bridgedAgentId, @callerRunId, @openedAt
     FROM agent_bridge_handles WHERE session_id = @sessionId
   RETURNING number";
 
 const HANDLE_COLUMNS: &str =
-    "number, bridged_agent_id, caller_agent_id, opened_at, closed_at, close_reason";
+    "number, bridged_agent_id, caller_run_id, opened_at, closed_at, close_reason";
 
 static SELECT_HANDLE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -73,7 +74,7 @@ pub(crate) enum BridgeHandleCloseReason {
     SessionEnded,
 }
 
-/// One stored handle: its number in its session, the agent it reaches, the agent that opened it,
+/// One stored handle: its number in its session, the agent it reaches, the run that opened it,
 /// when it opened, and its close once it has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BridgeHandle {
@@ -81,8 +82,8 @@ pub(crate) struct BridgeHandle {
     pub(crate) number: SafeInt<1>,
     /// The agent the handle reaches; that agent's newest run is the handle's run.
     pub(crate) bridged_agent_id: AgentId,
-    /// The agent whose `agent_run` minted it.
-    pub(crate) caller_agent_id: AgentId,
+    /// The original caller run, identifying the conversation even for a native helper.
+    pub(crate) caller_run_id: RunId,
     /// When it was minted.
     pub(crate) opened_at: WireInstant,
     /// Its close, `None` while it is open.
@@ -123,14 +124,14 @@ pub(crate) enum BridgeHandleError {
     Write(#[from] WriteError),
 }
 
-/// Mints `session_id`'s next handle, reaching `bridged_agent_id` for `caller_agent_id`, opened
+/// Mints `session_id`'s next handle, reaching `bridged_agent_id` for `caller_run_id`, opened
 /// at `opened_at`, and answers its number. Fails with [`BridgeHandleError`] when the write is not
 /// kept.
 pub(crate) async fn mint_bridge_handle(
     writer: &DatabaseWriter,
     session_id: SessionId,
     bridged_agent_id: AgentId,
-    caller_agent_id: AgentId,
+    caller_run_id: RunId,
     opened_at: &WireInstant,
 ) -> Result<SafeInt<1>, BridgeHandleError> {
     let results = writer
@@ -139,7 +140,7 @@ pub(crate) async fn mint_bridge_handle(
             bindings: StatementBindings::Named(vec![
                 text_binding("@sessionId", session_id.text().as_str()),
                 text_binding("@bridgedAgentId", bridged_agent_id.text().as_str()),
-                text_binding("@callerAgentId", caller_agent_id.text().as_str()),
+                text_binding("@callerRunId", caller_run_id.text().as_str()),
                 text_binding("@openedAt", opened_at.as_str()),
             ]),
             expected_row_count: Some(1),
@@ -236,7 +237,7 @@ fn handle_row(row: &Row<'_>) -> rusqlite::Result<BridgeHandle> {
     Ok(BridgeHandle {
         number: safe_int_column(row, 0)?,
         bridged_agent_id: text_column(row, 1, |text| AgentId::new(&text))?,
-        caller_agent_id: text_column(row, 2, |text| AgentId::new(&text))?,
+        caller_run_id: text_column(row, 2, |text| RunId::new(&text))?,
         opened_at: text_column(row, 3, WireInstant::try_from)?,
         close: closed_at
             .zip(reason)
@@ -259,7 +260,9 @@ mod tests {
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-    use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id};
+    use sidekicks_store::database::writer::test_file::{
+        TestDatabase, test_run_id, test_session_id,
+    };
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 
     use super::{
@@ -294,7 +297,7 @@ mod tests {
         let database = TestDatabase::new(schema_parts());
         let writer = open_writer(&database).await;
         let (first_session, second_session) = (test_session_id(), test_session_id());
-        let (caller, bridged) = (agent(), agent());
+        let (caller, bridged) = (test_run_id(), agent());
         let opened_at = WireInstant::now();
         let mut minted = Vec::new();
         for session_id in [first_session, first_session, second_session, first_session] {
@@ -315,7 +318,7 @@ mod tests {
             .expect("the handle resolves after the restart");
         assert_eq!(handle.number, number(2));
         assert_eq!(handle.bridged_agent_id, bridged);
-        assert_eq!(handle.caller_agent_id, caller);
+        assert_eq!(handle.caller_run_id, caller);
         assert_eq!(handle.opened_at, opened_at);
         assert_eq!(handle.close, None);
     }
@@ -332,7 +335,7 @@ mod tests {
             &writer,
             minting_session,
             agent(),
-            agent(),
+            test_run_id(),
             &WireInstant::now(),
         )
         .await
@@ -358,9 +361,15 @@ mod tests {
         let reads = open_reads(&database);
         let session_id = test_session_id();
         for _ in 0..3 {
-            mint_bridge_handle(&writer, session_id, agent(), agent(), &WireInstant::now())
-                .await
-                .expect("the handle is minted");
+            mint_bridge_handle(
+                &writer,
+                session_id,
+                agent(),
+                test_run_id(),
+                &WireInstant::now(),
+            )
+            .await
+            .expect("the handle is minted");
         }
         let closed_at = WireInstant::now();
 

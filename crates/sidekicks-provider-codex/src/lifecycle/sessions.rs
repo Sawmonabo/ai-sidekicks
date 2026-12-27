@@ -19,6 +19,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::contract::{ServiceWake, SessionLaunch};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
+use sidekicks_provider::driver::native_helpers::{AGENT_MESSAGE, AGENT_RUN};
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, WrittenItems};
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
@@ -476,7 +477,10 @@ impl CodexDriver {
         // after a tool waits. Never resolve a replacement by agent id alone.
         let mut view = views.watch_tools(session_id, &owner)?;
         let authority = view.clone();
-        let (retired, disconnected) = routes.proxy(session_id, &thread_id)?.callback_lifetime()?;
+        let proxy = routes.proxy(session_id, &thread_id)?;
+        let (retired, disconnected) = proxy.callback_lifetime()?;
+        let delegates = matches!(&route.target, AgentToolTarget::Callback(name)
+            if matches!(name.as_str(), AGENT_RUN | AGENT_MESSAGE));
         let changed = routes.hook_ready.clone();
         let routes = Arc::downgrade(routes);
         let identify = move || {
@@ -497,8 +501,15 @@ impl CodexDriver {
         };
         let turn = identify()?;
         let run_id = turn.run_id;
-        let standing = CallbackToolStanding::new(None, move || identify().as_ref() == Some(&turn))
-            .on_service(disconnected);
+        let scope = turn
+            .tools
+            .as_ref()
+            .filter(|_| delegates)
+            .map(|tools| Arc::new(tools.bridge_scope(&proxy)));
+        let mut standing =
+            CallbackToolStanding::new(None, move || identify().as_ref() == Some(&turn))
+                .on_service(disconnected);
+        standing.bridge_scope = scope;
         let original = standing.clone();
         let standing = standing.until(async move {
             loop {

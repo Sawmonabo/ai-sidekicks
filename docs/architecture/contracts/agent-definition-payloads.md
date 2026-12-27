@@ -162,13 +162,10 @@ interface AgentDefinition {
   instructions: string; // may be empty; system-prompt content the person writes
   goal: string | null;
   toolAllowlist: string[] | null; // null = the driver's defaults, [] = no tools at all, populated = exactly these. Collapsing null and [] would make "I did not choose" indistinguishable from "I chose nothing"
-  // The number of turns this agent may take before the daemon caps it; null = no cap, and the daemon
-  // adds none of its own. One number, enforced the same way on every provider: the daemon counts the
-  // agent's model rounds on the wire, and at the cap its pre-tool hook denies every further call, so
-  // the agent reports what it completed and its turn ends `agent.turn.interrupted` with the step-limit
-  // cause, the run resting `interrupted` until a send continues it. Claude Code's own `maxTurns` is
-  // never passed. It is not a budget — budgets and their ceilings are
-  // [Spec-014 §Budget Policies](../../specs/014-multi-agent-orchestration.md#budget-policies)'s.
+  // Application turn limit. The daemon counts rounds and denies further calls at the
+  // cap, keeping the report and marking a step-limit interruption. Claude Code enforces
+  // its own `maxTurns` instead when that limit is lower or equal, or no app cap was set.
+  // Budgets are separate. See [Spec-014 §Budget Policies](../../specs/014-multi-agent-orchestration.md#budget-policies).
   turnCap: number | null;
   // The agent's own hooks, on every origin and every provider, in Claude Code's own shape — the form an
   // agent file's `hooks` key holds, one entry per event, each a list of `{ matcher?, hooks: [handler] }`.
@@ -208,6 +205,24 @@ type AgentHooks = Record<
 type AgentResolvedConfiguration = {
   resolvedFromDefinitionId: AgentDefinitionId;
   resolvedBinding: AgentProviderBinding;
+  memoryName: string | null;
+  nativeAccess?: {
+    providerName: ProviderId;
+    disallowedTools?: string[];
+    maxTurns?: number;
+  };
+  // Original role for its own provider. Private inline server settings stay in the selected file.
+  nativeRole?: {
+    name: string;
+    description: string;
+    skills?: string[];
+    observer?: string;
+    observerMessage?: string;
+    criticalReminder?: string;
+    servers?: string[];
+    inlineRevision?: string;
+    initialPrompt?: string;
+  };
 } & Pick<
   AgentDefinition,
   "accentHue" | "toolAllowlist" | "instructions" | "goal" | "hooks" | "turnCap" | "memoryScope"
@@ -226,6 +241,9 @@ type AgentDefinitionListEntry = Omit<AgentDefinition, "bindings"> & {
     default: AgentListedProviderBinding;
     overrides: AgentListedProviderBinding[];
   };
+  // Each calling provider has its own spelling for each configured target.
+  // Native names stay on the caller's provider. A name alone never grants a delegation.
+  callForms: Record<ProviderId, { targetProvider: ProviderId; identifier: string; text: string }[]>;
   origin: "ours" | "provider" | "plugin";
   originProvider?: ProviderId; // present exactly when origin is "provider": whose own agent files hold it
   pluginName?: string; // present exactly on a plugin's agent
@@ -242,6 +260,12 @@ type AgentDefinitionListEntry = Omit<AgentDefinition, "bindings"> & {
   // and starting the definition is refused with `agent.definition.resolutionRefused`, reason
   // `providerUnsupported`, until another provider is picked.
 };
+// A queued mention keeps the exact target and spelling offered by the caller at this revision.
+type QueuedAgentPick = Pick<AgentDefinitionListEntry, "definitionId" | "updatedAt"> & {
+  callerProvider: ProviderId;
+  form: AgentDefinitionListEntry["callForms"][ProviderId][number];
+};
+
 // One provider's failure to load an entry, with the reason. The agent list and the skill list share
 // the one type.
 interface ProviderLoadError {
@@ -692,4 +716,4 @@ interface AgentBridgeListResult {
 
 **Two library readings are derived on the list reply.** How many workflows bind a definition is `workflowUsage`, a fold over the workflow definitions on the machine, and when a definition was last used is `lastUsedAt`, a fold over the session runs and workflow runs that record their resolved-from definition. Both are computed per reply and never stored, so the card, the library's last-used order and the delete confirmation read figures that are true when they are drawn; where a source cannot be read, its reading is absent rather than zero.
 
-**How a saved agent reaches a session.** The daemon hands every agent to each provider at launch in the session pack, under the `sidekicks` namespace; nothing here is a wire method. On Claude Code each agent rides the `agents` map of the process's `initialize` request under its namespaced name with every field of its record — its tools, model, effort, tool servers, hooks and memory, and no permission mode, so every agent runs at the session's level, and no `maxTurns`, because the turn cap is the daemon's own count — because Claude Code drops `hooks` and `mcpServers` from a plugin's agent file. That map is fixed for the process's life, so a save reaches a running Claude Code session by a resume at the session's next idle moment — no turn and no background task running — with the new map; several saves before that moment make one restart and one `conversationReloaded` notice. On Codex a role file carries the agent, and what a role file cannot carry — its hooks, tool servers, sandbox and memory — rides the conversation's `thread/start` configuration, the hooks with their trust records and, for a helper the lead starts, gated on that helper's agent type, each handler kind Codex does not run answered by the daemon on a tool-hook row; a save reaches a running Codex session by forking the lead's conversation on the running service.
+**How a saved agent reaches a session.** Claude Code receives native agents in `initialize.agents`. The map omits permission modes and excludes hooks and tool servers from plugin agents. An explicitly chosen native role leads its own conversation with `--agent` and keeps its captured instructions and settings. A private inline declaration requires the original file revision and the launch's server permissions. A winning native turn bound uses `maxTurns` on a helper and `--max-turns` on an independent process, subject to the session's step backstop. That map is fixed for the process's life, so a save reaches a running Claude Code session by a resume at the session's next idle moment — no turn and no background task running — with the new map; several saves before that moment make one restart and one `conversationReloaded` notice. On Codex a role file carries the agent, and what a role file cannot carry — its hooks, tool servers, sandbox and memory — rides the conversation's `thread/start` configuration, the hooks with their trust records and, for a helper the lead starts, gated on that helper's agent type, each handler kind Codex does not run answered by the daemon on a tool-hook row; a save reaches a running Codex session by forking the lead's conversation on the running service.

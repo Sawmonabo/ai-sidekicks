@@ -5,13 +5,44 @@ use std::sync::LazyLock;
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemState;
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState, QueuedAgentPick};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::native_helpers::PackAgent;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::text_column;
 
 use super::{QUEUE_ORDER, QueueItemReader};
+use crate::run::read::read_run_provider;
+
+// Only the first input to this root run can select a destination. Its child's
+// immutable opening spends that selection, even after the handle has closed.
+static SELECT_AGENT_PICK: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT id, json_extract(payload, '$.agentPicks') FROM (
+           SELECT id, payload, device_id, state FROM queue_items
+            WHERE session_id = ?1 AND target_run_id = ?2 AND child_handle IS NULL
+              AND state IN ({states})
+            {QUEUE_ORDER} LIMIT 1
+         ) WHERE device_id IS NOT NULL AND state = '{admitted}'
+           AND json_type(payload, '$.agentPicks') = 'array'
+           AND EXISTS (SELECT 1 FROM runs WHERE session_id = ?1 AND run_id = ?2
+                         AND parent_run_id IS NULL)
+           AND NOT EXISTS (
+             SELECT 1 FROM session_events WHERE session_id = ?1 AND type = '{queued}'
+               AND json_extract(payload, '$.parentRunId') = ?2
+               AND json_extract(payload,
+                   '$.resolvedAgent.resolvedConfiguration.resolvedFromDefinitionId') = ?3
+               AND json_extract(payload, '$.resolvedAgent.binding.providerName') = ?4
+           )",
+        states = sql_list_of(
+            [QueueItemState::Queued, QueueItemState::Admitted].map(<&'static str>::from)
+        ),
+        admitted = <&'static str>::from(QueueItemState::Admitted),
+        queued = SessionEventType::AgentRunQueued.as_str(),
+    )
+});
 
 static SELECT_BRIDGE_TASK: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -38,6 +69,46 @@ pub struct BridgeTask {
 }
 
 impl QueueItemReader<'_> {
+    /// A person's unused choice, rechecked under the queue's session lock
+    /// before a child is admitted. No child can use the parent's opening.
+    pub fn available_agent_pick(
+        &self,
+        session: SessionId,
+        caller: RunId,
+        agent: &PackAgent,
+    ) -> rusqlite::Result<Option<QueueItemId>> {
+        let selection = self
+            .reader
+            .prepare_cached(&SELECT_AGENT_PICK)?
+            .query_row(
+                [
+                    session.to_string(),
+                    caller.to_string(),
+                    agent.definition_id.to_string(),
+                    agent.provider.to_string(),
+                ],
+                |row| {
+                    Ok((
+                        text_column(row, 0, |text| QueueItemId::new(&text))?,
+                        text_column(row, 1, |text| {
+                            serde_json::from_str::<Vec<QueuedAgentPick>>(&text)
+                        })?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((opening, picks)) = selection else {
+            return Ok(None);
+        };
+        let Some(owner) = read_run_provider(self.reader, &caller)? else {
+            return Ok(None);
+        };
+        Ok(picks
+            .iter()
+            .any(|pick| pick.caller_provider == owner.provider && agent.matches_pick(pick))
+            .then_some(opening))
+    }
+
     /// Reads this run's task even after the provider took its opening. Fails on a damaged row.
     pub fn bridge_task(
         &self,

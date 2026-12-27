@@ -7,10 +7,12 @@ use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
-use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
+use sidekicks_provider::driver::agent_tools::AgentToolTarget;
+use sidekicks_provider::driver::callback_tool::{BridgeScope, CallbackToolStanding};
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpServerReading, McpToolAnnotations, McpToolOverrides,
 };
+use sidekicks_provider::driver::native_helpers::{AGENT_MESSAGE, AGENT_RUN, BRIDGE_TOOLS};
 use sidekicks_provider::port::permission_ask::{
     DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision,
 };
@@ -325,6 +327,7 @@ impl LiveClaudeSession {
         start: &ClaudeRunStart,
         id: &str,
         opening: McpBindingLifetime,
+        target: &AgentToolTarget,
     ) -> Option<(RunId, CallbackToolStanding)> {
         let (thread, registration, callback, answered) = {
             let mut readings = lock(&self.mcp_server_readings);
@@ -344,6 +347,7 @@ impl LiveClaudeSession {
         };
         let (mode, permission) = callback.mode;
         let mut evidence = vec![answered, callback.payer, permission];
+        let mut role = None;
         let (run_id, current) = match thread {
             ClaudeToolCallThread::Session(Some(run)) => {
                 evidence.push(callback.lead.clone()?);
@@ -363,7 +367,9 @@ impl LiveClaudeSession {
                 })
                 .await
                 .ok()??;
-                (run, start.helper_control(self, run, &route)?)
+                let current = start.helper_control(self, run, &route)?;
+                role = route.role;
+                (run, current)
             }
             _ => return None,
         };
@@ -374,6 +380,75 @@ impl LiveClaudeSession {
         let mut standing = CallbackToolStanding::new(claude_level_of_mode(mode).0, move || {
             opening.is_current() && current()
         });
+        if let AgentToolTarget::Callback(name) = target
+            && BRIDGE_TOOLS.contains(&name.as_str())
+        {
+            let legs = &self.spawn_bound_legs;
+            let helper_role = role.as_deref().and_then(|name| {
+                legs.subagent_policy
+                    .as_ref()?
+                    .definitions()
+                    .iter()
+                    .find(|definition| definition.name == name)
+            });
+            let limits = crate::tools::BridgeTools::for_call(legs, helper_role);
+            if !limits.allows_callback(name) {
+                return None;
+            }
+            if limits.restricted() && matches!(name.as_str(), AGENT_RUN | AGENT_MESSAGE) {
+                let (declarations, lifetimes, servers) = {
+                    let readings = lock(&self.mcp_server_readings);
+                    let servers = readings
+                        .bindings
+                        .iter()
+                        .filter(|(name, binding)| {
+                            readings.declarations.is_some()
+                                && name.as_str() == binding.server_name().as_str()
+                                && limits.allows_server(name.as_str())
+                                && !readings.blocked_for_runs.contains(*name)
+                                && readings
+                                    .last_readings
+                                    .get(name.as_str())
+                                    .is_some_and(|status| *status != McpServerReading::SwitchedOff)
+                        })
+                        .map(|(_, binding)| binding.clone())
+                        .collect();
+                    (
+                        readings.declarations.clone(),
+                        readings.lifetimes.clone(),
+                        servers,
+                    )
+                };
+                let live = Arc::downgrade(self);
+                standing.bridge_scope = Some(Arc::new(BridgeScope::new(
+                    &crate::DESCRIPTOR,
+                    |name| limits.allows_builtin(name),
+                    legs.callback_tools
+                        .iter()
+                        .flatten()
+                        .filter(|tool| limits.allows_callback(&tool.name))
+                        .map(|tool| tool.name.clone()),
+                    servers,
+                    move |binding| {
+                        live.upgrade().is_some_and(|live| {
+                            let readings = lock(&live.mcp_server_readings);
+                            let name = binding.server_name();
+                            readings.is_current(&declarations)
+                                && readings.bindings.get(name) == Some(binding)
+                                && readings.lifetimes.get(name) == lifetimes.get(name)
+                                && lifetimes
+                                    .get(name)
+                                    .is_none_or(McpBindingLifetime::is_current)
+                                && !readings.blocked_for_runs.contains(name)
+                                && readings
+                                    .last_readings
+                                    .get(name.as_str())
+                                    .is_some_and(|status| *status != McpServerReading::SwitchedOff)
+                        })
+                    },
+                )));
+            }
+        }
         if let Some((routes, current)) = helper {
             standing = standing.until(async move { routes.until_helper_released(current).await });
         }

@@ -4,7 +4,8 @@
 //! - A read tool runs as the session's own call at every level.
 //! - A tool that acts, such as messaging another session or driving the browser, is gated by the
 //!   calling run's level: at a level that asks, the person's card, and at Sandboxed and
-//!   YOLO no card.
+//!   YOLO no level card. New cross-provider destinations and overrides require
+//!   their own user choice even when the level does not ask.
 //! - A shared terminal is outside the provider process. Its command is checked separately,
 //!   even where the provider already approved the tool.
 //! - A workflow change takes that same gate first. Once the tool resolves its target, the
@@ -206,20 +207,28 @@ impl CallbackToolApprovals {
                 crate::permission_check::NO_LEVEL_REFUSAL,
             )));
         };
-        let standing = standing.clone().under(access.clone());
+        let mut standing = standing.clone().under(access.clone());
         let covered = standing.provider_level.filter(|_| asks);
         let outcome = match self
             .check
-            .check_tool_call(invocation, &access, covered, &standing)
+            .check_tool_call(
+                invocation,
+                &access,
+                covered,
+                &mut standing,
+                provider,
+                &self.providers,
+            )
             .await?
         {
             ToolCallVerdict::Settled(outcome) => outcome,
             ToolCallVerdict::CardRaised(card) => self.settle_card(card, &standing, false).await?.0,
         };
         Ok(match outcome {
-            CallbackToolApprovalOutcome::Allow { basis } => {
-                CallbackToolDecision::Acting { basis, access }
-            }
+            CallbackToolApprovalOutcome::Allow { basis } => CallbackToolDecision::Acting {
+                basis,
+                standing: Box::new(standing),
+            },
             denied => Ordinary(denied),
         })
     }

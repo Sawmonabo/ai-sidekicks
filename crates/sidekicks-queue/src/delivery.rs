@@ -199,6 +199,17 @@ impl QueueDelivery {
         }
     }
 
+    /// Keep the lead's waiting items for their own turn while its saved
+    /// role opens. The normal end or withdrawal releases these holds.
+    pub(crate) fn keep_after_prompt(&self, run_id: RunId, waiting: &[QueueItemRecord]) {
+        self.lock_state().next_turn_runs.extend(
+            waiting
+                .iter()
+                .filter(|item| item.goes_to_lead())
+                .map(|item| (item.id, run_id)),
+        );
+    }
+
     /// Takes `item`, just sent, into the live run `run_id`: kept for the next turn while the run
     /// waits on input with no credits choice held and its provider takes a next turn's message
     /// only at the turn's end, no hand sends `item` for after the turn, as one that sets what only

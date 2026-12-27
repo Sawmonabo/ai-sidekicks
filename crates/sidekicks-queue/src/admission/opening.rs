@@ -39,7 +39,7 @@ use sidekicks_session::queue_store::plan_message::PlanPrompt;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
 };
-use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
+use sidekicks_session::run::agent::{LeadOpening, RunAgentReader, SessionLead};
 use sidekicks_session::run::read::read_turn_taken_through;
 use sidekicks_session::run::start_request::RunTurnStart;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -93,6 +93,8 @@ pub(super) struct DriverOpening {
 pub(super) enum OpeningItem {
     /// An ordinary message, a plan build or a review.
     Ready(RunOpeningItem),
+    /// An installed role's first prompt. It opens a turn before the person's message.
+    InitialPrompt(MessageText),
     /// The original plan identity and the prepared private prompt.
     Seed(PlanMessage, PlanPrompt),
 }
@@ -344,21 +346,21 @@ impl QueueAdmission {
         }
     }
 
-    /// Reads the lead, its initial goal and the admitted account before settling a pending move.
+    /// Reads the lead, its opening settings and the admitted account before settling a pending move.
     pub(super) async fn settle_before_run(
         &self,
         session_id: SessionId,
         run_id: RunId,
-    ) -> Result<(SettledRunBinding, Option<String>), QueueError> {
-        let (agent, account, goal) = self
+    ) -> Result<(SettledRunBinding, LeadOpening), QueueError> {
+        let (agent, account, opening) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 let runs = RunAgentReader::new(reader);
                 let agent = runs.read_agent_binding(&session_id, &run_id)?;
                 let account = runs.read_admitted_account(&session_id, &run_id)?;
-                let goal = runs.read_initial_goal(&agent)?;
-                Ok::<_, QueueError>((agent, account, goal))
+                let opening = runs.read_lead_opening(&agent)?;
+                Ok::<_, QueueError>((agent, account, opening))
             })
             .await?;
         let target = RunTarget {
@@ -380,7 +382,7 @@ impl QueueAdmission {
                 hand_over: None,
             }
         };
-        Ok((binding, goal))
+        Ok((binding, opening))
     }
 
     /// The turn start of `run_id` opening with `opening`: the driver's start of it once the run's
@@ -498,7 +500,16 @@ impl QueueAdmission {
             return Err(turn_in_flight());
         }
         let sessions = &self.deps.provider_sessions;
+        let initial = matches!(item, OpeningItem::InitialPrompt(_));
         let (item, checked_seed) = match item {
+            OpeningItem::InitialPrompt(content) => (
+                RunOpeningItem::Message {
+                    content,
+                    attachments: Vec::new(),
+                    skills: Vec::new(),
+                },
+                None,
+            ),
             OpeningItem::Ready(item) => (item, None),
             OpeningItem::Seed(seed, prompt) => {
                 let (target, _) = binding.ok_or_else(turn_in_flight)?;
@@ -547,6 +558,13 @@ impl QueueAdmission {
             Some(OpeningTarget::Admitted(_)) => (committed.agent_id, Some(&committed.binding)),
             None => (self.read_run_agent(session_id, run_id).await?, None),
         };
+        if initial
+            && !matches!(target, Some(OpeningTarget::Admitted(admitted))
+            if admitted.lead.agent_id == committed.agent_id
+                && admitted.lead.binding.provider_name == committed.binding.provider_name)
+        {
+            return Err(turn_in_flight());
+        }
         let step_bound = read_step_bound(&self.deps.pool, session_id).await?;
         if let Some((seed, place)) = &checked_seed {
             let receiver = &selection.ok_or_else(turn_in_flight)?.provider_name;
@@ -568,7 +586,11 @@ impl QueueAdmission {
                 item,
             },
             conversation_history: None,
-            origin: OutboundTextOrigin::HumanText,
+            origin: if initial {
+                OutboundTextOrigin::DriverCommand
+            } else {
+                OutboundTextOrigin::HumanText
+            },
             model: selection.map(|binding| binding.model_id.clone()),
             larger_window: selection.and_then(|binding| binding.larger_window),
             effort: selection
@@ -597,6 +619,14 @@ impl QueueAdmission {
 }
 
 impl DriverOpening {
+    /// Give the prompt its own delivery identity, never the first waiting item's.
+    pub(super) fn for_initial_prompt(content: MessageText) -> Self {
+        Self {
+            item: OpeningItem::InitialPrompt(content),
+            ..Self::for_brief()
+        }
+    }
+
     /// A brief sent alone has the daemon's own message id and no words from the person.
     pub(super) fn for_brief() -> Self {
         Self {

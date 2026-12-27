@@ -5,8 +5,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
+use sidekicks_contracts::agent::definition::{AgentNativeAccess, AgentNativeRole};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
-use sidekicks_provider::driver::native_helpers::HelperServer;
+use sidekicks_provider::driver::agent_run::AgentSettings;
+use sidekicks_provider::driver::native_helpers::{HelperBehavior, HelperServer};
 use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
 use sidekicks_provider::mcp::tool_name::{TOOL_SERVER_TOOL_PREFIX, compose_tool_server_tool_name};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
@@ -162,11 +164,61 @@ impl HelperServers<'_> {
     }
 }
 
+/// The chosen main agent uses the original definition even after a pack refresh.
+/// Hold private server declarations only until this process is initialized.
+pub(crate) struct MainAgent<'a> {
+    pub(crate) role: &'a AgentNativeRole,
+    pub(crate) settings: &'a AgentSettings,
+    pub(crate) access: &'a AgentNativeAccess,
+    pub(crate) servers: Option<Vec<HelperServer>>,
+}
+
+impl MainAgent<'_> {
+    fn definition(
+        self,
+        legs: &ClaudeSpawnBoundLegs,
+        grants: Option<&HelperServers<'_>>,
+    ) -> ClaudeAgentDefinition {
+        // The queue delivers initialPrompt as its own turn after permission and
+        // binding checks. Claude's automatic submission would precede those checks.
+        let observers = !matches!(legs.subagent_policy, Some(SubagentPolicy::Disabled {}));
+        ClaudeAgentDefinition {
+            description: self.role.description.clone(),
+            prompt: self.settings.instructions().into_owned(),
+            behavior: HelperBehavior {
+                skills: self.role.skills.clone(),
+                observer: self.role.observer.clone().filter(|_| observers),
+                observer_message: self.role.observer_message.clone().filter(|_| observers),
+                critical_reminder: self.role.critical_reminder.clone(),
+                ..HelperBehavior::default()
+            },
+            mcp_servers: self.servers.map(|entries| {
+                grants
+                    .map(|grants| grants.admitted(&entries, ClaudeAgentTools::of(legs).as_ref()))
+                    .unwrap_or_default()
+            }),
+            tools: self
+                .settings
+                .tool_allowlist
+                .as_ref()
+                .map(|tools| tools.iter().map(|name| name.as_str().to_owned()).collect()),
+            disallowed_tools: self.access.disallowed_tools.clone(),
+            // The existing launch owns the actual model, effort, turn bound
+            // and hooks. The prompt already includes the authorized memory head.
+            max_turns: None,
+            hooks: None,
+            memory: None,
+            model: None,
+            effort: None,
+        }
+    }
+}
+
 /// Brings up a process with the daemon's hooks, helper definitions, dialogs and tool servers.
 pub(crate) fn compose_claude_initialize_request(
     legs: &ClaudeSpawnBoundLegs,
-    agent_pack: &[sidekicks_provider::driver::native_helpers::PackAgent],
     servers: Option<HelperServers<'_>>,
+    main: Option<MainAgent<'_>>,
     in_process_servers: Vec<String>,
     wrapped: bool,
     has_hand_off_plan: bool,
@@ -211,16 +263,24 @@ pub(crate) fn compose_claude_initialize_request(
                 .iter()
                 .any(|server| server == DAEMON_TOOL_SERVER_NAME)
             {
-                crate::agent_list::bridge_listing(legs).callbacks
+                crate::agent_list::bridge_listing(legs, None).callbacks
             } else {
                 Vec::new()
             };
-            compose_claude_agents(definitions, servers, ClaudeAgentTools::of(legs), &callbacks)
+            compose_claude_agents(
+                definitions,
+                servers.as_ref(),
+                ClaudeAgentTools::of(legs),
+                &callbacks,
+            )
         }
         _ => BTreeMap::new(),
     };
-    if !matches!(subagent_policy, Some(SubagentPolicy::Disabled {})) {
-        agents.extend(agent_pack.iter().map(crate::agent_list::stand_in));
+    if let Some(main) = main {
+        agents.insert(
+            main.role.name.clone(),
+            main.definition(legs, servers.as_ref()),
+        );
     }
     ClaudeControlRequest::Initialize {
         disallowed_tools: None,
@@ -353,7 +413,7 @@ impl ClaudeDialogKind {
 /// The named helper definitions for session initialization and the resting session listing.
 fn compose_claude_agents(
     definitions: &[SubagentDefinition],
-    servers: Option<HelperServers<'_>>,
+    servers: Option<&HelperServers<'_>>,
     tools: Option<ClaudeAgentTools<'_>>,
     callbacks: &[String],
 ) -> BTreeMap<String, ClaudeAgentDefinition> {
@@ -376,7 +436,6 @@ fn compose_claude_agents(
                     .native,
                     mcp_servers: definition.servers.as_ref().map(|entries| {
                         servers
-                            .as_ref()
                             .map(|grants| grants.admitted(entries, tools.as_ref()))
                             .unwrap_or_default()
                     }),
@@ -404,7 +463,7 @@ fn compose_claude_agents(
                                         name,
                                     ))
                                 } else {
-                                    servers.as_ref()?.selected_rule(name, tools.as_ref())
+                                    servers?.selected_rule(name, tools.as_ref())
                                 }
                             })
                             .collect()

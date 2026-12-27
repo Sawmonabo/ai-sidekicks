@@ -337,10 +337,12 @@ definition_record! {
     pub struct AgentDefinition { bindings: AgentDefinitionBindings, }
 }
 
-/// One execution provider's identifier and the exact words that mention it.
+/// A binding's exact identifier in the calling provider's session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentDefinitionCallForm {
+    /// The configured provider that runs this binding.
+    pub target_provider: ProviderId,
     /// Name reported by an active child.
     pub identifier: NonEmptyText,
     /// Name with the driver's mention prefix.
@@ -374,8 +376,8 @@ definition_record! {
     #[schemars(transform = add_project_scope_rule)]
     pub struct AgentDefinitionListEntry {
         bindings: AgentListedBindings,
-        /// The exact invocation spelling in each provider's session.
-        pub call_forms: Record<ProviderId, AgentDefinitionCallForm>,
+        /// Invocation spellings by caller, with one form per supported target binding.
+        pub call_forms: Record<ProviderId, Vec<AgentDefinitionCallForm>>,
         /// The suggested name for an editable copy, on live library rows only.
         #[serde(
             default,
@@ -502,6 +504,73 @@ pub struct AgentNativeAccess {
     pub max_turns: Option<SafeInt<1>>,
 }
 
+/// The provider role selected for a conversation. Inline server credentials are
+/// only read at launch, from the exact registered file this role came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentNativeRole {
+    /// Provider-facing name, including any plugin namespace.
+    pub name: String,
+    /// The description at selection.
+    pub description: String,
+    /// Skills preloaded for this role.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Vec<String>")]
+    pub skills: Option<Vec<String>>,
+    /// The provider's observer selection.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub observer: Option<String>,
+    /// Instructions sent to the observers.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub observer_message: Option<String>,
+    /// The provider's critical system reminder.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub critical_reminder: Option<String>,
+    /// Named server references without commands or credentials.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Vec<String>")]
+    pub servers: Option<Vec<String>>,
+    /// Verified source revision required to load private declarations.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub inline_revision: Option<String>,
+    /// The role's own first turn, only when chosen to lead a new session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "crate::wire::text::NulFreeText<{ usize::MAX }>")]
+    pub initial_prompt: Option<crate::wire::text::NulFreeText<{ usize::MAX }>>,
+}
+
 /// What a running agent was started with, echoed on whichever reply started it: a record of the
 /// start with the resolved binding, never a live view of the definition, which may have moved.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -527,6 +596,14 @@ pub struct AgentResolvedConfiguration {
     )]
     #[schemars(with = "AgentNativeAccess")]
     pub native_access: Option<AgentNativeAccess>,
+    /// The captured native role, active only on its original provider.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "AgentNativeRole")]
+    pub native_role: Option<AgentNativeRole>,
     /// The hooks in effect at start.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<AgentHooks>")]
@@ -582,6 +659,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProjectProviderVisibility>(),
         Definition::read::<AgentDefinitionListEntry>(),
         Definition::read::<AgentNativeAccess>(),
+        Definition::read::<AgentNativeRole>(),
         Definition::read::<AgentResolvedConfiguration>(),
         Definition::read::<pages::AgentDefinitionSubscribeRequest>(),
         Definition::read::<pages::AgentDefinitionListRequest>(),
@@ -667,7 +745,11 @@ mod tests {
             "sourcePath": "/tmp/agents/reviewer.md",
             "orphaned": false,
             "disabledInProvider": false,
-            "callForms": {"claude":{"identifier":"sidekicks:reviewer","text":"@agent-sidekicks:reviewer"}},
+            "callForms": {"claude":[{
+                "targetProvider": "claude",
+                "identifier": "sidekicks:reviewer",
+                "text": "@agent-sidekicks:reviewer",
+            }]},
             "loadErrors": load_errors,
         });
         let bytes = serde_json::to_vec(&sent).expect("the case serializes");

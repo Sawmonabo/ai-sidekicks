@@ -2,13 +2,15 @@
 //! denied so it reports and finishes, and from the console, where Claude Code's `stop_task` ends it
 //! for good.
 
-use sidekicks_contracts::agent::definition::AgentNativeAccess;
+use sidekicks_contracts::agent::definition::{AgentNativeAccess, AgentNativeRole};
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::MessageContent;
+use sidekicks_contracts::run::queue::{MessageContent, MessageText};
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::native_helpers::{NativeHelpers, compose_helper_followup};
+use sidekicks_provider::driver::native_helpers::{
+    NativeAgentOptions, NativeHelpers, compose_helper_followup,
+};
 use sidekicks_provider::driver::run_control::{
     HelperStopOutcome, HelperStopParams, HelperStopReason,
 };
@@ -51,10 +53,64 @@ impl TurnLimit {
 }
 
 impl NativeHelpers for ClaudeDriver {
+    fn native_role(
+        &self,
+        name: String,
+        description: &str,
+        native: &NativeAgentOptions,
+        revision: Option<&str>,
+    ) -> Result<Option<AgentNativeRole>, DriverError> {
+        let inline_revision = if native.has_inline_servers {
+            Some(
+                revision
+                    .ok_or_else(|| {
+                        DriverError::Internal(
+                            "The selected sidekick's tool servers could not be verified.".into(),
+                        )
+                    })?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let behavior = &native.behavior;
+        Ok(Some(AgentNativeRole {
+            name,
+            description: description.to_owned(),
+            skills: behavior.skills.clone(),
+            observer: behavior.observer.clone(),
+            observer_message: behavior.observer_message.clone(),
+            critical_reminder: behavior.critical_reminder.clone(),
+            servers: native.servers.clone(),
+            inline_revision,
+            initial_prompt: behavior
+                .initial_prompt
+                .as_ref()
+                .filter(|words| !words.is_empty())
+                .map(|words| MessageText::new(words.clone()))
+                .transpose()
+                .map_err(|error| DriverError::Internal(Box::new(error)))?,
+        }))
+    }
+
     fn native_callback_selector(
         &self,
     ) -> Option<sidekicks_provider::driver::native_helpers::NativeCallbackSelector> {
         Some(crate::tools::native_callback)
+    }
+
+    fn native_server_rule(&self, server: &str, rule: Option<&str>) -> Option<String> {
+        let name = crate::session::rules::compose_claude_tool_server_name(server);
+        if name == sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME {
+            return None;
+        }
+        match rule {
+            Some(rule) => crate::session::rules::is_claude_tool_server_rule(rule, &name)
+                .then(|| rule.to_owned()),
+            None => {
+                Some(sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name(&name, "*"))
+            }
+        }
     }
 
     fn uses_native_helper_memory(

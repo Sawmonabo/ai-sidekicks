@@ -3,6 +3,7 @@ import { createContext } from "react";
 import type {
   AgentDefinitionListEntry,
   AgentDefinitionListResponse,
+  AgentListedProviderBinding,
 } from "@ai-sidekicks/contracts/agent/definition";
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { compareCodeUnits } from "#renderer/lib/compare-code-units.js";
@@ -17,7 +18,18 @@ export type AgentDefinitionFeed = Feed<Delivery>;
 /** An unopened inventory is distinct from an empty or refused one. */
 export type AgentDefinitions = Delivery | { readonly status: "reading" };
 
-/** A call from another provider still runs the saved target. A workflow can choose another. */
+/** Preview only the chosen provider's own account and model, leaving unconfigured rows blank. */
+export function listedBinding(
+  entry: AgentDefinitionListEntry,
+  provider: string,
+): AgentListedProviderBinding | undefined {
+  const bindings = entry.bindings;
+  return bindings.default.providerName === provider
+    ? bindings.default
+    : bindings.overrides.find((binding) => binding.providerName === provider);
+}
+
+/** Source failures affect the whole definition. A provider error affects only its binding. */
 export function definitionLoadError(
   entry: AgentDefinitionListEntry,
   target: string | undefined = entry.bindings.default.providerName,

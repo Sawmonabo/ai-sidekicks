@@ -142,7 +142,7 @@ function CommandPicker(
   );
   const [selected, setSelected] = useState<{ prompt: SessionServerPrompt; line: string }>();
   useLayoutEffect(() => {
-    heldDraft.updateFileMentions(text);
+    heldDraft.updateMentions(text);
   }, [heldDraft, text]);
   const isOpen = prefix !== undefined;
   const { rest } = splitFirstWord(text);
@@ -239,7 +239,8 @@ function CommandPicker(
           const before = text.slice(0, mention.start) + entry.text + " ";
           const value = before + text.slice(mention.end);
           if (!insert(value)) return;
-          if (entry.path !== undefined) heldDraft.updateFileMentions(value, entry.path);
+          if (entry.path !== undefined)
+            heldDraft.updateMentions(value, { fileMentions: [entry.path] });
           queueMicrotask(() => {
             const line = region.current === null ? null : draftLineIn(region.current);
             if (line?.value === value) line.setSelectionRange(before.length, before.length);
@@ -306,9 +307,22 @@ function CommandPicker(
         insert(entry.callForm + " ");
         heldDraft.addSkillPick(entry.pick, entry.callForm);
         return;
-      case "agent":
-        insert(entry.callForm + " ");
+      case "agent": {
+        const value = entry.form.text + " ";
+        if (insert(value) && entry.caller !== entry.form.targetProvider) {
+          heldDraft.updateMentions(value, {
+            agents: [
+              {
+                definitionId: entry.agent.definitionId,
+                updatedAt: entry.agent.updatedAt,
+                callerProvider: entry.caller,
+                form: entry.form,
+              },
+            ],
+          });
+        }
         return;
+      }
       case "argument":
         insert(entry.text);
         return;

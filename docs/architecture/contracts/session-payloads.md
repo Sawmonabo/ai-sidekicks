@@ -377,6 +377,7 @@ interface SessionPendingWorkingFolderChangedPayload {
 interface SessionDraftExtras {
   attachments?: ArtifactId[]; // the files, in staging order
   fileMentions?: string[]; // picked relative paths still present in the text, for display only
+  agents?: QueuedAgentPick[]; // explicit saved bindings that still appear in the draft
   skills?: { name: string; folderPath: string }[]; // the skills picked, in the order picked
   outputSpeedForTurn?: string; // the speed its turn alone runs at
   workspaceId?: WorkspaceId; // the repository the run its send starts binds to

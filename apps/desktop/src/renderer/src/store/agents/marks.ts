@@ -27,14 +27,14 @@ export function indexChildMarks(
       if (
         session === undefined ||
         entry.orphaned ||
-        definitionLoadError(entry) !== undefined ||
         isDisabledInProject(entry, projectId) ||
         !isAvailableInPlace(entry, session.place) ||
         (entry.scope === "project" && entry.projectId !== projectId)
       )
         continue;
-      for (const [provider, form] of Object.entries(entry.callForms)) {
-        if (form === undefined) continue;
+      for (const [provider, forms] of Object.entries(entry.callForms)) {
+        const form = forms?.find((candidate) => candidate.targetProvider === provider);
+        if (form === undefined || definitionLoadError(entry, provider) !== undefined) continue;
         const key = structuralKey([provider, form.identifier]);
         if (entry.scope === "project" && !projectRoles.has(key)) {
           projectRoles.add(key);

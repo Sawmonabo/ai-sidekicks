@@ -155,6 +155,7 @@ pub fn return_staged_resend_statements(
         skills: None,
         skill_picks: resend.skills.clone(),
         file_mentions: resend.file_mentions.clone(),
+        agent_picks: Vec::new(),
         answers_question_id: None,
         output_speed_for_turn: resend.output_speed_for_turn.clone(),
         workspace_id: None,
