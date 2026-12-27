@@ -71,7 +71,11 @@ export function useCloudMessage(
         subscribe: (refresh) =>
           subscribeToSessionEventKinds(
             sessionStore,
-            ["session.converted", "agent.providerBinding.changed"],
+            [
+              "session.converted",
+              "agent.providerBinding.changed",
+              "agent.providerBinding.changeFailed",
+            ],
             refresh,
           ),
       }),

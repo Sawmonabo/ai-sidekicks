@@ -561,11 +561,8 @@ async fn read_catalog_lead(
                 }
                 let stored = read_lead_binding_on(&snapshot, &session_id, read_bound, None, true)?;
                 Ok(stored.map(|stored| CatalogLead {
+                    payer: stored.payer().cloned(),
                     provider: stored.lead.binding.provider_name,
-                    payer: stored
-                        .binding
-                        .map(|leg| leg.spawn_config.provider_account_id)
-                        .or(stored.lead.binding.provider_account_id),
                 }))
             },
         )

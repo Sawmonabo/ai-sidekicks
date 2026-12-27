@@ -99,6 +99,17 @@ pub struct LeadBinding {
     pub binding: Option<RuntimeBinding>,
 }
 
+impl LeadBinding {
+    /// The selected conversation keeps its payer through a pending or failed switch. Before
+    /// first use the lead's pin applies, with no pin leaving the provider's default to resolve.
+    pub fn payer(&self) -> Option<&ProviderAccountId> {
+        self.binding
+            .as_ref()
+            .map(|leg| &leg.spawn_config.provider_account_id)
+            .or(self.lead.binding.provider_account_id.as_ref())
+    }
+}
+
 /// Reads the lead and its binding in one snapshot. A live process can be on a destination
 /// provider before a switch commits. Cold reads follow the recorded lead. Fails on a read error.
 pub async fn read_lead_binding(

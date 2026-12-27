@@ -13,13 +13,19 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::account::registry::RegisteredAccount;
+use sidekicks_provider::account::resolver::{credential_guard, current_account_guard};
 use sidekicks_provider::cloud::store::CloudReadError;
-use sidekicks_session::directory::lookups::write_while_session_exists;
+use sidekicks_session::directory::lookups::session_exists_statement;
+use sidekicks_session::run::agent::lead_binding_guard;
+use sidekicks_session::run::stored_leg::runtime_payer_guard;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
+use sidekicks_store::database::writer::WriteError;
+use sidekicks_store::events::session::read::session_read_bound;
 
-use super::{CloudMethods, internal};
+use super::{CloudMethods, changed_destination, internal};
 
 /// Only a digest of the original request and caller is stored before a task exists.
 pub(super) struct Submission {
@@ -90,8 +96,36 @@ impl Submission {
     pub(super) async fn reserve(
         &self,
         methods: &CloudMethods,
+        payer: &RegisteredAccount,
     ) -> Result<Option<CloudTaskStartResponse>, HandlerError> {
-        let claim = WriteStatement {
+        // Git and environment reads can outlast a move. Pin the selected account in the
+        // same transaction as the claim, leaving the key unused when the payer changed.
+        let lead = methods
+            .matching_payer(self.session, payer)
+            .await?
+            .ok_or_else(changed_destination)?;
+        if (methods.read_bound)(&self.session).is_some() {
+            return Err(changed_destination());
+        }
+        let bound = session_read_bound(&*methods.read_bound, &self.session, None);
+        let mut statements = vec![
+            session_exists_statement(&self.session),
+            lead_binding_guard(&self.session, lead.sequence, bound),
+            runtime_payer_guard(
+                &self.session,
+                &lead.lead,
+                bound,
+                true,
+                lead.binding
+                    .as_ref()
+                    .map(|leg| (&leg.id, &payer.account_id)),
+            ),
+            credential_guard(&payer.account_id, payer.credential_generation, false),
+        ];
+        if lead.payer().is_none() {
+            statements.push(current_account_guard(&payer.account_id, &payer.provider));
+        }
+        statements.push(WriteStatement {
             sql: Cow::Borrowed(
                 "INSERT INTO cloud_submissions (session_id,client_idempotency_key,request_digest)
                         VALUES (@session,@key,@digest)
@@ -102,17 +136,16 @@ impl Submission {
                 text_binding("@key", self.key.as_str()),
                 text_binding("@digest", &self.digest),
             ]),
-            expected_row_count: None,
-        };
-        if write_while_session_exists(&methods.writer, &self.session, claim)
-            .await?
-            .row_count
-            == 1
-        {
-            return Ok(None);
+            expected_row_count: Some(1),
+        });
+        match methods.writer.write(statements).await {
+            Ok(_) => Ok(None),
+            Err(WriteError::Refused { .. }) => {
+                let receipt = self.prior(methods).await?.ok_or_else(changed_destination)?;
+                Ok(Some(receipt))
+            }
+            Err(error) => Err(internal(error)),
         }
-        let receipt = self.prior(methods).await?.ok_or_else(uncertain)?;
-        Ok(Some(receipt))
     }
 
     /// The message and its reply always commit together.

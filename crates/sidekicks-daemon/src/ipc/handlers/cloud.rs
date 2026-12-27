@@ -28,29 +28,33 @@ use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
+use sidekicks_provider::account::registry::RegisteredAccount;
+use sidekicks_provider::account::registry::record::query_registered_account;
+use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::cloud::store::{BringBackCutoff, CloudReadError, PollGroup};
 use sidekicks_provider::cloud::terminal::CloudTerminal;
 use sidekicks_provider::cloud::{CloudOperation, CloudPrompt, CloudTarget, ProviderCloudTasks};
-use sidekicks_provider::driver::ProviderAccountReader;
+use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::{
     provider_failure_refusal, read_provider_failure_words,
 };
 use sidekicks_provider::driver::registry::provider_leg_unsupported;
+use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
 use sidekicks_session::auto_title::message_first_words;
-use sidekicks_session::driver_resolution::{read_session_driver, resolve_admitted_account};
-use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_session::run::stored_leg::{LeadBinding, read_lead_binding_on};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::admission::StartingWork;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
-use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use sidekicks_workspace::git::repository::{has_github_remote, read_remote_source};
 use sidekicks_workspace::working_folder::{
     SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
@@ -74,8 +78,8 @@ pub(crate) struct CloudMethods {
     pub(crate) writer: Arc<DatabaseWriter>,
     /// The session log's readable prefix.
     pub(crate) read_bound: Arc<DamagedFromSequenceReader>,
-    /// The current account and stored sign-in for the session's provider.
-    pub(crate) accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
+    /// Keep a sign-in or home reset from replacing the payer during dispatch.
+    pub(crate) starts: Arc<dyn SessionAccountStarts>,
     /// The terminal needed to submit or pull a cloud conversation.
     pub(crate) terminal: CloudTerminal,
     /// The workspace and checkpoint services.
@@ -85,7 +89,7 @@ pub(crate) struct CloudMethods {
 }
 
 struct Destination {
-    provider: ProviderId,
+    payer: RegisteredAccount,
     target: CloudTarget,
     folder: SessionWorkingFolder,
     cloud: ProviderCloudTasks,
@@ -94,17 +98,10 @@ struct Destination {
 impl Destination {
     fn selection(&self) -> CloudDestination {
         CloudDestination {
-            provider: self.provider.clone(),
+            provider: self.payer.provider.clone(),
             provider_account_id: self.target.account.clone(),
             kind: self.cloud.kind(),
         }
-    }
-
-    fn selected(self, target: &CloudDestination) -> Result<Self, HandlerError> {
-        if self.selection() != *target {
-            return Err(changed_destination());
-        }
-        Ok(self)
     }
 }
 
@@ -119,8 +116,9 @@ fn changed_destination() -> HandlerError {
 enum Access {
     Chat,
     Unsupported(ProviderId),
+    Unavailable,
     Denied(CloudTaskAvailability),
-    Allowed(Destination),
+    Allowed(Box<Destination>),
 }
 
 #[derive(Clone, Copy)]
@@ -138,13 +136,17 @@ pub(crate) fn register_cloud(
     registry.register::<CloudTaskAvailabilityRead, _>(move |request, _: HandlerContext| {
         let methods = Arc::clone(&availability);
         async move {
-            Ok(match methods.access(request.session_id, false).await? {
-                Access::Chat | Access::Unsupported(_) => CloudTaskAvailability::Absent {},
-                Access::Denied(reason) => reason,
-                Access::Allowed(destination) => CloudTaskAvailability::Available {
-                    target: destination.selection(),
+            Ok(
+                match methods.availability(request.session_id, None).await? {
+                    Access::Chat | Access::Unsupported(_) | Access::Unavailable => {
+                        CloudTaskAvailability::Absent {}
+                    }
+                    Access::Denied(reason) => reason,
+                    Access::Allowed(destination) => CloudTaskAvailability::Available {
+                        target: destination.selection(),
+                    },
                 },
-            })
+            )
         }
         .boxed()
     })?;
@@ -159,7 +161,7 @@ pub(crate) fn register_cloud(
         async move {
             let device = context.calling_device("cloud.task.start")?;
             // Keep the receipt even when the submitting window closes.
-            tokio::spawn(async move { methods.start(request, device).await })
+            tokio::spawn(async move { methods.start(request, device, &context.cancellation).await })
                 .await
                 .map_err(internal)?
         }
@@ -334,29 +336,76 @@ impl CloudMethods {
             .await?)
     }
 
-    async fn access(&self, session: SessionId, submitting: bool) -> Result<Access, HandlerError> {
+    // Read the lead, its resumable conversation and the selected sign-in together. A removed
+    // payer must never redirect a cloud operation to the provider's new default.
+    async fn payer(
+        &self,
+        session: SessionId,
+    ) -> Result<(LeadBinding, Option<RegisteredAccount>), HandlerError> {
+        let bound = session_read_bound(&*self.read_bound, &session, None);
+        Ok(self
+            .poller
+            .store
+            .reads
+            .read(
+                ReadLength::Short,
+                move |reader| -> Result<_, DriverMethodReadError> {
+                    let snapshot = reader.unchecked_transaction()?;
+                    let lead = read_lead_binding_on(&snapshot, &session, bound, None, true)?
+                        .ok_or_else(|| session_not_found(&session))?;
+                    let provider = &lead.lead.binding.provider_name;
+                    let selected = match lead.payer() {
+                        Some(id) => CurrentProviderAccount::Current(id.clone()),
+                        None => select_current_account(&snapshot, provider)?,
+                    };
+                    let account = match selected {
+                        CurrentProviderAccount::Current(id) => {
+                            query_registered_account(&snapshot, &id)?
+                                .filter(|account| account.provider == *provider)
+                        }
+                        CurrentProviderAccount::NoneRegistered => None,
+                    };
+                    Ok((lead, account))
+                },
+            )
+            .await?)
+    }
+
+    async fn matching_payer(
+        &self,
+        session: SessionId,
+        expected: &RegisteredAccount,
+    ) -> Result<Option<LeadBinding>, HandlerError> {
+        let (lead, current) = self.payer(session).await?;
+        Ok(current
+            .filter(|payer| expected.same_payer_as(payer))
+            .map(|_| lead))
+    }
+
+    async fn access(
+        &self,
+        session: SessionId,
+        expected: Option<&CloudDestination>,
+    ) -> Result<Access, HandlerError> {
         let folder = self.folder(session).await?;
         if folder.shape != SessionShape::Project {
             return Ok(Access::Chat);
         }
-        let (provider, bound, driver) = read_session_driver::<DriverMethodReadError>(
-            &self.poller.store.reads,
-            &self.poller.providers,
-            self.read_bound.as_ref(),
-            session,
-        )
-        .await?;
-        let Some(cloud) = driver.cloud_tasks() else {
+        let (lead, payer) = self.payer(session).await?;
+        let provider = lead.lead.binding.provider_name;
+        let Some(cloud) = self.poller.providers.lookup(&provider)?.cloud_tasks() else {
             return Ok(Access::Unsupported(provider));
         };
-        let account = resolve_admitted_account(&self.accounts, &provider, bound).await?;
+        let Some(payer) = payer else {
+            return Ok(Access::Unavailable);
+        };
         let Some(target) = self
             .poller
             .store
             .target(
                 session,
                 provider.clone(),
-                account.clone(),
+                payer.account_id.clone(),
                 CloudOperation::Submit(cloud.kind()),
             )
             .await
@@ -364,21 +413,34 @@ impl CloudMethods {
         else {
             return Ok(Access::Unsupported(provider));
         };
-        let mode = self
-            .accounts
-            .require_port()
-            .map_err(internal)?
-            .read_observed_auth_mode(account.clone())
-            .await
-            .map_err(HandlerError::Internal)?;
-        if let Some((reason, message)) = cloud.refusal(mode) {
+        let destination = Box::new(Destination {
+            payer,
+            target,
+            folder,
+            cloud,
+        });
+        if expected.is_some_and(|target| destination.selection() != *target) {
+            return Ok(Access::Unavailable);
+        }
+        if let Some((reason, message)) = destination
+            .cloud
+            .refusal(destination.payer.observed_auth_mode)
+        {
             return Ok(Access::Denied(CloudTaskAvailability::AccountNotEntitled {
                 reason,
                 provider,
                 message: message.to_owned(),
             }));
         }
-        if let ProviderCloudTasks::Tasks(driver) = &cloud
+        Ok(Access::Allowed(destination))
+    }
+
+    async fn check_remote(&self, access: Access, submitting: bool) -> Result<Access, HandlerError> {
+        let Access::Allowed(destination) = &access else {
+            return Ok(access);
+        };
+        let folder = &destination.folder;
+        if let ProviderCloudTasks::Tasks(driver) = &destination.cloud
             && driver.requires_github_remote()
         {
             let found = match &folder.repository {
@@ -392,7 +454,7 @@ impl CloudMethods {
                 {
                     Ok(found) => found,
                     Err(error) if error.kind() == std::io::ErrorKind::NotConnected => {
-                        return Ok(Access::Unsupported(provider));
+                        return Ok(Access::Unsupported(destination.payer.provider.clone()));
                     }
                     Err(error) => return Err(internal(error)),
                 },
@@ -404,12 +466,25 @@ impl CloudMethods {
                 ));
             }
         }
-        Ok(Access::Allowed(Destination {
-            provider,
-            target,
-            folder,
-            cloud,
-        }))
+        Ok(access)
+    }
+
+    async fn availability(
+        &self,
+        session: SessionId,
+        expected: Option<&CloudDestination>,
+    ) -> Result<Access, HandlerError> {
+        let access = self.access(session, expected).await?;
+        let access = self.check_remote(access, false).await?;
+        if let Access::Allowed(destination) = &access
+            && self
+                .matching_payer(session, &destination.payer)
+                .await?
+                .is_none()
+        {
+            return Ok(Access::Unavailable);
+        }
+        Ok(access)
     }
 
     async fn environments(
@@ -417,15 +492,17 @@ impl CloudMethods {
         request: CloudEnvironmentListRequest,
     ) -> Result<CloudEnvironmentListResponse, HandlerError> {
         let session = request.session_id;
-        let Access::Allowed(destination) = self.access(session, false).await? else {
+        let Access::Allowed(destination) =
+            self.availability(session, Some(&request.target)).await?
+        else {
             return Err(changed_destination());
         };
         let Destination {
-            provider,
+            payer,
             target,
             cloud: ProviderCloudTasks::Tasks(driver),
             ..
-        } = destination.selected(&request.target)?
+        } = *destination
         else {
             return Err(changed_destination());
         };
@@ -435,17 +512,19 @@ impl CloudMethods {
             .environments(session, target.account.clone())
             .await
             .map_err(internal)?;
-        if !target.supports(CloudOperation::List) {
-            return Ok(response);
-        }
-        let page = driver
-            .list(target, None, None)
-            .await
-            .map_err(|error| unavailable(&provider, error))?;
-        for environment in page.tasks.into_iter().filter_map(|task| task.environment) {
-            if !response.environments.contains(&environment) {
-                response.environments.push(environment);
+        if target.supports(CloudOperation::List) {
+            let page = driver
+                .list(target, None, None)
+                .await
+                .map_err(|error| unavailable(&payer.provider, error))?;
+            for environment in page.tasks.into_iter().filter_map(|task| task.environment) {
+                if !response.environments.contains(&environment) {
+                    response.environments.push(environment);
+                }
             }
+        }
+        if self.matching_payer(session, &payer).await?.is_none() {
+            return Err(changed_destination());
         }
         Ok(response)
     }
@@ -485,20 +564,52 @@ impl CloudMethods {
         &self,
         request: CloudTaskStartRequest,
         device: DeviceId,
+        cancellation: &CancellationToken,
     ) -> Result<CloudTaskStartResponse, HandlerError> {
         let session = request.session_id;
         let send = submission::Submission::new(&request, &device)?;
         if let Some(receipt) = send.prior(self).await? {
             return Ok(receipt);
         }
+        // Wait for a credential writer before taking the session transition. A competing
+        // send may have finished while we waited, even if the session has since switched.
+        let access = self.access(session, Some(&request.target)).await?;
+        let _credential = if let Access::Allowed(destination) = &access {
+            let hold = self
+                .starts
+                .hold_account_free(destination.target.account.clone());
+            let held = cancellation
+                .run_until_cancelled(hold)
+                .await
+                .ok_or(HandlerError::Canceled)?
+                .map_err(|error| {
+                    DomainError::new(&error.message, RefusalCode::ProviderUnavailable)
+                        .with_source(error)
+                })?;
+            Some(held.ok_or(HandlerError::Canceled)?)
+        } else {
+            None
+        };
         let _admission = self.begin_action()?;
         let _transition = self.active_session(session).await?;
+        if let Some(receipt) = send.prior(self).await? {
+            return Ok(receipt);
+        }
+        if let Access::Allowed(destination) = &access
+            && (self.folder(session).await? != destination.folder
+                || self
+                    .matching_payer(session, &destination.payer)
+                    .await?
+                    .is_none())
+        {
+            return Err(changed_destination());
+        }
         let Destination {
             target,
-            provider,
+            payer,
             folder,
             cloud,
-        } = match self.access(session, true).await? {
+        } = match self.check_remote(access, true).await? {
             Access::Chat => {
                 return Err(DomainError::new(
                     "Only a project session can send to the cloud.",
@@ -509,6 +620,7 @@ impl CloudMethods {
             Access::Unsupported(id) => {
                 return Err(provider_leg_unsupported(&id, ProviderLeg::CloudTasks).into());
             }
+            Access::Unavailable => return Err(changed_destination()),
             Access::Denied(CloudTaskAvailability::GithubRemoteRequired {}) => {
                 return Err(DomainError::new(
                     "Cloud tasks need a GitHub remote.",
@@ -528,8 +640,9 @@ impl CloudMethods {
                 );
             }
             Access::Denied(_) => unreachable!("access denies only a sign-in or remote"),
-            Access::Allowed(destination) => destination.selected(&request.target)?,
+            Access::Allowed(destination) => *destination,
         };
+        let provider = payer.provider.clone();
         let message = MessageText::new(request.prompt.as_str().to_owned()).map_err(internal)?;
         let account = target.account.clone();
         let prompt = CloudPrompt {
@@ -570,7 +683,7 @@ impl CloudMethods {
                     read_remote_source(&self.bring_back.git, folder.place.as_ref(), &prompt.folder)
                         .await
                         .map_err(internal)?;
-                if let Some(receipt) = send.reserve(self).await? {
+                if let Some(receipt) = send.reserve(self, &payer).await? {
                     return Ok(receipt);
                 }
                 let selected = environment
@@ -598,7 +711,7 @@ impl CloudMethods {
                 if request.environment.is_some() || request.attempts.is_some() {
                     return Err(changed_destination());
                 }
-                if let Some(receipt) = send.reserve(self).await? {
+                if let Some(receipt) = send.reserve(self, &payer).await? {
                     return Ok(receipt);
                 }
                 let receipt = driver

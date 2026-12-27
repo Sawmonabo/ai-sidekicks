@@ -616,7 +616,9 @@ pub(crate) async fn register_method_inputs(
         stop_intent,
         mcp_dispatch: Arc::clone(&mcp_dispatch),
     })?;
-    let cloud = cloud.register(builder, &session, &workspace, &worktree_creator, &imports)?;
+    let starts = &accounts.starts;
+    let creator = &worktree_creator;
+    let cloud = cloud.register(builder, &session, &workspace, creator, &imports, starts)?;
     let driver_methods = Arc::new(DriverMethodSources {
         pool: Arc::clone(&reads),
         providers: Arc::clone(&registry),
@@ -640,7 +642,7 @@ pub(crate) async fn register_method_inputs(
         Arc::clone(&review),
         Arc::clone(&driver_methods),
         Arc::clone(&settings),
-        Arc::clone(&accounts.starts),
+        Arc::clone(starts),
     )?;
     let voice = Arc::new(crate::ipc::handlers::voice::VoiceMethods {
         limits: Arc::clone(&limits),
@@ -692,7 +694,7 @@ pub(crate) async fn register_method_inputs(
         creation: Arc::clone(&workspace.creation),
         resume: Arc::new(ParentResume(Arc::clone(&session.provider_sessions))),
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
-        creator: Arc::clone(&worktree_creator),
+        creator: Arc::clone(creator),
         git: git.clone(),
         files,
     });

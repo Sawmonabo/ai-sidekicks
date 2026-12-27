@@ -6,10 +6,9 @@ use std::sync::Arc;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::cloud::store::CloudStore;
 use sidekicks_provider::cloud::terminal::CloudTerminal;
-use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -37,7 +36,6 @@ pub(super) struct CloudStart {
     followers: Arc<SessionEventFollowers>,
     providers: Arc<ProviderRegistry>,
     installations: tokio::sync::watch::Receiver<()>,
-    accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     shell_start: CommandLine,
     scheduler: Arc<Scheduler>,
     stop: CancellationToken,
@@ -58,7 +56,6 @@ impl CloudStart {
             followers: Arc::clone(&start.database.followers),
             providers: Arc::clone(&start.providers.registry),
             installations: start.providers.ports.installation_changes.subscribe(),
-            accounts: Arc::clone(&start.providers.ports.provider_accounts),
             shell_start: shell_mode(start.daemon_program.to_path_buf())?,
             scheduler: Arc::clone(&start.scheduler),
             stop: start.work_stop.clone(),
@@ -76,6 +73,7 @@ impl CloudStart {
         workspace: &WorkspaceServices,
         creator: &Arc<WorktreeCreator>,
         imports: &Arc<SessionImports>,
+        starts: &Arc<dyn SessionAccountStarts>,
     ) -> Result<Arc<CloudMethods>, RegistrationError> {
         let poller = CloudPoller::new(
             self.store,
@@ -89,7 +87,7 @@ impl CloudStart {
             poller,
             writer: self.writer,
             read_bound: self.read_bound,
-            accounts: self.accounts,
+            starts: Arc::clone(starts),
             followers: self.followers,
             terminal: CloudTerminal {
                 terminals: Arc::clone(&session.terminals),
