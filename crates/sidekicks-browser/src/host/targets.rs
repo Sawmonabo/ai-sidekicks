@@ -182,9 +182,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 documents.retain(|_, events| events.strong_count() > 0);
                 documents.insert(id.clone(), Arc::downgrade(page.events()));
             }
-            if prepared.view.owner.is_none() {
-                self.inner.release.wake();
-            }
+            self.inner.release.wake();
             live.insert(id.clone(), prepared.view);
         }
         let view = live.get_mut(id).ok_or(Refusal::NoPage)?;
@@ -248,7 +246,7 @@ impl<L: PageLink + 'static> Browser<L> {
             {
                 self.inner
                     .relay
-                    .close(owner, request, admission, Some(&view.page.target))
+                    .close(owner, request, admission, Some(&view.page.target), None)
                     .await?;
             }
         } else if !view.page.connection.closed() {

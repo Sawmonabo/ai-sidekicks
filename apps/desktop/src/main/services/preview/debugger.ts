@@ -234,6 +234,10 @@ export class PageDebugger {
     }
   }
 
+  public get targetId(): PreviewDebuggerTargetId | undefined {
+    return this.#target;
+  }
+
   public async attach(): Promise<PreviewDebuggerTargetId> {
     const channel = this.#options.contents.debugger;
     if (this.#target !== undefined && channel.isAttached()) return this.#target;

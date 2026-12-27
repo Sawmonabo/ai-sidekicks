@@ -70,6 +70,7 @@ export class PreviewPages implements BrowserPlacementBridge {
         }
         const messageId = page.debugger.relayed;
         if (messageId === undefined) {
+          item.once("done", page.holdDownload());
           item.setSaveDialogOptions({ title: "Save download", defaultPath: item.getFilename() });
           return;
         }
@@ -78,6 +79,7 @@ export class PreviewPages implements BrowserPlacementBridge {
           return;
         }
         stageDownload(item, {
+          release: page.holdDownload(),
           client: this.#client,
           folder: this.#folder,
           pageId: page.pageId,
@@ -101,8 +103,9 @@ export class PreviewPages implements BrowserPlacementBridge {
 
   async #report(page: HostedPage, client: MainDaemonClient): Promise<void> {
     const targetId = await page.debugger.attach();
-    if (this.#client === client)
-      await client.call("preview.page.target.report", { pageId: page.pageId, targetId });
+    if (this.#client !== client || this.#pages.get(page.pageId) !== page) return;
+    await client.call("preview.page.target.report", { pageId: page.pageId, targetId });
+    if (this.#client === client) page.reportVisibility();
   }
 
   public async carry(): Promise<void> {
@@ -137,10 +140,19 @@ export class PreviewPages implements BrowserPlacementBridge {
         }
       }
       case "preview.page.view.close": {
-        const { pageId, sessionId } = request.params;
+        const {
+          page: { pageId, sessionId },
+          ifHidden,
+        } = request.params;
         const page = this.#pages.get(pageId);
-        if (page?.sessionId === sessionId) this.#discard(page);
-        return { received: true };
+        if (page && page.sessionId !== sessionId)
+          throw new Error("That Preview page belongs to another session.");
+        if (page && ifHidden && !page.canRelease(ifHidden)) {
+          page.reportVisibility();
+          return { closed: false };
+        }
+        if (page) this.#discard(page);
+        return { closed: true };
       }
       case "preview.signInPage.open": {
         const { pageId, origin } = request.params;

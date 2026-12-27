@@ -47,6 +47,62 @@ pub struct PreviewPageTargetReportRequest {
     pub page_id: PreviewPageId,
     /// Its debug target.
     pub target_id: PreviewDebuggerTargetId,
+    /// Present only on a visibility change for a target already registered on this connection.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PreviewPageVisibility")]
+    pub visibility: Option<PreviewPageVisibility>,
+}
+
+/// A change in whether the person can see the page, ordered even across a window move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPageVisibility {
+    /// Increasing for the lifetime of the native view.
+    pub revision: SafeInt<0>,
+    /// A visible pane, a person marking its frozen page or a save still using its debugger.
+    pub in_use: bool,
+}
+
+/// The exact hidden interval selected for idle or low-memory release.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewHiddenView {
+    /// The native debugger target.
+    pub target_id: PreviewDebuggerTargetId,
+    /// A page shown and then hidden again starts a new interval.
+    pub revision: SafeInt<0>,
+}
+
+/// A tab close is unconditional. Resource release must still match the hidden view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPageViewCloseRequest {
+    /// The session and its tab.
+    pub page: PreviewPageRequest,
+    /// A release carries the observation main must confirm just before disposing its view.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PreviewHiddenView")]
+    pub if_hidden: Option<PreviewHiddenView>,
+}
+
+/// Whether main disposed the view or kept it because the release was stale.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPageViewCloseResponse {
+    /// False keeps the live tab and its debugger.
+    pub closed: bool,
 }
 
 /// One debugger message for one page, in either direction: the daemon sends a command to main, and
@@ -486,8 +542,8 @@ methods! {
         /// Disposes the page's native view and debugger.
         PreviewPageViewClose = mutation "preview.page.view.close" {
             mutating: true,
-            params: PreviewPageRequest,
-            result: PreviewReceivedResponse,
+            params: PreviewPageViewCloseRequest,
+            result: PreviewPageViewCloseResponse,
             refusals: [],
         },
         /// Sends a debugger command to a page.
@@ -566,7 +622,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           and the sign-in page.",
     definitions: &[
         Definition::read::<PreviewDebuggerTargetId>(),
+        Definition::read::<PreviewPageVisibility>(),
         Definition::read::<PreviewPageTargetReportRequest>(),
+        Definition::read::<PreviewHiddenView>(),
+        Definition::read::<PreviewPageViewCloseRequest>(),
+        Definition::read::<PreviewPageViewCloseResponse>(),
         Definition::read::<PreviewPageDebuggerMessageRequest>(),
         Definition::read::<PreviewReceivedResponse>(),
         Definition::read::<PreviewPageSizeReportRequest>(),

@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import type { PreviewPage } from "@ai-sidekicks/contracts/preview/methods";
 import type {
@@ -37,6 +38,8 @@ import type { PreviewPaneActs } from "./usePreviewPaneActs.js";
 /** The named native view for this pane. A release is scoped to the same window and page. */
 export interface NativePage {
   readonly host: PageHost;
+  /** Even a released tab has a pane rectangle. Restore only when someone can see it. */
+  readonly showing: boolean;
   readonly conditions: PreviewConditions | undefined;
   readonly picture: PreviewPicture | undefined;
   readonly root: React.RefObject<HTMLDivElement | null>;
@@ -52,7 +55,16 @@ export function useNativePage(
   refuse: PreviewPaneActs["refuseLocally"],
 ): NativePage {
   const root = useRef<HTMLDivElement>(null);
-  const windowId = useOwnerWindow().name;
+  const { name: windowId, document } = useOwnerWindow();
+  const [placed, setPlaced] = useState(false);
+  const watchWindow = useCallback(
+    (read: () => void) => {
+      document.addEventListener("visibilitychange", read);
+      return () => document.removeEventListener("visibilitychange", read);
+    },
+    [document],
+  );
+  const showing = useSyncExternalStore(watchWindow, () => !document.hidden) && placed;
   const context = useContext(PreviewKeyContext);
   const snapshot = useKeybindingSnapshot(keybindingOverrides);
   const { handback, mirror } = useMemo(() => {
@@ -149,6 +161,7 @@ export function useNativePage(
       transport: "browser",
       setRect: (sample) => {
         const { bounds, visible, rect } = sample;
+        setPlaced(visible);
         if (placement) {
           moved(sample);
           const bindings = visible && !published ? mirror : undefined;
@@ -171,7 +184,7 @@ export function useNativePage(
     };
   }, [bridge, placement, zoomFactor, failure, mirror, moved]);
   return useMemo(
-    () => ({ host, act, root, conditions, picture }),
-    [host, act, conditions, picture],
+    () => ({ host, showing, act, root, conditions, picture }),
+    [host, showing, act, conditions, picture],
   );
 }

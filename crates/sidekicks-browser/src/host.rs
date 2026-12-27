@@ -48,7 +48,7 @@ pub struct Browser<L> {
 pub(crate) struct Runtime<L> {
     /// One listener scan across project views and open browser pages.
     pub(crate) discovery: Discovery,
-    /// Headless memory pressure and idle release.
+    /// Browser memory pressure and idle release.
     pub(crate) release: crate::pages::release::Release,
     /// The machine tool-change signal and storage root.
     pub(crate) tools: crate::tools::AgentTools,
@@ -163,7 +163,9 @@ impl<L: PageLink + 'static> Browser<L> {
     /// Reattaches a surviving desktop view without reloading its document.
     pub async fn target(&self, owner: u64, request: PreviewPageTargetReportRequest) -> Result<()> {
         let id = request.page_id.clone();
-        self.inner.relay.target(owner, request);
+        if !self.inner.relay.target(owner, request) {
+            return Ok(());
+        }
         if let Some(session_id) = self.inner.pages.owner(id.clone()).await? {
             let browser = self.clone();
             tokio::spawn(async move {
@@ -221,10 +223,16 @@ impl<L: PageLink + 'static> Browser<L> {
         let page = self
             .load(request.session_id, id, url, OpenPage::Preview(server))
             .await?;
-        let released_page_id = if self.inner.relay.link.transport_id().is_none() {
-            self.release_one(Some(&page.page_id)).await?.0
-        } else {
-            None
+        // The opening is already committed. A failed cleanup must not make a retry open it twice.
+        let released_page_id = match self.release_one(Some(&page.page_id)).await {
+            Ok((released, _)) => released,
+            Err(error) => {
+                tracing::warn!(
+                    error = error.as_ref(),
+                    "Couldn't release an inactive browser page"
+                );
+                None
+            }
         };
         Ok(PreviewPageOpenResponse {
             moved_from: moved_from(&page),
@@ -445,7 +453,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 .map(|view| view.page.target.as_str());
             self.inner
                 .relay
-                .close(owner, &request, pending.take(), target)
+                .close(owner, &request, pending.take(), target, None)
                 .await?;
         }
         if let Some(admission) = pending {

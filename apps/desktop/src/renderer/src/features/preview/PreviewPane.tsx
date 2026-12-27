@@ -96,23 +96,24 @@ function SessionPreview({
     [bridge, report, sessionId],
   );
   const restoring = useRef<PreviewPageId | undefined>(undefined);
-  const releasedId = page?.released ? page.pageId : undefined;
+  const releasedId = page?.released && !failed ? page.pageId : undefined;
   useEffect(() => {
-    if (restoring.current === releasedId) return;
+    if (restoring.current === releasedId || (releasedId && !native.showing)) return;
     restoring.current = releasedId;
     if (releasedId) selectPage(releasedId);
-  }, [releasedId, selectPage]);
+  }, [releasedId, native.showing, selectPage]);
   const automatic = useRef(false);
   useEffect(() => {
     if (reading.pages?.pages.length) automatic.current = true;
     else if (reading.servers?.length === 0) automatic.current = false;
-    if (automatic.current || !reading.pages || reading.servers?.length !== 1) return;
+    if (!native.showing || automatic.current || !reading.pages || reading.servers?.length !== 1)
+      return;
     const server = reading.servers[0];
     if (server) {
       automatic.current = true;
       open({ kind: "devServer", port: server.port });
     }
-  }, [reading, open]);
+  }, [reading, open, native.showing]);
   const navigate = (to: PreviewNavigationTarget): void => {
     if (pageId === undefined) {
       if (to.kind === "address") open(to);

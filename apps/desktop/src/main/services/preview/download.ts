@@ -12,6 +12,7 @@ import type { MainDaemonClient } from "../daemon/client/process.js";
 
 interface Staging {
   readonly client: MainDaemonClient;
+  readonly release: () => void;
   readonly folder: string;
   readonly pageId: PreviewPageId;
   readonly messageId: PreviewInputMessageId | null;
@@ -23,7 +24,7 @@ interface Staging {
  * to a random name in the service's folder, and the service decides whether to keep it. */
 export function stageDownload(
   item: DownloadItem,
-  { client, folder, pageId, messageId, signal, onFailure }: Staging,
+  { client, folder, pageId, messageId, signal, onFailure, release }: Staging,
 ): void {
   const fileId = randomUUID() as PreviewStagedFileId;
   const fileName = item.getFilename();
@@ -87,9 +88,11 @@ export function stageDownload(
           await Promise.all([rm(path, { force: true }), rm(`${path}.crdownload`, { force: true })]);
       }
     };
-    void report().catch(() => {
-      onFailure("Couldn’t finish a staged Preview download.");
-    });
+    void report()
+      .catch(() => {
+        onFailure("Couldn’t finish a staged Preview download.");
+      })
+      .finally(release);
   });
   item.on("updated", check);
   item.pause();

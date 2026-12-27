@@ -1,15 +1,16 @@
-//! While headless pages exist, release the oldest unattended one under memory pressure.
+//! While browser pages exist, release the oldest unattended one under memory pressure.
 //! Never wait on a page in use by an agent, workflow or live Preview operation.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_contracts::preview::page::{PreviewPageId, PreviewPageRequest};
+use sidekicks_contracts::preview::page_host::PreviewHiddenView;
 use tokio::sync::{Mutex, Notify};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{Session, index};
+use super::{LivePage, Session, index};
 use crate::cdp::Result;
 use crate::host::Browser;
 use crate::page_link::PageLink;
@@ -17,7 +18,7 @@ use crate::page_link::PageLink;
 const INTERVAL: Duration = Duration::from_millis(1500);
 const UNSEEN: Duration = Duration::from_secs(600);
 
-/// A dormant release loop shared by both background modes.
+/// A dormant release loop shared by the desktop and both background modes.
 pub(crate) struct Release {
     headroom: u64,
     last: Mutex<Option<Instant>>,
@@ -26,7 +27,7 @@ pub(crate) struct Release {
 }
 
 impl Release {
-    /// Waits for the first headless page before reading the system.
+    /// Waits for the first live page before reading the system.
     pub(crate) fn new(headroom: u64, stop: CancellationToken) -> Self {
         Self {
             headroom,
@@ -36,7 +37,7 @@ impl Release {
         }
     }
 
-    /// Starts reading when a background tab is first attached.
+    /// Starts reading when a tab is first attached.
     pub(crate) fn wake(&self) {
         self.awake.notify_one();
     }
@@ -45,12 +46,39 @@ impl Release {
 struct Candidate {
     session: Arc<Session>,
     id: PreviewPageId,
+    state: Unattended,
+}
+
+#[derive(PartialEq, Eq)]
+struct Unattended {
     touched: Instant,
     closed: bool,
+    hidden: Option<PreviewHiddenView>,
 }
 
 impl<L: PageLink + 'static> Browser<L> {
-    /// Performs one bounded memory read per interval only while a headless tab exists.
+    // The session header follows the catalog even with the pane closed. Only
+    // the owner of the actual target can say whether it is still on screen.
+    fn unattended(&self, id: &PreviewPageId, view: &LivePage) -> Option<Unattended> {
+        let mut touched = view.touched;
+        let closed = view.page.connection.closed();
+        let hidden = if let Some(owner) = view.owner
+            && (!closed || self.inner.relay.link.transport_id() == Some(owner))
+        {
+            let (since, hidden) = self.inner.relay.hidden(owner, id, &view.page.target)?;
+            touched = touched.max(since);
+            Some(hidden)
+        } else {
+            None
+        };
+        Some(Unattended {
+            touched,
+            closed,
+            hidden,
+        })
+    }
+
+    /// Performs one bounded memory read per interval only while an unattended page exists.
     pub(crate) fn release_inactive_pages(&self) {
         let browser = self.clone();
         tokio::spawn(async move {
@@ -89,29 +117,21 @@ impl<L: PageLink + 'static> Browser<L> {
                 active = true;
                 continue;
             };
-            let frame = session.updates.borrow();
-            let visible = usize::try_from(frame.active_index.get())
-                .ok()
-                .and_then(|at| frame.pages.get(at));
-            for (id, page) in live.iter().filter(|(_, page)| page.owner.is_none()) {
+            for (id, page) in live.iter() {
                 active = true;
-                let closed = page.page.connection.closed();
-                if !closed
-                    && (Some(id) == except
-                        || session.updates.receiver_count() > 0
-                            && visible.is_some_and(|tab| tab.page_id == *id))
-                {
+                if Some(id) == except {
                     continue;
                 }
-                if oldest
-                    .as_ref()
-                    .is_none_or(|other| closed && !other.closed || page.touched < other.touched)
-                {
+                let Some(state) = self.unattended(id, page) else {
+                    continue;
+                };
+                if oldest.as_ref().is_none_or(|other| {
+                    (!state.closed, state.touched) < (!other.state.closed, other.state.touched)
+                }) {
                     oldest = Some(Candidate {
                         session: Arc::clone(&session),
                         id: id.clone(),
-                        touched: page.touched,
-                        closed,
+                        state,
                     });
                 }
             }
@@ -119,8 +139,8 @@ impl<L: PageLink + 'static> Browser<L> {
         let Some(candidate) = oldest else {
             return Ok((None, active));
         };
-        if !candidate.closed
-            && candidate.touched.elapsed() < UNSEEN
+        if !candidate.state.closed
+            && candidate.state.touched.elapsed() < UNSEEN
             && tokio::task::spawn_blocking(sidekicks_platforms::available_memory).await??
                 >= self.inner.release.headroom
         {
@@ -132,23 +152,28 @@ impl<L: PageLink + 'static> Browser<L> {
         };
         let Some(view) = live
             .get(&candidate.id)
-            .filter(|view| view.touched == candidate.touched)
+            .filter(|view| self.unattended(&candidate.id, view).as_ref() == Some(&candidate.state))
         else {
             return Ok((None, true));
         };
         let mut frame = session.list();
         let at = index(&frame, &candidate.id)?;
-        if !candidate.closed
-            && session.updates.receiver_count() > 0
-            && usize::try_from(frame.active_index.get()).ok() == Some(at)
-        {
-            return Ok((None, true));
-        }
         let request = PreviewPageRequest {
             session_id: session.id,
             page_id: candidate.id.clone(),
         };
-        self.dispose(&request, view, None).await?;
+        if let (Some(owner), Some(hidden)) = (view.owner, candidate.state.hidden) {
+            if !self
+                .inner
+                .relay
+                .close(owner, &request, None, Some(&view.page.target), Some(hidden))
+                .await?
+            {
+                return Ok((None, true));
+            }
+        } else {
+            self.dispose(&request, view, None).await?;
+        }
         live.remove(&candidate.id);
         frame.pages[at].released = true;
         self.inner.pages.save(session, frame).await?;

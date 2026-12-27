@@ -7,6 +7,7 @@ import {
   type WebContentsView,
 } from "electron";
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
+import type { PreviewHiddenView } from "@ai-sidekicks/contracts/preview/page-host";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import { PageKeys } from "./keys.js";
@@ -58,12 +59,19 @@ export class HostedPage {
   #motion = false;
   #marking = false;
   #capture = 0;
+  #visibilityRevision = 0;
+  #attended = false;
+  #downloads = 0;
   #dock: Rectangle | undefined;
   #stopDock: (() => void) | undefined;
   #detached = false;
   readonly #keys: PageKeys;
   #inputGeneration = 0;
   readonly ready: Promise<void>;
+
+  readonly #visibilityChanged = (): void => {
+    if (this.#attended !== this.#inUse()) this.reportVisibility();
+  };
 
   public constructor(options: PageOptions) {
     this.#options = options;
@@ -275,6 +283,56 @@ export class HostedPage {
     });
   }
 
+  #inUse(): boolean {
+    if (this.#downloads || this.#marking) return true;
+    const placement = this.#placement;
+    return (
+      !!placement &&
+      placement.address.visible !== null &&
+      !placement.window.isDestroyed() &&
+      placement.window.isVisible() &&
+      !placement.window.isMinimized()
+    );
+  }
+
+  /** A surviving target sends its current state again after reconnecting. */
+  public reportVisibility(): void {
+    if (this.#closed || !this.sessionId) return;
+    this.#attended = this.#inUse();
+    const revision = ++this.#visibilityRevision;
+    const targetId = this.debugger.targetId;
+    if (!targetId) return;
+    void this.#options
+      .client()
+      ?.call("preview.page.target.report", {
+        pageId: this.pageId,
+        targetId,
+        visibility: { revision, inUse: this.#attended },
+      })
+      .catch(() => {
+        this.#options.onFailure("Couldn’t report whether the Preview page is in use.");
+      });
+  }
+
+  /** Recheck in main, synchronously with disposal, including changes still in transit. */
+  public canRelease(expected: PreviewHiddenView): boolean {
+    return (
+      expected.targetId === this.debugger.targetId &&
+      expected.revision === this.#visibilityRevision &&
+      !this.#inUse()
+    );
+  }
+
+  /** Keep the original debugger through the transfer's last report. */
+  public holdDownload(): () => void {
+    this.#downloads++;
+    this.#visibilityChanged();
+    return () => {
+      this.#downloads--;
+      this.#visibilityChanged();
+    };
+  }
+
   public place(placement: Placement): void {
     const { window, document, address } = placement;
     if (this.#placement?.window !== window) {
@@ -282,11 +340,16 @@ export class HostedPage {
       this.#clip.addChildView(this.#view);
       window.contentView.addChildView(this.#clip);
       window.once("closed", this.release);
+      window.on("show", this.#visibilityChanged);
+      window.on("hide", this.#visibilityChanged);
+      window.on("minimize", this.#visibilityChanged);
+      window.on("restore", this.#visibilityChanged);
       document.once("render-process-gone", this.release);
       document.once("did-start-navigation", this.release);
       document.once("destroyed", this.release);
     }
     this.#placement = placement;
+    this.#visibilityChanged();
     if (address.bindings) {
       this.#inputGeneration++;
       this.#keys.update(address.bindings);
@@ -319,6 +382,11 @@ export class HostedPage {
     this.#frozen = false;
     const { window, document } = prior;
     window.off("closed", this.release);
+    window.off("show", this.#visibilityChanged);
+    window.off("hide", this.#visibilityChanged);
+    window.off("minimize", this.#visibilityChanged);
+    window.off("restore", this.#visibilityChanged);
+    this.#visibilityChanged();
     document.off("render-process-gone", this.release);
     document.off("did-start-navigation", this.release);
     document.off("destroyed", this.release);
@@ -335,10 +403,11 @@ export class HostedPage {
   public async capture(forMarks: boolean): Promise<PreviewPicture | undefined> {
     if (!forMarks && (this.#frozen || this.#marking)) return undefined;
     this.#motion = !forMarks;
-    this.#marking = forMarks;
-    const sequence = ++this.#capture;
     const placement = this.#placement;
     if (!placement || this.#closed || placement.address.visible === null) return undefined;
+    this.#marking = forMarks;
+    this.#visibilityChanged();
+    const sequence = ++this.#capture;
     const dock = this.#dock;
     const tools = dock === undefined ? undefined : this.contents.devToolsWebContents;
     const part = this.#pageBounds();
@@ -405,6 +474,7 @@ export class HostedPage {
     this.#capture++;
     this.#motion = motion;
     this.#marking = !motion;
+    this.#visibilityChanged();
     this.#frozen = true;
     this.#view.setVisible(false);
     this.#clip.setVisible(false);

@@ -71,8 +71,11 @@ impl Inspector {
             close: Some(Box::new(move || {
                 tokio::spawn(async move {
                     if browser.inner.relay.link.transport_id() == Some(owner)
-                        && let Err(error) =
-                            browser.inner.relay.close(owner, &request, None, None).await
+                        && let Err(error) = browser
+                            .inner
+                            .relay
+                            .close(owner, &request, None, None, None)
+                            .await
                     {
                         tracing::warn!(
                             error = error.as_ref(),
