@@ -55,31 +55,47 @@ Each machine keeps its own verified view of the account's devices, which the cha
 -- Owner: Plan-025
 -- The verified chain, append-only. Kept until the account is gone; a forgotten device's
 -- `device.revoked` stays in it.
+-- A sign-out retains the verified prefix for this issuer and hosted account.
+-- A later sign-in can only extend the chain, never replace its opening or fork it.
 CREATE TABLE trust_statements (
-  statement_hash    TEXT PRIMARY KEY,             -- the statement's own hash, which the next statement names
-  previous_hash     TEXT,                         -- the hash of the statement before it; NULL for the chain's first
-  kind              TEXT NOT NULL
-                    CHECK(kind IN ('device.linked', 'device.renamed', 'device.revoked',
-                                   'account.passkey.added', 'account.passkey.removed',
-                                   'machine.added', 'machine.renamed', 'machine.removed')),
-  statement         BLOB NOT NULL                 -- the signed statement as verified, signed by a machine key, a device key or a passkey
+  position          INTEGER PRIMARY KEY,
+  relay_origin      TEXT NOT NULL,
+  user_id           TEXT NOT NULL,
+  statement_hash    TEXT NOT NULL,
+  previous_hash     TEXT,
+  kind              TEXT NOT NULL CHECK (kind IN (
+    'device.linked', 'device.renamed', 'device.revoked', 'account.passkey.added',
+    'account.passkey.removed', 'machine.added', 'machine.renamed', 'machine.removed'
+  )),
+  statement         BLOB NOT NULL,
+  UNIQUE (relay_origin, user_id, statement_hash),
+  UNIQUE (relay_origin, user_id, previous_hash)
 ) STRICT;
+
+CREATE UNIQUE INDEX idx_trust_statements_opening
+  ON trust_statements(relay_origin, user_id) WHERE previous_hash IS NULL;
+CREATE INDEX idx_trust_statements_order
+  ON trust_statements(relay_origin, user_id, position);
 
 -- Owner: Plan-025
 -- One row per device the chain trusts or has revoked. Kept until the account is gone; a
 -- forgotten device's row goes.
 CREATE TABLE trusted_devices (
   device_id               TEXT PRIMARY KEY,
+  relay_origin            TEXT NOT NULL,
+  user_id                 TEXT NOT NULL,
   public_key              BLOB NOT NULL,
   key_algorithm           TEXT NOT NULL
                           CHECK(key_algorithm IN ('p256', 'ed25519')),  -- every public key carries its algorithm, because the Secure Enclave has no Ed25519
   name                    TEXT NOT NULL,
   platform                TEXT NOT NULL,
-  trusted_by_statement    TEXT NOT NULL REFERENCES trust_statements(statement_hash),  -- the statement that trusts it
+  trusted_by_statement    TEXT NOT NULL,  -- the statement that trusts it
   revoked_at              TEXT,                   -- NULL while trusted
   notification_settings   TEXT,                   -- JSON: the device's switches {notifyOutsideTheApp, countOnAppIcon, kinds}, handed over by device.notificationSettings.update; the device holds the source of truth
   push_key                BLOB,                   -- the key a push notice to this device is sealed to
   web_push_keys           TEXT,                   -- JSON: the web client's subscription keys {p256dh, auth}; NULL on every other device
+  FOREIGN KEY (relay_origin, user_id, trusted_by_statement)
+    REFERENCES trust_statements(relay_origin, user_id, statement_hash) ON DELETE CASCADE,
   CHECK(revoked_at IS NULL OR (notification_settings IS NULL AND push_key IS NULL AND web_push_keys IS NULL))  -- the switches and push keys are kept until the device is revoked
 ) STRICT;
 

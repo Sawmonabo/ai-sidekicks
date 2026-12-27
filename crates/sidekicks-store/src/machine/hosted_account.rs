@@ -14,6 +14,7 @@ use sidekicks_contracts::wire::id::IdError;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 
 use super::registry::MachineRegistry;
+use super::registry::trust::TrustedSuffix;
 use crate::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool, ReadLength};
 use crate::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -120,20 +121,21 @@ pub async fn read_hosted_account(
     }))
 }
 
-/// Records the verified sign-in and registers the local owner in the same transaction.
+/// Records the verified sign-in, new trust statements and local owner in one transaction.
 /// A different issuer would change the relying party, so that write fails.
 pub async fn record_hosted_sign_in(
     machines: &MachineRegistry,
     relay_origin: &SiteOrigin,
     user: AccountReadResponse,
+    trust: TrustedSuffix,
 ) -> Result<HostedAccount, WriteError> {
-    machines
-        .register_local_owner(WriteStatement {
-            sql: Cow::Borrowed(RECORD_HOSTED_SIGN_IN_SQL),
-            bindings: identity_bindings(relay_origin, &user),
-            expected_row_count: Some(1),
-        })
-        .await?;
+    let mut writes = vec![WriteStatement {
+        sql: Cow::Borrowed(RECORD_HOSTED_SIGN_IN_SQL),
+        bindings: identity_bindings(relay_origin, &user),
+        expected_row_count: Some(1),
+    }];
+    trust.append_to(&mut writes, relay_origin, user.user_id);
+    machines.register_local_owner(writes).await?;
     Ok(HostedAccount {
         relay_origin: relay_origin.clone(),
         user: Some(user),
@@ -168,22 +170,34 @@ fn identity_bindings(relay_origin: &SiteOrigin, user: &AccountReadResponse) -> S
 
 /// Records this machine as signed out, with the relay's `cause` kept until the next sign-in, or
 /// none for the person's own sign-out; the relay stays. Fails as the write does, and when no relay
-/// was recorded first.
+/// was recorded first. Only confirmed account deletion also drops its retained trust.
 pub async fn record_hosted_sign_out(
     writer: &DatabaseWriter,
     cause: Option<AccountSignOutCause>,
+    account_deleted: bool,
 ) -> Result<(), WriteError> {
     let cause =
         cause.map(|cause| serde_json::to_value(cause).expect("a sign-out cause writes as JSON"));
     let cause = cause
         .as_ref()
         .map(|cause| cause.as_str().expect("a sign-out cause writes as one word"));
-    writer
-        .write(vec![WriteStatement {
-            sql: Cow::Borrowed(UPDATE_HOSTED_SIGN_OUT_SQL),
-            bindings: StatementBindings::Named(vec![nullable_text_binding("@cause", cause)]),
-            expected_row_count: Some(1),
-        }])
-        .await?;
+    let mut writes = Vec::new();
+    if account_deleted {
+        writes.push(WriteStatement {
+            sql: Cow::Borrowed(
+                "DELETE FROM trust_statements
+                WHERE (relay_origin, user_id) = (SELECT relay_origin, user_id
+                    FROM hosted_account WHERE singleton = 1)",
+            ),
+            bindings: StatementBindings::None,
+            expected_row_count: None,
+        });
+    }
+    writes.push(WriteStatement {
+        sql: Cow::Borrowed(UPDATE_HOSTED_SIGN_OUT_SQL),
+        bindings: StatementBindings::Named(vec![nullable_text_binding("@cause", cause)]),
+        expected_row_count: Some(1),
+    });
+    writer.write(writes).await?;
     Ok(())
 }

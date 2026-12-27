@@ -80,7 +80,7 @@ struct Session {
     credentials: Option<Credentials>,
     due: Option<SystemTime>,
     retry: usize,
-    has_unsaved_sign_out: bool,
+    pending_sign_out: Option<sign_out::SignOut>,
     name_unsaved: bool,
 }
 
@@ -136,7 +136,7 @@ impl HostedSignIn {
             attempt: None,
             due: None,
             retry: 0,
-            has_unsaved_sign_out: false,
+            pending_sign_out: None,
             name_unsaved: false,
         };
         if session.signed_in() {

@@ -26,7 +26,7 @@ impl InstantJob for HostedSignIn {
             }
             if session.attempt.is_some() {
                 self.end_attempt(&mut session, Some(AccountSignInLastAttempt::Expired {}));
-            } else if session.has_unsaved_sign_out {
+            } else if session.pending_sign_out.is_some() {
                 if let Err(error) = self.flush_sign_out(&mut session).await {
                     tracing::error!(
                         error = error.as_ref() as &dyn std::error::Error,
@@ -47,7 +47,7 @@ impl InstantJob for HostedSignIn {
                 {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,
-                        "could not refresh the hosted account name"
+                        "could not refresh the hosted account and its trust statements"
                     );
                 }
             }

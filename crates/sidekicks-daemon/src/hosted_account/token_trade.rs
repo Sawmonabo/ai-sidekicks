@@ -32,6 +32,8 @@ pub(super) struct Credentials {
     pub(super) key: Arc<DpopKey>,
     pub(super) refresh_token: RefreshToken,
     pub(super) needs_write: bool,
+    /// Recheck the retained history after rotation before using this grant for account changes.
+    pub(super) trust_due: bool,
     pub(super) calls: SignedCalls,
     pub(super) expires_at: SystemTime,
 }
@@ -88,11 +90,11 @@ impl HostedSignIn {
             self.refresh(session).await
         };
         if let Err(error) = &result {
-            if let Some(cause) = error
+            if let Some(decision) = error
                 .downcast_ref::<RelayOAuthError>()
-                .and_then(sign_out_cause)
+                .and_then(issuer_sign_out)
             {
-                self.clear_sign_in(session, SignOut::Revoked(cause)).await?;
+                self.clear_sign_in(session, decision).await?;
             } else if session.signed_in() {
                 let delay = if let Some(delay) = retry_wait(session.retry) {
                     session.retry += 1;
@@ -154,6 +156,7 @@ impl HostedSignIn {
             calls,
             refresh_token,
             needs_write: true,
+            trust_due: true,
             expires_at: started + Duration::from_secs(u64::from(expires_in)),
         });
         session.retry = 0;
@@ -195,10 +198,12 @@ impl HostedSignIn {
         Ok(())
     }
 
-    pub(super) async fn signed_calls<'session>(
+    /// Finish any unconfirmed rotation before selecting an access token. Only a
+    /// successful trade can replace the current credentials.
+    pub(super) async fn ensure_credentials(
         self: &Arc<Self>,
-        session: &'session mut Session,
-    ) -> Result<&'session SignedCalls, AccountError> {
+        session: &mut Session,
+    ) -> Result<(), AccountError> {
         if !session.signed_in() {
             return Err("no account is signed in".into());
         }
@@ -216,29 +221,32 @@ impl HostedSignIn {
         {
             self.trade(session).await?;
         }
-        Ok(&session
-            .credentials
-            .as_ref()
-            .expect("a successful trade supplied the access token")
-            .calls)
+        Ok(())
     }
 }
 
-fn sign_out_cause(error: &RelayOAuthError) -> Option<AccountSignOutCause> {
+// Called under the same session lock that issued the refresh. An invalid grant
+// without a description includes a completed sign-out. Do not invent a cause.
+fn issuer_sign_out(error: &RelayOAuthError) -> Option<SignOut> {
     let RelayOAuthError::Refused {
         error: OAuthErrorCode::InvalidGrant,
-        description: Some(description),
+        description,
     } = error
     else {
         return None;
     };
-    match description {
-        OAuthErrorDescription::ReusedSignIn => Some(AccountSignOutCause::ReusedSignIn),
-        OAuthErrorDescription::UnusedSignIn => Some(AccountSignOutCause::UnusedSignIn),
-        OAuthErrorDescription::MachineRemoved | OAuthErrorDescription::AccountDeleted => {
-            Some(AccountSignOutCause::MachineRemoved)
+    let cause = match description {
+        Some(OAuthErrorDescription::ReusedSignIn) => Some(AccountSignOutCause::ReusedSignIn),
+        Some(OAuthErrorDescription::UnusedSignIn) => Some(AccountSignOutCause::UnusedSignIn),
+        Some(OAuthErrorDescription::MachineRemoved) => Some(AccountSignOutCause::MachineRemoved),
+        Some(OAuthErrorDescription::AccountDeleted) => {
+            return Some(SignOut::Deleted(Some(AccountSignOutCause::MachineRemoved)));
         }
-        OAuthErrorDescription::MachineKeyChanged => Some(AccountSignOutCause::MachineKeyChanged),
-        OAuthErrorDescription::ClockSkewed | OAuthErrorDescription::Declined => None,
-    }
+        Some(OAuthErrorDescription::MachineKeyChanged) => {
+            Some(AccountSignOutCause::MachineKeyChanged)
+        }
+        Some(OAuthErrorDescription::ClockSkewed | OAuthErrorDescription::Declined) => return None,
+        None => None,
+    };
+    Some(SignOut::Revoked(cause))
 }

@@ -14,6 +14,8 @@ use crate::database::statement::{StatementBindings, WriteStatement, text_binding
 use crate::database::writer::{DatabaseWriter, WriteError};
 use crate::machine::local::LocalMachine;
 
+pub mod trust;
+
 /// The statements [`MachineRegistry`] prepares on a read connection: the other owner's row.
 pub const MACHINE_REGISTRY_STATEMENT_CAPACITY: usize = 1;
 
@@ -70,14 +72,10 @@ impl MachineRegistry {
     /// A hosted account never takes the place of the local owner in policy checks.
     pub(super) async fn register_local_owner(
         &self,
-        sign_in: WriteStatement,
+        mut sign_in: Vec<WriteStatement>,
     ) -> Result<(), WriteError> {
-        self.writer
-            .write(vec![
-                self.registration(&self.machine.owner_user_id),
-                sign_in,
-            ])
-            .await?;
+        sign_in.push(self.registration(&self.machine.owner_user_id));
+        self.writer.write(sign_in).await?;
         Ok(())
     }
 

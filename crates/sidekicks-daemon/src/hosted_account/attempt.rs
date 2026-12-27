@@ -2,15 +2,15 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use oauth2::{CsrfToken, PkceCodeChallenge};
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::account::methods::AccountReadResponse;
 use sidekicks_contracts::account::oauth::{
-    OAuth32ByteValue, OAuthAuthorizationCodeGrant, OAuthAuthorizationCodeRequest,
-    OAuthAuthorizationCodeResponse, OAuthClientId, OAuthCodeChallengeMethodS256, OAuthCodeVerifier,
-    OAuthPushedAuthorizationRequest, OAuthResponseTypeCode,
+    OAuth32ByteValue, OAuthAuthorizationCodeGrant, OAuthAuthorizationCodeRequest, OAuthClientId,
+    OAuthCodeChallengeMethodS256, OAuthCodeVerifier, OAuthPushedAuthorizationRequest,
+    OAuthResponseTypeCode,
 };
 use sidekicks_contracts::account::sign_in::{
     AccountSignInAddress, AccountSignInAttemptId, AccountSignInCodeSubmitRequest,
@@ -35,6 +35,7 @@ use sidekicks_mcp::oauth::redirect_receiver::{
 use sidekicks_mcp::sign_in::registration::{RELAY_ADDRESS, RelayAddress};
 use sidekicks_store::machine::hosted_account::record_hosted_sign_in;
 use sidekicks_store::machine::identity_key::IdentityKeyError;
+use sidekicks_store::machine::registry::trust::TrustedSuffix;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{OwnedMutexGuard, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
@@ -418,11 +419,22 @@ impl HostedSignIn {
         let verified = tokio::select! {
             biased;
             () = grant.cancel.cancelled() => Err(Failure::Refused),
-            result = timeout_at(deadline, verify_sign_in(&calls, &self.services.identity, &grant.request, &form, &reply)) =>
+            result = timeout_at(deadline, verify_sign_in(&self.services, &calls, &grant.origin, &grant.request, &form, &reply)) =>
                 result.unwrap_or(Err(Failure::RelayUnreachable)),
         };
         let outcome = match verified {
-            Ok(()) => self.keep(id, grant, &reply, calls, started, deadline).await,
+            Ok((user, trust)) => {
+                let credentials = Credentials {
+                    key: Arc::clone(&grant.key),
+                    refresh_token: reply.refresh_token.clone(),
+                    needs_write: false,
+                    trust_due: false,
+                    calls,
+                    expires_at: started + Duration::from_secs(u64::from(reply.expires_in)),
+                };
+                self.keep(id, grant, user, credentials, trust, deadline)
+                    .await
+            }
             Err(reason) => Err(reason),
         };
         if outcome.is_err() {
@@ -443,9 +455,9 @@ impl HostedSignIn {
         self: &Arc<Self>,
         id: AccountSignInAttemptId,
         grant: &Grant,
-        reply: &OAuthAuthorizationCodeResponse,
-        calls: SignedCalls,
-        started: SystemTime,
+        user: AccountReadResponse,
+        credentials: Credentials,
+        trust: TrustedSuffix,
         deadline: Instant,
     ) -> Result<(), Failure> {
         let saving = tokio::select! {
@@ -453,17 +465,6 @@ impl HostedSignIn {
             () = grant.cancel.cancelled() => return Err(Failure::Refused),
             result = timeout_at(deadline, Arc::clone(&self.saving).lock_owned()) =>
                 result.map_err(|_elapsed| Failure::CredentialStoreUnavailable)?,
-        };
-        let credentials = Credentials {
-            key: Arc::clone(&grant.key),
-            refresh_token: reply.refresh_token.clone(),
-            needs_write: false,
-            calls,
-            expires_at: started + Duration::from_secs(u64::from(reply.expires_in)),
-        };
-        let user = AccountReadResponse {
-            user_id: reply.sidekicks_user_id,
-            display_name: reply.sidekicks_display_name.clone(),
         };
         let save = async {
             credentials.store(self.services.keychain.as_ref()).await?;
@@ -500,7 +501,13 @@ impl HostedSignIn {
         };
         // Enqueuing the transaction commits the decision. Once queued it can finish even if
         // its waiter drops, so follow the receipt to completion before releasing the lock.
-        let record = match record_hosted_sign_in(&self.services.machines, &grant.origin, user).await
+        let record = match record_hosted_sign_in(
+            &self.services.machines,
+            &grant.origin,
+            user,
+            trust,
+        )
+        .await
         {
             Ok(record) => record,
             Err(error) => {

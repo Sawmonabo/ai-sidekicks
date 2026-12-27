@@ -1,4 +1,5 @@
-//! The key goes first, then the token moves to an outstanding revoke for its original issuer.
+//! Local sign-out removes the key first and saves a revoke. An issuer decision goes to disk
+//! before removing its dead grant so an interruption cannot lose account deletion.
 
 use std::sync::Arc;
 
@@ -13,10 +14,16 @@ use super::token_trade::{AccountError, KEY_ITEM, stored_refresh_token};
 use super::{HostedSignIn, Session};
 
 /// Whether the issuer still needs to receive a revoke after local credentials are removed.
+#[derive(Clone, Copy)]
 pub(super) enum SignOut {
+    /// Sign out here and revoke the family when the issuer is reachable.
     Local,
-    Deleted,
-    Revoked(AccountSignOutCause),
+    /// The current machine cannot use its retained identity.
+    Untrusted(AccountSignOutCause),
+    /// The issuer confirmed deletion here or reported it on renewal.
+    Deleted(Option<AccountSignOutCause>),
+    /// The issuer has already ended this grant.
+    Revoked(Option<AccountSignOutCause>),
 }
 
 impl HostedSignIn {
@@ -57,7 +64,7 @@ impl HostedSignIn {
             .await?;
         calls.delete_account().await.map_err(call_failure)?;
         // The issuer deleted every family. A local cleanup error cannot undo that decision.
-        self.clear_sign_in(&mut session, SignOut::Deleted)
+        self.clear_sign_in(&mut session, SignOut::Deleted(None))
             .await
             .map_err(HandlerError::Internal)
     }
@@ -68,52 +75,34 @@ impl HostedSignIn {
         session: &mut Session,
         reason: SignOut,
     ) -> Result<(), AccountError> {
-        let origin = session
-            .origin()
-            .ok_or("the signed-in account has no issuer")?;
-        let keychain = self.services.keychain.as_ref();
-        let revoke = if matches!(reason, SignOut::Local) {
-            match &session.credentials {
+        let mut failure = None;
+        if matches!(reason, SignOut::Local | SignOut::Untrusted(_)) {
+            let origin = session
+                .origin()
+                .ok_or("the signed-in account has no issuer")?;
+            let keychain = self.services.keychain.as_ref();
+            let token = match &session.credentials {
                 Some(credentials) => Some(credentials.refresh_token.clone()),
                 None => stored_refresh_token(keychain).await?,
-            }
-        } else {
-            // The issuer has already ended this family.
-            None
-        };
-        let mut failure: Option<AccountError> = None;
-        if let Err(error) = keychain.remove(KEY_ITEM).await {
-            if matches!(reason, SignOut::Local) {
-                return Err(Box::new(error));
-            }
-            // A refusal has ended the family even if its local items cannot be removed.
-            tracing::error!(
-                error = &error as &dyn std::error::Error,
-                "the revoked sign-in key could not be removed"
-            );
-            failure = Some(Box::new(error));
+            };
+            keychain.remove(KEY_ITEM).await?;
+            failure = self.revocations.retire(origin, token).await.err();
         }
         session.credentials = None;
         self.schedule(session, None);
-        if let Err(error) = self.revocations.retire(origin, revoke).await {
-            tracing::error!(
-                error = error.as_ref() as &dyn std::error::Error,
-                "the spent refresh token could not be removed"
-            );
-            failure = Some(error);
-        }
         let record = session
             .record
             .as_mut()
             .expect("a signed-in account has a record");
         record.user = None;
         record.signed_out_cause = match reason {
-            SignOut::Local | SignOut::Deleted => None,
-            SignOut::Revoked(cause) => Some(cause),
+            SignOut::Local => None,
+            SignOut::Untrusted(cause) => Some(cause),
+            SignOut::Deleted(cause) | SignOut::Revoked(cause) => cause,
         };
         session.retry = 0;
         session.name_unsaved = false;
-        session.has_unsaved_sign_out = true;
+        session.pending_sign_out = Some(reason);
         self.state.send_replace(session.state(None));
         self.flush_sign_out(session).await?;
         failure.map_or(Ok(()), Err)
@@ -123,14 +112,20 @@ impl HostedSignIn {
         self: &Arc<Self>,
         session: &mut Session,
     ) -> Result<(), AccountError> {
-        if !session.has_unsaved_sign_out {
+        let Some(reason) = session.pending_sign_out else {
             return Ok(());
-        }
+        };
         let cause = session
             .record
             .as_ref()
             .and_then(|record| record.signed_out_cause);
-        if let Err(error) = record_hosted_sign_out(&self.services.writer, cause).await {
+        if let Err(error) = record_hosted_sign_out(
+            &self.services.writer,
+            cause,
+            matches!(reason, SignOut::Deleted(_)),
+        )
+        .await
+        {
             if !self.services.stop.is_cancelled() {
                 let next = retry_wait(session.retry).map(|delay| self.services.clock.now() + delay);
                 session.retry += 1;
@@ -138,9 +133,18 @@ impl HostedSignIn {
             }
             return Err(Box::new(error));
         }
-        session.has_unsaved_sign_out = false;
+        session.pending_sign_out = None;
         session.retry = 0;
         self.schedule(session, None);
+        if matches!(reason, SignOut::Deleted(_) | SignOut::Revoked(_)) {
+            let origin = session
+                .origin()
+                .expect("a signed-out record retains its issuer");
+            let removed = self.services.keychain.remove(KEY_ITEM).await;
+            let retired = self.revocations.retire(origin, None).await;
+            removed?;
+            retired?;
+        }
         Ok(())
     }
 

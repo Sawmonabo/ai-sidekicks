@@ -40,6 +40,28 @@ CREATE TABLE hosted_account (
   CHECK (user_id IS NULL OR signed_out_cause IS NULL)
 ) STRICT;
 
+-- A sign-out retains the verified prefix for this issuer and hosted account.
+-- A later sign-in can only extend the chain, never replace its opening or fork it.
+CREATE TABLE trust_statements (
+  position          INTEGER PRIMARY KEY,
+  relay_origin      TEXT NOT NULL,
+  user_id           TEXT NOT NULL,
+  statement_hash    TEXT NOT NULL,
+  previous_hash     TEXT,
+  kind              TEXT NOT NULL CHECK (kind IN (
+    'device.linked', 'device.renamed', 'device.revoked', 'account.passkey.added',
+    'account.passkey.removed', 'machine.added', 'machine.renamed', 'machine.removed'
+  )),
+  statement         BLOB NOT NULL,
+  UNIQUE (relay_origin, user_id, statement_hash),
+  UNIQUE (relay_origin, user_id, previous_hash)
+) STRICT;
+
+CREATE UNIQUE INDEX idx_trust_statements_opening
+  ON trust_statements(relay_origin, user_id) WHERE previous_hash IS NULL;
+CREATE INDEX idx_trust_statements_order
+  ON trust_statements(relay_origin, user_id, position);
+
 -- This machine's registration: one row per machine and owning user.
 CREATE TABLE machine_trust_state (
   machine_id      TEXT NOT NULL,

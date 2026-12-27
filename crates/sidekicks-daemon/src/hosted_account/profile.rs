@@ -8,7 +8,7 @@ use sidekicks_contracts::account::methods::{
     AccountNameUpdate, AccountNameUpdateRequest, AccountNameUpdateResponse, AccountRead,
     AccountReadResponse,
 };
-use sidekicks_contracts::account::sign_in::AccountSignInState;
+use sidekicks_contracts::account::sign_in::{AccountSignInState, AccountSignOutCause};
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
@@ -16,10 +16,13 @@ use sidekicks_contracts::session::id::UserId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::machine::hosted_account::record_hosted_name;
+use sidekicks_store::machine::identity_key::IdentityKeyError;
 use tokio_util::sync::CancellationToken;
 
 use super::credential_provider::SignedCalls;
 use super::oauth_client::RelayOAuthError;
+use super::sign_out::SignOut;
+use super::statements::{TrustError, verify_trust};
 use super::token_trade::AccountError;
 use super::{HostedSignIn, Session};
 
@@ -116,29 +119,97 @@ impl HostedSignIn {
         if &record.relay_origin != origin || signed_in.user_id != user_id {
             return Err(account_changed());
         }
-        let calls = self.signed_calls(session).await.map_err(|error| {
+        self.ensure_credentials(session).await.map_err(|error| {
             if matches!(&*self.state.borrow(), AccountSignInState::SignedOut { .. }) {
                 not_signed_in()
             } else {
                 call_failure(error)
             }
         })?;
-        if calls.client.relay.origin().ascii_serialization() != origin.as_str() {
+        let pair = session.credentials.as_ref().expect("the grant is current");
+        if pair.calls.client.relay.origin().ascii_serialization() != origin.as_str() {
             return Err(account_changed());
         }
-        let user = tokio::select! {
+        let answer = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(HandlerError::Canceled),
             () = self.services.stop.cancelled() => return Err(HandlerError::Canceled),
-            reply = calls.call::<AccountRead>(&EmptyPayload {}) => reply.map_err(call_failure)?,
+            reply = pair.calls.call::<AccountRead>(&EmptyPayload {}) => reply,
+        };
+        let user = match answer {
+            Ok(user) => user,
+            Err(error) => {
+                // A cached access token alone cannot establish family revocation.
+                // Ask the renewal job once. Never retry the caller's mutation.
+                if !pair.trust_due
+                    && matches!(
+                        error,
+                        RelayOAuthError::UnexpectedStatus(StatusCode::UNAUTHORIZED)
+                    )
+                {
+                    self.schedule(session, Some(self.services.clock.now()));
+                }
+                return Err(call_failure(error));
+            }
         };
         if user.user_id != user_id {
             return Err(account_changed());
         }
+        if pair.trust_due {
+            self.refresh_trust(session, origin, user_id, cancellation)
+                .await?;
+        }
         if cancellation.is_cancelled() || self.services.stop.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
+        let calls = &session
+            .credentials
+            .as_ref()
+            .expect("the verified grant is current")
+            .calls;
         Ok((calls, user))
+    }
+
+    // After a trade the relay must continue this machine's own verified history.
+    // A failed read leaves this check due. Finish a queued append before releasing the lock.
+    async fn refresh_trust(
+        self: &Arc<Self>,
+        session: &mut Session,
+        origin: &SiteOrigin,
+        user_id: UserId,
+        cancellation: &CancellationToken,
+    ) -> Result<(), HandlerError> {
+        let pair = session.credentials.as_mut().expect("the grant is current");
+        let result = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(HandlerError::Canceled),
+            () = self.services.stop.cancelled() => return Err(HandlerError::Canceled),
+            result = verify_trust(&self.services, &pair.calls, origin, user_id, None, None) => result,
+        };
+        let ended = match result {
+            Ok((trust, ended)) => {
+                self.services
+                    .machines
+                    .extend_trust(origin, user_id, trust)
+                    .await
+                    .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                ended
+            }
+            Err(TrustError::Relay(error)) => return Err(call_failure(error)),
+            Err(TrustError::Identity(IdentityKeyError::Lost | IdentityKeyError::Changed)) => {
+                Some(AccountSignOutCause::MachineKeyChanged)
+            }
+            Err(error) => return Err(HandlerError::Internal(Box::new(error))),
+        };
+        if let Some(cause) = ended {
+            self.clear_sign_in(session, SignOut::Untrusted(cause))
+                .await
+                .map_err(HandlerError::Internal)?;
+            self.revocations.send_pending().await;
+            return Err(not_signed_in());
+        }
+        pair.trust_due = false;
+        Ok(())
     }
 
     async fn publish_name(&self, session: &mut Session, user: &AccountReadResponse) {

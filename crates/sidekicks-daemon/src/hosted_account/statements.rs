@@ -4,38 +4,58 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use sha2::{Digest as _, Sha256};
-use sidekicks_contracts::account::methods::{AccountChainOpen, AccountChainOpenRequest};
+use sidekicks_contracts::account::methods::{
+    AccountChainOpen, AccountChainOpenRequest, AccountRead, AccountReadResponse,
+};
 use sidekicks_contracts::account::oauth::{
     OAuthAuthorizationCodeRequest, OAuthAuthorizationCodeResponse, OAuthFirstPasskey,
     OAuthPushedAuthorizationRequest,
 };
-use sidekicks_contracts::account::sign_in::AccountSignInFailureReason as Failure;
+use sidekicks_contracts::account::sign_in::{
+    AccountSignInFailureReason as Failure, AccountSignOutCause,
+};
+use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::device::{DeviceStatementList, DeviceStatementListRequest};
+use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::trust::canonical::{bound_challenge, canonical_bytes, statement_hash};
-use sidekicks_contracts::trust::chain::{check_chain, passkey_checks};
+use sidekicks_contracts::trust::chain::{EndedKey, check_chain, passkey_checks};
 use sidekicks_contracts::trust::passkey::{AuthenticationCheck, CredentialCheck};
 use sidekicks_contracts::trust_statement::{
     AccountPasskeyAddedKind, ChainStatement, ChannelPublicKey, MachineAddedKind,
-    MachineIdentityKey, TrustStatement, TrustStatementSignature,
+    MachineAddedStatement, MachineIdentityKey, TrustStatement, TrustStatementSignature,
     UnsignedAccountPasskeyAddedStatement, UnsignedMachineAddedStatement,
 };
 use sidekicks_contracts::webauthn::ceremony::{AuthenticationResponse, PublicKeyCredentialType};
 use sidekicks_contracts::wire::base64::Base64Text;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
-use sidekicks_store::machine::identity_key::MachineIdentity;
+use sidekicks_store::machine::identity_key::{IdentityKeyError, MachineIdentity};
+use sidekicks_store::machine::registry::trust::{TrustReadError, TrustedSuffix};
 
+use super::HostedSignInStart;
 use super::credential_provider::SignedCalls;
+use super::oauth_client::RelayOAuthError;
 use crate::passkey_check::verify_passkey;
 
-/// A known machine needs no change to the chain. Both forms of admission require local proof.
+/// Verify the signed user before opening the chain. The first machine supplies
+/// its own opening. Every other grant must continue the retained history.
 pub(super) async fn verify_sign_in(
+    services: &HostedSignInStart,
     calls: &SignedCalls,
-    identity: &MachineIdentity,
+    origin: &SiteOrigin,
     request: &OAuthPushedAuthorizationRequest,
     grant: &OAuthAuthorizationCodeRequest,
     reply: &OAuthAuthorizationCodeResponse,
-) -> Result<(), Failure> {
+) -> Result<(AccountReadResponse, TrustedSuffix), Failure> {
+    let user = calls
+        .call::<AccountRead>(&EmptyPayload {})
+        .await
+        .map_err(|error| error.reason())?;
+    if user.user_id != reply.sidekicks_user_id {
+        return Err(Failure::Refused);
+    }
+    let identity = &services.identity;
     let relying_party = calls.client.relay.host_str().ok_or(Failure::Refused)?;
     let origins = [calls.client.relay.origin().ascii_serialization()];
     let identity_key = MachineIdentityKey::Ed25519 {
@@ -44,12 +64,12 @@ pub(super) async fn verify_sign_in(
     let channel_key = ChannelPublicKey::X25519 {
         public_key: request.channel_key.clone(),
     };
-    match (
+    let opening = match (
         &reply.sidekicks_first_passkey,
         &reply.sidekicks_machine_added,
     ) {
-        (None, None) => Ok(()),
-        (Some(_), Some(_)) => Err(Failure::Refused),
+        (None, None) => None,
+        (Some(_), Some(_)) => return Err(Failure::Refused),
         (Some(first), None) => {
             check_first_passkey(first, grant, relying_party, &origins).await?;
             let issued_at = jiff::Timestamp::try_from(calls.client.issued_at())
@@ -79,14 +99,10 @@ pub(super) async fn verify_sign_in(
                     .unwrap_or_else(|| first.browser.clone()),
             };
             let signature = sign(identity, request, &passkey).await?;
-            calls
-                .call::<AccountChainOpen>(&AccountChainOpenRequest {
-                    machine_added,
-                    passkey_added: passkey.sign(signature),
-                })
-                .await
-                .map_err(|error| error.reason())?;
-            Ok(())
+            Some(AccountChainOpenRequest {
+                machine_added,
+                passkey_added: passkey.sign(signature),
+            })
         }
         (None, Some(added)) => {
             if added.machine_id != request.machine_id
@@ -99,33 +115,132 @@ pub(super) async fn verify_sign_in(
             {
                 return Err(Failure::PasskeyNotVerified);
             }
-            let chain = calls
-                .call::<DeviceStatementList>(&DeviceStatementListRequest { after: None })
-                .await
-                .map_err(|error| error.reason())?;
-            let mut verified = BTreeSet::new();
-            for signature in passkey_checks(&chain.statements, relying_party, &origins) {
-                check_assertion(&signature.check).await?;
-                verified.insert(signature.place);
-            }
-            let trusted = check_chain(&chain.statements, &verified)
-                .map_err(|_error| Failure::PasskeyNotVerified)?;
-            let latest = trusted
-                .latest_machine_added
-                .get(&request.machine_id)
-                .ok_or(Failure::PasskeyNotVerified)?;
-            if latest.statement != &TrustStatement::from(added.clone())
-                || !trusted.machines.iter().any(|machine| {
-                    machine.machine_id == &request.machine_id
-                        && machine.identity_key == &identity_key
-                        && machine.channel_key == &channel_key
-                })
-            {
-                return Err(Failure::PasskeyNotVerified);
-            }
-            Ok(())
+            None
         }
+    };
+    let (trust, ended) = verify_trust(
+        services,
+        calls,
+        origin,
+        user.user_id,
+        opening,
+        reply.sidekicks_machine_added.as_ref(),
+    )
+    .await
+    .map_err(|error| match error {
+        TrustError::Relay(error) => error.reason(),
+        TrustError::Invalid => Failure::PasskeyNotVerified,
+        TrustError::Identity(IdentityKeyError::Lost | IdentityKeyError::Changed) => {
+            Failure::MachineKeyChanged
+        }
+        TrustError::Identity(_) | TrustError::History(_) => Failure::CredentialStoreUnavailable,
+    })?;
+    if ended.is_some() {
+        return Err(Failure::MachineKeyChanged);
     }
+    Ok((user, trust))
+}
+
+/// Why this machine could not continue its verified account history.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum TrustError {
+    /// The issuer could not supply the continuation.
+    #[error(transparent)]
+    Relay(#[from] RelayOAuthError),
+    /// This machine's pinned keys were unavailable.
+    #[error(transparent)]
+    Identity(#[from] IdentityKeyError),
+    /// Reading the retained prefix failed.
+    #[error(transparent)]
+    History(#[from] TrustReadError),
+    /// A link, signature or enrollment failed verification.
+    #[error("the account's statement history did not verify")]
+    Invalid,
+}
+
+/// Check the entire history against the pinned issuer, current keys and any
+/// addition the sign-in approved. Refuse forks and invalid proof. A verified change
+/// that ends this machine's own key belongs in history even as its sign-in ends.
+pub(super) async fn verify_trust(
+    services: &HostedSignInStart,
+    calls: &SignedCalls,
+    origin: &SiteOrigin,
+    user_id: UserId,
+    opening: Option<AccountChainOpenRequest>,
+    added: Option<&MachineAddedStatement>,
+) -> Result<(TrustedSuffix, Option<AccountSignOutCause>), TrustError> {
+    if calls.client.relay.origin().ascii_serialization() != origin.as_str() {
+        return Err(TrustError::Invalid);
+    }
+    let relying_party = calls.client.relay.host_str().ok_or(TrustError::Invalid)?;
+    let origins = [origin.as_str().to_owned()];
+    let mut statements = services.machines.read_trust(origin, user_id).await?;
+    let retained = statements.len();
+    let after = statements.last().map(statement_hash);
+    if let Some(opening) = opening {
+        if !statements.is_empty() {
+            return Err(TrustError::Invalid);
+        }
+        calls.call::<AccountChainOpen>(&opening).await?;
+        statements.extend([
+            TrustStatement::from(opening.machine_added),
+            opening.passkey_added.into(),
+        ]);
+    } else {
+        let newer = calls
+            .call::<DeviceStatementList>(&DeviceStatementListRequest {
+                after: after.clone(),
+            })
+            .await?;
+        statements.extend(newer.statements);
+    }
+    let mut verified = BTreeSet::new();
+    for signature in passkey_checks(&statements, relying_party, &origins) {
+        check_assertion(&signature.check)
+            .await
+            .map_err(|_refused| TrustError::Invalid)?;
+        verified.insert(signature.place);
+    }
+    let trusted = check_chain(&statements, &verified).map_err(|_broken| TrustError::Invalid)?;
+    let machine_id = &services.machines.local_machine().machine_id;
+    let latest = trusted
+        .latest_machine_added
+        .get(machine_id)
+        .ok_or(TrustError::Invalid)?;
+    if let Some(added) = added
+        && latest.statement != &TrustStatement::from(added.clone())
+    {
+        return Err(TrustError::Invalid);
+    }
+    let keys = services.identity.key().await?;
+    let active = trusted
+        .machines
+        .iter()
+        .find(|machine| machine.machine_id == machine_id);
+    let ended = match active {
+        Some(machine)
+            if machine.identity_key == &keys.identity_key
+                && machine.channel_key == &keys.channel_key =>
+        {
+            None
+        }
+        _ if after.is_none()
+            || !trusted.ended_keys.iter().any(
+                |key| matches!(key, EndedKey::Machine(ended) if *ended == &keys.identity_key),
+            ) =>
+        {
+            return Err(TrustError::Invalid);
+        }
+        Some(_) => Some(AccountSignOutCause::MachineKeyChanged),
+        None => Some(AccountSignOutCause::MachineRemoved),
+    };
+    Ok((
+        TrustedSuffix {
+            after,
+            statements: statements.split_off(retained),
+        },
+        ended,
+    ))
 }
 
 async fn check_first_passkey(
