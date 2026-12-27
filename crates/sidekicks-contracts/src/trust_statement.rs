@@ -489,6 +489,7 @@ statements! {
     /// A passkey's key ends here.
     AccountPasskeyRemoved = "account.passkey.removed" {
         statement: AccountPasskeyRemovedStatement,
+        unsigned: UnsignedAccountPasskeyRemovedStatement,
         kind: AccountPasskeyRemovedKind,
         previous_hash: TrustStatementHash,
         /// The passkey's credential id.
