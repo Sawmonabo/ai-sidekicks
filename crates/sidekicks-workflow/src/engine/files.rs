@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowRunChainPlace;
+use sidekicks_platforms::Spawner;
+use sidekicks_platforms::wsl::DriveMounts;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::json_list_value;
@@ -19,7 +21,7 @@ use sidekicks_store::database::stored_column::optional_text_column;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::git::turn_snapshot::command_capture::TreeChange;
 use sidekicks_workspace::trust_envelope::{checkout_path, is_contained_at, same_location};
-use sidekicks_workspace::wsl::distribution_place;
+use sidekicks_workspace::wsl::{distribution_place, drive_mounts};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -69,6 +71,7 @@ enum Source {
 }
 
 enum Comparison {
+    Running,
     Changed(HashSet<OsString>),
     Written,
     Unrun,
@@ -107,20 +110,18 @@ impl WorkflowFileWrites {
         Ok(())
     }
 
-    /// Opens the window for a command of an agent or one of its children.
+    /// Opens a trigger window even if the workflow's agent has no checkout for a comparison.
     pub fn agent_command(
         &self,
         run_id: RunId,
         place: Option<Place>,
-        checkout: PathBuf,
+        checkout: Option<PathBuf>,
     ) -> CommandWrites {
         self.begin(
             run_id.to_string(),
             None,
             place,
-            Source::Process {
-                checkout: Some(checkout),
-            },
+            Source::Process { checkout },
         )
     }
 
@@ -229,15 +230,26 @@ impl WorkflowFileWrites {
             .map(|(_, command)| command)
             .chain(&writes.running)
             .filter(|command| {
-                distribution_place(command.place.as_ref()) == distribution_place(place)
+                let guest = distribution_place(command.place.as_ref());
+                // A Windows watcher may see a guest write through a mounted drive.
+                // Keep the receipt now and resolve mounts off the watcher thread.
+                if guest.is_some() && matches!(place, Some(Place::Windows(_))) {
+                    return true;
+                }
+                guest == distribution_place(place) && command.matches(path, None) != Some(false)
             })
-            .filter(|command| command.matches(path) != Some(false))
             .cloned()
             .collect()
     }
 }
 
 impl CommandWrites {
+    /// A checkout-free agent command has started. Notifications collected while the
+    /// provider decided whether to let it run can now be attributed.
+    pub fn command_began(&self) {
+        self.changed.send_replace(Some(Comparison::Running));
+    }
+
     /// Releases pending observations after the exact file replacement succeeded.
     fn written(&self) {
         self.changed.send_replace(Some(Comparison::Written));
@@ -293,7 +305,7 @@ impl CommandWrites {
 
 impl Drop for CommandWrites {
     fn drop(&mut self) {
-        if self.changed.borrow().is_none() {
+        if matches!(*self.changed.borrow(), None | Some(Comparison::Running)) {
             // A lost receipt can follow a committed write. Keep only trigger evidence,
             // never a Review mark. An edit remains restricted to its exact destination.
             self.changed.send_replace(Some(Comparison::Uncovered));
@@ -303,26 +315,44 @@ impl Drop for CommandWrites {
 }
 
 impl Command {
-    fn matches(&self, path: &Path) -> Option<bool> {
+    fn matches(&self, path: &Path, drives: Option<&DriveMounts>) -> Option<bool> {
         let changed = self.changed.borrow();
         if matches!(changed.as_ref(), Some(Comparison::Unrun)) {
             return Some(false);
         }
-        if let Source::Edit(target) = &self.source
-            && !same_location(self.place.as_ref(), target, path)
-        {
-            return Some(false);
-        }
-        if let Source::Process { checkout } = &self.source
-            && checkout
-                .as_ref()
-                .is_none_or(|root| !is_contained_at(self.place.as_ref(), path, root))
-        {
-            return Some(true);
+        let same_target = |target: &Path| match drives {
+            Some(mounts) => mounts
+                .windows_path(target)
+                .is_some_and(|alias| same_location(None, &alias, path)),
+            None => same_location(self.place.as_ref(), target, path),
+        };
+        match &self.source {
+            Source::Edit(target) if !same_target(target) => return Some(false),
+            Source::Process { checkout } => {
+                if drives.is_some_and(|mounts| !mounts.reaches(path)) {
+                    return Some(false);
+                }
+                if checkout.is_none() && self.workflow_session.is_none() && changed.is_none() {
+                    return None;
+                }
+                let captured = checkout.as_ref().is_some_and(|root| match drives {
+                    Some(mounts) => mounts
+                        .windows_path(root)
+                        .is_some_and(|alias| is_contained_at(None, path, &alias)),
+                    None => is_contained_at(self.place.as_ref(), path, root),
+                });
+                if !captured {
+                    return Some(true);
+                }
+            }
+            Source::Edit(_) => {}
         }
         changed.as_ref().map(|comparison| match comparison {
+            Comparison::Changed(paths) if drives.is_some() => {
+                paths.iter().any(|name| same_target(Path::new(name)))
+            }
             Comparison::Changed(paths) => paths.contains(path.as_os_str()),
-            Comparison::Written | Comparison::Uncovered => true,
+            Comparison::Running | Comparison::Written | Comparison::Uncovered => true,
             Comparison::Unrun => false,
         })
     }
@@ -332,10 +362,20 @@ impl Command {
 /// a slower comparison for an earlier batch.
 pub(crate) struct FileObservation {
     path: PathBuf,
+    windows: bool,
     commands: Vec<Arc<Command>>,
 }
 
 impl FileObservation {
+    fn matches(&self, command: &Command, drives: &HashMap<WslPlace, DriveMounts>) -> Option<bool> {
+        if self.windows
+            && let Some(guest) = distribution_place(command.place.as_ref())
+        {
+            return command.matches(&self.path, drives.get(guest));
+        }
+        command.matches(&self.path, None)
+    }
+
     /// Reports whether this notification adds candidates to the burst.
     pub(crate) fn merge(&mut self, other: Self) -> bool {
         if other.commands.is_empty() {
@@ -363,6 +403,7 @@ impl WorkflowEngine {
         let path = path.to_owned();
         FileObservation {
             commands: self.file_writes.candidates(place, &path),
+            windows: matches!(place, Some(Place::Windows(_))),
             path,
         }
     }
@@ -371,6 +412,7 @@ impl WorkflowEngine {
     /// disappeared before comparison. Other changes in the burst can start their own chain.
     pub(crate) async fn file_chain(
         &self,
+        spawner: &Spawner,
         paths: &[FileObservation],
     ) -> Result<(WorkflowRunChainPlace, HashSet<usize>), PortError> {
         let mut stale = HashSet::new();
@@ -409,10 +451,26 @@ impl WorkflowEngine {
                 Ok::<_, PortError>(candidates)
             })
             .await?;
+        let mut drives = HashMap::new();
         for (writer, root, is_from_error) in candidates {
             let Some(matching) = by_writer.remove(writer.as_str()) else {
                 continue;
             };
+            for (index, command) in &matching {
+                if paths[*index].windows
+                    && let Some(guest) = distribution_place(command.place.as_ref())
+                    && !drives.contains_key(guest)
+                {
+                    let mounts = drive_mounts(spawner, guest).await.unwrap_or_else(|error| {
+                        tracing::warn!(%error, "could not read the command's mounted drives");
+                        None
+                    });
+                    drives.insert(
+                        guest.clone(),
+                        mounts.unwrap_or_else(DriveMounts::unavailable),
+                    );
+                }
+            }
             let chain = root.map(|chain_root_run_id| WorkflowRunChainPlace::Joins {
                 chain_root_run_id,
                 is_from_error,
@@ -421,19 +479,19 @@ impl WorkflowEngine {
             if let Some(chain) = &chain
                 && matching
                     .iter()
-                    .any(|(index, command)| command.matches(&paths[*index].path) == Some(true))
+                    .any(|(index, command)| paths[*index].matches(command, &drives) == Some(true))
             {
                 return Ok((chain.clone(), stale));
             }
             for (index, command) in matching {
-                let path = &paths[index].path;
-                if command.matches(path).is_none() {
+                let observation = &paths[index];
+                if observation.matches(command, &drives).is_none() {
                     let mut changes = command.changed.clone();
                     while changes.borrow_and_update().is_none() {
                         changes.changed().await?;
                     }
                 }
-                if command.matches(path) == Some(true) {
+                if observation.matches(command, &drives) == Some(true) {
                     if let Some(chain) = chain {
                         return Ok((chain, stale));
                     }

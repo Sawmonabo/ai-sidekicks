@@ -90,9 +90,9 @@ pub enum CommandWindowRefusal {
 pub trait CommandCapture: Send + Sync {
     /// Opens a window for `start`, before the leg lets the command go; the command is let go once
     /// this answers, either way, and a command whose open failed runs with no window.
-    /// Answers the window opened where the session's capture can cover the command. Fails
-    /// `Refused`, recording nothing, for a session with no checkpoint or a run with no checkout,
-    /// where there is no coverage to lose and nothing an undo could put back. Fails `CaptureFailed`
+    /// Returns the window covering the command. Without a checkpoint or checkout a workflow
+    /// agent still gets a window for file triggers alone. Other callers receive `Refused`
+    /// where there is nothing an undo could put back. Fails `CaptureFailed`
     /// for a failed read or write of the capture once it recorded the command as run uncovered, or,
     /// where that record cannot be written, marked the session's capture failed until its next
     /// capture succeeds, which the undo's preview and its list of uncovered commands show as a

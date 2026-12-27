@@ -17,6 +17,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowStartedBy;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_platforms::Spawner;
 use sidekicks_workspace::file_watch::wsl::EventWatch;
 use sidekicks_workspace::trust_envelope::{linux_suffix, same_location};
 use sidekicks_workspace::wsl::distribution_place;
@@ -267,6 +268,7 @@ pub(super) type Comparison = Result<Option<Occurrence>, PortError>;
 async fn compare(
     id: WorkflowDefinitionId,
     engine: Arc<WorkflowEngine>,
+    spawner: Spawner,
     pending: BTreeMap<OsString, Observation>,
     patterns: Vec<String>,
 ) -> Comparison {
@@ -345,7 +347,7 @@ async fn compare(
         .unzip();
     // Keep the original writer candidates even after the short attribution window.
     let (chain, stale) = loop {
-        match engine.file_chain(&observations).await {
+        match engine.file_chain(&spawner, &observations).await {
             Ok(chain) => break chain,
             Err(error) => {
                 tracing::warn!(
@@ -448,6 +450,7 @@ impl Worker {
                 watch.batch = Batch::Comparing(tasks.spawn(compare(
                     armed.definition.id,
                     Arc::clone(&self.services.engine),
+                    self.services.spawner.clone(),
                     std::mem::take(&mut watch.pending),
                     watch.patterns.clone(),
                 )));

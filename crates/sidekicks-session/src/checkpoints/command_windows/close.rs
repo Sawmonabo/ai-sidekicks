@@ -29,7 +29,10 @@ use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use super::inspection::{Inspection, Report};
 use super::large::{ShadowUpdate, Take, UpdatedShadows};
 use super::versions::{PlannedContent, PlannedVersion, WindowReading};
-use super::{BeforeCapture, OpenWindow, WindowFailure, WindowRecorder, uncovered_close_statements};
+use super::{
+    BeforeCapture, OpenWindow, Registration, WindowFailure, WindowRecorder,
+    uncovered_close_statements,
+};
 use crate::checkpoints::after_images::record;
 use crate::checkpoints::copies::{
     CopyStore, FileCopyError, PendingCopy, copy_hashing, mark_unnamed_keep_session,
@@ -76,9 +79,12 @@ impl super::CommandWindows {
         lock(&recorder.shadow_places).remove(&session_id);
         lock(&recorder.failed_sessions).remove(&session_id);
         lock(&recorder.open_windows).retain(|_, window| {
-            window
-                .as_ref()
-                .is_none_or(|open| open.session_id != session_id)
+            window.as_ref().is_none_or(|open| match open {
+                Registration::Capture(window) => window.session_id != session_id,
+                Registration::Trigger {
+                    session_id: owner, ..
+                } => *owner != session_id,
+            })
         });
         recorder.operations.forget(session_id);
         recorder.closed.notify_waiters();
@@ -176,6 +182,16 @@ impl WindowRecorder {
                     "a command window closed that this daemon run never opened"
                 );
                 return;
+            };
+            let window = match window {
+                Registration::Capture(window) => *window,
+                Registration::Trigger { writes, .. } => {
+                    windows.remove(&window_id);
+                    if end == CommandWindowEnd::Unrun {
+                        writes.unrun();
+                    }
+                    return;
+                }
             };
             let hold = CaptureHold::session_owner(self.data_folder.path(), window.session_id);
             (window, hold)

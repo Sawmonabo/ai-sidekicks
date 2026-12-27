@@ -14,11 +14,14 @@ use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_store::database::stored_column::{place_column, text_column};
+use sidekicks_workflow::runs::ownership::command_placement;
 use sidekicks_workspace::git::diff::branch::recorded_base;
 use sidekicks_workspace::git::turn_snapshot::capture::CheckoutCaptureInput;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
-use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
+use sidekicks_workspace::working_folder::{
+    WorkingFolderReadError, read_held_chat_folder, read_working_folder,
+};
 
 use super::read::read_helper_lead;
 
@@ -174,7 +177,14 @@ pub fn read_command_checkout(
     if let Some(checkout) = read_run_checkout(reader, run)? {
         return Ok(Some(checkout));
     }
-    let folder = read_working_folder(reader, &session_id)?;
+    let folder = match command_placement(reader, session_id, run)? {
+        Some(placement) => match placement.chat_mount_id {
+            Some(mount) => read_held_chat_folder(reader, &session_id, mount)?,
+            // A private workflow must never acquire the session's current repository.
+            None => return Ok(None),
+        },
+        None => read_working_folder(reader, &session_id)?,
+    };
     Ok(
         match (folder.shape, folder.working_folder, folder.repository) {
             (SessionShape::Chat, Some(working_folder), Some(repository)) => Some(RunCheckout {

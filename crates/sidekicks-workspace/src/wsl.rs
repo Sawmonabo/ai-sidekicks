@@ -63,6 +63,7 @@ pub(crate) enum Work {
         Option<sidekicks_contracts::transcript::path::TranscriptPathResolveRequest>,
     ),
     Translate(PathBuf),
+    DriveMounts,
     NativePath(FilesystemPath, Option<Box<ReviewTarget>>),
     List(MachineFolderListFolderRequest),
     Resolve(PathBuf),
@@ -156,6 +157,10 @@ pub async fn serve(
                 target.verify(git, &path).await?;
             }
             stream.reply(&(translated, account)).await
+        }
+        Work::DriveMounts => {
+            let mounts = tokio::task::spawn_blocking(wsl::DriveMounts::read).await??;
+            stream.reply(&mounts).await
         }
         Work::Translate(path) => {
             require_absolute(&path)?;
@@ -325,6 +330,15 @@ pub fn placed_path(path: &Path) -> Result<PlacedPath, RepoRefusal> {
         path: FilesystemPath::new(value).map_err(|_| invalid_path())?,
         place,
     })
+}
+
+/// Read one live mount table for a batch of paths without waking a stopped distribution.
+/// Fails if the running guest cannot supply the table.
+pub async fn drive_mounts(
+    spawner: &Spawner,
+    place: &WslPlace,
+) -> io::Result<Option<wsl::DriveMounts>> {
+    wsl::request_if_running(spawner, place, &Request(Work::DriveMounts)).await
 }
 
 /// The path and its actual disk. A Windows drive reached through a Linux mount stays on Windows.

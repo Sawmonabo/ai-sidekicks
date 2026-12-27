@@ -33,9 +33,9 @@ use crate::run::checkout::RunCheckout;
 mod admission;
 mod receipt;
 
-/// Session state, newest checkpoint, caller, runs, checkout, native helper and managed folder.
+/// Session state, checkpoint, caller, runs, checkout, helper, workflow placement and folder.
 #[cfg(test)]
-const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 7;
+const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 8;
 
 /// Why the checkpoint an edit falls under could not be read; that edit is not recorded.
 #[derive(Debug, thiserror::Error)]

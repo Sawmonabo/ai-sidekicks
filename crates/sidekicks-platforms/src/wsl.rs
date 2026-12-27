@@ -439,20 +439,7 @@ pub fn distribution_of(folder_path: &Path) -> Option<DistributionPath> {
 /// root refused), the drive is one lower-case letter, and each character WSL escapes moves to the
 /// private-use range: `/mnt/c/a:b` gives `C:\a\u{F03A}b`.
 pub fn drive_path_of(path: &str) -> Option<String> {
-    // A `//` start is a UNC share to Windows, never a drive mount.
-    let rooted = path
-        .strip_prefix('/')
-        .filter(|rest| !rest.starts_with('/'))?;
-    let mut names = Vec::new();
-    for name in rooted.split('/') {
-        match name {
-            "" | "." => {}
-            ".." => {
-                names.pop()?;
-            }
-            name => names.push(name),
-        }
-    }
+    let names = absolute_components(path)?;
     let [mount, drive, rest @ ..] = names.as_slice() else {
         return None;
     };
@@ -471,6 +458,94 @@ pub fn drive_path_of(path: &str) -> Option<String> {
         drive_path.extend(name.chars().map(escape_for_windows));
     }
     Some(drive_path)
+}
+
+fn absolute_components(path: &str) -> Option<Vec<&str>> {
+    // A `//` start is a UNC share to Windows, never a drive mount.
+    let rooted = path
+        .strip_prefix('/')
+        .filter(|rest| !rest.starts_with('/'))?;
+    let mut names = Vec::new();
+    for name in rooted.split('/') {
+        match name {
+            "" | "." => {}
+            ".." => {
+                names.pop()?;
+            }
+            name => names.push(name),
+        }
+    }
+    Some(names)
+}
+
+/// A distribution's drive aliases, deepest first. A non-drive mount masks its parent.
+#[derive(Serialize, Deserialize)]
+pub struct DriveMounts {
+    aliases: Vec<(String, Option<PathBuf>)>,
+    unavailable: bool,
+}
+
+impl DriveMounts {
+    /// Read in the guest's own namespace. Fails if the mount table cannot be read.
+    pub fn read() -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let entries = crate::linux::mount_info::drive_locations()?;
+            Ok(Self {
+                aliases: entries
+                    .into_iter()
+                    .filter_map(|(point, root)| {
+                        Some((point.into_os_string().into_string().ok()?, root))
+                    })
+                    .collect(),
+                unavailable: false,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    /// An exited guest may have written through any drive. Keep default mount spellings
+    /// for exact edit matches when the guest can no longer report its aliases.
+    pub fn unavailable() -> Self {
+        Self {
+            aliases: Vec::new(),
+            unavailable: true,
+        }
+    }
+
+    /// Resolve an absolute guest spelling to its mounted Windows entry, preserving escaped names.
+    pub fn windows_path(&self, guest: &Path) -> Option<PathBuf> {
+        if self.unavailable {
+            return drive_path_of(guest.to_str()?).map(PathBuf::from);
+        }
+        let names = absolute_components(guest.to_str()?)?;
+        for (point, root) in &self.aliases {
+            let mut remaining = names.iter().copied();
+            if point
+                .split('/')
+                .filter(|name| !name.is_empty())
+                .all(|name| remaining.next() == Some(name))
+            {
+                let mut path = root.clone()?;
+                path.extend(remaining.map(escape_name));
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    /// Whether a process in this distribution can write to this Windows subtree.
+    pub fn reaches(&self, path: &Path) -> bool {
+        let rules = PathRules::Windows;
+        let observed = rules.comparable_components(path);
+        self.unavailable
+            || self
+                .aliases
+                .iter()
+                .filter_map(|(_, root)| root.as_ref())
+                .any(|root| observed.starts_with(&rules.comparable_components(root)))
+    }
 }
 
 impl DistributionPath {

@@ -187,6 +187,34 @@ pub(crate) fn mount_entries(mount_info: &str) -> impl Iterator<Item = MountEntry
     mount_info.lines().filter_map(read_entry)
 }
 
+/// The Windows roots visible to this distribution, including bind-mounted subtrees.
+/// Keep overlaid mount points under them so an unrelated Linux file remains local.
+pub(crate) fn drive_locations() -> io::Result<Vec<(PathBuf, Option<PathBuf>)>> {
+    let table = checked_mount_table()?;
+    let mut drives = Vec::new();
+    for entry in mount_entries(&table) {
+        if let Some(root) = entry.windows_location(&entry.root)?
+            && mount_holding(&table, &entry.mount_point).is_some_and(|top| top.id == entry.id)
+        {
+            drives.push((entry.mount_point, Some(root)));
+        }
+    }
+    let mut covered = Vec::new();
+    for entry in mount_entries(&table) {
+        if drives
+            .iter()
+            .any(|(point, _)| entry.mount_point.starts_with(point))
+            && entry.windows_location(&entry.root)?.is_none()
+            && mount_holding(&table, &entry.mount_point).is_some_and(|top| top.id == entry.id)
+        {
+            covered.push((entry.mount_point, None));
+        }
+    }
+    drives.extend(covered);
+    drives.sort_unstable_by_key(|(point, _)| std::cmp::Reverse(point.components().count()));
+    Ok(drives)
+}
+
 /// The mount in `mount_info` a lookup of `path` ends in, mount points compared by components:
 /// walking down from the namespace's root, each step takes the mount sitting on the one before
 /// whose mount point holds the path and comes first along it, so a mount over an ancestor folder

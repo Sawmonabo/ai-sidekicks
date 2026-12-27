@@ -13,16 +13,14 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use jiff::Timestamp;
-use rusqlite::Connection;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_provider::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowId as PortWindowId, CommandWindowOpenError,
-    CommandWindowRefusal, CommandWindowStart,
+    CommandWindowStart,
 };
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
@@ -41,13 +39,13 @@ use sidekicks_workspace::git::turn_snapshot::command_capture::{
 };
 use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
 use sidekicks_workspace::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
-use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
 use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use self::placement::{WindowPlace, read_window_place};
 use crate::checkpoints::command_windows::large::{ShadowUpdate, UpdatedShadows};
 use crate::checkpoints::command_windows::versions::checkout_path;
 use crate::checkpoints::copies::PendingCopy;
@@ -58,15 +56,16 @@ use crate::checkpoints::store::shadows::{
 };
 use crate::checkpoints::store::{
     CommandWindowClosing, CommandWindowId, CommandWindowOpening, close_command_window_statement,
-    newest_checkpoint, open_command_window_statement, open_windows,
+    open_command_window_statement, open_windows,
 };
-use crate::run::checkout::{RunCheckout, read_command_checkout, uses_checkout};
+use crate::run::checkout::RunCheckout;
 
 mod close;
 mod comparison;
 pub(super) mod inspection;
 pub(super) mod large;
 mod operations;
+mod placement;
 mod recovery;
 pub mod versions;
 
@@ -74,11 +73,11 @@ pub mod versions;
 pub(crate) mod test_fixture;
 
 /// The statements the command windows prepare on a pooled connection: the run's checkout, the
-/// session's working folder, its newest checkpoint, the session's
+/// retained workflow placement, session working folder, newest checkpoint, the session's
 /// current shadows, a window's shadows, the session's unused shadows, its folders on other volumes,
 /// the windows still open, a tool call's comparison, a helper's parent and the session's
 /// permission level.
-pub const COMMAND_WINDOWS_STATEMENT_CAPACITY: usize = 11;
+pub const COMMAND_WINDOWS_STATEMENT_CAPACITY: usize = 12;
 
 /// What [`CommandWindows`] is built from.
 pub struct CommandWindowsDeps {
@@ -137,7 +136,7 @@ struct WindowRecorder {
     shadow_places: Mutex<HashMap<SessionId, Arc<Mutex<ShadowPlaces>>>>,
     /// Reserved before the opening write and released after the closing write.
     /// A command has a window here only between these two transitions.
-    open_windows: Mutex<HashMap<CommandWindowId, Option<OpenWindow>>>,
+    open_windows: Mutex<HashMap<CommandWindowId, Option<Registration>>>,
     /// Wakes an undo waiting for the capture of a stopped command.
     closed: Notify,
     /// The sessions whose last capture could not even record its command uncovered.
@@ -165,6 +164,14 @@ impl Drop for WindowTransition<'_> {
     }
 }
 
+enum Registration {
+    Capture(Box<OpenWindow>),
+    Trigger {
+        session_id: SessionId,
+        writes: sidekicks_workflow::engine::files::CommandWrites,
+    },
+}
+
 /// One open window, as its close reads it.
 struct OpenWindow {
     observed: Option<operations::ObservedCheckout>,
@@ -188,18 +195,6 @@ struct BeforeCapture {
     shadows: Vec<PathBuf>,
     objects: CapturedCommit,
     has_unverified_paths: bool,
-}
-
-/// Where a window's command runs, or why no window opens.
-enum WindowPlace {
-    Found {
-        main_checkout: Option<operations::CheckoutPaths>,
-        run_id: RunId,
-        checkpoint_id: SnapshotId,
-        checkout: Box<RunCheckout>,
-        can_compare: bool,
-    },
-    Refused(CommandWindowRefusal),
 }
 
 /// Why a step of a window failed.
@@ -400,7 +395,10 @@ impl CommandCapture for CommandWindows {
         if let Some(window_id) = store_window_id(window)
             && let Some(Some(open)) = lock(&self.recorder.open_windows).get_mut(&window_id)
         {
-            open.began = Some(is_covered);
+            match open {
+                Registration::Capture(window) => window.began = Some(is_covered),
+                Registration::Trigger { writes, .. } => writes.command_began(),
+            }
         }
         async {}.boxed()
     }
@@ -477,9 +475,8 @@ impl WindowRecorder {
         )
     }
 
-    // Opens a window for `start`: refused with no row where the session has no checkpoint or the
-    // run no checkout; otherwise written covered or with a failed before-capture, or, where that
-    // write fails, opened and closed uncovered before it fails.
+    // A workflow command can have a trigger window even when there is no checkout to
+    // capture. Only a checkpoint with a checkout gets durable before and after images.
     async fn open(
         self: Arc<Self>,
         start: CommandWindowStart,
@@ -487,11 +484,12 @@ impl WindowRecorder {
     ) -> Result<CommandWindowId, CommandWindowOpenError> {
         let session_id = start.session_id;
         let apart_run = start.apart_run;
-        let caller = start.tool_call_id.as_ref().and(start.executing_run_id);
+        let executing = start.executing_run_id;
+        let identified = start.tool_call_id.is_some();
         let found = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                read_window_place(reader, session_id, apart_run, caller)
+                read_window_place(reader, session_id, apart_run, executing, identified)
             })
             .await;
         let (checkpoint_id, mut checkout, run_id, main_checkout, can_compare) = match found {
@@ -502,6 +500,13 @@ impl WindowRecorder {
                 run_id,
                 can_compare,
             }) => (checkpoint_id, *checkout, run_id, main_checkout, can_compare),
+            Ok(WindowPlace::Trigger { run_id, place }) => {
+                let id = CommandWindowId::mint();
+                let writes = self.file_writes.agent_command(run_id, place, None);
+                lock(&self.open_windows)
+                    .insert(id, Some(Registration::Trigger { session_id, writes }));
+                return Ok(id);
+            }
             Ok(WindowPlace::Refused(refusal)) => {
                 return Err(CommandWindowOpenError::Refused(refusal));
             }
@@ -574,12 +579,12 @@ impl WindowRecorder {
             .await;
         lock(&self.open_windows).insert(
             window_id,
-            Some(OpenWindow {
+            Some(Registration::Capture(Box::new(OpenWindow {
                 observed,
                 writes: self.file_writes.agent_command(
-                    run_id,
+                    executing.unwrap_or(run_id),
                     checkout.place.clone(),
-                    checkout.source.checkout_root.clone(),
+                    Some(checkout.source.checkout_root.clone()),
                 ),
                 session_id,
                 checkpoint_id,
@@ -587,7 +592,7 @@ impl WindowRecorder {
                 before,
                 absent_before,
                 began: None,
-            }),
+            }))),
         );
         Ok(window_id)
     }
@@ -601,14 +606,16 @@ impl WindowRecorder {
             return;
         };
         let apart_run = start.apart_run;
+        let executing = start.executing_run_id;
         let found = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                read_window_place(reader, session_id, apart_run, None)
+                read_window_place(reader, session_id, apart_run, executing, false)
             })
             .await;
         let checkpoint_id = match found {
             Ok(WindowPlace::Found { checkpoint_id, .. }) => checkpoint_id,
+            Ok(WindowPlace::Trigger { .. }) => return,
             Ok(WindowPlace::Refused(refusal)) => {
                 tracing::debug!(
                     %session_id,
@@ -780,49 +787,6 @@ impl WindowRecorder {
             }
         })
     }
-}
-
-// Where `session_id`'s window runs: its newest checkpoint, and the checkout of `apart_run`, else
-// of that checkpoint's run, else, for a chat, its managed workspace.
-fn read_window_place(
-    reader: &Connection,
-    session_id: SessionId,
-    apart_run: Option<RunId>,
-    caller: Option<RunId>,
-) -> Result<WindowPlace, WindowFailure> {
-    let snapshot = reader.unchecked_transaction()?;
-    // Before the first checkpoint there is no coverage to lose.
-    let Some(newest) = newest_checkpoint(reader, session_id)? else {
-        return Ok(WindowPlace::Refused(CommandWindowRefusal::NoCheckpoint));
-    };
-    let checkpoint = newest.checkpoint;
-    let run_id = apart_run.unwrap_or(checkpoint.run_id);
-    let Some(checkout) = read_command_checkout(reader, session_id, RunContextKey::from(run_id))?
-    else {
-        return Ok(WindowPlace::Refused(CommandWindowRefusal::NoCheckout));
-    };
-    // The checkpoint still owns the undo images. Missing evidence about a separate
-    // caller's checkout disables automatic recovery without losing those images.
-    let can_compare = caller.is_some_and(|caller| {
-        uses_checkout(reader, caller, run_id, &checkout)
-            .inspect_err(|error| {
-                tracing::warn!(
-                    %session_id,
-                    error = error as &(dyn std::error::Error + 'static),
-                    "could not verify the caller's checkout"
-                )
-            })
-            .unwrap_or(false)
-    });
-    let main_checkout = operations::main_checkout(reader, session_id, &checkout);
-    snapshot.commit()?;
-    Ok(WindowPlace::Found {
-        main_checkout,
-        run_id,
-        checkpoint_id: checkpoint.checkpoint_id,
-        checkout: Box::new(checkout),
-        can_compare,
-    })
 }
 
 // The opening of `window_id` under `checkpoint_id` for `start`'s command, with no before-capture.
