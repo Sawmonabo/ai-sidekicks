@@ -27,7 +27,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::pause_point::PausePoint;
 use sidekicks_terminal::{PasteCut, PastePart, TerminalError, TerminalWriteError};
 use tokio::runtime::Handle;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::command::ShellCommand;
 use crate::control_lease::{
@@ -61,6 +61,8 @@ pub type CutTerminalPaste =
 /// What a shell's input calls out to. Each runs under the shell's lease lock or its pastes' lock,
 /// so none may block or take either.
 pub struct ShellInputHooks {
+    /// A write or reservation can end without a new prompt or a change of holder.
+    pub activity: watch::Sender<()>,
     /// Hands a write to the terminal.
     pub queue_write: QueueTerminalWrite,
     /// Asks the terminal whether a lone key typed during a paste cuts it.
@@ -646,6 +648,10 @@ impl Drop for WaitingWrite {
             if *waiting == 0 {
                 waiting_writes.remove(&self.transport_id);
             }
+        }
+        if waiting_writes.is_empty() {
+            drop(waiting_writes);
+            let _unheard = shell.hooks.activity.send(());
         }
     }
 }

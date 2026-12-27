@@ -254,6 +254,25 @@ interface DaemonLifecycleAccepted {
   accepted: true;
 }
 
+// `daemon.idleRestart.subscribe` takes EmptyPayload. A single local updater can wait.
+// Canceling while waiting releases the wait. Once admission closes, the service drains
+// as a restart even if the connection drops. The caller must observe the identified
+// process exit before installing. The final frame alone does not prove exit.
+type DaemonIdleRestartNotification =
+  | { kind: "waiting"; waitingOn: DaemonWorkInFlight }
+  | { kind: "closed" };
+
+interface DaemonWorkInFlight {
+  // Up to three destinations, counting each running session once.
+  titles: Array<
+    | { kind: "session"; sessionId: string; title: string }
+    | { kind: "workflow"; workflowRunId: string; title: string }
+  >;
+  moreCount: number;
+  terminalProviderSessionCount: number; // Working conversations in shared provider services.
+  terminalCount: number; // Opening, busy, holding typed input or lacking a confirmed empty prompt.
+}
+
 // `daemon.flush`, sent before a quit and taking `EmptyPayload`: every write pending when it arrives
 // is made durable. It never stops the service, and every run and shell keeps running.
 interface DaemonFlushResponse {

@@ -4,7 +4,9 @@
 //! with. Each is plain text the model reads, tuned by how real sessions use it.
 
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::session_messages::{PERSON_CLOCK_TIME_FORMAT, SessionWaitEnd};
+use sidekicks_provider::driver::session_messages::{
+    PERSON_CLOCK_TIME_FORMAT, SessionWaitEnd, SessionWaitWording, compose_waiting_on_text,
+};
 
 /// The cause of a turn Codex lists as failed with no message of its own.
 pub(crate) const CODEX_TURN_FAILED_UNNAMED_NOTICE: &str = "Codex gave no reason";
@@ -110,9 +112,21 @@ pub(crate) fn compose_codex_reminder_text(
     format!("{header}\n<reminder>\n{note}\n</reminder>\n\n{REMINDER_NOTE}")
 }
 
+/// Codex answers a wait at once and wakes the caller with a message later, so it words
+/// the line ending the caller's turn and the listing, never a held call's end.
+pub(crate) fn compose_codex_wait_text(wording: SessionWaitWording) -> Option<String> {
+    match wording {
+        SessionWaitWording::Called { names } => Some(compose_codex_end_your_turn_text(&names)),
+        SessionWaitWording::Ended { .. } => None,
+        SessionWaitWording::Pending { awaited, now } => {
+            Some(compose_waiting_on_text(&awaited, now))
+        }
+    }
+}
+
 /// The line a Codex wait answers with at once, since its answer arrives later as a
 /// message.
-pub(crate) fn compose_codex_end_your_turn_text(names: &[String]) -> String {
+fn compose_codex_end_your_turn_text(names: &[String]) -> String {
     let (name, others) = names
         .split_last()
         .expect("a wait names at least one session");

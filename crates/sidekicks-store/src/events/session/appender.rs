@@ -166,6 +166,12 @@ pub enum SessionEventEmitError {
 }
 
 impl SessionEventAppender {
+    /// Admit a start that may reach its driver before the corresponding event is stored.
+    /// A restart that closed admission refuses it.
+    pub fn begin_start(&self) -> Option<crate::events::log_service::admission::StartingWork> {
+        self.event_log.begin_start()
+    }
+
     /// An appender writing envelopes of `version` to `event_log`.
     pub fn new(event_log: Arc<EventLogService>, version: EventEnvelopeVersion) -> Self {
         Self { event_log, version }

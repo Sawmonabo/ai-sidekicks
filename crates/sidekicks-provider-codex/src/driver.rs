@@ -88,7 +88,7 @@ use sidekicks_provider::driver::session_inspector::{
     AppliedAutoMemory, InspectedSession, UpdateAutoMemoryParams,
 };
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageSent, SessionWaitWording, compose_waiting_on_text,
+    SessionMessageDelivery, SessionMessageSent, SessionWaitWording,
 };
 use sidekicks_provider::port::running_command_publisher::{
     RunningCommandStart, StopCommandParams, WriteCommandInputParams, command_act_unsupported,
@@ -104,7 +104,7 @@ use crate::mcp::sign_in::{
     read_codex_owner_client_secret, read_codex_server_addresses, read_codex_sign_in_entry,
     sign_in_with_codex_client,
 };
-use crate::messages::compose_codex_end_your_turn_text;
+use crate::messages::compose_codex_wait_text;
 use crate::pricing;
 
 /// The session options the Codex driver declares: none.
@@ -789,16 +789,8 @@ impl ProviderDriver for CodexDriver {
         self.deliver_session_message(delivery).boxed()
     }
 
-    // Codex answers a wait's call at once and wakes the caller with a message later, so it words
-    // the line ending the caller's turn and the listing, never a held call's end.
     fn compose_session_wait_text(&self, wording: SessionWaitWording) -> Option<String> {
-        match wording {
-            SessionWaitWording::Called { names } => Some(compose_codex_end_your_turn_text(&names)),
-            SessionWaitWording::Ended { .. } => None,
-            SessionWaitWording::Pending { awaited, now } => {
-                Some(compose_waiting_on_text(&awaited, now))
-            }
-        }
+        compose_codex_wait_text(wording)
     }
 
     fn account_legs(&self) -> Arc<dyn ProviderAccountLegs> {
@@ -817,6 +809,10 @@ impl ProviderDriver for CodexDriver {
 
     fn running_service_log_files(&self) -> io::Result<Vec<RunningServiceLog>> {
         self.registry.running_service_log_files()
+    }
+
+    fn when_terminal_sessions_change(&self) -> BoxFuture<'static, ()> {
+        self.registry.when_terminal_sessions_change()
     }
 
     fn list_terminal_sessions(

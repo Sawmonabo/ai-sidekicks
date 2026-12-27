@@ -1,10 +1,9 @@
 //! The recovery services the start builds: the projection rebuild, the restart's settle, the
 //! resumed runs' finalize, the stored data's methods and the startup recovery pass.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_mcp::client::McpClient;
 use sidekicks_mcp::client::dispatch::McpToolDispatch;
 use sidekicks_mcp::client::dispatch::restart_sweep::McpRestartSweep;
@@ -27,6 +26,7 @@ use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use crate::daemon::artifact_methods::ArtifactMethods;
 use crate::daemon::backup::run::Backups;
 use crate::daemon::configuration::ConfigurationStore;
+use crate::daemon::lifecycle_methods::ServingAdmission;
 use crate::daemon::process::database::DatabaseFile;
 use crate::daemon::process::method_inputs::error::MethodInputsError;
 use crate::daemon::process::projections::rebuild_projections;
@@ -74,7 +74,7 @@ pub(super) struct RecoveryServiceStart<'start> {
     /// The service's backups.
     pub(super) backups: &'start Arc<Backups>,
     /// The serving socket's record of mutating calls, set once its gate chain is built.
-    pub(super) in_flight: Arc<OnceLock<Arc<InFlightMutations>>>,
+    pub(super) in_flight: ServingAdmission,
     /// Starts the daemon's stop for the reason given.
     pub(super) accept_stop: &'start Arc<dyn Fn(DaemonStopReason) + Send + Sync>,
     /// The daemon's data folder.

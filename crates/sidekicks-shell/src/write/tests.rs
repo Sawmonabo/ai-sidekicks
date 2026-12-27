@@ -138,6 +138,7 @@ async fn writes_from_two_connections_and_the_screen_s_answers_reach_the_program_
         terminal_id,
         Arc::clone(&lease),
         ShellInputHooks {
+            activity: tokio::sync::watch::Sender::default(),
             queue_write: Box::new({
                 let terminals = Arc::clone(&terminals);
                 let handle = Arc::clone(&handle);
@@ -438,6 +439,7 @@ fn recording_shell(
         terminal_id,
         Arc::clone(&lease),
         ShellInputHooks {
+            activity: tokio::sync::watch::Sender::default(),
             queue_write: Box::new({
                 let input_bytes = Arc::clone(&input_bytes);
                 move |bytes, _part| {

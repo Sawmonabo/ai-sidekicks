@@ -10,7 +10,6 @@ use sidekicks_contracts::daemon::lifecycle::DAEMON_READY_LINE;
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::caller_process::descent::CallerCheck;
-use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_ipc::protocol_negotiation::ProtocolNegotiator;
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_ipc::stream::subscriptions::Subscriptions;
@@ -421,7 +420,7 @@ impl DaemonProcess {
             providers: Arc::clone(&providers.registry),
             read_damaged_from_sequence,
         });
-        let in_flight: Arc<OnceLock<Arc<InFlightMutations>>> = Arc::default();
+        let in_flight = Arc::new(OnceLock::new());
         let page_host = Arc::default();
         let inputs = register_method_inputs(
             &mut builder,
@@ -667,10 +666,10 @@ impl DaemonProcess {
         let registry = Arc::new(builder.freeze());
         let gates = gate_chain(&negotiator, &registry, status, damage, &idle_memory);
         assert!(
-            in_flight.set(Arc::clone(&gates.in_flight)).is_ok(),
+            in_flight.set(Arc::downgrade(&gates.in_flight)).is_ok(),
             "the gate chain is built once"
         );
-        self.in_flight = Some(gates.in_flight);
+        self.in_flight = Some(Arc::clone(&gates.in_flight));
         let services = GatewayServices {
             device_id: Some(machine_device_id),
             dispatch: gates.dispatch,
@@ -679,6 +678,7 @@ impl DaemonProcess {
             subscriptions,
             presence: inputs.presence,
             hooks: Arc::new(ServingSocketHooks {
+                in_flight: gates.in_flight,
                 process_state: Arc::clone(&self.process_state),
                 shells: restart::attach(&mut self.shells, inputs.shells, run_folder).await,
             }),

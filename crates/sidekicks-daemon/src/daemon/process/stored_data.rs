@@ -3,11 +3,10 @@
 //! damaged history, and the flush a quit sends, which reaches the serving socket's record of
 //! mutating calls.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_contracts::machine::id::MachineId;
-use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_mcp::client::McpClient;
 use sidekicks_platforms::volume_free_bytes;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -25,7 +24,7 @@ use sidekicks_workspace::project::list_feed::ProjectListFeed;
 
 use crate::daemon::backup::run::{BACKUP_BUDGET, Backups};
 use crate::daemon::configuration::ConfigurationStore;
-use crate::daemon::lifecycle_methods::{LifecycleMethodsDeps, flush_writes};
+use crate::daemon::lifecycle_methods::{LifecycleMethodsDeps, ServingAdmission, flush_writes};
 use crate::daemon::process::database::DatabaseFile;
 use crate::daemon::process::repo_services::RepoServices;
 use crate::daemon::process::session_services::SessionServices;
@@ -74,7 +73,7 @@ pub(crate) struct StoredDataMethodsStart<'start> {
     /// The intent the person's Stop left; shared with the start's recovery pass.
     pub(crate) stop_intent: Arc<StopIntentFile>,
     /// The serving socket's record of mutating calls, set once its gate chain is built.
-    pub(crate) in_flight: Arc<OnceLock<Arc<InFlightMutations>>>,
+    pub(crate) in_flight: ServingAdmission,
     /// Starts the daemon's stop for the reason given.
     pub(crate) accept_stop: Arc<dyn Fn(DaemonStopReason) + Send + Sync>,
 }

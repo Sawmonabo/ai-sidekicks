@@ -6,6 +6,7 @@ use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::daemon::status::DaemonProcessState;
+use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_ipc::registry::TransportId;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::mutex_lock::lock;
@@ -20,6 +21,8 @@ pub(crate) struct ProcessStateTracker {
 
 /// The serving socket's hooks.
 pub(crate) struct ServingSocketHooks {
+    /// New connections and mutating calls share the restart decision.
+    pub(super) in_flight: Arc<InFlightMutations>,
     /// The daemon's place in its life, degraded on a listener failure.
     pub(super) process_state: Arc<ProcessStateTracker>,
     /// Every session's shells, whose holds bound to a connection its end releases.
@@ -63,6 +66,10 @@ impl ProcessStateTracker {
 }
 
 impl SupervisionHooks for ServingSocketHooks {
+    fn accepting(&self) -> bool {
+        self.in_flight.is_accepting()
+    }
+
     fn on_disconnect(&self, transport: TransportId, _reason: SupervisionDisconnectReason) {
         self.shells.release_connection(transport);
     }

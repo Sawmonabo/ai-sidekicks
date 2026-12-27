@@ -64,7 +64,6 @@ impl OutputFilter for ShellMarkFilter {
                 ended_at: WireInstant::now(),
             });
         }
-        self.list.mark_changed();
         let marks = &self.marks;
         self.state.seen.send_modify(|seen| {
             for mark in marks {
@@ -87,6 +86,7 @@ impl OutputFilter for ShellMarkFilter {
                 }
             }
         });
+        self.list.mark_changed();
     }
 
     fn finish(&mut self, kept: &mut Vec<u8>) {

@@ -55,6 +55,12 @@ pub(super) struct SavedTab {
 }
 
 impl ShellTable {
+    /// Subscribe before reading the list. An opening, input, lease change, prompt
+    /// or exit can change the answer, even when no window follows this session.
+    pub fn restart_changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.shared.activity.subscribe()
+    }
+
     /// Count unresolved starts and live shells without a proven empty prompt.
     /// Read the folder where each eligible shell runs, including inside a distribution.
     pub async fn prepare_restart(&self) -> ShellRestart {

@@ -164,6 +164,7 @@ impl ShellTable {
                     } else {
                         reserve();
                     }
+                    session.list.note_activity();
                     break (opening, self.shared.next_sequence());
                 }
             };
@@ -189,6 +190,7 @@ impl ShellTable {
                     let mut sessions = table.lock_sessions();
                     if let Some(session) = sessions.get_mut(&session_id) {
                         session.opening.remove(&key);
+                        session.list.note_activity();
                     }
                 }
                 drop(opening);

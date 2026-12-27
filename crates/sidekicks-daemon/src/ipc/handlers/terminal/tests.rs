@@ -228,6 +228,7 @@ fn shell(
         terminal_id,
         Arc::clone(&lease),
         ShellInputHooks {
+            activity: tokio::sync::watch::Sender::default(),
             queue_write,
             cut_paste: Box::new(|_key| async { Ok(PasteCut::Kept) }.boxed()),
             queue_answer: Box::new(|_answer| {}),

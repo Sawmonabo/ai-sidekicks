@@ -58,7 +58,9 @@ use crate::daemon::backup::methods::{BackupMethodsDeps, register_backup_methods}
 use crate::daemon::config_methods::{ConfigMethodsDeps, register_config_methods};
 use crate::daemon::crash::methods::register_crash_methods;
 use crate::daemon::data_methods::{DataMethodsDeps, register_data_methods};
-use crate::daemon::lifecycle_methods::{LifecycleMethodsDeps, register_lifecycle_methods};
+use crate::daemon::lifecycle_methods::{
+    LifecycleMethodsDeps, ServingAdmission, register_lifecycle_methods,
+};
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::daemon::machine_settings::methods::{
     MachineSettingsMethodsDeps, register_machine_settings_methods,
@@ -146,6 +148,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) status: StatusMethodsDeps,
     /// The lifecycle verbs' inputs: the flush and the stop's acceptance.
     pub(crate) lifecycle: LifecycleMethodsDeps,
+    /// Filled with the admission gate before the serving socket takes its first call.
+    pub(crate) in_flight: ServingAdmission,
     /// The retention methods' inputs.
     pub(crate) retention: RetentionMethodsDeps,
     /// The backup methods' inputs.
@@ -239,8 +243,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) session_controls: SessionControlMethods,
     /// Reads provider memory and hooks and applies the session switch.
     pub(crate) session_inspector: Arc<SessionInspector>,
-    /// The database writer each session's own step bound is stored through.
-    pub(crate) session_max_steps: Arc<DatabaseWriter>,
+    /// The writer for session step bounds and for flushing and following admitted work.
+    pub(crate) writer: Arc<DatabaseWriter>,
     /// What a session's server methods read and act through.
     pub(crate) mcp_servers: McpServerMethods,
     /// Hosting tools and the machine’s registered git hosts.
@@ -314,6 +318,15 @@ pub(crate) fn register_method_tables(
     register_status_methods(builder, services.status)?;
     crate::ipc::handlers::account::register(builder, services.hosted_account)?;
     register_lifecycle_methods(builder, &services.lifecycle)?;
+    crate::daemon::idle_restart::register(
+        builder,
+        services.in_flight,
+        &services.lifecycle,
+        &services.event_log,
+        &services.writer,
+        &services.driver_methods,
+        &services.shells,
+    )?;
     register_app_diagnostic_methods(builder)?;
     register_crash_methods(builder, services.data_folder)?;
     register_config_methods(builder, services.config)?;
@@ -428,7 +441,7 @@ pub(crate) fn register_method_tables(
         Arc::clone(&services.machine_settings_file),
     )?;
     register_session_inspector(builder, services.session_inspector)?;
-    register_session_max_steps(builder, services.session_max_steps)?;
+    register_session_max_steps(builder, services.writer)?;
     register_mcp_servers(builder, mcp_servers)?;
     register_session_tags(builder, services.tags)?;
     register_session_groups(builder, services.session_groups)?;

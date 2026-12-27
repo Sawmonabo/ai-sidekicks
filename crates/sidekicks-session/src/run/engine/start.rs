@@ -33,6 +33,7 @@ use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::log_service::admission::StartingWork;
 use sidekicks_workspace::run_setup_gates::{
     RunSetupContext, RunSetupGateError, RunTerminalContext, RunTerminalReleaseError,
 };
@@ -70,6 +71,17 @@ static SETUP_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX
     });
 
 impl RunEngine {
+    /// A continuation may reach the driver before the running event commits.
+    /// A stop that won admission leaves the queue's existing item for recovery.
+    pub(super) fn admit_start(&self, run_id: RunId) -> Result<StartingWork, RunEngineError> {
+        self.appender
+            .begin_start()
+            .ok_or_else(|| RunEngineError::Driver {
+                run_id,
+                source: Box::new(DaemonStopRefusal),
+            })
+    }
+
     /// Whether a start of `run_id` in this engine is in flight, from just before its `starting`
     /// write until its driver has it or the start returned: the run's own start opens its
     /// provider process and records its binding, a daemon's turn's included.
@@ -116,6 +128,7 @@ impl RunEngine {
             None => None,
         };
         // Marked before the write, so no reader sees the run `starting` and not being started.
+        let admission = self.admit_start(run_id)?;
         let start_in_flight = StartInFlightGuard::new(&self.live, run_id);
         let starting = self
             .change(
@@ -127,6 +140,7 @@ impl RunEngine {
                 None,
             )
             .await?;
+        drop(admission);
         let entry = Arc::new(StartingRun {
             is_claimable: AtomicBool::new(true),
             is_interrupted: AtomicBool::new(false),
@@ -371,6 +385,7 @@ impl RunEngine {
         if run.state != RunState::Interrupted {
             return Err(continue_refusal(run_id, &run, false));
         }
+        let _admission = self.admit_start(run_id)?;
         let entry = lock(&self.live)
             .insert_continuing(run_id, false)
             .ok_or_else(|| continue_refusal(run_id, &run, true))?;
@@ -469,6 +484,9 @@ impl RunEngine {
     where
         Resume: Future<Output = Result<(), DriverFailure>>,
     {
+        let _admission = self
+            .admit_start(run_id)
+            .map_err(RunResumeError::Unstarted)?;
         // A provider change past its check for a continue is written first, so the run read under
         // the entry is never moved under the resume by a report that came before it.
         let entry = loop {

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use futures::FutureExt as _;
@@ -35,10 +35,23 @@ pub struct InFlightMutations {
 /// The recorded calls still running, each with its completion handle.
 #[derive(Default)]
 struct RecordedCalls {
+    /// An idle restart has stopped admission. No call can acquire a new record.
+    closed: bool,
     /// The id the next recorded call takes.
     next_id: u64,
     /// Each running call's completion handle, canceled once the call ends, in the order recorded.
     running: BTreeMap<RecordedCallId, CancellationToken>,
+}
+
+/// The service's final synchronous admission decision. Dropping without closing
+/// lets subsequent calls proceed normally.
+pub struct IdleCalls<'a>(MutexGuard<'a, RecordedCalls>);
+
+impl IdleCalls<'_> {
+    /// Stop admitting mutations before the closed frame is sent.
+    pub fn close(mut self) {
+        self.0.closed = true;
+    }
 }
 
 /// One recorded call: dropped when the call's future finishes or is dropped, which forgets it and
@@ -50,6 +63,24 @@ struct RecordedCall {
 }
 
 impl InFlightMutations {
+    /// Whether the serving socket can take another connection.
+    pub fn is_accepting(&self) -> bool {
+        !lock(&self.calls).closed
+    }
+
+    /// Capture before reading state that can be changed by a call, including terminal input.
+    pub fn position(&self) -> Option<RecordedCallId> {
+        let calls = lock(&self.calls);
+        (!calls.closed).then_some(RecordedCallId(calls.next_id))
+    }
+
+    /// Keep the idle interval through the final decision, only if no call raced the reading.
+    pub fn idle_at(&self, position: RecordedCallId) -> Option<IdleCalls<'_>> {
+        let calls = lock(&self.calls);
+        (!calls.closed && calls.next_id == position.0 && calls.running.is_empty())
+            .then_some(IdleCalls(calls))
+    }
+
     /// The gate over `next`; `registry` is the frozen registry whose entries say which method
     /// mutates.
     pub fn new(next: Arc<dyn Dispatch>, registry: Arc<MethodRegistry>) -> Self {
@@ -116,7 +147,9 @@ impl Dispatch for InFlightMutations {
         if !is_mutating {
             return self.next.dispatch(request, context);
         }
-        let recorded = record(Arc::clone(&self.calls));
+        let Some(recorded) = record(Arc::clone(&self.calls)) else {
+            return async { Err(DispatchError::Canceled) }.boxed();
+        };
         context.recorded_call = Some(recorded.id);
         let call = self.next.dispatch(request, context);
         async move {
@@ -135,20 +168,23 @@ impl Drop for RecordedCall {
 }
 
 /// Records a call as running and answers its record, which forgets it when dropped.
-fn record(calls: Arc<Mutex<RecordedCalls>>) -> RecordedCall {
+fn record(calls: Arc<Mutex<RecordedCalls>>) -> Option<RecordedCall> {
     let completion = CancellationToken::new();
     let id = {
         let mut recorded = lock(&calls);
+        if recorded.closed {
+            return None;
+        }
         let id = RecordedCallId(recorded.next_id);
         recorded.next_id += 1;
         recorded.running.insert(id, completion.clone());
         id
     };
-    RecordedCall {
+    Some(RecordedCall {
         calls,
         id,
         completion,
-    }
+    })
 }
 
 #[cfg(test)]

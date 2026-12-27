@@ -166,15 +166,25 @@ static SELECT_SESSIONS_HOLDING_TOOL_CALLS_SQL: LazyLock<String> = LazyLock::new(
         "SELECT DISTINCT held.session_id,
     EXISTS (SELECT 1 FROM sessions
       WHERE sessions.id = held.session_id AND sessions.state = '{closed}')
-  FROM session_events AS held
-  WHERE held.type = '{backgrounded}'
-    AND NOT EXISTS (SELECT 1 FROM session_events AS close WHERE {closes_held_call})
+  FROM ({calls}) AS held
   ORDER BY held.session_id",
         closed = <&'static str>::from(SessionState::Closed),
+        calls = open_background_calls_sql(),
+    )
+});
+
+/// Every unresolved background call, including calls beyond a single read's detail limit.
+/// The full task identity decides whether a later completion closed it.
+pub fn open_background_calls_sql() -> String {
+    format!(
+        "SELECT held.session_id, json_extract(held.payload, '$.survivesRestart') AS survives_restart
+         FROM session_events AS held
+         WHERE held.type = '{backgrounded}'
+           AND NOT EXISTS (SELECT 1 FROM session_events AS close WHERE {closes_held_call})",
         backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
         closes_held_call = closes_held_call_sql(),
     )
-});
+}
 
 /// `session_id`'s held calls read on `reader`, newest first and at most
 /// [`HELD_TOOL_CALLS_READ_MAX`]: each call moved to the background with no close after it, and

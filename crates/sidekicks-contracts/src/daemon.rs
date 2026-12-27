@@ -9,6 +9,7 @@ pub mod app_diagnostic;
 pub mod backup;
 pub mod config;
 pub mod data;
+pub mod idle_restart;
 pub mod lifecycle;
 pub mod mode_outcome;
 pub mod recovery;
@@ -23,6 +24,7 @@ pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &backup::TYPESCRIPT_MODULE,
     &config::TYPESCRIPT_MODULE,
     &data::TYPESCRIPT_MODULE,
+    &idle_restart::TYPESCRIPT_MODULE,
     &lifecycle::TYPESCRIPT_MODULE,
     &recovery::TYPESCRIPT_MODULE,
     &retention::TYPESCRIPT_MODULE,

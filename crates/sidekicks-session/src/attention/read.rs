@@ -234,14 +234,14 @@ pub(crate) fn read_attention_entry(
 }
 
 /// The two columns a session's display name is composed from: its name and its shape.
-pub(crate) struct SessionName {
+pub struct SessionName {
     name: Option<String>,
     shape: SessionShape,
 }
 
 impl SessionName {
     /// The columns starting at `first`: the name and the shape.
-    pub(crate) fn of_row(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
+    pub fn of_row(row: &Row<'_>, first: usize) -> rusqlite::Result<Self> {
         Ok(Self {
             name: row.get(first)?,
             shape: text_column(row, first + 1, closed_word)?,
@@ -250,7 +250,7 @@ impl SessionName {
 
     /// The name every attention channel shows for the session: its name, else its shape's untitled
     /// word, never a word of its transcript.
-    pub(crate) fn display_name(&self) -> NonEmptyText {
+    pub fn display_name(&self) -> NonEmptyText {
         self.name
             .as_ref()
             .and_then(|name| NonEmptyText::new(name.clone()))

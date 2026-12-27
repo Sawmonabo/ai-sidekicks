@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures::future::join_all;
+use futures::future::{BoxFuture, join_all, select_all};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::controls::methods::{
     TerminalProviderSession, TerminalProviderSessionState,
@@ -69,6 +69,28 @@ impl CodexHookService {
 }
 
 impl CodexServiceRegistry {
+    /// Capture membership and all current service watches before listing.
+    pub(crate) fn when_terminal_sessions_change(&self) -> BoxFuture<'static, ()> {
+        let mut membership = self.terminal_membership.subscribe();
+        let mut changes: Vec<BoxFuture<'static, ()>> = vec![Box::pin(async move {
+            let _closed = membership.changed().await;
+        })];
+        for service in self.terminal_services() {
+            let mut availability = service.watch_availability();
+            let conversations = service.terminal_conversations().listen_status_changes();
+            changes.push(Box::pin(async move {
+                tokio::select! {
+                    () = availability.changed() => {}
+                    () = conversations.next_change() => {}
+                }
+                drop(service);
+            }));
+        }
+        Box::pin(async move {
+            drop(select_all(changes).await);
+        })
+    }
+
     /// Match the caller before consulting any thread named by the request.
     /// An original still draining may answer. An unpublished replacement may not.
     pub(crate) fn hook_service(

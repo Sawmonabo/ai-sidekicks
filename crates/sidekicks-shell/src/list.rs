@@ -12,6 +12,7 @@ use sidekicks_ipc::stream::latest_value::{
     LatestValueOutlet, LatestValueOutletId, LatestValueOutlets,
 };
 use sidekicks_std::mutex_lock::lock;
+use tokio::sync::watch;
 
 /// Reads a session's whole shell list once every holder in it has settled.
 pub(crate) type ShellListRead =
@@ -29,14 +30,17 @@ struct Followers {
 /// The followers of one session's shell list, each through its own newest-value feed.
 #[derive(Clone)]
 pub(crate) struct ShellListFollowers {
+    /// Shared with each shell's input to wake a restart when its last pending write ends.
+    pub(crate) activity: watch::Sender<()>,
     followers: Arc<Mutex<Followers>>,
     read_list: ShellListRead,
 }
 
 impl ShellListFollowers {
     /// Followers of the list `read_list` reads; nobody follows yet.
-    pub(crate) fn new(read_list: ShellListRead) -> Self {
+    pub(crate) fn new(read_list: ShellListRead, activity: watch::Sender<()>) -> Self {
         Self {
+            activity,
             followers: Arc::new(Mutex::new(Followers {
                 outlets: LatestValueOutlets::default(),
                 awaiting_first: HashSet::new(),
@@ -77,8 +81,16 @@ impl ShellListFollowers {
 
     /// Marks the list changed and sends it to every follower.
     pub(crate) fn mark_changed(&self) {
+        self.note_activity();
         self.lock().is_stale = true;
         self.send();
+    }
+
+    /// Input can hold a restart without changing any visible tab.
+    pub(crate) fn note_activity(&self) {
+        if self.activity.receiver_count() != 0 {
+            self.activity.send_replace(());
+        }
     }
 
     /// Starts the one sending task unless it runs; it reads until nothing is due.

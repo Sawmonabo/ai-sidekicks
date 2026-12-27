@@ -235,7 +235,7 @@ impl ShellRecord {
             let input = ShellInput::new(
                 terminal_id.clone(),
                 Arc::clone(&lease),
-                input_hooks(record.clone()),
+                input_hooks(record.clone(), list.activity.clone()),
                 deps.runtime.clone(),
             );
             let listener = ShellScreenListener::new(screen_hooks(record, &deps), origin.size);
@@ -731,14 +731,16 @@ fn refuse_ended_caller(record: Weak<ShellRecord>, terminal_id: TerminalId) -> En
 }
 
 // The input's way to the terminal while the shell runs; a write after its end goes nowhere.
-fn input_hooks(record: Weak<ShellRecord>) -> ShellInputHooks {
+fn input_hooks(record: Weak<ShellRecord>, activity: watch::Sender<()>) -> ShellInputHooks {
     let writer = record.clone();
     let cutter = record.clone();
     let answerer = record.clone();
     ShellInputHooks {
+        activity,
         queue_write: Box::new(move |bytes: Bytes, part: Option<PastePart>| {
             let queued = writer.upgrade().map(|record| {
                 record.marks.note_input();
+                record.list.note_activity();
                 record.handle().map(|handle| match part {
                     Some(part) => record.deps.terminals.queue_paste_part(handle, bytes, part),
                     None => record.deps.terminals.queue_write(handle, bytes),

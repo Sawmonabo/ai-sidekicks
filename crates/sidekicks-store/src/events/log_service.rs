@@ -21,7 +21,7 @@
 use std::error::Error;
 use std::mem;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rusqlite::Connection;
 use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, EventEnvelope};
@@ -330,6 +330,7 @@ pub struct EventLogServiceDependencies {
 
 /// The sole append path for `session_events` and the log's reads; see the module doc.
 pub struct EventLogService {
+    admissions: OnceLock<Arc<admission::AppendAdmission>>,
     writer: Arc<DatabaseWriter>,
     pool: Arc<DatabaseReadPool>,
     followers: Arc<SessionEventFollowers>,
@@ -378,6 +379,7 @@ impl EventLogService {
             reads_whole
         });
         Self {
+            admissions: OnceLock::new(),
             writer,
             pool,
             followers,
@@ -757,27 +759,6 @@ impl EventLogService {
                 prelude,
             }],
         })
-    }
-
-    /// Queues `write` with no await, so a caller holding a session's lock lets it go at once; its
-    /// one commit hook publishes every row the write stores.
-    fn enqueue(&self, write: ComposedWrite) -> Result<QueuedAppend, EventAppendError> {
-        let ComposedWrite {
-            job,
-            receipts,
-            cancellations,
-        } = write;
-        let stored_envelopes = job
-            .events
-            .iter()
-            .map(|row| Arc::clone(&row.envelope))
-            .collect();
-        let on_commit = publish_on_commit(stored_envelopes, Arc::clone(&self.followers));
-        if cancellations.iter().any(AppendCancellation::is_canceled) {
-            return Err(EventAppendError::Canceled);
-        }
-        let pending = self.writer.enqueue(job, Some(on_commit))?;
-        Ok(QueuedAppend { pending, receipts })
     }
 }
 impl From<DatabaseReadError> for EventLogFollowError {

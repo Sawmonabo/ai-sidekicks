@@ -64,6 +64,11 @@ pub(crate) enum SupervisionDisconnectReason {
 /// Watches the listener and each connection. Every connection ends with exactly one
 /// `on_disconnect`, and no `on_error` for that connection follows it.
 pub(crate) trait SupervisionHooks: Send + Sync {
+    /// Existing connections can still finish writing a restart's final frame.
+    fn accepting(&self) -> bool {
+        true
+    }
+
     /// The connection `transport` ended for `reason`: told as its reading ends, before its calls
     /// are canceled and its subscriptions end. Called on the connection's task, so it never waits.
     fn on_disconnect(&self, transport: TransportId, reason: SupervisionDisconnectReason);
@@ -226,9 +231,12 @@ async fn accept_connections(
                 }
             }
             Some(guest) = guests.recv() => {
-                connections.spawn(guest.serve(Arc::clone(&services), connections_stop.clone()));
+                if services.hooks.accepting() {
+                    connections.spawn(guest.serve(Arc::clone(&services), connections_stop.clone()));
+                }
             }
             accepted = listener.accept() => match accepted {
+                Ok(_) if !services.hooks.accepting() => continue,
                 Ok(stream) => {
                     let transport = next_transport_id();
                     let reader = Arc::clone(&caller_process_reader);

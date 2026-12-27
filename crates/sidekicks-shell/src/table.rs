@@ -156,6 +156,7 @@ struct FolderHold {
 
 /// The table's state and what it calls out to, shared with every shell's output task.
 struct TableShared {
+    activity: watch::Sender<()>,
     deps: ShellTableDeps,
     record_deps: Arc<ShellRecordDeps>,
     sessions: Mutex<HashMap<SessionId, SessionShells>>,
@@ -197,6 +198,7 @@ impl ShellTable {
         });
         Self {
             shared: Arc::new(TableShared {
+                activity: watch::Sender::new(()),
                 deps,
                 record_deps,
                 sessions: Mutex::new(HashMap::new()),
@@ -733,9 +735,10 @@ impl TableShared {
                 order: Vec::new(),
                 shells: HashMap::new(),
                 opening: HashMap::new(),
-                list: ShellListFollowers::new(Arc::new(move || {
-                    read_list(table.clone(), session).boxed()
-                })),
+                list: ShellListFollowers::new(
+                    Arc::new(move || read_list(table.clone(), session).boxed()),
+                    self.activity.clone(),
+                ),
                 close_holds: 0,
                 close_begun: watch::channel(()).0,
             }

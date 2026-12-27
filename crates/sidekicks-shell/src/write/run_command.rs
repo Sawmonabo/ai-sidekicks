@@ -175,6 +175,7 @@ async fn run_command(
         return answer_start(start, Ok(ShellRunStart::Busy));
     }
     let mut reservation = Reservation {
+        input: &input,
         marks: &marks,
         command: None,
     };
@@ -353,6 +354,7 @@ async fn run_command(
 }
 
 struct Reservation<'shell> {
+    input: &'shell ShellInput,
     marks: &'shell ShellMarkState,
     command: Option<&'shell ShellCommand>,
 }
@@ -367,6 +369,7 @@ impl Drop for Reservation<'_> {
             command.finish(ShellCommandEnd::NotStarted);
         }
         self.marks.reserved.store(false, Ordering::Release);
+        let _unheard = self.input.hooks.activity.send(());
     }
 }
 
@@ -553,6 +556,7 @@ mod tests {
                 TerminalId::new("terminal-1".to_owned()).expect("a terminal id"),
                 Arc::clone(&lease.lease),
                 ShellInputHooks {
+                    activity: watch::Sender::default(),
                     queue_write: Box::new(move |bytes: Bytes, _part| {
                         noted.note_input();
                         recorded
@@ -577,7 +581,10 @@ mod tests {
                 Handle::current(),
             );
             // No one follows this shell's list, so its read is never awaited to an end.
-            let list = ShellListFollowers::new(Arc::new(|| std::future::pending().boxed()));
+            let list = ShellListFollowers::new(
+                Arc::new(|| std::future::pending().boxed()),
+                watch::Sender::new(()),
+            );
             Self {
                 filter: marks.mark_filter(NONCE, list),
                 lease,

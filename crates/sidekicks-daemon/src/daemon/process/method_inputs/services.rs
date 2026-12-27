@@ -5,6 +5,7 @@ use crate::daemon::artifact_methods::ArtifactMethods;
 use crate::daemon::backup::run::Backups;
 use crate::daemon::bun::BunInstall;
 use crate::daemon::configuration::ConfigurationStore;
+use crate::daemon::lifecycle_methods::ServingAdmission;
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::daemon::process::database::DatabaseFile;
 use crate::daemon::process::provider_accounts::ProviderAccountObservation;
@@ -22,7 +23,6 @@ use jiff::Timestamp;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_ipc::presence::PresenceRegister;
 use sidekicks_mcp::client::McpClient;
 use sidekicks_mcp::inventory_service::McpInventoryService;
@@ -59,7 +59,6 @@ use sidekicks_workspace::git::worktree::setup::WorktreeSetupRunner;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use tokio_util::sync::CancellationToken;
 
 /// What the method tables' services are built from: what the start opened, read and built first.
@@ -136,7 +135,7 @@ pub(crate) struct MethodInputsStart<'start> {
     /// Where the daemon is in its own life.
     pub(crate) process_state: Arc<ProcessStateTracker>,
     /// The serving socket's record of mutating calls, set once its gate chain is built.
-    pub(crate) in_flight: Arc<OnceLock<Arc<InFlightMutations>>>,
+    pub(crate) in_flight: ServingAdmission,
     /// Starts the daemon's stop for the reason given.
     pub(crate) accept_stop: Arc<dyn Fn(DaemonStopReason) + Send + Sync>,
     /// The intent the person's Stop writes, which the recovery pass reads and a purge drops from.

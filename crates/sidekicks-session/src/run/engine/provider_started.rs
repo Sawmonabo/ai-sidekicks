@@ -71,6 +71,7 @@ impl RunEngine {
         parent_run_id: RunId,
         subagent: ChildRunSubagent,
     ) -> Result<Option<SubagentRunStart>, RunEngineError> {
+        let admission = self.admit_start(parent_run_id)?;
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         let subagent_id = subagent.subagent_id.clone();
         let parent_subagent_id = subagent.parent_subagent_id.clone();
@@ -195,6 +196,7 @@ impl RunEngine {
             None,
         )
         .await?;
+        drop(admission);
         let gated = match self.execution_postures.helper_context(
             session_id,
             run_id,
@@ -288,6 +290,7 @@ impl RunEngine {
         &self,
         run_id: RunId,
     ) -> Result<KeptRunContinuation, RunEngineError> {
+        let _admission = self.admit_start(run_id)?;
         // Taken before any await, so a marker the provider sends next waits for the run to run.
         let Some(entry) = lock(&self.live).insert_continuing(run_id, true) else {
             return Ok(KeptRunContinuation::Held);

@@ -620,11 +620,8 @@ pub trait ProviderDriver:
         params: CompactContextParams,
     ) -> BoxFuture<'_, Result<CompactionAnswer, DriverError>>;
 
-    /// Answers once `session_id`'s turn, as the driver keeps it, changes after this call: a hold
-    /// let go, a run's end, or the end of a command of the driver's own that held it. A driver that
-    /// hands items for the next turn during a turn also answers at a hold taken, the session's
-    /// first included, which a held compaction's hand waits on. Taken before a call the driver may
-    /// refuse for a turn in flight, it wakes for a change during that call.
+    /// Listen before a call for changes to its turn, including a run or command ending and
+    /// a hold released or taken, so a change during a refused call still wakes its waiter.
     fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()>;
 
     /// The provider's own commands and skills for the bound session (gated on `providerCommands`):
@@ -833,8 +830,12 @@ pub trait ProviderDriver:
         Ok(Vec::new())
     }
 
-    /// Lists terminal sessions on the shared service, empty when off or unsupported.
-    /// Fails if an enabled service cannot provide its list.
+    /// Subscribe before listing so a concurrent terminal turn or service change wakes the wait.
+    fn when_terminal_sessions_change(&self) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    /// Lists the shared service's terminal sessions. Empty if off, fails if unreadable.
     fn list_terminal_sessions(
         &self,
     ) -> BoxFuture<'_, Result<Vec<SharedTerminalSession>, DriverError>> {

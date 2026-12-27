@@ -1,7 +1,7 @@
 //! The service's lifecycle verbs: the flush a quit sends, the stop and restart Settings › Runtime
 //! and the command line send, and the answer to main's ping on a quiet link.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -19,6 +19,9 @@ use sidekicks_ipc::registry::{
 use sidekicks_store::database::writer::DatabaseWriter;
 
 use crate::daemon::process::stop::DaemonStopReason;
+
+/// The socket owns the gate and its registry. Registered handlers borrow it only for a call.
+pub(crate) type ServingAdmission = Arc<OnceLock<Weak<InFlightMutations>>>;
 
 /// Resolves once every write pending at the call is durable; stops nothing. It takes the call's
 /// own in-flight record, so a wait on the pending mutations excludes the flush itself.
@@ -41,18 +44,17 @@ pub(crate) struct LifecycleMethodsDeps {
 /// flush's own, then for every write those calls sent `writer` to commit. `in_flight` is set once
 /// the socket's gate chain is built over the frozen registry, before the socket takes a call.
 pub(crate) fn flush_writes(
-    in_flight: Arc<OnceLock<Arc<InFlightMutations>>>,
+    in_flight: ServingAdmission,
     writer: Arc<DatabaseWriter>,
 ) -> FlushWrites {
     Arc::new(move |caller| {
-        let in_flight = Arc::clone(
-            in_flight
-                .get()
-                .expect("the socket's gates are built before it takes a call"),
-        );
+        let in_flight = in_flight.get().and_then(Weak::upgrade);
         let writer = Arc::clone(&writer);
         async move {
-            in_flight.wait_for_pending(caller).await;
+            in_flight
+                .ok_or(HandlerError::Canceled)?
+                .wait_for_pending(caller)
+                .await;
             writer.flush().await;
             Ok(())
         }
@@ -179,7 +181,7 @@ mod tests {
         let log = open_log(&database, Some(released)).await;
         let session_id = test_session_id();
         insert_session_row(&database.reader(), session_id.text().as_str(), None, None);
-        let gate: Arc<OnceLock<Arc<InFlightMutations>>> = Arc::default();
+        let gate = Arc::new(OnceLock::new());
         let mut builder = MethodRegistryBuilder::new();
         register_session_max_steps(&mut builder, Arc::clone(&log.writer))
             .expect("the session settings method registers");
@@ -197,7 +199,7 @@ mod tests {
             registry,
         ));
         assert!(
-            gate.set(Arc::clone(&in_flight)).is_ok(),
+            gate.set(Arc::downgrade(&in_flight)).is_ok(),
             "the gate is set once"
         );
         let mut update = in_flight.dispatch(

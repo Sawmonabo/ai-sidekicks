@@ -13,6 +13,7 @@ pub(crate) mod config_methods;
 pub(crate) mod configuration;
 pub(crate) mod crash;
 pub(crate) mod data_methods;
+mod idle_restart;
 pub(crate) mod keep_awake;
 pub(crate) mod lifecycle_methods;
 pub(crate) mod login_shell_environment;

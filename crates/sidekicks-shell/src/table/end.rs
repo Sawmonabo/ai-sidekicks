@@ -99,6 +99,7 @@ impl ShellTable {
             let mut sessions = self.shared.lock_sessions();
             let session = self.shared.session_of(&mut sessions, session_id);
             session.close_holds += 1;
+            session.list.note_activity();
             session.close_begun.send_replace(());
             session.opening.values().cloned().collect::<Vec<_>>()
         };
@@ -269,6 +270,7 @@ impl TableShared {
     fn allow_opens(&self, session_id: &SessionId) {
         if let Some(session) = self.lock_sessions().get_mut(session_id) {
             session.close_holds -= 1;
+            session.list.note_activity();
         }
         self.forget_if_idle(session_id);
     }

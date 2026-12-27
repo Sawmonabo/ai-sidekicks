@@ -182,6 +182,7 @@ impl CodexServiceRegistry {
             }
         }
         let service = self.register_home(home, None, None, socket, Arc::clone(&dependencies))?;
+        self.terminal_membership.send_replace(());
         if !is_terminal_reach_home(service.home()) {
             return Err(internal(io::Error::other(
                 "An account is using the terminal folder.",
@@ -217,6 +218,7 @@ impl CodexServiceRegistry {
             }
         };
         if let Some(removed) = removed {
+            self.terminal_membership.send_replace(());
             drop(self.retire_once_free(removed));
         }
         Err(error.into())
@@ -254,6 +256,7 @@ impl CodexServiceRegistry {
         services
             .by_home
             .insert(service.home().codex_home.clone(), service);
+        self.terminal_membership.send_replace(());
         Ok(())
     }
 
@@ -293,8 +296,10 @@ impl CodexServiceRegistry {
     /// Retires only this place's service when its last terminal and command leave it.
     pub(crate) fn stop_terminal_service(&self, place: Option<&WslPlace>) -> Option<JoinHandle<()>> {
         let service = self.terminal_home_service(place)?;
-        self.leave_home(&service)
-            .map(|service| self.retire_once_free(service))
+        self.leave_home(&service).map(|service| {
+            self.terminal_membership.send_replace(());
+            self.retire_once_free(service)
+        })
     }
 }
 

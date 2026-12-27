@@ -114,6 +114,8 @@ pub(crate) struct CodexServiceRegistry {
     services: Arc<Mutex<RegisteredServices>>,
     // The waits on stored turns in the person's own Codex folder, which its reads read.
     stored_turn_waits: Mutex<StoredTurnWaits>,
+    // A listing spans multiple places. A new or replaced service invalidates that set.
+    terminal_membership: tokio::sync::watch::Sender<()>,
     terminal_changes:
         Arc<sidekicks_std::keyed_lock::KeyedLock<Option<sidekicks_contracts::place::WslPlace>>>,
 }
@@ -184,6 +186,7 @@ impl CodexServiceRegistry {
             mcp_observations: CodexMcpObservations::default(),
             services: Arc::new(Mutex::new(services)),
             stored_turn_waits: Mutex::default(),
+            terminal_membership: tokio::sync::watch::Sender::new(()),
             terminal_changes: Arc::new(sidekicks_std::keyed_lock::KeyedLock::new()),
         }
     }
@@ -586,6 +589,9 @@ impl CodexServiceRegistry {
                 detail: "The Codex folder could not switch to its second service.".to_owned(),
                 cause: Some(Box::new(error)),
             });
+        }
+        if is_terminal_reach_home(replacement.home()) {
+            self.terminal_membership.send_replace(());
         }
         Ok(replacement)
     }

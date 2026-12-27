@@ -139,24 +139,27 @@ impl CodexTerminalConversations {
         } else {
             return;
         };
-        if self.status_changes.receiver_count() > 0 {
-            // A wait that stopped listening since the count has no use for the change.
-            let _unheard = self.status_changes.send(Arc::from(thread_id));
-        }
         let mut seen = lock(&self.seen);
-        let Some(listed) = seen.listed.as_mut() else {
-            return;
-        };
-        match read_terminal_session_state(status) {
-            Some(state) => {
-                for session in listed
-                    .iter_mut()
-                    .filter(|session| session.thread_id.as_str() == thread_id)
-                {
-                    session.state = state;
+        if let Some(listed) = seen.listed.as_mut() {
+            match read_terminal_session_state(status) {
+                Some(state) => {
+                    for session in listed
+                        .iter_mut()
+                        .filter(|session| session.thread_id.as_str() == thread_id)
+                    {
+                        session.state = state;
+                    }
                 }
+                None => listed.retain(|session| session.thread_id.as_str() != thread_id),
             }
-            None => listed.retain(|session| session.thread_id.as_str() != thread_id),
+        }
+        drop(seen);
+        self.changed(thread_id);
+    }
+
+    fn changed(&self, thread_id: &str) {
+        if self.status_changes.receiver_count() > 0 {
+            let _unheard = self.status_changes.send(Arc::from(thread_id));
         }
     }
 
@@ -178,6 +181,9 @@ impl CodexTerminalConversations {
     /// Claims a seat on `thread_id` until the claim drops; `None` while another seat holds it.
     pub(crate) fn claim_seat(self: &Arc<Self>, thread_id: &str) -> Option<TerminalSeatClaim> {
         let is_claimed = lock(&self.seen).held.insert(thread_id.to_owned());
+        if is_claimed {
+            self.changed(thread_id);
+        }
         is_claimed.then(|| TerminalSeatClaim {
             conversations: Arc::clone(self),
             thread_id: thread_id.to_owned(),
@@ -186,6 +192,11 @@ impl CodexTerminalConversations {
 }
 
 impl CodexStatusChanges {
+    /// A status, seat or service change invalidates a reader's list.
+    pub(crate) async fn next_change(mut self) {
+        let _change = self.changes.recv().await;
+    }
+
     /// Waits for the next status change or close of `thread_id` since the listening began, a run
     /// of changes missed for falling behind read as one of it. Waits for good once the service's
     /// conversations are dropped, which a caller holding the service rules out.
@@ -218,6 +229,7 @@ pub(crate) fn read_terminal_session_state(
 impl Drop for TerminalSeatClaim {
     fn drop(&mut self) {
         lock(&self.conversations.seen).held.remove(&self.thread_id);
+        self.conversations.changed(&self.thread_id);
     }
 }
 
