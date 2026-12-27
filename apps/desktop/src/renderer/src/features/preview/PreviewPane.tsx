@@ -127,7 +127,7 @@ function SessionPreview({
     }
     report(() => callDaemon(bridge, "preview.page.navigate", { sessionId, pageId, to }));
   };
-  const perform = (action: "stop" | "inspect" | "fill"): void => {
+  const perform = (action: "inspect" | "fill"): void => {
     run(async () => {
       await native.act(action);
       return undefined;
@@ -145,9 +145,6 @@ function SessionPreview({
     },
     reload: () => {
       navigate({ kind: "reload" });
-    },
-    stopLoading: () => {
-      perform("stop");
     },
     selectPage,
     closePage: (id) => {

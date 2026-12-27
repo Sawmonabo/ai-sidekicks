@@ -20,7 +20,7 @@ import type { PageMarks } from "../hooks/usePageMarks.js";
 import { MarksToolbar, MarksOverlay } from "./Marks.js";
 import { type NavigationReading } from "../types.js";
 import { offerInspector } from "../contributions/keybindings.js";
-import { type PageListReading } from "../page-list-reading.js";
+import { showsPageTabs, type PageListReading } from "../page-list-reading.js";
 import { PageTabStrip } from "./PageTab/PageTabStrip.js";
 import { matchesApplicationKey } from "#renderer/registries/keybindings/chord.js";
 import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
@@ -46,8 +46,8 @@ const OPEN_EXTERNAL_FALLBACK: PreviewPaneRejectionFallback = {
 };
 
 // Why Back or Forward is grayed, read from the page's own history.
-const NO_EARLIER_PAGE = "No earlier page to go back to";
-const NO_LATER_PAGE = "No later page to go forward to";
+const NO_EARLIER_PAGE = "No earlier page to go back to.";
+const NO_LATER_PAGE = "No later page to go forward to.";
 
 /** The page acts the pane's controls dispatch. */
 export interface PreviewChromeActs {
@@ -55,7 +55,6 @@ export interface PreviewChromeActs {
   readonly goBack: () => void;
   readonly goForward: () => void;
   readonly reload: () => void;
-  readonly stopLoading: () => void;
   readonly selectPage: (pageId: PreviewPageId) => void;
   readonly closePage: (pageId: PreviewPageId) => void;
   /** Moves a page within the strip; answers the refusal when the move was refused. */
@@ -158,7 +157,7 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
     [acts, addressField, refuseLocally, reportedUrl, setAddressField],
   );
 
-  const isLoading = reported?.loadState.kind === "loading";
+  const turning = reported?.loadState.kind === "loading" && !showsPageTabs(pages);
 
   return (
     <PaneFrame kind="browser" onKeyDownCapture={onKeyDown}>
@@ -176,12 +175,12 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             unavailableReason={(reported?.forwardDepth ?? 0) === 0 ? NO_LATER_PAGE : undefined}
             onActivate={acts.goForward}
           />
-          {/* One button, two acts: the view's reported load state swaps reload for stop. */}
           <AddressLineButton
-            label={isLoading ? "Stop" : "Reload"}
-            glyph={isLoading ? "stop" : "reload"}
+            label="Reload"
+            glyph="reload"
+            loading={turning}
             disabled={reported === undefined}
-            onActivate={isLoading ? acts.stopLoading : acts.reload}
+            onActivate={acts.reload}
           />
           <label htmlFor={addressFieldId} className="meridian-visually-hidden">
             Address

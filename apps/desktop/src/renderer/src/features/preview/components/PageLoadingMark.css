@@ -1,0 +1,23 @@
+/* Reduced motion and screen-reader mode keep the accent and suppress the turn. */
+.meridian-preview-loading {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  inline-size: var(--meridian-glyph-size);
+  block-size: var(--meridian-glyph-size);
+  color: var(--meridian-accent-text);
+}
+
+/* Keep the turn out of flow so the native viewport does not need to track every frame. */
+.meridian-preview-loading__turn {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  animation: meridian-preview-turn var(--meridian-motion-breath) linear infinite;
+}
+
+@keyframes meridian-preview-turn {
+  to {
+    transform: rotate(1turn);
+  }
+}

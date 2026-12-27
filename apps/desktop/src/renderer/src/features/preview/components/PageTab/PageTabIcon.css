@@ -7,7 +7,3 @@
   block-size: 1em;
   object-fit: contain;
 }
-
-.meridian-preview-tab__spinner {
-  color: var(--meridian-accent-text);
-}

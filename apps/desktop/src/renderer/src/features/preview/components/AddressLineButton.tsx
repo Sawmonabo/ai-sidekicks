@@ -5,6 +5,7 @@ import "./AddressLineButton.css";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import type { GlyphName } from "#renderer/styles/glyphs.js";
+import { PageLoadingMark } from "./PageLoadingMark.js";
 
 /**
  * One chrome control. `disabled` and `unavailableReason` come from the view's reported state and
@@ -14,7 +15,7 @@ import type { GlyphName } from "#renderer/styles/glyphs.js";
  */
 export function AddressLineButton(props: {
   readonly label: string;
-  /** `| undefined` explicitly: the shared reload/stop button passes one arm without a glyph. */
+  readonly loading?: boolean;
   readonly glyph?: GlyphName | undefined;
   readonly pressed?: boolean;
   readonly disabled?: boolean;
@@ -34,11 +35,17 @@ export function AddressLineButton(props: {
         disabled={props.disabled === true}
         aria-disabled={isUnavailable ? true : undefined}
         aria-label={props.label}
+        aria-busy={props.loading}
         aria-pressed={props.pressed}
         onClick={isUnavailable ? undefined : props.onActivate}
       >
-        {props.glyph === undefined ? null : <Glyph name={props.glyph} />}
-        {props.glyph === undefined ? props.label : null}
+        {props.loading ? (
+          <PageLoadingMark />
+        ) : props.glyph === undefined ? (
+          props.label
+        ) : (
+          <Glyph name={props.glyph} />
+        )}
       </button>
     </HoverLabel>
   );

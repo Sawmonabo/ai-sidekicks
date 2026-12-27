@@ -67,7 +67,6 @@ export function recordingActs(navigations: string[] = []): PreviewChromeActs {
     goBack: nothing,
     goForward: nothing,
     reload: nothing,
-    stopLoading: nothing,
     selectPage: nothing,
     closePage: nothing,
     reorderPage: async () => undefined,

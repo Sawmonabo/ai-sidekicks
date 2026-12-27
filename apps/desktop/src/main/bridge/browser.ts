@@ -2,7 +2,7 @@ import { PREVIEW_ZOOM_FACTORS } from "@ai-sidekicks/contracts/preview/methods";
 import * as z from "zod/mini";
 import { BRIDGE_CHANNELS } from "#shared/bridge-channels.js";
 import { isModifierKey, KEYBOARD_MAP_TEXT_MAX_LEN, PRESS_MODIFIERS } from "#shared/chord.js";
-import { PREVIEW_KEY_ACTIONS } from "#shared/preview.js";
+import { PREVIEW_KEY_ACTIONS, PREVIEW_PANE_ACTIONS } from "#shared/preview.js";
 import type {
   BrowserPlacementBridge,
   PreviewPaneAction,
@@ -64,18 +64,7 @@ const paneRect: z.ZodMiniType<PreviewPaneRect> = z.strictObject({
 });
 const paneAction: z.ZodMiniType<PreviewPaneAction> = z.strictObject({
   ...placement,
-  action: z.enum([
-    "stop",
-    "focus",
-    "inspect",
-    "fill",
-    "freeze",
-    "motion",
-    "resumeMotion",
-    "hold",
-    "resume",
-    "release",
-  ]),
+  action: z.enum(PREVIEW_PANE_ACTIONS),
 });
 
 /** Main checks the caller before placing any native view or handing a captured image to it. */

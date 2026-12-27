@@ -37,18 +37,21 @@ export interface PreviewPaneRect extends PreviewPlacement {
 }
 
 /** Only the visible page can take these actions, never a console document. */
+export const PREVIEW_PANE_ACTIONS = [
+  "focus",
+  "inspect",
+  "fill",
+  "freeze",
+  "motion",
+  "resumeMotion",
+  "hold",
+  "resume",
+  "release",
+] as const;
+
+/** The placement identifies the page and the window in which the person acted. */
 export interface PreviewPaneAction extends PreviewPlacement {
-  readonly action:
-    | "stop"
-    | "focus"
-    | "inspect"
-    | "fill"
-    | "freeze"
-    | "motion"
-    | "resumeMotion"
-    | "hold"
-    | "resume"
-    | "release";
+  readonly action: (typeof PREVIEW_PANE_ACTIONS)[number];
 }
 
 /** The two frozen images stay separate. The tools picture is never a marks attachment. */

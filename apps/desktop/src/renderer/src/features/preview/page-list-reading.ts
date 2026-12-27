@@ -20,6 +20,11 @@ export function pagesOf(reading: PageListReading): readonly PreviewPage[] {
   return reading.kind === "served" ? reading.frame.pages : [];
 }
 
+/** The strip owns the loading mark once there is more than one page. */
+export function showsPageTabs(reading: PageListReading): boolean {
+  return pagesOf(reading).length >= 2;
+}
+
 /** The page at the served frame's active index, or `undefined` on any other arm or no page. */
 export function activePageOf(reading: PageListReading): PreviewPage | undefined {
   return reading.kind === "served" ? reading.frame.pages[reading.frame.activeIndex] : undefined;

@@ -1,5 +1,5 @@
 // Decides which of the pane's acts may still render its answer. Acts overlap (reload can be
-// pending when stop is pressed), so each takes a token and a completion writes only while its
+// pending when another tab is selected), so each takes a token and a completion writes while its
 // token is newest, else an older completion would show or clear the wrong refusal. Local refusals
 // take a token too. A refusal belongs to the pane that raised it, so a swap cannot inherit it.
 

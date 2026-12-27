@@ -10,7 +10,12 @@ import { TabStrip, type StripTab } from "#renderer/components/TabStrip/TabStrip.
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { PageTabIcon } from "./PageTabIcon.js";
-import { activePageOf, pagesOf, type PageListReading } from "../../page-list-reading.js";
+import {
+  activePageOf,
+  pagesOf,
+  showsPageTabs,
+  type PageListReading,
+} from "../../page-list-reading.js";
 
 /** The page reading a strip draws and the acts its controls dispatch. */
 export interface PageTabStripProps {
@@ -35,7 +40,7 @@ export function PageTabStrip(props: PageTabStripProps): React.JSX.Element | null
       })),
     [pages],
   );
-  if (pages.length < 2) {
+  if (!showsPageTabs(reading)) {
     return null;
   }
   return (

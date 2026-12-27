@@ -261,9 +261,6 @@ export class PreviewPages implements BrowserPlacementBridge {
     const page = this.#pages.get(request.pageId);
     if (!page || page.sessionId !== request.sessionId || !page.belongsTo(request)) return undefined;
     switch (request.action) {
-      case "stop":
-        page.contents.stop();
-        break;
       case "focus":
         page.contents.focus();
         break;

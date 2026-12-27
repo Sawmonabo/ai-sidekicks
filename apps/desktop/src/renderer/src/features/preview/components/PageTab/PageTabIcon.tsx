@@ -8,6 +8,7 @@ import "./PageTabIcon.css";
 import { useEffect, useState } from "react";
 
 import type { PreviewFavicon, PreviewPage } from "@ai-sidekicks/contracts/preview/methods";
+import { PageLoadingMark } from "../PageLoadingMark.js";
 
 /** The page whose icon slot is drawn. */
 export interface PageTabIconProps {
@@ -20,7 +21,7 @@ export function PageTabIcon(props: PageTabIconProps): React.JSX.Element | null {
   if (loadState.kind === "loading") {
     return (
       <>
-        <span className="meridian-preview-tab__spinner" aria-hidden="true" />
+        <PageLoadingMark />
         <span className="meridian-visually-hidden">Loading</span>
       </>
     );
