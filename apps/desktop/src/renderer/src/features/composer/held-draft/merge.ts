@@ -106,12 +106,26 @@ export function withPickedMentions(
 export function unsentMentions(
   text: string,
   extras: SessionDraftExtras,
-  sent: SessionDraftExtras | undefined,
+  sent: readonly SessionDraftExtras[],
+  remaining?: readonly SessionDraftExtras[],
 ): SessionDraftExtras {
-  if (!sent?.agents?.length) return withPickedMentions({}, text, extras);
-  const taken = new Set(sent.agents.map(agentPickKey));
-  const agents = (extras.agents ?? []).filter((pick) => !taken.has(agentPickKey(pick)));
-  return withPickedMentions({}, text, { ...extras, agents });
+  if (!sent.some((each) => each.agents?.length || (remaining && each.fileMentions?.length)))
+    return withPickedMentions({}, text, extras);
+  const taken = new Set(sent.flatMap((each) => each.agents ?? []).map(agentPickKey));
+  const retained = new Map<string, QueuedAgentPick>();
+  const removedPaths = new Set(remaining ? sent.flatMap((each) => each.fileMentions ?? []) : []);
+  for (const source of remaining ?? []) {
+    for (const path of source.fileMentions ?? []) removedPaths.delete(path);
+    for (const pick of source.agents ?? []) {
+      if (!retained.has(pick.form.text)) retained.set(pick.form.text, pick);
+    }
+  }
+  // Only an existing selection can transfer to another return. Retyping a name is not a pick.
+  const agents = (extras.agents ?? []).flatMap((pick) =>
+    taken.has(agentPickKey(pick)) ? (retained.get(pick.form.text) ?? []) : pick,
+  );
+  const fileMentions = (extras.fileMentions ?? []).filter((path) => !removedPaths.has(path));
+  return withPickedMentions({}, text, { agents, fileMentions });
 }
 
 /** Whether two drafts carry the same words and the same extras. */
@@ -147,7 +161,7 @@ export function mergeExtras(
     (id) => id,
   );
   const agents = retainedPicks(held.agents, own.agents, previous?.agents, agentPickKey);
-  const fileMentions = [...(held.fileMentions ?? []), ...(own.fileMentions ?? [])];
+  const fileMentions = [...new Set([...(held.fileMentions ?? []), ...(own.fileMentions ?? [])])];
   const skills = retainedPicks(held.skills, own.skills, previous?.skills, skillPickKey);
   const outputSpeedForTurn =
     held.outputSpeedForTurn === previous?.outputSpeedForTurn

@@ -6,19 +6,30 @@ import type { DraftEntry } from "#renderer/store/drafts.js";
 import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
 import type { UnansweredSend } from "#renderer/store/session/sent-messages.js";
 import { wordsAheadOf } from "../draft-line/returned-words.js";
-import { sameDraft, skillPickKey, unsentMentions } from "./merge.js";
+import {
+  mergeExtras,
+  returnedPicks,
+  sameDraft,
+  skillPickKey,
+  unsentMentions,
+  withPickedMentions,
+} from "./merge.js";
 
-/** A receipt can still own files after an edit releases its words. */
+/** A receipt can still own files and turn settings after an edit releases its words. */
 export class DraftReturns {
   #ranges: ReturnedRange[] = [];
   #text = "";
+  #before: SessionDraftExtras = {};
+  #speedChosen = false;
+  #workspaceChosen = false;
+  readonly #calls: Map<string, string>;
+
+  public constructor(calls: Map<string, string>) {
+    this.#calls = calls;
+  }
 
   public get isEmpty(): boolean {
     return this.#ranges.length === 0;
-  }
-
-  public get extras(): readonly SessionDraftExtras[] {
-    return this.#ranges.map(({ extras }) => extras);
   }
 
   public get unanswered(): readonly UnansweredSend[] {
@@ -58,11 +69,42 @@ export class DraftReturns {
     for (const { part } of this.#ranges) part.unanswered?.forget();
     this.#ranges = [];
     this.#text = "";
+    this.#before = {};
+    this.#speedChosen = false;
+    this.#workspaceChosen = false;
+  }
+
+  /** An explicit speed choice, including a reset or the same level, supersedes every return. */
+  public chooseSpeed(): void {
+    if (!this.isEmpty) this.#speedChosen = true;
+  }
+
+  /** Keep a newer service or editor choice even if it matches one of the original presses. */
+  public changeSettings(current: SessionDraftExtras, next: SessionDraftExtras): void {
+    if (this.isEmpty) return;
+    if (current.outputSpeedForTurn !== next.outputSpeedForTurn) this.#speedChosen = true;
+    if (current.workspaceId !== next.workspaceId) this.#workspaceChosen = true;
+  }
+
+  /** A new explicit pick belongs to the person even if a returned message has the same one. */
+  public keepPicks(picked: SessionDraftExtras): void {
+    if (this.isEmpty) return;
+    const { agents, fileMentions, skills } = picked;
+    this.#before = mergeExtras(
+      {
+        ...(agents ? { agents } : {}),
+        ...(fileMentions ? { fileMentions } : {}),
+        ...(skills ? { skills } : {}),
+      },
+      this.#before,
+      undefined,
+    );
   }
 
   /** Move the ranges over a known prepend, including a second identical press. */
-  public prepend(text: string): void {
+  public prepend(text: string, held: SessionDraftExtras, previous: SessionDraftExtras): void {
     if (this.isEmpty) return;
+    this.#before = mergeExtras(held, this.#before, previous);
     const offset = text.length - this.#text.length;
     for (const range of this.#ranges) {
       if (range.start !== undefined) range.start += offset;
@@ -71,10 +113,15 @@ export class DraftReturns {
   }
 
   /** Only the changed region loses its original press. An edit can leave both sides intact. */
-  public edited(text: string, replaced: DraftEntry["replaced"]): void {
+  public edited(
+    text: string,
+    replaced: DraftEntry["replaced"],
+    current: SessionDraftExtras,
+  ): SessionDraftExtras {
     const before = this.#text;
-    if (this.isEmpty || (text === before && replaced?.start === replaced?.end)) return;
+    if (this.isEmpty || (text === before && replaced?.start === replaced?.end)) return current;
     const { start: left, end: changedEnd } = changedRange(before, text, replaced);
+    const dropped: SessionDraftExtras[] = [];
     this.#ranges = this.#ranges.filter((range) => {
       const { start, part } = range;
       if (start === undefined) return true;
@@ -88,21 +135,22 @@ export class DraftReturns {
         range.start = start + text.length - before.length;
         if (range.start === 0 || text[range.start - 1] === "\n") return true;
       }
-      const { attachments } = range.extras;
-      if (attachments?.length) {
+      if (range.extras.attachments?.length) {
         range.start = undefined;
-        range.extras = { attachments };
         return true;
       }
+      if (left <= start && changedEnd >= end) dropped.push(range.extras);
       part.unanswered?.forget();
       return false;
     });
     this.#text = text;
+    return this.#afterEdit(current, dropped);
   }
 
   /** Removing a chip also ends its claim on that copy, even if another press adds it later. */
-  public retainFiles(attachments: SessionDraftExtras["attachments"]): void {
-    const attached = new Set(attachments);
+  public retainFiles(current: SessionDraftExtras): SessionDraftExtras {
+    const attached = new Set(current.attachments);
+    const dropped: SessionDraftExtras[] = [];
     this.#ranges = this.#ranges.filter((range) => {
       const { attachments: previous, ...rest } = range.extras;
       if (!previous?.length) return true;
@@ -110,13 +158,35 @@ export class DraftReturns {
       if (kept.length === previous.length) return true;
       range.extras = kept.length ? { ...rest, attachments: kept } : rest;
       if (kept.length || (range.start !== undefined && range.part.words)) return true;
+      dropped.push(range.extras);
       range.part.unanswered?.forget();
       return false;
     });
+    return this.#afterEdit(current, dropped);
   }
 
   /** Insert after earlier returns, before the person's newer typing. */
-  public add(part: DraftHandBack, current: string): { text: string; start: number } {
+  public add(
+    part: DraftHandBack,
+    current: string,
+    extras: SessionDraftExtras,
+  ): SessionDraft & { start: number } {
+    if (this.isEmpty) this.#before = extras;
+    const sent = part.sent?.extras;
+    const previous = this.#ranges.map((range) => range.extras);
+    const attachments = returnedPicks(
+      previous.flatMap((each) => each.attachments ?? []),
+      sent?.attachments,
+      extras.attachments,
+      (id) => id,
+    );
+    const skills = returnedPicks(
+      previous.flatMap((each) => each.skills ?? []),
+      sent?.skills,
+      extras.skills,
+      skillPickKey,
+    );
+    for (const [key, form] of part.sent?.callFormByPick ?? []) this.#calls.set(key, form);
     const last = this.#ranges.findLast(
       ({ start, part }) => start !== undefined && part.words.length > 0,
     );
@@ -127,17 +197,21 @@ export class DraftReturns {
       : end === 0
         ? wordsAheadOf(part.words, current)
         : current.slice(0, end) + "\n" + part.words + current.slice(end);
-    this.#ranges.push({ part, start: part.words ? start : end, extras: part.sent?.extras ?? {} });
-    return { text: this.#text, start };
+    this.#ranges.push({ part, start: part.words ? start : end, extras: sent ?? {} });
+    return {
+      text: this.#text,
+      start,
+      extras: {
+        ...withPickedMentions({}, this.#text, sent, extras),
+        ...(attachments.length === 0 ? {} : { attachments }),
+        ...(skills.length === 0 ? {} : { skills }),
+        ...this.#settings(extras),
+      },
+    };
   }
 
   /** Remove just the confirmed message and its line break, leaving neighboring edits alone. */
-  public withdraw(
-    part: DraftHandBack,
-    current: SessionDraftExtras,
-    before: SessionDraftExtras,
-    calls: Map<string, string>,
-  ): SessionDraft | undefined {
+  public withdraw(part: DraftHandBack, current: SessionDraftExtras): SessionDraft | undefined {
     const range = this.#ranges.find((entry) => entry.part === part);
     if (!range) return undefined;
     this.#ranges = this.#ranges.filter((entry) => entry !== range);
@@ -152,55 +226,66 @@ export class DraftReturns {
           entry.start = Math.max(start, entry.start - (end - start));
       }
     }
+    const draft = { text: this.#text, extras: this.#withoutPresses(current, [range.extras]) };
+    if (this.isEmpty) this.clear();
+    return draft;
+  }
+
+  #settings(current: SessionDraftExtras): SessionDraftExtras {
+    const outputSpeedForTurn = this.#speedChosen
+      ? current.outputSpeedForTurn
+      : (this.#before.outputSpeedForTurn ??
+        this.#ranges.find(({ extras }) => extras.outputSpeedForTurn !== undefined)?.extras
+          .outputSpeedForTurn);
+    const workspaceId = this.#workspaceChosen
+      ? current.workspaceId
+      : (this.#before.workspaceId ??
+        this.#ranges.find(({ extras }) => extras.workspaceId !== undefined)?.extras.workspaceId);
     return {
-      text: this.#text,
-      extras: withoutPress(this.#text, current, before, this.extras, range.extras, calls),
+      ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
+      ...(workspaceId === undefined ? {} : { workspaceId }),
     };
   }
-}
 
-/** A confirmed press cannot reclaim another return's files or the draft's original choices. */
-function withoutPress(
-  text: string,
-  extras: SessionDraftExtras,
-  before: SessionDraftExtras,
-  others: readonly SessionDraftExtras[],
-  sent: SessionDraftExtras,
-  calls: Map<string, string>,
-): SessionDraftExtras {
-  const keptFiles = new Set([
-    ...(before.attachments ?? []),
-    ...others.flatMap((each) => each.attachments ?? []),
-  ]);
-  const keptSkills = new Set(
-    [...(before.skills ?? []), ...others.flatMap((each) => each.skills ?? [])].map(skillPickKey),
-  );
-  const attachments = (extras.attachments ?? []).filter(
-    (id) => keptFiles.has(id) || !sent.attachments?.includes(id),
-  );
-  const skills = (extras.skills ?? []).filter((pick) => {
-    const key = skillPickKey(pick);
-    if (keptSkills.has(key) || !sent.skills?.some((each) => skillPickKey(each) === key))
-      return true;
-    calls.delete(key);
-    return false;
-  });
-  const outputSpeedForTurn =
-    sent.outputSpeedForTurn !== undefined && extras.outputSpeedForTurn === sent.outputSpeedForTurn
-      ? (before.outputSpeedForTurn ??
-        others.find((each) => each.outputSpeedForTurn !== undefined)?.outputSpeedForTurn)
-      : extras.outputSpeedForTurn;
-  const workspaceId =
-    sent.workspaceId !== undefined && extras.workspaceId === sent.workspaceId
-      ? (before.workspaceId ?? others.find((each) => each.workspaceId !== undefined)?.workspaceId)
-      : extras.workspaceId;
-  return {
-    ...unsentMentions(text, extras, sent),
-    ...(attachments.length === 0 ? {} : { attachments }),
-    ...(skills.length === 0 ? {} : { skills }),
-    ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
-    ...(workspaceId === undefined ? {} : { workspaceId }),
-  };
+  #afterEdit(
+    current: SessionDraftExtras,
+    dropped: readonly SessionDraftExtras[],
+  ): SessionDraftExtras {
+    if (!dropped.length) return current;
+    if (!this.#text) {
+      // Send clears the line before it takes the picks and their spellings.
+      const { outputSpeedForTurn: _speed, workspaceId: _workspace, ...kept } = current;
+      return { ...kept, ...this.#settings(current) };
+    }
+    if (this.isEmpty) return current;
+    return this.#withoutPresses(current, dropped);
+  }
+
+  #withoutPresses(
+    extras: SessionDraftExtras,
+    dropped: readonly SessionDraftExtras[],
+  ): SessionDraftExtras {
+    const remaining = [this.#before, ...this.#ranges.map((range) => range.extras)];
+    const removedFiles = new Set(dropped.flatMap((each) => each.attachments ?? []));
+    const removedSkills = new Set(dropped.flatMap((each) => each.skills ?? []).map(skillPickKey));
+    for (const kept of remaining) {
+      for (const id of kept.attachments ?? []) removedFiles.delete(id);
+      for (const pick of kept.skills ?? []) removedSkills.delete(skillPickKey(pick));
+    }
+    const attachments = (extras.attachments ?? []).filter((id) => !removedFiles.has(id));
+    const skills = (extras.skills ?? []).filter((pick) => {
+      const key = skillPickKey(pick);
+      if (!removedSkills.has(key)) return true;
+      this.#calls.delete(key);
+      return false;
+    });
+    return {
+      ...unsentMentions(this.#text, extras, dropped, remaining),
+      ...(attachments.length === 0 ? {} : { attachments }),
+      ...(skills.length === 0 ? {} : { skills }),
+      ...this.#settings(extras),
+    };
+  }
 }
 
 interface ReturnedRange {

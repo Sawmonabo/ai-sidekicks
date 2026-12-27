@@ -33,9 +33,7 @@ import { wordsAheadOf } from "../draft-line/returned-words.js";
 import {
   hasBlock,
   mergeDrafts,
-  mergeExtras,
   orderedAttachments,
-  returnedPicks,
   skillPickKey,
   sameDraft,
   withPickedMentions,
@@ -73,13 +71,11 @@ export class ComposerHeldDraft {
   readonly #saving: DraftSaving | undefined;
   readonly #changes = new Emitter<void>("composer held draft");
   #reading: HeldDraftReading = NOTHING_HELD;
-  readonly #returns = new DraftReturns();
   #deferred: Extract<SessionDraftFrame, { kind: "held" }> | undefined;
   #returnedEntry: DraftEntry | undefined;
   /** A command keeps its receipt only on the draft entry from that press. */
   public unansweredWorkflow: { entry: DraftEntry; request: WorkflowRunStartRequest } | undefined;
   #pendingCaret: DraftHandBack["caret"];
-  #beforeReturns: SessionDraftExtras | undefined;
   #isRestoring = false;
   /** The newest revision taken or saved here: the one the next save is typed over. */
   #revision = 0;
@@ -107,6 +103,7 @@ export class ComposerHeldDraft {
   #stopWatchingLine: (() => void) | undefined;
   /** The call each skill picked here wrote into the line, by the pick's key. */
   readonly #callFormByPick = new Map<string, string>();
+  readonly #returns = new DraftReturns(this.#callFormByPick);
   /** Who waits for the next save that carries the draft as it stood when they asked. */
   #saveWatchers: SaveWatcher[] = [];
   #reportedElsewhere = false;
@@ -172,10 +169,9 @@ export class ComposerHeldDraft {
     const landed = hasUnsavedTyping ? mergeDrafts(held, own, previous, prepended) : held;
     this.#synced = held;
     this.#pendingCaret = undefined;
+    this.#returns.changeSettings(own.extras, landed.extras);
     if (prepended || own.text !== previous.text) {
-      if (this.#beforeReturns)
-        this.#beforeReturns = mergeExtras(held.extras, this.#beforeReturns, previous.extras);
-      this.#returns.prepend(landed.text);
+      this.#returns.prepend(landed.text, held.extras, previous.extras);
       this.#writeReturns(landed.text);
     } else {
       this.#draftStore.write(this.#draftKey, landed.text);
@@ -284,6 +280,7 @@ export class ComposerHeldDraft {
   public updateMentions(text: string, picked?: SessionDraftExtras): void {
     const { extras } = this.#reading;
     const next = withPickedMentions(extras, text, picked);
+    if (picked) this.#returns.keepPicks(picked);
     if (next === extras) return;
     this.#publish({ ...this.#reading, extras: next });
     this.#armPause();
@@ -295,6 +292,7 @@ export class ComposerHeldDraft {
    */
   public addSkillPick(pick: QueuedSkillPick, callForm: string): void {
     const { extras } = this.#reading;
+    this.#returns.keepPicks({ skills: [pick] });
     const picked = extras.skills ?? [];
     this.#callFormByPick.set(skillPickKey(pick), callForm);
     if (picked.some((each) => skillPickKey(each) === skillPickKey(pick))) {
@@ -349,6 +347,7 @@ export class ComposerHeldDraft {
     calls?: ReadonlyMap<string, string>,
   ): void {
     if (calls) for (const [key, form] of calls) this.#callFormByPick.set(key, form);
+    this.#returns.changeSettings(this.#reading.extras, extras);
     this.#publish({ ...this.#reading, extras, files });
     this.#armPause();
   }
@@ -394,6 +393,7 @@ export class ComposerHeldDraft {
 
   /** Set the output speed the next turn alone runs at, or drop it back to the agent's own. */
   public setOutputSpeedForTurn(level: string | undefined): void {
+    this.#returns.chooseSpeed();
     const { outputSpeedForTurn: _dropped, ...rest } = this.#reading.extras;
     this.#publish({
       ...this.#reading,
@@ -419,7 +419,7 @@ export class ComposerHeldDraft {
       this.#callFormByPick.delete(key);
     }
     const kept: SessionDraftExtras = {
-      ...unsentMentions(this.#draftStore.read(this.#draftKey)?.text ?? "", extras, sent),
+      ...unsentMentions(this.#draftStore.read(this.#draftKey)?.text ?? "", extras, [sent]),
       ...(attachments.length === 0 ? {} : { attachments }),
       ...(skills.length === 0 ? {} : { skills }),
       ...(extras.outputSpeedForTurn === undefined ||
@@ -504,36 +504,18 @@ export class ComposerHeldDraft {
       }
     }
     const typed = this.#draftStore.read(this.#draftKey)?.text ?? "";
-    const previous = this.#returns.extras;
     const { extras, files } = this.#reading;
     const { sent } = handBack;
-    const attachments = returnedPicks(
-      previous.flatMap((part) => part.attachments ?? []),
-      sent?.extras.attachments,
-      extras.attachments,
-      (id) => id,
-    );
-    const skills = returnedPicks(
-      previous.flatMap((part) => part.skills ?? []),
-      sent?.extras.skills,
-      extras.skills,
-      skillPickKey,
-    );
     const available = new Map(
       [...(sent?.files ?? []), ...files].map((file) => [file.artifactId, file]),
     );
-    const outputSpeedForTurn = extras.outputSpeedForTurn ?? sent?.extras.outputSpeedForTurn;
-    const workspaceId = extras.workspaceId ?? sent?.extras.workspaceId;
-    for (const [key, callForm] of sent?.callFormByPick ?? []) {
-      this.#callFormByPick.set(key, callForm);
-    }
-    this.#beforeReturns ??= extras;
-    const { text, start } = this.#returns.add(handBack, typed);
+    const first = this.#returns.isEmpty;
+    const { text, start, extras: returnedExtras } = this.#returns.add(handBack, typed, extras);
     if (unanswered !== undefined) {
       unanswered.onConfirmation = () => this.#withdraw(handBack);
     }
     this.#writeReturns(text);
-    if (handBack.unansweredWorkflow && !typed && previous.length === 0 && this.#returnedEntry)
+    if (handBack.unansweredWorkflow && !typed && first && this.#returnedEntry)
       this.unansweredWorkflow = {
         entry: this.#returnedEntry,
         request: handBack.unansweredWorkflow,
@@ -549,17 +531,10 @@ export class ComposerHeldDraft {
     } else {
       this.#pendingCaret = undefined;
     }
-    const returnedExtras = {
-      ...withPickedMentions({}, this.#returnedEntry?.text ?? "", sent?.extras, extras),
-      ...(attachments.length === 0 ? {} : { attachments }),
-      ...(skills.length === 0 ? {} : { skills }),
-      ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
-      ...(workspaceId === undefined ? {} : { workspaceId }),
-    };
     this.#publish({
       ...this.#reading,
       extras: returnedExtras,
-      files: attachments.flatMap((id) => available.get(id) ?? []),
+      files: (returnedExtras.attachments ?? []).flatMap((id) => available.get(id) ?? []),
     });
     return this.flush(saveFailureOwner, handBack.reviewNotes ? handBack.words : undefined);
   }
@@ -587,8 +562,8 @@ export class ComposerHeldDraft {
       }
       return;
     }
-    const draft = this.#current();
     const unanswered = this.unanswered;
+    const draft = this.#current();
     if (unanswered.length === 0 && sameDraft(draft, this.#synced)) {
       this.#publishRefusal(undefined);
       this.#answerSaveWatchers(this.#saveWatchers, undefined);
@@ -717,33 +692,30 @@ export class ComposerHeldDraft {
     const entry = this.#draftStore.read(this.#draftKey);
     if (entry !== this.unansweredWorkflow?.entry) this.unansweredWorkflow = undefined;
     if (entry === this.#returnedEntry) return;
-    this.#returns.edited(entry?.text ?? "", entry?.replaced);
+    const extras = this.#returns.edited(entry?.text ?? "", entry?.replaced, this.#reading.extras);
     this.#pendingCaret = undefined;
     if (this.#returns.isEmpty) this.#forgetReturns();
     else this.#returnedEntry = entry;
+    if (extras !== this.#reading.extras) this.#publish({ ...this.#reading, extras });
   }
 
   #forgetReturns(): void {
     this.#pendingCaret = undefined;
     this.#returns.clear();
     this.#returnedEntry = undefined;
-    this.#beforeReturns = undefined;
   }
 
-  // A delayed receipt can own just the files if the person changed the words.
+  // A delayed receipt can still own files and choices after the person changed the words.
   #withdraw(part: DraftHandBack): void {
     if (this.#discarded) return;
     this.#hold();
     this.#checkReturnedWords();
-    const remaining =
-      this.#beforeReturns &&
-      this.#returns.withdraw(part, this.#reading.extras, this.#beforeReturns, this.#callFormByPick);
+    const remaining = this.#returns.withdraw(part, this.#reading.extras);
     if (!remaining) {
       this.#releaseIdle();
       return;
     }
     this.#pendingCaret = undefined;
-    if (this.#returns.isEmpty) this.#beforeReturns = undefined;
     if (remaining.text !== (this.#draftStore.read(this.#draftKey)?.text ?? ""))
       this.#writeReturns(remaining.text);
     this.#showFiles(remaining.extras, { files: [], retryFiles: this.#reading.retryFiles });
@@ -873,8 +845,9 @@ export class ComposerHeldDraft {
   }
 
   #publish(reading: HeldDraftReading): void {
-    if (this.#beforeReturns && this.#reading.extras.attachments !== reading.extras.attachments) {
-      this.#returns.retainFiles(reading.extras.attachments);
+    if (!this.#returns.isEmpty && this.#reading.extras.attachments !== reading.extras.attachments) {
+      const extras = this.#returns.retainFiles(reading.extras);
+      if (extras !== reading.extras) reading = { ...reading, extras };
       if (this.#returns.isEmpty) this.#forgetReturns();
     }
     this.#reading = reading;
