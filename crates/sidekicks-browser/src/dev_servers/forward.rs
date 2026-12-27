@@ -8,7 +8,7 @@ use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::Spawner;
-use sidekicks_platforms::wsl::loopback;
+use sidekicks_platforms::wsl;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -63,38 +63,49 @@ impl Forwards {
         let mut active = self.active.lock().await;
         active.retain(|_, route| route.strong_count() > 0);
         let key = (place.clone(), endpoint);
-        if let Some(route) = active.get(&key).and_then(Weak::upgrade)
+        let existing = active
+            .get(&key)
+            .and_then(Weak::upgrade)
+            .filter(|route| route.running());
+        if let Some(route) = &existing
             && route.task.is_some()
-            && route.running()
         {
-            return Ok(route);
+            return Ok(Arc::clone(route));
         }
+        let ended = wsl::server_disconnect(spawner, place).ok_or(io::ErrorKind::NotConnected)?;
+        let occupied = active.iter().any(|(other, route)| {
+            other != &key
+                && route
+                    .upgrade()
+                    .is_some_and(|route| route.address == endpoint.loopback() && route.running())
+        });
         let mut route = Route {
-            address: endpoint.address,
+            address: endpoint.loopback(),
             endpoint,
             task: None,
         };
-        if let Some(listener) = loopback::reserve_forward(endpoint.address).await? {
+        if let Some(listener) = endpoint.reserve_forward(occupied).await? {
             route.address = listener.local_addr()?;
             let stop = stop.clone();
             let spawner = spawner.clone();
             let distribution = place.clone();
             route.task = Some(tokio::spawn(async move {
-                if let Some(Err(error)) = stop
-                    .run_until_cancelled(forward(
-                        listener,
-                        &spawner,
-                        &distribution,
-                        endpoint.address,
-                    ))
-                    .await
-                {
+                let result = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return,
+                    () = ended.cancelled() => return,
+                    result = forward(listener, &spawner, &distribution, endpoint) => result,
+                };
+                if let Err(error) = result {
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,
                         "Preview's local listener stopped"
                     );
                 }
             }));
+        } else if let Some(route) = existing {
+            // Keep the same weak entry for all pages using the verified native relay.
+            return Ok(route);
         }
         let route = Arc::new(route);
         active.insert(key, Arc::downgrade(&route));
@@ -106,7 +117,7 @@ async fn forward(
     listener: TcpListener,
     spawner: &Spawner,
     place: &WslPlace,
-    address: SocketAddr,
+    endpoint: Endpoint,
 ) -> io::Result<()> {
     let mut clients: JoinSet<io::Result<()>> = JoinSet::new();
     loop {
@@ -124,7 +135,7 @@ async fn forward(
                 let place = place.clone();
                 clients.spawn(async move {
                     socket.set_nodelay(true)?;
-                    let mut guest = loopback::open(&spawner,&place,Some(address.ip()),address.port()).await?;
+                    let mut guest = endpoint.connect(&spawner, &place).await?;
                     tokio::io::copy_bidirectional(&mut socket,&mut guest).await?;
                     Ok::<_,io::Error>(())
                 });

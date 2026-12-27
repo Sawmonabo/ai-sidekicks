@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,6 +12,8 @@ use sidekicks_contracts::preview::dev_server::PreviewDevServer;
 use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_contracts::wire::integer::Port;
 use sidekicks_contracts::wire::text::NonEmptyText;
+pub(super) use sidekicks_platforms::wsl::loopback::Endpoint;
+use sidekicks_platforms::wsl::loopback::ListenerAddresses;
 use sidekicks_platforms::wsl::{Operation, WslStream};
 use sidekicks_platforms::{
     ParentProcess, PathRules, pin_process_for_inspection, read_listening_sockets,
@@ -37,20 +38,33 @@ pub(super) struct Scope {
     pub(super) known: Vec<Candidate>,
 }
 
-/// A bound address plus the identity of the process that started listening.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub(super) struct Endpoint {
-    pub(super) address: SocketAddr,
-    process: u32,
-    started: u64,
-}
-
 /// A discovered server, or a requested port whose listener the browser is following.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Candidate {
     pub(super) endpoint: Endpoint,
     pub(super) server: Option<PreviewDevServer>,
     http: Option<bool>,
+}
+
+impl Candidate {
+    /// Keep failed probes in the cache without exposing an unverified guest service.
+    pub(super) fn reachable(&self) -> bool {
+        self.endpoint.address.ip().is_loopback() || self.server.is_some()
+    }
+
+    /// Check a guest result before keeping it for discovery or for restoration.
+    pub(super) fn valid(&self) -> bool {
+        self.endpoint.is_valid()
+            && match &self.server {
+                Some(server) => {
+                    self.http == Some(true) && server.port.get() == self.endpoint.address.port()
+                }
+                None => {
+                    self.http == Some(false)
+                        || (self.http.is_none() && self.endpoint.address.ip().is_loopback())
+                }
+            }
+    }
 }
 
 /// Answers a distribution request using that distribution's process tree and network namespace.
@@ -63,16 +77,23 @@ pub async fn serve(
     for scope in &mut query.0 {
         scope.roots.extend(shell_process_ids(&scope.terminals));
     }
-    stream.reply(&query.read().await?).await
+    stream.reply(&query.read(true).await?).await
 }
 
 type Probes = HashMap<Endpoint, Option<bool>>;
 
 impl ReadListeners {
     /// Reads one local process table and probes each new project listener once.
-    pub(super) async fn read(self) -> io::Result<Vec<Vec<Candidate>>> {
-        let (mut groups, mut probes) =
-            tokio::task::spawn_blocking(move || self.inspect()).await??;
+    pub(super) async fn read(self, guest: bool) -> io::Result<Vec<Vec<Candidate>>> {
+        let (mut groups, mut probes) = tokio::task::spawn_blocking(move || {
+            let addresses = if guest {
+                ListenerAddresses::guest()?
+            } else {
+                ListenerAddresses::default()
+            };
+            self.inspect(&addresses)
+        })
+        .await??;
         if probes.values().any(Option::is_none) {
             // A local response of any status proves HTTP. No cookies, proxies, follow-up
             // requests or page contents are needed, even for a redirect to another service.
@@ -108,7 +129,7 @@ impl ReadListeners {
         Ok(groups)
     }
 
-    fn inspect(&self) -> io::Result<(Vec<Vec<Candidate>>, Probes)> {
+    fn inspect(&self, addresses: &ListenerAddresses) -> io::Result<(Vec<Vec<Candidate>>, Probes)> {
         let mut groups = vec![Vec::new(); self.0.len()];
         let mut probes: HashMap<_, _> = self
             .0
@@ -118,7 +139,7 @@ impl ReadListeners {
             .collect();
         let mut processes = HashMap::new();
         for socket in read_listening_sockets()? {
-            let Some(address) = loopback(socket.address) else {
+            let Some(address) = addresses.resolve(socket.address) else {
                 continue;
             };
             let Some(port) = Port::new(address.port()) else {
@@ -150,7 +171,9 @@ impl ReadListeners {
             for ((scope, group), &membership) in
                 self.0.iter().zip(&mut groups).zip(&owner.membership)
             {
-                if membership.is_none() && !scope.requested.contains(&port) {
+                if membership.is_none()
+                    && (!address.ip().is_loopback() || !scope.requested.contains(&port))
+                {
                     continue;
                 }
                 let server = membership.map(|started_here| {
@@ -185,6 +208,8 @@ impl ReadListeners {
                 (
                     endpoint.address.port(),
                     endpoint.address.is_ipv4(),
+                    !endpoint.address.ip().is_loopback(),
+                    endpoint.address.ip(),
                     endpoint.process,
                 )
             });
@@ -192,18 +217,6 @@ impl ReadListeners {
         }
         Ok((groups, probes))
     }
-}
-
-fn loopback(address: SocketAddr) -> Option<SocketAddr> {
-    let ip = match address.ip().to_canonical() {
-        IpAddr::V4(ip) if ip.is_loopback() => IpAddr::V4(ip),
-        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_loopback() || ip.is_unspecified() => {
-            IpAddr::V6(Ipv6Addr::LOCALHOST)
-        }
-        IpAddr::V4(_) | IpAddr::V6(_) => return None,
-    };
-    Some(SocketAddr::new(ip, address.port()))
 }
 
 struct Owner {

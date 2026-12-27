@@ -82,7 +82,10 @@ fn bind_alone(address: SocketAddr) -> io::Result<TcpSocket> {
 
 /// Uses Windows' existing route only after confirming a WSL relay or mirrored loopback.
 /// Otherwise reserves the requested port, or the next free number in its family.
-pub(crate) async fn reserve_forward(address: SocketAddr) -> io::Result<Option<TcpListener>> {
+pub(crate) async fn reserve_forward(
+    address: SocketAddr,
+    allow_existing: bool,
+) -> io::Result<Option<TcpListener>> {
     use std::time::Duration;
 
     use super::listening_sockets::{Owner, owner};
@@ -91,7 +94,11 @@ pub(crate) async fn reserve_forward(address: SocketAddr) -> io::Result<Option<Tc
         return Err(ErrorKind::InvalidInput.into());
     }
     let read_owner = || tokio::task::spawn_blocking(move || owner(address));
-    let before = read_owner().await??;
+    let before = if allow_existing {
+        read_owner().await??
+    } else {
+        Owner::Other
+    };
     // A mirrored socket can accept connections without any entry in the Windows TCP table.
     // Never send data to a conflicting Windows program, even for a mirrored ignored port.
     if before != Owner::Other

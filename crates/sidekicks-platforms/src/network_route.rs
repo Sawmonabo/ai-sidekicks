@@ -2,7 +2,7 @@
 //! failures mean it has none.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 
 #[cfg(unix)]
 use crate::posix::error_codes::is_address_family_unsupported;
@@ -57,18 +57,31 @@ pub async fn wait_for_network_address() -> io::Result<()> {
             .interfaces
             .values()
             .flat_map(|interface| &interface.ips)
-            .any(|record| {
-                let ip = record.ip.to_canonical();
-                !ip.is_loopback()
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && match ip {
-                        std::net::IpAddr::V4(address) => !address.is_link_local(),
-                        std::net::IpAddr::V6(address) => !address.is_unicast_link_local(),
-                    }
-            })
+            .any(|record| usable(record.ip.to_canonical()))
         {
             return Ok(());
         }
     }
+}
+
+/// A unicast address that can identify a local interface outside loopback.
+pub(crate) fn usable(ip: IpAddr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && match ip {
+            IpAddr::V4(address) => !address.is_link_local() && !address.is_broadcast(),
+            IpAddr::V6(address) => !address.is_unicast_link_local(),
+        }
+}
+
+/// Addresses actually assigned to this machine, using the network watch's own source.
+pub(crate) fn interface_addresses() -> io::Result<std::collections::HashSet<IpAddr>> {
+    Ok(netwatcher::list_interfaces()
+        .map_err(io::Error::other)?
+        .into_values()
+        .flat_map(|interface| interface.ips)
+        .map(|record| record.ip.to_canonical())
+        .filter(|ip| usable(*ip))
+        .collect())
 }

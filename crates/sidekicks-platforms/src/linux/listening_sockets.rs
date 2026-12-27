@@ -14,6 +14,11 @@ use crate::{ListeningSocket, list_user_process_ids};
 /// Reads both protocol families and joins socket inodes to this user's open descriptors.
 /// Skips processes that exit or hide their files during the read.
 pub fn read_listening_sockets() -> io::Result<Vec<ListeningSocket>> {
+    listeners_for(None)
+}
+
+/// Recheck just the selected listener's process before carrying a guest connection.
+pub(crate) fn listeners_for(process: Option<u32>) -> io::Result<Vec<ListeningSocket>> {
     let mut listeners = HashMap::new();
     let user = getuid().as_raw();
     // TCP tables require only the byte order of the machine that wrote them.
@@ -43,7 +48,11 @@ pub fn read_listening_sockets() -> io::Result<Vec<ListeningSocket>> {
     if listeners.is_empty() {
         return Ok(sockets);
     }
-    for process_id in list_user_process_ids()? {
+    let processes = match process {
+        Some(id) => vec![id],
+        None => list_user_process_ids()?,
+    };
+    for process_id in processes {
         let entries = match fs::read_dir(format!("/proc/{process_id}/fd")) {
             Err(error) if unavailable(&error) => continue,
             result => result?,

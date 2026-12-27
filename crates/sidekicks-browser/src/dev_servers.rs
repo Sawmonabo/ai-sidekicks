@@ -132,14 +132,14 @@ impl Servers {
                     && (!route.running()
                         || !lock(&self.known)
                             .iter()
-                            .any(|server| server.endpoint == endpoint))
+                            .any(|server| server.endpoint == endpoint && server.reachable()))
             }),
             None => {
                 page.released
                     && current.is_none()
-                    && !lock(&self.known)
-                        .iter()
-                        .any(|server| server.endpoint.address.port() == expected.port.get())
+                    && !lock(&self.known).iter().any(|server| {
+                        server.reachable() && server.endpoint.address.port() == expected.port.get()
+                    })
             }
         }
     }
@@ -201,7 +201,7 @@ impl Discovery {
     ) -> io::Result<Vec<Vec<Candidate>>> {
         let request = ReadListeners(scopes);
         let Some(place) = place else {
-            return request.read().await;
+            return request.read(false).await;
         };
         let groups: Vec<Vec<Candidate>> = if observing {
             let Some(groups) = tokio::time::timeout(
@@ -217,15 +217,7 @@ impl Discovery {
             wsl::request(&self.spawner, place, &request).await?
         };
         if groups.len() != request.0.len()
-            || groups.iter().flatten().any(|candidate| {
-                let address = candidate.endpoint.address;
-                !address.ip().is_loopback()
-                    || address.port() == 0
-                    || candidate
-                        .server
-                        .as_ref()
-                        .is_some_and(|server| server.port.get() != address.port())
-            })
+            || groups.iter().flatten().any(|candidate| !candidate.valid())
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -436,15 +428,20 @@ impl<L: PageLink + 'static> Browser<L> {
         };
         let discovery = &self.inner.discovery;
         let (place, mut scope) = discovery.scope(session, self.folder(session.id).await?);
-        let port = requested
-            .or_else(|| {
-                lock(&session.servers.routes)
-                    .values()
-                    .find(|route| {
-                        route.address.port() == displayed.get() && ip == Some(route.address.ip())
-                    })
-                    .map(|route| route.port())
+        // A reload or a pasted forwarded URL must stay on the original listener,
+        // even if a new process has already taken its port in the guest.
+        let prior = lock(&session.servers.routes)
+            .values()
+            .find(|route| {
+                !discovered
+                    && place.is_some()
+                    && route.address.port() == displayed.get()
+                    && ip == Some(route.address.ip())
+                    && requested.is_none_or(|port| port == route.port())
             })
+            .map(|route| route.endpoint);
+        let port = requested
+            .or_else(|| prior.and_then(|endpoint| Port::new(endpoint.address.port())))
             .unwrap_or(displayed);
         scope.requested.push(port);
         let rows = discovery
@@ -453,8 +450,11 @@ impl<L: PageLink + 'static> Browser<L> {
             .pop()
             .expect("one session");
         let matching = rows.iter().filter(|candidate| {
-            candidate.endpoint.address.port() == port.get()
-                && ip.is_none_or(|ip| ip.is_unspecified() || ip == candidate.endpoint.address.ip())
+            let local = candidate.endpoint.loopback();
+            local.port() == port.get()
+                && ip.is_none_or(|ip| ip.is_unspecified() || ip == local.ip())
+                && candidate.reachable()
+                && prior.is_none_or(|endpoint| endpoint == candidate.endpoint)
                 && (!discovered || candidate.server.is_some())
         });
         let Some(candidate) = matching.min_by_key(|candidate| {
@@ -466,6 +466,7 @@ impl<L: PageLink + 'static> Browser<L> {
                     .as_ref()
                     .is_some_and(|server| server.started_here),
                 socket.is_ipv4(),
+                !socket.ip().is_loopback(),
             )
         }) else {
             if requested.is_some() {
@@ -497,7 +498,8 @@ impl<L: PageLink + 'static> Browser<L> {
         let ambiguous = ip.is_none()
             && rows.iter().any(|row| {
                 row.endpoint.address.port() == port.get()
-                    && row.endpoint.address.ip() != route.address.ip()
+                    && row.reachable()
+                    && row.endpoint.loopback().ip() != route.address.ip()
             });
         if place.is_some() || discovered || ambiguous || ip.is_some_and(|ip| ip.is_unspecified()) {
             url.set_ip_host(route.address.ip())
