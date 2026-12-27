@@ -289,7 +289,7 @@ async fn close_terminal(
     handle: Option<TerminalHandle>,
 ) -> Result<(), TerminalError> {
     match handle {
-        Some(handle) => terminals.close(handle).await,
+        Some(handle) => terminals.close(handle).await.map(|_| ()),
         None => Ok(()),
     }
 }

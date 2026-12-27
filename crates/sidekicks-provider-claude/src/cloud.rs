@@ -1,6 +1,7 @@
 //! Claude Code creates a hosted session only on a terminal. The JSON send is for an existing
 //! conversation, and print mode with an environment starts only on a self-hosted pool.
 
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +18,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::credential_home::is_account_home;
-use sidekicks_provider::cloud::terminal::{CloudCommand, CloudTerminal};
+use sidekicks_provider::cloud::terminal::{CloudCommand, CloudCommandEnd, CloudTerminal};
 use sidekicks_provider::cloud::{
     CloudEntitlement, CloudOperation, CloudPrompt, CloudSessions, CloudSubmission, CloudTarget,
 };
@@ -88,14 +89,18 @@ impl CloudSessions for ClaudeSpawnSources {
             loop {
                 tokio::select! {
                     () = &mut deadline => break,
-                    more = command.next() => if !more || read_receipt(command.shown_text()).is_some() {
-                        break;
+                    event = command.next() => {
+                        if event.is_break() || read_receipt(command.shown_text()).is_some() {
+                            break;
+                        }
                     },
                 }
             }
-            let output = command.finish().await?;
-            let (title, receipt) = read_receipt(&output)
-                .ok_or_else(|| command_failure(&output, "Claude Code did not return a cloud session."))?;
+            // The receipt already identifies an existing hosted session.
+            let (output, _) = command.finish().await?;
+            let (title, receipt) = read_receipt(&output).ok_or_else(|| {
+                command_failure(&output, "Claude Code did not return a cloud session.")
+            })?;
             Ok(CloudSession {
                 kind: CloudSessionKind::Value,
                 session_id: prompt.target.session_id,
@@ -105,7 +110,8 @@ impl CloudSessions for ClaudeSpawnSources {
                 provider: DESCRIPTOR.provider_id(),
                 state: CloudSessionState::Value,
             })
-        }.boxed()
+        }
+        .boxed()
     }
 
     fn pull(
@@ -157,9 +163,10 @@ impl CloudSessions for ClaudeSpawnSources {
             }
             let mut command = terminal.open(executable, arguments, worktree).await?;
             let pulled = tokio::time::timeout(COMMAND_DEADLINE, pull.settle(&mut command)).await;
-            let output = command.finish().await?;
+            let (output, end) = command.finish().await?;
             if let Ok(saved) = pulled
                 && let Some(snapshot) = saved?
+                && end == CloudCommandEnd::Completed
                 && pull.read().await? == snapshot
             {
                 return Ok(requested);
@@ -299,7 +306,14 @@ impl Pull<'_> {
             tokio::pin!(check);
             loop {
                 tokio::select! {
-                    more = command.next(), if !ended => if !more { ended = true; break; },
+                    event = command.next(), if !ended => match event {
+                        ControlFlow::Continue(()) => {}
+                        ControlFlow::Break(CloudCommandEnd::Failed) => return Ok(None),
+                        ControlFlow::Break(CloudCommandEnd::Completed) => {
+                            ended = true;
+                            break;
+                        }
+                    },
                     () = &mut check => break,
                 }
             }

@@ -2,6 +2,7 @@
 //! closes the terminal and its process tree.
 
 use std::io;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +22,7 @@ use sidekicks_std::output_tail::OutputTail;
 use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 use sidekicks_terminal::{
     CommandLine, ScreenListener, ShellCommand, SpawnRequest, SpawnedTerminal, TerminalAnswers,
-    TerminalEvent, TerminalHandle, TerminalOutput, Terminals,
+    TerminalClose, TerminalEvent, TerminalExit, TerminalHandle, TerminalOutput, Terminals,
 };
 
 use crate::account::read_folder::ReadFolderSelection;
@@ -58,6 +59,25 @@ pub struct CloudCommand {
     tail: OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
     /// The pid the provider's live session record belongs to.
     pub process_id: Option<u32>,
+}
+
+/// Whether a command can supply a result after the caller checks the provider's evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloudCommandEnd {
+    /// A clean exit or a confirmed shutdown initiated after receiving the result.
+    Completed,
+    /// An unsuccessful exit, signal or loss of the exit status.
+    Failed,
+}
+
+impl CloudCommandEnd {
+    fn from_exit(exit: TerminalExit) -> Self {
+        if exit.exit_code == 0 && exit.signal_code.is_none() {
+            Self::Completed
+        } else {
+            Self::Failed
+        }
+    }
 }
 
 /// A continuation resolved before the desktop process stops. The reservation
@@ -256,13 +276,15 @@ impl CloudTerminal {
 }
 
 impl CloudCommand {
-    /// Waits for more terminal output. False means the command ended.
-    pub async fn next(&mut self) -> bool {
-        if let Some(TerminalEvent::Output(bytes)) = self.output.next().await {
-            self.tail.push(&bytes);
-            true
-        } else {
-            false
+    /// Accumulate the next output or report how the program ended after its last bytes.
+    pub async fn next(&mut self) -> ControlFlow<CloudCommandEnd> {
+        match self.output.next().await {
+            Some(TerminalEvent::Output(bytes)) => {
+                self.tail.push(&bytes);
+                ControlFlow::Continue(())
+            }
+            Some(TerminalEvent::Exit(exit)) => ControlFlow::Break(CloudCommandEnd::from_exit(exit)),
+            None => ControlFlow::Break(CloudCommandEnd::Failed),
         }
     }
 
@@ -271,15 +293,25 @@ impl CloudCommand {
         self.tail.shown_text()
     }
 
-    /// Ends the whole command and returns the bounded output with terminal escapes interpreted.
-    pub async fn finish(mut self) -> Result<String, DriverError> {
-        if let Some(handle) = self.handle.take() {
-            self.terminals
-                .close(handle)
-                .await
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        }
-        Ok(std::mem::take(&mut self.tail).into_text())
+    /// Close once and return the bounded text with the terminal's final outcome.
+    /// An exit during a provider check can precede the caller's close.
+    /// Fails when the process tree or its transport could not be closed.
+    pub async fn finish(mut self) -> Result<(String, CloudCommandEnd), DriverError> {
+        let handle = self
+            .handle
+            .take()
+            .expect("the command still owns its terminal");
+        let closed = self
+            .terminals
+            .close(handle)
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let end = match closed {
+            TerminalClose::Requested => CloudCommandEnd::Completed,
+            TerminalClose::Exited(exit) => CloudCommandEnd::from_exit(exit),
+            TerminalClose::Unconfirmed => CloudCommandEnd::Failed,
+        };
+        Ok((std::mem::take(&mut self.tail).into_text(), end))
     }
 }
 

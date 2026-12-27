@@ -4,7 +4,6 @@
 
 use std::error::Error;
 use std::io;
-use std::process::ExitStatus;
 use std::sync::atomic::{Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -35,7 +34,7 @@ const EXIT_QUIET_PERIOD: Duration = Duration::from_secs(1);
 /// How the loop's watch over the program ended.
 pub(super) enum LoopEnd {
     /// The program exited, with the status the system reported.
-    ChildExited(Option<ExitStatus>),
+    ChildExited(TerminalExit),
     /// A read or the wait failed, so the loop can no longer watch the terminal.
     WaitFailed,
 }
@@ -121,7 +120,7 @@ where
             .as_mut()
             .expect("the watch is held until the loop ends");
         match self.watch_child(watch).await {
-            LoopEnd::ChildExited(status) => self.drain_to_exit(watch, status).await,
+            LoopEnd::ChildExited(exit) => self.drain_to_exit(watch, exit).await,
             LoopEnd::WaitFailed => {
                 self.control.report_exit(TerminalExit::unconfirmed());
             }
@@ -188,7 +187,7 @@ where
     /// Delivers what the terminal still holds once the program exited, until it stays quiet for
     /// `EXIT_QUIET_PERIOD` or `EXIT_DRAIN_BYTES` were read, then what the filter held, then
     /// reports the exit.
-    async fn drain_to_exit(&mut self, watch: &mut TerminalWatch, status: Option<ExitStatus>) {
+    async fn drain_to_exit(&mut self, watch: &mut TerminalWatch, exit: TerminalExit) {
         self.end_input();
         let mut drained = 0;
         let mut quiet_until: Option<Instant> = None;
@@ -250,7 +249,7 @@ where
                 }
             }
         }
-        self.control.report_exit(TerminalExit::from_status(status));
+        self.control.report_exit(exit);
     }
 
     /// Carries out every waiting resize, sends each waiting key as its signal while the terminal

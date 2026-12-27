@@ -98,7 +98,7 @@ fn channels<L: ScreenListener>(
         is_closing: AtomicBool::new(false),
         is_waiting_for_room: AtomicBool::new(false),
         process_id,
-        child_state: Mutex::new(ChildState { has_exited: false }),
+        child_state: Mutex::new(ChildState::Running),
         child_exit: watch::Sender::new(false),
         exit_report: Mutex::new(ExitReport::Pending),
         exit_reported: watch::Sender::new(false),

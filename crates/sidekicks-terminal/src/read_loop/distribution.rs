@@ -25,7 +25,8 @@ use crate::input::queue::{WriteAnswer, answer_write};
 use crate::wsl::{Command, Failure, PtyStream, Report};
 use crate::{
     KillError, OutputFilter, PasteCut, ScreenListener, SpawnedTerminal, TerminalAnswers,
-    TerminalError, TerminalExit, TerminalHandle, TerminalScreen, TerminalSignal, Terminals,
+    TerminalClose, TerminalError, TerminalExit, TerminalHandle, TerminalScreen, TerminalSignal,
+    Terminals,
 };
 
 type Pending = Mutex<HashMap<u64, Waiting>>;
@@ -234,12 +235,18 @@ impl Terminals {
             };
             drop(pending);
             let finished = finish.await;
-            let exit = finished.and(result).unwrap_or_else(|error| {
+            let outcome = finished.and(result).unwrap_or_else(|error| {
                 tracing::warn!(kind = ?error.kind(), "the terminal did not close cleanly");
                 *lock(&remote.close_failure) = Some(Arc::new(error));
-                TerminalExit::unconfirmed()
+                TerminalClose::Unconfirmed
             });
-            control.mark_exited();
+            let exit = match outcome {
+                TerminalClose::Exited(exit) => exit,
+                TerminalClose::Requested | TerminalClose::Unconfirmed => {
+                    TerminalExit::unconfirmed()
+                }
+            };
+            control.record_end(outcome);
             control.report_exit(exit);
             drop(output);
         });
@@ -266,7 +273,7 @@ async fn write_commands(
     mut sender: impl AsyncWrite + Unpin,
     pending: &Pending,
     mut inputs: Inputs,
-) -> io::Result<TerminalExit> {
+) -> io::Result<TerminalClose> {
     let mut id = 0_u64;
     loop {
         let (command, waiting, bytes) = tokio::select! {
@@ -326,7 +333,7 @@ async fn read_reports<L: ScreenListener, F: OutputFilter>(
     output: &mpsc::UnboundedSender<OutputChunk>,
     budget: Arc<Semaphore>,
     mut filter: F,
-) -> io::Result<TerminalExit> {
+) -> io::Result<TerminalClose> {
     let mut processor = Processor::new();
     let mut kept = Vec::new();
     let mut bytes = Vec::new();
@@ -357,7 +364,7 @@ async fn read_reports<L: ScreenListener, F: OutputFilter>(
                 ));
             }
             Report::Exit(exit) => (0, Some(exit)),
-            Report::Closed => return Ok(TerminalExit::unconfirmed()),
+            Report::Closed => return Ok(TerminalClose::Requested),
         };
         bytes.resize(count, 0);
         receiver.read_exact(&mut bytes).await?;
@@ -379,7 +386,7 @@ async fn read_reports<L: ScreenListener, F: OutputFilter>(
             }
         }
         if let Some(exit) = exit {
-            return Ok(exit);
+            return Ok(TerminalClose::Exited(exit));
         }
     }
 }

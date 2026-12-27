@@ -304,6 +304,7 @@ async fn serve_started(
             terminals
                 .close(terminal.handle)
                 .await
+                .map(|_| ())
                 .map_err(io::Error::other),
         ),
     };

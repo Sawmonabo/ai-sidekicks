@@ -137,6 +137,7 @@ async fn open_and_remove_worktree(probe: &ShellFolderProbe) -> Result<(), String
     let closing = terminals
         .close(spawned.handle)
         .await
+        .map(|_| ())
         .map_err(|error| format!("{program} does not close: {error:?}"));
     match (removal_outcome, closing) {
         (Ok(()), closing) => closing,

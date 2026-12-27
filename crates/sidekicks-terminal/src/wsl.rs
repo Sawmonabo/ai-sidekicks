@@ -15,8 +15,8 @@ use tokio::sync::mpsc;
 use crate::foreground::{Job, JobAnswer, ShellConsole};
 use crate::raw::NoListener;
 use crate::{
-    PasteCut, PastePart, SpawnedTerminal, TerminalError, TerminalEvent, TerminalExit,
-    TerminalHandle, TerminalOutput, TerminalSignal, TerminalWriteError, Terminals,
+    PasteCut, PastePart, SpawnedTerminal, TerminalClose, TerminalError, TerminalEvent,
+    TerminalExit, TerminalHandle, TerminalOutput, TerminalSignal, TerminalWriteError, Terminals,
 };
 
 /// The terminal stream ends if its owner withdraws permission, even during a blocked write.
@@ -161,8 +161,14 @@ pub async fn serve_pipes(
         Err(error) = commands => Err(error),
         result = send_output(&mut sender, terminal.output, pending) => result,
     };
-    terminals.close(handle).await.map_err(io::Error::other)?;
-    write_frame(&mut sender, &result?).await?;
+    let closed = terminals.close(handle).await.map_err(io::Error::other)?;
+    // The close request may have overtaken the exit in the output queue.
+    let report = match (result?, closed) {
+        (Report::Closed, TerminalClose::Exited(exit)) => Report::Exit(exit),
+        (Report::Closed, TerminalClose::Unconfirmed) => Report::Exit(TerminalExit::unconfirmed()),
+        (report, _) => report,
+    };
+    write_frame(&mut sender, &report).await?;
     sender.flush().await
 }
 

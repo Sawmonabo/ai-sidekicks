@@ -40,7 +40,7 @@ mod screen;
 mod scrollback;
 pub mod wsl;
 
-pub use exit::TerminalExit;
+pub use exit::{TerminalClose, TerminalExit};
 pub use foreground::ShellConsole;
 pub use input::answers::{ANSWER_BYTES_LIMIT, TerminalAnswers};
 pub use input::queue::{PASTE_END_MARK, PasteCut, PastePart, TerminalWriteError};
@@ -371,19 +371,27 @@ impl Terminals {
     /// Closes the terminal and answers once its program has exited, ending it by a hangup, a stop
     /// and a kill in turn; nothing about it is reported once the close begins. The close runs on
     /// in its own task when the caller stops waiting, and the terminal stays tracked until it
-    /// succeeds or its transport disconnects. Fails when a kill or helper cleanup fails.
-    pub async fn close(&self, handle: TerminalHandle) -> Result<(), TerminalError> {
+    /// succeeds or its transport disconnects. Returns the child's outcome to
+    /// the first closer. Fails when a kill or helper cleanup fails.
+    pub async fn close(&self, handle: TerminalHandle) -> Result<TerminalClose, TerminalError> {
         let Some(entry) = lock_live(&self.live).get(&handle).cloned() else {
-            return Ok(());
+            return Ok(TerminalClose::Unconfirmed);
         };
-        entry.control.begin_close();
+        let first = entry.control.begin_close();
         let live = Arc::clone(&self.live);
         let closing = tokio::spawn(async move {
             let result = if let Some(remote) = &entry.control.remote {
                 remote.close(&entry.control).await
             } else {
                 kill::end_through_endings(&*entry, &entry.escalation, terminal_ending_route).await
-            };
+            }
+            .map(|()| {
+                if first {
+                    entry.control.close_outcome()
+                } else {
+                    TerminalClose::Unconfirmed
+                }
+            });
             // A disconnected helper cannot be closed again. Release its local resources
             // even when its final report or the launcher's cleanup failed.
             if result.is_err() && !entry.control.has_child_exited() {
@@ -593,6 +601,7 @@ impl ChildEnding for TerminalEntry {
 
     fn end_tree(&self, process_id: u32) -> impl Future<Output = io::Result<ProcessTreeEnd>> + Send {
         self.is_escalated.store(true, Ordering::SeqCst);
+        self.control.begin_tree_end();
         sidekicks_platforms::end_process_tree(&self.spawner, process_id)
     }
 

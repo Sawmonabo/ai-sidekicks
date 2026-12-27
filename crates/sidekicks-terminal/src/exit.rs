@@ -4,6 +4,17 @@ use std::process::ExitStatus;
 
 use sidekicks_platforms::read_child_exit;
 
+/// What ended the program when its owner closed the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalClose {
+    /// The owner requested shutdown before the program's confirmed exit.
+    Requested,
+    /// The program ended independently, even if output was still draining.
+    Exited(TerminalExit),
+    /// The terminal was gone or its final status could not be established.
+    Unconfirmed,
+}
+
 /// How a shell's program ended, reported once per terminal and after its last output.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalExit {
