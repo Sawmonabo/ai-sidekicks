@@ -52,6 +52,8 @@ pub(crate) enum ClaudeSessionArrival {
     Terminal,
     /// A request the process sent, or its withdrawal.
     Request(ClaudeInboundRequestEvent),
+    /// An echo or withdrawal of a delivery note answer, settled after its write.
+    NoteEcho(BoxFuture<'static, ()>),
     /// The process ended; the last arrival.
     Exit(ClaudeProcessEnd),
     /// A delivery a caller off the task made, which keeps its place among the frames.

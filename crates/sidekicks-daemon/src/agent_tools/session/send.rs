@@ -260,16 +260,6 @@ impl SessionToolExecutor {
             self.wait_answer(ticket).await
         } else if let Some(created) = created {
             Ok(created)
-        } else if matches!(result, SessionSendResult::Queued { .. })
-            && (target.origin.is_typed_in_terminal()
-                || !self
-                    .actions
-                    .messages
-                    .paused(target_session_id)
-                    .await
-                    .map_err(send_error)?)
-        {
-            Ok("Delivery is pending. Do not resend the message.".into())
         } else {
             Ok(result.to_string())
         }

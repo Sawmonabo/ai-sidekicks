@@ -291,7 +291,7 @@ async fn write_lines<Input>(
         let written = tokio::select! {
             biased;
             () = closed.cancelled() => {
-                let delivery = if matches!(guard, Some(LineGuard::Continue(..) | LineGuard::Control(..) | LineGuard::Task(..))) {
+                let delivery = if matches!(guard, Some(LineGuard::Continue(..) | LineGuard::Control(..) | LineGuard::Task(..) | LineGuard::Inbound(..))) {
                     delivery_after(accepted)
                 } else {
                     ClaudeWriteDelivery::Indeterminate

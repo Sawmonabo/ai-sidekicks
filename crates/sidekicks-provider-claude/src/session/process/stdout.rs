@@ -34,6 +34,7 @@ use crate::session::frame_observation::{ClaudeStartupHookChange, ClaudeStreamFra
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeProcessListener, ClaudeTurnHolds, release_ended_turn};
 use crate::session::transport::declarations;
+use crate::session::transport::inbound::notes::ClaudeNoteEcho;
 use crate::session::transport::inbound::{
     ClaudeControlFrameReader, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
 };
@@ -87,6 +88,7 @@ pub(crate) const CLAUDE_OUTPUT_LINE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 // A repeated initialize can replay an open request under the same wire id.
 struct OpenRequest {
+    notes: ClaudeNoteEcho,
     tool_withdrawal: Option<CancellationToken>,
     withdrawn: CancellationToken,
     kind: RequestKind,
@@ -130,6 +132,7 @@ impl Drop for ClaudeOutputReader {
     fn drop(&mut self) {
         for request in self.asked_ids.values() {
             request.withdrawn.cancel();
+            request.notes.close(None);
         }
     }
 }
@@ -354,6 +357,7 @@ impl ClaudeOutputReader {
                 self.asked_ids.insert(
                     wire.clone(),
                     OpenRequest {
+                        notes: request.request_id.notes.clone(),
                         tool_withdrawal: match &request.body {
                             ClaudeInboundRequestBody::McpMessage(message) => {
                                 Some(message.withdrawal.clone())
@@ -372,6 +376,7 @@ impl ClaudeOutputReader {
                 tool.cancel();
             }
             previous.withdrawn.cancel();
+            previous.notes.close(None);
         }
         Some(event)
     }
@@ -380,8 +385,9 @@ impl ClaudeOutputReader {
         let Some(answer) = self.control_frames.read_response(text) else {
             return;
         };
-        // The replay of the daemon's own answer to one of the process's requests settles nothing.
-        if self.asked_ids.remove(&answer.request_id).is_some() {
+        // A replay acknowledges the original hook, never an outbound control request.
+        if let Some(request) = self.asked_ids.remove(&answer.request_id) {
+            request.notes.close(Some(&answer.outcome));
             return;
         }
         match self

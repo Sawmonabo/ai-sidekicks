@@ -394,7 +394,7 @@ impl SessionMessageService {
             .deliveries
             .acquire_all(context.source.peer_id().into_iter().chain([target_id]))
             .await;
-        let (created_at, outcome) = self
+        let (created_at, outcome, for_resume) = self
             .dispatch(
                 &holds,
                 context,
@@ -406,7 +406,11 @@ impl SessionMessageService {
             .await?;
         let result = match outcome {
             SessionMessageSent::Sent => SessionSendResult::Sent { name, id },
-            SessionMessageSent::Queued => SessionSendResult::Queued { name, id },
+            SessionMessageSent::Queued => SessionSendResult::Queued {
+                name,
+                id,
+                for_resume,
+            },
             SessionMessageSent::Refused { words } => SessionSendResult::Refused {
                 name,
                 id,
@@ -734,7 +738,7 @@ impl SessionMessageService {
         kind: SessionMessageKind,
         attachments: Vec<FilesystemPath>,
         submission: Option<(Option<&ToolSender>, &WriteStatement)>,
-    ) -> Result<(WireInstant, SessionMessageSent), SessionSendError> {
+    ) -> Result<(WireInstant, SessionMessageSent, bool), SessionSendError> {
         let (sender, claim) =
             submission.map_or((None, None), |(sender, claim)| (sender, Some(claim)));
         let delivery = SessionMessageDelivery {
@@ -784,7 +788,7 @@ impl SessionMessageService {
         let sent = self.deliver(delivery, &context, sender, claim).await;
         if matches!(
             sent,
-            Ok((_, SessionMessageSent::Sent | SessionMessageSent::Queued))
+            Ok((_, SessionMessageSent::Sent | SessionMessageSent::Queued, _))
         ) {
             let _subscribers = self.incoming.send(target);
         } else {

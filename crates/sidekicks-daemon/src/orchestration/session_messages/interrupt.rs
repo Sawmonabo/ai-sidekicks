@@ -652,11 +652,9 @@ impl SessionMessageService {
                         .push(super::peers::progress(&send)?);
                 }
                 if sender {
-                    options.transactional_prelude.extend(Self::sender_notice(
-                        &context,
-                        send.state,
-                        Some(reason),
-                    ));
+                    options
+                        .transactional_prelude
+                        .extend(Self::sender_notice(&context, &send));
                 }
                 events.extend(updates);
             }

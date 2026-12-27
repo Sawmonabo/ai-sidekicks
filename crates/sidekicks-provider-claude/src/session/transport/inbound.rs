@@ -26,6 +26,8 @@ use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudePermissionMode;
 
+pub(crate) mod notes;
+
 /// What arrives on a process's request stream: a request, or Claude Code withdrawing one. It
 /// crosses from the process's reader to the session's task by value, the reader never waiting.
 #[derive(Debug)]
@@ -46,6 +48,8 @@ pub(crate) struct ClaudeInboundRequestId {
     pub(crate) wire: String,
     /// Set as soon as the reader observes withdrawal, replacement or process exit.
     pub(crate) withdrawn: CancellationToken,
+    /// The exact hook answer the process can acknowledge for this occurrence.
+    pub(crate) notes: notes::ClaudeNoteEcho,
     /// Set only for an automatic answer to a note request.
     pub(crate) agent_notes: Option<Arc<AgentNoteGrant>>,
     /// A held tool approval can expire while its reply waits for stdin.
@@ -87,6 +91,7 @@ impl ClaudeInboundRequestId {
         Self {
             wire,
             withdrawn,
+            notes: notes::ClaudeNoteEcho::default(),
             agent_notes: None,
             tool: None,
         }

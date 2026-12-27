@@ -658,11 +658,7 @@ impl SessionMessageService {
             ));
         }
         if sender && !initial {
-            writes.extend(Self::sender_notice(
-                context,
-                send.state,
-                send.reason.as_deref(),
-            ));
+            writes.extend(Self::sender_notice(context, &send));
         }
         if let Progress::Submission {
             tool: Some(tool), ..

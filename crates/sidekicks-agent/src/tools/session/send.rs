@@ -94,8 +94,10 @@ pub enum SessionSendResult {
         /// The receiving session's id.
         id: String,
     },
-    /// The receiving session is paused; the message waits until the person continues it.
+    /// The daemon accepted the message and still owes a handoff.
     Queued {
+        /// The receiver was paused when this queue entry committed.
+        for_resume: bool,
         /// The receiving session's name.
         name: String,
         /// The receiving session's id.
@@ -136,7 +138,14 @@ impl fmt::Display for SessionSendResult {
                 formatter,
                 "Delivered to {name} · {id}; it is working and will read it at its next step."
             ),
-            Self::Queued { name, .. } => write!(
+            Self::Queued {
+                for_resume: false, ..
+            } => formatter.write_str("Delivery is pending. Do not resend the message."),
+            Self::Queued {
+                name,
+                for_resume: true,
+                ..
+            } => write!(
                 formatter,
                 "Queued: {name} is paused. It gets the message when the person continues it."
             ),

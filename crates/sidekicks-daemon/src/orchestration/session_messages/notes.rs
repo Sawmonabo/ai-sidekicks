@@ -9,9 +9,11 @@ use rusqlite::named_params;
 use sidekicks_agent::tools::session::send::SessionSendResult;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
+use sidekicks_contracts::session::controls::events::{ProviderWarningSource, SessionNotice};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::events::WorkflowResultsPostedPayload;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::redaction::cap_text;
@@ -19,7 +21,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::terminal::READ_PAGE_MAX_BYTES;
 use sidekicks_provider::driver::session_messages::workflow_result_text;
 use sidekicks_provider::port::session_message_reading_publisher::{
-    DeliveryBoundary, DeliveryNotes, NoteProof, NoteReceipt, NoteSubmission,
+    DeliveryBoundary, DeliveryNotes, NoteEcho, NoteProof, NoteReceipt, NoteSubmission,
 };
 use sidekicks_session::messaging::delivery_note;
 use sidekicks_session::messaging::paused_queue::MessageSource;
@@ -123,17 +125,21 @@ impl SessionMessageService {
     /// Queue the note in the same write as the state change. A reply has its own arrival.
     pub(super) fn sender_notice(
         context: &SendContext,
-        state: SessionMessageState,
-        reason: Option<&str>,
+        send: &SessionMessageUpdatedPayload,
     ) -> Option<WriteStatement> {
         if context.run_id.is_none() || context.tool_call_id.is_none() {
             return None;
         }
         let name = context.target_name.clone();
         let id = context.target_session_id.to_string();
-        let result = match state {
+        let reason = send.reason.as_deref();
+        let result = match send.state {
             SessionMessageState::Sent | SessionMessageState::Replied => return None,
-            SessionMessageState::Queued => SessionSendResult::Queued { name, id },
+            SessionMessageState::Queued => SessionSendResult::Queued {
+                name,
+                id,
+                for_resume: send.queued_for_resume,
+            },
             SessionMessageState::Delivered => SessionSendResult::Delivered { name, id },
             SessionMessageState::Held => SessionSendResult::Held { name, id },
             SessionMessageState::Refused => SessionSendResult::Refused {
@@ -179,10 +185,12 @@ impl SessionMessageService {
             .pool
             .read(ReadLength::Short, |reader| {
                 let mut query = reader.prepare(
-                    "SELECT DISTINCT session_id, workflow_event_id IS NOT NULL
-                                                  OR submission IS NOT NULL
+                    "SELECT session_id, workflow_event_id IS NOT NULL OR submission IS NOT NULL,
+                            submission IS NOT NULL AND NOT json_extract(submission, '$.check'),
+                            COUNT(*)
                      FROM session_delivery_notes
-                     WHERE submission IS NULL OR json_extract(submission, '$.check')",
+                     WHERE json_extract(submission, '$.reported') IS NULL
+                     GROUP BY 1, 2, 3",
                 )?;
                 let rows = query.query_map([], |row| {
                     let session = text_column(row, 0, |id| SessionId::new(&id))?;
@@ -191,13 +199,23 @@ impl SessionMessageService {
                     } else {
                         DeliveryBoundary::Tool
                     };
-                    Ok((session, boundary))
+                    Ok((
+                        session,
+                        boundary,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, usize>(3)?,
+                    ))
                 })?;
                 Ok::<_, SessionSendError>(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await?;
-        for (session_id, boundary) in pending {
-            self.notes.mark(session_id, boundary);
+        for (session_id, boundary, lost_echo, count) in pending {
+            if lost_echo {
+                // Only this process could have seen the echo. Never send these notes again.
+                self.report_unconfirmed(session_id, None, count).await;
+            } else {
+                self.notes.mark(session_id, boundary);
+            }
         }
         Ok(())
     }
@@ -362,8 +380,13 @@ impl SessionMessageService {
             }])
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let echo = submission
+            .receipts
+            .is_none()
+            .then(|| self.note_echo(session_id, claim.clone(), sequences.len()));
         Ok(Some(DeliveryNotes {
             text,
+            echo,
             settle: Box::new(move |receipt| {
                 Box::pin(async move {
                     let _hold = hold;
@@ -371,6 +394,61 @@ impl SessionMessageService {
                 })
             }),
         }))
+    }
+
+    // A live hook can echo after the writer has moved on. Keep the exact claim without
+    // holding up another input or retaining the service through a provider restart.
+    fn note_echo(&self, session_id: SessionId, claim: String, count: usize) -> NoteEcho {
+        let own = self.own.clone();
+        Box::new(move |receipt| {
+            Box::pin(async move {
+                let Some(service) = own.upgrade() else {
+                    return;
+                };
+                let _hold = service.notes.claims.acquire(session_id).await;
+                if receipt == NoteReceipt::Unconfirmed {
+                    service
+                        .report_unconfirmed(session_id, Some(claim), count)
+                        .await;
+                } else if let Err(error) = service.settle_notes(session_id, &claim, receipt).await {
+                    tracing::error!(%session_id, error = &sidekicks_ipc::redaction::RedactedError::new(&error) as &(dyn std::error::Error + 'static), "could not record a delivery note echo");
+                }
+            })
+        })
+    }
+
+    // Keep the original evidence and report uncertainty once, even across restarts.
+    async fn report_unconfirmed(&self, session_id: SessionId, claim: Option<String>, count: usize) {
+        let Some(sessions) = self.sessions.upgrade() else {
+            return;
+        };
+        let mark = WriteStatement {
+            sql: Cow::Borrowed(
+                "UPDATE session_delivery_notes SET submission = json_set(submission, '$.reported', 1)
+                 WHERE session_id = ?1 AND (?2 IS NULL OR submission = ?2)
+                   AND NOT json_extract(submission, '$.check')
+                   AND json_extract(submission, '$.reported') IS NULL",
+            ),
+            bindings: StatementBindings::Positional(vec![
+                session_id.to_string().into(),
+                claim.into(),
+            ]),
+            expected_row_count: Some(count),
+        };
+        let notice = SessionNotice::ProviderWarning {
+            session_id,
+            source: ProviderWarningSource::Warning,
+            text: Some(FreeFormText::new(
+                "Couldn’t confirm delivery of session updates. Check the original messages and workflow results before sending them again.".to_owned(),
+            ).expect("a short notice")),
+            details: None,
+        };
+        if let Err(error) = sessions
+            .append_notice(session_id, notice, vec![mark], None)
+            .await
+        {
+            tracing::error!(%session_id, error = &sidekicks_ipc::redaction::RedactedError::new(&error) as &(dyn std::error::Error + 'static), "could not report unconfirmed delivery notes");
+        }
     }
 
     // Never infer acceptance from a different conversation's history, or just a matching

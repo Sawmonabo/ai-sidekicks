@@ -405,11 +405,7 @@ impl SessionMessageService {
         let options = &mut events[0].1;
         options.cancel_before_queue = cancel;
         if !initial {
-            writes.extend(Self::sender_notice(
-                context,
-                send.state,
-                send.reason.as_deref(),
-            ));
+            writes.extend(Self::sender_notice(context, &send));
         }
         options.transactional_prelude.extend(writes);
         self.log

@@ -566,9 +566,10 @@ impl ClaudeSessionTask {
                 request_id,
                 hook_event_name,
             } => {
+                let arrivals = self.stream.arrivals();
                 services
                     .delivery
-                    .answer_delivery_notes(live, request_id, hook_event_name)
+                    .answer_delivery_notes(live, request_id, hook_event_name, arrivals)
                     .await;
             }
             ClaudeRequestRoute::HelperMessages {
@@ -854,6 +855,7 @@ impl ClaudeSessionArrivalHandler for ClaudeSessionTask {
     fn arrive(&mut self, arrival: ClaudeSessionArrival) -> BoxFuture<'_, ()> {
         async move {
             match arrival {
+                ClaudeSessionArrival::NoteEcho(settle) => settle.await,
                 ClaudeSessionArrival::Frame(routed) => self.arrive_frame(routed).await,
                 ClaudeSessionArrival::Terminal if self.hold.is_holding() => {
                     self.hold_arrival(ClaudeHeldArrival::Terminal).await;

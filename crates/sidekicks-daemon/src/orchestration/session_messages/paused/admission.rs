@@ -25,7 +25,7 @@ impl SessionMessageService {
         context: &SendContext,
         sender: Option<&ToolSender>,
         claim: Option<&WriteStatement>,
-    ) -> Result<(WireInstant, SessionMessageSent), SessionSendError> {
+    ) -> Result<(WireInstant, SessionMessageSent, bool), SessionSendError> {
         let id = delivery.message_id;
         let target = context.target_session_id;
         let progress = Progress::Submission {
@@ -42,6 +42,7 @@ impl SessionMessageService {
             return Ok((
                 self.write_move(send, context, None, progress).await?,
                 refusal,
+                false,
             ));
         }
         let paused = !context.is_terminal_target && self.paused(target).await?;
@@ -60,7 +61,7 @@ impl SessionMessageService {
         } else {
             self.states.queued(&id.to_string());
             if paused {
-                return Ok((time, SessionMessageSent::Queued));
+                return Ok((time, SessionMessageSent::Queued, true));
             }
             // Immediate and paused sends share the same ordering and reservation.
             async {
@@ -84,7 +85,7 @@ impl SessionMessageService {
             // releasing the delivery gate so a queued failure cannot also wake it.
             self.drop_wait(&id.to_string(), context).await?;
         }
-        Ok((time, outcome))
+        Ok((time, outcome, false))
     }
 
     async fn send_terminal(
