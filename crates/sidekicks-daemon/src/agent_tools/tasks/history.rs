@@ -22,8 +22,8 @@ use sidekicks_session::messaging::receipts::{self, TaskCaller};
 use sidekicks_session::run::held_tool_calls::{read_held_task, read_task_end};
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::writer::{PendingWrite, messages::WriteJob};
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
-use tokio::sync::oneshot;
 
 use super::{
     AgentToolError, BackgroundTasks, Caller, ToolResult, record_stop, same_agent, unknown,
@@ -98,12 +98,13 @@ fn question_result(
 }
 
 impl BackgroundTasks {
-    /// Save the original caller before returning a local task handle.
-    pub(super) async fn record_question(
+    /// Transfer the original caller to the writer without yielding. The worker
+    /// must own the pending commit before the executor can be dropped again.
+    pub(super) fn record_question(
         &self,
         task: &BackgroundStart,
         caller: &Caller,
-    ) -> ToolResult<()> {
+    ) -> ToolResult<PendingWrite> {
         let id = QueueItemId::new(&task.id).map_err(AgentToolError::failed)?;
         let original = TaskCaller {
             run: task.run_id,
@@ -120,30 +121,16 @@ impl BackgroundTasks {
             &digest,
             receipts::Destination::Question(&route),
         );
-        // The host can drop its executor while the writer still owns the request.
-        // Only a live handoff acknowledges the commit. A withdrawn caller drops
-        // that acknowledgement, including after the writer sent its result.
-        let (done, committed) = oneshot::channel();
-        let (take, taken) = oneshot::channel();
-        let tasks = self.clone();
-        tokio::spawn(async move {
-            let result = tasks.messages.writer.write(vec![claim]).await.map(drop);
-            let saved = result.is_ok();
-            let _caller = done.send(result);
-            if saved
-                && taken.await.is_err()
-                && let Err(error) = tasks.retire_question(session, id).await
-            {
-                tracing::error!(%id, %error, "could not retire a withdrawn background question");
-            }
-        });
-        committed
-            .await
-            .map_err(AgentToolError::failed)?
-            .map_err(AgentToolError::failed)?;
-        // No suspension between this acknowledgement and starting the worker.
-        let _accepted = take.send(());
-        Ok(())
+        self.messages
+            .writer
+            .enqueue(
+                WriteJob {
+                    statements: vec![claim],
+                    events: Vec::new(),
+                },
+                None,
+            )
+            .map_err(AgentToolError::failed)
     }
 
     /// A closed session cannot later inherit an unpaid notification.

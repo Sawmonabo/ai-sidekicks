@@ -27,7 +27,7 @@ use sidekicks_provider::callback_tools::tasks::{
     BackgroundCall, BackgroundCalls, BackgroundResult, BackgroundStart, RecordStop,
 };
 use sidekicks_provider::driver::agent_tools::{AgentToolLongCall, AgentToolWait};
-use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
@@ -37,6 +37,7 @@ use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_t
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
@@ -114,6 +115,12 @@ impl BackgroundTasks {
             request,
             caller,
             ask,
+            || {
+                call.standing
+                    .as_ref()
+                    .filter(|held| !held.is_current())
+                    .map(|_| Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())))
+            },
             move |answer| match answer {
                 Ok(answer) => BackgroundResult::Completed(answer.to_string()),
                 Err(AgentToolError::Refused(words) | AgentToolError::Denied(words)) => {
@@ -215,6 +222,7 @@ impl BackgroundTasks {
         mut call: BackgroundStart,
         caller: Caller,
         work: impl Future<Output = T> + Send + 'static,
+        withdrawn: impl FnOnce() -> Option<T> + Send,
         finish: impl FnOnce(T) -> BackgroundResult + Send + 'static,
         receipt: Option<AgentCallReceipt>,
     ) -> Result<T, String> {
@@ -226,7 +234,10 @@ impl BackgroundTasks {
             () = self.messages.incoming(call.session_id), if !caller.child => {},
             () = sleep_until(started + HOLD) => {},
         }
-        if let Some(receipt) = &receipt {
+        if let Some(refusal) = withdrawn() {
+            return Ok(refusal);
+        }
+        let pending = if let Some(receipt) = &receipt {
             if let Err(error) = receipt.background(call.conversation).await {
                 tracing::error!(
                     error = &error as &(dyn Error + 'static),
@@ -235,27 +246,45 @@ impl BackgroundTasks {
                 return Ok(work.await);
             }
             call.survives_restart = receipt.can_resume();
-        } else if let Err(error) = self.record_question(&call, &caller).await {
-            tracing::error!(
-                error = &error as &(dyn Error + 'static),
-                "could not record the background question, keeping it in the foreground"
-            );
-            return Ok(work.await);
-        }
-        let seconds = started.elapsed().as_secs();
-        let tool = call.tool.clone();
-        let task = self
-            .calls
-            .start(call, caller.terminal, Some(started), caller.child);
-        let id = &task.id;
-        let handle = format!(
-            "Tool \"{tool}\" is still running after {seconds}s. It was moved to the background as \
-             task {id} and keeps running; you'll receive a notification with the result when it \
-             completes. You can keep working in the meantime. To stop it, call task_stop with \
-             task_id \"{id}\"."
-        );
+            None
+        } else {
+            match self.record_question(&call, &caller) {
+                Ok(commit) => Some(commit),
+                Err(error) => {
+                    tracing::error!(
+                        error = &error as &(dyn Error + 'static),
+                        "could not record the background question, keeping it in the foreground"
+                    );
+                    return Ok(work.await);
+                }
+            }
+        };
+        // Enqueue and transfer are one uninterrupted step. Once the writer
+        // owns a claim, the worker owns the same copy even on disconnect.
+        // A failed write returns that copy to the original foreground wait.
+        let (transfer, ready) = oneshot::channel();
         let tasks = self.clone();
         tokio::spawn(async move {
+            if let Some(commit) = pending
+                && let Err(error) = commit.await
+            {
+                tracing::error!(%error, "could not commit the background question, keeping it in the foreground");
+                let _withdrawn = transfer.send(Ok(work));
+                return;
+            }
+            let seconds = started.elapsed().as_secs();
+            let tool = call.tool.clone();
+            let task = tasks
+                .calls
+                .start(call, caller.terminal, Some(started), caller.child);
+            let id = &task.id;
+            let handle = format!(
+                "Tool \"{tool}\" is still running after {seconds}s. It was moved to the background as \
+                 task {id} and keeps running; you'll receive a notification with the result when it \
+                 completes. You can keep working in the meantime. To stop it, call task_stop with \
+                 task_id \"{id}\"."
+            );
+            let _withdrawn = transfer.send(Err(handle));
             tasks.reconcile_run(&task).await;
             let outcome = tasks
                 .follow(&task, work.map(finish), receipt.is_some())
@@ -265,7 +294,13 @@ impl BackgroundTasks {
                 .deliver(&task, &outcome, caller.child, receipt.as_ref())
                 .await;
         });
-        Err(handle)
+        match ready
+            .await
+            .expect("the task worker returns its handle or the original work")
+        {
+            Ok(work) => Ok(work.await),
+            Err(handle) => Err(handle),
+        }
     }
 
     async fn follow(
@@ -564,6 +599,7 @@ impl AgentCalls for BackgroundTasks {
                     start,
                     caller,
                     call.work,
+                    || None,
                     move |result| background.background_result(result),
                     Some(receipt.clone()),
                 )
