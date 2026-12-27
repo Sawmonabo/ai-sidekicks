@@ -527,7 +527,6 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::SessionGoalUpdated
         | SessionEventType::SessionGoalCleared
         | SessionEventType::SessionProviderStatusReported
-        | SessionEventType::SessionMessageUpdated
         | SessionEventType::SessionToolUpdated
         | SessionEventType::SessionExchangeEnded
         | SessionEventType::SessionNoticePosted

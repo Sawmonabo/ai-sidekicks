@@ -599,7 +599,6 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::CloudTaskUpdated(_)
         | SessionEvent::SessionRestoreCompleted(_)
         | SessionEvent::SessionGoalCleared(_)
-        | SessionEvent::SessionMessageUpdated(_)
         | SessionEvent::SessionToolUpdated(_)
         | SessionEvent::SessionExchangeEnded(_)
         | SessionEvent::SessionNoticePosted(_)

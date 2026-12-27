@@ -1,5 +1,6 @@
 //! Messages, wait results and reminders use the same queue and provider delivery path.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
 use sidekicks_artifact::staging::StagedAttachmentStore;
@@ -12,6 +13,7 @@ use sidekicks_provider::port::session_message_reading_publisher::{
     DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
     SessionMessageReadingPublisher,
 };
+use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::interventions::service::InterventionService;
 use sidekicks_session::messaging::reminders::SessionReminderStore;
@@ -38,6 +40,7 @@ pub(crate) mod composer;
 mod inbox;
 pub(crate) mod interrupt;
 mod notes;
+mod ownership;
 pub(crate) mod paused;
 mod recovery;
 mod reminders;
@@ -62,6 +65,8 @@ pub(crate) struct SessionMessageService {
     /// Orders handoffs, pause changes and queue drains for the same sessions.
     pub(crate) deliveries: KeyedLock<SessionId>,
     open_sessions: Arc<OpenSessions>,
+    sessions: Weak<ProviderSessions>,
+    waiting_for_writer: std::sync::Mutex<BTreeSet<SessionId>>,
     /// Interrupts an exchange without keeping the session controls alive.
     pub(crate) interventions: Weak<InterventionService>,
     /// Publishes a send's progress to followers of the calling run.
@@ -112,6 +117,8 @@ impl SessionMessageService {
             run_states: session.run_safety_holds.clone(),
             deliveries: KeyedLock::new(),
             open_sessions: Arc::clone(&session.open_sessions),
+            sessions: Arc::downgrade(&session.provider_sessions),
+            waiting_for_writer: std::sync::Mutex::default(),
             states: SendStates::default(),
             alarm: ArmedInstant::new(scheduler, "session reminders", "session reminders retry"),
             arming: Mutex::new(()),

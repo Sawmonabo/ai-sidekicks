@@ -124,7 +124,6 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::SessionGoalUpdated
         | SessionEventType::SessionGoalCleared
         | SessionEventType::SessionProviderStatusReported
-        | SessionEventType::SessionMessageUpdated
         | SessionEventType::SessionToolUpdated
         | SessionEventType::SessionExchangeEnded
         | SessionEventType::SessionNoticePosted

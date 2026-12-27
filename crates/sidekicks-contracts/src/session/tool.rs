@@ -5,8 +5,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::provider::tool_call::ToolCallId;
 use crate::run::id::RunId;
+use crate::session::messaging::SessionMessageUpdatedPayload;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::integer::SafeInt;
+
+/// A provider call always has a run and call id. A delivery instead requires
+/// a message id, including for composer sends and detached terminal arrivals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SessionToolUpdate {
+    /// The invocation and its visible result.
+    Call(SessionToolUpdatedPayload),
+    /// One endpoint's progress in a session exchange.
+    Message(Box<SessionMessageUpdatedPayload>),
+}
 
 /// The visible input and outcome of one session tool, matched to its provider call by id.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -53,7 +65,10 @@ pub struct SessionToolUpdatedPayload {
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/tool",
     doc: "Session tool calls as shown in the conversation.",
-    definitions: &[Definition::read::<SessionToolUpdatedPayload>()],
+    definitions: &[
+        Definition::read::<SessionToolUpdatedPayload>(),
+        Definition::read::<SessionToolUpdate>(),
+    ],
     constants: &[],
     method_tables: &[],
 };

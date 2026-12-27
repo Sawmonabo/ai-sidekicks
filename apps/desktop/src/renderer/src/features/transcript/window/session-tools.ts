@@ -1,6 +1,6 @@
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/session/messaging";
-import type { SessionToolUpdatedPayload } from "@ai-sidekicks/contracts/session/tool";
+import type { SessionToolUpdate } from "@ai-sidekicks/contracts/session/tool";
 import type { ToolCallBackgroundedPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import type {
@@ -31,12 +31,11 @@ export class SessionToolRows {
   /** Attach an update to an earlier row or publish it here when the opening is outside the page. */
   public admit(row: Row): Row {
     const payload = projectedPayload(row);
-    if (row.type === "session.message.updated") {
-      return this.#message(row, payload as unknown as SessionMessageUpdatedPayload);
-    }
     if (row.type === "session.tool.updated") {
-      const call = payload as unknown as SessionToolUpdatedPayload;
-      return this.#merge(row, { call }, this.#callPosition(row, call));
+      const update = payload as unknown as SessionToolUpdate;
+      return "messageId" in update
+        ? this.#message(row, update)
+        : this.#merge(row, { call: update }, this.#callPosition(row, update));
     }
     if (row.type !== TOOL_CALL_OPENING_EVENT_TYPE && row.type !== "agent.toolCall.backgrounded")
       return row;
@@ -114,7 +113,7 @@ export class SessionToolRows {
           this.#merge(row, { waiting: [...this.#waiting.values()] }, this.#queue);
         }
       }
-      if (message.state !== "delivered") return row;
+      if (message.state !== "delivered" && message.state !== "replied") return row;
     }
     const known = this.#messages.get(key);
     if (known === undefined && message.content === undefined) return row;

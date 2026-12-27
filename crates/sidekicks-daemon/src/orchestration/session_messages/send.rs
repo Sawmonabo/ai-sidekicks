@@ -38,7 +38,7 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::SessionMessageService;
 use super::states::SendContext;
-use crate::orchestration::session_directory::SessionDirectoryError;
+use crate::orchestration::session_directory::{SessionDirectoryEntry, SessionDirectoryError};
 
 /// A first prompt stays bound to the checkout selected during session creation.
 pub(crate) struct FirstCheckout {
@@ -338,10 +338,14 @@ impl SessionMessageService {
         id: QueueItemId,
     ) -> Result<(), SessionSendError> {
         let listing = self.directory.read_entries().await?;
+        // A hosted wait, answer or reminder keeps the app session it belongs
+        // to even if its conversation now also has a terminal address.
+        let hosted =
+            |entry: &SessionDirectoryEntry| entry.has_record && entry.id == target.text().as_str();
         let Some(entry) = listing
             .entries
             .iter()
-            .find(|entry| entry.recipient() == Some(target))
+            .find(|entry| hosted(entry) || entry.recipient() == Some(target))
         else {
             return Err(SessionSendError::Refused(format!(
                 "Session {target} not found."
@@ -353,7 +357,7 @@ impl SessionMessageService {
             sender_name,
             target_name: entry.name.clone().unwrap_or_else(|| entry.id.clone()),
             selected_conversation: entry.reference(),
-            is_terminal_target: entry.origin.is_typed_in_terminal(),
+            is_terminal_target: !hosted(entry) && entry.origin.is_typed_in_terminal(),
             is_terminal_caller: listing.entries.iter().any(|entry| {
                 entry.recipient() == Some(sender) && entry.origin.is_typed_in_terminal()
             }),
@@ -382,7 +386,7 @@ impl SessionMessageService {
         let Some(target) = listing
             .entries
             .iter()
-            .find(|entry| entry.id == key.0.to_string() && !entry.origin.is_typed_in_terminal())
+            .find(|entry| entry.has_record && entry.id == key.0.text().as_str())
         else {
             return Ok(());
         };
@@ -513,6 +517,14 @@ impl SessionMessageService {
                 .await?
         {
             return Ok(previous);
+        }
+        if context.composer_mentions.is_some() {
+            self.require_writer(context.sender_session_id).await?;
+        }
+        if !context.is_terminal_target
+            && matches!(delivery.kind, SessionMessageKind::Message { .. })
+        {
+            self.require_writer(target).await?;
         }
         if !self.states.open(
             &delivery,

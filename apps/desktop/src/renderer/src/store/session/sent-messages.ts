@@ -452,7 +452,7 @@ export function reportedMessages(
   const byKey = new Map<string, string>();
   for (const event of events) {
     if (
-      event.kind === "session.message.updated" &&
+      event.kind === "session.tool.updated" &&
       event.payload?.["sourceSessionId"] === event.sessionId &&
       event.payload["byPerson"] === true &&
       event.payload["state"] !== "refused"

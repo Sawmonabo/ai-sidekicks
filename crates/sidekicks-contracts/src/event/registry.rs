@@ -175,7 +175,6 @@ session_event_types! {
         SessionGoalCleared = "session.goal.cleared",
         SessionProviderStatusReported = "session.providerStatus.reported",
         SessionNoticePosted = "session.notice.posted",
-        SessionMessageUpdated = "session.message.updated",
         SessionToolUpdated = "session.tool.updated",
         SessionExchangeEnded = "session.exchange.ended",
         SessionRenamed = "session.renamed",

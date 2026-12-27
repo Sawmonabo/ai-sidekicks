@@ -1,11 +1,12 @@
 //! A session's pause, delivery and resume share a gate. New sends cannot pass the queue's
 //! head, and a provider reading cannot overtake the event declaring the send.
 
+mod events;
+
 use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::RunSessionSend;
 use sidekicks_contracts::run::id::RunId;
@@ -15,7 +16,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{
@@ -23,15 +23,13 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageTarget,
 };
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
-use sidekicks_provider::port::session_message_reading_publisher::SessionMessageArrival;
-use sidekicks_session::directory::lookups::{session_exists, session_exists_statement};
-use sidekicks_session::driver_resolution::read_session_driver;
+use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use sidekicks_session::messaging::exchanges::{composer_statements, count_message_statement};
 use sidekicks_session::messaging::paused_queue::{
     HeldMessage, PausedMessages, attempt_statement, delivered_statement, enqueue_statement,
-    held_for, is_open_send, next_held, open_send_statement, open_sends, queued_targets,
-    read_open_send,
+    has_message_body, held_for, is_open_send, next_held, open_send_statement, open_sends,
+    queued_targets, read_open_send,
 };
 use sidekicks_session::queue_store::{session_takes_messages, session_takes_messages_statement};
 use sidekicks_session::run::read::{LiveRun, RunStateReader};
@@ -40,13 +38,14 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::{EventAppendError, EventLogAppendOptions};
 use sidekicks_store::events::session::appender::{
-    SessionEventAppendError, SessionEventDraft, SessionEventLinkage, UnsequencedEventEnvelope,
+    SessionEventAppendError, UnsequencedEventEnvelope,
 };
 
 use super::SessionMessageService;
 use super::send::{SessionSendError, ToolSender, admit_sender};
 use super::states::{SendContext, SendMove};
 use crate::daemon::process::session_services::SessionServices;
+use crate::orchestration::session_directory::{SessionDirectoryEntry, SessionDirectoryListing};
 
 /// Events that must commit together, including the queue or exchange changes they announce.
 pub(super) type MessageAppend = (UnsequencedEventEnvelope, EventLogAppendOptions);
@@ -286,7 +285,9 @@ impl SessionMessageService {
             if !context.is_terminal_target {
                 self.drain_running(target).await?;
             }
-            self.hand_over(delivery.clone(), context, sender).await?
+            let new_message = matches!(delivery.kind, SessionMessageKind::Message { .. });
+            self.hand_over(delivery.clone(), context, sender, new_message)
+                .await?
         };
         let (state, reason) = initial_state(&result);
         let send = payload_of(delivery, context, state, reason);
@@ -302,15 +303,14 @@ impl SessionMessageService {
         Ok((created_at, result))
     }
 
-    async fn hand_over(
-        &self,
-        mut delivery: SessionMessageDelivery,
+    // The same conversation must own both the receipt lookup and the next handoff.
+    fn recipient<'a>(
+        listing: &'a SessionDirectoryListing,
         context: &SendContext,
-        sender: Option<&ToolSender>,
-    ) -> Result<SessionMessageSent, SessionSendError> {
+        delivery: &SessionMessageDelivery,
+    ) -> Option<&'a SessionDirectoryEntry> {
         let target = context.target_session_id;
-        let listing = self.directory.read_entries().await?;
-        let verified = listing.entries.iter().find(|entry| {
+        listing.entries.iter().find(|entry| {
             let Some(owner) = entry.recipient() else {
                 return false;
             };
@@ -326,8 +326,29 @@ impl SessionMessageService {
                     .is_none_or(|reference| entry.reference() == Some(reference))
                 && (!matches!(&delivery.kind, SessionMessageKind::Message { .. })
                     || !entry.identifies(&context.sender_session_id))
-        });
-        let Some(entry) = verified else {
+        })
+    }
+
+    async fn hand_over(
+        &self,
+        mut delivery: SessionMessageDelivery,
+        context: &SendContext,
+        sender: Option<&ToolSender>,
+        new_message: bool,
+    ) -> Result<SessionMessageSent, SessionSendError> {
+        let target = context.target_session_id;
+        let listing = self.directory.read_entries().await?;
+        if new_message && context.composer_mentions.is_some() {
+            self.require_writer(context.sender_session_id).await?;
+        }
+        if !context.is_terminal_target {
+            if new_message {
+                self.require_writer(target).await?;
+            } else if !self.can_drain(target).await? {
+                return Ok(SessionMessageSent::Queued);
+            }
+        }
+        let Some(entry) = Self::recipient(&listing, context, &delivery) else {
             return Ok(SessionMessageSent::Refused {
                 words: "The receiving conversation changed or its owner could not be verified."
                     .into(),
@@ -374,6 +395,9 @@ impl SessionMessageService {
                     "The queued message belongs to another exchange.".into(),
                 ));
             }
+            if !self.can_drain(target).await? {
+                break;
+            }
             let context = SendContext::restored(held.source_session_id, &held.send);
             let delivery = SessionMessageDelivery {
                 target: SessionMessageTarget::Hosted(target),
@@ -390,13 +414,19 @@ impl SessionMessageService {
             if held.attempts > 0 {
                 // A restart can lose a provider answer even before the handoff
                 // event commits. Never treat a failed lookup as an absent id.
-                let (_, _, driver) = read_session_driver::<SessionSendError>(
-                    &self.directory.pool,
-                    &self.directory.providers,
-                    &*self.directory.read_damaged_from_sequence,
-                    target,
-                )
-                .await?;
+                let listing = self.directory.read_entries().await?;
+                let Some(entry) = Self::recipient(&listing, &context, &delivery) else {
+                    if !self.can_drain(target).await? {
+                        break;
+                    }
+                    send.state = SessionMessageState::NotDelivered;
+                    send.reason =
+                        Some("The original receiving conversation could not be verified.".into());
+                    self.write_move(send, &context, None, Progress::Continued(&held))
+                        .await?;
+                    continue;
+                };
+                let driver = self.directory.providers.lookup(&entry.provider)?;
                 let lookup = driver
                     .find_taken_messages(FindTakenMessagesParams {
                         session_id: target,
@@ -430,13 +460,16 @@ impl SessionMessageService {
                         .await?;
                     continue;
                 }
+                if !self.can_drain(target).await? {
+                    break;
+                }
             }
             self.writer
                 .write(vec![attempt_statement(&held, true)])
                 .await
                 .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
             self.states.open(&delivery, context.clone(), None);
-            match self.hand_over(delivery, &context, None).await {
+            match self.hand_over(delivery, &context, None, false).await {
                 Ok(SessionMessageSent::Queued) => {
                     self.states.close(&send.message_id);
                     self.writer
@@ -517,6 +550,14 @@ impl SessionMessageService {
         if context.is_terminal_target {
             send.turn_record.clone_from(&change.turn_record);
         }
+        if send.target_session_id != target
+            || send.source_session_id != context.sender_session_id.to_string()
+            || send.receiver_conversation != context.selected_conversation
+            || send.is_terminal_target != context.is_terminal_target
+            || send.is_terminal_caller != context.is_terminal_caller
+        {
+            return Ok(false);
+        }
         self.write_move(send, context, receiver_run_id, Progress::Reading(&event_id))
             .await?;
         if change.state == SessionMessageState::Queued {
@@ -524,50 +565,6 @@ impl SessionMessageService {
             self.drain(target).await?;
         }
         Ok(true)
-    }
-
-    /// A terminal provider may report an arrival the daemon did not send.
-    pub(super) async fn record_arrival(
-        &self,
-        arrival: SessionMessageArrival,
-    ) -> Result<(), SessionSendError> {
-        let target = arrival.session_id;
-        let _hold = self.deliveries.acquire(target).await;
-        let payload = SessionMessageUpdatedPayload {
-            message_id: arrival.message_id,
-            source_session_id: arrival.from_session.unwrap_or_else(|| arrival.from.clone()),
-            source_name: arrival.from_name.unwrap_or(arrival.from),
-            target_session_id: target,
-            target_name: target.to_string(),
-            is_terminal_caller: true,
-            is_terminal_target: false,
-            starts_turn: arrival.is_turn_start,
-            receiver_run_id: arrival.run_id,
-            receiver_turn_number: arrival.peer_turn_number,
-            turn_record: None,
-            waiting: false,
-            state: SessionMessageState::Delivered,
-            reason: None,
-            content: arrival.body.map(|body| SessionMessageKind::Answer { body }),
-            attachments: arrival.attachments,
-            run_id: arrival.run_id,
-            tool_call_id: None,
-            by_person: false,
-        };
-        let draft = SessionEventDraft::of_session(
-            target,
-            &SessionEvent::SessionMessageUpdated(Box::new(payload)),
-        )?;
-        self.appender
-            .append(
-                draft,
-                SessionEventLinkage {
-                    transactional_prelude: vec![session_takes_messages_statement(&target)],
-                    ..Default::default()
-                },
-            )
-            .await?;
-        Ok(())
     }
 
     async fn write_move(
@@ -580,20 +577,38 @@ impl SessionMessageService {
         let source = context.sender_session_id;
         let target = context.target_session_id;
         let initial = matches!(progress, Progress::Initial(_) | Progress::Pending(_));
-        let (sender_exists, receiver_exists) = self
+        let arrival = (!initial
+            && !context.is_terminal_target
+            && matches!(
+                send.state,
+                SessionMessageState::Queued | SessionMessageState::Delivered
+            ))
+        .then(|| send.message_id.clone());
+        let (sender_exists, receiver_exists, already_recorded) = self
             .directory
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, SessionSendError>((
                     session_exists(reader, &source)?,
                     session_exists(reader, &target)?,
+                    match arrival {
+                        Some(id) => has_message_body(reader, target, &id)?,
+                        None => false,
+                    },
                 ))
             })
             .await?;
         let sender = !context.is_terminal_caller && sender_exists;
         let receiver =
             !context.is_terminal_target && receiver_exists && (!sender || source != target);
-        let mut events = self.delivery_events(&send, sender, receiver, initial, receiver_run_id)?;
+        let mut events = self.delivery_events(
+            &send,
+            sender,
+            receiver,
+            initial,
+            receiver_run_id,
+            already_recorded,
+        )?;
         let Some((envelope, options)) = events.first_mut() else {
             if context.is_terminal_caller
                 && context.is_terminal_target
@@ -748,66 +763,6 @@ impl SessionMessageService {
         Ok(created_at)
     }
 
-    /// Build just the hosted sides. The first local event is the durable copy. A receiver
-    /// needs the words at queueing and delivery, never on each subsequent change.
-    pub(super) fn delivery_events(
-        &self,
-        send: &SessionMessageUpdatedPayload,
-        sender: bool,
-        receiver: bool,
-        initial: bool,
-        receiver_run_id: Option<RunId>,
-    ) -> Result<Vec<MessageAppend>, SessionSendError> {
-        let mut events = Vec::with_capacity(2);
-        if sender {
-            let source = SessionId::new(&send.source_session_id)
-                .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-            let mut payload = send.clone();
-            if !initial && source != send.target_session_id {
-                payload.content = None;
-                payload.attachments.clear();
-            }
-            events.push(self.message_event(source, payload)?);
-        }
-        if receiver {
-            let mut payload = send.clone();
-            payload.run_id = receiver_run_id;
-            payload.tool_call_id = None;
-            if (sender || !initial)
-                && !matches!(
-                    send.state,
-                    SessionMessageState::Queued | SessionMessageState::Delivered
-                )
-            {
-                payload.content = None;
-                payload.attachments.clear();
-            }
-            events.push(self.message_event(send.target_session_id, payload)?);
-        }
-        Ok(events)
-    }
-
-    fn message_event(
-        &self,
-        session_id: SessionId,
-        send: SessionMessageUpdatedPayload,
-    ) -> Result<MessageAppend, SessionSendError> {
-        let correlation_id = FreeFormText::new(send.message_id.clone())
-            .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-        let draft = SessionEventDraft::of_session(
-            session_id,
-            &SessionEvent::SessionMessageUpdated(Box::new(send)),
-        )?;
-        Ok(self.appender.envelope_of(
-            draft,
-            SessionEventLinkage {
-                correlation_id: Some(correlation_id),
-                transactional_prelude: vec![session_exists_statement(&session_id)],
-                ..Default::default()
-            },
-        )?)
-    }
-
     /// Publish after commit so a reader following the notification can find the new state.
     pub(super) fn publish_progress(
         &self,
@@ -881,6 +836,7 @@ fn payload_of(
         target_name: context.target_name.clone(),
         waiting: context.waiting,
         is_terminal_caller: context.is_terminal_caller,
+        receiver_conversation: context.selected_conversation,
         is_terminal_target: context.is_terminal_target,
         starts_turn: false,
         receiver_run_id: None,

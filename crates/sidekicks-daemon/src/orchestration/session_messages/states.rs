@@ -57,7 +57,7 @@ impl SendContext {
             target_session_id: send.target_session_id,
             sender_name: send.source_name.clone(),
             target_name: send.target_name.clone(),
-            selected_conversation: None,
+            selected_conversation: send.receiver_conversation,
             is_terminal_target: send.is_terminal_target,
             is_terminal_caller: send.is_terminal_caller,
             run_id: send.run_id.filter(|_| !send.is_terminal_caller),

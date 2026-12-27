@@ -18,8 +18,8 @@ use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, text_column,
 };
 
-/// Reads for admission, a send, the head of a queue, an interruption and recovery.
-pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 7;
+/// Reads for admission, a send, queue recovery and the receiver's original words.
+pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 9;
 
 /// Purges both ends of a session's queue after its outstanding sends have been settled.
 pub const DELETE_SESSION_PAUSED_MESSAGES_SQL: &str = "DELETE FROM session_paused_message_queue
@@ -143,17 +143,19 @@ pub fn read_message_receipt(
             "SELECT occurred_at, payload, (
             SELECT payload FROM session_events
             WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
+              AND json_extract(payload, '$.messageId') = ?1
               AND sequence > original.sequence
             ORDER BY sequence DESC LIMIT 1
         ) FROM session_events AS original
         WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
+              AND json_extract(payload, '$.messageId') = ?1
         ORDER BY sequence LIMIT 1",
         )?
         .query_row(
             params![
                 message_id,
                 log_session_id.text().as_str(),
-                SessionEventType::SessionMessageUpdated.as_str()
+                SessionEventType::SessionToolUpdated.as_str()
             ],
             |row| {
                 let mut first: SessionMessageUpdatedPayload = text_column(row, 1, |text| {
@@ -164,26 +166,64 @@ pub fn read_message_receipt(
                         serde_json::from_str(&text).map_err(StoredJsonFault::from)
                     })?;
                 if let Some(latest) = latest {
-                    if latest.message_id != first.message_id
-                        || first.source_session_id != latest.source_session_id
-                        || first.target_session_id != latest.target_session_id
-                        || first.is_terminal_caller != latest.is_terminal_caller
-                        || first.is_terminal_target != latest.is_terminal_target
-                        || first.by_person != latest.by_person
-                    {
-                        return Err(rusqlite::Error::FromSqlConversionFailure(
-                            2,
-                            rusqlite::types::Type::Text,
-                            "the delivery receipt belongs to another message".into(),
-                        ));
-                    }
+                    check_route(&first, &latest)?;
                     first.state = latest.state;
                     first.reason = latest.reason;
+                    first.starts_turn = latest.starts_turn;
+                    first.receiver_run_id = latest.receiver_run_id;
+                    first.receiver_turn_number = latest.receiver_turn_number;
+                    first.turn_record = latest.turn_record;
                 }
                 Ok((text_column(row, 0, WireInstant::try_from)?, first))
             },
         )
         .optional()
+}
+
+// Two messages with the same provider id in different conversations are unrelated.
+fn check_route(
+    first: &SessionMessageUpdatedPayload,
+    latest: &SessionMessageUpdatedPayload,
+) -> rusqlite::Result<()> {
+    if first.message_id != latest.message_id
+        || first.source_session_id != latest.source_session_id
+        || first.target_session_id != latest.target_session_id
+        || first.receiver_conversation != latest.receiver_conversation
+        || first.is_terminal_caller != latest.is_terminal_caller
+        || first.is_terminal_target != latest.is_terminal_target
+        || first.by_person != latest.by_person
+    {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Text,
+            "the delivery receipt belongs to another message".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// A receiver's first queue or arrival event keeps its own copy even if the sender is purged.
+pub fn has_message_body(
+    reader: &Connection,
+    session: SessionId,
+    id: &str,
+) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(
+            "SELECT EXISTS (
+        SELECT 1 FROM session_events WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
+             AND json_extract(payload, '$.messageId') = ?1
+             AND json_type(payload, '$.content') IS NOT NULL
+    )",
+        )?
+        .query_row(
+            params![
+                id,
+                session.text().as_str(),
+                SessionEventType::SessionToolUpdated.as_str()
+            ],
+            |row| row.get(0),
+        )
 }
 
 /// A late reply must not wake a session after the exchange was interrupted.
@@ -299,7 +339,10 @@ pub fn open_send_statement(
             VALUES (@messageId, @source, @target, @original, @latest,
                 COALESCE((SELECT attempts FROM session_paused_message_queue
                   WHERE target_session_id = @target AND source_session_id = @source AND source_event_id = @original), 1))
-            ON CONFLICT(message_id) DO UPDATE SET latest_event_id = excluded.latest_event_id",
+            ON CONFLICT(message_id) DO UPDATE SET latest_event_id = excluded.latest_event_id
+            WHERE source_event_id = excluded.source_event_id
+              AND source_session_id = excluded.source_session_id
+              AND target_session_id = excluded.target_session_id",
         ),
         bindings: StatementBindings::Named(vec![
             id,
@@ -327,6 +370,7 @@ pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<SessionMessageUpd
                 text_column(row, 0, |text| serde_json::from_str(&text))?;
             let mut latest: SessionMessageUpdatedPayload =
                 text_column(row, 1, |text| serde_json::from_str(&text))?;
+            check_route(&original, &latest)?;
             latest.attachments = original.attachments;
             latest.content = original.content;
             Ok(latest)

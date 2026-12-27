@@ -11,7 +11,7 @@ use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
-    SessionMessageTarget,
+    SessionMessageTarget, WriterRead,
 };
 use sidekicks_provider::port::session_inbox_address::SessionInboxHost;
 use sidekicks_provider::port::session_message_reading_publisher::{
@@ -55,7 +55,12 @@ impl SessionMessageService {
             },
         });
         loop {
-            let hold = self.deliveries.acquire(target).await;
+            // Native forwarding may be acknowledging a daemon send that still
+            // holds this gate. Only translated messages join its queue.
+            let hold = match &delivery {
+                Some(_) => Some(self.deliveries.acquire(target).await),
+                None => None,
+            };
             if !self.open_sessions.is_open(target) || !self.accepting(target).await? {
                 return Ok(SessionInboxRoute::Consumed);
             }
@@ -78,13 +83,15 @@ impl SessionMessageService {
             let Some(delivery) = &delivery else {
                 // Only the initial route lookup has the original frame to forward. A
                 // provider switch after translation must use the new driver's delivery.
-                return Ok(
-                    if binding.is_some() && driver.session_inbox_addresser().is_some() {
-                        SessionInboxRoute::Forward
-                    } else {
-                        SessionInboxRoute::Consumed
-                    },
-                );
+                if let Some(leg) = &binding
+                    && driver.session_inbox_addresser().is_some()
+                {
+                    driver
+                        .require_leg_writer(target, leg, WriterRead::Current)
+                        .await?;
+                    return Ok(SessionInboxRoute::Forward);
+                }
+                return Ok(SessionInboxRoute::Consumed);
             };
             if self.paused(target).await? {
                 // Leave the frame on its bounded connection. A pause must not transfer an
@@ -97,6 +104,7 @@ impl SessionMessageService {
                 continue;
             }
             self.drain_running(target).await?;
+            self.require_writer(target).await?;
             let outcome = self
                 .states
                 .watch_inbox(target, delivery.message_id.to_string());

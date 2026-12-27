@@ -349,8 +349,13 @@ impl ClaudeSessionInboxes {
                 let Some(line) = read_first_line(&mut from_sender).await? else {
                     return Ok(());
                 };
-                if let SessionInboxRoute::Forward = router.route_inbox(session_id, None).await? {
-                    break line;
+                match router.route_inbox(session_id, None).await {
+                    Ok(SessionInboxRoute::Forward) => break line,
+                    Ok(SessionInboxRoute::Consumed) => {}
+                    Err(error) => {
+                        self.publish_unhanded(session_id, &line);
+                        return Err(error.into());
+                    }
                 }
                 if let Some(message) = read_inbox_message(&line, origin.is_some()) {
                     // A translated frame can wait through a pause or a whole turn.
@@ -397,6 +402,27 @@ impl ClaudeSessionInboxes {
             loop {
                 if line.is_empty() && read_inbox_line(&mut from_sender, &mut line).await? == 0 {
                     break;
+                }
+                // A connected sender can write again long after the receiver
+                // was selected or woken. Verify the same live process before
+                // installing a receipt route or handing over this input.
+                let router = self
+                    .session_message_readings
+                    .require_port()
+                    .map_err(io::Error::other)?;
+                match router.route_inbox(session_id, None).await {
+                    Ok(SessionInboxRoute::Forward)
+                        if self
+                            .slots
+                            .live_session(session_id)
+                            .is_some_and(|now| Arc::ptr_eq(&now, &live)) => {}
+                    route => {
+                        self.publish_unhanded(session_id, &line);
+                        return Err(route.err().map_or_else(
+                            || io::Error::from(io::ErrorKind::NotConnected),
+                            io::Error::other,
+                        ));
+                    }
                 }
                 let text = line.strip_suffix(b"\n").unwrap_or(&line);
                 if let Some(mut forwarded) = forwarding.forward_line(

@@ -114,9 +114,10 @@ export function useTranscriptFind(inputs: {
               (row) =>
                 !indexedRows.has(row.type) &&
                 (systemMessageByRowId.has(row.id) ||
-                  (row.type === "session.message.updated" &&
+                  (row.type === "session.tool.updated" &&
                     (row.sessionTool?.waiting ||
-                      row.sessionTool?.message?.sourceSessionId !== row.sessionId))),
+                      (row.sessionTool?.message &&
+                        row.sessionTool.message.sourceSessionId !== row.sessionId)))),
             )
           : rows,
     [search, indexed, indexedRows, rows, systemMessageByRowId],

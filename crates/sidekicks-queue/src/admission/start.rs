@@ -7,6 +7,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::binding_switch::target_binding;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -104,6 +105,33 @@ impl QueueAdmission {
                 })
             })
             .await
+    }
+
+    /// A queued turn can switch providers before its first dispatch. Both its
+    /// current conversation and the one it would resume must be available.
+    pub(super) async fn work_writer(
+        &self,
+        session_id: SessionId,
+        read: WriterRead,
+    ) -> Result<ConversationWriter, QueueError> {
+        let current = self
+            .deps
+            .provider_sessions
+            .conversation_writer(session_id, read)
+            .await?;
+        if current != ConversationWriter::Available {
+            return Ok(current);
+        }
+        let route = self.work_route(session_id).await?;
+        if !route.committed
+            && let Some(destination) = route.leg
+        {
+            let driver = self.deps.providers.lookup(&destination.provider_name)?;
+            return Ok(driver
+                .conversation_writer(session_id, &destination, read)
+                .await);
+        }
+        Ok(current)
     }
 
     /// Re-read a destination after a wait without starting a provider or posting a notice.

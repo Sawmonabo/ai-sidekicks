@@ -115,6 +115,14 @@ pub struct SessionMessageUpdatedPayload {
     pub is_terminal_caller: bool,
     /// A terminal receives the message through the provider's own address.
     pub is_terminal_target: bool,
+    /// The receiver's conversation in its original provider home and execution place.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub receiver_conversation: Option<SessionId>,
     /// The receiver took this message as the opening of a turn.
     pub starts_turn: bool,
     /// The receiving run, retained on the sender for recovery of an unfinished turn.

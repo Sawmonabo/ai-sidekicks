@@ -4,7 +4,7 @@
 use serde_json::{Map, Value};
 use sidekicks_agent::tools::session::{self, ask, send, start, update, wait};
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
+use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::tool_call_action::tool_word;
@@ -83,8 +83,10 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         row: SessionToolUpdatedPayload,
     ) -> Result<(), CallbackToolPortError> {
-        let draft =
-            SessionEventDraft::of_session(call.session_id, &SessionEvent::SessionToolUpdated(row))?;
+        let draft = SessionEventDraft::of_session(
+            call.session_id,
+            &SessionEvent::SessionToolUpdated(SessionToolUpdate::Call(row)),
+        )?;
         self.actions
             .messages
             .appender

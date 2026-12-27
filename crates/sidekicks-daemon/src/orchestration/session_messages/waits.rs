@@ -14,7 +14,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
-use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
+use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
 use sidekicks_provider::driver::agent_tools::AgentToolWait;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::session_messages::{
@@ -519,7 +519,10 @@ impl SessionMessageService {
                     | SessionWaitEnd::Deleted { .. }
             ),
         };
-        let draft = SessionEventDraft::of_session(key.0, &SessionEvent::SessionToolUpdated(row))?;
+        let draft = SessionEventDraft::of_session(
+            key.0,
+            &SessionEvent::SessionToolUpdated(SessionToolUpdate::Call(row)),
+        )?;
         self.appender
             .append(
                 draft,

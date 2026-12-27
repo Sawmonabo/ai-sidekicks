@@ -160,7 +160,7 @@ function deliveryOf(
   return {
     word: sessionCallWord(row) ?? "SessionSend",
     subject: (receiving ? "from " : "") + peer + (body === "" ? "" : " · " + body),
-    result: (outcome?.result ?? stateWords(message, peer)) + count,
+    result: (outcome?.result ?? stateWords(message, peer, receiving)) + count,
     failed:
       outcome?.failed === true || message.state === "refused" || message.state === "notDelivered",
     body: firstLine !== undefined ? (outcome?.body ?? "") : body,
@@ -189,7 +189,11 @@ function sentCallOutcome(row: ProjectedTranscriptRow):
   };
 }
 
-function stateWords(message: SessionMessageUpdatedPayload, peer: string): string {
+function stateWords(
+  message: SessionMessageUpdatedPayload,
+  peer: string,
+  receiving: boolean,
+): string {
   switch (message.state) {
     case "queued":
       return `Queued · ${peer} is paused`;
@@ -202,8 +206,9 @@ function stateWords(message: SessionMessageUpdatedPayload, peer: string): string
     case "notDelivered":
       return "Not delivered";
     case "delivered":
-    case "replied":
       return "Delivered";
+    case "replied":
+      return receiving ? "Replied" : "Delivered";
   }
 }
 

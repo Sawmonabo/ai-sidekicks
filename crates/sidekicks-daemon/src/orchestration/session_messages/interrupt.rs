@@ -552,7 +552,7 @@ impl SessionMessageService {
             let mut send = message.send.clone();
             send.state = SessionMessageState::NotDelivered;
             send.reason = Some(reason.to_owned());
-            let mut updates = self.delivery_events(&send, sender, receiver, false, None)?;
+            let mut updates = self.delivery_events(&send, sender, receiver, false, None, true)?;
             // A purge with no surviving local side deletes the queue row with the session.
             if let Some((_, options)) = updates.first_mut() {
                 options

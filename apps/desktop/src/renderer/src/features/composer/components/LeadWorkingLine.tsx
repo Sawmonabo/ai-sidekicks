@@ -161,7 +161,7 @@ export function LeadWorkingLine(
     let result:
       | SessionEventPayload<"agent.toolCall.completed" | "agent.toolCall.failed">
       | undefined;
-    let session: SessionEventPayload<"session.tool.updated"> | undefined;
+    let sessionWord: string | undefined;
     if (opening.toolCallId !== undefined) {
       for (let i = position + 1; i < events.length; i++) {
         const event = events[i]!;
@@ -172,8 +172,10 @@ export function LeadWorkingLine(
         )
           continue;
         if (event.kind === "agent.toolCall.backgrounded") handoff = payloadOf(event, event.kind);
-        else if (event.kind === "session.tool.updated") session = payloadOf(event, event.kind);
-        else if (
+        else if (event.kind === "session.tool.updated") {
+          const update = payloadOf(event, event.kind);
+          if (update && "word" in update) sessionWord = update.word;
+        } else if (
           event.kind === "agent.toolCall.completed" ||
           event.kind === "agent.toolCall.failed"
         ) {
@@ -187,7 +189,7 @@ export function LeadWorkingLine(
       action?.kind === "tool"
         ? {
             ...action,
-            subject: session?.word ?? toolDisplayName(toolLabelOf(opening, result, handoff)),
+            subject: sessionWord ?? toolDisplayName(toolLabelOf(opening, result, handoff)),
           }
         : (action ?? null),
     );

@@ -141,7 +141,12 @@ pub(crate) fn display_sql(opening: &str, display: Display, through: &str) -> Str
         )
     };
     let before = "coalesce(reused.sequence, @read_bound)";
-    let session = latest(&format!("update_row.type = '{SESSION}'"), before);
+    let session = latest(
+        &format!(
+            "update_row.type = '{SESSION}' AND json_extract(update_row.payload, '$.word') IS NOT NULL"
+        ),
+        before,
+    );
     let background = latest(&format!("update_row.type = '{MOVED}'"), before);
     let result = latest(
         &format!("update_row.type IN ('{COMPLETED}', '{FAILED}')"),

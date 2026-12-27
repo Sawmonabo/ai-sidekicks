@@ -9,6 +9,7 @@ use crate::question::QuestionAskedPayload;
 use crate::run::id::RunId;
 use crate::run::queued::AgentRunQueuedPayload;
 use crate::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
+use crate::session::tool::SessionToolUpdate;
 use crate::wire::integer::SafeInt;
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::step::events::suspended::WorkflowPhaseSuspendedPayload;
@@ -83,6 +84,13 @@ macro_rules! event_run {
 }
 
 pub(super) use event_run;
+
+pub(super) fn session_tool_run(update: &SessionToolUpdate) -> Option<EventRun> {
+    match update {
+        SessionToolUpdate::Call(row) => event_run!(row required),
+        SessionToolUpdate::Message(message) => event_run!(message optional),
+    }
+}
 
 /// One arm of [`SessionEvent::workflow_run_id`]: the pattern that binds the payload where its
 /// workflow run is read, then the run read from it, as the arm's `in` rule in the registration

@@ -134,10 +134,7 @@ impl QueueAdmission {
             if !self.wait_for_spend(session_id, run_id, spend).await? {
                 return Ok(false);
             }
-            let sessions = &self.deps.provider_sessions;
-            let writer = sessions
-                .conversation_writer(session_id, WriterRead::Current)
-                .await?;
+            let writer = self.work_writer(session_id, WriterRead::Current).await?;
             if writer == ConversationWriter::Available {
                 if !parked {
                     return Ok(true);
@@ -169,9 +166,7 @@ impl QueueAdmission {
             }
             let released = async {
                 if writer == ConversationWriter::External
-                    && sessions
-                        .conversation_writer(session_id, WriterRead::AfterExit)
-                        .await?
+                    && self.work_writer(session_id, WriterRead::AfterExit).await?
                         == ConversationWriter::Available
                 {
                     return Ok::<_, QueueError>(());
