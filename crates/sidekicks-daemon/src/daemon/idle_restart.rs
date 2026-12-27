@@ -16,8 +16,7 @@ use sidekicks_ipc::in_flight_mutations::{InFlightMutations, RecordedCallId};
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_shell::table::ShellTable;
-use sidekicks_shell::table::restart::ShellRestart;
-use sidekicks_std::retry::waits::retry_wait;
+use sidekicks_shell::table::restart::{RestartChanges, ShellRestart};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::messages::CommitPosition;
 use sidekicks_store::events::log_service::EventLogService;
@@ -45,12 +44,10 @@ struct RestartWait {
     calls: Arc<InFlightMutations>,
     commits: watch::Receiver<CommitPosition>,
     starting: watch::Receiver<usize>,
-    terminal_changes: watch::Receiver<()>,
+    terminal_changes: RestartChanges,
     provider_change: Option<BoxFuture<'static, ()>>,
     provider_count: usize,
     shells: Option<ShellRestart>,
-    folder_retry: Option<tokio::time::Instant>,
-    folder_failures: usize,
     sent: Option<DaemonWorkInFlight>,
     closed: bool,
 }
@@ -91,8 +88,6 @@ pub(super) fn register(
                         provider_change: None,
                         provider_count: 0,
                         shells: None,
-                        folder_retry: None,
-                        folder_failures: 0,
                         sent: None,
                         closed: false,
                     });
@@ -131,22 +126,16 @@ impl RestartWait {
                 .filter(|row| row.state == TerminalProviderSessionState::Working)
                 .count();
         }
-        if self.shells.is_none() || changed(&self.terminal_changes)? {
-            self.terminal_changes.mark_unchanged();
-            let shells = self.sources.shells.prepare_restart().await;
-            // Only a failed read at an empty prompt can clear without an activity
-            // notification. Other commits must neither restart nor defer this wait.
-            self.folder_retry = if shells.folder_unavailable() {
-                let next = tokio::time::Instant::now() + retry_wait(self.folder_failures);
-                self.folder_failures = self.folder_failures.saturating_add(1);
-                Some(next)
-            } else {
-                self.folder_failures = 0;
-                None
-            };
-            self.shells = Some(shells);
+        if self.shells.is_none() || self.terminals_changed()? {
+            self.shells = Some(self.terminal_changes.read().await);
         }
         Ok(())
+    }
+
+    fn terminals_changed(&self) -> Result<bool, HandlerError> {
+        self.terminal_changes
+            .has_changed()
+            .map_err(|_| HandlerError::Canceled)
     }
 
     async fn wait_for_change(&mut self) -> Result<(), HandlerError> {
@@ -162,9 +151,6 @@ impl RestartWait {
                 self.shells = None;
             }
             () = provider => self.provider_change = None,
-            () = async {
-                if let Some(at) = self.folder_retry { tokio::time::sleep_until(at).await; }
-            }, if self.folder_retry.is_some() => self.shells = None,
         }
         Ok(())
     }
@@ -248,7 +234,7 @@ impl RestartWait {
         let Some(idle) = self.calls.idle_at(calls) else {
             return Ok(false);
         };
-        if changed(&self.terminal_changes)?
+        if self.terminals_changed()?
             || self
                 .shells
                 .as_ref()
@@ -266,10 +252,6 @@ impl RestartWait {
         }
         Ok(self.closed)
     }
-}
-
-fn changed(receiver: &watch::Receiver<()>) -> Result<bool, HandlerError> {
-    receiver.has_changed().map_err(|_| HandlerError::Canceled)
 }
 
 impl Feed for RestartWait {

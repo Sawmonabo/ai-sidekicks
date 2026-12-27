@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::place::Place;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::{TerminalId, TerminalShellStatus};
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
@@ -18,9 +18,12 @@ use sidekicks_platforms::{
     DOES_SHELL_MODE_KEEP_ITS_FOLDER, PathRules, read_process_working_folder, wsl,
 };
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_terminal::SCROLLBACK_WINDOW_BYTES;
 use sidekicks_terminal::command_output::CommandOutput;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep_until};
 
 use super::ShellTable;
 use crate::output::stream::ShellOutputSource as _;
@@ -35,6 +38,54 @@ pub struct ShellRestart {
     blocked: usize,
     folder_unavailable: bool,
     tabs: Vec<IdleTab>,
+}
+
+/// An update follows prompt changes and guest recovery. Only an unavailable
+/// folder in a live shell also needs a finite series of scheduled rereads.
+pub struct RestartChanges {
+    table: Arc<ShellTable>,
+    activity: watch::Receiver<()>,
+    guests: watch::Receiver<Vec<WslPlace>>,
+    retry: Option<Instant>,
+    failures: usize,
+}
+
+impl RestartChanges {
+    /// Arm notifications before reading. Unrelated commits never defer a retry.
+    pub async fn read(&mut self) -> ShellRestart {
+        self.activity.mark_unchanged();
+        self.guests.mark_unchanged();
+        let reading = self.table.prepare_restart().await;
+        self.retry = if reading.folder_unavailable {
+            RETRY_WAITS.get(self.failures).map(|wait| {
+                self.failures += 1;
+                Instant::now() + *wait
+            })
+        } else {
+            self.failures = 0;
+            None
+        };
+        reading
+    }
+
+    /// Check for a race with the latest reading, including at the final idle decision.
+    pub fn has_changed(&self) -> Result<bool, watch::error::RecvError> {
+        Ok(self.activity.has_changed()? || self.guests.has_changed()?)
+    }
+
+    /// Wait for a prompt, a live guest change or the next scheduled folder read.
+    /// Return an error when the shell table closes.
+    pub async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        tokio::select! {
+            change = self.activity.changed() => change,
+            change = self.guests.changed() => change,
+            () = async {
+                if let Some(at) = self.retry {
+                    sleep_until(at).await;
+                }
+            }, if self.retry.is_some() => Ok(()),
+        }
+    }
 }
 
 struct IdleTab {
@@ -58,8 +109,14 @@ pub(super) struct SavedTab {
 impl ShellTable {
     /// Subscribe before reading the list. An opening, input, lease change, prompt
     /// or exit can change the answer, even when no window follows this session.
-    pub fn restart_changes(&self) -> tokio::sync::watch::Receiver<()> {
-        self.shared.activity.subscribe()
+    pub fn restart_changes(self: &Arc<Self>) -> RestartChanges {
+        RestartChanges {
+            table: Arc::clone(self),
+            activity: self.shared.activity.subscribe(),
+            guests: wsl::running_distributions(self.shared.deps.terminals.spawner()),
+            retry: None,
+            failures: 0,
+        }
     }
 
     /// Count unresolved starts and live shells without a proven empty prompt.
@@ -161,11 +218,6 @@ impl ShellRestart {
     /// may still bring back the idle tabs.
     pub fn blocker_count(&self) -> usize {
         self.blocked
-    }
-
-    /// An idle shell had a folder read failure which may clear without shell activity.
-    pub fn folder_unavailable(&self) -> bool {
-        self.folder_unavailable
     }
 
     /// Whether any history needs publishing.
@@ -272,15 +324,17 @@ impl ShellRecord {
 
     async fn restart_folder(self: &Arc<Self>) -> io::Result<Option<PathBuf>> {
         if let Some(Place::Wsl(place)) = &self.place {
-            return wsl::request_if_running::<Option<PathBuf>>(
+            let folder = wsl::request_if_running::<Option<PathBuf>>(
                 self.terminals().spawner(),
                 place,
                 &crate::wsl::Request::WorkingFolder(self.terminal_id.clone()),
             )
-            .await?
-            .flatten()
-            .map(Some)
-            .ok_or_else(|| io::ErrorKind::NotFound.into());
+            .await?;
+            // A missing channel clears only when the guest returns. Keep the
+            // prompt blocked without spending retries or starting a guest.
+            return folder
+                .map(|folder| folder.ok_or_else(|| io::ErrorKind::NotFound.into()))
+                .transpose();
         }
         if DOES_SHELL_MODE_KEEP_ITS_FOLDER {
             return Ok(self.marks.prompt_folder());
