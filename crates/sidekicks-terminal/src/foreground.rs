@@ -11,7 +11,7 @@ use sidekicks_platforms::{InputWaitReading, PathRules, may_wait_for_input, read_
 use tokio::sync::oneshot;
 
 use crate::read_loop::control::{ForegroundCommand, TerminalControl};
-use crate::{TerminalError, TerminalHandle, Terminals, lock_live, running_process_id};
+use crate::{TerminalError, TerminalHandle, Terminals};
 
 /// One command's console from its first write through its last input check or escalation.
 /// Dropping it releases the observer in the process that owns the terminal.
@@ -66,16 +66,6 @@ impl Terminals {
             JobAnswer::Marked => Ok(()),
             JobAnswer::Reading(_) | JobAnswer::Stopped(_) => Err(unexpected()),
         }
-    }
-
-    /// The live program root while the shell has received only the person's input.
-    pub fn person_process_id(&self, handle: TerminalHandle) -> Option<u32> {
-        let live = lock_live(&self.live);
-        let entry = live.get(&handle)?;
-        if entry.control.has_agent_input.load(Ordering::Acquire) {
-            return None;
-        }
-        running_process_id(entry)
     }
 
     /// Checks the job's input and echo. A cheap check reports whether a full wait read
@@ -140,8 +130,8 @@ impl Terminals {
         }
         let console = &console.local;
         let process_id = || {
-            control
-                .process_id()
+            entry
+                .running_process_id()
                 .ok_or_else(|| io::Error::other("the shell has ended"))
         };
         match job {

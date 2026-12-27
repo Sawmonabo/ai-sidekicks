@@ -418,9 +418,13 @@ impl Terminals {
     pub fn process_ids(&self) -> Vec<u32> {
         lock_live(&self.live)
             .values()
-            .filter(|entry| !entry.control.has_agent_input.load(Ordering::Acquire))
-            .filter_map(|entry| running_process_id(entry))
+            .filter_map(|entry| entry.person_process_id())
             .collect()
+    }
+
+    /// The live program root while the shell has received only the person's input.
+    pub fn person_process_id(&self, handle: TerminalHandle) -> Option<u32> {
+        lock_live(&self.live).get(&handle)?.person_process_id()
     }
 
     /// The process id of the program the terminal `handle` started, `None` once it exited or for a
@@ -428,7 +432,7 @@ impl Terminals {
     pub fn process_id(&self, handle: TerminalHandle) -> Option<u32> {
         lock_live(&self.live)
             .get(&handle)
-            .and_then(|entry| running_process_id(entry))
+            .and_then(|entry| entry.running_process_id())
     }
 
     /// Stops every running terminal within `bound`, the work the first drain does.
@@ -517,6 +521,20 @@ impl fmt::Display for TerminalHandle {
 }
 
 impl TerminalEntry {
+    fn person_process_id(&self) -> Option<u32> {
+        if self.control.has_agent_input.load(Ordering::Acquire) {
+            return None;
+        }
+        self.running_process_id()
+    }
+
+    fn running_process_id(&self) -> Option<u32> {
+        if self.control.has_child_exited() {
+            return None;
+        }
+        self.control.process_id()
+    }
+
     fn end_unclaimed(self: Arc<Self>, runtime: &Handle, handle: TerminalHandle) {
         self.control.begin_close();
         runtime.spawn(async move {
@@ -589,14 +607,6 @@ impl ChildEnding for TerminalEntry {
     fn report_forced_end(&self) {
         self.control.report_forced_end();
     }
-}
-
-/// The process id of the program `entry` started, while its exit has not come.
-fn running_process_id(entry: &TerminalEntry) -> Option<u32> {
-    if entry.control.has_child_exited() {
-        return None;
-    }
-    entry.control.process_id()
 }
 
 /// Locks the live terminals.
