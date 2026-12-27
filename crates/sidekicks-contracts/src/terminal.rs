@@ -18,6 +18,7 @@ use crate::color::HexColor;
 use crate::command::ExitCode;
 use crate::event::registry::SessionEventType;
 use crate::jsonrpc::framing::MAX_ONE_ATTACHMENT_BYTES;
+use crate::jsonrpc::refusal::RefusalCode;
 use crate::jsonrpc::streaming::{
     STREAM_FRAME_MAX_CHANGES, SubscribeAcknowledgmentResponse, SubscriptionId,
 };
@@ -62,6 +63,14 @@ ts_constants! {
     /// this many waiting is refused `terminal.write.limitReached`. Twice the client's own figure,
     /// so an interrupt, quit or suspend key sent at once with the keys before it still fits.
     pub const TERMINAL_WRITES_WAITING_LIMIT: usize = 2 * TERMINAL_WRITES_WAITING_PER_SHELL;
+    /// Interrupt, quit and suspend. Only the terminal decides if one is a signal.
+    pub const TERMINAL_SIGNAL_KEYS: [char; 3] = ['\u{3}', '\u{1c}', '\u{1a}'];
+    /// The subscription ended before the shell could receive the write.
+    TERMINAL_OUTPUT_SUBSCRIPTION_NOT_FOUND_CODE = RefusalCode::TerminalOutputSubscriptionNotFound;
+    /// The paste already ended. Discard its unsent tail.
+    TERMINAL_PASTE_ENDED_CODE = RefusalCode::TerminalPasteEnded;
+    /// The paste was interrupted. Discard its unsent tail.
+    TERMINAL_PASTE_INTERRUPTED_CODE = RefusalCode::TerminalPasteInterrupted;
     /// The event every change of one shell's holder is broadcast on.
     pub const TERMINAL_CONTROL_CHANGED_EVENT: &str =
         SessionEventType::TerminalControlChanged.as_str();

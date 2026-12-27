@@ -13,7 +13,7 @@ use sidekicks_contracts::device::ControlPlaneCall;
 use sidekicks_contracts::jsonrpc::framing::MessageBody;
 use sidekicks_contracts::jsonrpc::message::{
     CANCEL_REQUEST_METHOD, CancelRequestParams, ENVELOPE_PROTOCOL_VERSION_EXEMPT_METHODS,
-    JsonRpcId, JsonRpcMessage, MAX_CALLS_IN_FLIGHT,
+    JsonRpcId, JsonRpcMessage, MAX_CALLS_IN_FLIGHT, MAX_CONTROL_PLANE_CALLS,
 };
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::jsonrpc::streaming::{
@@ -34,9 +34,6 @@ use crate::transport::link::LinkShared;
 use crate::transport::subscription::{
     OpenedSubscription, SubscriptionHandle, SubscriptionShared, probe_subscription_id,
 };
-
-/// The forwarded subset of the ordinary call slots, per connection.
-const MAX_CONTROL_PLANE_CALLS: usize = 8;
 
 /// A call's key in the client's table: the id it first took, kept when a resend takes another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

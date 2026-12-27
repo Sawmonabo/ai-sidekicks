@@ -312,6 +312,8 @@ pub struct TrustedDevice {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceTrustedListResponse {
+    /// Latest statement verified by the machine in the same read as these devices.
+    pub statement_head: TrustStatementHash,
     /// The devices.
     #[garde(dive)]
     pub devices: Vec<TrustedDevice>,
@@ -728,7 +730,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<DeviceStatementListResponse>().checked(),
         Definition::read::<DeviceStatementApplyRequest>(),
         Definition::read::<TrustedDevice>(),
-        Definition::read::<DeviceTrustedListResponse>(),
+        Definition::read::<DeviceTrustedListResponse>().checked(),
         Definition::read::<ControlPlaneSubscribeRequest>(),
         Definition::read::<DeviceListHeldReason>(),
         Definition::read::<DeviceListUnreadReason>(),

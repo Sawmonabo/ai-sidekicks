@@ -34,6 +34,8 @@ ts_constants! {
     /// Preview reports take no slot. It changes only with a new dated protocol version, so a
     /// conforming client is never refused.
     pub const MAX_CALLS_IN_FLIGHT: usize = 100;
+    /// The forwarded control-plane subset of the ordinary call slots per connection.
+    pub const MAX_CONTROL_PLANE_CALLS: usize = 8;
     /// The time in which a lost keyed call can be sent once more after a disconnect.
     KEYED_CALL_RESEND_WINDOW_MS = crate::method::KEYED_CALL_RESEND_WINDOW.as_millis();
     /// The notification that asks the daemon to stop a call it has not answered. The call

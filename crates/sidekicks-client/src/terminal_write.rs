@@ -20,8 +20,9 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::{
-    TERMINAL_WRITE_MAX_BYTES, TERMINAL_WRITES_WAITING_LIMIT, TERMINAL_WRITES_WAITING_PER_SHELL,
-    TerminalId, TerminalWrite, TerminalWriteRequest, TerminalWriteResponse,
+    TERMINAL_SIGNAL_KEYS, TERMINAL_WRITE_MAX_BYTES, TERMINAL_WRITES_WAITING_LIMIT,
+    TERMINAL_WRITES_WAITING_PER_SHELL, TerminalId, TerminalWrite, TerminalWriteRequest,
+    TerminalWriteResponse,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::{BoundedInt, SafeInt};
@@ -32,10 +33,6 @@ use uuid::Uuid;
 
 use crate::error::ClientError;
 use crate::transport::json_rpc::JsonRpcClient;
-
-/// The keys a shell's terminal may turn into a signal: interrupt (Ctrl-C), quit (Ctrl-\) and
-/// suspend (Ctrl-Z).
-const SIGNAL_KEYS: [char; 3] = ['\u{3}', '\u{1c}', '\u{1a}'];
 
 /// The shell a pane types into, and the pane's own output subscription its writes are bound to.
 #[derive(Clone, Debug)]
@@ -330,10 +327,10 @@ impl ShellInput {
     /// Queues `text` behind everything queued, keys joining this pane's last run of keys.
     fn push(&self, state: &mut QueueState, text: QueuedText) {
         if let QueuedText::Keys(keys) = &text
-            && keys.contains(SIGNAL_KEYS)
+            && keys.contains(TERMINAL_SIGNAL_KEYS)
         {
             let mut from = 0;
-            for (index, key) in keys.match_indices(SIGNAL_KEYS) {
+            for (index, key) in keys.match_indices(TERMINAL_SIGNAL_KEYS) {
                 if index > from {
                     self.enqueue(state, QueuedText::Keys(keys[from..index].to_owned()));
                 }

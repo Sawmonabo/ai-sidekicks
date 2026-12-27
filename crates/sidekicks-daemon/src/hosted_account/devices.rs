@@ -167,7 +167,10 @@ fn device_rows(
         })
         .collect();
     devices.sort_by(|left, right| left.device_id.cmp(&right.device_id));
-    DeviceTrustedListResponse { devices }
+    DeviceTrustedListResponse {
+        statement_head: trusted.head_hash,
+        devices,
+    }
 }
 
 fn refusal(error: TrustError) -> HandlerError {
