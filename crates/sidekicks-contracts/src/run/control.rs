@@ -2,9 +2,11 @@
 
 mod recovery;
 pub use recovery::{
+    AgentRunRecoveryPreviewRequest, AgentRunRecoveryPreviewResponse,
     AgentRunRecoveryRequestedPayload, AgentRunRecoveryResolveRequest,
-    AgentRunRecoveryResolvedPayload, AgentRunRecoveryStepsAddedPayload,
-    AgentRunRecoveryStepsUnseenPayload, RunRecoveryChoice, RunRecoveryQuestion, TerminalHistory,
+    AgentRunRecoveryResolveResponse, AgentRunRecoveryResolvedPayload,
+    AgentRunRecoveryStepsAddedPayload, AgentRunRecoveryStepsUnseenPayload, RunRecoveryChoice,
+    RunRecoveryPrompt, RunRecoveryQuestion, RunRecoveryUndo, TerminalHistory,
 };
 
 use schemars::JsonSchema;
@@ -460,7 +462,7 @@ pub enum RunStateStreamEvent {
     /// A rollback.
     RolledBack(#[garde(skip)] AgentRunRolledBackEvent),
     /// The question a resumed run is waiting on.
-    RecoveryRequested(#[garde(skip)] AgentRunRecoveryRequestedPayload),
+    RecoveryRequested(#[garde(skip)] RunRecoveryPrompt),
     /// The answer that settled the question.
     RecoveryResolved(#[garde(skip)] AgentRunRecoveryResolvedPayload),
     /// The provider's safety hold or its release.
@@ -723,11 +725,18 @@ methods! {
             result: AgentChildRunStopAllResponse,
             refusals: [SessionNotFound],
         },
+        /// Previews an undo to the held recovery question's agreed point.
+        AgentRunRecoveryPreview = query "agent.run.recovery.preview" {
+            mutating: false,
+            params: AgentRunRecoveryPreviewRequest,
+            result: AgentRunRecoveryPreviewResponse,
+            refusals: [AgentRunNotFound, AgentRunInvalidTransition, AgentRunRecoveryFailed],
+        },
         /// Answers the recovery question a restart left a run halted on.
         AgentRunRecoveryResolve = mutation "agent.run.recovery.resolve" {
             mutating: true,
             params: AgentRunRecoveryResolveRequest,
-            result: AgentRunControlResponse,
+            result: AgentRunRecoveryResolveResponse,
             refusals: [AgentRunNotFound, AgentRunInvalidTransition, AgentRunRecoveryFailed],
         },
         /// Answers the choice a refused turn waits on.
@@ -782,7 +791,12 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentRunRecoveryRequestedPayload>(),
         Definition::read::<AgentRunRecoveryStepsUnseenPayload>(),
         Definition::read::<RunRecoveryChoice>(),
+        Definition::read::<RunRecoveryPrompt>().checked(),
+        Definition::read::<AgentRunRecoveryPreviewRequest>(),
+        Definition::read::<AgentRunRecoveryPreviewResponse>(),
+        Definition::read::<RunRecoveryUndo>(),
         Definition::read::<AgentRunRecoveryResolveRequest>(),
+        Definition::read::<AgentRunRecoveryResolveResponse>(),
         Definition::read::<AgentRunRecoveryResolvedPayload>(),
         Definition::read::<TerminalHistory>(),
         Definition::read::<AgentRunRecoveryStepsAddedPayload>(),

@@ -1,12 +1,12 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useDismissCompletionOnCard } from "#renderer/hooks/useComposerControls.js";
-import type {
-  AgentRunRecoveryRequestedPayload,
-  RunRecoveryChoice,
-} from "@ai-sidekicks/contracts/run/control";
+import type { RunRecoveryPrompt, RunRecoveryChoice } from "@ai-sidekicks/contracts/run/control";
 import type { RunNotices } from "./hooks/useRunNotices.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
+import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRestorePrompt.js";
+import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
@@ -18,9 +18,10 @@ import "./RecoveryQuestion.css";
 /** The first open recovery question, including one for a waiting child. */
 export function RecoveryQuestion({
   bridge,
+  sessionStore,
   first,
   failure,
-}: Pick<ComposerProps, "bridge"> &
+}: Pick<ComposerProps, "bridge" | "sessionStore"> &
   Pick<RunNotices, "first" | "failure">): React.JSX.Element | null {
   if (failure !== undefined) {
     return (
@@ -33,26 +34,30 @@ export function RecoveryQuestion({
   }
   return first === undefined ? null : (
     <RecoveryChoice
-      key={
-        first.runId +
-        (first.question.kind === "terminalChanged" ? first.question.revision : first.question.kind)
-      }
+      key={first.questionId}
       bridge={bridge}
-      request={first}
+      sessionStore={sessionStore}
+      prompt={first}
     />
   );
 }
 
 function RecoveryChoice({
   bridge,
-  request,
-}: Pick<ComposerProps, "bridge"> & {
-  readonly request: AgentRunRecoveryRequestedPayload;
+  sessionStore,
+  prompt,
+}: Pick<ComposerProps, "bridge" | "sessionStore"> & {
+  readonly prompt: RunRecoveryPrompt;
 }): React.JSX.Element {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
-  const provider = providerNameOf(useProviderSections(), request.provider);
-  const { question, runId } = request;
+  const { questionId, interrupted, recovery } = prompt;
+  const provider = providerNameOf(useProviderSections(), recovery.provider);
+  const { question, runId } = recovery;
+  const location = `recovery:${questionId}`;
+  const restore = useRestorePrompt(sessionStore, location);
+  const preview = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => preview.current?.abort(), []);
   useDismissCompletionOnCard(runId);
   const lock = useConversationLock();
   const blocked =
@@ -69,8 +74,24 @@ function RecoveryChoice({
     }
     setBusy(true);
     setFailure(undefined);
+    if (choice === "undoToAgreed") {
+      const controller = new AbortController();
+      preview.current = controller;
+      const problem = await sessionRestore(sessionStore, bridge).beginRecovery(
+        location,
+        { runId, questionId },
+        controller.signal,
+      );
+      if (!controller.signal.aborted) {
+        preview.current = undefined;
+        setFailure(problem);
+        setBusy(false);
+      }
+      return;
+    }
     const reply = await callDaemon(bridge, "agent.run.recovery.resolve", {
       runId,
+      questionId,
       choice,
       ...(question.kind === "terminalChanged" ? { revision: question.revision } : {}),
     });
@@ -95,26 +116,42 @@ function RecoveryChoice({
       </button>
     );
   }
+  if (restore !== undefined && restore.reading.phase !== "failed") {
+    return <RestorePrompt {...restore} />;
+  }
+  const problem = failure ?? restore?.reading.failure;
+  const retry =
+    interrupted && !busy && !problem
+      ? question.kind === "providerAhead"
+        ? "The run stopped. Review the undo again."
+        : "The run stopped. You can retry the hand-over."
+      : undefined;
   return (
     <section className="meridian-recovery" aria-busy={busy}>
-      <AnnouncedLine element="div" words={words} politeness="polite" />
-      {failure === undefined ? null : (
-        <AnnouncedLine element="div" words={failure} politeness="assertive" />
+      <AnnouncedLine
+        element="div"
+        words={retry ? `${words} ${retry}` : words}
+        politeness="polite"
+      />
+      {problem === undefined ? null : (
+        <AnnouncedLine element="div" words={problem} politeness="assertive" />
       )}
       <div className="meridian-recovery__choices">
         {question.kind === "providerAhead" ? (
           <>
-            {action("keepProvider", "Keep what it did")}
+            {interrupted ? null : action("keepProvider", "Keep what it did")}
             {action("undoToAgreed", "Undo to before it")}
           </>
         ) : (
           <>
-            {action(
-              "continueProvider",
-              question.kind === "terminalChanged"
-                ? "Continue from terminal"
-                : `Continue from ${provider}'s record`,
-            )}
+            {interrupted
+              ? null
+              : action(
+                  "continueProvider",
+                  question.kind === "terminalChanged"
+                    ? "Continue from terminal"
+                    : `Continue from ${provider}'s record`,
+                )}
             {action(
               "handOver",
               question.kind === "terminalChanged"

@@ -3,13 +3,16 @@
 use std::error::Error;
 use std::sync::Arc;
 
+use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::control::{
-    AgentRunControlResponse, AgentRunRecoveryResolveRequest, RunRecoveryChoice, RunRecoveryQuestion,
+    AgentRunRecoveryPreviewRequest, AgentRunRecoveryPreviewResponse,
+    AgentRunRecoveryResolveRequest, AgentRunRecoveryResolveResponse, RunRecoveryChoice,
+    RunRecoveryQuestion, RunRecoveryUndo,
 };
 use sidekicks_contracts::session::restore::{
     SessionRestoreOutcome, SessionRestorePreviewRequest, SessionRestoreRequest,
-    SessionRestoreScope, SessionRestoreTarget, SessionRestoredScope,
+    SessionRestoreScope, SessionRestoreTarget,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
@@ -36,16 +39,48 @@ pub(crate) struct RunRecovery {
 }
 
 impl RunRecovery {
+    /// Preview the point named by this specific open question, without ending its turn.
+    pub(super) async fn preview(
+        &self,
+        request: AgentRunRecoveryPreviewRequest,
+    ) -> Result<AgentRunRecoveryPreviewResponse, DomainError> {
+        let answer = self
+            .decisions
+            .answer(
+                request.run_id,
+                &request.question_id,
+                RunRecoveryChoice::UndoToAgreed,
+                None,
+            )
+            .await
+            .map_err(refusal)?;
+        self.review(&answer).await
+    }
+
     /// Answers only the question the run still holds. A failed provider act refuses the call.
     pub(super) async fn resolve(
         &self,
         request: AgentRunRecoveryResolveRequest,
         device: DeviceId,
-    ) -> Result<AgentRunControlResponse, DomainError> {
+    ) -> Result<AgentRunRecoveryResolveResponse, DomainError> {
         let choice = request.choice;
-        let answer = self.decisions.answer(request).await.map_err(refusal)?;
+        let answer = self
+            .decisions
+            .answer(
+                request.run_id,
+                &request.question_id,
+                choice,
+                request.revision.as_ref().map(|revision| revision.as_str()),
+            )
+            .await
+            .map_err(refusal)?;
         match choice {
-            RunRecoveryChoice::UndoToAgreed => self.undo_to_agreed(&answer, device).await?,
+            RunRecoveryChoice::UndoToAgreed => {
+                let consent = request
+                    .undo
+                    .ok_or_else(|| refusal(RecoveryDecisionError::Stale))?;
+                return self.undo_to_agreed(answer, device, consent).await;
+            }
             RunRecoveryChoice::HandOver => {
                 let session_id = answer.question().session_id;
                 let (target, brief) = self
@@ -71,14 +106,15 @@ impl RunRecovery {
                     .map_err(refusal)?;
             }
         }
-        answer.response().await.map_err(refusal)
+        Ok(AgentRunRecoveryResolveResponse::Resolved {
+            run: answer.response().await.map_err(refusal)?,
+        })
     }
 
-    async fn undo_to_agreed(
+    async fn review(
         &self,
         answer: &RunRecoveryAnswer<'_>,
-        device: DeviceId,
-    ) -> Result<(), DomainError> {
+    ) -> Result<AgentRunRecoveryPreviewResponse, DomainError> {
         let session_id = answer.question().session_id;
         let RunRecoveryQuestion::ProviderAhead {
             anchor_cursor,
@@ -108,39 +144,71 @@ impl RunRecovery {
             )
             .await
             .map_err(failed)?;
-        let outcome = self
+        let reviewed =
+            serde_json::to_value((answer.undo_key(), &target, &preview)).map_err(failed)?;
+        Ok(AgentRunRecoveryPreviewResponse {
+            target,
+            preview,
+            preview_digest: digest_canonical_json(&reviewed).map_err(failed)?,
+        })
+    }
+
+    async fn undo_to_agreed(
+        &self,
+        answer: RunRecoveryAnswer<'_>,
+        device: DeviceId,
+        consent: RunRecoveryUndo,
+    ) -> Result<AgentRunRecoveryResolveResponse, DomainError> {
+        let review = self.review(&answer).await?;
+        if review.preview_digest != consent.preview_digest {
+            return Ok(AgentRunRecoveryResolveResponse::PreviewChanged {
+                review: Box::new(review),
+            });
+        }
+        // The digest covers the preview in full, including file comparisons, shared
+        // changes and stops. Only a restart can require additional consented stops.
+        let preview = review.preview;
+        let restarting = consent.restart_stops.is_some();
+        let result = self
             .undo
             .restore(
                 SessionRestoreRequest {
-                    session_id,
-                    target,
-                    scope,
+                    session_id: answer.question().session_id,
+                    target: review.target,
+                    scope: SessionRestoreScope::ConversationAndFiles,
                     client_idempotency_key: answer.undo_key(),
-                    include_also_changed: Vec::new(),
+                    include_also_changed: if consent.include_also_changed {
+                        preview.also_changed_by
+                    } else {
+                        Vec::new()
+                    },
                     compared_files: preview.compared_files,
-                    stops: preview.stops,
-                    restart_agreed: None,
+                    restart_agreed: consent.restart_stops.as_ref().map(|_| true),
+                    stops: consent.restart_stops.clone().unwrap_or(preview.stops),
                     resend: None,
                 },
                 device,
                 Arc::clone(&self.files),
-                answer.rollback().map_err(refusal)?,
+                Some((consent, answer.rollback().map_err(refusal)?)),
             )
             .await
             .map_err(failed)?;
-        if matches!(
-            outcome,
-            SessionRestoreOutcome::RestoreFinished {
-                restored: SessionRestoredScope::ConversationAndFiles,
-                ..
-            }
-        ) {
-            Ok(())
-        } else {
-            Err(failed(
-                "the conversation and its files could not both be restored",
-            ))
+        if !restarting && matches!(result, SessionRestoreOutcome::StopsChanged { .. }) {
+            // A stop appeared after our review. Show the whole current preview again,
+            // so the next answer agrees to the same stops that it displays.
+            return Ok(AgentRunRecoveryResolveResponse::PreviewChanged {
+                review: Box::new(self.review(&answer).await?),
+            });
         }
+        if let SessionRestoreOutcome::RestoreFinished { restored, .. } = &result
+            && restored.has_conversation()
+        {
+            // The cut and resolution committed together, even if the file half failed.
+            answer.undo_committed();
+        }
+        Ok(AgentRunRecoveryResolveResponse::Undo {
+            result: Box::new(result),
+        })
     }
 }
 

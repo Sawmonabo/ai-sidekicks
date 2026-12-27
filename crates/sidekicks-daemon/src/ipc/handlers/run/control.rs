@@ -10,8 +10,8 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::run::control::{
-    AgentRunIntervene, AgentRunPause, AgentRunRecoveryResolve, AgentRunRefusalChoiceResolve,
-    AgentRunResume, AgentRunUsageCreditsChoiceResolve,
+    AgentRunIntervene, AgentRunPause, AgentRunRecoveryPreview, AgentRunRecoveryResolve,
+    AgentRunRefusalChoiceResolve, AgentRunResume, AgentRunUsageCreditsChoiceResolve,
 };
 use sidekicks_contracts::run::events::InterventionActor;
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
@@ -48,6 +48,15 @@ pub(crate) fn register_run_control(
     registry: &mut MethodRegistryBuilder,
     services: &RunControlServices,
 ) -> Result<(), RegistrationError> {
+    let recovery = Arc::clone(&services.recovery);
+    registry.register::<AgentRunRecoveryPreview, _>(move |request, context: HandlerContext| {
+        let recovery = Arc::clone(&recovery);
+        async move {
+            context.calling_device(AgentRunRecoveryPreview::DESCRIPTOR.method)?;
+            Ok(recovery.preview(request).await?)
+        }
+        .boxed()
+    })?;
     let recovery = Arc::clone(&services.recovery);
     registry.register::<AgentRunRecoveryResolve, _>(move |request, context: HandlerContext| {
         let recovery = Arc::clone(&recovery);

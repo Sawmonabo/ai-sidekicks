@@ -1,4 +1,8 @@
 import type {
+  AgentRunRecoveryPreviewRequest,
+  AgentRunRecoveryPreviewResponse,
+} from "@ai-sidekicks/contracts/run/control";
+import type {
   SessionRestoreFailures,
   SessionRestorePreviewResponse,
   SessionRestoreRequest,
@@ -20,6 +24,9 @@ export interface RestoreQuestion {
   readonly request: SessionRestoreRequest;
   readonly interrupted: boolean;
   readonly hasDraft: boolean;
+  /** Only a recovery undo answers a held question on confirmation. */
+  readonly recovery?: AgentRunRecoveryPreviewRequest &
+    Pick<AgentRunRecoveryPreviewResponse, "previewDigest">;
 }
 
 /** One session keeps one question even when its row scrolls out of the transcript window. */

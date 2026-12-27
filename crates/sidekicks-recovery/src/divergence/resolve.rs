@@ -7,8 +7,8 @@ use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::control::{
-    AgentRunControlResponse, AgentRunRecoveryRequestedPayload, AgentRunRecoveryResolveRequest,
-    AgentRunRecoveryResolvedPayload, RunRecoveryChoice, RunRecoveryQuestion,
+    AgentRunControlResponse, AgentRunRecoveryRequestedPayload, AgentRunRecoveryResolvedPayload,
+    RunRecoveryChoice, RunRecoveryQuestion,
 };
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
@@ -41,12 +41,13 @@ impl RecoveryDecisions {
     /// Reads the run before its question, refusing a stale or unrelated answer before a driver call.
     pub async fn answer(
         &self,
-        request: AgentRunRecoveryResolveRequest,
+        run_id: RunId,
+        question_id: &ClientUuid,
+        choice: RunRecoveryChoice,
+        revision: Option<&str>,
     ) -> Result<RunRecoveryAnswer<'_>, RecoveryDecisionError> {
-        let run_id = request.run_id;
         let hold = self.runs.acquire(run_id).await;
-        let choice = request.choice;
-        let returning = request.revision.is_some();
+        let returning = revision.is_some();
         let (session_id, live, was_paused) = self
             .reads
             .read(ReadLength::Short, move |reader| {
@@ -97,9 +98,13 @@ impl RecoveryDecisions {
         let question = self
             .open_question(session_id, run_id)
             .await?
+            .filter(|question| question.id == question_id.as_str())
             .ok_or(RecoveryDecisionError::Stale)?;
-        if let RunRecoveryQuestion::TerminalChanged { revision, .. } = &question.payload.question {
-            if request.revision.as_ref() != Some(revision)
+        if let RunRecoveryQuestion::TerminalChanged {
+            revision: expected, ..
+        } = &question.payload.question
+        {
+            if revision != Some(expected.as_str())
                 || live.is_some()
                 || !matches!(
                     choice,
@@ -154,7 +159,7 @@ impl RunRecoveryAnswer<'_> {
             sql: Cow::Borrowed(
                 "SELECT 1 FROM session_events AS question
                  WHERE question.session_id = ? AND question.run_id = ? AND question.sequence = ?
-                   AND question.type = ? AND NOT EXISTS (
+                   AND question.id = ? AND question.type = ? AND NOT EXISTS (
                      SELECT 1 FROM session_events AS later
                       WHERE later.run_id = question.run_id AND later.sequence > question.sequence
                         AND later.type IN (question.type, ?))",
@@ -163,6 +168,7 @@ impl RunRecoveryAnswer<'_> {
                 session_id.text().as_str().to_owned().into(),
                 run_id.text().as_str().to_owned().into(),
                 self.question.sequence.into(),
+                self.question.id.clone().into(),
                 RECOVERY_EVENT_TYPES[0].to_owned().into(),
                 RECOVERY_EVENT_TYPES[1].to_owned().into(),
             ]),
@@ -319,17 +325,20 @@ impl RunRecoveryAnswer<'_> {
         Ok(())
     }
 
-    /// Returns the committed version, including the version written by an undo.
+    /// Release recovery only when the cut's transaction settled this question.
+    pub fn undo_committed(self) {
+        self.service.status.mark_run_settled(
+            &self.question.payload.session_id,
+            &self.question.payload.run_id,
+        );
+    }
+
+    /// Returns the committed version for an answer outside the restore path.
     pub async fn response(self) -> Result<AgentRunControlResponse, RecoveryDecisionError> {
         let run_id = self.question.payload.run_id;
         let run = read_run_through::<RecoveryDecisionError>(&self.service.reads, run_id)
             .await?
             .ok_or(RecoveryDecisionError::NotFound)?;
-        if self.choice == RunRecoveryChoice::UndoToAgreed {
-            self.service
-                .status
-                .mark_run_settled(&run.session_id, &run_id);
-        }
         Ok(AgentRunControlResponse {
             run_id,
             new_state: run.state,

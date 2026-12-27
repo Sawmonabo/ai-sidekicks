@@ -2,9 +2,14 @@
 
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::provider::id::ProviderId;
+use crate::release_manifest::Sha256Hex;
 use crate::run::id::RunId;
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
+use crate::session::restore::{
+    SessionRestoreOutcome, SessionRestorePreviewResponse, SessionRestoreStops, SessionRestoreTarget,
+};
+use crate::wire::id::ClientUuid;
 use crate::wire::integer::SafeInt;
 use crate::wire::text::FreeFormText;
 use schemars::JsonSchema;
@@ -62,6 +67,19 @@ pub struct AgentRunRecoveryRequestedPayload {
     pub question: RunRecoveryQuestion,
 }
 
+/// A question delivered on the run stream, including after reconnect. Its event id
+/// stays the same when a current-state replay carries the newest stream cursor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunRecoveryPrompt {
+    /// Original request event.
+    pub question_id: ClientUuid,
+    /// The exact stored question.
+    pub recovery: AgentRunRecoveryRequestedPayload,
+    /// An interrupted undo or hand-over can only retry that action.
+    pub interrupted: bool,
+}
+
 /// A range the provider's record lacks, up to this event, exclusive.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -93,13 +111,63 @@ pub enum RunRecoveryChoice {
     HandOver,
 }
 
+/// Read the effects of undoing to the point held by this question.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AgentRunRecoveryPreviewRequest {
+    /// The run whose history diverged.
+    pub run_id: RunId,
+    /// Original request event.
+    pub question_id: ClientUuid,
+}
+
+/// What the question would undo now, with the revision the person can accept.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AgentRunRecoveryPreviewResponse {
+    /// The agreed position selected by the service.
+    pub target: SessionRestoreTarget,
+    /// The same effects and stops as an ordinary undo to that position.
+    #[garde(dive)]
+    pub preview: SessionRestorePreviewResponse,
+    /// Digest of the request event id, position and entire preview.
+    pub preview_digest: Sha256Hex,
+}
+
+/// Consent to exactly one reviewed undo, with shared files left out by default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RunRecoveryUndo {
+    /// Covers the reviewed file comparisons and the work that would stop.
+    pub preview_digest: Sha256Hex,
+    /// The person opted in to restoring other sessions' changes in that preview.
+    pub include_also_changed: bool,
+    /// When a restart was offered, the full set of stops the person agreed to.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionRestoreStops")]
+    pub restart_stops: Option<SessionRestoreStops>,
+}
+
 /// Answers the recovery question a restart left a run halted on (`agent.run.recovery.resolve`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
+#[schemars(extend(
+    "if" = { "properties": { "choice": { "const": "undoToAgreed" } } },
+    "then" = { "properties": { "undo": true }, "required": ["undo"] },
+    "else" = { "not": { "required": ["undo"] } },
+))]
 pub struct AgentRunRecoveryResolveRequest {
     /// The run.
     pub run_id: RunId,
+    /// The event the person answered, unchanged by a reconnect.
+    pub question_id: ClientUuid,
     /// A terminal answer addresses only the reviewed pair of histories.
     #[serde(
         default,
@@ -110,6 +178,46 @@ pub struct AgentRunRecoveryResolveRequest {
     pub revision: Option<FreeFormText<PROVIDER_WIRE_HANDLE_MAX_LEN>>,
     /// The person's answer.
     pub choice: RunRecoveryChoice,
+    /// Required only when the person chose to undo.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RunRecoveryUndo")]
+    #[garde(custom(|undo: &Option<RunRecoveryUndo>, (): &()| {
+        if undo.is_some() == (self.choice == RunRecoveryChoice::UndoToAgreed) {
+            Ok(())
+        } else {
+            Err(garde::Error::new("only an undo needs a reviewed preview"))
+        }
+    }))]
+    pub undo: Option<RunRecoveryUndo>,
+}
+
+/// A decision can settle a run, return a composed undo or require fresh consent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub enum AgentRunRecoveryResolveResponse {
+    /// A choice other than undo settled the question.
+    Resolved {
+        /// The run after settlement.
+        #[garde(dive)]
+        run: super::AgentRunControlResponse,
+    },
+    /// The previous preview no longer describes the effects. Nothing moved.
+    PreviewChanged {
+        /// The current review of the same question.
+        #[garde(dive)]
+        review: Box<AgentRunRecoveryPreviewResponse>,
+    },
+    /// Includes any partial effects or a request to agree to a restart.
+    Undo {
+        /// The ordinary restore result, including any returned draft.
+        #[garde(dive)]
+        result: Box<SessionRestoreOutcome>,
+    },
 }
 
 /// The payload of `agent.run.recovery.resolved`: which choice settled the question.

@@ -25,8 +25,8 @@
 // all arms share, and `lib/wire/strings.ts` the string reader every wire reader uses.
 
 import {
-  validateAgentRunRecoveryRequestedPayload,
   validateAgentRunRecoveryResolvedPayload,
+  validateRunRecoveryPrompt,
   type RunStateStreamEvent,
   validateAgentRunRolledBackEvent,
   validateRunStateChangeEvent,
@@ -177,7 +177,11 @@ function projectRunStateStreamBeat(
       return disagreement;
     }
     return arm === "recovery-requested"
-      ? projectThroughRegisteredShape(validateAgentRunRecoveryRequestedPayload, event, payload)
+      ? projectThroughRegisteredShape(validateRunRecoveryPrompt, event, {
+          questionId: event.id,
+          recovery: payload,
+          interrupted: false,
+        })
       : projectThroughRegisteredShape(validateAgentRunRecoveryResolvedPayload, event, payload);
   }
   return arm === "rollback" ? projectRollback(event) : projectStateChange(event);

@@ -19,8 +19,8 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
     SessionRestoreFailure, SessionRestoreFailures, SessionRestoreFileOutcome,
-    SessionRestoreOutcome, SessionRestoreResend, SessionRestoreScope, SessionRestoreStops,
-    SessionRestoreTarget, SessionRestoredScope, SnapshotId,
+    SessionRestoreOutcome, SessionRestoreRequest, SessionRestoreResend, SessionRestoreScope,
+    SessionRestoreStops, SessionRestoreTarget, SessionRestoredScope, SnapshotId,
 };
 use sidekicks_contracts::transcript::turn_attribution::EpochPosition;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -30,6 +30,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_session::checkpoints::restore_cuts::{FilesPutBack, RecordedCut};
 use sidekicks_session::checkpoints::store::Checkpoint;
+use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
 use sidekicks_session::interventions::service::InterventionError;
 use sidekicks_session::queue_store::CurrentLeadRun;
 use sidekicks_session::run::engine::undo::RollbackCompanions;
@@ -37,7 +38,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::test_session_id;
 
-use super::{UndoFiles, UndoPoint, UndoRequest, UndoScope, UndoSteps, run_undo};
+use super::{UndoFiles, UndoPoint, UndoSteps, run_undo};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::service::undo::reach::UndoReach;
@@ -102,7 +103,7 @@ enum Step {
 /// key holding what `recorded` says of a recorded cut.
 struct RecordingSteps {
     taken: Mutex<Vec<Step>>,
-    saved: Mutex<HashMap<(SessionId, ClientUuid), SessionRestoreOutcome>>,
+    saved: Mutex<HashMap<RestoreIdentity, SessionRestoreOutcome>>,
     failing: Option<Step>,
     run_id: RunId,
     lead_states: Mutex<VecDeque<RunState>>,
@@ -129,18 +130,12 @@ async fn an_undo_takes_its_steps_in_the_one_order() {
     let steps = RecordingSteps::new(&[RunState::Running]);
     let files = RecordingFiles { steps: &steps };
 
-    let first = request(&files);
-    let retry = UndoRequest {
-        session_id: first.session_id,
-        target: first.target.clone(),
-        undo_key: first.undo_key.clone(),
-        ..request(&files)
-    };
+    let first = request();
     let undos = KeyedLock::new();
-    let original = run_undo(&steps, &undos, first)
+    let original = run_undo(&steps, &undos, &first, device(), &files, None)
         .await
         .expect("every step succeeds");
-    let repeated = run_undo(&steps, &undos, retry)
+    let repeated = run_undo(&steps, &undos, &first, device(), &files, None)
         .await
         .expect("a saved result");
     assert_eq!(original, repeated);
@@ -160,15 +155,15 @@ async fn two_undos_of_one_session_run_one_after_the_other() {
     let files = RecordingFiles { steps: &steps };
     let undos = KeyedLock::new();
 
-    let first_request = request(&files);
-    let second_request = UndoRequest {
+    let first_request = request();
+    let second_request = SessionRestoreRequest {
         session_id: first_request.session_id,
-        ..request(&files)
+        ..request()
     };
 
     let (first, second) = tokio::join!(
-        run_undo(&steps, &undos, first_request),
-        run_undo(&steps, &undos, second_request),
+        run_undo(&steps, &undos, &first_request, device(), &files, None),
+        run_undo(&steps, &undos, &second_request, device(), &files, None),
     );
 
     first.expect("the first undo applies");
@@ -211,7 +206,15 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
     });
     let files = RecordingFiles { steps: &steps };
 
-    let undone = run_undo(&steps, &KeyedLock::new(), request(&files)).await;
+    let undone = run_undo(
+        &steps,
+        &KeyedLock::new(),
+        &request(),
+        device(),
+        &files,
+        None,
+    )
+    .await;
 
     let undone = undone.expect("a recorded cut answers");
     assert_eq!(
@@ -273,7 +276,15 @@ async fn a_grown_set_of_stops_answers_it_and_moves_nothing() {
     steps.grown = Some(grown.clone());
     let files = RecordingFiles { steps: &steps };
 
-    let undone = run_undo(&steps, &KeyedLock::new(), request(&files)).await;
+    let undone = run_undo(
+        &steps,
+        &KeyedLock::new(),
+        &request(),
+        device(),
+        &files,
+        None,
+    )
+    .await;
 
     assert_eq!(
         undone.expect("a grown set is an answer"),
@@ -300,12 +311,12 @@ async fn replacing_a_consented_command_refuses_the_undo_before_anything_moves() 
     assert!(!steps.visible_stops.has_grown_past(&consented));
     steps.visible_stops.commands.push(command("substitute"));
     let files = RecordingFiles { steps: &steps };
-    let request = UndoRequest {
-        consented_stops: Some(consented),
-        ..request(&files)
+    let request = SessionRestoreRequest {
+        stops: consented,
+        ..request()
     };
 
-    let undone = run_undo(&steps, &KeyedLock::new(), request).await;
+    let undone = run_undo(&steps, &KeyedLock::new(), &request, device(), &files, None).await;
 
     assert_eq!(
         undone.expect("a substituted command asks for new consent"),
@@ -352,16 +363,14 @@ impl UndoSteps for RecordingSteps {
 
     fn read_outcome(
         &self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
     ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, QueueError>> {
-        async move { Ok(lock(&self.saved).get(&(session_id, undo_key)).cloned()) }.boxed()
+        async move { Ok(lock(&self.saved).get(&identity).cloned()) }.boxed()
     }
 
     fn finish<'a>(
         &'a self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
         _target: SessionRestoreTarget,
         _sequence: i64,
         outcome: &'a mut SessionRestoreOutcome,
@@ -369,7 +378,7 @@ impl UndoSteps for RecordingSteps {
         async move {
             assert!(
                 lock(&self.saved)
-                    .insert((session_id, undo_key), outcome.clone())
+                    .insert(identity, outcome.clone())
                     .is_none()
             );
             Ok(())
@@ -506,7 +515,7 @@ impl UndoSteps for RecordingSteps {
         &self,
         _session_id: SessionId,
         after_sequence: i64,
-        _consented: Option<SessionRestoreStops>,
+        _consented: SessionRestoreStops,
     ) -> BoxFuture<'_, Result<(), UndoStopError>> {
         assert_eq!(after_sequence, POINT, "the stops start at the point");
         let answer = if self.take(Step::Stop) {
@@ -685,20 +694,22 @@ fn edited() -> SessionRestoreResend {
     }
 }
 
-/// An undo of the conversation and the files with an edited resend, its files leg recorded on
-/// `steps`.
-fn request<'files>(files: &'files RecordingFiles<'files>) -> UndoRequest<'files> {
-    UndoRequest {
+fn device() -> DeviceId {
+    DeviceId::new("device-1".to_owned()).expect("a test device id")
+}
+
+fn request() -> SessionRestoreRequest {
+    SessionRestoreRequest {
         session_id: test_session_id(),
         target: SessionRestoreTarget::Snapshot {
             snapshot_id: SnapshotId::new(mint_uuid_v7().to_string()).expect("a snapshot id"),
         },
-        scope: UndoScope::ConversationAndFiles(files),
-        undo_key: ClientUuid::new(mint_uuid_v7().to_string()).expect("a client key"),
-        device_id: DeviceId::new("device-1".to_owned()).expect("a test device id"),
-        consented_stops: None,
-        restart_agreed: false,
-        companions: RollbackCompanions::default(),
+        scope: SessionRestoreScope::ConversationAndFiles,
+        client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string()).expect("a client key"),
+        include_also_changed: Vec::new(),
+        compared_files: Vec::new(),
+        stops: SessionRestoreStops::default(),
+        restart_agreed: None,
         resend: Some(edited()),
     }
 }

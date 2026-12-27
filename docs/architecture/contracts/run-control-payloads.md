@@ -677,30 +677,31 @@ interface RunSafetyBufferingUpdatedPayload {
   fasterModel?: string; // the faster model Codex names, carried as sent
 }
 
-// agent.run.recovery.requested — the restart question a run halted on when the provider's record
-// and the session's disagreed beyond what only read (Spec-013 §Fallback Behavior), written in the
-// write that halts the run. It rides `agent.run.subscribe` as its own change, told apart from the
-// other arms by `question`, so a run already `waitingForInput`, which writes no state row at the
-// halt, still shows its question. A subscription's first read that reaches the newest change also
-// sends each run's open question — the newest `requested` with no later `resolved` — at that
-// change's cursor, as the safety holds are sent, with nothing held in memory.
+// The initial stream read includes each run's newest unanswered question at the
+// live cursor. The original event id identifies the question across interruptions.
+interface RunRecoveryPrompt {
+  questionId: string;
+  recovery: AgentRunRecoveryRequestedPayload;
+  interrupted: boolean;
+}
 interface AgentRunRecoveryRequestedPayload {
   sessionId: SessionId;
   runId: RunId;
   provider: ProviderId;
   question: RunRecoveryQuestion;
 }
-// `providerAhead`: the provider kept steps the session never recorded, one at least not read-only;
-// the undo cuts before `cutBeforeMessageId`, or after the turn `agreedMessageId` opened when the
-// first such step sits in a turn the daemon never started. `daemonAhead`: the provider's record
-// lacks the session's last `missingTurns` turns.
 type RunRecoveryQuestion =
-  | { kind: "providerAhead"; agreedMessageId: QueueItemId; cutBeforeMessageId?: QueueItemId }
+  | { kind: "providerAhead"; anchorCursor: EventCursor; cutBeforeCursor?: EventCursor }
+  | { kind: "terminalChanged"; terminalTip: string; revision: string; terminalTurns: number }
   | { kind: "daemonAhead"; missingTurns: number };
-
-// agent.run.recovery.resolved — the person's answer to the restart question, through
-// agent.run.recovery.resolve. It rides `agent.run.subscribe` as its own change, told apart by
-// `choice`, because a run already waiting writes no state row when its question closes.
+// recovery.preview takes runId and questionId and returns target, preview and previewDigest.
+// recovery.resolve requires undo only for undoToAgreed. The digest covers the question id,
+// target and complete preview. A changed preview returns previewChanged before any stop.
+interface RunRecoveryUndo {
+  previewDigest: string;
+  includeAlsoChanged: boolean;
+  restartStops?: SessionRestoreStops;
+}
 interface AgentRunRecoveryResolvedPayload {
   sessionId: SessionId;
   runId: RunId;
@@ -768,16 +769,14 @@ interface AgentQueueItemSubscribeRequest {
 // change. The queue is a list as it now stands, so its frame is the changes alone and never says
 // it is behind.
 
-// One change on agent.run.subscribe: the delivery and the cursor of the event it came from, or, for
-// Codex's safety hold, which the session's history never records, the session's newest cursor when
-// it went out.
+// Replayed questions and live safety holds use the current cursor.
 interface RunStateStreamChange {
   cursor: EventCursor;
   event:
     | RunStateChangeEvent
     | AgentRunRolledBackEvent
     | RunSafetyBufferingUpdatedPayload
-    | AgentRunRecoveryRequestedPayload
+    | RunRecoveryPrompt
     | AgentRunRecoveryResolvedPayload;
 }
 type RunStateStreamFrame =

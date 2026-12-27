@@ -11,6 +11,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_contracts::run::control::RunRecoveryUndo;
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
@@ -32,7 +33,7 @@ use sidekicks_store::events::session::read::{
 use tokio::time::timeout;
 
 use super::outcome::{queue_refusal, reason_of};
-use super::{UndoError, UndoFiles, UndoRequest, UndoScope, UndoService, UndoSteps, live_turn};
+use super::{UndoError, UndoFiles, UndoService, UndoSteps, live_turn, run_undo};
 use crate::error::QueueError;
 use crate::service::undo::reach::{QueuedOpeningKind, TurnOpening};
 use crate::undo::UNDO_STOP_END_BOUND;
@@ -40,8 +41,8 @@ use crate::undo::UNDO_STOP_END_BOUND;
 struct RestoreFiles<'request> {
     queue: &'request crate::service::RunQueue,
     files: &'request CheckpointFiles,
-    include_also_changed: Vec<SessionRestoreAlsoChanged>,
-    compared_files: Vec<Sha256Hex>,
+    include_also_changed: &'request [SessionRestoreAlsoChanged],
+    compared_files: &'request [Sha256Hex],
 }
 
 impl UndoFiles for RestoreFiles<'_> {
@@ -72,12 +73,7 @@ impl UndoFiles for RestoreFiles<'_> {
                 });
             }
             self.files
-                .put_back(
-                    point,
-                    None,
-                    &self.include_also_changed,
-                    &self.compared_files,
-                )
+                .put_back(point, None, self.include_also_changed, self.compared_files)
                 .await
         }
         .boxed()
@@ -162,13 +158,14 @@ impl UndoService {
     }
 
     /// Runs the complete undo on a task that the queue waits for at shutdown. The hold, file work,
-    /// recorded outcome and resend therefore survive a caller disconnect.
+    /// recorded outcome and resend therefore survive a caller disconnect. Recovery supplies
+    /// the accepted preview and its settlement together, keyed by the original question.
     pub async fn restore(
         self: &Arc<Self>,
         request: SessionRestoreRequest,
         device_id: DeviceId,
         files: Arc<CheckpointFiles>,
-        companions: RollbackCompanions,
+        recovery: Option<(RunRecoveryUndo, RollbackCompanions)>,
     ) -> Result<SessionRestoreOutcome, UndoError> {
         let service = Arc::clone(self);
         self.queue
@@ -177,29 +174,18 @@ impl UndoService {
                 let files = RestoreFiles {
                     queue: &service.queue,
                     files: &files,
-                    include_also_changed: request.include_also_changed,
-                    compared_files: request.compared_files,
+                    include_also_changed: &request.include_also_changed,
+                    compared_files: &request.compared_files,
                 };
-                let scope = match request.scope {
-                    SessionRestoreScope::ConversationAndFiles => {
-                        UndoScope::ConversationAndFiles(&files)
-                    }
-                    SessionRestoreScope::Conversation => UndoScope::Conversation,
-                    SessionRestoreScope::Files => UndoScope::Files(&files),
-                };
-                service
-                    .undo(UndoRequest {
-                        session_id: request.session_id,
-                        target: request.target,
-                        scope,
-                        undo_key: request.client_idempotency_key,
-                        device_id,
-                        consented_stops: Some(request.stops),
-                        restart_agreed: request.restart_agreed.unwrap_or_default(),
-                        companions,
-                        resend: request.resend,
-                    })
-                    .await
+                run_undo(
+                    &*service,
+                    &service.undos,
+                    &request,
+                    device_id,
+                    &files,
+                    recovery,
+                )
+                .await
             })
             .await?
     }

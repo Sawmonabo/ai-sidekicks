@@ -1,7 +1,9 @@
 //! The release of an undo's hold on a session's lead: the edited message sent under the undo's
 //! key ahead of every send held meanwhile, then the hold let go as every hold on the lead is.
 
-use sidekicks_contracts::run::queue::AgentQueueItemCreateRequest;
+use sidekicks_contracts::run::queue::{
+    AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, QueueItemId,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SessionRestoreResend;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -92,6 +94,7 @@ impl RunQueue {
             }
             None => None,
         };
+        let mut queued = None;
         if let Some((resend, device_id)) = resend {
             let request = AgentQueueItemCreateRequest {
                 session_id,
@@ -109,17 +112,25 @@ impl RunQueue {
                 answers_question_id: None,
                 output_speed_for_turn: resend.output_speed_for_turn,
             };
-            if let Err(error) = self
-                .create_message(request, device_id, WriterRead::Current)
+            match self
+                .create_message(request, device_id.clone(), WriterRead::Current)
                 .await
             {
-                first_failure = Some(error);
+                Ok(AgentQueueItemCreateResponse::Queued { queue_item_id, .. }) => {
+                    queued = Some((queue_item_id, device_id));
+                }
+                Ok(_) => {}
+                Err(error) => first_failure = Some(error),
             }
         }
         let queue_hold = self.session_lock.hold_session(session_id).await;
         let mut resent = None;
-        if first_failure.is_none() {
-            match self.place_resend_first(session_id, &undo_key).await {
+        // A dropped hold or an edit returned to the draft has no send to promote.
+        if let Some((item_id, device)) = queued {
+            match self
+                .place_resend_first(session_id, &undo_key, item_id, &device)
+                .await
+            {
                 Ok(placed) => resent = placed,
                 Err(error) => first_failure = Some(error),
             }
@@ -135,10 +146,20 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         undo_key: &ClientUuid,
+        item_id: QueueItemId,
+        device: &DeviceId,
     ) -> Result<Option<QueueItemRecord>, QueueError> {
-        let Some(resent) = self.read_saved(session_id, undo_key).await? else {
+        let Some(resent) = self.read_item(item_id).await? else {
             return Ok(None);
         };
+        if resent.session_id != session_id
+            || resent.client_idempotency_key.as_ref() != Some(undo_key)
+            || resent.device_id.as_ref() != Some(device)
+            || resent.child_handle.is_some()
+            || resent.body.as_message().is_none()
+        {
+            return Err(crate::refusals::queue_item_not_found(item_id).into());
+        }
         let Some(run_id) = resent.target_run_id else {
             return Ok(None);
         };

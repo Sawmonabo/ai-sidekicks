@@ -218,12 +218,13 @@ CREATE INDEX idx_checkpoint_versions_shadow ON checkpoint_versions(shadow_id);
 CREATE INDEX idx_checkpoint_versions_moving ON checkpoint_versions(checkpoint_id)
   WHERE move_origin IS NOT NULL;
 
--- One row per undo request: a second request in the session with the same key reads the first's
--- outcome, and another session's key never collides with it.
+-- The accepted request and device own the session's key from the rollback write onward.
+-- The result can also be recorded directly when no conversation cut applied.
 CREATE TABLE session_restores (
   session_id              TEXT NOT NULL,
   client_idempotency_key  TEXT NOT NULL,
-  outcome                 TEXT NOT NULL,        -- JSON: the undo's result as the wire carries it
+  request_digest          TEXT NOT NULL,        -- canonical request, device and any recovery consent
+  outcome                 TEXT,                 -- JSON result, NULL while the cut awaits completion
   created_at              TEXT NOT NULL,
   PRIMARY KEY (session_id, client_idempotency_key)
 ) STRICT;

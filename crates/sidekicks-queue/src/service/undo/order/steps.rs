@@ -23,7 +23,7 @@ use sidekicks_session::checkpoints::restore_cuts::{
     retire_bring_back_statement, retire_cut_statements,
 };
 use sidekicks_session::checkpoints::snapshot_name;
-use sidekicks_session::checkpoints::store::{insert_restore_statement, read_restore};
+use sidekicks_session::checkpoints::store::restores::{RestoreIdentity, RestoreReceipt};
 use sidekicks_session::interventions::service::InterventionError;
 use sidekicks_session::queue_store::{CurrentLeadRun, QueueItemReader};
 use sidekicks_session::run::engine::undo::RollbackCompanions;
@@ -58,34 +58,42 @@ impl UndoSteps for UndoService {
 
     fn read_outcome(
         &self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
     ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, QueueError>> {
         async move {
+            let session_id = identity.session_id;
             let saved = self
                 .queue
                 .pool
                 .read(ReadLength::Short, move |reader| {
-                    Ok::<_, QueueError>(read_restore(reader, session_id, &undo_key)?)
+                    Ok::<_, QueueError>(identity.read(reader)?)
                 })
                 .await?;
-            if saved.is_none() {
-                self.queue.admission.require_writer(session_id).await?;
+            match saved {
+                RestoreReceipt::Finished(outcome) => Ok(Some(*outcome)),
+                RestoreReceipt::Conflict => Err(DomainError::new(
+                    "This request doesn’t match the original undo",
+                    RefusalCode::SessionRestoreFailed,
+                )
+                .into()),
+                RestoreReceipt::Proceed => {
+                    self.queue.admission.require_writer(session_id).await?;
+                    Ok(None)
+                }
             }
-            Ok(saved)
         }
         .boxed()
     }
 
     fn finish<'a>(
         &'a self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
         target: SessionRestoreTarget,
         sequence: i64,
         outcome: &'a mut SessionRestoreOutcome,
     ) -> BoxFuture<'a, Result<(), QueueError>> {
         async move {
+            let session_id = identity.session_id;
             if let SessionRestoreOutcome::RestoreFinished {
                 draft, draft_files, ..
             } = outcome
@@ -143,7 +151,7 @@ impl UndoSteps for UndoService {
                 snapshot_name,
                 result: outcome.clone(),
             };
-            let mut statements = vec![insert_restore_statement(&undo_key, session_id, outcome)];
+            let mut statements = vec![identity.record(Some(outcome))];
             if matches!(
                 receipt.result,
                 SessionRestoreOutcome::RestoreFinished {
@@ -153,7 +161,7 @@ impl UndoSteps for UndoService {
             ) {
                 statements.extend(retire_bring_back_statement(&receipt));
             } else {
-                statements.extend(retire_cut_statements(session_id, &undo_key));
+                statements.extend(retire_cut_statements(session_id, &identity.key));
             }
             let event = SessionEvent::SessionRestoreCompleted(receipt);
             let draft = SessionEventDraft::of_session(session_id, &event)
@@ -282,7 +290,7 @@ impl UndoSteps for UndoService {
         &self,
         session_id: SessionId,
         after_sequence: i64,
-        consented: Option<SessionRestoreStops>,
+        consented: SessionRestoreStops,
     ) -> BoxFuture<'_, Result<(), UndoStopError>> {
         async move {
             // A pause or the cut preview may have waited for a different writer.
@@ -298,7 +306,7 @@ impl UndoSteps for UndoService {
                 return Err(UndoStopError::Refused(refusal));
             }
             self.stops
-                .stop_started_after(session_id, after_sequence, consented.as_ref())
+                .stop_started_after(session_id, after_sequence, Some(&consented))
                 .await?;
             Ok(())
         }

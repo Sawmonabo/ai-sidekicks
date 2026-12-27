@@ -224,9 +224,9 @@ async fn a_purge_leaves_nothing_of_the_session_readable_in_the_file_or_its_log()
                parent_real_path, window_id, shadow_id)
              VALUES ('{checkpoint_id}', 0, '/repo/{MARKER}.bin', 'command', 'shadow', '/repo',
                '{window_id}', '{shadow_id}');
-             INSERT INTO session_restores (client_idempotency_key, session_id, outcome,
+             INSERT INTO session_restores (client_idempotency_key, session_id, request_digest, outcome,
                created_at)
-             VALUES ('{restore_key}', '{session}', '{{\"note\":\"{MARKER}\"}}', '{at}');",
+             VALUES ('{restore_key}', '{session}', lower(hex(zeroblob(32))), '{{\"note\":\"{MARKER}\"}}', '{at}');",
             lead_run = lead_run_id.text().as_str(),
             restore_key = mint_uuid_v7(),
         ))

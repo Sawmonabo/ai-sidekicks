@@ -1,7 +1,12 @@
+import type {
+  AgentRunRecoveryPreviewRequest,
+  AgentRunRecoveryPreviewResponse,
+} from "@ai-sidekicks/contracts/run/control";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
   SessionRestoreOutcome,
   SessionRestorePreviewRequest,
+  SessionRestorePreviewResponse,
   SessionRestoreRequest,
   SessionRestoreResend,
 } from "@ai-sidekicks/contracts/session/restore";
@@ -13,7 +18,7 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
-import { callDaemon } from "../reply.js";
+import { callDaemon, type DaemonReply } from "../reply.js";
 
 import {
   undoFailureWords,
@@ -48,14 +53,7 @@ export class SessionRestore {
       return;
     }
     const composer = this.#sessionStore.composerRequests;
-    const previous = composer.editSnapshot();
-    if (previous?.resend !== undefined) {
-      // A replacement preview may fail or be canceled. Never strand an editor without its owner.
-      composer.publishEdit(undefined, !previous.hasChanges());
-    }
-    this.#preview?.abort();
-    const controller = new AbortController();
-    this.#preview = controller;
+    const controller = this.#startPreview();
     const { target, scope, location } = point;
     const params: SessionRestorePreviewRequest = {
       sessionId: heldIdAsWireId<SessionId>(this.#sessionStore.sessionId),
@@ -81,15 +79,7 @@ export class SessionRestore {
       return;
     }
     const preview = reply.value;
-    const request: SessionRestoreRequest = {
-      ...params,
-      clientIdempotencyKey: crypto.randomUUID(),
-      includeAlsoChanged: [],
-      comparedFiles: preview.comparedFiles,
-      stops: preview.stops,
-    };
-    const hasDraft = scope !== "files" && !edit && composer.hasDraft();
-    const question: RestoreQuestion = { preview, request, interrupted: false, hasDraft };
+    const question = this.#question(params, preview, edit);
     const reading: RestoreReading = {
       ...point,
       question,
@@ -125,11 +115,31 @@ export class SessionRestore {
     if (
       scope !== "conversationAndFiles" &&
       target.kind === "message" &&
-      !hasDraft &&
+      !question.hasDraft &&
       !needsAgreement(question)
     ) {
       await this.confirm(reading);
     }
+  }
+
+  /** Ask the service which point this question names. A replaced card abandons the read. */
+  public async beginRecovery(
+    location: string,
+    selected: AgentRunRecoveryPreviewRequest,
+    lifetime: AbortSignal,
+  ): Promise<string | undefined> {
+    if (this.#reading?.phase === "restoring") return "Undo in progress";
+    const controller = this.#startPreview();
+    this.#publish(undefined);
+    const signal = AbortSignal.any([controller.signal, lifetime]);
+    const reply = await callDaemon(this.#bridge, "agent.run.recovery.preview", selected, {
+      signal,
+    });
+    if (this.#preview === controller) this.#preview = undefined;
+    if (signal.aborted) return undefined;
+    if (reply.status === "refused") return failureOf(reply.refusal);
+    this.#showRecovery(location, selected, reply.value);
+    return undefined;
   }
 
   /** Change only the opt-in for files another session also changed. */
@@ -171,15 +181,16 @@ export class SessionRestore {
     this.#publish(busy);
     const retry = this.#retry;
     const sent =
-      retry !== undefined && sameRestore(request, retry)
-        ? { ...request, clientIdempotencyKey: retry.clientIdempotencyKey }
-        : request;
+      !question.recovery && retry !== undefined && sameRestore(request, retry) ? retry : request;
     const composer = this.#sessionStore.composerRequests;
     const edited = composer.editSnapshot()?.held;
-    const reply = await callDaemon(this.#bridge, "session.restore", sent);
+    const reply = question.recovery
+      ? await this.#resolveRecovery(reading.location, question.recovery, sent)
+      : await callDaemon(this.#bridge, "session.restore", sent);
+    if (reply === undefined) return;
     const leftEdit = reading.edit && composer.editSnapshot()?.held !== edited;
     if (reply.status === "refused") {
-      this.#retry = sent;
+      if (!question.recovery) this.#retry = sent;
       this.#publish({
         ...busy,
         phase: reading.edit && !leftEdit ? "editing" : "failed",
@@ -187,7 +198,7 @@ export class SessionRestore {
       });
       return;
     }
-    this.#retry = undefined;
+    if (!question.recovery) this.#retry = undefined;
     const result = reply.value;
     if (result.outcome === "stopsChanged" || result.outcome === "restartRequired") {
       // Leaving the editor has already moved the typed words back into that session's draft.
@@ -262,6 +273,90 @@ export class SessionRestore {
     }
   }
 
+  #startPreview(): AbortController {
+    const composer = this.#sessionStore.composerRequests;
+    const previous = composer.editSnapshot();
+    if (previous?.resend !== undefined) {
+      // A replacement preview may fail or be canceled. Never strand an editor without its owner.
+      composer.publishEdit(undefined, !previous.hasChanges());
+    }
+    this.#preview?.abort();
+    this.#preview = new AbortController();
+    return this.#preview;
+  }
+
+  #question(
+    params: SessionRestorePreviewRequest,
+    preview: SessionRestorePreviewResponse,
+    edit: boolean,
+    recovery?: RestoreQuestion["recovery"],
+  ): RestoreQuestion {
+    return {
+      preview,
+      request: {
+        ...params,
+        clientIdempotencyKey: recovery?.questionId ?? crypto.randomUUID(),
+        includeAlsoChanged: [],
+        comparedFiles: preview.comparedFiles,
+        stops: preview.stops,
+      },
+      hasDraft: params.scope !== "files" && !edit && this.#sessionStore.composerRequests.hasDraft(),
+      interrupted: false,
+      ...(recovery === undefined ? {} : { recovery }),
+    };
+  }
+
+  #showRecovery(
+    location: string,
+    selected: AgentRunRecoveryPreviewRequest,
+    review: AgentRunRecoveryPreviewResponse,
+    changed = false,
+  ): void {
+    const { preview, target, previewDigest } = review;
+    const params: SessionRestorePreviewRequest = {
+      sessionId: heldIdAsWireId<SessionId>(this.#sessionStore.sessionId),
+      target,
+      scope: "conversationAndFiles",
+    };
+    this.#publish({
+      location,
+      target,
+      scope: params.scope,
+      phase: "asking",
+      question: this.#question(params, preview, false, { ...selected, previewDigest }),
+      ...(changed ? { failure: "Undo changed · Check again" } : {}),
+    });
+  }
+
+  async #resolveRecovery(
+    location: string,
+    recovery: NonNullable<RestoreQuestion["recovery"]>,
+    request: SessionRestoreRequest,
+  ): Promise<DaemonReply<SessionRestoreOutcome> | undefined> {
+    const { previewDigest, ...selected } = recovery;
+    const reply = await callDaemon(this.#bridge, "agent.run.recovery.resolve", {
+      ...selected,
+      choice: "undoToAgreed",
+      undo: {
+        previewDigest,
+        includeAlsoChanged: request.includeAlsoChanged.length > 0,
+        ...(request.restartAgreed ? { restartStops: request.stops } : {}),
+      },
+    });
+    if (reply.status === "refused") return reply;
+    const result = reply.value;
+    switch (result.kind) {
+      case "previewChanged":
+        this.#showRecovery(location, selected, result.review, true);
+        return undefined;
+      case "undo":
+        return { status: "served", value: result.result };
+      case "resolved":
+        this.#publish(undefined);
+        return undefined;
+    }
+  }
+
   #leaveEdit(location: string): void {
     if (this.#reading?.location === location && this.#reading.phase !== "restoring") {
       this.#publish(undefined);
@@ -320,13 +415,9 @@ function needsAgreement({ preview, request }: RestoreQuestion): boolean {
 }
 
 function sameRestore(left: SessionRestoreRequest, right: SessionRestoreRequest): boolean {
-  return (
-    left.scope === right.scope &&
-    JSON.stringify(left.comparedFiles) === JSON.stringify(right.comparedFiles) &&
-    JSON.stringify(left.includeAlsoChanged) === JSON.stringify(right.includeAlsoChanged) &&
-    JSON.stringify(left.target) === JSON.stringify(right.target) &&
-    JSON.stringify(left.resend) === JSON.stringify(right.resend)
-  );
+  const { clientIdempotencyKey: _leftKey, ...first } = left;
+  const { clientIdempotencyKey: _rightKey, ...second } = right;
+  return JSON.stringify(first) === JSON.stringify(second);
 }
 
 function returnedDraft(

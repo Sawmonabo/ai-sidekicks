@@ -13,7 +13,6 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_queue::service::undo::order::{UndoError, UndoService};
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
-use sidekicks_session::run::engine::undo::RollbackCompanions;
 
 /// Both calls use the same queue, captures and checkout locks.
 pub(crate) struct RestoreMethods {
@@ -50,12 +49,7 @@ pub(crate) fn register_restore(
                 let device = context.calling_device(SessionRestore::DESCRIPTOR.method)?;
                 restore
                     .undo
-                    .restore(
-                        request,
-                        device,
-                        Arc::clone(&restore.files),
-                        RollbackCompanions::default(),
-                    )
+                    .restore(request, device, Arc::clone(&restore.files), None)
                     .await
                     .map_err(refusal)
             }

@@ -1,8 +1,5 @@
 import { useEffect, useReducer } from "react";
-import type {
-  AgentRunRecoveryRequestedPayload,
-  RunStateStreamFrame,
-} from "@ai-sidekicks/contracts/run/control";
+import type { RunRecoveryPrompt, RunStateStreamFrame } from "@ai-sidekicks/contracts/run/control";
 import type { RunSafetyBufferingUpdatedPayload } from "@ai-sidekicks/contracts/session/controls/events";
 import { RUN_STATE_EVENT_STREAM } from "#shared/daemon/streams.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
@@ -14,7 +11,7 @@ import { openReopeningSubscription } from "#renderer/services/transport/reopenin
 
 /** Recovery survives a rejoin. A safety check belongs only to this live subscription. */
 export interface RunNotices {
-  readonly first: AgentRunRecoveryRequestedPayload | undefined;
+  readonly first: RunRecoveryPrompt | undefined;
   readonly failure: Refusal | undefined;
   readonly holds: ReadonlyMap<string, RunSafetyBufferingUpdatedPayload>;
 }
@@ -32,7 +29,7 @@ export function useRunNotices({
     () => ({ first: undefined, failure: undefined, holds: new Map() }),
   );
   useEffect(() => {
-    const questions = new Map<string, AgentRunRecoveryRequestedPayload>();
+    const questions = new Map<string, RunRecoveryPrompt>();
     const holds = new Map<string, RunSafetyBufferingUpdatedPayload>();
     const reset = (): void => {
       questions.clear();
@@ -74,13 +71,15 @@ export function useRunNotices({
               holds.delete(event.runId);
               changed = true;
             }
-          } else if ("question" in event) {
-            questions.set(event.runId, event);
-          } else if (
-            "choice" in event ||
-            ("newState" in event && event.newState !== "waitingForInput")
-          ) {
+          } else if ("recovery" in event) {
+            questions.set(event.recovery.runId, event);
+          } else if ("choice" in event) {
             questions.delete(event.runId);
+          } else if ("newState" in event && event.newState === "interrupted") {
+            const held = questions.get(event.runId);
+            if (held && held.recovery.question.kind !== "terminalChanged") {
+              questions.set(event.runId, { ...held, interrupted: true });
+            }
           }
         }
         const first = questions.values().next().value;

@@ -20,9 +20,9 @@ use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::{SessionRestoreOutcome, SnapshotId};
+use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_contracts::transcript::turn_attribution::EpochPosition;
-use sidekicks_contracts::wire::id::{ClientUuid, IdError, UuidText, UuidTextForm, mint_uuid_v7};
+use sidekicks_contracts::wire::id::{IdError, UuidText, UuidTextForm, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::database::statement::{
@@ -102,14 +102,6 @@ static CLOSE_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
       covered = @covered, comparison = @comparison,
       ended_at = {DATABASE_NOW_SQL}
   WHERE window_id = @windowId AND ended_at IS NULL"
-    )
-});
-
-// A plain insert, so a second undo under one key is refused by the key and never overwrites.
-static INSERT_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "INSERT INTO session_restores (client_idempotency_key, session_id, outcome, created_at)
-  VALUES (@key, @sessionId, @outcome, {DATABASE_NOW_SQL})"
     )
 });
 
@@ -225,12 +217,10 @@ const OPEN_WINDOWS_SQL: &str = "SELECT commands.window_id, checkpoints.session_i
  WHERE commands.ended_at IS NULL
  ORDER BY commands.rowid";
 
-const RESTORE_SQL: &str = "SELECT outcome FROM session_restores
-  WHERE client_idempotency_key = @key AND session_id = @sessionId";
-
 pub(crate) mod files;
 pub mod kept;
 pub mod relocation;
+pub mod restores;
 pub mod shadows;
 pub mod uncovered;
 
@@ -646,25 +636,6 @@ pub fn close_command_window_statement(closing: &CommandWindowClosing) -> WriteSt
     }
 }
 
-/// The saved outcome of the undo `session_id` asked for under `key`, written once. Refused by
-/// SQLite when the key is already kept, so a repeated undo never overwrites the first's outcome.
-pub fn insert_restore_statement(
-    key: &ClientUuid,
-    session_id: SessionId,
-    outcome: &SessionRestoreOutcome,
-) -> WriteStatement {
-    let outcome = serde_json::to_string(outcome).expect("an undo outcome writes as JSON");
-    WriteStatement {
-        sql: Cow::Borrowed(INSERT_RESTORE_SQL.as_str()),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@key", key.as_str()),
-            text_binding("@sessionId", session_id.text().as_str()),
-            text_binding("@outcome", &outcome),
-        ]),
-        expected_row_count: Some(1),
-    }
-}
-
 // What `reached_checkpoints!` binds for an undo of a session to a point that also cuts the later
 // lead runs it lists.
 struct ReachedBindings {
@@ -794,25 +765,6 @@ pub fn open_windows(
             ))
         })?
         .collect()
-}
-
-/// The outcome the undo of `session_id` under `key` saved, `None` when no undo of the session used
-/// it. Fails as SQLite does, or when the stored outcome does not read.
-pub fn read_restore(
-    connection: &Connection,
-    session_id: SessionId,
-    key: &ClientUuid,
-) -> rusqlite::Result<Option<SessionRestoreOutcome>> {
-    connection
-        .prepare_cached(RESTORE_SQL)?
-        .query_row(
-            named_params! {
-                "@key": key.as_str(),
-                "@sessionId": session_id.text().as_str(),
-            },
-            |row| text_column(row, 0, |text| serde_json::from_str(&text)),
-        )
-        .optional()
 }
 
 fn integer_binding<const MIN: u64>(

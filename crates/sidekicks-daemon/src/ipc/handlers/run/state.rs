@@ -22,19 +22,23 @@ use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::run::control::{
     AgentRunSubscribe, AgentRunSubscribeRequest, RunFailedStateChangeMembers,
-    RunInterruptedStateChangeMembers, RunStateChangeEvent, RunStateChangeMembers,
-    RunStateStreamChange, RunStateStreamEvent, RunStateStreamFrame, RunStoppedStateChangeMembers,
+    RunInterruptedStateChangeMembers, RunRecoveryPrompt, RunRecoveryQuestion, RunStateChangeEvent,
+    RunStateChangeMembers, RunStateStreamChange, RunStateStreamEvent, RunStateStreamFrame,
+    RunStoppedStateChangeMembers,
 };
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::event_cursor::{
     EventCursor, START_OF_LOG_POSITION, decode_event_cursor, encode_event_cursor,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::run_facts::{RUN_STATE_EVENT_TYPES, RunStateEventType};
+use sidekicks_contracts::wire::id::{ClientUuid, IdError};
 use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_ipc::stream::feed::{ChangeRecord, DistanceRead, Feed, RecordPage};
 use sidekicks_ipc::stream::frame_batcher::{ChangeFeed, FrameRead};
 use sidekicks_recovery::divergence::history::{RECOVERY_EVENT_TYPES, open_questions};
+use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::stored_state_change::{
     StoredRunStateChange, read_stored_run_state_change,
 };
@@ -73,6 +77,12 @@ enum RunStateStreamError {
     /// A stored event's `occurredAt` does not read as an instant.
     #[error("a stored run state change's occurredAt does not read as an instant")]
     Timestamp(#[from] NotAnInstant),
+    /// The original recovery event does not hold a valid id.
+    #[error(transparent)]
+    QuestionId(#[from] IdError),
+    /// The current state of the run holding a question could not be read.
+    #[error(transparent)]
+    QuestionState(#[from] rusqlite::Error),
     /// A stored rollback does not match its contract.
     #[error(transparent)]
     Rollback(#[from] StoredRollbackMismatchError),
@@ -211,7 +221,7 @@ impl ChangeRecord for RunStateRecord {
                             let position = i64::from(event.sequence);
                             newest_read = newest_read.max(position);
                             last_read = Some(position);
-                            if let Some(streamed) = run_state_stream_event_of(&event)? {
+                            if let Some(streamed) = run_state_stream_event_of(&event, None)? {
                                 changes.push(RunStateStreamChange {
                                     cursor: encode_event_cursor(position)
                                         .map_err(EventLogReadError::from)?,
@@ -246,9 +256,10 @@ impl ChangeRecord for RunStateRecord {
                             let finished = requests.len() < room;
                             for request in requests {
                                 questions_through = i64::from(request.sequence);
-                                // A question replayed by the feed has its own cursor.
+                                // Keep the live cursor and carry the original question id.
                                 if questions_through <= initial_position
-                                    && let Some(event) = run_state_stream_event_of(&request)?
+                                    && let Some(event) =
+                                        run_state_stream_event_of(&request, Some(connection))?
                                 {
                                     changes.push(RunStateStreamChange {
                                         cursor: head.clone(),
@@ -332,6 +343,8 @@ impl ChangeRecord for RunStateRecord {
             RunStateStreamError::Log(error) => error.is_pool_closed(),
             RunStateStreamError::StateChange(_)
             | RunStateStreamError::Timestamp(_)
+            | RunStateStreamError::QuestionId(_)
+            | RunStateStreamError::QuestionState(_)
             | RunStateStreamError::Rollback(_) => false,
         }
     }
@@ -381,11 +394,33 @@ async fn forward_changes(
 /// with when it happened, or a rollback as stored; nothing for any other event.
 fn run_state_stream_event_of(
     event: &EventEnvelope,
+    replay: Option<&rusqlite::Connection>,
 ) -> Result<Option<RunStateStreamEvent>, RunStateStreamError> {
     if RECOVERY_EVENT_TYPES.contains(&event.event_type.as_str()) {
         let change = SessionEvent::from_envelope(event)?;
         if let SessionEvent::AgentRunRecoveryRequested(question) = change {
-            return Ok(Some(RunStateStreamEvent::RecoveryRequested(question)));
+            // Live changes carry the interrupt in order. A new subscriber only gets
+            // unanswered questions, so include the run's state from that same read.
+            let interrupted = match replay {
+                Some(reader)
+                    if !matches!(
+                        question.question,
+                        RunRecoveryQuestion::TerminalChanged { .. }
+                    ) =>
+                {
+                    RunStateReader::new(reader)
+                        .read_run(&question.run_id)?
+                        .is_some_and(|run| run.state == RunState::Interrupted)
+                }
+                _ => false,
+            };
+            return Ok(Some(RunStateStreamEvent::RecoveryRequested(
+                RunRecoveryPrompt {
+                    question_id: ClientUuid::new(event.id.as_str().to_owned())?,
+                    recovery: question,
+                    interrupted,
+                },
+            )));
         }
         if let SessionEvent::AgentRunRecoveryResolved(answer) = change {
             return Ok(Some(RunStateStreamEvent::RecoveryResolved(answer)));

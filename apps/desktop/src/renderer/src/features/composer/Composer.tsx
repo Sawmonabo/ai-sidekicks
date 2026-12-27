@@ -278,7 +278,12 @@ function ComposerBody({
           <span>{notice}</span>
         </AnnouncedLine>
       )}
-      <RecoveryQuestion bridge={props.bridge} first={notices.first} failure={notices.failure} />
+      <RecoveryQuestion
+        bridge={props.bridge}
+        sessionStore={props.sessionStore}
+        first={notices.first}
+        failure={notices.failure}
+      />
       <section
         inert={locked}
         className="meridian-composer"

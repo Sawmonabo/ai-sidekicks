@@ -7,18 +7,20 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::run::control::RunRecoveryUndo;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
-    SessionRestoreFailure, SessionRestoreOutcome, SessionRestoreResend, SessionRestoreScope,
-    SessionRestoreStops, SessionRestoreTarget,
+    SessionRestoreFailure, SessionRestoreOutcome, SessionRestoreRequest, SessionRestoreResend,
+    SessionRestoreScope, SessionRestoreStops, SessionRestoreTarget,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_session::checkpoints::restore_cuts::{FilesPutBack, RecordedCut};
 use sidekicks_session::checkpoints::store::Checkpoint;
+use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
 use sidekicks_session::interventions::service::{InterventionError, InterventionService};
 use sidekicks_session::queue_store::CurrentLeadRun;
 use sidekicks_session::run::engine::undo::RollbackCompanions;
@@ -44,7 +46,7 @@ pub const UNDO_PAUSE_WAIT_BOUND: Duration = Duration::from_secs(60);
 /// The files leg of an undo, which the caller that puts files back supplies for the one undo, each
 /// call handed the checkpoint the files go back to: the reach's, or on a retry the one its key
 /// recorded with the cut.
-pub trait UndoFiles: Send + Sync {
+trait UndoFiles: Send + Sync {
     /// Takes the after-captures of the commands stopped after `checkpoint`, once everything after
     /// it has stopped and the lead's turn has ended. Each command's window closes once, so a
     /// retry's call never replaces a capture an earlier attempt took. Fails with the reason the
@@ -60,7 +62,7 @@ pub trait UndoFiles: Send + Sync {
 
 /// What an undo puts back, with the files leg wherever the files are in it.
 #[derive(Clone, Copy)]
-pub enum UndoScope<'files> {
+enum UndoScope<'files> {
     /// The conversation and the files together.
     ConversationAndFiles(&'files dyn UndoFiles),
     /// The conversation alone.
@@ -71,7 +73,7 @@ pub enum UndoScope<'files> {
 
 impl<'files> UndoScope<'files> {
     /// The scope as the wire names it.
-    pub fn requested(&self) -> SessionRestoreScope {
+    fn requested(&self) -> SessionRestoreScope {
         match self {
             Self::ConversationAndFiles(_) => SessionRestoreScope::ConversationAndFiles,
             Self::Conversation => SessionRestoreScope::Conversation,
@@ -86,30 +88,6 @@ impl<'files> UndoScope<'files> {
             Self::Conversation => None,
         }
     }
-}
-
-/// One undo, as every caller asks for it.
-pub struct UndoRequest<'files> {
-    /// The session undone.
-    pub session_id: SessionId,
-    /// The point it goes back to: before one of the person's messages, or a snapshot.
-    pub target: SessionRestoreTarget,
-    /// What it puts back, with the files leg where the files are in it.
-    pub scope: UndoScope<'files>,
-    /// The undo's key, unique within the session.
-    pub undo_key: ClientUuid,
-    /// The device a resend is sent from.
-    pub device_id: DeviceId,
-    /// What the person agreed the undo stops; `None` for a caller that asks no one and stops
-    /// whatever runs after the point.
-    pub consented_stops: Option<SessionRestoreStops>,
-    /// Whether the person accepted a restart at the message with all affected ids named.
-    pub restart_agreed: bool,
-    /// Committed in the conversation cut's write, as recovery's resolution is; dropped when the
-    /// conversation is not in scope.
-    pub companions: RollbackCompanions,
-    /// The edited message an edit and resend sends once the conversation is cut.
-    pub resend: Option<SessionRestoreResend>,
 }
 
 /// Why an undo moved nothing and reports nothing, each a failure before anything was stopped: the
@@ -272,14 +250,12 @@ trait UndoSteps: Sync {
 
     fn read_outcome(
         &self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
     ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, QueueError>>;
 
     fn finish<'a>(
         &'a self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
         target: SessionRestoreTarget,
         sequence: i64,
         outcome: &'a mut SessionRestoreOutcome,
@@ -341,7 +317,7 @@ trait UndoSteps: Sync {
         &self,
         session_id: SessionId,
         after_sequence: i64,
-        consented: Option<SessionRestoreStops>,
+        consented: SessionRestoreStops,
     ) -> BoxFuture<'_, Result<(), UndoStopError>>;
 
     fn settle_held_calls(
@@ -414,43 +390,49 @@ impl UndoService {
             undos: KeyedLock::new(),
         }
     }
-
-    /// Serializes each session's undos and returns the saved answer on retry. Once the provider
-    /// cut is recorded, retries can finish the files only until the next lead turn starts.
-    pub async fn undo(&self, request: UndoRequest<'_>) -> Result<SessionRestoreOutcome, UndoError> {
-        run_undo(self, &self.undos, request).await
-    }
 }
 
-// Runs `request` through `steps` as `UndoService::undo` says, once `undos` lets it take its
-// session.
+// Check the complete request under the session lock, before a hold can release or reorder
+// a resend. Retrying an interrupted cut uses the original checkpoint and the same consent.
 async fn run_undo<Steps: UndoSteps>(
     steps: &Steps,
     undos: &KeyedLock<SessionId>,
-    request: UndoRequest<'_>,
+    request: &SessionRestoreRequest,
+    device_id: DeviceId,
+    files: &dyn UndoFiles,
+    recovery: Option<(RunRecoveryUndo, RollbackCompanions)>,
 ) -> Result<SessionRestoreOutcome, UndoError> {
     let session_id = request.session_id;
     let _one_undo = undos.acquire(session_id).await;
-    let undo_key = request.undo_key.clone();
-    let files_only = matches!(request.scope, UndoScope::Files(_));
+    let files_only = request.scope == SessionRestoreScope::Files;
     if matches!(request.target, SessionRestoreTarget::BringBack { .. })
         && (!files_only || request.resend.is_some())
     {
         return Err(UndoError::BringBackScope);
     }
-    if let Some(saved) = steps.read_outcome(session_id, undo_key.clone()).await? {
+    let (consent, companions) = recovery.unzip();
+    let identity = RestoreIdentity::new(request, &device_id, consent.as_ref());
+    let undo_key = identity.key.clone();
+    if let Some(saved) = steps.read_outcome(identity.clone()).await? {
         return Ok(saved);
     }
     // Refuse before the hold, whose release can send or unstage a kept message.
     if files_only && recorded_cut(steps, session_id, &undo_key).await?.is_some() {
         return Err(UndoError::PendingCut);
     }
-    let target = request.target.clone();
-    let device_id = request.device_id.clone();
+    let scope = match request.scope {
+        SessionRestoreScope::ConversationAndFiles => UndoScope::ConversationAndFiles(files),
+        SessionRestoreScope::Conversation => UndoScope::Conversation,
+        SessionRestoreScope::Files => UndoScope::Files(files),
+    };
+    // Only a committed conversation cut takes this statement. StopsChanged and
+    // RestartRequired leave the person free to accept a new preview.
+    let mut companions = companions.unwrap_or_default();
+    companions.write.statements.push(identity.record(None));
     let is_resend_kept = request.resend.is_some();
     let mut hold = steps.hold(session_id, undo_key.clone()).await;
     let mut selected = None;
-    let held = run_held(steps, &mut hold, request, &mut selected).await;
+    let held = run_held(steps, &mut hold, request, scope, companions, &mut selected).await;
     let resend = match &held {
         Ok(held) => held.resend.clone(),
         Err(_) => None,
@@ -490,9 +472,8 @@ async fn run_undo<Steps: UndoSteps>(
     ) {
         steps
             .finish(
-                session_id,
-                undo_key,
-                target,
+                identity,
+                request.target.clone(),
                 selected.expect("a completed restore read its point"),
                 &mut outcome,
             )
@@ -518,21 +499,14 @@ fn live_turn(lead: Option<&CurrentLeadRun>) -> Option<RunId> {
 async fn run_held<Steps: UndoSteps>(
     steps: &Steps,
     hold: &mut Steps::Hold,
-    request: UndoRequest<'_>,
+    request: &SessionRestoreRequest,
+    scope: UndoScope<'_>,
+    companions: RollbackCompanions,
     selected: &mut Option<i64>,
 ) -> Result<HeldUndo, UndoError> {
-    let UndoRequest {
-        session_id,
-        target,
-        scope,
-        undo_key,
-        device_id: _,
-        consented_stops,
-        restart_agreed,
-        companions,
-        resend,
-    } = request;
-    let requested = scope.requested();
+    let session_id = request.session_id;
+    let undo_key = request.client_idempotency_key.clone();
+    let requested = request.scope;
     let has_conversation = requested != SessionRestoreScope::Files;
     // A recorded cut removed the original point. Resume from the checkpoint the key kept.
     let recorded = if has_conversation {
@@ -568,7 +542,12 @@ async fn run_held<Steps: UndoSteps>(
             }
         },
         None => steps
-            .read_point(session_id, target, requested, resend)
+            .read_point(
+                session_id,
+                request.target.clone(),
+                requested,
+                request.resend.clone(),
+            )
             .await
             .map_err(|error| {
                 if matches!(error, ConversationCutError::Superseded) {
@@ -601,9 +580,10 @@ async fn run_held<Steps: UndoSteps>(
     let live_turn = live_turn(lead.as_ref());
     // Checked before anything moves; a restore of the files alone also ends the lead's live turn,
     // which the person agreed to with the rest.
+    let consented = &request.stops;
     let restart =
-        (has_conversation && restart_agreed).then(|| consented_stops.clone().unwrap_or_default());
-    if let Some(consented) = &consented_stops {
+        (has_conversation && request.restart_agreed == Some(true)).then(|| consented.clone());
+    {
         let set = steps
             .read_stops(
                 session_id,
@@ -660,7 +640,7 @@ async fn run_held<Steps: UndoSteps>(
     };
     let is_cut_recorded = matches!(conversation, Some(ConversationLeg::Recorded));
     match steps
-        .stop(session_id, after_sequence, consented_stops)
+        .stop(session_id, after_sequence, consented.clone())
         .await
     {
         Ok(()) => {}

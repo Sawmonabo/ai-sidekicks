@@ -62,7 +62,9 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
     question.hasDraft ? "Add to the current draft" : undefined,
     grouped || preview.openingWords === undefined
       ? undefined
-      : `Back to before ${preview.openingWords}`,
+      : request.target.kind === "afterTurn"
+        ? `Back to after ${preview.openingWords}`
+        : `Back to before ${preview.openingWords}`,
     stops,
   ]
     .filter(Boolean)
