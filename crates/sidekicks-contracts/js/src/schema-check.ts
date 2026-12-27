@@ -106,6 +106,7 @@ export function wireByteLength(
   attachments: readonly Uint8Array[] | undefined,
 ): number {
   let byteLength = jsonUtf8ByteLength(value);
+  if (!Number.isFinite(byteLength)) return byteLength;
   const pending: unknown[] = [value];
   while (pending.length > 0) {
     const node = pending.pop();

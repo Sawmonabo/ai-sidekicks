@@ -7,12 +7,13 @@
  * because zod refinements call it; it counts by hand because this package has no `Buffer`.
  */
 export function jsonUtf8ByteLength(value: unknown): number {
-  let serialized: string;
+  let serialized: string | undefined;
   try {
-    serialized = JSON.stringify(value) ?? "";
+    serialized = JSON.stringify(value);
   } catch {
     return Number.POSITIVE_INFINITY;
   }
+  if (serialized === undefined) return Number.POSITIVE_INFINITY;
   let byteLength = 0;
   for (let index = 0; index < serialized.length; index += 1) {
     const codeUnit = serialized.charCodeAt(index);
