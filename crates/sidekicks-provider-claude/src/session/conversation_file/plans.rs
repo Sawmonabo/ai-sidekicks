@@ -14,13 +14,9 @@ use sidekicks_provider::lenient_object;
 
 use crate::session::conversation_file::lines::read_conversation_lines;
 
-// The attachments that carry the plan's path.
-const PLAN_ATTACHMENT_TYPES: [&str; 4] = [
-    "plan_mode",
-    "plan_mode_reentry",
-    "plan_mode_exit",
-    "plan_file_reference",
-];
+// A plan_file_reference can point at another file with the same name.
+// Only plan mode itself can establish a directory through an attachment.
+const PLAN_ATTACHMENT_TYPES: [&str; 3] = ["plan_mode", "plan_mode_reentry", "plan_mode_exit"];
 
 // The tool Claude Code leaves plan mode through, whose input and result carry the plan's path.
 const EXIT_PLAN_MODE_TOOL: &str = "ExitPlanMode";
@@ -29,8 +25,8 @@ const EXIT_PLAN_MODE_TOOL: &str = "ExitPlanMode";
 #[derive(Default)]
 pub(crate) struct ClaudeConversationPlans {
     plan_slugs: BTreeSet<String>,
-    /// Every absolute plan path reported; a path that is not absolute, or a claude.ai address a
-    /// session with no disk reports, is left out.
+    /// Absolute paths from plan mode and its exit call. File references
+    /// and claude.ai addresses never add a directory.
     plan_file_paths: BTreeSet<PathBuf>,
     inherited: BTreeSet<String>,
 }
@@ -171,7 +167,7 @@ pub(crate) async fn read_claude_conversation_plans(
 
 impl ClaudeConversationPlans {
     /// Group proven slugs by directory. Only a recorded proposal can supply
-    /// a new slug. An attachment can name any file, so its name must already
+    /// a new slug. A plan mode path's name must already
     /// belong to this transcript. Never reassign a copied plan to the fork.
     pub(crate) fn collect(
         mut self,
@@ -208,8 +204,7 @@ impl ClaudeConversationPlans {
         }
     }
 
-    // Keeps a path a row reported where it is absolute; its stem names no plan, since a row's
-    // file reference can name any file of the person's.
+    // A reported path can locate an existing slug but cannot supply one.
     fn add_reported(&mut self, plan_file_path: Option<&str>) {
         if let Some(path) = plan_file_path.map(Path::new)
             && path.is_absolute()
