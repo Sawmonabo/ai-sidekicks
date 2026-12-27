@@ -8,8 +8,9 @@
 // the row's preparation published, which parses a streaming output only past what earlier revisions
 // parsed, so a revision redraws only the last chunk.
 
-import { memo, useContext, useSyncExternalStore } from "react";
+import { memo, useContext, useLayoutEffect, useSyncExternalStore } from "react";
 
+import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { renderPrintedLinks } from "#renderer/components/Markdown/WebLink.js";
 import { MeasuringFrames } from "#renderer/components/MeasuringFrames/MeasuringFrames.js";
 import {
@@ -44,6 +45,8 @@ export interface AnsiOutputProps {
   readonly rowKey: string;
   /** Live commands publish under their own occurrence while sharing the row layout. */
   readonly outputId?: string | undefined;
+  /** The live reader can defer trimming while a pane selects earlier lines. */
+  readonly holdSelection?: (() => () => void) | undefined;
   /** A call's output's opening, cut at the visible flow until opened; absent, drawn whole. */
   readonly opening?: OutputOpening | undefined;
   /** The bytes a running command's output holds so far; absent once it settled. */
@@ -75,12 +78,13 @@ export function AnsiOutput(props: AnsiOutputProps): React.JSX.Element {
     >
       {chunks !== undefined &&
       viewport !== undefined &&
-      chunks.count >= WINDOWED_OUTPUT_MIN_CHUNKS ? (
+      (props.holdSelection !== undefined || chunks.count >= WINDOWED_OUTPUT_MIN_CHUNKS) ? (
         <WindowedAnsiLines
           // A rewrite parsed from the start remounts the window with its measurements.
           key={chunks.generation}
           chunks={chunks}
           viewport={viewport}
+          holdSelection={props.holdSelection}
           rowKey={props.rowKey}
           className={props.className}
         />
@@ -110,6 +114,7 @@ const WINDOWED_OUTPUT_MIN_CHUNKS = 3;
 
 /** What a windowed output's lines are drawn from. */
 interface WindowedAnsiLinesProps {
+  readonly holdSelection: AnsiOutputProps["holdSelection"];
   readonly chunks: AnsiLineChunkList;
   /** The viewport the output is drawn in; held for the window's life. */
   readonly viewport: TranscriptBodyViewport;
@@ -121,8 +126,12 @@ interface WindowedAnsiLinesProps {
 
 /** A long output's lines, drawn chunk by chunk where the reader can see them. */
 function WindowedAnsiLines(props: WindowedAnsiLinesProps): React.JSX.Element {
-  const { chunks } = props;
+  const { chunks, holdSelection } = props;
   const lineWindow = useAnsiLineWindow(chunks, props.viewport, props.rowKey);
+  useLayoutEffect(() => {
+    if (lineWindow.hasSelection) return holdSelection?.();
+    return undefined;
+  }, [lineWindow.hasSelection, holdSelection]);
   return (
     <>
       <span className="meridian-ansi__lines" ref={lineWindow.layout.attachLines}>
@@ -213,11 +222,24 @@ const AnsiChunk = memo(function AnsiChunk(props: AnsiChunkProps): React.JSX.Elem
     >
       {props.chunk.spans.map((span, index) => {
         const classNames = ansiSpanClassNames(span);
+        const input = props.chunk.input;
         // The index is in the key because identical adjacent runs are distinct; the text is in
         // it so a re-parse that shifts a boundary does not reuse a node whose content changed.
         return (
           <span key={`${String(index)}:${span.text}`} className={classNames.join(" ")}>
-            {renderPrintedLinks(span.text, true)}
+            {input?.span === index ? (
+              <>
+                {renderPrintedLinks(span.text.slice(0, input.start), true)}
+                <HoverLabel textRole="description" text="Typed by the Sidekick">
+                  <span className="meridian-ansi__typed">
+                    {renderPrintedLinks(span.text.slice(input.start, input.end), true)}
+                  </span>
+                </HoverLabel>
+                {renderPrintedLinks(span.text.slice(input.end), true)}
+              </>
+            ) : (
+              renderPrintedLinks(span.text, true)
+            )}
           </span>
         );
       })}

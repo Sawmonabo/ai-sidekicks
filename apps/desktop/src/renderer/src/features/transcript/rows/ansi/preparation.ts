@@ -14,7 +14,8 @@
 import { startSlice, WHOLE_SLICE } from "#renderer/lib/work-slices.js";
 import { type PublishedText } from "#renderer/lib/text/published.js";
 import { type PreparedBodies, type RowParse } from "../prepared-bodies.js";
-import { AnsiLineChunks } from "./lines/chunks.js";
+import { type LiveOutput, locateInput } from "./input-echo.js";
+import { AnsiLineChunks, type InputMark } from "./lines/chunks.js";
 
 /**
  * How near the viewport a row's output stands, which decides when it is parsed: outside
@@ -38,6 +39,9 @@ export class AnsiOutputPreparation implements RowParse {
   /** The output's text last read, and its revision once that is parsed whole. */
   #text: PublishedText | undefined;
   #parsedRevision: number | undefined;
+  #live: LiveOutput | undefined;
+  // Undefined until the write can be checked, null for an unconfirmed range.
+  #input: InputMark | undefined | null;
   /** The generation of chunks last published, which every slice of it publishes again. */
   #publishedGeneration: number | undefined;
   #isReady = true;
@@ -67,7 +71,7 @@ export class AnsiOutputPreparation implements RowParse {
    * viewport as `reach` says; `undefined` while the body draws no output. Either drops the
    * chunks, and outside the reach the row waits on its parse until it comes back.
    */
-  public read(text: PublishedText | undefined, reach: OutputReach): void {
+  public read(text: PublishedText | undefined, reach: OutputReach, live?: LiveOutput): void {
     const isComingIntoView = reach === "view" && this.#reach !== "view";
     this.#reach = reach;
     if (text === undefined || reach === "outside") {
@@ -75,7 +79,10 @@ export class AnsiOutputPreparation implements RowParse {
       this.#isReady = text === undefined;
       return;
     }
-    if (text === this.#text && text.revision === this.#parsedRevision) {
+    const changedInput = this.#live?.inputEcho?.startOffset !== live?.inputEcho?.startOffset;
+    this.#live = live;
+    if (text !== this.#text || changedInput) this.#input = undefined;
+    if (!changedInput && text === this.#text && text.revision === this.#parsedRevision) {
       return;
     }
     this.#text = text;
@@ -147,10 +154,29 @@ export class AnsiOutputPreparation implements RowParse {
       this.#outputs.chunksOf(this.#rowId) === undefined
     ) {
       this.#publishedGeneration = read.chunks.generation;
-      this.#outputs.publish(this.#rowId, this, read.chunks);
+      const { chunks } = read;
+      if (
+        read.isComplete &&
+        this.#input === undefined &&
+        this.#live?.inputEcho &&
+        this.#live.revision === text.revision &&
+        this.#live.endOffset > this.#live.inputEcho.endOffset
+      ) {
+        this.#input = locateInput(text, chunks, this.#live) ?? null;
+      }
+      const mark = this.#input;
+      if (mark && mark.chunk < chunks.count) {
+        const marked = { ...chunks.chunkAt(mark.chunk), input: mark };
+        this.#outputs.publish(this.#rowId, this, {
+          ...chunks,
+          chunkAt: (index) => (index === mark.chunk ? marked : chunks.chunkAt(index)),
+        });
+      } else {
+        this.#outputs.publish(this.#rowId, this, chunks);
+      }
     }
     if (read.isComplete) {
-      this.#parsedRevision = text.revision;
+      this.#parsedRevision = this.#live?.revision ?? text.revision;
     }
     return read.isComplete;
   }
@@ -160,6 +186,8 @@ export class AnsiOutputPreparation implements RowParse {
     this.#outputs.withdraw(this.#rowId, this);
     this.#lineChunks = undefined;
     this.#text = undefined;
+    this.#live = undefined;
+    this.#input = undefined;
     this.#parsedRevision = undefined;
     this.#publishedGeneration = undefined;
     this.#isReady = true;

@@ -101,7 +101,7 @@ impl CodexFrameDelivery {
 
     /// Moves the command the agent checked to the background at its first check: Codex's
     /// `terminalInteraction`, which hands the command's output back to the agent, whether or not it
-    /// also writes input. A later check, or one of a command no row holds, changes nothing.
+    /// also writes input. Later writes can still identify an echo in the same command.
     pub(super) fn deliver_command_check(
         &self,
         record: &mut CodexSessionRecord,
@@ -118,6 +118,20 @@ impl CodexFrameDelivery {
             .get_mut(item_id)
             .filter(|command| command.thread_id == thread_id && command.matches_process(members))
             .and_then(|command| {
+                // The write is reported after Codex collected output. Only a confirmed
+                // terminal on the original service can identify an echo, even in a later turn.
+                if let Some(input) = read_non_empty_string(members, "stdin")
+                    && read_non_empty_string(members, "processId").is_some()
+                    && command.terminal_process_id.is_some()
+                    && command
+                        .service
+                        .ptr_eq(&std::sync::Arc::downgrade(&record.service))
+                    && let Some(terminal) =
+                        command.start.as_ref().filter(|start| start.accepts_input)
+                    && let Some(publisher) = self.dependencies.command_output.port()
+                {
+                    publisher.observe_agent_input(&RunningCommandStart::from(terminal), input);
+                }
                 // The opening before approval can lack the terminal id.
                 if command.terminal_process_id.is_none() {
                     command.terminal_process_id =

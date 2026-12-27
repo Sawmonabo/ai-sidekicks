@@ -89,7 +89,7 @@ impl RunningCommandSets {
         party: PartyId,
         exit_code: Option<ExitCode>,
     ) {
-        self.update_wrapper(session_id, party, |facts| {
+        self.update_wrapper(session_id, party, |facts, _| {
             facts.exit = Some(WrapperExit { code: exit_code });
             facts.prompt.take().is_some()
         });
@@ -97,8 +97,13 @@ impl RunningCommandSets {
 
     /// What the wrapper `party`'s command's input wait now reads.
     pub(crate) fn waiting_read(&self, session_id: SessionId, party: PartyId, state: WaitingState) {
-        self.update_wrapper(session_id, party, |facts| {
+        self.update_wrapper(session_id, party, |facts, end| {
             let changed = facts.waiting != Some(state);
+            if state.is_echo_off || facts.prompt.is_some() {
+                facts.echo_start = None;
+            } else if changed && state.is_waiting {
+                facts.echo_start = end;
+            }
             facts.waiting = Some(state);
             changed
         });
@@ -116,11 +121,12 @@ impl RunningCommandSets {
         is_masked: bool,
         answer: PromptAnswer,
     ) {
-        self.update_wrapper(session_id, party, |facts| {
+        self.update_wrapper(session_id, party, |facts, _| {
             // `answer` drops unused here, answering empty, so a retry after the end raises nothing.
             if facts.is_input_ended {
                 return false;
             }
+            facts.echo_start = None;
             facts.prompt = Some(OpenPrompt {
                 askpass,
                 text,
@@ -134,7 +140,7 @@ impl RunningCommandSets {
     /// Closes the prompt the askpass `askpass` opened on the wrapper `party`'s command, unanswered,
     /// once that askpass ended.
     pub(crate) fn prompt_ended(&self, session_id: SessionId, party: PartyId, askpass: PartyId) {
-        self.update_wrapper(session_id, party, |facts| {
+        self.update_wrapper(session_id, party, |facts, _| {
             let is_its_prompt = facts
                 .prompt
                 .as_ref()
@@ -245,7 +251,7 @@ impl RunningCommandSets {
         &self,
         session_id: SessionId,
         party: PartyId,
-        change: impl FnOnce(&mut WrapperFacts) -> bool,
+        change: impl FnOnce(&mut WrapperFacts, Option<u64>) -> bool,
     ) {
         let mut sessions = self.lock();
         let Some(commands) = sessions.get_mut(&session_id) else {
@@ -256,13 +262,13 @@ impl RunningCommandSets {
             .iter_mut()
             .find(|row| row.wrapper == RowWrapper::Paired(party))
         {
-            if change(&mut row.facts) {
+            if change(&mut row.facts, Some(row.output.end())) {
                 commands.publish_commands();
             }
         } else if let Some(unpaired) = commands.unpaired_mut(party) {
             // An unidentifiable wrapper can never pair. Drop the prompt to answer empty.
             if !matches!(unpaired.command, WrapperCommand::ToolCall(None)) {
-                change(&mut unpaired.facts);
+                change(&mut unpaired.facts, None);
             }
         }
     }

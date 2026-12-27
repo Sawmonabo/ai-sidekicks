@@ -54,6 +54,8 @@ export interface MeasuredItemWindowOptions<Item> {
 
 /** A measured window as one render draws it. */
 export interface MeasuredItemWindowView {
+  /** The conversation selection still crosses this window. */
+  readonly hasSelection: boolean;
   /** The key the feed holds the window's items under, which its spacers carry for a copy. */
   readonly sourceKey: string;
   /** The drawn items and the spacers between them, in document order. */
@@ -180,6 +182,7 @@ export function useMeasuredItemWindow<Item>(
   });
 
   return {
+    hasSelection: pins !== undefined,
     sourceKey,
     rows,
     attachItem: isLaidOut ? virtualizer.measureElement : undefined,

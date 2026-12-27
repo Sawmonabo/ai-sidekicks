@@ -197,6 +197,9 @@ pub trait RunningCommandPublisher: Send + Sync {
     /// Publishes a piece of the original command's output.
     fn publish_output(&self, start: &RunningCommandStart, data: String);
 
+    /// Identify a terminal echo in the original command's output without recording input.
+    fn observe_agent_input(&self, start: &RunningCommandStart, input: &str);
+
     /// Adds the command `start` names; a command the set already holds is left as it is.
     fn command_started(&self, start: CommandStart);
 

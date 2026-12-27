@@ -324,7 +324,7 @@ function RunningOutput({
   readonly row: ToolRowProps;
 }): React.JSX.Element {
   const { tail } = command;
-  const { outputId } = command.command;
+  const { outputId, inputEcho } = command.command;
   const { text, endOffset, fullOutputAvailable, reading } = useSyncExternalStore(
     tail.subscribe,
     tail.snapshot,
@@ -340,8 +340,12 @@ function RunningOutput({
   useLayoutEffect(() => () => preparation?.release(), [preparation]);
   useLayoutEffect(() => {
     // Restoring a long opened output must share the parse queue with settled calls.
-    preparation?.read(text, text.byteLength > COMMAND_OUTPUT_TAIL_BYTES ? "band" : "view");
-  }, [preparation, text, revision]);
+    preparation?.read(text, text.byteLength > COMMAND_OUTPUT_TAIL_BYTES ? "band" : "view", {
+      endOffset,
+      revision,
+      inputEcho,
+    });
+  }, [preparation, text, revision, endOffset, inputEcho]);
   const opened = row.outputOpening?.isOpened;
   const complete = text.byteLength === endOffset;
   const available = fullOutputAvailable && fullReads !== undefined;
@@ -375,6 +379,7 @@ function RunningOutput({
         className="meridian-transcript-tool__tail"
         rowKey={row.row.id}
         outputId={outputId}
+        holdSelection={tail.holdSelection}
         liveByteLength={endOffset}
       />
       {complete || available ? (

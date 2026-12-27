@@ -8,8 +8,18 @@
 import { type PublishedText } from "#renderer/lib/text/published.js";
 import { AnsiSpanParser, type AnsiSpan } from "../spans.js";
 
+/** A word in an already printed span. Only its coordinates accompany the output. */
+export interface InputMark {
+  readonly chunk: number;
+  readonly span: number;
+  readonly start: number;
+  readonly end: number;
+}
+
 /** One chunk of an output's lines, as its window draws it. */
 export interface AnsiLineChunk {
+  /** The latest confirmed terminal echo, when this chunk carries it. */
+  readonly input?: InputMark;
   /** The chunk's spans in order; its text ends at a line feed, but for the output's last. */
   readonly spans: readonly AnsiSpan[];
   /** Each of the chunk's lines' length in UTF-16 code units, its line feed left out, in order. */

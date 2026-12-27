@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::command::{
-    AgentCommandSubscribeFrame, COMMAND_OUTPUT_TAIL_BYTES, CommandId, CommandOutputId,
+    AgentCommandSubscribeFrame, COMMAND_OUTPUT_TAIL_BYTES, CommandId, CommandInputEcho,
+    CommandOutputId,
 };
 use sidekicks_contracts::jsonrpc::page::PAGE_MAX_BYTES;
 use sidekicks_contracts::session::id::SessionId;
@@ -23,7 +24,7 @@ use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
-use super::{RunningCommandSets, SessionCommands};
+use super::{CommandRow, RowWrapper, RunningCommandSets, SessionCommands};
 
 // A session shares this much beyond its live tails. No history survives a command.
 const SESSION_PREFIX_BYTES: usize = 16 * 1024 * 1024;
@@ -34,6 +35,7 @@ const SESSION_PREFIX_BYTES: usize = 16 * 1024 * 1024;
 pub(super) struct OutputRing {
     text: String,
     start: u64,
+    pub(super) input_echo: Option<CommandInputEcho>,
 }
 
 /// One subscriber's running-commands feed; dropping it ends the subscription.
@@ -154,6 +156,54 @@ impl SessionCommands {
     }
 }
 
+impl CommandRow {
+    // A provider check without a write is not input. A confirmed write consumes one
+    // unmasked wait, even when the terminal did not echo the line verbatim.
+    pub(super) fn mark_input_echo(&mut self, input: &str) -> bool {
+        let Some(start) = self.facts.echo_start.take() else {
+            return false;
+        };
+        if !matches!(self.wrapper, RowWrapper::Paired(_))
+            || self.facts.prompt.is_some()
+            || self.facts.waiting.is_none_or(|wait| wait.is_echo_off)
+            || !self.start.accepts_input
+            || self.output.end().saturating_sub(start) > COMMAND_OUTPUT_TAIL_BYTES as u64
+        {
+            return false;
+        }
+        let Some(line) = input.strip_suffix('\n') else {
+            return false;
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty()
+            || line.len() > COMMAND_OUTPUT_TAIL_BYTES
+            || line.chars().any(char::is_control)
+        {
+            return false;
+        }
+        // Never search for matching text elsewhere in the output. Only the first
+        // complete line printed at the observed wait can confirm the input.
+        let output = self.output.read_from(start);
+        if self.output.end() - output.len() as u64 != start
+            || !output
+                .strip_prefix(line)
+                .is_some_and(|rest| rest.starts_with('\n') || rest.starts_with("\r\n"))
+        {
+            return false;
+        }
+        let Some((start_offset, end_offset)) =
+            SafeInt::new(start).zip(SafeInt::new(start + line.len() as u64))
+        else {
+            return false;
+        };
+        self.output.input_echo = Some(CommandInputEcho {
+            start_offset,
+            end_offset,
+        });
+        true
+    }
+}
+
 impl OutputRing {
     fn push(&mut self, data: &str, available: usize) {
         let limit = if self.start == 0 {
@@ -182,7 +232,7 @@ impl OutputRing {
         self.text = text;
     }
 
-    fn end(&self) -> u64 {
+    pub(super) fn end(&self) -> u64 {
         self.start + self.text.len() as u64
     }
 

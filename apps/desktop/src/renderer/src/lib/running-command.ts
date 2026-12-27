@@ -30,12 +30,25 @@ export class CommandTail {
     reading: "rest",
   };
   #keeping = false;
+  #selections = 0;
   #loading: AbortController | undefined;
   readonly #changes = new Emitter<void>("command output");
 
   public readonly subscribe = (listener: () => void): Unsubscribe =>
     this.#changes.subscribe(listener);
   public readonly snapshot = (): CommandOutput => this.#value;
+
+  /** Keep earlier lines mounted while any pane selects them and the command still holds its prefix. */
+  public readonly holdSelection = (): Unsubscribe => {
+    this.#selections++;
+    return () => {
+      this.#selections--;
+      if (this.#selections === 0 && this.#trim()) {
+        this.#value = { ...this.#value, text: this.#text };
+        this.#changes.emit();
+      }
+    };
+  };
 
   /** Preserve the append-only handle between cuts. A gap starts a new tail. */
   public append(data: string, endOffset: number, fullOutputAvailable: boolean): void {
@@ -49,14 +62,7 @@ export class CommandTail {
       this.#cancelRead();
     }
     this.#text.append(data);
-    // Compact once per tail, never re-encode a whole tail for each printed byte.
-    if (!this.#keeping && !this.#loading && this.#text.byteLength > 2 * COMMAND_OUTPUT_TAIL_BYTES) {
-      const bytes = encoder.encode(this.#text.slice(this.#text.length - COMMAND_OUTPUT_TAIL_BYTES));
-      let start = Math.max(0, bytes.length - COMMAND_OUTPUT_TAIL_BYTES);
-      while ((bytes[start]! & 0xc0) === 0x80) start++;
-      this.#text = new PackedText();
-      this.#text.append(decodeTextPiece(bytes.subarray(start)));
-    }
+    if (!fullOutputAvailable || this.#selections === 0) this.#trim();
     this.#value = { ...this.#value, text: this.#text, endOffset, fullOutputAvailable };
     this.#changes.emit();
   }
@@ -97,6 +103,18 @@ export class CommandTail {
   /** Stop the outstanding read when its command leaves the running set. */
   public dispose(): void {
     this.#cancelRead();
+  }
+
+  // Compact once per tail, never re-encode a whole tail for each printed byte.
+  #trim(): boolean {
+    if (this.#keeping || this.#loading || this.#text.byteLength <= 2 * COMMAND_OUTPUT_TAIL_BYTES)
+      return false;
+    const bytes = encoder.encode(this.#text.slice(this.#text.length - COMMAND_OUTPUT_TAIL_BYTES));
+    let start = Math.max(0, bytes.length - COMMAND_OUTPUT_TAIL_BYTES);
+    while ((bytes[start]! & 0xc0) === 0x80) start++;
+    this.#text = new PackedText();
+    this.#text.append(decodeTextPiece(bytes.subarray(start)));
+    return true;
   }
 
   #cancelRead(): void {

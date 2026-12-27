@@ -175,6 +175,8 @@ struct WrapperFacts {
     // Set once the wrapper reported its command exited.
     exit: Option<WrapperExit>,
     waiting: Option<WaitingState>,
+    // Where a confirmed, unmasked terminal wait began, consumed by one write.
+    echo_start: Option<u64>,
     prompt: Option<OpenPrompt>,
     // Set once the person ended the command's input, after which its prompts answer empty at once.
     is_input_ended: bool,
@@ -341,6 +343,7 @@ impl RunningCommandSets {
             if matches!(row.state, RowState::Stopping { .. }) {
                 return Err(takes_no_input(command_id).into());
             }
+            row.facts.echo_start = None;
             if let Some(prompt) = row.facts.prompt.take() {
                 row.facts.is_input_ended = input.is_end_of_input;
                 prompt.answer.answer(input.text.unwrap_or_default());
@@ -644,6 +647,17 @@ impl RunningCommandPublisher for RunningCommandSets {
             && commands.rows[index].matches_start(start)
         {
             commands.publish_output(index, &data);
+        }
+    }
+
+    fn observe_agent_input(&self, start: &RunningCommandStart, input: &str) {
+        let mut sessions = self.lock();
+        if let Some(commands) = sessions.get_mut(&start.session_id)
+            && let Some(row) = commands.row_mut(&start.command_id)
+            && row.matches_start(start)
+            && row.mark_input_echo(input)
+        {
+            commands.publish_commands();
         }
     }
 

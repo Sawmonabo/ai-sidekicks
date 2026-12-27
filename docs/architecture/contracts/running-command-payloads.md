@@ -37,6 +37,8 @@ interface RunningCommand {
   commandId: string;
   // UUID of this live output. A reused command id gets a fresh output id.
   outputId: string;
+  // Latest confirmed agent input in this live output. UTF-8 byte range excludes the line ending.
+  inputEcho?: { startOffset: number; endOffset: number };
   runId: RunId;
   // The call that started it, when the provider reports the association.
   toolCallId?: ToolCallId;
@@ -141,6 +143,8 @@ interface AgentCommandWriteRequest {
   endOfInput?: boolean;
 }
 ```
+
+**Typed input.** Codex can report an agent write after the command has printed more. The row marks a single line only when the terminal was waiting with echo on and the exact input appeared at that point. Checks without input, masked prompts, a person's input and uncertain echoes get no mark. The feed carries only offsets into existing output. The mark adds nothing to the printed text or a copy.
 
 **Opening a live output.** A slow subscriber receives at most the latest 64 KiB of a command. For a missing prefix, `Show full output` and `Copy output` use [transcript.body.read](./transcript-payloads.md) with the current command's `outputId` and the last frame's `endOffset`. The same source identifies every part. Beyond those tails the daemon keeps up to 16 MiB of earlier output per session. A command that exceeds the remaining space loses its prefix, reports `fullOutputAvailable: false` and keeps streaming its tail. The row explains when earlier output is unavailable. Only complete output can be copied. The live body expires when the command leaves the set.
 

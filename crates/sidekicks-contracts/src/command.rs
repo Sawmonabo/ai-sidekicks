@@ -61,6 +61,17 @@ pub struct CommandPrompt {
     pub text: NonEmptyText,
 }
 
+/// The terminal's latest confirmed echo of a line an agent wrote. Only existing output
+/// bytes are marked. The input itself never travels on the command feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommandInputEcho {
+    /// The first UTF-8 byte of echoed text.
+    pub start_offset: SafeInt<0>,
+    /// The exclusive UTF-8 byte end, before the line ending.
+    pub end_offset: SafeInt<0>,
+}
+
 /// One running command in a session, as every device draws its row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -74,6 +85,14 @@ pub struct RunningCommand {
     pub command_id: CommandId,
     /// The live output occurrence, valid until the command leaves the set.
     pub output_id: CommandOutputId,
+    /// Where the agent's last confirmed input appears in this output.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "CommandInputEcho")]
+    pub input_echo: Option<CommandInputEcho>,
     /// The run that started it.
     pub run_id: RunId,
     /// The tool call that started the command, when the provider reports the association.
@@ -440,6 +459,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<CommandId>(),
         Definition::read::<CommandPartyId>(),
         Definition::read::<CommandOutputId>(),
+        Definition::read::<CommandInputEcho>(),
         Definition::read::<CommandPrompt>(),
         Definition::read::<RunningCommand>(),
         Definition::read::<AgentCommandSubscribeRequest>(),

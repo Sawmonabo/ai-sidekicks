@@ -15,6 +15,16 @@
   overflow-wrap: anywhere;
 }
 
+/* The marker is not a character in the command's output or in a copy. */
+.meridian-ansi__typed::before {
+  content: "› ";
+  user-select: none;
+}
+
+.meridian-ansi__typed {
+  text-decoration: underline dotted;
+}
+
 .meridian-ansi__fg--black {
   color: var(--meridian-ansi-black);
 }
