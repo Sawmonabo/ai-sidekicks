@@ -323,14 +323,16 @@ async fn a_replaced_kept_artifact_is_answered_once_its_write_commits(#[case] wri
         .rows
         .execute(
             "INSERT INTO workflow_node_state
-               (definition_id, node_id, key, value_json, artifact_id, kept_by_run_id, updated_at)
-             VALUES (?1, '', 'report', ?2, ?3, ?4, ?5)",
+               (definition_id, node_id, key, value_json, artifact_id, kept_by_run_id,
+                kept_revision_id, updated_at)
+             VALUES (?1, '', 'report', ?2, ?3, ?4, ?5, ?6)",
             params![
                 DEFINITION_ID,
                 serde_json::to_string(&artifact_payload(replaced))
                     .expect("a payload ref writes as JSON"),
                 replaced.to_string(),
                 RUN_ID,
+                mint_uuid_v7().to_string(),
                 RUN_STARTED_AT,
             ],
         )

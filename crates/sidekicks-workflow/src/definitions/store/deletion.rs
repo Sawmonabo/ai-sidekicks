@@ -133,13 +133,15 @@ mod tests {
         };
         rows.execute(
             "INSERT INTO workflow_node_state
-               (definition_id, node_id, key, value_json, artifact_id, kept_by_run_id, updated_at)
-             VALUES (?1, '', 'report', ?2, ?3, ?4, '2026-10-02T00:00:00.000Z')",
+               (definition_id, node_id, key, value_json, artifact_id, kept_by_run_id,
+                kept_revision_id, updated_at)
+             VALUES (?1, '', 'report', ?2, ?3, ?4, ?5, '2026-10-02T00:00:00.000Z')",
             params![
                 DEFINITION_ID,
                 serde_json::to_string(&reference).expect("a payload ref writes as JSON"),
                 artifact_id.to_string(),
                 RUN_ID,
+                mint_uuid_v7().to_string(),
             ],
         )
         .expect("the test keeps a value");

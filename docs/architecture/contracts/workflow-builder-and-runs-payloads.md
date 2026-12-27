@@ -873,12 +873,12 @@ interface WorkflowSecretDeleteRequest {
   secretId: WorkflowSecretId;
 }
 
-// WorkflowKeptValueList — workflow.keptValue.list. The inspector shows each value beside the run
-// that kept it. Both methods use the workflow id alone.
-interface WorkflowKeptValueRequest {
+// workflow.keptValue.list returns a fresh revision for each write, across workflow versions.
+interface WorkflowKeptValueListRequest {
   definitionId: WorkflowDefinitionId;
 }
 interface WorkflowKeptValue {
+  revisionId: WorkflowKeptValueRevisionId;
   name: string;
   value: unknown;
   keptByRunId: WorkflowRunId;
@@ -887,11 +887,12 @@ interface WorkflowKeptValue {
 interface WorkflowKeptValueListResponse {
   values: WorkflowKeptValue[];
 }
-
-// WorkflowKeptValueClear — workflow.keptValue.clear. Clears the values `Keep for later runs` kept
-// for one workflow. Kept values belong to the workflow, not to a version: saving, restoring or
-// duplicating a version leaves them, a duplicate starts with none, and deleting the workflow
-// deletes them.
+// workflow.keptValue.clear checks revisions in name order before retiring artifacts.
+// workflow.keptValue.changed requires a fresh review. Duplicates start empty.
+interface WorkflowKeptValueClearRequest {
+  definitionId: WorkflowDefinitionId;
+  expectedRevisionIds: WorkflowKeptValueRevisionId[];
+}
 interface WorkflowKeptValueClearResponse {
   definitionId: WorkflowDefinitionId;
   clearedCount: number;

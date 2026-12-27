@@ -541,7 +541,9 @@ mod tests {
     use super::{ExpressionBindings, ExpressionError, StepBindings, test_expression_bindings};
     use crate::expressions::lineage::{StepKey, StepOutput, StepOutputs};
     use crate::test_rows::test_node_id;
-    use sidekicks_contracts::workflow::kept_values::WorkflowKeptValue;
+    use sidekicks_contracts::workflow::kept_values::{
+        WorkflowKeptValue, WorkflowKeptValueRevisionId,
+    };
 
     const RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e62";
     fn step_key(id: &str) -> StepKey {
@@ -620,12 +622,20 @@ mod tests {
             ),
             kept_values: vec![
                 WorkflowKeptValue {
+                    revision_id: WorkflowKeptValueRevisionId::new(
+                        "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e70",
+                    )
+                    .expect("a revision id"),
                     name: "kept".to_owned(),
                     value: sidekicks_contracts::wire::AnyValue(json!("kept earlier")),
                     kept_by_run_id: run_id,
                     kept_at: WireInstant::from_timestamp(instant).expect("an instant"),
                 },
                 WorkflowKeptValue {
+                    revision_id: WorkflowKeptValueRevisionId::new(
+                        "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e71",
+                    )
+                    .expect("a revision id"),
                     name: "both".to_owned(),
                     value: sidekicks_contracts::wire::AnyValue(json!("kept earlier")),
                     kept_by_run_id: run_id,

@@ -4,6 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::internal::branded::branded_uuid_id;
 use crate::method::methods;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::AnyValue;
@@ -12,11 +13,16 @@ use crate::wire::integer::SafeInt;
 use crate::workflow::definition::document::WorkflowDefinitionId;
 use crate::workflow::run::id::WorkflowRunId;
 
-/// The workflow whose kept values to list or clear.
+branded_uuid_id! {
+    /// One write of one kept value. Replacing a value always assigns a fresh revision.
+    WorkflowKeptValueRevisionId
+}
+
+/// The workflow whose kept values to list.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct WorkflowKeptValueRequest {
+pub struct WorkflowKeptValueListRequest {
     /// The workflow.
     pub definition_id: WorkflowDefinitionId,
 }
@@ -26,6 +32,8 @@ pub struct WorkflowKeptValueRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct WorkflowKeptValue {
+    /// Identifies the exact value and provenance presented for review.
+    pub revision_id: WorkflowKeptValueRevisionId,
     /// The name later runs read it by.
     pub name: String,
     /// The value.
@@ -47,6 +55,17 @@ pub struct WorkflowKeptValueListResponse {
     pub values: Vec<WorkflowKeptValue>,
 }
 
+/// Clears only the exact set presented by the list the person confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WorkflowKeptValueClearRequest {
+    /// The workflow.
+    pub definition_id: WorkflowDefinitionId,
+    /// Every reviewed revision in the list's name order.
+    pub expected_revision_ids: Vec<WorkflowKeptValueRevisionId>,
+}
+
 /// The `workflow.keptValue.clear` result: how many kept values went.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -64,16 +83,16 @@ methods! {
         /// Lists the current values with the runs that kept them.
         WorkflowKeptValueList = query "workflow.keptValue.list" {
             mutating: false,
-            params: WorkflowKeptValueRequest,
+            params: WorkflowKeptValueListRequest,
             result: WorkflowKeptValueListResponse,
             refusals: [WorkflowDefinitionNotFound],
         },
         /// Clears the values one workflow's runs kept for later runs.
         WorkflowKeptValueClear = mutation "workflow.keptValue.clear" {
             mutating: true,
-            params: WorkflowKeptValueRequest,
+            params: WorkflowKeptValueClearRequest,
             result: WorkflowKeptValueClearResponse,
-            refusals: [WorkflowDefinitionNotFound],
+            refusals: [WorkflowDefinitionNotFound, WorkflowKeptValueChanged],
         },
     ];
 }
@@ -84,9 +103,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     doc: "A workflow's kept values: what `Keep for later runs` holds for the workflow's later \
           runs, and clearing them, with its method table.",
     definitions: &[
-        Definition::read::<WorkflowKeptValueRequest>(),
+        Definition::read::<WorkflowKeptValueRevisionId>(),
+        Definition::read::<WorkflowKeptValueListRequest>(),
         Definition::read::<WorkflowKeptValue>(),
         Definition::read::<WorkflowKeptValueListResponse>(),
+        Definition::read::<WorkflowKeptValueClearRequest>(),
         Definition::read::<WorkflowKeptValueClearResponse>(),
     ],
     constants: &[],

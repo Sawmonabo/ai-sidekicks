@@ -1,6 +1,8 @@
 import { Popover } from "@base-ui/react/popover";
-import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
-import type { WorkflowKeptValueListResponse } from "@ai-sidekicks/contracts/workflow/kept-values";
+import type {
+  WorkflowKeptValueClearRequest,
+  WorkflowKeptValueListResponse,
+} from "@ai-sidekicks/contracts/workflow/kept-values";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -41,7 +43,8 @@ export function KeptValues({
     { shouldRetryFailedReads: true },
   );
   const clear = useWorkflowCall(
-    () => callDaemon(bridge, "workflow.keptValue.clear", { definitionId }),
+    (request: WorkflowKeptValueClearRequest) =>
+      callDaemon(bridge, "workflow.keptValue.clear", request),
     () => {
       confirm(undefined);
       list.retry();
@@ -68,7 +71,13 @@ export function KeptValues({
   const current = state.kind === "loaded" ? state.value.values : undefined;
   const values = confirming ?? current;
   if (values === undefined) return notice;
-  const changed = current !== undefined && !deepEqual(current, values);
+  const stale =
+    clear.state.kind === "refused" && clear.state.refusal.code === "workflow.keptValue.changed";
+  const changed =
+    stale ||
+    (current !== undefined &&
+      (current.length !== values.length ||
+        current.some((row, index) => row.revisionId !== values[index]?.revisionId)));
   return (
     <fieldset>
       <legend>Kept values</legend>
@@ -99,7 +108,10 @@ export function KeptValues({
             open={confirming !== undefined}
             onOpenChange={(open) => {
               if (clear.state.kind === "sending") return;
-              if (!open) clear.reset();
+              if (!open) {
+                clear.reset();
+                if (stale) list.retry();
+              }
               confirm(open ? current : undefined);
             }}
           >
@@ -109,10 +121,10 @@ export function KeptValues({
               <AnnouncedLine
                 element="p"
                 politeness="assertive"
-                words="Kept values changed · Cancel to review them"
+                words="Kept values changed · Review them before clearing"
               />
             )}
-            {clear.state.kind === "refused" && (
+            {clear.state.kind === "refused" && !stale && (
               <small className="meridian-workflow-field-failure">
                 <AnnouncedLine
                   element="span"
@@ -123,11 +135,17 @@ export function KeptValues({
               </small>
             )}
             <div className="meridian-workflow-line">
-              <Popover.Close disabled={clear.state.kind === "sending"}>Cancel</Popover.Close>
+              <Popover.Close disabled={clear.state.kind === "sending"}>
+                {changed ? "Review values" : "Cancel"}
+              </Popover.Close>
               <ActionButton
                 disabled={clear.state.kind === "sending" || current === undefined || changed}
                 onClick={() => {
-                  clear.take(undefined);
+                  if (confirming === undefined) return;
+                  clear.take({
+                    definitionId,
+                    expectedRevisionIds: confirming.map((row) => row.revisionId),
+                  });
                 }}
               >
                 Clear kept values

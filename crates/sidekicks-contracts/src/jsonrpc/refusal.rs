@@ -779,6 +779,8 @@ refusal_codes! {
     WorkflowHumanFormRevisionStale = "workflow.humanForm.revisionStale" (Aborted, 409);
     /// The step or run is ineligible for a retry, a results post or a fix session.
     WorkflowInvalidTransition = "workflow.invalidTransition" (FailedPrecondition, 409);
+    /// The kept values changed after the person reviewed them.
+    WorkflowKeptValueChanged = "workflow.keptValue.changed" (Aborted, 409);
     /// A node run whose target is missing from the version's main flow.
     WorkflowNodeNotFound = "workflow.node.notFound" (NotFound, 404);
     /// An edge names a main or tool handle its node kind does not declare, blocking the run.
@@ -792,13 +794,11 @@ refusal_codes! {
     WorkflowRunNodeKindUnavailable = "workflow.run.nodeKindUnavailable" (FailedPrecondition, 409);
     /// The run is ending or has ended. Repeating a successful cancel returns its first result.
     WorkflowRunNotCancelable = "workflow.run.notCancelable" (FailedPrecondition, 409);
-    /// Cancel a new, running, waiting or parked run before deleting it or its chain's first run.
-    /// A failed or stopped step can keep the run parked.
+    /// Cancel any unfinished run, including a parked one, before deleting it or its chain root.
     WorkflowRunNotDeletable = "workflow.run.notDeletable" (FailedPrecondition, 409);
     /// A workflow run that does not exist.
     WorkflowRunNotFound = "workflow.run.notFound" (NotFound, 404);
-    /// A `workflow.run.start`, or a node run, from a project session that names a project: that
-    /// session's run works in the session's own repository, so nothing runs.
+    /// A workflow or node run named a project in a session already bound to its repository.
     WorkflowRunProjectOnProjectSession = "workflow.run.projectOnProjectSession"
         (InvalidArgument, 422);
     /// A workflow or node run needs a provider sandbox but names no provider.

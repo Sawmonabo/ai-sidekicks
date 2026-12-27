@@ -657,9 +657,11 @@ CREATE TABLE workflow_node_state (
   -- The payload artifact a kept value above the inline cap is kept in, whose reference
   -- value_json then holds; NULL for a value kept inline and for trigger cursor state.
   artifact_id       TEXT,
+  kept_revision_id  TEXT,                        -- fresh for each write of a kept value
   kept_by_run_id    TEXT,                          -- NULL for trigger cursor state
   updated_at        TEXT NOT NULL,
   PRIMARY KEY (definition_id, node_id, key),
+  CHECK((kept_revision_id IS NULL) = (kept_by_run_id IS NULL)),
   CHECK(kept_by_run_id IS NULL OR node_id = ''),
   CHECK(artifact_id IS NULL OR kept_by_run_id IS NOT NULL)
 ) STRICT;

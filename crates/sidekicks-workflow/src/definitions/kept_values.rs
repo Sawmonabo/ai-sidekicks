@@ -11,14 +11,18 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, named_params};
 use serde_json::Value;
 use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::kept_values::{
-    WorkflowKeptValue, WorkflowKeptValueClearResponse,
+    WorkflowKeptValue, WorkflowKeptValueClearRequest, WorkflowKeptValueClearResponse,
+    WorkflowKeptValueRevisionId,
 };
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -40,15 +44,17 @@ use crate::not_found::WorkflowNotFound;
 pub const WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY: usize = 1;
 
 const SELECT_KEPT_VALUES_SQL: &str = "SELECT key, value_json, artifact_id, kept_by_run_id,
-    updated_at
+    updated_at, kept_revision_id
   FROM workflow_node_state WHERE definition_id = @definition_id AND node_id = '' ORDER BY key";
 
 // A kept value replaces the one its name held, whichever run kept that. A deleted workflow keeps
 // nothing and refuses nothing, so a late step of its run still commits its turn; the WHERE also
 // keeps SQLite from reading the conflict clause as a join's.
 const UPSERT_KEPT_VALUE_SQL: &str = "INSERT INTO workflow_node_state
-    (definition_id, node_id, key, value_json, artifact_id, kept_by_run_id, updated_at)
-  SELECT @definition_id, '', @key, @value_json, @artifact_id, @kept_by_run_id, @updated_at
+    (definition_id, node_id, key, value_json, artifact_id, kept_by_run_id, updated_at,
+     kept_revision_id)
+  SELECT @definition_id, '', @key, @value_json, @artifact_id, @kept_by_run_id, @updated_at,
+         @revision_id
   WHERE EXISTS (
     SELECT 1 FROM workflow_definitions WHERE id = @definition_id AND deleted_at IS NULL
   )
@@ -56,7 +62,15 @@ const UPSERT_KEPT_VALUE_SQL: &str = "INSERT INTO workflow_node_state
     value_json = excluded.value_json,
     artifact_id = excluded.artifact_id,
     kept_by_run_id = excluded.kept_by_run_id,
+    kept_revision_id = excluded.kept_revision_id,
     updated_at = excluded.updated_at";
+
+// Both sides are compact JSON arrays of lowercase UUIDs in the same name order. A replacement
+// by the same run at the same instant still changes the revision of that name.
+const REVIEWED_SET_SQL: &str = "SELECT 1 WHERE @expected = (
+  SELECT json_group_array(kept_revision_id ORDER BY key)
+    FROM workflow_node_state WHERE definition_id = @definition_id AND node_id = ''
+)";
 
 const DELETE_KEPT_VALUES_SQL: &str =
     "DELETE FROM workflow_node_state WHERE definition_id = @definition_id AND node_id = ''";
@@ -74,6 +88,9 @@ pub(crate) enum WorkflowKeptValueError {
     /// (`workflow.definition.notFound`).
     #[error(transparent)]
     NotFound(#[from] WorkflowNotFound),
+    /// The reviewed set no longer matches the values a clear would remove.
+    #[error("Kept values changed. Review them before clearing.")]
+    Changed,
     /// The writer did not keep the write.
     #[error("the kept values' write was not kept")]
     Write(#[from] WriteError),
@@ -238,6 +255,10 @@ pub(crate) fn kept_value_statements<'value>(
                     text_binding("@definition_id", definition_text.as_str()),
                     text_binding("@key", name),
                     (
+                        Cow::Borrowed("@revision_id"),
+                        SqlValue::Text(mint_uuid_v7().to_string()),
+                    ),
+                    (
                         Cow::Borrowed("@value_json"),
                         SqlValue::Text(value.to_string()),
                     ),
@@ -325,14 +346,23 @@ impl WorkflowKeptValueStore {
         Ok(kept_values)
     }
 
-    /// Clears every kept value and queues its artifacts in one write. Fails on a missing
-    /// definition or a failed write. Restart resumes unfinished artifact cleanup.
+    /// Checks the confirmed revisions before retiring any artifacts or deleting any values.
+    /// The writer rolls back the entire clear if either guard fails.
     pub(crate) async fn clear(
         &self,
-        definition_id: WorkflowDefinitionId,
+        request: &WorkflowKeptValueClearRequest,
         cleanup: &CleanupRequests,
     ) -> Result<WorkflowKeptValueClearResponse, WorkflowKeptValueError> {
-        let mut statements = vec![created_definition_statement(definition_id)];
+        let definition_id = request.definition_id;
+        let reviewed = WriteStatement {
+            sql: Cow::Borrowed(REVIEWED_SET_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@definition_id", definition_id.text().as_str()),
+                json_list_binding("@expected", &request.expected_revision_ids),
+            ]),
+            expected_row_count: Some(1),
+        };
+        let mut statements = vec![created_definition_statement(definition_id), reviewed];
         statements.extend(clear_kept_values_statements(definition_id));
         let results = match self
             .writer
@@ -340,17 +370,22 @@ impl WorkflowKeptValueStore {
             .await
         {
             Ok(results) => results,
-            Err(WriteError::Refused { .. }) => {
+            Err(WriteError::Refused {
+                statement_index: 0, ..
+            }) => {
                 return Err(WorkflowNotFound::Definition { definition_id }.into());
+            }
+            Err(WriteError::Refused {
+                statement_index: 1, ..
+            }) => {
+                return Err(WorkflowKeptValueError::Changed);
             }
             Err(error) => return Err(error.into()),
         };
+        let deleted = results.last().expect("the clear ends with the deletion");
         Ok(WorkflowKeptValueClearResponse {
             definition_id,
-            cleared_count: SafeInt::new(
-                u64::try_from(results[2].row_count).expect("a row count fits in 64 bits"),
-            )
-            .expect("a row count is a safe integer"),
+            cleared_count: SafeInt::from_usize(deleted.row_count),
         })
     }
 }
@@ -367,6 +402,7 @@ fn read_kept_values(
             let artifact_id = optional_text_column(row, 2, |text| ArtifactId::new(&text))?;
             Ok((
                 WorkflowKeptValue {
+                    revision_id: text_column(row, 5, |id| WorkflowKeptValueRevisionId::new(&id))?,
                     name: row.get(0)?,
                     value: text_column(row, 1, |text| serde_json::from_str(&text))?,
                     kept_by_run_id: text_column(row, 3, |text| WorkflowRunId::new(&text))?,
@@ -378,12 +414,16 @@ fn read_kept_values(
     )?;
     rows.collect()
 }
+
 impl From<WorkflowKeptValueError> for HandlerError {
-    /// A workflow not in the library answers its not-found refusal; any other failure is a fault in
-    /// the daemon.
+    /// Missing workflows and stale confirmations are refusals. Storage failures are faults.
     fn from(error: WorkflowKeptValueError) -> Self {
         match error {
             WorkflowKeptValueError::NotFound(not_found) => Self::Refused(not_found.into()),
+            WorkflowKeptValueError::Changed => Self::Refused(DomainError::new(
+                error.to_string(),
+                RefusalCode::WorkflowKeptValueChanged,
+            )),
             fault @ (WorkflowKeptValueError::Write(_)
             | WorkflowKeptValueError::Database(_)
             | WorkflowKeptValueError::Pool(_)
@@ -410,8 +450,9 @@ mod tests {
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 
     use super::{
-        CleanupRequests, WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY, WorkflowKeptValueStore,
-        kept_value_statements, remove_dropped,
+        CleanupRequests, WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY,
+        WorkflowKeptValueClearRequest, WorkflowKeptValueStore, kept_value_statements,
+        remove_dropped,
     };
     use crate::engine::ports::StepPayloadArtifacts;
     use crate::engine::ports::kept_payloads::KeptPayloads;
@@ -523,9 +564,18 @@ mod tests {
             .await;
 
         let cleanup = CleanupRequests::default();
+        let reviewed = harness
+            .store
+            .read(definition_id())
+            .await
+            .expect("the values read");
+        let request = WorkflowKeptValueClearRequest {
+            definition_id: definition_id(),
+            expected_revision_ids: reviewed.iter().map(|row| row.revision_id).collect(),
+        };
         let cleared = harness
             .store
-            .clear(definition_id(), &cleanup)
+            .clear(&request, &cleanup)
             .await
             .expect("the inline value is cleared");
         assert_eq!(cleared.cleared_count.get(), 1);
