@@ -187,6 +187,12 @@ impl ClientUuid {
         }
     }
 
+    /// The same UUID for receipt comparisons. Keep the original spelling on the wire.
+    #[must_use]
+    pub fn receipt_key(&self) -> Self {
+        Self(self.0.to_ascii_lowercase())
+    }
+
     /// The UUID's text as received.
     pub fn as_str(&self) -> &str {
         &self.0

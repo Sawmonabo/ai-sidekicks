@@ -257,11 +257,11 @@ CREATE TABLE session_restore_resends (
   session_id              TEXT NOT NULL,
   client_idempotency_key  TEXT COLLATE NOCASE NOT NULL,
   resend                  TEXT NOT NULL,
-  device_id               TEXT,                 -- bound at release, before the queue takes the edit
+  restore_digest          TEXT NOT NULL,        -- original restore, edit, target and device
+  device_id               TEXT NOT NULL,        -- writer that reserved the edit before the first stop
   request_digest          TEXT,                 -- the actual composed undo send, including its origin
   created_at              TEXT NOT NULL,
   returned_at             TEXT,
-  CHECK ((device_id IS NULL) = (request_digest IS NULL)),
   PRIMARY KEY (session_id, client_idempotency_key)
 ) STRICT;
 ```

@@ -1,12 +1,11 @@
-//! The edited message of an undo's resend, kept under the undo's key from before its cut until its
-//! hold is let go, so a daemon that stops in between puts the words back into the session's draft
-//! at its next start rather than losing them, and marks them returned, so a retry under the key
-//! never sends them beside the draft.
+//! Reserve an undo's edit before any stop. The final composition may change
+//! at the cut, but the original restore identity owns the key until completion.
+//! On restart an unsent edit goes back into the draft exactly once.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension as _, Row};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SessionRestoreResend;
@@ -18,6 +17,7 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::text_column;
 
+use super::store::restores::RestoreIdentity;
 use crate::draft_store::returned_messages_statement;
 use crate::queue_store::QueueMessageBody;
 
@@ -26,14 +26,14 @@ use crate::queue_store::QueueMessageBody;
 static STAGE_RESEND_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO session_restore_resends
-    (session_id, client_idempotency_key, resend, created_at)
-  SELECT @sessionId, @key, @resend, {DATABASE_NOW_SQL}
+    (session_id, client_idempotency_key, restore_digest, device_id, resend, created_at)
+  SELECT @sessionId, @key, @intent, @device, @resend, {DATABASE_NOW_SQL}
   WHERE NOT EXISTS (SELECT 1 FROM queue_items
       WHERE session_id = @sessionId AND client_idempotency_key = @key)
     AND NOT EXISTS (SELECT 1 FROM session_local_receipts
       WHERE source_session_id = @sessionId AND message_id = @key)
-  ON CONFLICT (session_id, client_idempotency_key) DO UPDATE SET resend = excluded.resend
-  WHERE request_digest IS NULL OR returned_at IS NOT NULL"
+  ON CONFLICT (session_id, client_idempotency_key) DO UPDATE SET restore_digest = excluded.restore_digest
+  WHERE restore_digest = excluded.restore_digest"
     )
 });
 
@@ -60,7 +60,7 @@ static MARK_RETURNED_SQL: LazyLock<String> = LazyLock::new(|| {
 static STAGED_RESENDS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT session_id, client_idempotency_key, resend, {SENT}
-  FROM session_restore_resends AS kept WHERE returned_at IS NULL ORDER BY created_at, rowid"
+  FROM session_restore_resends AS kept WHERE returned_at IS NULL"
     )
 });
 
@@ -80,20 +80,48 @@ pub struct StagedResend {
     pub is_sent: bool,
 }
 
-/// The statement that keeps `resend` for `session_id`'s undo `undo_key`, replacing what a retry
-/// under the same key kept.
+/// Only this request can keep or revisit the edit. A retry never replaces the original.
 pub fn stage_resend_statement(
-    session_id: SessionId,
-    undo_key: &ClientUuid,
+    identity: &RestoreIdentity,
     resend: &SessionRestoreResend,
 ) -> WriteStatement {
     let resend = serde_json::to_string(resend).expect("an undo's resend writes as JSON");
     WriteStatement {
         sql: Cow::Borrowed(STAGE_RESEND_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
-            text_binding("@sessionId", session_id.text().as_str()),
-            text_binding("@key", undo_key.as_str()),
+            text_binding("@sessionId", identity.session_id.text().as_str()),
+            text_binding("@key", identity.key.as_str()),
+            text_binding("@intent", identity.digest.as_str()),
+            text_binding("@device", identity.device.as_str()),
             text_binding("@resend", &resend),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Only the same restore's rollback may compose the final message. Preserve
+/// an edit already returned to the draft, including its original identity.
+pub fn compose_resend_statement(
+    session: SessionId,
+    key: &ClientUuid,
+    resend: &SessionRestoreResend,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE session_restore_resends
+               SET resend = CASE WHEN returned_at IS NULL THEN @resend ELSE resend END
+             WHERE session_id = @session AND client_idempotency_key = @key
+               AND (request_digest IS NULL OR returned_at IS NOT NULL)
+               AND restore_digest = (SELECT request_digest FROM session_restores
+                 WHERE session_id = @session AND client_idempotency_key = @key)",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@session", session.text().as_str()),
+            text_binding("@key", key.as_str()),
+            text_binding(
+                "@resend",
+                &serde_json::to_string(resend).expect("an undo edit is JSON"),
+            ),
         ]),
         expected_row_count: Some(1),
     }
@@ -110,9 +138,9 @@ pub fn bind_resend_statement(
 ) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
-            "UPDATE session_restore_resends SET device_id=@device, request_digest=@digest
+            "UPDATE session_restore_resends SET request_digest=@digest
           WHERE session_id=@session AND client_idempotency_key=@key
-            AND resend=@edit AND returned_at IS NULL AND request_digest IS NULL",
+            AND device_id=@device AND resend=@edit AND returned_at IS NULL AND request_digest IS NULL",
         ),
         bindings: StatementBindings::Named(vec![
             text_binding("@session", session.text().as_str()),
@@ -168,16 +196,37 @@ pub fn unstage_resend_statement(session_id: SessionId, undo_key: &ClientUuid) ->
 /// column does not read.
 pub fn read_staged_resends(connection: &Connection) -> rusqlite::Result<Vec<StagedResend>> {
     connection
-        .prepare_cached(&STAGED_RESENDS_SQL)?
-        .query_map([], |row| {
-            Ok(StagedResend {
-                session_id: text_column(row, 0, |text| SessionId::new(&text))?,
-                undo_key: text_column(row, 1, ClientUuid::new)?,
-                resend: text_column(row, 2, |text| serde_json::from_str(&text))?,
-                is_sent: row.get(3)?,
-            })
-        })?
+        .prepare_cached(&format!(
+            "{} ORDER BY created_at, rowid",
+            *STAGED_RESENDS_SQL
+        ))?
+        .query_map([], staged_row)?
         .collect()
+}
+
+/// The edit still owned by this undo at completion. Its queue receipt is
+/// checked against the bound device and the exact final send.
+pub fn read_staged_resend(
+    reader: &Connection,
+    session_id: SessionId,
+    key: &ClientUuid,
+) -> rusqlite::Result<Option<StagedResend>> {
+    reader
+        .prepare_cached(&format!(
+            "{} AND session_id=?1 AND client_idempotency_key=?2",
+            *STAGED_RESENDS_SQL
+        ))?
+        .query_row([session_id.text().as_str(), key.as_str()], staged_row)
+        .optional()
+}
+
+fn staged_row(row: &Row<'_>) -> rusqlite::Result<StagedResend> {
+    Ok(StagedResend {
+        session_id: text_column(row, 0, |text| SessionId::new(&text))?,
+        undo_key: text_column(row, 1, ClientUuid::new)?,
+        resend: text_column(row, 2, |text| serde_json::from_str(&text))?,
+        is_sent: row.get(3)?,
+    })
 }
 
 /// Whether a start put `session_id`'s undo `undo_key`'s edited message back into the draft, so

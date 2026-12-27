@@ -15,7 +15,9 @@ use rstest::rstest;
 use rusqlite::params;
 use sidekicks_contracts::run::events::CutGroupStart;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
-use sidekicks_contracts::session::restore::SessionRestoreResend;
+use sidekicks_contracts::session::restore::{
+    SessionRestoreRequest, SessionRestoreResend, SessionRestoreScope, SessionRestoreStops,
+};
 use sidekicks_provider::driver::rewind::{
     RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
@@ -23,6 +25,7 @@ use sidekicks_provider::driver::session_control::SessionCloseCause;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_session::checkpoints::resends::{is_resend_returned, stage_resend_statement};
 use sidekicks_session::checkpoints::restore_cuts::read_recorded_cut;
+use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::engine::undo::RollbackCompanions;
 use sidekicks_session::run::state_change::RunWriteCompanions;
@@ -151,19 +154,39 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
         .hold_for_undo(fixture.session_id, undo_key.clone())
         .await;
     let reach = scene.reach().await;
+    let identity = RestoreIdentity::new(
+        &SessionRestoreRequest {
+            session_id: fixture.session_id,
+            client_idempotency_key: undo_key.clone(),
+            target: scene.target.clone(),
+            scope: SessionRestoreScope::ConversationAndFiles,
+            stops: SessionRestoreStops::default(),
+            include_also_changed: Vec::new(),
+            compared_files: Vec::new(),
+            restart_agreed: None,
+            resend: Some(EDITED.clone()),
+        },
+        &device(),
+        None,
+    );
     let cut_once = |edited: Option<&'static SessionRestoreResend>| {
         let reach = &reach;
         let hold = &hold;
+        let identity = &identity;
         async move {
+            let mut companions = RollbackCompanions::default();
+            if let Some(edit) = edited {
+                fixture
+                    .queue
+                    .writer
+                    .write(vec![stage_resend_statement(identity, edit)])
+                    .await
+                    .expect("the original edit is reserved");
+                companions.write.statements.push(identity.record(None));
+            }
             fixture
                 .queue
-                .cut_conversation(
-                    hold,
-                    reach,
-                    RollbackCompanions::default(),
-                    ProviderCut::ToMake,
-                    edited,
-                )
+                .cut_conversation(hold, reach, companions, ProviderCut::ToMake, edited)
                 .await
         }
     };
@@ -446,11 +469,7 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
             fixture
                 .queue
                 .writer
-                .write(vec![stage_resend_statement(
-                    fixture.session_id,
-                    &undo_key,
-                    &EDITED,
-                )])
+                .write(vec![stage_resend_statement(&identity, &EDITED)])
                 .await
                 .expect("the resend is kept");
             if is_cut_first {

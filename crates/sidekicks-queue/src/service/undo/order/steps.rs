@@ -15,9 +15,13 @@ use sidekicks_contracts::session::restore::{
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_session::checkpoints::resends::{stage_resend_statement, unstage_resend_statement};
+use sidekicks_session::checkpoints::resends::{
+    read_staged_resend, return_staged_resend_statements, stage_resend_statement,
+    unstage_resend_statement,
+};
 use sidekicks_session::checkpoints::restore_cuts::{
     FilesPutBack, RecordedCut, read_recorded_cut, record_files_statement,
     retire_bring_back_statement, retire_cut_statements,
@@ -102,7 +106,8 @@ impl UndoSteps for UndoService {
                 *draft_files = self.read_draft_files(session_id, draft).await?;
             }
             let damaged = Arc::clone(&self.queue.read_damaged_from_sequence);
-            let (target, snapshot_name) = self
+            let key = identity.key.clone();
+            let (target, snapshot_name, staged) = self
                 .queue
                 .pool
                 .read(ReadLength::Short, move |reader| {
@@ -143,7 +148,8 @@ impl UndoSteps for UndoService {
                     } else {
                         return Err(QueueError::from(unreadable()));
                     };
-                    Ok::<_, QueueError>((target, name))
+                    let staged = read_staged_resend(reader, session_id, &key)?;
+                    Ok::<_, QueueError>((target, name, staged))
                 })
                 .await?;
             let receipt = SessionRestoreCompletedPayload {
@@ -153,6 +159,14 @@ impl UndoSteps for UndoService {
                 result: outcome.clone(),
             };
             let mut statements = vec![identity.record(Some(outcome))];
+            // Completion and the edit's disposition must survive or roll back
+            // together. Even an unapplied resend still belongs to the person.
+            if let Some(staged) = staged {
+                statements.extend(return_staged_resend_statements(
+                    &staged,
+                    &WireInstant::now(),
+                ));
+            }
             if matches!(
                 receipt.result,
                 SessionRestoreOutcome::RestoreFinished {
@@ -337,14 +351,13 @@ impl UndoSteps for UndoService {
 
     fn stage_resend(
         &self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
         resend: SessionRestoreResend,
     ) -> BoxFuture<'_, Result<(), QueueError>> {
         async move {
             self.queue
                 .writer
-                .write(vec![stage_resend_statement(session_id, &undo_key, &resend)])
+                .write(vec![stage_resend_statement(&identity, &resend)])
                 .await?;
             Ok(())
         }

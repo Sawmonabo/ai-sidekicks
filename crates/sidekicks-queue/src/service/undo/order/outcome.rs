@@ -1,6 +1,7 @@
 //! What an undo reports, including a retry that must keep a newer turn's work.
 
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
     SessionRestoreFailure, SessionRestoreFailures, SessionRestoreOutcome, SessionRestoreResend,
     SessionRestoreScope, SessionRestoredScope,
@@ -18,6 +19,32 @@ pub(super) fn queue_refusal(error: &QueueError) -> RefusalCode {
         return refusal.code;
     }
     RefusalCode::SessionRestoreFailed
+}
+
+/// Preserve the restore result when opening the next lead turn failed separately.
+pub(super) fn after_release(
+    session_id: SessionId,
+    outcome: SessionRestoreOutcome,
+    is_resent: bool,
+    released: Result<(), QueueError>,
+) -> SessionRestoreOutcome {
+    match released {
+        Ok(()) => outcome,
+        Err(error) if is_resent => SessionRestoreOutcome::ResendUnapplied {
+            code: queue_refusal(&error),
+            reason: reason_of(&error),
+        },
+        Err(error) => {
+            // The hold is let go whatever the release answers; what failed is the opening of the
+            // lead's next turn, which the session's next send opens.
+            tracing::error!(
+                session_id = %session_id,
+                error = &error as &(dyn std::error::Error + 'static),
+                "opening the lead's next turn after an undo failed"
+            );
+            outcome
+        }
+    }
 }
 
 /// Selects the same refusal for a failed cut before or after other work stopped.

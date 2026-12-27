@@ -33,7 +33,7 @@ impl RunQueue {
     /// once, in the order the resumes came, at its version read then, while it is still pausing or
     /// paused; one the undo moved on is dropped. The hold is let go and the turn opened whatever
     /// the resend answered, on a task of the queue's own, so a caller that goes away meanwhile
-    /// still lets it go; fails afterwards with the first failure, the resend's first.
+    /// still lets it go. A later placement or lead failure cannot undo an admitted send.
     pub async fn release_undo_hold(
         &self,
         hold: UndoHold,
@@ -74,6 +74,7 @@ impl RunQueue {
         resend: Option<(SessionRestoreResend, DeviceId)>,
     ) -> Result<(), QueueError> {
         let mut first_failure = None;
+        let mut resolved = false;
         let resend = match resend {
             Some(resend) => {
                 let key = undo_key.clone();
@@ -85,7 +86,10 @@ impl RunQueue {
                     .await
                 {
                     Ok(false) => Some(resend),
-                    Ok(true) => None,
+                    Ok(true) => {
+                        resolved = true;
+                        None
+                    }
                     Err(error) => {
                         first_failure = Some(error);
                         None
@@ -117,10 +121,12 @@ impl RunQueue {
                 .create_message(request, device_id.clone(), Some(&resend))
                 .await
             {
-                Ok(AgentQueueItemCreateResponse::Queued { queue_item_id, .. }) => {
-                    queued = Some((queue_item_id, device_id));
+                Ok(response) => {
+                    resolved = true;
+                    if let AgentQueueItemCreateResponse::Queued { queue_item_id, .. } = response {
+                        queued = Some((queue_item_id, device_id));
+                    }
                 }
-                Ok(_) => {}
                 Err(error) => first_failure = Some(error),
             }
         }
@@ -137,7 +143,12 @@ impl RunQueue {
             }
         }
         let released = self.release_lead(queue_hold, hold_id, resent).await;
-        first_failure.map_or(released, Err)
+        let result = first_failure.map_or(released, Err);
+        if resolved && let Err(error) = &result {
+            tracing::error!(%session_id, %error, "the lead could not continue after the undo edit was settled");
+            return Ok(());
+        }
+        result
     }
 
     // Puts the message sent under `undo_key` first among the unhanded lead messages waiting for
@@ -154,7 +165,11 @@ impl RunQueue {
             return Ok(None);
         };
         if resent.session_id != session_id
-            || resent.client_idempotency_key.as_ref() != Some(undo_key)
+            || resent
+                .client_idempotency_key
+                .as_ref()
+                .map(ClientUuid::receipt_key)
+                != Some(undo_key.receipt_key())
             || resent.device_id.as_ref() != Some(device)
             || resent.child_handle.is_some()
             || resent.body.as_message().is_none()

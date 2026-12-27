@@ -1,5 +1,5 @@
-//! A restore key first commits with the conversation cut, or with its result if there was
-//! no cut. Only that request can resume the remaining work or read the saved draft.
+//! A resend claims its key before any stops. A committed cut or finished result
+//! retains the identity so only this request can resume or read the saved draft.
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -38,11 +38,13 @@ static RECORD: LazyLock<String> = LazyLock::new(|| {
 
 // Read both rows in one snapshot. A cut without its receipt, or an unfinished receipt
 // without its cut, cannot authorize another attempt.
-const READ: &str = "SELECT receipt.request_digest, receipt.outcome, pending
+const READ: &str = "SELECT receipt.request_digest, receipt.outcome, pending, kept.restore_digest
   FROM (SELECT EXISTS (SELECT 1 FROM session_restore_cuts
          WHERE session_id = @sessionId AND client_idempotency_key = @key) AS pending)
   LEFT JOIN session_restores AS receipt
-    ON receipt.session_id = @sessionId AND receipt.client_idempotency_key = @key";
+    ON receipt.session_id = @sessionId AND receipt.client_idempotency_key = @key
+  LEFT JOIN session_restore_resends AS kept
+    ON kept.session_id = @sessionId AND kept.client_idempotency_key = @key";
 
 /// The original request, including the edit before the queue combines it with other messages.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -51,7 +53,10 @@ pub struct RestoreIdentity {
     pub session_id: SessionId,
     /// The session-scoped client key, recovery question or applied interruption.
     pub key: ClientUuid,
-    digest: Sha256Hex,
+    /// The proof accepted before the first stop, independently of any later composition.
+    pub(crate) digest: Sha256Hex,
+    /// The session writer that owns the edit.
+    pub(crate) device: DeviceId,
     resends: bool,
     recovery_request: Option<Arc<str>>,
 }
@@ -74,14 +79,17 @@ impl RestoreIdentity {
         device: &DeviceId,
         recovery: Option<(RunId, &RunRecoveryUndo)>,
     ) -> Self {
+        let mut request = request.clone();
+        request.client_idempotency_key = request.client_idempotency_key.receipt_key();
         Self {
             session_id: request.session_id,
             key: request.client_idempotency_key.clone(),
+            device: device.clone(),
             digest: digest_canonical_json(&serde_json::json!([request, device, recovery]))
                 .expect("a restore request has bounded nesting"),
             resends: request.resend.is_some(),
             recovery_request: recovery.filter(|_| request.resend.is_none()).map(|_| {
-                Arc::from(serde_json::to_string(request).expect("a restore request is JSON"))
+                Arc::from(serde_json::to_string(&request).expect("a restore request is JSON"))
             }),
         }
     }
@@ -97,6 +105,7 @@ impl RestoreIdentity {
         Self {
             session_id,
             key: ClientUuid::new(id.to_string()).expect("an intervention id is a UUID"),
+            device: device.clone(),
             digest: digest_canonical_json(&serde_json::json!(["interrupt", run, id, device]))
                 .expect("an intervention identity has bounded nesting"),
             resends: false,
@@ -126,7 +135,7 @@ impl RestoreIdentity {
             .optional()?;
         Ok(request.filter(|request| {
             request.session_id == session_id
-                && &request.client_idempotency_key == key
+                && request.client_idempotency_key.receipt_key() == key.receipt_key()
                 && request.scope == SessionRestoreScope::ConversationAndFiles
                 && request.resend.is_none()
         }))
@@ -141,6 +150,12 @@ impl RestoreIdentity {
             },
             |row| {
                 let pending = row.get::<_, bool>(2)?;
+                if row
+                    .get::<_, Option<String>>(3)?
+                    .is_some_and(|digest| digest != self.digest.as_str())
+                {
+                    return Ok(RestoreReceipt::Conflict);
+                }
                 let Some(digest) = row.get::<_, Option<String>>(0)? else {
                     // Only a committed cut could have sent the edit. A queue item
                     // already using a fresh edit's key belongs to another send.

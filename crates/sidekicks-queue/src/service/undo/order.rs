@@ -182,9 +182,6 @@ enum UndoStepFailure {
     /// The undo's interrupt did not end the lead's turn.
     #[error("the undo's interrupt did not end the lead's turn")]
     Interrupt(#[source] InterventionError),
-    /// The edited message could not be kept before the cut.
-    #[error("the undo's edited message could not be kept")]
-    Stage(#[source] QueueError),
     /// A later undo cut the conversation back past the point while this one stopped its work.
     #[error("the undo's point lies in history a later undo cut away")]
     Superseded,
@@ -346,8 +343,7 @@ trait UndoSteps: Sync {
 
     fn stage_resend(
         &self,
-        session_id: SessionId,
-        undo_key: ClientUuid,
+        identity: RestoreIdentity,
         resend: SessionRestoreResend,
     ) -> BoxFuture<'_, Result<(), QueueError>>;
 
@@ -448,42 +444,35 @@ async fn run_undo<Steps: UndoSteps>(
     if let Some(settlement) = &mut companions {
         settlement.write.statements.push(identity.record(None));
     }
-    let is_resend_kept = request.resend.is_some();
     let mut hold = steps.hold(session_id, undo_key.clone()).await;
-    let mut selected = None;
-    let held = run_held(steps, &mut hold, request, scope, companions, &mut selected).await;
+    let mut progress = RestoreProgress {
+        identity: &identity,
+        selected: None,
+        staged: false,
+    };
+    let held = run_held(steps, &mut hold, request, scope, companions, &mut progress).await;
     let resend = match &held {
         Ok(held) => held.resend.clone(),
         Err(_) => None,
     };
     let is_resent = resend.is_some();
     let released = steps.release(hold, resend, device_id).await;
-    if is_resend_kept && let Err(error) = steps.unstage_resend(session_id, undo_key.clone()).await {
-        // A kept resend left behind goes back into the draft at the next start.
-        tracing::error!(
-            session_id = %session_id,
-            error = &error as &(dyn std::error::Error + 'static),
-            "the undo's kept edited message was not dropped"
-        );
+    // A refusal or a changed preview did not commit a cut. An accepted
+    // undo retires its edit only in the transaction recording its outcome.
+    if progress.staged
+        && !matches!(
+            &held,
+            Ok(HeldUndo {
+                outcome: SessionRestoreOutcome::RestoreFinished { .. },
+                ..
+            })
+        )
+    {
+        steps.unstage_resend(session_id, undo_key).await?;
     }
+    let selected = progress.selected;
     let outcome = held?.outcome;
-    let mut outcome = match released {
-        Ok(()) => outcome,
-        Err(error) if is_resent => SessionRestoreOutcome::ResendUnapplied {
-            code: outcome::queue_refusal(&error),
-            reason: reason_of(&error),
-        },
-        Err(error) => {
-            // The hold is let go whatever the release answers; what failed is the opening of the
-            // lead's next turn, which the session's next send opens.
-            tracing::error!(
-                session_id = %session_id,
-                error = &error as &(dyn std::error::Error + 'static),
-                "opening the lead's next turn after an undo failed"
-            );
-            outcome
-        }
-    };
+    let mut outcome = outcome::after_release(session_id, outcome, is_resent, released);
     if matches!(
         outcome,
         SessionRestoreOutcome::RestoreFinished { .. }
@@ -514,6 +503,12 @@ fn live_turn(lead: Option<&CurrentLeadRun>) -> Option<RunId> {
     .map(|lead| lead.run_id)
 }
 
+struct RestoreProgress<'a> {
+    identity: &'a RestoreIdentity,
+    selected: Option<i64>,
+    staged: bool,
+}
+
 // The undo's steps under its `hold`, up to the release.
 async fn run_held<Steps: UndoSteps>(
     steps: &Steps,
@@ -521,10 +516,10 @@ async fn run_held<Steps: UndoSteps>(
     request: &SessionRestoreRequest,
     scope: UndoScope<'_>,
     companions: Option<RollbackCompanions>,
-    selected: &mut Option<i64>,
+    progress: &mut RestoreProgress<'_>,
 ) -> Result<HeldUndo, UndoError> {
     let session_id = request.session_id;
-    let undo_key = request.client_idempotency_key.clone();
+    let undo_key = progress.identity.key.clone();
     let requested = request.scope;
     let has_conversation = requested != SessionRestoreScope::Files;
     // A recorded cut removed the original point. Resume from the checkpoint the key kept.
@@ -534,7 +529,7 @@ async fn run_held<Steps: UndoSteps>(
         None
     };
     if let Some(cut) = &recorded {
-        *selected = Some(cut.checkpoint.stop_sequence());
+        progress.selected = Some(cut.checkpoint.stop_sequence());
     }
     // A recorded cut's resend goes under the undo's key, so a retry after it sends it once.
     let mut point = match recorded {
@@ -578,7 +573,7 @@ async fn run_held<Steps: UndoSteps>(
             })?,
     };
     let after_sequence = point.after_sequence();
-    *selected = Some(after_sequence);
+    progress.selected = Some(after_sequence);
     let read_lead = || async move {
         steps
             .read_lead(session_id)
@@ -656,6 +651,14 @@ async fn run_held<Steps: UndoSteps>(
         }),
     };
     let is_cut_recorded = matches!(conversation, Some(ConversationLeg::Recorded));
+    if !is_cut_recorded && let Some(edit) = &point.resend {
+        // The writer arbitrates against both sending routes after the slow
+        // preview reads, before the first stop or interruption can take effect.
+        steps
+            .stage_resend(progress.identity.clone(), edit.clone())
+            .await?;
+        progress.staged = true;
+    }
     match steps
         .stop(session_id, after_sequence, consented.clone())
         .await
@@ -795,17 +798,6 @@ async fn held_after_stops<Steps: UndoSteps>(
                 } else if all == UndoStopSet::default() {
                     Steps::agree_to_restart(hold);
                 }
-            }
-            if let Some(kept) = &point.resend
-                && let Err(error) = steps
-                    .stage_resend(session_id, undo_key.clone(), kept.clone())
-                    .await
-            {
-                return Ok(failed_after_stops(
-                    scope,
-                    &UndoStepFailure::Stage(error),
-                    None,
-                ));
             }
             let cut = steps
                 .cut(hold, &reach, companions, provider_cut, point.edited.clone())

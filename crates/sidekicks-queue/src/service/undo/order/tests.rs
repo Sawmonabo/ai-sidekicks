@@ -62,11 +62,11 @@ const WHOLE_UNDO: [Step; 19] = [
     Step::CloseFork,
     Step::MakeLive,
     Step::ReadProviderCut,
+    Step::Stage,
     Step::Stop,
     Step::Settle,
     Step::Interrupt,
     Step::CaptureAfter,
-    Step::Stage,
     Step::Cut,
     Step::PutBack,
     Step::RecordFiles,
@@ -122,9 +122,9 @@ struct RecordingFiles<'steps> {
 // An undo of a running lead in a session with no live process takes every step once, in the one
 // order: the hold, the recorded cut looked for, the point, the lead's pause or resume waited out
 // and the lead read again, a fork an earlier cut left unrecorded closed, the process opened, the
-// provider asked whether it already cut, the stops, the held calls' settle, the lead's interrupt,
-// the after-captures, the resend kept, the cut, the put-back and its record, the release and the
-// kept resend dropped. Killed by any two steps swapped and by any step skipped.
+// provider asked whether it already cut, the resend kept, the stops, the held calls' settle,
+// the lead's interrupt, the after-captures, the cut, the put-back and its record, the release
+// and the kept resend retired at completion. Killed by any two steps swapped and by any step skipped.
 #[tokio::test]
 async fn an_undo_takes_its_steps_in_the_one_order() {
     let steps = RecordingSteps::new(&[RunState::Running]);
@@ -292,7 +292,7 @@ async fn a_grown_set_of_stops_answers_it_and_moves_nothing() {
     );
     assert_eq!(
         steps.taken(),
-        [&WHOLE_UNDO[..10], &[Step::Release, Step::Unstage][..]].concat()
+        [&WHOLE_UNDO[..11], &[Step::Release, Step::Unstage][..]].concat()
     );
 }
 
@@ -327,7 +327,7 @@ async fn replacing_a_consented_command_refuses_the_undo_before_anything_moves() 
     );
     assert_eq!(
         steps.taken(),
-        [&WHOLE_UNDO[..6], &[Step::Release, Step::Unstage][..]].concat()
+        [&WHOLE_UNDO[..6], &[Step::Release][..]].concat()
     );
 }
 
@@ -377,6 +377,7 @@ impl UndoSteps for RecordingSteps {
         outcome: &'a mut SessionRestoreOutcome,
     ) -> BoxFuture<'a, Result<(), QueueError>> {
         async move {
+            self.take(Step::Unstage);
             assert!(
                 lock(&self.saved)
                     .insert(identity, outcome.clone())
@@ -563,8 +564,7 @@ impl UndoSteps for RecordingSteps {
 
     fn stage_resend(
         &self,
-        _session_id: SessionId,
-        _undo_key: ClientUuid,
+        _identity: RestoreIdentity,
         _resend: SessionRestoreResend,
     ) -> BoxFuture<'_, Result<(), QueueError>> {
         let answer = if self.take(Step::Stage) {

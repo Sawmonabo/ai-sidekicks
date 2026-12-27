@@ -27,7 +27,7 @@ use sidekicks_provider::left_conversations::{
 use sidekicks_provider::runtime_binding::store::{
     RuntimeBinding, RuntimeBindingRelaunch, RuntimeBindingStoreError, compose_relaunch_statements,
 };
-use sidekicks_session::checkpoints::resends::stage_resend_statement;
+use sidekicks_session::checkpoints::resends::compose_resend_statement;
 use sidekicks_session::checkpoints::restore_cuts::record_cut_statement;
 use sidekicks_session::checkpoints::store::kept::{CheckpointReadError, read_checkpoint};
 use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
@@ -463,7 +463,7 @@ impl RunQueue {
             if let Some(resend) = &resend {
                 companion_write
                     .statements
-                    .push(stage_resend_statement(session_id, undo_key, resend));
+                    .push(compose_resend_statement(session_id, undo_key, resend));
             }
         }
         // A fork is taken up in the rollback's own write: the conversation the session left for it

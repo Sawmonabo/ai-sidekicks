@@ -519,6 +519,7 @@ impl RunQueue {
             if let Some(turn) = request.retry_turn {
                 self.require_failed_turn(&request, &provider, turn).await?;
             }
+            let undo = staged_edit.map(|_| key.clone());
             let message = QueueSendMessage {
                 mentions: request.mentions,
                 item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
@@ -547,7 +548,20 @@ impl RunQueue {
                         .first_send
                         .map(SendTarget::First)
                         .or_else(|| request.retry_turn.map(SendTarget::Turn));
-                    self.sends.send(&hold, item, target).await?
+                    match self.sends.send(&hold, item, target).await {
+                        Ok(written) => written,
+                        Err(error) => {
+                            // Following a paused run can fail after the queue insertion.
+                            // The admitted edit still takes its place ahead of held sends.
+                            if let Some(undo) = undo
+                                && let Some(saved) = undo.read(&self.pool, session_id).await?
+                            {
+                                tracing::error!(%session_id, %error, "the lead could not follow its admitted undo edit");
+                                return Ok(created_response_of(saved));
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
                 Some(replaces) => {
                     self.sends

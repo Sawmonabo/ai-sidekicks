@@ -46,8 +46,33 @@ pub(super) enum SendRequest<'a> {
 
 impl SendRequest<'_> {
     fn digest(self) -> Sha256Hex {
-        digest_canonical_json(&serde_json::json!(self))
-            .expect("a typed send request has bounded nesting")
+        // Only the outer client UUID is case-insensitive. Payloads, device
+        // identities and any identifiers nested in a message remain exact.
+        let value = match self {
+            Self::Message(request, device, source) => {
+                let mut request = request.clone();
+                request.client_idempotency_key = request.client_idempotency_key.receipt_key();
+                serde_json::json!(SendRequest::Message(&request, device, source))
+            }
+            Self::Steer(request, device, release) => {
+                let mut request = request.clone();
+                request.client_idempotency_key = request.client_idempotency_key.receipt_key();
+                serde_json::json!(SendRequest::Steer(&request, device, release))
+            }
+            Self::Start(request, device) => {
+                let mut request = request.clone();
+                let key = match &mut request {
+                    AgentRunCreateRequest::Agent(request) => &mut request.client_idempotency_key,
+                    AgentRunCreateRequest::Definition(request) => {
+                        &mut request.client_idempotency_key
+                    }
+                };
+                *key = key.receipt_key();
+                serde_json::json!(SendRequest::Start(&request, device))
+            }
+            _ => serde_json::json!(self),
+        };
+        digest_canonical_json(&value).expect("a typed send request has bounded nesting")
     }
 }
 
