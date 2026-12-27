@@ -5,14 +5,15 @@ use axum::Json;
 use axum::extract::{Extension, State};
 use axum::response::{IntoResponse, Response};
 use jiff::Timestamp;
-use sidekicks_contracts::device::link::proof::valid_proposal;
+use sidekicks_contracts::device::link::proof::{admits_machine, valid_proposal};
 use sidekicks_contracts::device::{
     DeviceLinkClaimRequest, DeviceLinkClaimResponse, DeviceLinkPending, DeviceLinkRedeemRequest,
-    DeviceLinkRedeemResponse,
+    DeviceLinkRedeemResponse, LinkRecipient,
 };
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use super::pairing::Pairing;
+use crate::account::machine;
 use crate::account::oauth::refusal::add_no_store;
 use crate::account::statement_chain::head;
 use crate::account::token::dpop_proof::TokenProof;
@@ -20,7 +21,9 @@ use crate::account::token::issuer::{TokenKeys, mint_grant};
 use crate::account::token::refresh_family::live_family;
 use crate::account::user_record::read_user;
 use crate::account::{AccountRoutes, RouteOutcome, settle};
-use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
+use crate::account_store::{
+    AccountStore, AccountStoreError, SharedAccountStore, SqlValue, list_chain,
+};
 use crate::server::received_json::ReceivedJson;
 use crate::server::router::{ControlPlaneRefusal, RequestId};
 
@@ -50,6 +53,16 @@ pub(in crate::account) async fn redeem<S: SharedAccountStore, V, L>(
             };
             if row.statement.is_some() {
                 return Ok(Err(ControlPlaneRefusal::refuse_expired_link()));
+            }
+            if let LinkRecipient::Machine { machine_id } = &request.recipient
+                && (machine::registered_key(store, machine_id.as_str())?.is_some()
+                    || !admits_machine(
+                        &list_chain(store, &row.user_id)?,
+                        machine_id.as_str(),
+                        request.previous_enrollment.as_ref(),
+                    ))
+            {
+                return Ok(Err(ControlPlaneRefusal::refuse_statement()));
             }
             let Some(comparison) = row.comparison(store)? else {
                 return Ok(Err(ControlPlaneRefusal::refuse_statement()));

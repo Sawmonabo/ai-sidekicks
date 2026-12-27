@@ -136,6 +136,7 @@ CREATE TABLE authorization_requests (
   machine_id           TEXT NOT NULL,
   identity_public_key  BLOB NOT NULL,
   channel_public_key   BLOB NOT NULL,
+  previous_enrollment  TEXT,
   machine_name         TEXT NOT NULL,
   platform             TEXT NOT NULL,
   service_version      TEXT NOT NULL,

@@ -55,6 +55,14 @@ pub struct DeviceLinkRedeemRequest {
     pub pairing_id: PairingId,
     /// The new installation's proposed identity.
     pub recipient: LinkRecipient,
+    /// Only a returning computer names the exact addition whose keys were removed.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "TrustStatementHash")]
+    pub previous_enrollment: Option<TrustStatementHash>,
     /// Which app is enrolling.
     pub kind: LinkHost,
     /// The device's identity key.
@@ -91,8 +99,8 @@ pub struct DeviceLinkRedeemResponse {
     pub linking_name: TrustName,
     /// The linking side's identity key.
     pub linking_key: IdentityPublicKey,
-    /// The machine keys it trusts, at least one.
-    pub machine_keys: BoundedVec<TrustedMachineKey, 1, { usize::MAX }>,
+    /// Every active machine key. A linked device can remain after the last removal.
+    pub machine_keys: BoundedVec<TrustedMachineKey, 0, { usize::MAX }>,
 }
 
 /// Read by the sign-in that opened the pairing.
@@ -123,7 +131,7 @@ pub enum DeviceLinkPending {
         /// The thumbprint of the key that proved possession.
         proof_key_thumbprint: OAuth32ByteValue,
         /// The active machine keys in comparison order.
-        machine_keys: BoundedVec<TrustedMachineKey, 1, { usize::MAX }>,
+        machine_keys: BoundedVec<TrustedMachineKey, 0, { usize::MAX }>,
         /// The predecessor the original sign-in must verify before signing.
         statement_head: TrustStatementHash,
     },

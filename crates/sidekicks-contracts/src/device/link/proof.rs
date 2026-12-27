@@ -9,18 +9,66 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use super::{DeviceLinkRedeemRequest, LinkHost, LinkRecipient, TrustedMachineKey};
 use crate::account::oauth::OAuth32ByteValue;
 use crate::canonical_json::{CanonicalBytes, canonicalize_json};
+use crate::trust::canonical::statement_hash;
 use crate::trust::chain::{device_key_bytes, machine_key_bytes};
-use crate::trust_statement::{ChannelPublicKey, IdentityPublicKey};
+use crate::trust_statement::{
+    ChannelPublicKey, IdentityPublicKey, TrustStatement, TrustStatementHash,
+    TrustStatementSignature,
+};
 
 /// The proposed host must use the matching enrollment and usable, distinct keys.
 pub fn valid_proposal(request: &DeviceLinkRedeemRequest) -> bool {
     (request.kind == LinkHost::Desktop)
         == matches!(request.recipient, LinkRecipient::Machine { .. })
+        && (request.previous_enrollment.is_none() || request.kind == LinkHost::Desktop)
         && valid_keys(
             &request.recipient,
             &request.identity_key,
             &request.channel_key,
         )
+}
+
+/// At a verified head a link may introduce a new id or follow the latest removed addition.
+/// An active id, a stale predecessor or a prior enrollment on another account cannot match.
+pub fn admits_machine(
+    history: &[TrustStatement],
+    id: &str,
+    previous: Option<&TrustStatementHash>,
+) -> bool {
+    let mut removed = false;
+    for statement in history.iter().rev() {
+        match statement {
+            TrustStatement::MachineRemoved { machine_id, .. } if machine_id.as_str() == id => {
+                removed = true;
+            }
+            TrustStatement::MachineAdded { machine_id, .. } if machine_id.as_str() == id => {
+                return removed && previous == Some(&statement_hash(statement));
+            }
+            _ => {}
+        }
+    }
+    !removed && previous.is_none()
+}
+
+/// Check the link at the verified addition, including after a lost claim.
+/// A passkey addition or replacement cannot stand in for this peer's confirmation.
+pub fn machine_link(
+    history: &[TrustStatement],
+    position: usize,
+    previous: Option<&TrustStatementHash>,
+) -> bool {
+    let Some(TrustStatement::MachineAdded {
+        machine_id,
+        signatures,
+        ..
+    }) = history.get(position)
+    else {
+        return false;
+    };
+    matches!(
+        signatures.as_slice(),
+        [TrustStatementSignature::Machine { .. } | TrustStatementSignature::Device { .. }]
+    ) && admits_machine(&history[..position], machine_id.as_str(), previous)
 }
 
 /// Refuse an identity that cannot verify statements or a channel key that cannot

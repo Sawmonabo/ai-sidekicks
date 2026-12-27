@@ -13,7 +13,7 @@ pub enum KeychainService {
     /// The write-probe-read-delete check's item, under a fresh account each start.
     Probe,
     /// This machine's identity key and channel key, under `identity-<machine id>` and
-    /// `channel-<machine id>`.
+    /// `channel-<machine id>`. A pending rejoin holds one pair under `rejoin-<machine id>`.
     MachineKeys,
     /// Each pasted provider token or API key, under its account's id.
     ProviderTokens,

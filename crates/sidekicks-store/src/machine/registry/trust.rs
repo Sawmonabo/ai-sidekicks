@@ -4,8 +4,12 @@
 
 use std::borrow::Cow;
 
+use rusqlite::OptionalExtension as _;
 use rusqlite::types::Value;
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::account::sign_in::AccountSelection;
 use sidekicks_contracts::browser::SiteOrigin;
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::trust::canonical::statement_hash;
 use sidekicks_contracts::trust_statement::{
@@ -19,7 +23,57 @@ use crate::database::statement::{
 };
 use crate::database::stored_column::{closed_word, text_column};
 use crate::database::writer::WriteError;
+use crate::machine::identity_key::MachinePublicKeys;
 use crate::machine::local::record_local_machine_rename;
+
+/// A previous enrollment selects a candidate. The service must still verify its removal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorEnrollment {
+    /// The account whose retained prefix contains the addition.
+    pub account: AccountSelection,
+    /// The local machine named in the addition.
+    pub machine_id: MachineId,
+    /// The exact signed addition, even if the computer was renamed.
+    pub addition: TrustStatementHash,
+    /// Both halves of the installed pair.
+    pub keys: MachinePublicKeys,
+}
+
+impl PriorEnrollment {
+    /// Only the latest addition for this id can identify its installed keys.
+    pub fn from_history(
+        origin: &SiteOrigin,
+        user: UserId,
+        id: &MachineId,
+        keys: &MachinePublicKeys,
+        history: &[TrustStatement],
+    ) -> Option<Self> {
+        for statement in history.iter().rev() {
+            if let TrustStatement::MachineAdded {
+                machine_id,
+                identity_key,
+                channel_key,
+                ..
+            } = statement
+                && machine_id == id
+            {
+                if identity_key != &keys.identity_key || channel_key != &keys.channel_key {
+                    return None;
+                }
+                return Some(Self {
+                    account: AccountSelection {
+                        expected_relay_origin: origin.clone(),
+                        expected_user_id: user,
+                    },
+                    machine_id: id.clone(),
+                    addition: statement_hash(statement),
+                    keys: keys.clone(),
+                });
+            }
+        }
+        None
+    }
+}
 
 const INSERT_STATEMENT: &str = "INSERT INTO trust_statements
     (relay_origin, user_id, statement_hash, previous_hash, kind, statement)
@@ -108,6 +162,42 @@ impl TrustedSuffix {
 }
 
 impl MachineRegistry {
+    /// A signed-out cause proves nothing. Only consider the latest retained account
+    /// at the pinned issuer and its latest addition for this installation.
+    pub async fn prior_enrollment(
+        &self,
+        origin: &SiteOrigin,
+        keys: &MachinePublicKeys,
+    ) -> Result<Option<PriorEnrollment>, TrustReadError> {
+        let issuer = origin.clone();
+        let retained = self
+            .reads
+            .read(ReadLength::Short, move |connection| {
+                let user = connection
+                    .query_row(
+                        "SELECT t.user_id FROM trust_statements t JOIN hosted_account h
+                         ON t.relay_origin = h.relay_origin
+                         WHERE h.singleton = 1 AND h.user_id IS NULL
+                         AND h.relay_origin = ?1 ORDER BY t.position DESC LIMIT 1",
+                        [issuer.as_str()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                Ok::<_, TrustReadError>(user)
+            })
+            .await?;
+        let Some(id) = retained else { return Ok(None) };
+        let user = UserId::new(&id).map_err(|_invalid| TrustReadError::Inconsistent)?;
+        let history = self.read_trust(origin, user).await?;
+        Ok(PriorEnrollment::from_history(
+            origin,
+            user,
+            self.machine_id(),
+            keys,
+            &history,
+        ))
+    }
+
     /// Read only this account's retained statements, rejecting malformed rows or
     /// metadata. The service verifies the signatures together with any new suffix.
     pub async fn read_trust(

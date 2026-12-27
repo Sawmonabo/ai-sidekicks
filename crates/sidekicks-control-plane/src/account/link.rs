@@ -29,11 +29,11 @@ mod pairing;
 mod receive;
 mod waits;
 
-pub(super) use enrollment::register_device;
+pub(super) use enrollment::{recovery_owner, register_device};
 pub(super) use receive::{claim, redeem};
 pub(super) use waits::Waits;
 
-/// Open a link only for a verified signing peer with active machine keys.
+/// Open a link only for a verified signing peer, including a device after the last removal.
 pub(super) async fn start<S: SharedAccountStore, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,

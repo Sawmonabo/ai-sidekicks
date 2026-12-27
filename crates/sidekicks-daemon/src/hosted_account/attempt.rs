@@ -33,7 +33,7 @@ use sidekicks_mcp::oauth::redirect_receiver::{
 };
 use sidekicks_mcp::sign_in::registration::{RELAY_ADDRESS, RelayAddress};
 use sidekicks_store::machine::hosted_account::record_hosted_sign_in;
-use sidekicks_store::machine::identity_key::IdentityKeyError;
+use sidekicks_store::machine::identity_key::{IdentityKeyError, MachinePublicKeys, Rejoin};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{MutexGuard, OwnedMutexGuard, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
@@ -46,7 +46,7 @@ use super::oauth_client::RelayOAuthClient;
 use super::relay_tls::RelayTls;
 use super::statements::{VerifiedTrust, verify_sign_in};
 use super::token_trade::{AccountError, Credentials, KEY_ITEM, TOKEN_ITEM};
-use super::{HostedSignIn, PublishedAccount, Session, client_for};
+use super::{HostedSignIn, HostedSignInStart, PublishedAccount, Session, client_for};
 
 mod link;
 
@@ -87,6 +87,7 @@ struct Grant {
     client: Arc<RelayOAuthClient>,
     key: Arc<DpopKey>,
     cancel: CancellationToken,
+    rejoin: Option<Rejoin>,
 }
 
 struct CodeGrant {
@@ -164,7 +165,7 @@ impl HostedSignIn {
             || grant.client.endpoint("/signed-in/code"),
             |listener| listener.redirect_address().url().clone(),
         );
-        let code = match self.prepare_grant(request, grant, &redirect).await {
+        let mut code = match self.prepare_grant(request, grant, &redirect).await {
             Ok(grant) => grant,
             Err(reason) => return Ok(self.fail_start(session, reason)),
         };
@@ -172,8 +173,7 @@ impl HostedSignIn {
             return Ok(self.fail_start(session, Failure::CredentialStoreUnavailable));
         }
         let started = self.services.clock.now();
-        let grant = &code.grant;
-        let (url, lifetime) = match grant.client.push(&grant.key, &code.request).await {
+        let (url, lifetime) = match code.push().await {
             Ok(reply) => reply,
             Err(error) => {
                 if let Some(refusal) = error.refusal() {
@@ -183,6 +183,7 @@ impl HostedSignIn {
                 return Ok(self.fail_start(session, error.reason()));
             }
         };
+        let grant = &code.grant;
         if self.services.stop.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
@@ -260,13 +261,14 @@ impl HostedSignIn {
             client,
             key: Arc::new(DpopKey::generate()),
             cancel: self.services.stop.child_token(),
+            rejoin: None,
         }
     }
 
     async fn prepare_grant(
         &self,
         request: AccountSignInRequest,
-        grant: Grant,
+        mut grant: Grant,
         redirect: &Url,
     ) -> Result<CodeGrant, Failure> {
         let keys = match self.services.identity.key().await {
@@ -276,6 +278,7 @@ impl HostedSignIn {
             result => result,
         }
         .map_err(|_error| Failure::CredentialStoreUnavailable)?;
+        let keys = grant.enrollment(&self.services, keys, false).await?;
         let MachineIdentityKey::Ed25519 {
             public_key: identity_key,
         } = keys.identity_key;
@@ -292,6 +295,10 @@ impl HostedSignIn {
             state: generated_text(CsrfToken::new_random_len(32).secret()),
             dpop_jkt: Some(generated_text(grant.key.thumbprint())),
             machine_id: self.services.machines.machine_id().clone(),
+            previous_enrollment: grant
+                .rejoin
+                .as_ref()
+                .map(|item| item.previous.addition.clone()),
             identity_key,
             channel_key,
             machine_name: self.machine_name().await?,
@@ -482,6 +489,7 @@ impl HostedSignIn {
             &pending.request,
             &form,
             &reply,
+            grant.rejoin.as_ref(),
         );
         self.accept(id, grant, credentials, deadline, verification)
             .await
@@ -578,6 +586,20 @@ impl HostedSignIn {
         };
         // Enqueuing the transaction commits the decision. Once queued it can finish even if
         // its waiter drops, so follow the receipt to completion before releasing the lock.
+        if let Some(rejoin) = &grant.rejoin {
+            let Some(head) = &trust.suffix.after else {
+                self.remove_incomplete(saving);
+                return Err(Failure::Refused);
+            };
+            if let Err(error) = self.services.identity.install_rejoin(rejoin, head).await {
+                self.remove_incomplete(saving);
+                tracing::error!(
+                    error = &error as &dyn std::error::Error,
+                    "the verified machine keys could not be installed"
+                );
+                return Err(Failure::CredentialStoreUnavailable);
+            }
+        }
         let record = match record_hosted_sign_in(
             &self.services.machines,
             &grant.origin,
@@ -639,6 +661,28 @@ impl HostedSignIn {
 }
 
 impl Grant {
+    async fn enrollment(
+        &mut self,
+        services: &HostedSignInStart,
+        installed: MachinePublicKeys,
+        new_link: bool,
+    ) -> Result<MachinePublicKeys, Failure> {
+        let previous = services
+            .machines
+            .prior_enrollment(&self.origin, &installed)
+            .await
+            .map_err(|_error| Failure::CredentialStoreUnavailable)?;
+        self.rejoin = services
+            .identity
+            .rejoin(previous, new_link)
+            .await
+            .map_err(|_error| Failure::CredentialStoreUnavailable)?;
+        Ok(self
+            .rejoin
+            .as_ref()
+            .map_or(installed, |item| item.keys.clone()))
+    }
+
     fn credentials(
         &self,
         access_token: AccessToken,
@@ -653,6 +697,27 @@ impl Grant {
             calls: SignedCalls::new(&self.client, &self.key, access_token),
             expires_at,
         }
+    }
+}
+
+impl CodeGrant {
+    async fn push(&mut self) -> Result<(Url, u32), super::oauth_client::RelayOAuthError> {
+        let grant = &mut self.grant;
+        let result = grant.client.push(&grant.key, &self.request).await;
+        // A staged proposal may never have been confirmed. Only an explicit mismatch
+        // permits starting the ordinary flow with the still-installed pair.
+        if let Err(error) = &result
+            && error.reason() == Failure::MachineKeyChanged
+            && let Some(rejoin) = grant.rejoin.take()
+        {
+            let MachineIdentityKey::Ed25519 { public_key } = rejoin.previous.keys.identity_key;
+            self.request.identity_key = public_key;
+            let ChannelPublicKey::X25519 { public_key } = rejoin.previous.keys.channel_key;
+            self.request.channel_key = public_key;
+            self.request.previous_enrollment = None;
+            return grant.client.push(&grant.key, &self.request).await;
+        }
+        result
     }
 }
 

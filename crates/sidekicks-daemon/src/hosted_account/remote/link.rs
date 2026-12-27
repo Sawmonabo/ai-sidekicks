@@ -12,11 +12,13 @@ use hkdf::hmac::{Hmac, KeyInit as _, Mac as _};
 use secrecy::{ExposeSecret as _, SecretBox};
 use sha2::Sha256;
 use sidekicks_contracts::account::oauth::OAuth32ByteValue;
-use sidekicks_contracts::device::link::proof::{comparison_info, mac_input, valid_proposal};
+use sidekicks_contracts::device::link::proof::{
+    admits_machine, comparison_info, mac_input, valid_proposal,
+};
 use sidekicks_contracts::device::{
     ConfirmLink, DeviceLinkPending, DeviceLinkRead, DeviceLinkReadRequest, DeviceLinkRedeemRequest,
-    DeviceLinkStart, LINK_LIFETIME_SECONDS, LinkAddress, LinkComparison, LinkDigits, PairingId,
-    StartedLink, TrustedMachineKey,
+    DeviceLinkStart, LINK_LIFETIME_SECONDS, LinkAddress, LinkComparison, LinkDigits, LinkRecipient,
+    PairingId, StartedLink, TrustedMachineKey,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
@@ -247,16 +249,30 @@ impl Call<'_> {
         }
         let (session, trust) = self
             .service
-            .device_trust(self.origin.clone(), Vec::new(), &self.cancel, |chain, _| {
-                if !matching_machines(&chain, machine_keys.as_slice()) {
-                    return None;
-                }
-                chain
-                    .machines
-                    .iter()
-                    .find(|entry| entry.machine_id == &self.grant.identity.machine_id)
-                    .map(|entry| entry.identity_key.clone())
-            })
+            .device_trust(
+                self.origin.clone(),
+                Vec::new(),
+                &self.cancel,
+                |chain, history| {
+                    if let LinkRecipient::Machine { machine_id } = &proposal.recipient
+                        && !admits_machine(
+                            history,
+                            machine_id.as_str(),
+                            proposal.previous_enrollment.as_ref(),
+                        )
+                    {
+                        return None;
+                    }
+                    if !matching_machines(&chain, machine_keys.as_slice()) {
+                        return None;
+                    }
+                    chain
+                        .machines
+                        .iter()
+                        .find(|entry| entry.machine_id == &self.grant.identity.machine_id)
+                        .map(|entry| entry.identity_key.clone())
+                },
+            )
             .await?;
         self.grant.check(&session)?;
         if trust.ended.is_some() || trust.head != statement_head {

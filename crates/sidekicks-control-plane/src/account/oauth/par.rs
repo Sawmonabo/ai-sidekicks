@@ -11,13 +11,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::{SignedDuration, Timestamp};
 use sidekicks_contracts::account::oauth::{
-    OAuthErrorCode, OAuthPushedAuthorizationRequest, OAuthPushedAuthorizationResponse,
-    OAuthRequestUri,
+    OAuthErrorCode, OAuthErrorDescription, OAuthPushedAuthorizationRequest,
+    OAuthPushedAuthorizationResponse, OAuthRequestUri,
 };
 use sidekicks_contracts::account::sign_in::AccountSignInSource;
 use url::{Host, Url};
 
 use crate::account::AccountRoutes;
+use crate::account::link::recovery_owner;
 use crate::account::oauth::refusal::{OAuthForm, OAuthRefusal, add_no_store, refuse_proof};
 use crate::account::oauth::{OAUTH_PAR_PATH, SIGNED_IN_CODE_PATH};
 use crate::account::token::dpop_proof::{
@@ -82,16 +83,13 @@ where
         .checked_add(PUSHED_REQUEST_LIFETIME)
         .map_err(|error| internal(&error))?;
     let row = request_uri.as_str().to_owned();
-    let recorded = routes
+    routes
         .store
         .run_step(move |store| {
             record_pushed_request(store, &proof, &form, &row, now, expires_at, source)
         })
         .await
-        .map_err(|error| internal(&error))?;
-    if !recorded {
-        return Err(OAuthRefusal::refuse(OAuthErrorCode::InvalidDpopProof));
-    }
+        .map_err(|error| internal(&error))??;
     let mut response = (
         StatusCode::CREATED,
         Json(OAuthPushedAuthorizationResponse {
@@ -130,7 +128,7 @@ fn is_admitted_redirect(redirect_uri: &str, origin: &Url) -> bool {
 }
 
 // Clears the rows past both bounds, spends the proof's `jti` and writes the request's row, all in
-// one step; `false` when the proof's `jti` was already spent.
+// one step. A failed recovery never opens a browser with a replacement request.
 fn record_pushed_request<S: AccountStore>(
     store: &S,
     proof: &CheckedProof,
@@ -139,9 +137,24 @@ fn record_pushed_request<S: AccountStore>(
     now: Timestamp,
     expires_at: Timestamp,
     source: SourceAddress,
-) -> Result<bool, AccountStoreError> {
+) -> Result<Result<(), OAuthRefusal>, AccountStoreError> {
     if !record_proof_jti(store, proof, now)? {
-        return Ok(false);
+        return Ok(Err(OAuthRefusal::refuse(OAuthErrorCode::InvalidDpopProof)));
+    }
+    if let Some(previous) = &form.previous_enrollment
+        && recovery_owner(
+            store,
+            form.machine_id.as_str(),
+            previous,
+            form.identity_key.as_bytes(),
+            form.channel_key.as_bytes(),
+        )?
+        .is_none()
+    {
+        return Ok(Err(OAuthRefusal::refuse_with(
+            OAuthErrorCode::InvalidGrant,
+            OAuthErrorDescription::MachineKeyChanged,
+        )));
     }
     store.execute(
         "DELETE FROM authorization_requests WHERE expires_at < ?1 \
@@ -151,8 +164,9 @@ fn record_pushed_request<S: AccountStore>(
     store.execute(
         "INSERT INTO authorization_requests (request_uri, code_challenge, state, redirect_uri, \
          dpop_jkt, machine_id, identity_public_key, channel_public_key, machine_name, platform, \
-         service_version, expires_at, started_from, source_address, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+         service_version, expires_at, started_from, source_address, created_at, \
+         previous_enrollment) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         &[
             SqlValue::Text(request_uri.to_owned()),
             SqlValue::Text(form.code_challenge.as_str().to_owned()),
@@ -175,7 +189,12 @@ fn record_pushed_request<S: AccountStore>(
             ),
             SqlValue::Text(source.0),
             SqlValue::Integer(now.as_second()),
+            form.previous_enrollment
+                .as_ref()
+                .map_or(SqlValue::Null, |hash| {
+                    SqlValue::Text(hash.as_str().to_owned())
+                }),
         ],
     )?;
-    Ok(true)
+    Ok(Ok(()))
 }

@@ -72,6 +72,7 @@ pub(crate) struct PendingRequest {
     identity_public_key: Vec<u8>,
     #[serde_as(as = "serde_with::Bytes")]
     channel_public_key: Vec<u8>,
+    previous_enrollment: Option<TrustStatementHash>,
     state: OAuth32ByteValue,
     redirect_uri: String,
 }
@@ -86,6 +87,7 @@ impl PendingRequest {
         let mut rows: Vec<Self> = store.query(
             "SELECT r.machine_id, r.machine_name, r.identity_public_key, r.channel_public_key, \
              r.platform, r.source_address, r.created_at, r.state, r.redirect_uri, r.code_challenge, \
+             r.previous_enrollment, \
              r.pending_identity_ref, r.pending_display_name, r.pending_credential, \
              r.challenge_nonce, r.machine_added, u.id AS user_id, \
              m.public_key AS enrolled_key \
@@ -99,6 +101,9 @@ impl PendingRequest {
         };
         if let Some(user) = &row.user_id {
             row.head = read_chain_head(store, user, row.machine_id.as_str())?;
+        }
+        if row.previous_enrollment.is_some() && row.action() != Action::SignIn {
+            return Ok(None);
         }
         Ok(Some(row))
     }

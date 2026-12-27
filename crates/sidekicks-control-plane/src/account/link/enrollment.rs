@@ -2,17 +2,54 @@
 //! compared. Both passkey and two-client enrollments record devices here.
 
 use jiff::Timestamp;
-use sidekicks_contracts::device::link::proof::valid_keys;
+use sidekicks_contracts::device::link::proof::{machine_link, valid_keys};
 use sidekicks_contracts::device::{
     AppVersion, DeviceLinkRedeemRequest, LinkHost, LinkRecipient, LinkStatement,
 };
 use sidekicks_contracts::trust_statement::{
-    DeviceLinkedStatement, IdentityPublicKey, MachineIdentityKey,
+    ChannelPublicKey, DeviceLinkedStatement, IdentityPublicKey, MachineIdentityKey, TrustStatement,
+    TrustStatementHash,
 };
 
 use crate::account::machine;
 use crate::account::token::issuer::FamilyOwner;
-use crate::account_store::{AccountStore, AccountStoreError, SqlValue};
+use crate::account_store::{AccountStore, AccountStoreError, SqlValue, list_chain};
+
+/// A lost claim can use normal passkey authentication only for the exact active link.
+/// Never approve adding a key, replacing one or reopening a later removal.
+pub(in crate::account) fn recovery_owner(
+    store: &impl AccountStore,
+    id: &str,
+    previous: &TrustStatementHash,
+    identity: &[u8],
+    channel: &[u8],
+) -> Result<Option<String>, AccountStoreError> {
+    let Some(machine) = machine::registered_key(store, id)? else {
+        return Ok(None);
+    };
+    if machine.public_key != identity {
+        return Ok(None);
+    }
+    let history = list_chain(store, &machine.user_id)?;
+    for (index, entry) in history.iter().enumerate().rev() {
+        match entry {
+            TrustStatement::MachineRemoved { machine_id, .. } if machine_id.as_str() == id => break,
+            TrustStatement::MachineAdded {
+                machine_id,
+                identity_key: MachineIdentityKey::Ed25519 { public_key },
+                channel_key: ChannelPublicKey::X25519 { public_key: other },
+                ..
+            } if machine_id.as_str() == id => {
+                let matches = public_key.as_bytes().as_slice() == identity
+                    && other.as_bytes().as_slice() == channel
+                    && machine_link(&history, index, Some(previous));
+                return Ok(matches.then_some(machine.user_id));
+            }
+            _ => {}
+        }
+    }
+    Ok(None)
+}
 
 pub(super) fn register<'a>(
     store: &impl AccountStore,

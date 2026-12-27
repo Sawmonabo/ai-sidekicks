@@ -116,6 +116,21 @@ export class Invitation {
       identityKey.publicKey === channelKey.publicKey
     )
       throw new Unverified();
+    if (recipient.kind === "machine") {
+      // A removed computer's latest addition is named by its immediate successor.
+      const history = trust.after(null);
+      if (!history || trust.machines.has(recipient.machineId)) throw new Unverified();
+      const latest = history.findLastIndex(
+        (entry) => entry.kind === "machine.added" && entry.machineId === recipient.machineId,
+      );
+      if (
+        latest < 0
+          ? proposal.previousEnrollment !== undefined
+          : !proposal.previousEnrollment ||
+            history[latest + 1]?.previousHash !== proposal.previousEnrollment
+      )
+        throw new Unverified();
+    } else if (proposal.previousEnrollment !== undefined) throw new Unverified();
     const raw = decoded(identityKey.publicKey);
     if (identityKey.algorithm === "ed25519") {
       if (ed25519.Point.fromBytes(raw).isSmallOrder()) throw new Unverified();

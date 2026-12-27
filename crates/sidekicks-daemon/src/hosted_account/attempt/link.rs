@@ -36,7 +36,7 @@ use tokio_util::sync::CancellationToken;
 use super::{Attempt, Grant, check_origin, generated_text, invalid_origin, parse_origin};
 use crate::hosted_account::oauth_client::{CALL_TIMEOUT, RelayOAuthError, read_procedure_reply};
 use crate::hosted_account::remote::{comparison_digits, proposal_proof};
-use crate::hosted_account::statements::verify_link;
+use crate::hosted_account::statements::{ClaimedLink, verify_link};
 use crate::hosted_account::{HostedSignIn, HostedSignInStart};
 
 struct Invitation {
@@ -65,7 +65,7 @@ impl HostedSignIn {
             return Err(HandlerError::Canceled);
         }
         let _replaced = self.replace_attempt(&mut session);
-        let grant = self.grant(&session, origin);
+        let mut grant = self.grant(&session, origin);
         let id = AccountSignInAttemptId::try_from(mint_uuid_v7())
             .expect("a minted UUID is an attempt id");
         session.attempt = Some(Attempt {
@@ -84,7 +84,7 @@ impl HostedSignIn {
             }));
         let service = Arc::clone(self);
         self.finishing.spawn(async move {
-            if let Err(outcome) = service.receive(id, &grant, invitation, deadline).await {
+            if let Err(outcome) = service.receive(id, &mut grant, invitation, deadline).await {
                 let mut session = service.session.lock().await;
                 if session.is_current(id) {
                     service.end_attempt(&mut session, Some(outcome));
@@ -97,12 +97,13 @@ impl HostedSignIn {
     async fn receive(
         self: &Arc<Self>,
         id: AccountSignInAttemptId,
-        grant: &Grant,
+        grant: &mut Grant,
         invitation: Invitation,
         deadline: SystemTime,
     ) -> Result<(), Outcome> {
         let Some(result) = grant
             .cancel
+            .clone()
             .run_until_cancelled(self.propose(grant, invitation))
             .await
         else {
@@ -147,9 +148,12 @@ impl HostedSignIn {
                 &calls,
                 &grant.origin,
                 pair.user_id,
-                &statement,
-                &proposal,
-                &reply,
+                ClaimedLink {
+                    statement: &statement,
+                    proposal: &proposal,
+                    comparison: &reply,
+                    rejoin: grant.rejoin.as_ref(),
+                },
             );
             return self
                 .accept(
@@ -182,7 +186,11 @@ impl HostedSignIn {
         });
     }
 
-    async fn propose(&self, grant: &Grant, invitation: Invitation) -> Result<Comparison, Outcome> {
+    async fn propose(
+        &self,
+        grant: &mut Grant,
+        invitation: Invitation,
+    ) -> Result<Comparison, Outcome> {
         // Only passkey sign-in can replace missing or changed keys.
         let keys = self.services.identity.key().await.map_err(|error| {
             failed(match error {
@@ -190,9 +198,17 @@ impl HostedSignIn {
                 _ => Failure::CredentialStoreUnavailable,
             })
         })?;
+        let keys = grant
+            .enrollment(&self.services, keys, true)
+            .await
+            .map_err(failed)?;
         let MachineIdentityKey::Ed25519 { public_key } = keys.identity_key;
         let mut proposal = DeviceLinkRedeemRequest {
             pairing_id: invitation.pairing_id,
+            previous_enrollment: grant
+                .rejoin
+                .as_ref()
+                .map(|item| item.previous.addition.clone()),
             recipient: LinkRecipient::Machine {
                 machine_id: self.services.machines.machine_id().clone(),
             },

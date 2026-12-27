@@ -19,11 +19,12 @@ use sidekicks_contracts::account::oauth::{
     OAuthTokenTypeDpop,
 };
 use sidekicks_contracts::trust_statement::{
-    MachineAddedStatement, MachineIdentityKey, TrustStatementSignature,
+    MachineAddedStatement, MachineIdentityKey, TrustStatementHash, TrustStatementSignature,
 };
 use sidekicks_contracts::webauthn::ceremony::ACCESS_TOKEN_LIFETIME_SECONDS;
 
 use crate::account::devices::Changes;
+use crate::account::link::recovery_owner;
 use crate::account::machine;
 use crate::account::oauth::OAUTH_TOKEN_PATH;
 use crate::account::oauth::refusal::{OAuthFormPairs, OAuthRefusal, add_no_store, refuse_proof};
@@ -179,6 +180,9 @@ struct PushedRequest {
     machine_id: String,
     #[serde_as(as = "serde_with::Bytes")]
     identity_public_key: Vec<u8>,
+    #[serde_as(as = "serde_with::Bytes")]
+    channel_public_key: Vec<u8>,
+    previous_enrollment: Option<TrustStatementHash>,
     machine_name: String,
     platform: String,
     service_version: String,
@@ -252,7 +256,8 @@ fn redeem_code<S: AccountStore>(
     let refuse = |error| Ok(Err(OAuthRefusal::refuse(error)));
     let rows: Vec<PushedRequest> = store.query(
         "SELECT redirect_uri, code_challenge, dpop_jkt, machine_id, identity_public_key, \
-         machine_name, platform, service_version, approved_user_id, approved_prior_key, \
+         channel_public_key, previous_enrollment, machine_name, platform, service_version, \
+         approved_user_id, approved_prior_key, \
          code_expires_at, issued_family_id, first_passkey_proof, machine_added \
          FROM authorization_requests WHERE authorization_code = ?1",
         &[SqlValue::Text(form.code.as_str().to_owned())],
@@ -295,6 +300,21 @@ fn redeem_code<S: AccountStore>(
     let Some(user) = read_user(store, &user_id)? else {
         return refuse(OAuthErrorCode::InvalidGrant);
     };
+    if let Some(previous) = &row.previous_enrollment
+        && (addition.is_some()
+            || row.first_passkey_proof.is_some()
+            || recovery_owner(
+                store,
+                &row.machine_id,
+                previous,
+                &row.identity_public_key,
+                &row.channel_public_key,
+            )?
+            .as_ref()
+                != Some(&user_id))
+    {
+        return refuse(OAuthErrorCode::InvalidGrant);
+    }
     let first_passkey: Option<OAuthFirstPasskey> = row
         .first_passkey_proof
         .as_deref()

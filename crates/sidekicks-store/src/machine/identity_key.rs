@@ -17,6 +17,7 @@ use std::time::Duration;
 use ed25519_dalek::{Signature, Signer as _, SigningKey};
 use rusqlite::named_params;
 use rusqlite::types::Value;
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::daemon::status::{
     DaemonMachineKey, DaemonMachineKeyCause, DaemonMachineKeyState,
 };
@@ -39,6 +40,9 @@ use crate::database::statement::{StatementBindings, WriteStatement, text_binding
 use crate::database::writer::{DatabaseWriter, WriteError};
 use crate::machine::local::LocalMachine;
 
+mod rejoin;
+pub use rejoin::Rejoin;
+
 // The bytes of a public half and of the channel key's secret.
 const KEY_LENGTH: usize = 32;
 
@@ -55,7 +59,7 @@ const UPDATE_CHANNEL_PIN_SQL: &str =
     "UPDATE local_machine SET channel_public_key = @publicKey WHERE machine_id = @machineId";
 
 /// The public halves of this machine's two keys.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinePublicKeys {
     /// The identity key, which every linked device pins.
     pub identity_key: MachineIdentityKey,
@@ -310,7 +314,23 @@ impl MachineKeyStore {
         if let Some(key) = Key::cached(cached) {
             return Ok(Arc::clone(key));
         }
-        let read = self.read_or_mint::<Key>().await;
+        let mut read = self.read_or_mint::<Key>().await;
+        if matches!(
+            read,
+            Err(IdentityKeyError::Changed | IdentityKeyError::Lost)
+        ) {
+            match self.finish_rejoin(cached).await {
+                Ok(true) => {
+                    return Ok(Arc::clone(
+                        Key::cached(cached)
+                            .as_ref()
+                            .expect("both rejoined keys are held"),
+                    ));
+                }
+                Ok(false) => {}
+                Err(error) => read = Err(error),
+            }
+        }
         self.record(RecordedKeys::One(Key::ROLE), read.as_ref().map(|_key| ()));
         Ok(Arc::clone(Key::cached(cached).insert(Arc::new(read?))))
     }
@@ -364,22 +384,26 @@ impl MachineKeyStore {
         *cached = CachedKeys::default();
         self.write_pins(&[(KeyRole::Identity, None), (KeyRole::Channel, None)])
             .await?;
-        let identity_seed = random_seed()?;
-        let channel_seed = random_seed()?;
-        self.write_item(&self.identity_account, &identity_seed)
-            .await?;
-        self.write_item(&self.channel_account, &channel_seed)
-            .await?;
-        let identity = Resolved::<SigningKey>::of_seed(&identity_seed);
-        let channel = Resolved::<StaticSecret>::of_seed(&channel_seed);
+        let (identity, channel) = self.write_pair(&random_seed()?, &random_seed()?).await?;
         self.write_pins(&[
             (KeyRole::Identity, Some(identity.public_half)),
             (KeyRole::Channel, Some(channel.public_half)),
         ])
         .await?;
-        let identity = cached.identity.insert(Arc::new(identity));
-        let channel = cached.channel.insert(Arc::new(channel));
-        Ok(public_keys(identity, channel))
+        Ok(cached.hold(identity, channel))
+    }
+
+    async fn write_pair(
+        &self,
+        identity_seed: &Seed,
+        channel_seed: &Seed,
+    ) -> Result<(Resolved<SigningKey>, Resolved<StaticSecret>), IdentityKeyError> {
+        self.write_item(&self.identity_account, identity_seed)
+            .await?;
+        self.write_item(&self.channel_account, channel_seed).await?;
+        let identity = Resolved::<SigningKey>::of_seed(identity_seed);
+        let channel = Resolved::<StaticSecret>::of_seed(channel_seed);
+        Ok((identity, channel))
     }
 
     // The credential-store account of the key `role` names.
@@ -605,6 +629,18 @@ impl KeyOutcomes {
 struct CachedKeys {
     identity: Option<Arc<Resolved<SigningKey>>>,
     channel: Option<Arc<Resolved<StaticSecret>>>,
+}
+
+impl CachedKeys {
+    fn hold(
+        &mut self,
+        identity: Resolved<SigningKey>,
+        channel: Resolved<StaticSecret>,
+    ) -> MachinePublicKeys {
+        let identity = self.identity.insert(Arc::new(identity));
+        let channel = self.channel.insert(Arc::new(channel));
+        public_keys(identity, channel)
+    }
 }
 
 // The public halves of both keys.

@@ -16,7 +16,7 @@ use crate::release_manifest::ReleaseVersion;
 use crate::session::id::UserId;
 use crate::trust_statement::{
     ChallengeNonce, MachineAddedStatement, PasskeyId, PasskeyPublicKey, PlatformDescription,
-    TrustName,
+    TrustName, TrustStatementHash,
 };
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::WebAddress;
@@ -110,6 +110,14 @@ pub struct OAuthPushedAuthorizationRequest {
     )]
     #[schemars(with = "OAuth32ByteValue")]
     pub dpop_jkt: Option<OAuth32ByteValue>,
+    /// Recover only an already confirmed link that followed this exact removed enrollment.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "TrustStatementHash")]
+    pub previous_enrollment: Option<TrustStatementHash>,
     /// The machine signing in.
     pub machine_id: MachineId,
     /// The machine's Ed25519 identity key, standard base64.
