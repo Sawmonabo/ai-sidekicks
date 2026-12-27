@@ -5,18 +5,20 @@
 import "./HighlightedSource.css";
 import { useMemo, useRef } from "react";
 import {
+  HIGHLIGHT_SOURCE_MAX_BYTES,
   HIGHLIGHT_SPAN_CLASSES,
   HIGHLIGHT_SPAN_WIDTH,
   type HighlightLanguage,
 } from "@ai-sidekicks/contracts/highlight";
 
-import { canHighlight, type CodeSpanReader } from "./code-span-reader.js";
+import type { CodeSpanReader } from "./code-span-reader.js";
 import { useCodeSpans } from "./hooks/useCodeSpans.js";
 import { useSyntaxSelection } from "./hooks/useSyntaxSelection.js";
 
 /** What one colored source is drawn from. */
 export interface HighlightedSourceProps {
   readonly source: string;
+  readonly isSettled: boolean;
   readonly language: HighlightLanguage | undefined;
   readonly codeSpanReader: CodeSpanReader;
 }
@@ -25,11 +27,14 @@ export interface HighlightedSourceProps {
 export function HighlightedSource(props: HighlightedSourceProps): React.JSX.Element {
   const code = useRef<HTMLElement>(null);
   const whenUnselected = useSyntaxSelection(code);
-  const source = useMemo(
-    () => (props.language && canHighlight(props.source) ? props.source : undefined),
-    [props.language, props.source],
-  );
-  const spans = useCodeSpans(source, props.language, props.codeSpanReader, whenUnselected);
+  const source = useMemo(() => {
+    if (!props.language) return undefined;
+    const end = props.isSettled ? props.source.length : props.source.lastIndexOf("\n") + 1;
+    if (end === 0) return undefined;
+    // An oversized block can still redisplay cached lines. Never hold the rest for a lookup.
+    return props.source.slice(0, Math.min(end, HIGHLIGHT_SOURCE_MAX_BYTES));
+  }, [props.language, props.source, props.isSettled]);
+  const spans = useCodeSpans(source, props.language, props.codeSpanReader, whenUnselected, "fence");
   return (
     <code ref={code}>
       <HighlightedRange text={props.source} spans={spans} start={0} />

@@ -40,8 +40,8 @@ import { MathBlock } from "./MathBlock.js";
 /** Everything the mapper needs that is not the node itself. */
 export interface MarkdownRenderContext {
   /**
-   * Whether the containing block has settled. Decides math, diagrams and highlighting, all of
-   * which are wrong when fed a prefix.
+   * Whether the containing block has settled. Math and diagrams need the full source.
+   * Code accepts complete lines before its final one settles.
    */
   readonly isSettled: boolean;
   /** A thought keeps its inline typography without making addresses interactive. */
@@ -61,7 +61,7 @@ export interface MarkdownRenderContext {
    * stays a pure function of the parse and never reads or writes state during render.
    */
   readonly definedFootnoteIdentifiers: ReadonlySet<string>;
-  /** Where a settled code block's colors come from. */
+  /** Where a code block's colors come from. */
   readonly codeSpanReader: CodeSpanReader;
   /**
    * Draws one of a code or diagram block's own copies, or `undefined` for a body whose blocks

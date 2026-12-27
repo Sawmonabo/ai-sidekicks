@@ -51,7 +51,7 @@ describe("a settled code block", () => {
 });
 
 describe("a block that asks nothing", () => {
-  it("a block still streaming is never colored", async () => {
+  it("a streaming block with only an unfinished line asks for no colors", async () => {
     // Its text changes every frame, and the colors of an unfinished line would ripple
     // as the grammar's reading of it changed under the reader.
     const { bridge, calls } = answeringSpans([0, 5, 0]);

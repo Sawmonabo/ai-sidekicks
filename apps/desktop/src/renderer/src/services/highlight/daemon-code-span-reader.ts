@@ -7,8 +7,10 @@ import {
   codeSpanKey,
   type CodeSpanReader,
   type CodeSpanRequest,
+  type HeldCodeSpans,
 } from "#renderer/components/Markdown/highlight/code-span-reader.js";
 import { ByteBoundedCache } from "#renderer/lib/byte-bounded-cache.js";
+import { hashOf } from "#renderer/lib/text/hash.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import {
   diagnosticStampAt,
@@ -31,8 +33,18 @@ export class DaemonCodeSpanReader implements CodeSpanReader {
     this.#cache = codeSpanCaches.cacheFor(bridge);
   }
 
-  public heldSpans(request: CodeSpanRequest): Uint32Array | undefined {
-    return this.#cache.spans.get(codeSpanKey(request));
+  public heldSpans(request: CodeSpanRequest, includePrefix: boolean): HeldCodeSpans | undefined {
+    const key = codeSpanKey(request);
+    const exact = this.#cache.spans.get(key);
+    if (exact || !includePrefix) return exact;
+    const group = firstLineOf(key);
+    const candidates = group === undefined ? undefined : this.#cache.completed.get(group);
+    if (!candidates) return undefined;
+    let longest: string | undefined;
+    for (const prefix of candidates) {
+      if (prefix.length > (longest?.length ?? 0) && key.startsWith(prefix)) longest = prefix;
+    }
+    return longest ? this.#cache.spans.get(longest) : undefined;
   }
 
   public async readSpans(
@@ -47,7 +59,7 @@ export class DaemonCodeSpanReader implements CodeSpanReader {
     const held = spans.get(key);
     if (held !== undefined) {
       previous?.release();
-      return held;
+      return held.spans;
     }
     // A block can move on while other blocks still need its call. Keep the transport ID
     // reserved until the last reader releases it, so supersession cannot strand those blocks.
@@ -111,13 +123,24 @@ export class DaemonCodeSpanReader implements CodeSpanReader {
       return undefined;
     }
     const spans = Uint32Array.from(reply.value.spans);
-    this.#cache.spans.set(codeSpanKey(request), spans);
+    const key = codeSpanKey(request);
+    const entry = { key, spans };
+    const cache = this.#cache;
+    cache.spans.set(key, entry);
+    // Index only complete lines actually retained by the cache. The index owns no spans.
+    if (key.endsWith("\n") && cache.spans.get(key) === entry) {
+      const group = firstLineOf(key)!;
+      const prefixes = cache.completed.get(group) ?? new Set<string>();
+      prefixes.add(key);
+      cache.completed.set(group, prefixes);
+    }
     return spans;
   }
 }
 
 interface SpanCache {
-  readonly spans: ByteBoundedCache<Uint32Array>;
+  readonly spans: ByteBoundedCache<HeldCodeSpans>;
+  readonly completed: Map<number, Set<string>>;
   readonly pending: Map<string, PendingRead>;
   readonly blocks: Map<string, { readonly key: string; readonly release: () => void }>;
   readonly inUse: Set<string>;
@@ -141,10 +164,19 @@ class CodeSpanCaches {
   public cacheFor(bridge: PlatformBridge): SpanCache {
     let cache = this.#cachesByBridge.get(bridge);
     if (cache === undefined) {
+      const completed = new Map<number, Set<string>>();
       cache = {
-        spans: new ByteBoundedCache<Uint32Array>(
+        completed,
+        spans: new ByteBoundedCache<HeldCodeSpans>(
           codeSpanCacheByteCap(bridge.app.physicalMemoryBytes),
-          (spans) => spans.byteLength,
+          (entry) => entry.spans.byteLength,
+          ({ key }) => {
+            if (!key.endsWith("\n")) return;
+            const group = firstLineOf(key)!;
+            const prefixes = completed.get(group);
+            prefixes?.delete(key);
+            if (prefixes?.size === 0) completed.delete(group);
+          },
         ),
         pending: new Map(),
         blocks: new Map(),
@@ -157,3 +189,11 @@ class CodeSpanCaches {
 }
 
 const codeSpanCaches = new CodeSpanCaches();
+
+/** The language and first complete line narrow a remount lookup to possible continuations. */
+function firstLineOf(key: string): number | undefined {
+  const end = key.indexOf("\n");
+  // A short index key cannot keep an evicted source alive through a substring.
+  // The lookup compares the actual text of every candidate.
+  return end === -1 ? undefined : hashOf(key.slice(0, end + 1));
+}
