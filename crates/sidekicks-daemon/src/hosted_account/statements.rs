@@ -16,7 +16,7 @@ use sidekicks_contracts::account::sign_in::{
 };
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::channel::PeerId;
-use sidekicks_contracts::device::link::proof::machine_link;
+use sidekicks_contracts::device::link::proof::{first_peer, machine_link};
 use sidekicks_contracts::device::{
     DeviceLinkRedeemRequest, DeviceLinkRedeemResponse, DeviceStatementList,
     DeviceStatementListRequest, LinkStatement, MachineKeyReplacement, TrustedMachineKey,
@@ -61,7 +61,13 @@ pub(super) async fn verify_sign_in(
     if let Some(rejoin) = rejoin {
         if reply.sidekicks_first_passkey.is_some()
             || reply.sidekicks_machine_added.is_some()
-            || request.previous_enrollment.as_ref() != Some(&rejoin.previous.addition)
+            || request.previous_enrollment.as_ref()
+                != rejoin
+                    .previous
+                    .retained
+                    .as_ref()
+                    .map(|record| &record.addition)
+            || request.earlier_proposals != rejoin.earlier_proposals()
         {
             return Err(Failure::Refused);
         }
@@ -313,18 +319,27 @@ pub(super) async fn verify_trust<T>(
     let origins = [origin.as_str().to_owned()];
     let mut statements = services.machines.read_trust(origin, user_id).await?;
     let retained = statements.len();
-    if let Some(candidate) = rejoin
-        && PriorEnrollment::from_history(
-            origin,
-            user_id,
-            services.machines.machine_id(),
-            &candidate.previous.keys,
-            &statements,
-        )
-        .as_ref()
-            != Some(&candidate.previous)
-    {
-        return Err(TrustError::Invalid);
+    if let Some(candidate) = rejoin {
+        let pinned = &candidate.previous;
+        if &candidate.origin != origin
+            || &pinned.machine_id != services.machines.machine_id()
+            || match &pinned.retained {
+                Some(_) => {
+                    PriorEnrollment::from_history(
+                        origin,
+                        user_id,
+                        &pinned.machine_id,
+                        &pinned.keys,
+                        &statements,
+                    )
+                    .as_ref()
+                        != Some(pinned)
+                }
+                None => !statements.is_empty(),
+            }
+        {
+            return Err(TrustError::Invalid);
+        }
     }
     let after = statements.last().map(statement_hash);
     let mut caller = None;
@@ -402,9 +417,32 @@ pub(super) async fn verify_trust<T>(
     {
         return Err(TrustError::Invalid);
     }
-    let previous = rejoin.map(|candidate| &candidate.previous.addition);
+    let mut first_proposal = retained;
+    let previous = if let Some(candidate) = rejoin {
+        let prior = &candidate.previous;
+        Some(if let Some(record) = &prior.retained {
+            record.addition.clone()
+        } else {
+            let MachineIdentityKey::Ed25519 { public_key } = &prior.keys.identity_key;
+            let ChannelPublicKey::X25519 {
+                public_key: channel,
+            } = &prior.keys.channel_key;
+            let (position, addition) = first_peer(
+                &statements,
+                machine_id.as_str(),
+                public_key.as_bytes(),
+                channel.as_bytes(),
+            )
+            .ok_or(TrustError::Invalid)?;
+            first_proposal = position + 1;
+            addition
+        })
+    } else {
+        None
+    };
     if (link.is_some() || rejoin.is_some())
-        && (latest.position < retained || !machine_link(&statements, latest.position, previous))
+        && (latest.position < first_proposal
+            || !machine_link(&statements, latest.position, previous.as_ref()))
     {
         return Err(TrustError::Invalid);
     }
@@ -419,7 +457,7 @@ pub(super) async fn verify_trust<T>(
         // and names were shown at the instant of enrollment.
         let before = check_chain(&statements[..latest.position], &verified)
             .map_err(|_broken| TrustError::Invalid)?;
-        if proposal.previous_enrollment.as_ref() != previous
+        if proposal.previous_enrollment != rejoin.map(Rejoin::predecessor)
             || !statement.matches_proposal(proposal, &before.head_hash)
             || !matching_machines(&before, comparison.machine_keys.as_slice())
             || !matching_signer(&before, latest.statement, comparison)
@@ -441,7 +479,7 @@ pub(super) async fn verify_trust<T>(
                 .iter()
                 .chain(std::iter::once(&candidate.keys));
             let mut selected = None;
-            for statement in &statements[retained..=latest.position] {
+            for statement in &statements[first_proposal..=latest.position] {
                 if let TrustStatement::MachineAdded {
                     machine_id: id,
                     identity_key,

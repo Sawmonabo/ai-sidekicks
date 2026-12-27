@@ -6,13 +6,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::json;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use super::{DeviceLinkRedeemRequest, LinkHost, LinkRecipient, TrustedMachineKey};
+use super::{DeviceLinkRedeemRequest, LinkHost, LinkPredecessor, LinkRecipient, TrustedMachineKey};
 use crate::account::oauth::OAuth32ByteValue;
 use crate::canonical_json::{CanonicalBytes, canonicalize_json};
 use crate::trust::canonical::statement_hash;
 use crate::trust::chain::{device_key_bytes, machine_key_bytes};
 use crate::trust_statement::{
-    ChannelPublicKey, IdentityPublicKey, TrustStatement, TrustStatementHash,
+    ChannelPublicKey, IdentityPublicKey, MachineIdentityKey, TrustStatement, TrustStatementHash,
     TrustStatementSignature,
 };
 
@@ -26,6 +26,68 @@ pub fn valid_proposal(request: &DeviceLinkRedeemRequest) -> bool {
             &request.identity_key,
             &request.channel_key,
         )
+}
+
+/// Only the first addition of this id can explain a claimant with no retained history.
+/// An account opening, passkey grant or later replacement is ineligible.
+pub fn first_peer(
+    history: &[TrustStatement],
+    id: &str,
+    identity: &[u8],
+    channel: &[u8],
+) -> Option<(usize, TrustStatementHash)> {
+    for (index, statement) in history.iter().enumerate() {
+        if let TrustStatement::MachineAdded {
+            machine_id,
+            identity_key: MachineIdentityKey::Ed25519 { public_key },
+            channel_key:
+                ChannelPublicKey::X25519 {
+                    public_key: transport,
+                },
+            signatures,
+            ..
+        } = statement
+            && machine_id.as_str() == id
+        {
+            return (index > 0
+                && peer_signed(signatures.as_slice())
+                && public_key.as_bytes().as_slice() == identity
+                && transport.as_bytes().as_slice() == channel)
+                .then(|| (index, statement_hash(statement)));
+        }
+    }
+    None
+}
+
+impl LinkPredecessor {
+    /// Resolve the proposed predecessor inside this account's verified history.
+    pub fn resolve(&self, history: &[TrustStatement], id: &str) -> Option<TrustStatementHash> {
+        match self {
+            Self::Retained { addition } => Some(addition.clone()),
+            Self::Unclaimed {
+                identity_key: MachineIdentityKey::Ed25519 { public_key },
+                channel_key:
+                    ChannelPublicKey::X25519 {
+                        public_key: transport,
+                    },
+            } => first_peer(history, id, public_key.as_bytes(), transport.as_bytes())
+                .map(|(_, hash)| hash),
+        }
+    }
+}
+
+/// A predecessor that fails to resolve never becomes an ordinary first link.
+pub fn admits_proposal(
+    history: &[TrustStatement],
+    id: &str,
+    proposal: &DeviceLinkRedeemRequest,
+) -> bool {
+    match &proposal.previous_enrollment {
+        Some(prior) => prior
+            .resolve(history, id)
+            .is_some_and(|hash| admits_machine(history, id, Some(&hash))),
+        None => admits_machine(history, id, None),
+    }
 }
 
 /// At a verified head, a link may introduce a new id or follow a removed addition.

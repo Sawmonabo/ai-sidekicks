@@ -148,16 +148,15 @@ fn record_pushed_request<S: AccountStore>(
         .as_ref()
         .map(|keys| keys.decode())
         .unwrap_or_default();
-    if !earlier.len().is_multiple_of(RECOVERY_PAIR_BYTES)
-        || (!earlier.is_empty() && form.previous_enrollment.is_none())
-    {
+    if !earlier.len().is_multiple_of(RECOVERY_PAIR_BYTES) {
         return Ok(Err(OAuthRefusal::refuse(OAuthErrorCode::InvalidRequest)));
     }
-    if let Some(previous) = &form.previous_enrollment {
+    let mut previous = form.previous_enrollment.clone();
+    if previous.is_some() || !earlier.is_empty() {
         let Some(link) = recovery_owner(
             store,
             form.machine_id.as_str(),
-            previous,
+            previous.as_ref(),
             &identity,
             &channel,
             &earlier,
@@ -170,6 +169,7 @@ fn record_pushed_request<S: AccountStore>(
         };
         identity = link.identity;
         channel = link.channel;
+        previous = Some(link.previous);
     }
     store.execute(
         "DELETE FROM authorization_requests WHERE expires_at < ?1 \
@@ -204,11 +204,9 @@ fn record_pushed_request<S: AccountStore>(
             ),
             SqlValue::Text(source.0),
             SqlValue::Integer(now.as_second()),
-            form.previous_enrollment
-                .as_ref()
-                .map_or(SqlValue::Null, |hash| {
-                    SqlValue::Text(hash.as_str().to_owned())
-                }),
+            previous.as_ref().map_or(SqlValue::Null, |hash| {
+                SqlValue::Text(hash.as_str().to_owned())
+            }),
         ],
     )?;
     Ok(Ok(()))

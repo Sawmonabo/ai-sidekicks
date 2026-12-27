@@ -14,6 +14,7 @@ use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 
+use super::identity_key::OpeningPins;
 use super::registry::MachineRegistry;
 use super::registry::trust::TrustedSuffix;
 use crate::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool, ReadLength};
@@ -154,6 +155,7 @@ pub async fn record_hosted_sign_in(
     relay_spki: Option<Sha256Hex>,
     user: AccountReadResponse,
     trust: TrustedSuffix,
+    opening: Option<OpeningPins<'_>>,
 ) -> Result<HostedAccount, WriteError> {
     let mut bindings = identity_bindings(relay_origin, &user);
     bindings.push(nullable_text_binding(
@@ -169,8 +171,14 @@ pub async fn record_hosted_sign_in(
         bindings: StatementBindings::Named(bindings),
         expected_row_count: Some(1),
     }];
+    if let Some(pins) = &opening {
+        writes.push(pins.write.clone());
+    }
     trust.append_to(&mut writes, relay_origin, user.user_id);
     machines.register_local_owner(writes).await?;
+    if let Some(pins) = opening {
+        pins.finish().await;
+    }
     Ok(HostedAccount {
         relay_origin: relay_origin.clone(),
         relay_spki,

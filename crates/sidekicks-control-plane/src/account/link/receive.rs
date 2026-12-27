@@ -5,12 +5,16 @@ use axum::Json;
 use axum::extract::{Extension, State};
 use axum::response::{IntoResponse, Response};
 use jiff::Timestamp;
-use sidekicks_contracts::device::link::proof::{admits_machine, machine_link, valid_proposal};
+use sidekicks_contracts::device::link::proof::{
+    admits_machine, admits_proposal, first_peer, machine_link, valid_proposal,
+};
 use sidekicks_contracts::device::{
     DeviceLinkClaimRequest, DeviceLinkClaimResponse, DeviceLinkPending, DeviceLinkRedeemRequest,
     DeviceLinkRedeemResponse, LinkRecipient,
 };
-use sidekicks_contracts::trust_statement::{IdentityPublicKey, MachineIdentityKey, TrustStatement};
+use sidekicks_contracts::trust_statement::{
+    ChannelPublicKey, IdentityPublicKey, MachineIdentityKey, TrustStatement,
+};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 
 use super::pairing::Pairing;
@@ -64,16 +68,18 @@ pub(in crate::account) async fn redeem<S: SharedAccountStore, V, L>(
             let existing = row.pending()?;
             if let LinkRecipient::Machine { machine_id } = &request.recipient {
                 let history = list_chain(store, &row.user_id)?;
-                let previous = request.previous_enrollment.as_ref();
-                if machine::registered_key(store, machine_id.as_str())?.is_some()
-                    || !admits_machine(&history, machine_id.as_str(), previous)
-                {
+                if machine::registered_key(store, machine_id.as_str())?.is_some() {
                     return Ok(Err(ControlPlaneRefusal::refuse_statement()));
                 }
+                let admitted = admits_proposal(&history, machine_id.as_str(), &request);
                 if matches!(existing, DeviceLinkPending::Waiting {})
+                    && (admitted || request.previous_enrollment.is_none())
                     && retired_proposal(&history, machine_id.as_str(), &request)
                 {
                     return Ok(Err(ControlPlaneRefusal::refuse_machine_key_changed()));
+                }
+                if !admitted {
+                    return Ok(Err(ControlPlaneRefusal::refuse_statement()));
                 }
             }
             let pairing_id = request.pairing_id.clone();
@@ -118,12 +124,9 @@ fn retired_proposal(
     id: &str,
     proposal: &DeviceLinkRedeemRequest,
 ) -> bool {
-    let (
-        Some(previous),
-        IdentityPublicKey::Ed25519 {
-            public_key: proposed,
-        },
-    ) = (&proposal.previous_enrollment, &proposal.identity_key)
+    let IdentityPublicKey::Ed25519 {
+        public_key: proposed,
+    } = &proposal.identity_key
     else {
         return false;
     };
@@ -136,9 +139,20 @@ fn retired_proposal(
         } = statement
             && machine_id.as_str() == id
         {
-            return proposed == public_key
-                && channel_key == &proposal.channel_key
-                && machine_link(history, index, Some(previous));
+            if proposed != public_key || channel_key != &proposal.channel_key {
+                return false;
+            }
+            if let Some(prior) = &proposal.previous_enrollment {
+                return prior
+                    .resolve(history, id)
+                    .is_some_and(|hash| machine_link(history, index, Some(&hash)));
+            }
+            let ChannelPublicKey::X25519 {
+                public_key: channel,
+            } = channel_key;
+            return first_peer(history, id, proposed.as_bytes(), channel.as_bytes()).is_some_and(
+                |(first, hash)| first == index && admits_machine(history, id, Some(&hash)),
+            );
         }
     }
     false

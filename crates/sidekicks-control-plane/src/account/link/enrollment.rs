@@ -3,7 +3,7 @@
 
 use jiff::Timestamp;
 use sidekicks_contracts::account::oauth::RECOVERY_PAIR_BYTES;
-use sidekicks_contracts::device::link::proof::{machine_link, valid_keys};
+use sidekicks_contracts::device::link::proof::{first_peer, machine_link, valid_keys};
 use sidekicks_contracts::device::{
     AppVersion, DeviceLinkRedeemRequest, LinkHost, LinkRecipient, LinkStatement,
 };
@@ -18,6 +18,7 @@ use crate::account_store::{AccountStore, AccountStoreError, SqlValue, list_chain
 
 /// The one already registered link selected from the proposed public pairs.
 pub(in crate::account) struct RegisteredLink {
+    pub(in crate::account) previous: TrustStatementHash,
     pub(in crate::account) user: String,
     pub(in crate::account) identity: Vec<u8>,
     pub(in crate::account) channel: Vec<u8>,
@@ -28,13 +29,21 @@ pub(in crate::account) struct RegisteredLink {
 pub(in crate::account) fn recovery_owner(
     store: &impl AccountStore,
     id: &str,
-    previous: &TrustStatementHash,
+    previous: Option<&TrustStatementHash>,
     identity: &[u8],
     channel: &[u8],
     earlier: &[u8],
 ) -> Result<Option<RegisteredLink>, AccountStoreError> {
     let Some(machine) = machine::registered_key(store, id)? else {
         return Ok(None);
+    };
+    let (original, earlier) = if previous.is_none() {
+        let Some((first, rest)) = earlier.split_first_chunk::<RECOVERY_PAIR_BYTES>() else {
+            return Ok(None);
+        };
+        (Some(first), rest)
+    } else {
+        (None, earlier)
     };
     let submitted = if machine.public_key == identity {
         channel
@@ -48,6 +57,12 @@ pub(in crate::account) fn recovery_owner(
         channel
     };
     let history = list_chain(store, &machine.user_id)?;
+    let Some(previous) = previous.cloned().or_else(|| {
+        let (identity, channel) = original?.split_at(RECOVERY_PAIR_BYTES / 2);
+        first_peer(&history, id, identity, channel).map(|(_, hash)| hash)
+    }) else {
+        return Ok(None);
+    };
     for (index, entry) in history.iter().enumerate().rev() {
         match entry {
             TrustStatement::MachineRemoved { machine_id, .. } if machine_id.as_str() == id => break,
@@ -61,8 +76,9 @@ pub(in crate::account) fn recovery_owner(
                 let transport = other.as_bytes().as_slice();
                 let matches = machine.public_key == signing
                     && transport == submitted
-                    && machine_link(&history, index, Some(previous));
+                    && machine_link(&history, index, Some(&previous));
                 return Ok(matches.then(|| RegisteredLink {
+                    previous,
                     user: machine.user_id,
                     identity: machine.public_key,
                     channel: transport.to_vec(),

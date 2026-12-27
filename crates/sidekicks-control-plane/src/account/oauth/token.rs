@@ -306,7 +306,7 @@ fn redeem_code<S: AccountStore>(
             || recovery_owner(
                 store,
                 &row.machine_id,
-                previous,
+                Some(previous),
                 &row.identity_public_key,
                 &row.channel_public_key,
                 &[],

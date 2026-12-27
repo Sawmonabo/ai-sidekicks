@@ -13,12 +13,11 @@ use sidekicks_contracts::account::oauth::{
     OAuthResponseTypeCode,
 };
 use sidekicks_contracts::account::sign_in::{
-    AccountSignInAddress, AccountSignInAttemptId, AccountSignInCodeSubmitRequest,
+    AccountSelection, AccountSignInAddress, AccountSignInAttemptId, AccountSignInCodeSubmitRequest,
     AccountSignInFailureReason as Failure, AccountSignInLastAttempt, AccountSignInRequest,
     AccountSignInResponse, AccountSignInState, AccountSignInStep, AccountSignInWay,
 };
 use sidekicks_contracts::browser::SiteOrigin;
-use sidekicks_contracts::device::PairingId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
 use sidekicks_contracts::trust_statement::{ChannelPublicKey, MachineIdentityKey, TrustName};
@@ -34,7 +33,9 @@ use sidekicks_mcp::oauth::redirect_receiver::{
 };
 use sidekicks_mcp::sign_in::registration::{RELAY_ADDRESS, RelayAddress};
 use sidekicks_store::machine::hosted_account::record_hosted_sign_in;
-use sidekicks_store::machine::identity_key::{IdentityKeyError, MachinePublicKeys, Rejoin};
+use sidekicks_store::machine::identity_key::{
+    IdentityKeyError, MachinePublicKeys, Rejoin, RejoinRequest,
+};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{MutexGuard, OwnedMutexGuard, oneshot, watch};
 use tokio::time::{Instant, timeout_at};
@@ -279,7 +280,9 @@ impl HostedSignIn {
             result => result,
         }
         .map_err(|_error| Failure::CredentialStoreUnavailable)?;
-        let keys = grant.enrollment(&self.services, keys, None).await?;
+        let keys = grant
+            .enrollment(&self.services, keys, RejoinRequest::SignIn)
+            .await?;
         let MachineIdentityKey::Ed25519 {
             public_key: identity_key,
         } = keys.identity_key;
@@ -296,10 +299,12 @@ impl HostedSignIn {
             state: generated_text(CsrfToken::new_random_len(32).secret()),
             dpop_jkt: Some(generated_text(grant.key.thumbprint())),
             machine_id: self.services.machines.machine_id().clone(),
-            previous_enrollment: grant
-                .rejoin
-                .as_ref()
-                .map(|item| item.previous.addition.clone()),
+            previous_enrollment: grant.rejoin.as_ref().and_then(|item| {
+                item.previous
+                    .retained
+                    .as_ref()
+                    .map(|record| record.addition.clone())
+            }),
             earlier_proposals: grant.rejoin.as_ref().and_then(Rejoin::earlier_proposals),
             identity_key,
             channel_key,
@@ -588,26 +593,37 @@ impl HostedSignIn {
         };
         // Enqueuing the transaction commits the decision. Once queued it can finish even if
         // its waiter drops, so follow the receipt to completion before releasing the lock.
-        if let Some(rejoin) = &grant.rejoin
-            && let Err(error) = self
+        let opening = if let Some(rejoin) = &grant.rejoin {
+            let account = AccountSelection {
+                expected_relay_origin: grant.origin.clone(),
+                expected_user_id: user.user_id,
+            };
+            match self
                 .services
                 .identity
-                .install_rejoin(rejoin, &mut trust.suffix)
+                .install_rejoin(rejoin, &account, &mut trust.suffix)
                 .await
-        {
-            self.remove_incomplete(saving);
-            tracing::error!(
-                error = &error as &dyn std::error::Error,
-                "the verified machine keys could not be installed"
-            );
-            return Err(Failure::CredentialStoreUnavailable);
-        }
+            {
+                Ok(opening) => opening,
+                Err(error) => {
+                    self.remove_incomplete(saving);
+                    tracing::error!(
+                        error = &error as &dyn std::error::Error,
+                        "the verified machine keys could not be installed"
+                    );
+                    return Err(Failure::CredentialStoreUnavailable);
+                }
+            }
+        } else {
+            None
+        };
         let record = match record_hosted_sign_in(
             &self.services.machines,
             &grant.origin,
             grant.client.tls.pin(),
             user,
             trust.suffix,
+            opening,
         )
         .await
         {
@@ -667,7 +683,7 @@ impl Grant {
         &mut self,
         services: &HostedSignInStart,
         installed: MachinePublicKeys,
-        pairing: Option<&PairingId>,
+        request: RejoinRequest<'_>,
     ) -> Result<MachinePublicKeys, Failure> {
         let previous = services
             .machines
@@ -676,7 +692,7 @@ impl Grant {
             .map_err(|_error| Failure::CredentialStoreUnavailable)?;
         self.rejoin = services
             .identity
-            .rejoin(previous, pairing)
+            .rejoin(previous, &self.origin, request)
             .await
             .map_err(|_error| Failure::CredentialStoreUnavailable)?;
         Ok(self

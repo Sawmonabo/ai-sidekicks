@@ -28,7 +28,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_mcp::oauth::dpop_proof::send_signed;
 use sidekicks_mcp::oauth::redirect_receiver::REDEMPTION_BOUND;
-use sidekicks_store::machine::identity_key::IdentityKeyError;
+use sidekicks_store::machine::identity_key::{IdentityKeyError, Rejoin, RejoinRequest};
 use subtle::ConstantTimeEq as _;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -196,7 +196,7 @@ impl HostedSignIn {
         invitation: Invitation,
     ) -> Result<Comparison, Outcome> {
         // Only passkey sign-in can replace missing or changed keys.
-        let keys = self.services.identity.key().await.map_err(|error| {
+        let installed = self.services.identity.key().await.map_err(|error| {
             failed(match error {
                 IdentityKeyError::Lost | IdentityKeyError::Changed => Failure::MachineKeyChanged,
                 _ => Failure::CredentialStoreUnavailable,
@@ -207,17 +207,18 @@ impl HostedSignIn {
             return Err(failed(Failure::Refused));
         }
         let keys = grant
-            .enrollment(&self.services, keys, Some(&invitation.pairing_id))
+            .enrollment(
+                &self.services,
+                installed.clone(),
+                RejoinRequest::Link(&invitation.pairing_id),
+            )
             .await
             .map_err(failed)?;
         drop(session);
         let MachineIdentityKey::Ed25519 { public_key } = keys.identity_key;
         let mut proposal = DeviceLinkRedeemRequest {
             pairing_id: invitation.pairing_id,
-            previous_enrollment: grant
-                .rejoin
-                .as_ref()
-                .map(|item| item.previous.addition.clone()),
+            previous_enrollment: grant.rejoin.as_ref().map(Rejoin::predecessor),
             recipient: LinkRecipient::Machine {
                 machine_id: self.services.machines.machine_id().clone(),
             },
@@ -252,22 +253,34 @@ impl HostedSignIn {
                     {
                         return Err(failed(Failure::Refused));
                     }
-                    let current = grant
+                    if let Some(current) = &grant.rejoin {
+                        grant.rejoin = Some(
+                            self.services
+                                .identity
+                                .next_rejoin(current, &proposal.pairing_id)
+                                .await
+                                .map_err(|_error| failed(Failure::CredentialStoreUnavailable))?,
+                        );
+                    } else {
+                        grant
+                            .enrollment(
+                                &self.services,
+                                installed.clone(),
+                                RejoinRequest::FirstRetired(&proposal.pairing_id),
+                            )
+                            .await
+                            .map_err(failed)?;
+                    }
+                    let next = grant
                         .rejoin
                         .as_ref()
                         .ok_or_else(|| failed(Failure::Refused))?;
-                    let next = self
-                        .services
-                        .identity
-                        .next_rejoin(current, &proposal.pairing_id)
-                        .await
-                        .map_err(|_error| failed(Failure::CredentialStoreUnavailable))?;
                     let MachineIdentityKey::Ed25519 { public_key } = &next.keys.identity_key;
                     proposal.identity_key = IdentityPublicKey::Ed25519 {
                         public_key: public_key.clone(),
                     };
                     proposal.channel_key = next.keys.channel_key.clone();
-                    grant.rejoin = Some(next);
+                    proposal.previous_enrollment = Some(next.predecessor());
                     advanced = true;
                 }
                 Err(error) => return Err(error.outcome()),

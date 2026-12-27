@@ -120,6 +120,25 @@ export class Invitation {
       // A lost claim can leave the recipient several removed peer links behind.
       const history = trust.after(null);
       if (!history || trust.machines.has(recipient.machineId)) throw new Unverified();
+      const prior = proposal.previousEnrollment;
+      let previous = prior?.kind === "retained" ? prior.addition : undefined;
+      if (prior?.kind === "unclaimed") {
+        const index = history.findIndex(
+          (entry) => entry.kind === "machine.added" && entry.machineId === recipient.machineId,
+        );
+        const first = history[index];
+        if (
+          index <= 0 ||
+          first?.kind !== "machine.added" ||
+          first.signatures.length !== 1 ||
+          first.signatures[0]?.signer === "passkey" ||
+          first.identityKey.publicKey !== prior.identityKey.publicKey ||
+          first.channelKey.publicKey !== prior.channelKey.publicKey
+        )
+          throw new Unverified();
+        previous = history[index + 1]?.previousHash ?? undefined;
+        if (!previous) throw new Unverified();
+      }
       let removed = false;
       let found = false;
       for (let position = history.length - 1; position >= 0; position--) {
@@ -127,8 +146,8 @@ export class Invitation {
         if (entry?.kind === "machine.removed" && entry.machineId === recipient.machineId)
           removed = true;
         if (entry?.kind !== "machine.added" || entry.machineId !== recipient.machineId) continue;
-        if (!removed || !proposal.previousEnrollment) throw new Unverified();
-        if (history[position + 1]?.previousHash === proposal.previousEnrollment) {
+        if (!removed || !previous) throw new Unverified();
+        if (history[position + 1]?.previousHash === previous) {
           found = true;
           break;
         }

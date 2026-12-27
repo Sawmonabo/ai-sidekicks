@@ -13,7 +13,7 @@ use secrecy::{ExposeSecret as _, SecretBox};
 use sha2::Sha256;
 use sidekicks_contracts::account::oauth::OAuth32ByteValue;
 use sidekicks_contracts::device::link::proof::{
-    admits_machine, comparison_info, mac_input, valid_proposal,
+    admits_proposal, comparison_info, mac_input, valid_proposal,
 };
 use sidekicks_contracts::device::{
     ConfirmLink, DeviceLinkPending, DeviceLinkRead, DeviceLinkReadRequest, DeviceLinkRedeemRequest,
@@ -255,11 +255,7 @@ impl Call<'_> {
                 &self.cancel,
                 |chain, history| {
                     if let LinkRecipient::Machine { machine_id } = &proposal.recipient
-                        && !admits_machine(
-                            history,
-                            machine_id.as_str(),
-                            proposal.previous_enrollment.as_ref(),
-                        )
+                        && !admits_proposal(history, machine_id.as_str(), &proposal)
                     {
                         return None;
                     }

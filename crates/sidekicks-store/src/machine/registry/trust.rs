@@ -26,15 +26,23 @@ use crate::database::writer::WriteError;
 use crate::machine::identity_key::MachinePublicKeys;
 use crate::machine::local::record_local_machine_rename;
 
-/// A previous enrollment selects a candidate. The service must still verify its removal.
+/// The local history available after a successful sign-in.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PriorEnrollment {
+pub struct RetainedEnrollment {
     /// The account whose retained prefix contains the addition.
     pub account: AccountSelection,
-    /// The local machine named in the addition.
-    pub machine_id: MachineId,
     /// The exact signed addition, even if the computer was renamed.
     pub addition: TrustStatementHash,
+}
+
+/// The first link can have reached a peer without reaching this installation.
+/// The service must still verify the original addition and removal before installing keys.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PriorEnrollment {
+    /// Absent only when no history was retained.
+    pub retained: Option<RetainedEnrollment>,
+    /// The local machine named in the addition.
+    pub machine_id: MachineId,
     /// Both halves of the installed pair.
     pub keys: MachinePublicKeys,
 }
@@ -61,12 +69,14 @@ impl PriorEnrollment {
                     return None;
                 }
                 return Some(Self {
-                    account: AccountSelection {
-                        expected_relay_origin: origin.clone(),
-                        expected_user_id: user,
-                    },
+                    retained: Some(RetainedEnrollment {
+                        account: AccountSelection {
+                            expected_relay_origin: origin.clone(),
+                            expected_user_id: user,
+                        },
+                        addition: statement_hash(statement),
+                    }),
                     machine_id: id.clone(),
-                    addition: statement_hash(statement),
                     keys: keys.clone(),
                 });
             }
@@ -217,7 +227,13 @@ impl MachineRegistry {
                 Ok::<_, TrustReadError>(user)
             })
             .await?;
-        let Some(id) = retained else { return Ok(None) };
+        let Some(id) = retained else {
+            return Ok(Some(PriorEnrollment {
+                retained: None,
+                machine_id: self.machine_id().clone(),
+                keys: keys.clone(),
+            }));
+        };
         let user = UserId::new(&id).map_err(|_invalid| TrustReadError::Inconsistent)?;
         let history = self.read_trust(origin, user).await?;
         Ok(PriorEnrollment::from_history(

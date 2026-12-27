@@ -45,6 +45,29 @@ pub enum LinkHost {
 /// The proposed recipient of a grant. The caller comes only from the authenticated sign-in.
 pub type LinkRecipient = crate::channel::PeerId;
 
+/// The recipient's evidence of an earlier enrollment of this computer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum LinkPredecessor {
+    /// The exact addition retained after signing in.
+    Retained {
+        /// The hash in this computer's verified history.
+        addition: TrustStatementHash,
+    },
+    /// The very first peer link was removed before this computer received its history.
+    Unclaimed {
+        /// The original installed signing key.
+        identity_key: MachineIdentityKey,
+        /// The original installed channel key.
+        channel_key: ChannelPublicKey,
+    },
+}
+
 /// The new device's half of the link: its keys, its name and platform, and a SHA-256 HMAC under
 /// the link's secret, which never reaches the control plane.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -61,8 +84,8 @@ pub struct DeviceLinkRedeemRequest {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "TrustStatementHash")]
-    pub previous_enrollment: Option<TrustStatementHash>,
+    #[schemars(with = "LinkPredecessor")]
+    pub previous_enrollment: Option<LinkPredecessor>,
     /// Which app is enrolling.
     pub kind: LinkHost,
     /// The device's identity key.

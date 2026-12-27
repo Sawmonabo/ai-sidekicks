@@ -130,7 +130,8 @@ pub struct OAuthPushedAuthorizationRequest {
     )]
     #[schemars(with = "TrustStatementHash")]
     pub previous_enrollment: Option<TrustStatementHash>,
-    /// Earlier candidates bound to that same enrollment, for a lost or canceled claim.
+    /// Earlier candidates for a lost claim. Without a previous hash the first
+    /// pair identifies the original peer enrollment and cannot take the grant.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

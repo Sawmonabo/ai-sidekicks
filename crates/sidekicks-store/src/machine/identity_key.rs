@@ -41,7 +41,7 @@ use crate::database::writer::{DatabaseWriter, WriteError};
 use crate::machine::local::LocalMachine;
 
 mod rejoin;
-pub use rejoin::Rejoin;
+pub use rejoin::{OpeningPins, Rejoin, RejoinRequest};
 
 // The bytes of a public half and of the channel key's secret.
 const KEY_LENGTH: usize = 32;

@@ -10,8 +10,10 @@ use sidekicks_contracts::account::oauth::{
     MAX_EARLIER_PROPOSALS, OAuthEarlierProposals, RECOVERY_PAIR_BYTES,
 };
 use sidekicks_contracts::account::sign_in::AccountSelection;
-use sidekicks_contracts::device::PairingId;
+use sidekicks_contracts::browser::SiteOrigin;
+use sidekicks_contracts::device::{LinkPredecessor, PairingId};
 use sidekicks_contracts::trust_statement::{ChannelPublicKey, MachineIdentityKey, TrustStatement};
+use tokio::sync::MutexGuard;
 use x25519_dalek::StaticSecret;
 
 use super::{
@@ -19,11 +21,15 @@ use super::{
     RecordedKeys, Resolved, public_keys,
 };
 use crate::credential_store::seed_item::{Seed, encode_seed, item_seed, random_seed};
-use crate::database::statement::{StatementBindings, WriteStatement, text_binding};
+use crate::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use crate::machine::registry::trust::{PriorEnrollment, TrustedSuffix};
 
 /// Only the public halves can leave the store ahead of the sign-in decision.
 pub struct Rejoin {
+    /// Only this issuer may receive this pending proposal.
+    pub origin: SiteOrigin,
     /// The exact addition that must have been removed.
     pub previous: PriorEnrollment,
     /// The proposed keys, inactive until the signed enrollment is verified.
@@ -33,10 +39,28 @@ pub struct Rejoin {
 }
 
 impl Rejoin {
+    /// The private link MAC covers the same predecessor both signers resolve.
+    pub fn predecessor(&self) -> LinkPredecessor {
+        match &self.previous.retained {
+            Some(record) => LinkPredecessor::Retained {
+                addition: record.addition.clone(),
+            },
+            None => LinkPredecessor::Unclaimed {
+                identity_key: self.previous.keys.identity_key.clone(),
+                channel_key: self.previous.keys.channel_key.clone(),
+            },
+        }
+    }
+
     /// Encode the public halves for the flat pushed authorization form.
     pub fn earlier_proposals(&self) -> Option<OAuthEarlierProposals> {
         let mut pairs = Vec::with_capacity(self.earlier.len() * RECOVERY_PAIR_BYTES);
-        for pair in &self.earlier {
+        let original = self
+            .previous
+            .retained
+            .is_none()
+            .then_some(&self.previous.keys);
+        for pair in original.into_iter().chain(&self.earlier) {
             let (identity, channel) = halves(pair);
             pairs.extend_from_slice(identity);
             pairs.extend_from_slice(channel);
@@ -46,6 +70,7 @@ impl Rejoin {
 }
 
 struct Candidate {
+    origin: SiteOrigin,
     pairing: PairingId,
     identity: Seed,
     channel: Seed,
@@ -66,36 +91,45 @@ struct Staged {
 }
 
 impl Staged {
-    fn latest(&self) -> &Candidate {
+    fn latest(&self, origin: &SiteOrigin) -> Option<&Candidate> {
         self.candidates
-            .last()
-            .expect("a staged enrollment has a candidate")
+            .iter()
+            .rev()
+            .find(|item| &item.origin == origin)
     }
 
-    fn proposal(self) -> Rejoin {
-        let mut keys = self.candidates.iter().map(Candidate::keys);
-        let current = keys
-            .next_back()
-            .expect("a staged enrollment has a candidate");
-        Rejoin {
+    fn proposal(self, origin: &SiteOrigin) -> Option<Rejoin> {
+        let mut keys = self
+            .candidates
+            .iter()
+            .filter(|item| &item.origin == origin)
+            .map(Candidate::keys);
+        Some(Rejoin {
+            origin: origin.clone(),
             previous: self.previous,
-            keys: current,
+            keys: keys.next_back()?,
             earlier: keys.collect(),
-        }
+        })
     }
 
     // Reserve room to recover every candidate through one pushed request.
     async fn propose(
         mut self,
         store: &MachineKeyStore,
+        origin: &SiteOrigin,
         pairing: &PairingId,
     ) -> Result<Rejoin, IdentityKeyError> {
-        if self.candidates.len() > MAX_EARLIER_PROPOSALS
-            || self.candidates.iter().any(|item| &item.pairing == pairing)
+        if self.candidates.len() + usize::from(self.previous.retained.is_none())
+            > MAX_EARLIER_PROPOSALS
+            || self
+                .candidates
+                .iter()
+                .any(|item| &item.origin == origin && &item.pairing == pairing)
         {
             return Err(IdentityKeyError::Changed);
         }
         self.candidates.push(Candidate {
+            origin: origin.clone(),
             pairing: pairing.clone(),
             identity: random_seed()?,
             channel: random_seed()?,
@@ -104,11 +138,15 @@ impl Staged {
             .keychain
             .write_verified(&store.stage_account(), &self.encode())
             .await?;
-        Ok(self.proposal())
+        self.proposal(origin).ok_or(IdentityKeyError::Changed)
     }
 
     fn encode(&self) -> SecretString {
-        let pairings: Vec<_> = self.candidates.iter().map(|item| &item.pairing).collect();
+        let pairings: Vec<_> = self
+            .candidates
+            .iter()
+            .map(|item| (&item.origin, &item.pairing))
+            .collect();
         let mut item = serde_json::to_string(&(&self.previous, pairings))
             .expect("public enrollment fields serialize");
         // Reserve before appending secrets so no allocation is released with seed bytes.
@@ -124,15 +162,18 @@ impl Staged {
 
     fn decode(item: &SecretString) -> Option<Self> {
         let mut lines = item.expose_secret().split('\n');
-        let (previous, pairings): (PriorEnrollment, Vec<PairingId>) =
+        let (previous, pairings): (PriorEnrollment, Vec<(SiteOrigin, PairingId)>) =
             serde_json::from_str(lines.next()?).ok()?;
-        if pairings.is_empty() || pairings.len() > MAX_EARLIER_PROPOSALS + 1 {
+        if pairings.is_empty()
+            || pairings.len() + usize::from(previous.retained.is_none()) > MAX_EARLIER_PROPOSALS + 1
+        {
             return None;
         }
         let mut candidates = Vec::with_capacity(pairings.len());
-        for pairing in pairings {
+        for (origin, pairing) in pairings {
             let (identity, channel) = lines.next()?.split_once(':')?;
             candidates.push(Candidate {
+                origin,
                 pairing,
                 identity: item_seed(&SecretString::from(identity.to_owned()))?,
                 channel: item_seed(&SecretString::from(channel.to_owned()))?,
@@ -145,9 +186,40 @@ impl Staged {
     }
 }
 
+/// Which explicit action can create a proposal for this installation.
+pub enum RejoinRequest<'a> {
+    /// Recover an existing peer confirmation only.
+    SignIn,
+    /// A new invitation can use retained history or reuse an unclaimed proposal.
+    Link(&'a PairingId),
+    /// The installed pair itself was refused on this still-unused invitation.
+    FirstRetired(&'a PairingId),
+}
+
+/// Keep first-link items locked until the issuer, account, history and pins commit.
+pub struct OpeningPins<'a> {
+    store: &'a MachineKeyStore,
+    cached: MutexGuard<'a, CachedKeys>,
+    candidate: Candidate,
+    pub(in crate::machine) write: WriteStatement,
+}
+
+impl OpeningPins<'_> {
+    pub(in crate::machine) async fn finish(mut self) {
+        // The account is durable. Leave the candidate for the next key read on failure.
+        if let Err(error) = self.store.install(&mut self.cached, &self.candidate).await {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "the committed machine keys need another credential store write"
+            );
+        }
+    }
+}
+
 impl MachineIdentity {
     /// Retire proposals only after this computer's confirmed account deletion commits.
-    /// An interrupted installation with its new pins still needs the staged keys.
+    /// A committed account superseded any unclaimed first links. An interrupted
+    /// installation with its new pins still needs the staged keys.
     pub async fn forget_deleted_rejoin(
         &self,
         deleted: &AccountSelection,
@@ -155,7 +227,11 @@ impl MachineIdentity {
         let store = &self.store;
         let _held = store.keys.lock().await;
         if let Some(staged) = store.staged().await?
-            && &staged.previous.account == deleted
+            && staged
+                .previous
+                .retained
+                .as_ref()
+                .is_none_or(|prior| &prior.account == deleted)
             && staged.previous.machine_id == store.machine_id
         {
             let (identity, channel) = halves(&staged.previous.keys);
@@ -173,7 +249,8 @@ impl MachineIdentity {
     pub async fn rejoin(
         &self,
         previous: Option<PriorEnrollment>,
-        pairing: Option<&PairingId>,
+        origin: &SiteOrigin,
+        request: RejoinRequest<'_>,
     ) -> Result<Option<Rejoin>, IdentityKeyError> {
         let store = &self.store;
         let mut cached = store.keys.lock().await;
@@ -196,30 +273,45 @@ impl MachineIdentity {
         if previous.machine_id != store.machine_id || previous.keys != installed {
             return Err(IdentityKeyError::Changed);
         }
-        // Deletion elsewhere or an interrupted cleanup can leave an unused proposal.
-        // Require a new, locally retained enrollment of this pair at the pinned issuer.
-        if let Some(staged) = &pending
-            && staged.previous.machine_id == previous.machine_id
-            && staged.previous.addition != previous.addition
-            && staged.previous.account.expected_relay_origin
-                == previous.account.expected_relay_origin
-            && staged.previous.account.expected_user_id != previous.account.expected_user_id
-        {
-            store.keychain.remove(&store.stage_account()).await?;
-            pending = None;
+        if let Some(retained) = &previous.retained {
+            if &retained.account.expected_relay_origin != origin {
+                return Err(IdentityKeyError::Changed);
+            }
+            // A committed enrollment at the winning issuer supersedes first-link
+            // residue. A retained account requires a distinct verified successor.
+            if let Some(staged) = &pending
+                && staged.previous.machine_id == previous.machine_id
+                && staged.previous.retained.as_ref().is_none_or(|old| {
+                    old.addition != retained.addition
+                        && old.account.expected_relay_origin
+                            == retained.account.expected_relay_origin
+                        && old.account.expected_user_id != retained.account.expected_user_id
+                })
+            {
+                store.keychain.remove(&store.stage_account()).await?;
+                pending = None;
+            }
         }
-        match (pending, pairing) {
-            (Some(staged), _) if staged.previous == previous => Ok(Some(staged.proposal())),
-            (_, None) => Ok(None),
-            (Some(_), _) => Err(IdentityKeyError::Changed),
-            (None, Some(pairing)) => Staged {
+        let staged = match pending {
+            Some(staged) if staged.previous == previous => staged,
+            Some(_) if previous.retained.is_none() || matches!(request, RejoinRequest::SignIn) => {
+                return Ok(None);
+            }
+            Some(_) => return Err(IdentityKeyError::Changed),
+            None => Staged {
                 previous,
                 candidates: Vec::new(),
-            }
-            .propose(store, pairing)
-            .await
-            .map(Some),
+            },
+        };
+        if staged.latest(origin).is_some() {
+            return Ok(staged.proposal(origin));
         }
+        let pairing = match request {
+            RejoinRequest::Link(id) if staged.previous.retained.is_some() => id,
+            RejoinRequest::FirstRetired(id) if staged.previous.retained.is_none() => id,
+            _ => return Ok(None),
+        };
+        staged.propose(store, origin, pairing).await.map(Some)
     }
 
     /// Only a new explicit pairing may request one successor after its precise refusal.
@@ -235,32 +327,46 @@ impl MachineIdentity {
         let channel = store.resolve::<StaticSecret>(&mut cached).await?;
         let staged = store.staged().await?.ok_or(IdentityKeyError::Lost)?;
         if staged.previous != current.previous
-            || staged.latest().keys() != current.keys
+            || staged
+                .latest(&current.origin)
+                .is_none_or(|item| item.keys() != current.keys)
             || staged.previous.machine_id != store.machine_id
             || current.previous.keys != public_keys(&identity, &channel)
         {
             return Err(IdentityKeyError::Changed);
         }
-        staged.propose(store, pairing).await
+        staged.propose(store, &current.origin, pairing).await
     }
 
-    /// Commit a verified rejoin. Recheck the exact staged pair and old items under
-    /// the same lock used for every read and mint. Once queued, follow to completion.
+    /// Commit a verified retained rejoin, or return the locked pins to include in the
+    /// first sign-in transaction. Recheck the old items and exact selected pair.
     pub async fn install_rejoin(
         &self,
         rejoin: &Rejoin,
+        account: &AccountSelection,
         suffix: &mut TrustedSuffix,
-    ) -> Result<(), IdentityKeyError> {
+    ) -> Result<Option<OpeningPins<'_>>, IdentityKeyError> {
         let store = &self.store;
         let mut cached = store.keys.lock().await;
         let staged = store.staged().await?.ok_or(IdentityKeyError::Lost)?;
         if staged.previous != rejoin.previous
-            || staged.latest().keys() != rejoin.keys
+            || staged
+                .latest(&rejoin.origin)
+                .is_none_or(|item| item.keys() != rejoin.keys)
             || staged.previous.machine_id != store.machine_id
         {
             return Err(IdentityKeyError::Changed);
         }
-        let retained_head = suffix.after.as_ref().ok_or(IdentityKeyError::Changed)?;
+        if account.expected_relay_origin != rejoin.origin
+            || rejoin.previous.retained.is_some() != suffix.after.is_some()
+            || rejoin
+                .previous
+                .retained
+                .as_ref()
+                .is_some_and(|prior| &prior.account != account)
+        {
+            return Err(IdentityKeyError::Changed);
+        }
         // Recheck both public halves against the very addition committed with the pins.
         let verified = suffix
             .statements
@@ -281,9 +387,9 @@ impl MachineIdentity {
             .ok_or(IdentityKeyError::Changed)?;
         let candidate = staged
             .candidates
-            .iter()
+            .into_iter()
             .rev()
-            .find(|item| item.keys() == verified)
+            .find(|item| item.origin == rejoin.origin && item.keys() == verified)
             .ok_or(IdentityKeyError::Changed)?;
         let read = |item: Option<SecretString>| {
             item.as_ref()
@@ -301,21 +407,21 @@ impl MachineIdentity {
         // the next read accepts only the staged pair selected by these pins.
         let (old_identity, old_channel) = halves(&rejoin.previous.keys);
         let (new_identity, new_channel) = halves(&verified);
-        let account = &rejoin.previous.account;
-        let mut writes = vec![WriteStatement {
+        let write = WriteStatement {
             sql: Cow::Borrowed(
                 "UPDATE local_machine SET identity_public_key = @identity,
                      channel_public_key = @channel
                      WHERE machine_id = @machine AND identity_public_key = @oldIdentity
                      AND channel_public_key = @oldChannel
-                     AND @head = (SELECT t.statement_hash FROM trust_statements t
+                     AND ((@head IS NULL AND NOT EXISTS (SELECT 1 FROM trust_statements))
+                       OR @head = (SELECT t.statement_hash FROM trust_statements t
                          JOIN hosted_account h ON t.relay_origin = h.relay_origin
                          WHERE h.singleton = 1 AND h.user_id IS NULL AND h.relay_origin = @origin
-                         AND t.user_id = @user ORDER BY t.position DESC LIMIT 1)",
+                         AND t.user_id = @user ORDER BY t.position DESC LIMIT 1))",
             ),
             bindings: StatementBindings::Named(vec![
                 text_binding("@machine", store.machine_id.as_str()),
-                text_binding("@head", retained_head.as_str()),
+                nullable_text_binding("@head", suffix.after.as_ref().map(|head| head.as_str())),
                 text_binding("@origin", account.expected_relay_origin.as_str()),
                 text_binding("@user", account.expected_user_id.text().as_str()),
                 (
@@ -333,10 +439,21 @@ impl MachineIdentity {
                 (Cow::Borrowed("@channel"), Value::Blob(new_channel.to_vec())),
             ]),
             expected_row_count: Some(1),
-        }];
+        };
+        if suffix.after.is_none() {
+            *cached = CachedKeys::default();
+            return Ok(Some(OpeningPins {
+                store,
+                cached,
+                candidate,
+                write,
+            }));
+        }
+        let mut writes = vec![write];
         suffix.append_rejoin(&mut writes, account);
         store.writer.write(writes).await?;
-        store.install(&mut cached, candidate).await
+        store.install(&mut cached, &candidate).await?;
+        Ok(None)
     }
 }
 

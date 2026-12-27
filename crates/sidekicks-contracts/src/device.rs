@@ -36,8 +36,8 @@ mod selection;
 pub use link::{
     DeviceLinkCancelRequest, DeviceLinkClaimRequest, DeviceLinkClaimResponse,
     DeviceLinkConfirmRequest, DeviceLinkPending, DeviceLinkReadRequest, DeviceLinkRedeemRequest,
-    DeviceLinkRedeemResponse, DeviceLinkStartResponse, LinkHost, LinkRecipient, LinkStatement,
-    TrustedMachineKey,
+    DeviceLinkRedeemResponse, DeviceLinkStartResponse, LinkHost, LinkPredecessor, LinkRecipient,
+    LinkStatement, TrustedMachineKey,
 };
 pub use selection::{
     ConfirmLink, DisableMachine, LinkAddress, LinkComparison, LinkDigits, RemoveMachine,
@@ -728,6 +728,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RenameMachine>(),
         Definition::read::<RevokeDevice>(),
         Definition::read::<DeviceLinkStartResponse>().checked(),
+        Definition::read::<LinkPredecessor>(),
         Definition::read::<TrustedMachineKey>(),
         Definition::read::<DeviceLinkRedeemResponse>().checked(),
         Definition::read::<DeviceLinkConfirmRequest>(),
