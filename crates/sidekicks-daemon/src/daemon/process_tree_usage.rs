@@ -49,7 +49,7 @@ pub(crate) struct ProcessTreeUsageReader {
 // The process table and each process's processor time at its last reading.
 struct ReaderState {
     table: ProcessTable,
-    last_readings: HashMap<u32, ProcessorReading>,
+    last_readings: HashMap<(u32, u64), ProcessorReading>,
 }
 
 #[derive(Clone, Copy)]
@@ -126,11 +126,16 @@ impl ReaderState {
                 accumulated_cpu_time: process.processor_time,
                 read_at,
             };
-            let last = self.last_readings.get(&process.pid).copied();
+            let identity = (process.pid, process.started);
+            let last = self.last_readings.get(&identity).copied();
             if let Some(share) = core_share(last, reading, process.run_time) {
                 core_percent += share;
             }
-            readings.insert(process.pid, reading);
+            // Two holders of a reused pid could have started in the same
+            // second. Only retain a baseline after that second has passed.
+            if !process.run_time.is_zero() && process.started != 0 {
+                readings.insert(identity, reading);
+            }
         }
         // Only the tree's processes are kept, so the readings never outgrow the tree.
         self.last_readings = readings;
@@ -153,7 +158,7 @@ fn core_share(
     reading: ProcessorReading,
     run_time: Duration,
 ) -> Option<f64> {
-    // A lower total means the pid now names a new process, read as a first reading.
+    // A reset counter also requires a fresh baseline.
     let (used, over) = last
         .and_then(|last| {
             let used = reading

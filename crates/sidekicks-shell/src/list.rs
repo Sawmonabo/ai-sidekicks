@@ -82,6 +82,11 @@ impl ShellListFollowers {
     /// Marks the list changed and sends it to every follower.
     pub(crate) fn mark_changed(&self) {
         self.note_activity();
+        self.refresh();
+    }
+
+    /// A newly readable range changes the picker without changing restart readiness.
+    pub(crate) fn refresh(&self) {
         self.lock().is_stale = true;
         self.send();
     }

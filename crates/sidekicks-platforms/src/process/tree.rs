@@ -29,6 +29,8 @@ pub struct ProcessChildren(HashMap<u32, Vec<u32>>);
 pub struct ProcessUsage {
     /// The id at this reading. It may name another process after exit.
     pub pid: u32,
+    /// Platform start time in whole seconds, paired with the pid for this sample.
+    pub started: u64,
     /// Time used on all processors since the process started.
     pub processor_time: Duration,
     /// Time since the process started, in whole seconds.
@@ -101,6 +103,7 @@ impl ProcessTable {
             .flatten()
             .map(|process| ProcessUsage {
                 pid: process.pid().as_u32(),
+                started: process.start_time(),
                 processor_time: processor_time(process),
                 run_time: Duration::from_secs(process.run_time()),
                 resident_bytes: process.memory(),

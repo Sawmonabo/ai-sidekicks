@@ -57,10 +57,12 @@ pub(super) async fn drain_output(
     record: Arc<ShellRecord>,
     mut output: TerminalOutput,
 ) {
+    let mut selection = None;
     while let Some(event) = output.next().await {
         match event {
             TerminalEvent::Output(_) => {
                 record.progress.send_modify(|_| {});
+                record.output_committed(&mut selection);
                 if let Some(mark_nonce) = record.take_read_mark_nonce() {
                     discard_unread_nonce(&mark_nonce).await;
                 }

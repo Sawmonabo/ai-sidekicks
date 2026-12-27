@@ -70,6 +70,20 @@ impl ShellRecord {
         })
     }
 
+    /// The filter sees marks before the native or guest screen commits the
+    /// bytes. Publish a changed range only after the output reaches that screen.
+    pub(crate) fn output_committed(&self, previous: &mut Option<TerminalOutputSelection>) {
+        if self.list.follower_count() == 0 {
+            *previous = None;
+            return;
+        }
+        let current = self.recent_output();
+        if current != *previous {
+            *previous = current;
+            self.list.refresh();
+        }
+    }
+
     /// Whether this shell still holds the exact selected bytes.
     pub(crate) fn retains(&self, selection: &TerminalOutputSelection) -> bool {
         !self.is_removed()
