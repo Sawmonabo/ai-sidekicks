@@ -45,6 +45,8 @@ struct PeerEntry {
         deserialize_with = "read_lenient"
     )]
     is_error: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    aborted: Option<bool>,
     #[serde(rename = "turnOrigin", default, deserialize_with = "read_lenient")]
     turn_origin: Option<String>,
     #[serde(rename = "mergedSendUuids", default, deserialize_with = "read_lenient")]
@@ -69,6 +71,8 @@ struct PeerMessage {
     id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     content: Option<LenientList<ContentBlock>>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    stop_reason: Option<String>,
 }
 
 lenient_object!(PeerEntry, PeerAttachment, PeerMessage);
@@ -81,6 +85,7 @@ pub(super) struct AwaitedMessage {
     is_delivered: bool,
     // The idle notice can beat the transcript's final writes.
     idle_notice: Option<String>,
+    has_partial_line: bool,
     has_advanced: bool,
     turn: TurnReading,
 }
@@ -101,11 +106,26 @@ enum TurnReading {
 }
 
 // One assistant message's text blocks, joined in order.
+#[derive(Default)]
 struct Reply {
-    is_error: bool,
+    failure: Option<ReplyFailure>,
+    ended: bool,
     has_tool_call: bool,
     message_id: Option<String>,
-    text: String,
+    text: Option<String>,
+}
+
+enum ReplyFailure {
+    Api,
+    Interrupted,
+}
+
+impl Reply {
+    // Streamed text blocks normally have no stop reason. Thinking alone and a tool
+    // call can both precede the answer, even when the idle notice has already arrived.
+    fn is_complete(&self) -> bool {
+        self.failure.is_some() || self.ended || (!self.has_tool_call && self.text.is_some())
+    }
 }
 
 /// The transcript lines `chunk`, the transcript's next bytes handed to `lines`, completes; the
@@ -163,6 +183,7 @@ impl AwaitedMessage {
             start_offset,
             is_delivered: false,
             idle_notice: None,
+            has_partial_line: false,
             has_advanced: false,
             turn: TurnReading::Unseen,
         }
@@ -172,15 +193,26 @@ impl AwaitedMessage {
     /// published stays so.
     pub(super) fn reread(&mut self) {
         self.turn = TurnReading::Unseen;
+        self.has_partial_line = false;
         self.has_advanced = false;
     }
 
-    // A prompt alone proves delivery. A subsequent turn can confirm a textless end.
-    fn awaits_reply(&self) -> bool {
-        !self.has_advanced && matches!(self.turn, TurnReading::Started { reply: None, .. })
+    /// A drain may stop between two writes of the same assistant record.
+    pub(super) fn observe_tail(&mut self, lines: &ConversationLines) {
+        self.has_partial_line = lines.has_partial_line();
     }
 
-    /// Keep the existing watch when idle arrived before the first assistant record.
+    // A later turn proves the previous one ended, including a turn without text.
+    fn awaits_reply(&self) -> bool {
+        !self.has_advanced
+            && matches!(
+                &self.turn,
+                TurnReading::Started { reply, .. }
+                    if self.has_partial_line || !reply.as_ref().is_some_and(Reply::is_complete)
+            )
+    }
+
+    /// Keep the existing watch when idle arrived before a complete answer.
     pub(super) fn defer_idle(&mut self, notice: &str) -> bool {
         if self.awaits_reply() {
             self.idle_notice = Some(notice.to_owned());
@@ -284,16 +316,23 @@ impl AwaitedMessage {
                 *reply = None;
             }
             let last = reply.get_or_insert_with(|| Reply {
-                is_error: false,
-                has_tool_call: false,
                 message_id: message.id.clone(),
-                text: String::new(),
+                ..Reply::default()
             });
-            last.is_error |= entry.is_error == Some(true);
+            if entry.is_error == Some(true) {
+                last.failure = Some(ReplyFailure::Api);
+            } else if entry.aborted == Some(true) {
+                last.failure.get_or_insert(ReplyFailure::Interrupted);
+            }
+            match message.stop_reason.as_deref() {
+                Some("end_turn") => last.ended = true,
+                Some("tool_use") => last.has_tool_call = true,
+                _ => {}
+            }
             for block in message.content.iter().flat_map(|blocks| &blocks.0) {
-                match block.block_type.as_deref() {
-                    Some("tool_use") => last.has_tool_call = true,
-                    Some("text") => last.text.extend(block.text.as_deref()),
+                match (block.block_type.as_deref(), block.text.as_deref()) {
+                    (Some("tool_use"), _) => last.has_tool_call = true,
+                    (Some("text"), Some(text)) => last.text.get_or_insert_default().push_str(text),
                     _ => {}
                 }
             }
@@ -310,12 +349,22 @@ impl AwaitedMessage {
         match self.turn {
             TurnReading::Started {
                 root_record,
-                reply: Some(reply),
+                reply:
+                    Some(Reply {
+                        failure: Some(failure),
+                        text,
+                        ..
+                    }),
                 ..
-            } if reply.is_error => Some(SessionMessageReading::Failed {
+            } => Some(SessionMessageReading::Failed {
                 message_id,
                 turn_record: root_record,
-                notice: reply.text,
+                notice: match failure {
+                    ReplyFailure::Api => text.unwrap_or_default(),
+                    ReplyFailure::Interrupted => {
+                        "Claude Code stopped before finishing its reply.".to_owned()
+                    }
+                },
             }),
             TurnReading::Started {
                 root_record, reply, ..
@@ -323,7 +372,7 @@ impl AwaitedMessage {
                 message_id,
                 turn_record: root_record,
                 answer: reply
-                    .map(|reply| reply.text)
+                    .and_then(|reply| reply.text)
                     .filter(|text| !text.is_empty()),
             }),
             TurnReading::Absorbed => None,
@@ -345,8 +394,6 @@ pub(crate) struct TerminalReply {
     pub(crate) end: Option<SessionWaitEnd>,
     /// A later prompt proves this turn has already ended.
     pub(crate) has_advanced: bool,
-    /// A tool call or thinking block can be intermediate even when it includes text.
-    pub(crate) needs_idle: bool,
 }
 
 /// Follow the original home and active branch. An append can complete a split
@@ -397,11 +444,6 @@ async fn read_reply(file: &Path, turn: &str, start_length: u64) -> io::Result<Te
         })
         .await?;
     let has_advanced = awaited.has_advanced;
-    let needs_idle = matches!(
-        &awaited.turn,
-        TurnReading::Started { reply: Some(reply), .. }
-            if !reply.is_error && (reply.has_tool_call || reply.text.is_empty())
-    );
     let end = match awaited.settle(turn.to_owned()) {
         Some(SessionMessageReading::Answered { answer, .. }) => Some(SessionWaitEnd::Finished {
             answer: answer.unwrap_or_default(),
@@ -418,6 +460,5 @@ async fn read_reply(file: &Path, turn: &str, start_length: u64) -> io::Result<Te
         start_length,
         end,
         has_advanced,
-        needs_idle,
     })
 }

@@ -359,9 +359,8 @@ impl TerminalSessionQueries for ClaudeDriver {
                     }
                     let ended = matches!(idle, IdleNotice::Received)
                         || matches!(activity, Some(StandaloneTerminalActivity::Idle));
-                    // A saved answer or failure survives process exit. A missing listing
-                    // cannot turn a prompt or an intermediate tool call into a reply.
-                    if (ended || (activity.is_none() && !reply.needs_idle))
+                    // Only a completed transcript answer or failure survives process exit.
+                    if (ended || activity.is_none())
                         && let Some(end) = reply.end
                     {
                         return Ok(Some(end));

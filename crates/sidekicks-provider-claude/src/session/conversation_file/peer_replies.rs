@@ -379,6 +379,7 @@ impl ClaudePeerReplies {
             }
             let read = take_transcript_lines(&mut lines, chunk, start_offset);
             let delivered = self.with_message(key, message_id, |message| {
+                message.observe_tail(&lines);
                 read.iter()
                     .filter_map(|line| message.fold(message_id, line))
                     .collect::<Vec<_>>()
@@ -752,9 +753,6 @@ fn fold_chunk(
         return false;
     };
     let read = take_transcript_lines(lines, chunk, replies.lowest_start(key));
-    if read.is_empty() {
-        return true;
-    }
     let mut settled = Vec::new();
     let delivered: Vec<SessionMessageReading> = {
         let mut awaited = lock(&replies.awaited);
@@ -767,12 +765,11 @@ fn fold_chunk(
                 delivered.extend(message.fold(message_id, line));
             }
         }
-        // Fold the whole append before collecting an answer split over several blocks.
-        if chunk.ends_with(b"\n") {
-            for (message_id, message) in &mut transcript.messages {
-                if let Some(notice) = message.ready_notice() {
-                    settled.push((notice, message_id.clone()));
-                }
+        // Even an append without a newline changes what a drain at idle can prove.
+        for (message_id, message) in &mut transcript.messages {
+            message.observe_tail(lines);
+            if let Some(notice) = message.ready_notice() {
+                settled.push((notice, message_id.clone()));
             }
         }
         for (notice, id) in &settled {

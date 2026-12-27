@@ -59,6 +59,11 @@ impl ConversationLines {
         self.end
     }
 
+    /// Whether this read ended within a line, including one past the size limit.
+    pub(super) fn has_partial_line(&self) -> bool {
+        self.is_skipping || !self.pending.is_empty()
+    }
+
     /// Hands each line `chunk`, the file's next bytes, completes and that reads as an `Entry` to
     /// `visit` until it breaks, answering whether it broke. The bytes before `from` are skipped
     /// unread, with any line begun before them.
