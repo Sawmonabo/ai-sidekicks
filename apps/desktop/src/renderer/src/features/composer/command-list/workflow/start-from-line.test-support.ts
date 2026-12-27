@@ -93,6 +93,7 @@ function workflowDefinition(seed: WorkflowDefinitionSeed): WorkflowDefinitionSum
     enabled: true,
     tags: [],
     runCount: 0,
+    lastTerminalRunFailed: false,
     createdAt: "2026-09-02T09:00:00.000Z",
     updatedAt: "2026-09-02T09:00:00.000Z",
   };

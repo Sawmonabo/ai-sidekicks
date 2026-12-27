@@ -740,6 +740,11 @@
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
 }
+.meridian-workflow-library {
+  min-block-size: calc(3 * var(--meridian-space-8));
+  overflow: auto;
+}
+
 .meridian-workflow-table {
   inline-size: 100%;
   border-collapse: collapse;
@@ -750,6 +755,10 @@
   text-align: start;
   padding: var(--meridian-space-3);
   border-block-end: 1px solid var(--meridian-edge);
+}
+.meridian-workflow-table tr[aria-hidden="true"] td {
+  padding: 0;
+  border: 0;
 }
 .meridian-workflow-table thead {
   color: var(--meridian-text-muted);

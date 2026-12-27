@@ -38,9 +38,10 @@ interface WorkflowDefinitionSummary {
   // The facts a catalog row shows beside the name, so the table needs no second read per row.
   // The kind of the document's one trigger.
   triggerKind: WorkflowNodeKindId;
-  // `lastRun` is absent where the definition has never run — a different fact from a run that
-  // failed.
+  // The most recently started run, absent where the definition has never run.
   lastRun?: { workflowRunId: WorkflowRunId; status: WorkflowRunStatus; startedAt: string };
+  // True only when the most recent finish was a failure. Parked runs have no finish yet.
+  lastTerminalRunFailed: boolean;
   // The armed schedule in words plus its next fire, absent where the definition declares no
   // schedule. The next fire is computed in the trigger's own timezone, which is a param on the
   // schedule trigger, and is absent while the workflow is off.

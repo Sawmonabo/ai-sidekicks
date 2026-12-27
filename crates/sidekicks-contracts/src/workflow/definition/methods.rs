@@ -401,7 +401,7 @@ pub struct WorkflowDefinitionSummary {
     pub content_hash: WorkflowContentHash,
     /// The kind of the document's one trigger.
     pub trigger_kind: WorkflowNodeKindId,
-    /// The last run; absent where the workflow never ran, which is no failure.
+    /// The most recently started run, absent where the workflow never ran.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -410,6 +410,8 @@ pub struct WorkflowDefinitionSummary {
     #[schemars(with = "WorkflowDefinitionLastRun")]
     #[garde(dive)]
     pub last_run: Option<WorkflowDefinitionLastRun>,
+    /// Whether the most recently finished run failed. False if no run has finished.
+    pub last_terminal_run_failed: bool,
     /// The schedule; absent where the workflow declares none.
     #[serde(
         default,

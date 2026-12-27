@@ -4,7 +4,10 @@
 // `callDaemon`, so each reply is parsed against its method's registered shape; a refusal rejects
 // the read and becomes its failed state.
 
-import type { WorkflowDefinitionListResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type {
+  WorkflowDefinitionListResponse,
+  WorkflowDefinitionSummary,
+} from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import type { WorkflowRunAttentionListResponse } from "@ai-sidekicks/contracts/workflow/run/attention";
 import type {
@@ -137,21 +140,23 @@ export function createDefinitionListRead(
     origin: "workflow-definitions",
     shouldRetryFailedReads: true,
     read: async (signal) => {
-      let page = unwrapDaemonReply(
-        await callDaemon(bridge, "workflow.definition.list", {}, { signal }),
-      );
-      const definitions = [...page.definitions];
-      while (page.nextCursor !== undefined) {
-        page = unwrapDaemonReply(
+      // All consumers need the complete library. Bound each request like the Runs table,
+      // and never publish an incomplete answer as the set of names available to a builder.
+      const definitions: WorkflowDefinitionSummary[] = [];
+      let cursor: WorkflowDefinitionListResponse["nextCursor"];
+      do {
+        signal.throwIfAborted();
+        const page: WorkflowDefinitionListResponse = unwrapDaemonReply(
           await callDaemon(
             bridge,
             "workflow.definition.list",
-            { cursor: page.nextCursor },
+            { limit: RUNS_PAGE_SIZE, ...(cursor === undefined ? {} : { cursor }) },
             { signal },
           ),
         );
         definitions.push(...page.definitions);
-      }
+        cursor = page.nextCursor;
+      } while (cursor !== undefined);
       return { definitions };
     },
     subscribe: (onChange) =>

@@ -1,12 +1,14 @@
 import { useState } from "react";
 import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { WorkflowRefusal } from "../../components/WorkflowRefusal.js";
+import { useHeldDefinition, type HoldDefinition } from "../hooks/useDefinitionWindow.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
 
 /** Show the requested position until the write settles and the new library row arrives. */
 export function EnabledSwitch(props: {
+  readonly hold: HoldDefinition;
   readonly definition: WorkflowDefinitionSummary;
   readonly bridge: PlatformBridge;
   readonly refresh: () => void;
@@ -18,6 +20,7 @@ export function EnabledSwitch(props: {
       callDaemon(bridge, "workflow.enabled.update", { definitionId: definition.id, enabled }),
     refresh,
   );
+  useHeldDefinition(props.hold, definition.id, pending !== undefined || state.kind === "refused");
   if (
     pending !== undefined &&
     (state.kind === "refused" ||
@@ -38,7 +41,7 @@ export function EnabledSwitch(props: {
         }}
       />
       {state.kind === "refused" && (
-        <small role="alert">{refusedActWords("change the enabled setting", state.refusal)}</small>
+        <WorkflowRefusal action="change the enabled setting" refusal={state.refusal} />
       )}
     </>
   );

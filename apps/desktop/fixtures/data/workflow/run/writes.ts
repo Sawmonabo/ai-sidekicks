@@ -16,12 +16,8 @@ import type {
 } from "@ai-sidekicks/contracts/workflow/run/trigger";
 
 import { minutesAgo, WORKFLOW_FIXTURE_NOW_MS } from "../clock.js";
-import {
-  WORKFLOW_DEFINITION_RECORDS,
-  WORKFLOW_RUN_RECORDS,
-  WORKFLOW_STARTED_BY_PERSON,
-  isParked,
-} from "./records.js";
+import { SAVED_WORKFLOWS } from "../definitions.js";
+import { WORKFLOW_RUN_RECORDS, WORKFLOW_STARTED_BY_PERSON, isParked } from "./records.js";
 import {
   singleOutput,
   WORKFLOW_FIX_SESSION,
@@ -310,7 +306,7 @@ function mintedRun(
     readonly sessionId?: SessionId;
   },
 ): WorkflowRunRecord {
-  const definition = WORKFLOW_DEFINITION_RECORDS.find((candidate) =>
+  const definition = SAVED_WORKFLOWS.find((candidate) =>
     candidate.versions.some((version) => version.versionId === workflowVersionId),
   );
   if (definition === undefined) {

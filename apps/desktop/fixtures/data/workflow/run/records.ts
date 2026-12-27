@@ -18,16 +18,7 @@ import type { WorkflowChainRoot } from "@ai-sidekicks/contracts/workflow/run/rec
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 
 import { minutesAgo, minutesAhead, WORKFLOW_FIXTURE_NOW_MS } from "../clock.js";
-import {
-  DIGEST,
-  RELEASE,
-  SAVED_WORKFLOWS,
-  SUMMARIZE,
-  SWEEP,
-  SWEEP_CHILD,
-  TRIAGE,
-  type WorkflowDefinitionRecord,
-} from "../definitions.js";
+import { DIGEST, RELEASE, SUMMARIZE, SWEEP, SWEEP_CHILD, TRIAGE } from "../definitions.js";
 
 import {
   buildRunRecord,
@@ -514,18 +505,6 @@ export const WORKFLOW_RUN_RECORDS: readonly WorkflowRunRecord[] = [
   }),
   ...DIGEST_HISTORY,
 ];
-
-/** The saved workflows and their versions, each counting the runs it made. */
-export const WORKFLOW_DEFINITION_RECORDS: readonly WorkflowDefinitionRecord[] = SAVED_WORKFLOWS.map(
-  (saved) => ({
-    ...saved,
-    summary: {
-      ...saved.summary,
-      runCount: WORKFLOW_RUN_RECORDS.filter((run) => run.read.definitionId === saved.summary.id)
-        .length,
-    },
-  }),
-);
 
 /** Whether the run is still going, by the contract's set of going statuses. */
 export function isGoing(run: WorkflowRunRecord): boolean {

@@ -23,12 +23,8 @@ import { inlinePayloadRead } from "#test/helpers/artifact-list-readers.js";
 import { bridgeAnswering, type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "#fixtures/data/workflow/clock.js";
 import { singleOutput } from "#fixtures/data/workflow/run/seeds.js";
-import { workflowVersionIdOf } from "#fixtures/data/workflow/definitions.js";
-import {
-  WORKFLOW_DEFINITION_RECORDS,
-  WORKFLOW_RUN_IDS,
-  WORKFLOW_RUN_RECORDS,
-} from "#fixtures/data/workflow/run/records.js";
+import { SAVED_WORKFLOWS, workflowVersionIdOf } from "#fixtures/data/workflow/definitions.js";
+import { WORKFLOW_RUN_IDS, WORKFLOW_RUN_RECORDS } from "#fixtures/data/workflow/run/records.js";
 import type { SessionPointerOutcome } from "#renderer/features/workflows/open-session.js";
 import { StepPanel } from "./StepPanel.js";
 
@@ -120,7 +116,7 @@ describe("the step panel", () => {
     } as const;
 
     const earlier = workflowVersionIdOf(succeeded.definitionId, 1);
-    const version = WORKFLOW_DEFINITION_RECORDS.flatMap((record) => record.versions).find(
+    const version = SAVED_WORKFLOWS.flatMap((record) => record.versions).find(
       (entry) => entry.versionId === earlier,
     );
     if (version === undefined) throw new Error("the fixture daemon holds no saved version");

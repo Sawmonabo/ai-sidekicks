@@ -80,14 +80,10 @@ import type {
   ScenarioRefusalEnvelope,
   ScenarioReply,
 } from "#renderer/services/daemon/scenario/reply.fixture.js";
+import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { minutesAgo } from "./clock.js";
-import {
-  WORKFLOW_DEFINITION_RECORDS,
-  WORKFLOW_RUN_RECORDS,
-  isGoing,
-  isParked,
-  summaryOfRun,
-} from "./run/records.js";
+import { SAVED_WORKFLOWS } from "./definitions.js";
+import { WORKFLOW_RUN_RECORDS, isGoing, isParked, summaryOfRun } from "./run/records.js";
 import {
   WORKFLOW_FIX_SESSION,
   WORKFLOW_FORM_PROMPT,
@@ -119,7 +115,7 @@ export const WORKFLOW_READ_LATENCY_MS = 120;
 // The saved workflows in this playback are chains, each with one main port on either side.
 function kindList(): WorkflowKindListResponse {
   const kinds = new Map<string, WorkflowNodeKindSpec>();
-  for (const record of WORKFLOW_DEFINITION_RECORDS) {
+  for (const record of SAVED_WORKFLOWS) {
     for (const { document } of record.versions) {
       for (const { kind, kindVersion } of [document.trigger, ...document.nodes]) {
         if (kinds.has(kind)) continue;
@@ -147,7 +143,11 @@ function kindList(): WorkflowKindListResponse {
 /** Every call the workflows screens make, and what each is answered with. */
 export const WORKFLOW_REPLIES: readonly ScenarioReply[] = [
   { call: "workflow.kind.list", result: kindList() },
-  { call: "workflow.definition.list", result: definitionList() },
+  {
+    call: "workflow.definition.list",
+    resultFor: (_request, _at, _ordinal, answered, readStamp) =>
+      definitionList({ answered, readStamp }),
+  },
   { call: "workflow.version.list", resultFor: answerVersionChain },
   { call: "workflow.version.read", resultFor: answerVersionRead },
   {
@@ -320,13 +320,49 @@ export const WORKFLOW_OPENING_NOTICES: readonly ScenarioOpeningNotice[] = [
   },
 ];
 
-function definitionList(): WorkflowDefinitionListResponse {
-  return { definitions: WORKFLOW_DEFINITION_RECORDS.map((definition) => definition.summary) };
+function definitionList(playback: WorkflowPlayback): WorkflowDefinitionListResponse {
+  const runs = currentRuns(playback);
+  const definitions = SAVED_WORKFLOWS.map(({ summary }) => {
+    const history = runs
+      .filter(({ read }) => read.definitionId === summary.id)
+      .map(({ read }) => read)
+      .sort(
+        (a, b) =>
+          compareInstants(parseInstant(a.startedAt), parseInstant(b.startedAt), "newest-first") ||
+          b.workflowRunId.localeCompare(a.workflowRunId),
+      );
+    const latest = history[0];
+    // Stable sorting keeps the most recent start first when two runs finished together.
+    const finished = history
+      .filter((run) => run.finishedAt !== undefined)
+      .sort((a, b) =>
+        compareInstants(
+          parseInstant(a.finishedAt ?? ""),
+          parseInstant(b.finishedAt ?? ""),
+          "newest-first",
+        ),
+      )[0];
+    return {
+      ...summary,
+      runCount: history.length,
+      lastTerminalRunFailed: finished?.status === "failed",
+      ...(latest === undefined
+        ? {}
+        : {
+            lastRun: {
+              workflowRunId: latest.workflowRunId,
+              status: latest.status,
+              startedAt: latest.startedAt,
+            },
+          }),
+    };
+  });
+  return { definitions };
 }
 
 function answerVersionChain(request: unknown): WorkflowVersionListResponse | undefined {
   const versionId = readString(request, "workflowVersionId");
-  const definition = WORKFLOW_DEFINITION_RECORDS.find((candidate) =>
+  const definition = SAVED_WORKFLOWS.find((candidate) =>
     candidate.versions.some((version) => version.versionId === versionId),
   );
   if (definition === undefined) {
@@ -359,7 +395,7 @@ function answerVersionChain(request: unknown): WorkflowVersionListResponse | und
 }
 
 function answerVersionRead(request: unknown): WorkflowVersionReadResponse | undefined {
-  const definition = WORKFLOW_DEFINITION_RECORDS.find(
+  const definition = SAVED_WORKFLOWS.find(
     (candidate) => candidate.summary.id === readString(request, "definitionId"),
   );
   const versionNumber = readMember(request, "versionNumber");
@@ -468,7 +504,7 @@ function answerAttention(playback: WorkflowPlayback): WorkflowRunAttentionListRe
 
 /** The name the run's pinned version gives a node; a node it lacks is a broken fixture. */
 function nodeNameOf(run: WorkflowRunRecord, nodeId: string): string {
-  const document = WORKFLOW_DEFINITION_RECORDS.find(
+  const document = SAVED_WORKFLOWS.find(
     (definition) => definition.summary.id === run.read.definitionId,
   )?.versions.find((version) => version.versionId === run.read.workflowVersionId)?.document;
   const node = [document?.trigger, ...(document?.nodes ?? [])].find(

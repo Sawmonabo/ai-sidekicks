@@ -26,6 +26,7 @@ use sidekicks_contracts::workflow::definition::methods::{
     WorkflowDefinitionSummary, WorkflowSkippedFire,
 };
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
@@ -93,7 +94,8 @@ const READ_DEFINITION_SQL: &str = "SELECT definition.name,
       SELECT MAX(version_number) FROM workflow_versions WHERE definition_id = definition.id
     ))";
 
-// The last run is the one started last. A negative limit reads every row.
+// The row opens the last run started. The failure filter follows the last finish instead:
+// overlapping runs can end in either order, and a parked failure has no finish yet.
 const DEFINITION_ROWS: &str = "SELECT definition.id, definition.name,
     definition.content_hash, definition.tags, definition.created_at,
     json_extract(definition.definition_body, '$.trigger') AS trigger_node,
@@ -104,6 +106,11 @@ const DEFINITION_ROWS: &str = "SELECT definition.id, definition.name,
     (SELECT COUNT(*) FROM workflow_runs run
       JOIN workflow_versions run_version ON run_version.id = run.workflow_version_id
       WHERE run_version.definition_id = definition.id) AS run_count,
+    (SELECT run.status FROM workflow_runs run
+      JOIN workflow_versions run_version ON run_version.id = run.workflow_version_id
+      WHERE run_version.definition_id = definition.id AND run.finished_at IS NOT NULL
+      ORDER BY run.finished_at DESC, run.started_at DESC, run.id DESC LIMIT 1
+    ) AS last_terminal_status,
     last_run.id AS last_run_id, last_run.status AS last_run_status,
     last_run.started_at AS last_run_started_at
   FROM workflow_definitions definition
@@ -616,6 +623,11 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
         content_hash: text_column(row, column(row, "content_hash")?, closed_word)?,
         trigger_kind: trigger.kind,
         last_run,
+        last_terminal_run_failed: optional_text_column(
+            row,
+            column(row, "last_terminal_status")?,
+            closed_word::<WorkflowRunStatus>,
+        )? == Some(WorkflowRunStatus::Failed),
         tags: text_column(row, column(row, "tags")?, |text| {
             serde_json::from_str(&text)
         })?,

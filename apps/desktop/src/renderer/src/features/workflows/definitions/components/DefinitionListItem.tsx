@@ -1,6 +1,7 @@
 import { EnabledSwitch } from "./EnabledSwitch.js";
 import { SkippedFire } from "./SkippedFire.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
+import { useState } from "react";
+import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
 import "./DefinitionListItem.css";
 import { Popover } from "@base-ui/react/popover";
 import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
@@ -13,6 +14,8 @@ import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { WorkflowRefusal } from "../../components/WorkflowRefusal.js";
+import { useHeldDefinition, type HoldDefinition } from "../hooks/useDefinitionWindow.js";
 import { WorkflowPopover } from "../../components/WorkflowPopover.js";
 import { ActionButton } from "../../components/ActionButton.js";
 import { RunStatusChip } from "../../components/RunStatusChip.js";
@@ -25,6 +28,9 @@ import type { WorkflowFiles } from "../hooks/useWorkflowFiles.js";
 
 /** Edit the definition or operate on its current saved version. */
 export function DefinitionListItem(props: {
+  readonly index: number;
+  readonly measure: React.RefCallback<HTMLTableRowElement>;
+  readonly hold: HoldDefinition;
   readonly definition: WorkflowDefinitionSummary;
   readonly definitions: readonly WorkflowDefinitionSummary[];
   readonly now: number;
@@ -36,6 +42,8 @@ export function DefinitionListItem(props: {
 }): React.JSX.Element {
   const { definition, bridge, edit, refresh, now } = props;
   const { id, name, schedule, lastRun, runCount } = definition;
+  const [focused, setFocused] = useState(false);
+  const [actionsOpen, setActionsOpen] = useState(false);
   const locale = useClockLocale();
   const start = useWorkflowStart(bridge, props.openRun);
   const duplicate = useWorkflowCall(
@@ -57,8 +65,24 @@ export function DefinitionListItem(props: {
     refresh,
   );
 
+  useHeldDefinition(
+    props.hold,
+    id,
+    focused ||
+      actionsOpen ||
+      start.panel !== undefined ||
+      duplicate.state.kind === "sending" ||
+      remove.state.kind === "sending",
+  );
+
   return (
-    <tr>
+    <tr
+      ref={props.measure}
+      aria-rowindex={props.index + 1}
+      {...{ [WINDOWED_ROW_INDEX_ATTRIBUTE]: props.index }}
+      onFocus={() => setFocused(true)}
+      onBlur={() => setFocused(false)}
+    >
       <th scope="row" className="meridian-definition-row__name">
         <button
           type="button"
@@ -92,7 +116,12 @@ export function DefinitionListItem(props: {
         <SkippedFire definition={definition} locale={locale} />
       </td>
       <td>
-        <EnabledSwitch bridge={bridge} definition={definition} refresh={refresh} />
+        <EnabledSwitch
+          hold={props.hold}
+          bridge={bridge}
+          definition={definition}
+          refresh={refresh}
+        />
       </td>
       <td>
         {lastRun === undefined ? (
@@ -127,7 +156,7 @@ export function DefinitionListItem(props: {
             latestVersionId={definition.latestWorkflowVersionId}
             start={start}
           />
-          <WorkflowPopover label="Actions" title={name}>
+          <WorkflowPopover label="Actions" title={name} onOpenChange={setActionsOpen}>
             <ActionButton
               onClick={() => {
                 edit(id);
@@ -144,9 +173,7 @@ export function DefinitionListItem(props: {
               Duplicate
             </ActionButton>
             {duplicate.state.kind === "refused" && (
-              <small role="alert">
-                {refusedActWords("duplicate this workflow", duplicate.state.refusal)}
-              </small>
+              <WorkflowRefusal action="duplicate this workflow" refusal={duplicate.state.refusal} />
             )}
             <ActionButton
               disabled={props.files.busy}
@@ -176,9 +203,7 @@ export function DefinitionListItem(props: {
                 </ActionButton>
               </div>
               {remove.state.kind === "refused" && (
-                <small role="alert">
-                  {refusedActWords("delete this workflow", remove.state.refusal)}
-                </small>
+                <WorkflowRefusal action="delete this workflow" refusal={remove.state.refusal} />
               )}
             </WorkflowPopover>
           </WorkflowPopover>

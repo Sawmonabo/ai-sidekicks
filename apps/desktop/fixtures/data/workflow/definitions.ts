@@ -1,5 +1,5 @@
 // The machine's saved workflows as the fixture daemon holds them: each one's catalog row and its
-// versions' documents. `run/records.ts` counts the runs each one made.
+// versions' documents. `replies.ts` adds each run history from the current playback.
 
 import type {
   WorkflowDefinitionId,
@@ -13,8 +13,8 @@ import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow
 import { minutesAgo } from "./clock.js";
 
 /** One saved workflow: its catalog row and its versions' documents, oldest first. */
-export interface WorkflowDefinitionRecord {
-  readonly summary: WorkflowDefinitionSummary;
+interface WorkflowDefinitionRecord {
+  readonly summary: SavedWorkflowSummary;
   readonly versions: readonly {
     readonly versionId: WorkflowVersionId;
     readonly document: WorkflowDocument;
@@ -182,15 +182,13 @@ function summary(
 }
 
 /** A saved workflow's catalog row before its runs are counted. */
-type SavedWorkflowSummary = Omit<WorkflowDefinitionSummary, "runCount">;
+type SavedWorkflowSummary = Omit<
+  WorkflowDefinitionSummary,
+  "lastTerminalRunFailed" | "lastRun" | "runCount"
+>;
 
-/**
- * The saved workflows and their versions, counted into `WORKFLOW_DEFINITION_RECORDS` in
- * `run/records.ts`.
- */
-export const SAVED_WORKFLOWS: readonly (Omit<WorkflowDefinitionRecord, "summary"> & {
-  readonly summary: SavedWorkflowSummary;
-})[] = [
+/** The saved workflows and their versions, before their runs are read. */
+export const SAVED_WORKFLOWS: readonly WorkflowDefinitionRecord[] = [
   {
     summary: summary(DIGEST, "Daily change notes", 3, "trigger.schedule"),
     versions: [1, 2, 3].map((number) => ({

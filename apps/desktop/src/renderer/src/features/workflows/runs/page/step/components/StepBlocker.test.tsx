@@ -14,9 +14,9 @@ import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/r
 
 import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
 import { bridgeAnswering, type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
+import { SAVED_WORKFLOWS } from "#fixtures/data/workflow/definitions.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "#fixtures/data/workflow/clock.js";
 import {
-  WORKFLOW_DEFINITION_RECORDS,
   WORKFLOW_REPLY_QUESTION,
   WORKFLOW_RUN_IDS,
   WORKFLOW_RUN_RECORDS,
@@ -59,7 +59,7 @@ interface BlockerRecord {
 
 /** The kind of `nodeId` in the version the fixture run pinned. */
 function fixtureNodeKind(run: WorkflowRunReadResponse, nodeId: string): string {
-  const document = WORKFLOW_DEFINITION_RECORDS.flatMap((record) => record.versions).find(
+  const document = SAVED_WORKFLOWS.flatMap((record) => record.versions).find(
     (version) => version.versionId === run.workflowVersionId,
   )?.document;
   const node = document?.nodes.find((candidate) => candidate.id === nodeId);
