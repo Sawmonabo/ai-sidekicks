@@ -20,9 +20,9 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::events::session::read::readable_event_sql;
 
+use crate::agent_tree::live_child_sql;
 use crate::queue_store::QueueItemReader;
 use crate::run::agent::RunAgentReader;
-use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 use crate::transcript::tool::{Display, display_sql};
 
 use super::{AgentTreeReadError, LinkDraft, LinkSubject, SessionTree};
@@ -85,10 +85,10 @@ static HAS_INTERRUPTED_BRANCHES_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT EXISTS (SELECT 1 FROM session_events WHERE session_id = @session_id
                          AND type IN ('{interrupted}', '{exchange}'))
             AND EXISTS (SELECT 1 FROM runs WHERE session_id = @session_id
-                         AND parent_run_id IS NOT NULL AND state NOT IN ({terminal}))",
+                         AND parent_run_id IS NOT NULL AND {live})",
         interrupted = SessionEventType::AgentTurnInterrupted.as_str(),
         exchange = SessionEventType::SessionExchangeEnded.as_str(),
-        terminal = *RUN_TERMINAL_STATES_SQL,
+        live = live_child_sql("runs"),
     )
 });
 

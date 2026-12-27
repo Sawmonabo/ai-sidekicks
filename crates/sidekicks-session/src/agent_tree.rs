@@ -56,47 +56,76 @@ fn child_runs_sql(condition: &str) -> String {
     )
 }
 
+// A continue keeps its interrupted run until the driver takes the waiting opening.
+// Account for that opening in the same snapshot as the run, including after recovery.
+fn pending_bridge_opening_sql(run: &str) -> String {
+    format!(
+        "CASE WHEN {run}.reached_by = '{}' AND {run}.state = '{}' THEN EXISTS (
+            SELECT 1 FROM queue_items AS waiting
+             WHERE waiting.session_id = {run}.session_id AND waiting.target_run_id = {run}.run_id
+               AND waiting.state = '{}') ELSE 0 END",
+        <&'static str>::from(ChildRunProvenance::BridgeRun),
+        <&'static str>::from(RunState::Interrupted),
+        <&'static str>::from(QueueItemState::Queued),
+    )
+}
+
+fn live_child_sql(run: &str) -> String {
+    format!(
+        "({run}.state NOT IN ({}) OR {})",
+        *RUN_TERMINAL_STATES_SQL,
+        pending_bridge_opening_sql(run),
+    )
+}
+
 static LATEST_CHILD_RUN: LazyLock<String> = LazyLock::new(|| {
     child_runs_sql(&format!(
         "r.reached_by IN ('{}','{}')
-        ORDER BY r.state IN ({}), queued.sequence DESC LIMIT 1",
+        ORDER BY {} DESC, queued.sequence DESC LIMIT 1",
         <&'static str>::from(ChildRunProvenance::BridgeRun),
         <&'static str>::from(ChildRunProvenance::WorkflowStep),
-        *RUN_TERMINAL_STATES_SQL,
+        live_child_sql("r"),
     ))
 });
 
-static LIVE_BRIDGE_RUNS: LazyLock<String> = LazyLock::new(|| {
+static LIVE_CHILD_RUNS: LazyLock<String> = LazyLock::new(|| {
     child_runs_sql(&format!(
-        "r.reached_by = '{}' AND (r.state NOT IN ({}) OR
-           (r.state = '{}' AND EXISTS (
-               SELECT 1 FROM queue_items AS waiting
-                WHERE waiting.session_id = r.session_id AND waiting.target_run_id = r.run_id
-                  AND waiting.state = '{}')))
+        "(r.reached_by = '{}' OR (@include_workflow AND r.reached_by = '{}'))
+          AND {}
          ORDER BY queued.sequence DESC",
         <&'static str>::from(ChildRunProvenance::BridgeRun),
-        *RUN_TERMINAL_STATES_SQL,
-        <&'static str>::from(RunState::Interrupted),
-        <&'static str>::from(QueueItemState::Queued),
+        <&'static str>::from(ChildRunProvenance::WorkflowStep),
+        live_child_sql("r"),
     ))
 });
 
-/// A handle's unfinished runs, including interrupted turns with a pending opening.
+/// Which turns of a standalone agent participate in the operation.
+#[derive(Clone, Copy, Debug)]
+pub enum ChildRunScope {
+    /// A bridge handle can stop only its bridge turns.
+    Bridge,
+    /// A new turn also waits for the workflow step that owns the same conversation.
+    Conversation,
+}
+
+/// An agent's unfinished runs, including interrupted turns with a pending opening.
 /// Newest first so a stop cancels each task before its predecessor.
 /// Fails if SQLite refuses the read or a stored run id cannot be decoded.
-pub fn live_bridge_runs(
+pub fn live_child_runs(
     reader: &Connection,
     session_id: SessionId,
     agent_id: AgentId,
     read_bound: i64,
+    scope: ChildRunScope,
 ) -> rusqlite::Result<Vec<RunId>> {
     reader
-        .prepare_cached(&LIVE_BRIDGE_RUNS)?
+        .prepare_cached(&LIVE_CHILD_RUNS)?
         .query_map(
             named_params! {
                 "@session_id": session_id.text().as_str(),
                 "@agent_id": agent_id.text().as_str(),
                 "@read_bound": read_bound,
+                "@include_workflow": matches!(scope, ChildRunScope::Conversation),
             },
             |row| text_column(row, 0, |text| RunId::new(&text)),
         )?

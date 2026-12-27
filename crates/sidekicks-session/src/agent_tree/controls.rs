@@ -3,6 +3,7 @@
 //! paused or continued through its own run by the service that does so to any run; the stop of
 //! every agent a session dispatched sweeps the session's tree and records the agents it reached.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -39,6 +40,7 @@ use sidekicks_store::events::session::appender::{
 };
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
+use crate::agent_tree::agent_queue_handle;
 use crate::agent_tree::read::interruptions::can_stop;
 use crate::agent_tree::read::{AgentTreeReadError, resolve_child};
 use crate::agent_tree::store::read_node;
@@ -403,10 +405,20 @@ impl ChildRunControls {
         children: &[ChildStopOutcome],
     ) -> Result<(), ChildRunControlError> {
         let mut rows = Vec::<AgentChildrenStoppedPayload>::new();
+        let mut seen = HashSet::new();
         for outcome in children {
             let ChildStopOutcome::Stopped { child, state, .. } = outcome else {
                 continue;
             };
+            // Keep every run's receipt, but name a conversation once per outcome,
+            // even when stops of other agents separate its turns.
+            let handle = match child {
+                AgentTreeMember::Agent { agent_id } => agent_queue_handle(*agent_id),
+                AgentTreeMember::ProviderChild { child_handle, .. } => child_handle.clone(),
+            };
+            if !seen.insert((*state, handle)) {
+                continue;
+            }
             if let Some(row) = rows.last_mut().filter(|row| row.word == *state) {
                 row.reached.push(child.clone());
             } else {

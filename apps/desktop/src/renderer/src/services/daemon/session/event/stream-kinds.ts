@@ -91,8 +91,8 @@ export const RUN_STATE_STREAM_CARRIED_KINDS: readonly string[] = Object.freeze(
 );
 
 /** The kinds `agent.queueItem.subscribe` carries, frozen like the list above. */
-export const RUN_QUEUE_STREAM_CARRIED_KINDS: readonly string[] = Object.freeze(
-  Object.keys(RUN_QUEUE_STREAM_STATE_BY_KIND),
+export const RUN_QUEUE_STREAM_CARRIED_KINDS: readonly RunQueueStreamKind[] = Object.freeze(
+  Object.keys(RUN_QUEUE_STREAM_STATE_BY_KIND) as RunQueueStreamKind[],
 );
 
 /**

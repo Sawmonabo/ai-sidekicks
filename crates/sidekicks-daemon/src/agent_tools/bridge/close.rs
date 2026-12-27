@@ -5,8 +5,8 @@ use sidekicks_contracts::run::events::{DaemonInterventionActor, InterventionActo
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
-use sidekicks_session::agent_tree::live_bridge_runs;
 use sidekicks_session::agent_tree::sweep::stops::{StopAnswer, stop_child_run};
+use sidekicks_session::agent_tree::{ChildRunScope, live_child_runs};
 use sidekicks_session::queue_store::bridge::BridgeHandleCloseReason;
 use sidekicks_std::settle_all::DescribeEach;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -68,7 +68,13 @@ impl AgentBridge {
         let bound = self.bound(session);
         self.reads
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, CallbackToolPortError>(live_bridge_runs(reader, session, agent, bound)?)
+                Ok::<_, CallbackToolPortError>(live_child_runs(
+                    reader,
+                    session,
+                    agent,
+                    bound,
+                    ChildRunScope::Bridge,
+                )?)
             })
             .await
     }

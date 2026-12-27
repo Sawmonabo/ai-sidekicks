@@ -31,7 +31,9 @@ use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_session::agent_tree::lookup::helper_owner;
 use sidekicks_session::agent_tree::store::AgentTreeNode;
-use sidekicks_session::agent_tree::{agent_queue_handle, latest_child_run, live_bridge_runs};
+use sidekicks_session::agent_tree::{
+    ChildRunScope, agent_queue_handle, latest_child_run, live_child_runs,
+};
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::driver_resolution::resolve_admitted_account;
@@ -450,7 +452,13 @@ impl QueueAdmission {
                     .deps
                     .pool
                     .read(ReadLength::Short, move |reader| {
-                        Ok::<_, QueueError>(live_bridge_runs(reader, session_id, agent, bound)?)
+                        Ok::<_, QueueError>(live_child_runs(
+                            reader,
+                            session_id,
+                            agent,
+                            bound,
+                            ChildRunScope::Conversation,
+                        )?)
                     })
                     .await?;
                 let Some(place) = runs.iter().position(|id| *id == run_id) else {

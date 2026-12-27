@@ -34,7 +34,7 @@ use crate::agent_tree::store::{AgentTreeNode, read_node, read_session_nodes};
 use crate::run::agent::{RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader};
 use crate::run::read::RunStateReader;
 
-use super::{agent_queue_handle, can_steer_native};
+use super::{agent_queue_handle, can_steer_native, pending_bridge_opening_sql};
 
 mod ancestry;
 pub mod delegation;
@@ -57,10 +57,11 @@ static SELECT_SESSION_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
        FROM session_events AS queued
       WHERE queued.session_id = runs.session_id
         AND queued.type = '{run_queued}'
-        AND queued.run_id = +runs.run_id) AS queued_sequence, run_version
+        AND queued.run_id = +runs.run_id) AS queued_sequence, run_version, {pending}
   FROM runs
   WHERE session_id = @session_id",
         run_queued = SessionEventType::AgentRunQueued.as_str(),
+        pending = pending_bridge_opening_sql("runs"),
     )
 });
 
@@ -416,12 +417,26 @@ pub(crate) struct StoredRun {
     pub(crate) reached_by: Option<ChildRunProvenance>,
     /// Where it stands; `Stopped` for an interrupted helper's run a later helper stop names.
     pub(crate) state: RunState,
+    // The interrupted run has a new opening but no new run-state event yet.
+    pending_bridge_opening: bool,
     /// The version checked by a control.
     pub(crate) version: SafeInt<0>,
     /// When its `agent.run.queued` row was written, `None` when the log holds none.
     pub(crate) queued_at: Option<WireInstant>,
     /// Its `agent.run.queued` row's sequence in the session's log, `None` when the log holds none.
     pub(crate) queued_sequence: Option<i64>,
+}
+
+impl StoredRun {
+    /// The tree and its stop confirmation present the pending turn as queued. Admission
+    /// and the stop itself still check the persisted run state and version.
+    pub(super) fn child_state(&self) -> RunState {
+        if self.pending_bridge_opening {
+            RunState::Queued
+        } else {
+            self.state
+        }
+    }
 }
 
 /// The session's runs, its nodes, and which node each own run its helper starts name belongs to.
@@ -468,6 +483,7 @@ impl SessionTree {
                         queued_at: optional_text_column(row, 4, WireInstant::try_from)?,
                         queued_sequence: row.get(5)?,
                         version: safe_int_column(row, 6)?,
+                        pending_bridge_opening: row.get(7)?,
                     },
                 ))
             })?
@@ -604,7 +620,7 @@ impl SessionTree {
                 subject: LinkSubject::Run {
                     child_run_id: run_id,
                     parent_run_id,
-                    state: run.state,
+                    state: run.child_state(),
                 },
             });
         }

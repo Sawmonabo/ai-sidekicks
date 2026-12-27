@@ -16,6 +16,7 @@ import { subscribeToSessionEventKinds } from "#renderer/store/session/events/sig
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { callDaemon, unwrapDaemonReply } from "./reply.js";
+import { RUN_QUEUE_STREAM_CARRIED_KINDS } from "./session/event/stream-kinds.js";
 import { heldIdAsWireId } from "./wire/identifiers.js";
 
 /**
@@ -93,6 +94,8 @@ export function createChildRunLinks(
 /** Events that can change an interrupted turn’s live count in the feed and in Find. */
 export const CHILD_RUN_LIFECYCLE_EVENTS: readonly SessionEventType[] = [
   ...RUN_STATE_EVENT_TYPES,
+  // An interrupted child can gain or lose its pending opening without a state change.
+  ...RUN_QUEUE_STREAM_CARRIED_KINDS,
   "agent.run.parentCorrected",
   "agent.subagent.started",
   "agent.subagent.completed",

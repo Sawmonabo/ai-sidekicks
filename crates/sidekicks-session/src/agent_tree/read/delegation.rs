@@ -102,7 +102,7 @@ pub fn child_capacity<Hasher: BuildHasher>(
                     ));
                 }
                 if !applying_exception || limit.get() == 0 {
-                    remaining.insert(*agent_id, limit.get());
+                    remaining.insert(*agent_id, (limit.get(), HashSet::new()));
                 }
             }
             // A native exception never lifts a different conversation's cap.
@@ -116,10 +116,12 @@ pub fn child_capacity<Hasher: BuildHasher>(
         return Ok(Capacity::Unmetered);
     }
 
-    let mut count = |parents: Vec<AgentTreeMember>| {
-        for parent in parents {
-            if let AgentTreeMember::Agent { agent_id } = parent
-                && let Some(places) = remaining.get_mut(&agent_id)
+    // A conversation can have queued turns under different parents. Charge it once to
+    // each ancestor on any of those routes, regardless of which turn we read first.
+    let mut count = |parents: Vec<AgentTreeMember>, bridge: Option<AgentId>| {
+        for (&agent_id, (places, active)) in &mut remaining {
+            if parents.contains(&AgentTreeMember::Agent { agent_id })
+                && bridge.is_none_or(|agent| active.insert(agent))
             {
                 *places = places.saturating_sub(1);
             }
@@ -138,27 +140,27 @@ pub fn child_capacity<Hasher: BuildHasher>(
         {
             continue;
         }
-        count(path(call.parent)?);
+        count(path(call.parent)?, None);
     }
 
-    // Repeated sends to one conversation can have multiple queued runs.
     // Workflow steps have their own trees and do not consume a helper place.
-    let mut active = HashSet::new();
     for (&run_id, run) in &tree.runs {
-        // A restart has no new queued row. Its start owns the place until the run is live.
-        let restarting = run.state == RunState::Interrupted && starting.contains(&run_id);
+        // Settlement rechecks the opening before granting it a place. Its own waiting
+        // message cannot grant that place, but an already admitted start holds one.
+        let restarting = run.state == RunState::Interrupted
+            && (starting.contains(&run_id)
+                || (run.pending_bridge_opening
+                    && !matches!(&start, ChildStart::Restart(id) if *id == run_id)));
         if run.reached_by != Some(ChildRunProvenance::BridgeRun)
             || (run.state.is_terminal() && !restarting)
         {
             continue;
         }
         let agent = ancestry.agents.read_agent(&session_id, &run_id)?;
-        if target == Some(agent) {
-            return Ok(Capacity::Unmetered);
-        }
-        if active.insert(agent) {
-            count(ancestry.run_ancestry(super::own_run_parent(run.parent_run_id)?)?);
-        }
+        count(
+            ancestry.run_ancestry(super::own_run_parent(run.parent_run_id)?)?,
+            Some(agent),
+        );
     }
     for (place, node) in tree.nodes.iter().enumerate() {
         if tree.run(node.own_run_id)?.state.is_terminal() {
@@ -171,11 +173,14 @@ pub fn child_capacity<Hasher: BuildHasher>(
         {
             return Ok(Capacity::Unmetered);
         }
-        count(ancestry.node_ancestry(place)?);
+        count(ancestry.node_ancestry(place)?, None);
     }
     Ok(if depth_exceeded {
         Capacity::Full("This Sidekick has reached the maximum Sidekick depth.")
-    } else if remaining.values().any(|slots| *slots == 0) {
+    } else if remaining
+        .values()
+        .any(|(slots, active)| *slots == 0 && target.is_none_or(|agent| !active.contains(&agent)))
+    {
         Capacity::Full("This session has reached its limit on parallel Sidekicks.")
     } else {
         Capacity::Available

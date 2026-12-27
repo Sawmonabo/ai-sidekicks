@@ -128,7 +128,8 @@ pub fn read_descendants(
                     .is_some_and(|queued_sequence| queued_sequence > after)
             });
             // Internal sweeps include every interrupted run for their already-ended receipt.
-            if !(can_stop(run.state, true) && is_after) {
+            let state = run.child_state();
+            if !(can_stop(state, true) && is_after) {
                 continue;
             }
             match run.reached_by {
@@ -146,7 +147,7 @@ pub fn read_descendants(
                         run_id.text().as_str().to_owned(),
                         Descendant {
                             member: AgentTreeMember::Agent { agent_id },
-                            state: run.state,
+                            state,
                             stop: DescendantStop::Run { run_id },
                         },
                     ));
@@ -168,7 +169,7 @@ pub fn read_descendants(
                         node.child_handle.as_str().to_owned(),
                         Descendant {
                             member: tree.member(place)?,
-                            state: run.state,
+                            state,
                             stop: DescendantStop::Helper {
                                 provider_name: node.provider_name.clone(),
                                 carrying_run_id: tree.carrying_run(place)?,
