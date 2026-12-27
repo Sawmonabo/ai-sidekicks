@@ -6,6 +6,7 @@ import {
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { MachineSettingsReadFailure } from "#renderer/features/settings/components/MachineSettingRow.js";
 import { PreferenceRow } from "#renderer/features/settings/components/PreferenceRow.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
@@ -102,7 +103,7 @@ export function RetentionBlock({ children }: { readonly children?: ReactNode }):
         )}
         {receipt && <AnnouncedLine element="p" words={receipt} politeness="polite" />}
         {failure && <InlineRefusal {...failure} />}
-        {readRefusal && <InlineRefusal {...readRefusal} onTryAgain={preferences.readAgain} />}
+        <MachineSettingsReadFailure preferences={preferences} />
       </section>
     </>
   );

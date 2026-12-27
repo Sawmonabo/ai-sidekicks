@@ -1,4 +1,5 @@
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
+import { DeleteConfirm } from "#renderer/features/settings/components/DeleteConfirm.js";
 import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
 import { BROWSER_CONTROLS } from "./controls.js";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -31,6 +32,7 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
   );
   const { reply, retry, refresh } = useDaemonRead(read);
   const [confirm, setConfirm] = useState(false);
+  const clearButton = useRef<HTMLButtonElement>(null);
   const action = useSiteAction(refresh);
   const locale = useClockLocale();
   const owner = useOwnerWindow();
@@ -53,7 +55,7 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
     };
   }, [bridge]);
   const sites = reply?.status === "served" ? reply.value.sites : [];
-  const canClear = sites.length > 0 && !confirm;
+  const canClear = sites.length > 0;
   const heading = useSettingsPrerequisite(
     BROWSER_CONTROLS.sites,
     reply && !canClear ? [BROWSER_CONTROLS.clear] : [],
@@ -70,46 +72,34 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
         {canClear && (
           <button
             {...settingsControlAnchor(BROWSER_CONTROLS.clear)}
+            ref={clearButton}
             type="button"
             className="meridian-settings-page__action meridian-action-button"
             disabled={action.pending}
-            onClick={() => setConfirm(true)}
+            aria-expanded={confirm}
+            onClick={() => setConfirm(!confirm)}
           >
             {BROWSER_CONTROLS.clear.label}
           </button>
         )}
       </div>
       {sites.length > 0 && confirm && (
-        <div className="meridian-settings-site">
-          <span className="meridian-settings-site__identity">
-            Clear site data for {formatCount(sites.length)} {sites.length === 1 ? "site" : "sites"}?
-            Every saved login goes with it.
-          </span>
-          <div className="meridian-settings-page__actions">
-            <button
-              type="button"
-              className="meridian-settings-page__action meridian-action-button"
-              disabled={action.pending}
-              onClick={() => setConfirm(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="meridian-settings-page__action meridian-settings-page__action--destructive meridian-action-button"
-              disabled={action.pending}
-              onClick={() => {
-                action.perform(
-                  "clear site data",
-                  () => callDaemon(bridge, "browser.siteData.clear", {}),
-                  () => setConfirm(false),
-                );
-              }}
-            >
-              Clear
-            </button>
-          </div>
-        </div>
+        <DeleteConfirm
+          words={`Clear site data for ${formatCount(sites.length)} ${sites.length === 1 ? "site" : "sites"}? Every saved login goes with it.`}
+          verb="Clear"
+          pending={action.pending}
+          onCancel={() => {
+            setConfirm(false);
+            clearButton.current?.focus();
+          }}
+          onConfirm={() => {
+            action.perform(
+              "clear site data",
+              () => callDaemon(bridge, "browser.siteData.clear", {}),
+              () => setConfirm(false),
+            );
+          }}
+        />
       )}
       {reply?.status === "refused" ? (
         <InlineRefusal

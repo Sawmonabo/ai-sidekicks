@@ -7,10 +7,15 @@ import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 export function DeleteConfirm(props: {
   readonly words: string;
   readonly verb: string;
+  readonly children?: ReactNode;
+  readonly pending?: boolean;
+  readonly disabled?: boolean;
   readonly onConfirm: () => void;
   readonly onCancel: () => void;
 }): ReactNode {
-  const confirm = useInlineConfirm(props.onCancel);
+  const confirm = useInlineConfirm(() => {
+    if (!props.pending) props.onCancel();
+  });
   return (
     <div
       {...confirm}
@@ -19,10 +24,12 @@ export function DeleteConfirm(props: {
       className="meridian-settings-page__state"
     >
       <AnnouncedLine element="p" words={props.words} politeness="polite" />
+      {props.children}
       <div className="meridian-settings-page__actions">
         <button
           className="meridian-settings-page__action meridian-action-button"
           type="button"
+          disabled={props.pending}
           onClick={props.onCancel}
         >
           Cancel
@@ -33,6 +40,7 @@ export function DeleteConfirm(props: {
             "meridian-settings-page__action--destructive"
           }
           type="button"
+          disabled={props.pending || props.disabled}
           onClick={props.onConfirm}
         >
           {props.verb}

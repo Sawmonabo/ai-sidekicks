@@ -43,10 +43,7 @@ export interface MachineSettingRowProps {
  */
 export function MachineSettingRow(props: MachineSettingRowProps): React.JSX.Element {
   const { preferences, member } = props;
-  // A read's `Try again` clears the refusal and reopens in one act, so a reopen that fails at once
-  // leaves the same line drawn; the press count says it again.
-  const [readAgainCount, setReadAgainCount] = useState(0);
-  const { reading, readRefusal, readRetryStanding } = preferences.snapshot;
+  const { reading, readRefusal } = preferences.snapshot;
   if (reading === undefined) {
     return (
       <PreferenceRow
@@ -62,20 +59,7 @@ export function MachineSettingRow(props: MachineSettingRowProps): React.JSX.Elem
               title="Loading…"
             />
           ) : (
-            <InlineRefusal
-              code={readRefusal.code}
-              detail="Couldn't load settings"
-              isQuiet
-              onTryAgain={
-                readRetryStanding === "spent"
-                  ? () => {
-                      setReadAgainCount((count) => count + 1);
-                      preferences.readAgain();
-                    }
-                  : undefined
-              }
-              attempt={readAgainCount}
-            />
+            <MachineSettingsReadFailure preferences={preferences} />
           )
         }
       />
@@ -97,5 +81,33 @@ export function MachineSettingRow(props: MachineSettingRowProps): React.JSX.Elem
         />
       )}
     </>
+  );
+}
+
+/** The feed decides when a row or a dependent action can offer a manual retry. */
+export function MachineSettingsReadFailure({
+  preferences,
+}: {
+  readonly preferences: Pick<MachineSettingsBinding, "snapshot" | "readAgain">;
+}): React.JSX.Element | null {
+  // A synchronous reopen can fail with the same words. Count each press once.
+  const [readAgainCount, setReadAgainCount] = useState(0);
+  const { readRefusal, readRetryStanding } = preferences.snapshot;
+  if (!readRefusal) return null;
+  return (
+    <InlineRefusal
+      code={readRefusal.code}
+      detail="Couldn't load settings"
+      isQuiet
+      onTryAgain={
+        readRetryStanding === "spent"
+          ? () => {
+              setReadAgainCount((count) => count + 1);
+              preferences.readAgain();
+            }
+          : undefined
+      }
+      attempt={readAgainCount}
+    />
   );
 }

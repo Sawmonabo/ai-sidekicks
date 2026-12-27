@@ -1,7 +1,7 @@
 import "./RestoreBackups.css";
 
 import { Button } from "@base-ui/react/button";
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import {
   BACKUP_MISSING_DISTRIBUTION_MESSAGE,
   type BackupListEntry,
@@ -13,6 +13,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { DeleteConfirm } from "#renderer/features/settings/components/DeleteConfirm.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import { dayClockChangesAt, formatCount } from "#renderer/lib/wire/figures.js";
@@ -48,6 +49,7 @@ export function RestoreBackups(props: {
   const { operation, state } = useRestoreBackup(bridge);
   const [expanded, setExpanded] = useState(false);
   const [folder, setFolder] = useState<FilePathRef>();
+  const restoreButton = useRef<HTMLButtonElement>(null);
   const [confirming, setConfirming] = useState<{
     readonly backup: BackupListEntry;
     readonly folder: string;
@@ -170,47 +172,42 @@ export function RestoreBackups(props: {
                 <li key={`${entry.backupId}-${String(index)}`}>
                   <div className="meridian-settings-restore__row">
                     <BackupDetails backup={entry} now={now} locale={locale} showVersion />
-                    {isSelected ? null : (
-                      <Button
-                        className={ACTION}
-                        disabled={disabled}
-                        focusableWhenDisabled
-                        aria-label={`Restore the backup from ${time}`}
-                        onClick={() => {
-                          operation.dismiss();
-                          setConfirming({
-                            backup: entry,
-                            folder: listing.folder,
-                            isConnected: props.isConnected,
-                          });
-                        }}
-                      >
-                        Restore
-                      </Button>
-                    )}
+                    <Button
+                      ref={isSelected ? restoreButton : undefined}
+                      className={ACTION}
+                      disabled={disabled}
+                      focusableWhenDisabled
+                      aria-expanded={isSelected}
+                      aria-label={`Restore the backup from ${time}`}
+                      onClick={() => {
+                        if (isSelected) {
+                          setConfirming(undefined);
+                          return;
+                        }
+                        operation.dismiss();
+                        setConfirming({
+                          backup: entry,
+                          folder: listing.folder,
+                          isConnected: props.isConnected,
+                        });
+                      }}
+                    >
+                      Restore
+                    </Button>
                   </div>
                   {isSelected ? (
-                    <div className="meridian-settings-page__state">
-                      <AnnouncedLine
-                        element="p"
-                        words={`${question} ${STOPS}`}
-                        politeness="polite"
-                      />
+                    <DeleteConfirm
+                      words={`${question} ${STOPS}`}
+                      verb="Restore"
+                      disabled={disabled}
+                      onCancel={() => {
+                        setConfirming(undefined);
+                        restoreButton.current?.focus();
+                      }}
+                      onConfirm={() => confirm(confirming.backup)}
+                    >
                       {props.isConnected ? <TerminalDisconnectNotice /> : null}
-                      <div className="meridian-settings-page__actions">
-                        <Button className={ACTION} onClick={() => setConfirming(undefined)}>
-                          Cancel
-                        </Button>
-                        <Button
-                          className={`${ACTION} meridian-settings-page__action--destructive`}
-                          disabled={disabled}
-                          focusableWhenDisabled
-                          onClick={() => confirm(confirming.backup)}
-                        >
-                          Restore
-                        </Button>
-                      </div>
-                    </div>
+                    </DeleteConfirm>
                   ) : null}
                 </li>
               );
