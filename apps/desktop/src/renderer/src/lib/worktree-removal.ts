@@ -11,6 +11,7 @@ export function removalRisks(row: WorktreeRemovalRisks): string | undefined {
   const risks = [
     countWords(row.uncommittedFileCount, "uncommitted file", "uncommitted files"),
     countWords(row.ignoredFileCount, "ignored file", "ignored files"),
+    row.hasSubmoduleData ? "Local submodule data" : undefined,
     countWords(row.unpushedCommitCount, "unpushed commit", "unpushed commits"),
     occupancyCount(row),
   ].filter((risk) => risk !== undefined);

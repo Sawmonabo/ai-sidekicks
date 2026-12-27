@@ -630,6 +630,10 @@ async fn place_tree_back(
     reservation: &mut Reservation,
 ) -> Result<TreeRegistration, PutBackFailure> {
     let record_folder = &stores.record.record_folder;
+    reservation
+        .require_nested_links(input.target_folder, record_folder)
+        .await
+        .map_err(PutBackFailure::TargetFolder)?;
     // Locked first, so no prune takes the record while it is half written: with the kept lock's
     // text when the tree was locked, else git's own while it makes a record.
     let temporary_lock =

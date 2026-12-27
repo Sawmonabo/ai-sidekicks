@@ -99,6 +99,7 @@ type WorktreeStatusRecord = (
 interface WorktreeRemovalRisks {
   uncommittedFileCount: number;
   ignoredFileCount: number; // a folder Git ignores as a whole counts once
+  hasSubmoduleData: boolean; // a populated gitlink or local data in this worktree's Git record
   unpushedCommitCount: number; // commits no local remote-tracking branch reaches
   occupyingSessionIds: SessionId[]; // every session that would move to the project checkout
 }

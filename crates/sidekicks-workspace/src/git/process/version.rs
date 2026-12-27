@@ -35,6 +35,8 @@ pub(crate) enum GitFeature {
     ShowRefFormat,
     /// Hook commands registered in configuration alongside the repository's hooks, from 2.54.
     ConfiguredHooks,
+    /// Switch off all configured commands for a hook event, from 2.55.
+    HookEventSwitch,
 }
 
 impl GitFeature {
@@ -48,6 +50,7 @@ impl GitFeature {
             Self::AttributeSource => 41,
             Self::ShowRefFormat => 44,
             Self::ConfiguredHooks => 54,
+            Self::HookEventSwitch => 55,
         };
         GitVersion {
             major: 2,
@@ -135,12 +138,21 @@ impl GitRunner {
             return GitVersion::from_version_output(&output.stdout)
                 .ok_or(GitError::UnreadableVersion);
         }
-        let executable = self.local_executable().await?;
+        self.local_version(&self.local_executable().await?, needed)
+            .await
+    }
+
+    /// Check the build of the exact executable selected for this local call.
+    pub(super) async fn local_version(
+        &self,
+        executable: &GitLaunch,
+        needed: GitFeature,
+    ) -> Result<GitVersion, GitError> {
         let mut record = executable.build_record.lock().await;
         let kept = if let Some(kept) = record.as_ref() {
             kept.clone()
         } else {
-            let read = Box::pin(self.read_build(&executable)).await?;
+            let read = Box::pin(self.read_build(executable)).await?;
             *record = Some(read.clone());
             read
         };
@@ -156,7 +168,7 @@ impl GitRunner {
         }
         // A failed read keeps nothing, so the next call reads again.
         *record = None;
-        let read = Box::pin(self.read_build(&executable)).await?;
+        let read = Box::pin(self.read_build(executable)).await?;
         let version = read.version;
         *record = Some(read);
         Ok(version)

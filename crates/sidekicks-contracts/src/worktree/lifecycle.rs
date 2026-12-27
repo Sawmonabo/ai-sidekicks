@@ -231,6 +231,8 @@ pub struct WorktreeRemovalRisks {
     pub uncommitted_file_count: SafeInt<0>,
     /// Ignored files that would be destroyed.
     pub ignored_file_count: SafeInt<0>,
+    /// A populated gitlink or submodule data in the linked worktree's own Git record.
+    pub has_submodule_data: bool,
     /// Commits no remote-tracking branch reaches.
     pub unpushed_commit_count: SafeInt<0>,
     /// The sessions standing in it.

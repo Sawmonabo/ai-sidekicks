@@ -32,6 +32,7 @@ use environment::{GitLaunch, GitLookup, add_checkout_common_folder, git_environm
 pub mod attribution;
 mod entries;
 pub mod environment;
+mod hooks;
 pub mod hosting;
 pub(in crate::git) mod prepared;
 mod read;
@@ -59,10 +60,6 @@ pub(crate) const SHUTDOWN_STOP_GRACE: Duration =
 /// The setting that turns git's file watch off for one call, so neither its built-in daemon nor a
 /// helper program the repository names starts for it.
 const FILE_WATCH_OFF_SETTING: &str = "core.fsmonitor=false";
-
-/// The setting that switches off the hooks a repository's config declares for the
-/// `reference-transaction` event, which `core.hooksPath` does not reach.
-const REFERENCE_TRANSACTION_OFF_SETTING: &str = "hook.reference-transaction.enabled=false";
 
 /// The setting that keeps git's built-in file-watch daemon for one call, never a helper program.
 const BUILT_IN_FILE_WATCH_SETTING: &str = "core.fsmonitor=true";
@@ -191,16 +188,13 @@ pub struct GitOutput {
 /// Whether a call runs the repository's hooks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum GitHooks {
-    /// No hook runs: `core.hooksPath` names the system's null device. A read runs so, and may
-    /// still write a scratch index, loose objects no ref names, worktree records, the ref locks
-    /// of a transaction it prepares and aborts, or a worktree's index.
+    /// A read disables the hooks directory and the configured events it can trigger.
+    /// It may still write a scratch index, loose objects no ref names, worktree records,
+    /// the ref locks of a transaction it prepares and aborts, or a worktree's index.
     Off,
     /// The repository's hooks run as they do for the person: a write of a commit or a ref.
     Repository,
-    /// No hook runs for a write of the daemon's own refs under `refs/sidekicks/`: `core.hooksPath`
-    /// names the null device and the `reference-transaction` event is switched off, which git
-    /// before 2.55 reads only for a hook its config names `reference-transaction`, so there a hook
-    /// another name declares in config for that event still runs.
+    /// No hook runs for a write of the daemon's own refs under `refs/sidekicks/`.
     PrivateRefs,
 }
 
@@ -553,6 +547,19 @@ impl GitRunner {
             }
         };
         let mut settings = call_settings(hooks, file_watch_setting);
+        let mut arguments = arguments.into_iter();
+        if hooks != GitHooks::Repository {
+            let start = environment::command_start(arguments.as_slice());
+            settings.extend(arguments.by_ref().take(start));
+            self.disable_configured_hooks(
+                executable,
+                hooks,
+                &mut settings,
+                arguments.as_slice(),
+                &environment,
+            )
+            .await?;
+        }
         settings.extend(arguments);
         Ok(PreparedCall {
             arguments: settings,
@@ -805,21 +812,13 @@ fn exited_failure(status: ExitStatus, stdout: Vec<u8>, stderr: String) -> GitErr
     }
 }
 
-// The `-c` settings put before a call's own arguments: hooks from the null device when `hooks` is
-// off, the reference-transaction event off too for the daemon's own refs, and `file_watch_setting`
-// when there is one.
+// Traditional hooks and the file watch. Configured hooks depend on the command and build.
 fn call_settings(hooks: GitHooks, file_watch_setting: Option<&str>) -> Vec<OsString> {
     let mut settings = Vec::new();
     match hooks {
-        GitHooks::Off => {
+        GitHooks::Off | GitHooks::PrivateRefs => {
             settings.push(OsString::from("-c"));
             settings.push(OsString::from(format!("core.hooksPath={NULL_DEVICE_PATH}")));
-        }
-        GitHooks::PrivateRefs => {
-            settings.push(OsString::from("-c"));
-            settings.push(OsString::from(format!("core.hooksPath={NULL_DEVICE_PATH}")));
-            settings.push(OsString::from("-c"));
-            settings.push(OsString::from(REFERENCE_TRANSACTION_OFF_SETTING));
         }
         GitHooks::Repository => {}
     }

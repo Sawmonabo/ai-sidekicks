@@ -1,10 +1,10 @@
 //! What removing a tree would lose, read from git in the tree: its uncommitted entries, its
-//! ignored entries (an `.env`, say), and the commits no remote-tracking branch reaches.
+//! ignored entries, local submodule data and commits no remote-tracking branch reaches.
 
 use std::collections::HashSet;
 use std::io;
 use std::num::ParseIntError;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -13,6 +13,10 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::worktree::lifecycle::WorktreeRemovalRisks;
+use sidekicks_platforms::{
+    HeldFolder, RegularFileOpen, open_regular_file, path_from_program_output,
+};
+use sidekicks_std::file::bounded_read::read_within_ceiling;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, duplex};
 
 use crate::git::diff::compare_index_entries;
@@ -24,7 +28,8 @@ use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::capture_steps::UNRESOLVED_NAME_EXIT_CODE;
 use crate::git::worktree::copies::{self, Task};
 use crate::git::worktree::put_back::placement::Payload;
-use crate::git::worktree::reads::{commit_count, malformed};
+use crate::git::worktree::reads::{commit_count, malformed, read_linked_tree_record};
+use crate::git::{GITLINK_MODE, is_checkout_path};
 use crate::wsl::distribution_place;
 
 const STATUS: &[&str] = &[
@@ -46,17 +51,20 @@ pub(crate) enum RiskRead {
     Retired,
 }
 
-/// Only the counts leave the machine holding the index.
+/// Only the counts and submodule flag leave the machine holding the index.
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct FileRisks {
     uncommitted: usize,
     ignored: usize,
+    has_submodule_data: bool,
 }
 
 #[derive(Default)]
-struct FlaggedEntries {
+struct IndexChecks {
     entries: Vec<u8>,
     skipped: HashSet<Vec<u8>>,
+    gitlinks: Vec<PathBuf>,
+    bytes: usize,
 }
 
 /// Why a tree's risks could not be read.
@@ -79,8 +87,9 @@ pub enum RemovalRiskReadError {
     },
 }
 
-/// Count changes, ignored entries, unpushed commits and occupants without rewriting the live
-/// index. A wholly ignored folder counts once. Fail if any read cannot verify the tree.
+/// Check for local submodule data and count changes, ignored entries, unpushed commits and
+/// occupants without rewriting the live index. A wholly ignored folder counts once.
+/// Fail if any read cannot verify the tree.
 pub(crate) async fn read_removal_risks(
     git: &GitRunner,
     place: Option<&Place>,
@@ -91,6 +100,7 @@ pub(crate) async fn read_removal_risks(
     Ok(WorktreeRemovalRisks {
         uncommitted_file_count: SafeInt::from_usize(files.uncommitted),
         ignored_file_count: SafeInt::from_usize(files.ignored),
+        has_submodule_data: files.has_submodule_data,
         unpushed_commit_count: read_unpushed_commit_count(git, place, folder).await?,
         occupying_session_ids,
     })
@@ -163,6 +173,7 @@ pub(super) async fn has_new_work(
     let files = file_risks(git, place, folder, RiskRead::Retired).await?;
     Ok(files.uncommitted > 0
         || files.ignored > 0
+        || files.has_submodule_data
         || read_unpushed_commit_count(git, place, folder).await?.get() > 0)
 }
 
@@ -170,6 +181,7 @@ pub(super) async fn has_new_work(
 pub(crate) fn has_something_to_lose(risks: &WorktreeRemovalRisks) -> bool {
     risks.uncommitted_file_count.get() > 0
         || risks.ignored_file_count.get() > 0
+        || risks.has_submodule_data
         || risks.unpushed_commit_count.get() > 0
         || !risks.occupying_session_ids.is_empty()
 }
@@ -223,6 +235,18 @@ pub(super) async fn local_file_risks(
     if matches!(read, RiskRead::Retired) && !status.stdout.is_empty() {
         return Ok(files);
     }
+    // A deinitialized submodule can leave its only local commits in this record.
+    // The main checkout's shared modules directory survives a worktree removal.
+    let record = read_linked_tree_record(git, None, folder)
+        .await
+        .map_err(|error| GitError::Read(io::Error::other(error)))?;
+    if let Some(record) = record {
+        files.has_submodule_data = read_within_ceiling(&record, has_modules)
+            .await
+            .map_err(GitError::Read)?;
+    } else if matches!(read, RiskRead::Retired) {
+        return Err(malformed("the retired worktree has no linked record"));
+    }
     let call = GitCall::read(background_read(
         folder,
         &["ls-files", "--stage", "-v", "-z"],
@@ -249,7 +273,7 @@ pub(super) async fn local_file_risks(
     };
     let compare = async {
         let mut input = BufReader::new(stream);
-        let mut flagged = FlaggedEntries::default();
+        let mut checks = IndexChecks::default();
         let mut field = Vec::new();
         loop {
             field.clear();
@@ -259,36 +283,73 @@ pub(super) async fn local_file_risks(
                 .await
                 .map_err(GitError::Read)?;
             if length == 0 {
-                files.uncommitted += flagged.count_changes(git, folder).await?;
+                checks.apply(git, folder, &mut files).await?;
                 return Ok(files);
             }
             if field.pop() != Some(0) {
                 return Err(malformed("git printed an incomplete index entry"));
             }
-            if flagged.entries.len() + length > INDEX_BATCH_BYTES {
-                files.uncommitted += std::mem::take(&mut flagged)
-                    .count_changes(git, folder)
+            if checks.bytes + length > INDEX_BATCH_BYTES {
+                std::mem::take(&mut checks)
+                    .apply(git, folder, &mut files)
                     .await?;
             }
-            flagged.include(&field, &counted)?;
+            checks.include(&field, &counted, files.has_submodule_data)?;
         }
     };
     let ((), files) = tokio::try_join!(listing, compare)?;
     Ok(files)
 }
 
-impl FlaggedEntries {
+/// Only a linked record's own submodule stores are removed with that tree.
+/// Blocks and fails on any unreadable entry.
+pub(super) fn has_modules(record: &Path) -> io::Result<bool> {
+    populated(record, Path::new("modules"))
+}
+
+// Git can leave an empty directory or no entry for an uninitialized gitlink.
+// Keep any replacement file or link as well, without following it.
+fn populated(root: &Path, relative: &Path) -> io::Result<bool> {
+    if let Some(folder) = HeldFolder::open_beneath(root, relative)? {
+        return Ok(folder.entry_names()?.next().transpose()?.is_some());
+    }
+    Ok(!matches!(
+        open_regular_file(root, relative)?,
+        RegularFileOpen::Gone
+    ))
+}
+
+impl IndexChecks {
     // Lowercase denotes assume-unchanged, S denotes skip-worktree, s denotes both.
-    fn include(&mut self, field: &[u8], counted: &HashSet<&[u8]>) -> Result<(), GitError> {
+    fn include(
+        &mut self,
+        field: &[u8],
+        counted: &HashSet<&[u8]>,
+        has_submodule_data: bool,
+    ) -> Result<(), GitError> {
         let [flag, b' ', entry @ ..] = field else {
             return Err(malformed("git omitted an index flag"));
         };
         match flag {
-            b'H' | b'M' | b'm' => return Ok(()),
-            b'h' | b'S' | b's' => {}
+            b'H' | b'M' | b'm' if !entry.starts_with(GITLINK_MODE.as_bytes()) => return Ok(()),
+            b'H' | b'M' | b'm' | b'h' | b'S' | b's' => {}
             _ => return Err(malformed("git printed an unknown index flag")),
         }
         let staged = read_stage_entry(entry).ok_or_else(|| malformed("invalid git index entry"))?;
+        // A clean parent index says nothing about ignored files or local objects
+        // inside a submodule, regardless of its flags or Git's ignore settings.
+        if staged.mode == GITLINK_MODE {
+            if !has_submodule_data {
+                let path =
+                    path_from_program_output(staged.path.to_vec()).map_err(GitError::PathText)?;
+                if !is_checkout_path(&path) {
+                    return Err(malformed("invalid gitlink path"));
+                }
+                self.bytes += field.len() + 1;
+                self.gitlinks.push(path);
+            }
+            return Ok(());
+        }
         if counted.contains(staged.path) {
             return Ok(());
         }
@@ -297,26 +358,43 @@ impl FlaggedEntries {
         }
         self.entries.extend_from_slice(entry);
         self.entries.push(0);
+        self.bytes += field.len() + 1;
         Ok(())
     }
 
-    async fn count_changes(self, git: &GitRunner, folder: &Path) -> Result<usize, GitError> {
+    async fn apply(
+        self,
+        git: &GitRunner,
+        folder: &Path,
+        files: &mut FileRisks,
+    ) -> Result<(), GitError> {
+        if !self.gitlinks.is_empty() {
+            files.has_submodule_data = read_within_ceiling(folder, move |root| {
+                for path in self.gitlinks {
+                    if populated(root, &path)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .await
+            .map_err(GitError::Read)?;
+        }
         if self.entries.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
         let changes = compare_index_entries(git, folder, self.entries).await?;
         let mut fields = split_nul_terminated_listing_bytes(&changes);
-        let mut count = 0;
         while let Some(change) = fields.next() {
             let path = fields
                 .next()
                 .ok_or_else(|| malformed("git omitted a changed path"))?;
             // Missing skip-worktree paths are normal in a sparse checkout.
             if change != b"D" || !self.skipped.contains(path) {
-                count += 1;
+                files.uncommitted += 1;
             }
         }
-        Ok(count)
+        Ok(())
     }
 }
 

@@ -322,6 +322,7 @@ fn refused_work(feature: GitFeature) -> &'static str {
         GitFeature::RepackGeometric => "the capture folders' packs are not folded",
         GitFeature::LsFilesSparse => "a sparse index is read expanded through its folders' trees",
         GitFeature::ConfiguredHooks => "agent commands use a forwarding hooks folder",
+        GitFeature::HookEventSwitch => "configured hooks are disabled by name",
         GitFeature::ShowRefFormat => "only the files reference backend is available",
         GitFeature::AttributeSource => "a fork leaves files with line-ending attributes in place",
     }

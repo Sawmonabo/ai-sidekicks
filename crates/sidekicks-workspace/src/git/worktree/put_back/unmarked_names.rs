@@ -2,11 +2,13 @@
 //! Keep the exact directory and lock identities with the kept copy as they are created.
 //! An empty directory or a Git lock alone never authorizes removal.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ignore::WalkBuilder;
 use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
 use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
 use sidekicks_platforms::{
@@ -14,6 +16,7 @@ use sidekicks_platforms::{
     open_regular_file, remove_regular_file, rename_without_replacing,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::file::real_location::real_location;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
@@ -21,11 +24,15 @@ use super::placement::Placement;
 use super::record::{numbered_record_name, sanitize_record_name};
 use super::undo::PutBackUndoError;
 use super::{PutBackMark, restored_folder};
+use crate::git::GIT_ENTRY_NAME;
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::worktree::kept_copy::identity::{CopyIdentity, folder_identity};
 use crate::git::worktree::kept_copy::original::{EntryStamp, same_file};
 use crate::git::worktree::kept_copy::{KEPT_RECORD_ENTRY, KEPT_TREE_ENTRY};
-use crate::git::worktree::reads::{INITIALIZING_LOCK, RECORD_LOCK_FILE_NAME};
+use crate::git::worktree::reads::{
+    INITIALIZING_LOCK, RECORD_LOCK_FILE_NAME, parse_git_file, read_pointer_here,
+};
+use crate::git::worktree::risks::has_modules;
 use crate::git::worktree::stale_record::{KeptRecord, StaleRecordError, StaleRecordTools, at};
 
 // The lock has a private name until its identity is durable.
@@ -166,6 +173,55 @@ impl Reservation {
             .await,
         )?;
         Ok(())
+    }
+
+    /// Only the top-level links are rewritten. A submodule's Git file can
+    /// point into the old record and its config can point back into the old
+    /// tree. Refuse relocation before marking or moving any retained bytes.
+    pub(super) async fn require_nested_links(
+        &self,
+        target: &Path,
+        record: &Path,
+    ) -> io::Result<()> {
+        let copy = self.copy;
+        let kept = self.kept.clone();
+        let target = target.to_owned();
+        let record = record.to_owned();
+        let check = tokio::task::spawn_blocking(move || {
+            copy.require_captured_tree(&kept)?;
+            let tree = kept.join(KEPT_TREE_ENTRY);
+            if copy.names.ok_or_else(changed)?.target_number == 0 {
+                let bytes = read_pointer_here(&tree.join(GIT_ENTRY_NAME))?.ok_or_else(changed)?;
+                let named =
+                    parse_git_file(&target.join(GIT_ENTRY_NAME), &bytes)?.ok_or_else(changed)?;
+                if named.file_name() == record.file_name()
+                    && real_location(&named)? == real_location(&record)?
+                {
+                    return Ok(());
+                }
+            }
+            let unsafe_move = || {
+                io::Error::other(
+                    "Nested Git data requires the original worktree and Git record names.",
+                )
+            };
+            if has_modules(&kept.join(KEPT_RECORD_ENTRY))? {
+                return Err(unsafe_move());
+            }
+            let walk = WalkBuilder::new(&tree)
+                .standard_filters(false)
+                .follow_links(false)
+                .build();
+            let marker = OsStr::new(GIT_ENTRY_NAME);
+            for entry in walk {
+                let entry = entry.map_err(io::Error::other)?;
+                if entry.depth() > 1 && entry.file_name().eq_ignore_ascii_case(marker) {
+                    return Err(unsafe_move());
+                }
+            }
+            Ok(())
+        });
+        joined(check.await)
     }
 
     /// Stages the lock as a regular file in the identified directory. Returns whether

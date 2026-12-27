@@ -365,6 +365,7 @@ impl WorktreeStatusReader {
                 risks: WorktreeRemovalRisks {
                     uncommitted_file_count: SafeInt::ZERO,
                     ignored_file_count: SafeInt::ZERO,
+                    has_submodule_data: false,
                     unpushed_commit_count: SafeInt::ZERO,
                     occupying_session_ids: occupants_of(&occupancy, &folder),
                 },

@@ -43,7 +43,7 @@ use super::tree_records::links::{Transfer, locked_pair};
 use super::tree_records::ownership::{RegisteredWorktree, RegistrationRead, read_registration};
 use super::tree_records::publication::{IssuedLink, Permit};
 use super::unfinished_discards::UnfinishedKeptWorktree;
-use crate::git::process::GitRunner;
+use crate::git::process::{GIT_COMMAND_TIMEOUT, GitRunner};
 use crate::wsl::{Request, Work, distribution_place, require_absolute};
 
 mod records;
@@ -195,7 +195,18 @@ pub(crate) async fn request<T: DeserializeOwned>(
     place: &WslPlace,
     task: Task,
 ) -> io::Result<T> {
-    git.guest_read(place, &Request(Work::Copies(task))).await
+    let checks_files = matches!(task, Task::FileRisks(..));
+    let request = Request(Work::Copies(task));
+    if checks_files {
+        // The guest runs Git against its own live index. Leave room for the
+        // command and transport, and close the stream on timeout or cancellation.
+        let bound = GIT_COMMAND_TIMEOUT + wsl::CALL_DEADLINE;
+        return tokio::time::timeout(bound, async {
+            git.guest_stream(place, &request).await?.read_reply().await
+        })
+        .await?;
+    }
+    git.guest_read(place, &request).await
 }
 
 fn tools<'a>(git: &'a GitRunner, copies: &'a WorktreeCopiesUnderWay) -> KeptCopyTools<'a> {

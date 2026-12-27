@@ -3,7 +3,7 @@
 //! in a main checkout's top folder names for itself; the variables that keep git and ssh from
 //! asking for a credential; and the git program found along its search path.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -29,9 +29,6 @@ const GIT_FOLDER_OPTION: &str = "--git-dir";
 
 /// The global option by which a call names its work tree.
 const WORK_TREE_OPTION: &str = "--work-tree";
-
-/// The other global options git reads a value for from the next argument.
-const VALUED_GLOBAL_OPTIONS: [&str; 3] = ["-c", "--namespace", "--config-env"];
 
 /// The variable that keeps git from asking on a terminal, and its value.
 pub const GIT_TERMINAL_PROMPT_OFF: (&str, &str) = ("GIT_TERMINAL_PROMPT", "0");
@@ -196,6 +193,31 @@ enum FolderOptions {
     Checkout(PathBuf),
 }
 
+// Stop at the subcommand. An option's value may itself look like an option or command.
+fn global_options(arguments: &[OsString]) -> impl Iterator<Item = (&OsStr, Option<&OsStr>)> {
+    let mut remaining = arguments.iter();
+    std::iter::from_fn(move || {
+        let option = remaining.next()?.as_os_str();
+        if !option.as_encoded_bytes().starts_with(b"-") {
+            return None;
+        }
+        let value = match option.to_str() {
+            Some(
+                "-C" | "-c" | "--namespace" | "--config-env" | GIT_FOLDER_OPTION | WORK_TREE_OPTION,
+            ) => remaining.next().map(OsString::as_os_str),
+            _ => None,
+        };
+        Some((option, value))
+    })
+}
+
+/// Index of the Git subcommand after all global settings and their arguments.
+pub(super) fn command_start(arguments: &[OsString]) -> usize {
+    global_options(arguments)
+        .map(|(_, value)| 1 + usize::from(value.is_some()))
+        .sum()
+}
+
 // The folder `arguments`' global options name, read up to the subcommand, the first argument that
 // is not an option; `None` for a work tree named alone, a `--git-dir` that is not UTF-8 text, and
 // no `-C` or several.
@@ -203,30 +225,19 @@ fn read_folder_options(arguments: &[OsString]) -> Option<FolderOptions> {
     let mut git_folder = None;
     let mut work_tree = false;
     let mut checkouts = Vec::new();
-    let mut remaining = arguments.iter();
-    while let Some(argument) = remaining.next() {
-        let Some(text) = argument.to_str() else {
-            break;
-        };
-        if !text.starts_with('-') {
-            break;
-        }
+    for (option, argument) in global_options(arguments) {
+        let text = option.to_str()?;
         if let Some(value) = text
             .strip_prefix(GIT_FOLDER_OPTION)
             .and_then(|rest| rest.strip_prefix('='))
         {
             git_folder = Some(PathBuf::from(value));
         } else if text == GIT_FOLDER_OPTION {
-            git_folder = Some(PathBuf::from(remaining.next()?.to_str()?));
-        } else if text == WORK_TREE_OPTION {
-            work_tree = true;
-            remaining.next();
+            git_folder = Some(PathBuf::from(argument?.to_str()?));
         } else if text.starts_with(WORK_TREE_OPTION) {
             work_tree = true;
         } else if text == "-C" {
-            checkouts.push(PathBuf::from(remaining.next()?));
-        } else if VALUED_GLOBAL_OPTIONS.contains(&text) {
-            remaining.next();
+            checkouts.push(PathBuf::from(argument?));
         }
     }
     if let Some(git_folder) = git_folder {

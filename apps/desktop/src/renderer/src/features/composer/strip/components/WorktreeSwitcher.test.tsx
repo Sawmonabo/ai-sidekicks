@@ -71,6 +71,7 @@ const STATUS: WorktreeStatusReadResponse = {
       risks: {
         uncommittedFileCount: 0,
         ignoredFileCount: 1,
+        hasSubmoduleData: false,
         unpushedCommitCount: 0,
         occupyingSessionIds: [],
       },
