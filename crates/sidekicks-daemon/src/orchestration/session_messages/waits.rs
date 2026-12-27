@@ -1,31 +1,27 @@
 //! Each call registers all of its targets before delivery. One completion wins the call,
 //! cancels its other observations and either answers the held call or wakes its session.
 
+use sidekicks_provider::callback_tools::tasks::ChildWaitRegistration;
 use sidekicks_session::messaging::paused_queue::MessageSource;
 use std::collections::HashMap;
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use rusqlite::OptionalExtension;
-use sidekicks_agent::tools::session::{send, start, wait};
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
-use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
-use sidekicks_contracts::session::tool::{SessionToolUpdate, SessionToolUpdatedPayload};
 use sidekicks_provider::driver::agent_tools::AgentToolWait;
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::import::terminal::TurnPosition;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageKind, SessionWaitEnd, SessionWaitWording, TerminalTurn,
+    SessionWaitEnd, SessionWaitWording, TerminalTurn,
 };
-use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_session::agent_tree::read::head::read_run_final_message;
 use sidekicks_session::directory::lookups::session_exists;
-use sidekicks_session::directory::lookups::session_exists_statement;
 use sidekicks_session::messaging::paused_queue::{read_message_receipt, receiver_opening};
 use sidekicks_session::messaging::waits::{SessionWait, SessionWaitStore, WaitTarget};
 use sidekicks_session::queue_store::{CurrentLeadRun, QueueItemReader};
@@ -33,7 +29,6 @@ use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
-use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::session_read_bound;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -43,6 +38,7 @@ use super::send::SessionSendError;
 use super::states::{SendContext, SendMove};
 
 mod peer;
+mod settlement;
 
 pub(super) type WaitKey = (SessionId, ToolCallId, Option<RunId>);
 type WaitResult = Result<SessionWaitWording, SessionSendError>;
@@ -103,6 +99,8 @@ pub(super) struct Pending {
     wakes: Vec<QueueItemId>,
     stop: CancellationToken,
     held: Option<oneshot::Sender<WaitResult>>,
+    child: Option<Arc<ChildWaitRegistration>>,
+    winner: Option<(QueueItemId, CancellationToken)>,
 }
 
 /// The active subscriptions belonging to each waiting call.
@@ -160,6 +158,7 @@ impl Drop for WaitTicket {
         let wake = self.wake;
         if let Some(pending) = service.take_call(&key, wake) {
             pending.stop.cancel();
+            let wake = pending.winner.map_or(wake, |(id, _)| id);
             if !service.stop.is_cancelled() {
                 tokio::spawn(async move {
                     // The caller can disappear during a handoff. If already accepted,
@@ -201,6 +200,7 @@ impl SessionMessageService {
             (None, None)
         };
         let stop = self.stop.child_token();
+        let child = self.child_wait(&key, first.wake_id).await?;
         {
             let mut pending = lock(&self.pending);
             let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(key.clone())
@@ -213,6 +213,8 @@ impl SessionMessageService {
                 wakes: targets.iter().map(|target| target.wake_id).collect(),
                 stop: stop.clone(),
                 held: send,
+                child,
+                winner: None,
             });
         }
         let ticket = WaitTicket {
@@ -240,17 +242,38 @@ impl SessionMessageService {
     /// already have finished while the daemon was away.
     pub(super) async fn recover_waits(&self) -> Result<(), SessionSendError> {
         let waits = self.waits.every_wait().await?;
-        let mut calls = lock(&self.pending);
+        let mut grouped = HashMap::<WaitKey, Vec<SessionWait>>::new();
         for wait in waits {
-            let key = (wait.session_id, wait.tool_call_id, wait.target.caller_run);
-            let pending = calls.entry(key.clone()).or_insert_with(|| Pending {
-                wakes: Vec::new(),
-                stop: self.stop.child_token(),
-                held: None,
-            });
-            pending.wakes.push(wait.target.wake_id);
-            let stop = pending.stop.clone();
-            self.follow(key, stop, wait.target, wait.turn_record, wait.received);
+            let key = (
+                wait.session_id,
+                wait.tool_call_id.clone(),
+                wait.target.caller_run,
+            );
+            grouped.entry(key).or_default().push(wait);
+        }
+        for (key, group) in grouped {
+            let wake = group[0].target.wake_id;
+            let child = self.child_wait(&key, wake).await?;
+            let stop = self.stop.child_token();
+            lock(&self.pending).insert(
+                key.clone(),
+                Pending {
+                    wakes: group.iter().map(|wait| wait.target.wake_id).collect(),
+                    stop: stop.clone(),
+                    held: None,
+                    child,
+                    winner: None,
+                },
+            );
+            for wait in group {
+                self.follow(
+                    key.clone(),
+                    stop.clone(),
+                    wait.target,
+                    wait.turn_record,
+                    wait.received,
+                );
+            }
         }
         Ok(())
     }
@@ -285,14 +308,38 @@ impl SessionMessageService {
         let Some(service) = self.own.upgrade() else {
             return;
         };
+        let ended = lock(&self.pending)
+            .get(&key)
+            .and_then(|call| call.child.as_ref().map(|child| child.ended()));
         tokio::spawn(async move {
+            let child_ended = async {
+                if let Some(ended) = &ended {
+                    ended.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
             let outcome = tokio::select! {
-                ()=stop.cancelled()=>return,
-                outcome=service.observe(&key,&target,turn,received)=>outcome,
+                biased;
+                () = stop.cancelled() => return,
+                () = child_ended => Ok(None),
+                outcome = service.observe(&key, &target, turn, received) => outcome,
             };
             let end = match outcome {
                 Ok(Some(end)) => end,
-                Ok(None) => return,
+                Ok(None) => {
+                    // An exact peer receipt may own the answer. Keep the child exit
+                    // observation until that receipt settles or the run ends.
+                    let Some(ended) = ended else {
+                        return;
+                    };
+                    if stop.run_until_cancelled(ended.cancelled()).await.is_none() {
+                        return;
+                    }
+                    SessionWaitEnd::Failed {
+                        notice: "The waiting agent stopped.".into(),
+                    }
+                }
                 Err(error) => SessionWaitEnd::Failed {
                     notice: error.to_string(),
                 },
@@ -622,170 +669,6 @@ impl SessionMessageService {
         )
         .await?;
         Ok(true)
-    }
-
-    async fn finish_row(
-        &self,
-        key: &WaitKey,
-        run: RunId,
-        target: &WaitTarget,
-        end: &SessionWaitEnd,
-        mut prelude: Vec<WriteStatement>,
-    ) -> Result<(), SessionSendError> {
-        let name = &target.name;
-        let standalone = target.message_id.is_none();
-        let result = match end {
-            SessionWaitEnd::Finished { answer } => {
-                let first = answer.lines().next().unwrap_or_default();
-                if first.is_empty() {
-                    format!("@{name} finished")
-                } else {
-                    format!("@{name} finished · {first}")
-                }
-            }
-            SessionWaitEnd::NeedsPerson { .. } => format!("@{name} is waiting on you"),
-            SessionWaitEnd::Deleted {} => format!("@{name} deleted"),
-            SessionWaitEnd::NotFound {} => format!("@{name} not found"),
-            SessionWaitEnd::Failed { notice } => format!("@{name} failed · {notice}"),
-        };
-        let names = self
-            .waits
-            .waits_of(key.0)
-            .await?
-            .into_iter()
-            .filter(|row| row.tool_call_id == key.1 && row.target.caller_run == key.2)
-            .map(|row| format!("@{}", row.target.name))
-            .collect::<Vec<_>>();
-        if names.is_empty() {
-            return Ok(());
-        }
-        let tool_name = if standalone {
-            wait::DESCRIPTION.name
-        } else if target.started {
-            start::DESCRIPTION.name
-        } else {
-            send::DESCRIPTION.name
-        };
-        let row = SessionToolUpdatedPayload {
-            run_id: run,
-            tool_call_id: key.1.clone(),
-            word: tool_word(tool_name)
-                .expect("every registered session tool has its own name")
-                .into_string(),
-            subject: if standalone {
-                names.join(", ")
-            } else {
-                format!("@{name}")
-            },
-            result: Some(result),
-            task_answer_start: None,
-            body: if let SessionWaitEnd::Finished { answer } = end {
-                answer.split_once('\n').map(|(_, rest)| rest.to_owned())
-            } else {
-                None
-            },
-            failed: matches!(
-                end,
-                SessionWaitEnd::Failed { .. }
-                    | SessionWaitEnd::NotFound { .. }
-                    | SessionWaitEnd::Deleted { .. }
-            ),
-        };
-        let draft = SessionEventDraft::of_session(
-            key.0,
-            &SessionEvent::SessionToolUpdated(SessionToolUpdate::Call(row)),
-        )?;
-        prelude.push(session_exists_statement(&key.0));
-        self.appender
-            .append(
-                draft,
-                SessionEventLinkage {
-                    transactional_prelude: prelude,
-                    ..SessionEventLinkage::default()
-                },
-            )
-            .await?;
-        Ok(())
-    }
-
-    pub(super) async fn complete(
-        &self,
-        key: WaitKey,
-        target: WaitTarget,
-        end: SessionWaitEnd,
-    ) -> Result<(), SessionSendError> {
-        let Some(pending) = self.take_call(&key, target.wake_id) else {
-            return Ok(());
-        };
-        pending.stop.cancel();
-        if self.stop.is_cancelled() {
-            return Ok(());
-        }
-        let end = if let Some(saved) = &target.result {
-            saved.clone()
-        } else {
-            let prelude = if pending.held.is_none() {
-                SessionWaitStore::select(key.0, &key.1, &target, &end)
-            } else {
-                Vec::new()
-            };
-            if let Some(run) = target.caller_run {
-                self.finish_row(&key, run, &target, &end, prelude).await?;
-            } else if !prelude.is_empty() {
-                self.writer
-                    .write(prelude)
-                    .await
-                    .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
-            }
-            end
-        };
-        let remote = if let Some(id) = target.message_id {
-            self.delivery(id).await?.is_some_and(|row| {
-                row.binding.outgoing && row.binding.peer == target.session_id && row.local == key.0
-            })
-        } else {
-            target.remote.is_some()
-        };
-        let source = if remote {
-            MessageSource::Remote(target.session_id)
-        } else {
-            MessageSource::peer(target.session_id, target.terminal_provider.is_some())
-        };
-        let name = target.name;
-        if let Some(held) = pending.held {
-            if target.message_id.is_some()
-                && let SessionWaitEnd::Finished { answer } = &end
-                && let Err(error) = self
-                    .held_reply(&key, source, name.clone(), answer.clone())
-                    .await
-            {
-                let _received = held.send(Err(error));
-                return Ok(());
-            }
-            let result = match self
-                .waits
-                .remove_call(&key.0, &key.1, key.2, target.wake_id)
-                .await
-            {
-                Ok(_) => Ok(SessionWaitWording::Ended { name, end }),
-                Err(error) => Err(error.into()),
-            };
-            // A closed tool connection has canceled its call.
-            let _received = held.send(result);
-        } else {
-            self.arrive(
-                key.0,
-                source,
-                name,
-                SessionMessageKind::WakeUp(end),
-                target.wake_id,
-            )
-            .await?;
-            self.waits
-                .remove_call(&key.0, &key.1, key.2, target.wake_id)
-                .await?;
-        }
-        Ok(())
     }
 }
 

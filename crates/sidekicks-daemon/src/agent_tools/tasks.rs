@@ -72,8 +72,11 @@ pub(super) struct Caller {
 impl BackgroundTasks {
     /// Uses the drivers' table so their transcript and helper hooks see the same tasks.
     pub(crate) fn new(ports: &DriverPorts, messages: Arc<SessionMessageService>) -> Self {
+        let calls = messages
+            .child_waits
+            .get_or_init(|| Arc::clone(&ports.background_tasks));
         Self {
-            calls: Arc::clone(&ports.background_tasks),
+            calls: Arc::clone(calls),
             terminal_results: Arc::new(Mutex::new(LruCache::new(
                 NonZeroUsize::new(MAX_CALLS_IN_FLIGHT).expect("the terminal accepts calls"),
             ))),

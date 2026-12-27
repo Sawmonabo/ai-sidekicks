@@ -20,6 +20,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::driver::session_messages::SessionWaitEnd;
 use crate::hand_over::canonical_transcript::shown_tool_result_body;
 use crate::port::held_tool_calls::HeldToolCall;
 use crate::run::delivery::{InboundDelivery, LateAppendableRow};
@@ -35,10 +36,61 @@ pub const STOP: &str = "task_stop";
 #[derive(Default)]
 pub struct BackgroundCalls(Mutex<HashMap<String, Entry>>);
 
-struct Entry {
+enum Entry {
+    Task(Task),
+    Wait(Arc<ChildWait>),
+}
+
+struct Task {
     task: Arc<BackgroundCall>,
     claimed: bool,
     delivered: bool,
+}
+
+impl Entry {
+    fn task(&self) -> Option<&Task> {
+        match self {
+            Self::Task(task) => Some(task),
+            Self::Wait(_) => None,
+        }
+    }
+}
+
+struct ChildWait {
+    run: RunId,
+    ready: watch::Sender<Option<(String, SessionId, SessionWaitEnd)>>,
+    ended: CancellationToken,
+}
+
+/// A child wake belongs to its exact run until taken or that run ends.
+pub struct ChildWaitRegistration {
+    owner: Arc<BackgroundCalls>,
+    id: String,
+    wait: Arc<ChildWait>,
+}
+
+impl ChildWaitRegistration {
+    /// Finish without exposing a task handle or waking a different run.
+    pub async fn deliver(&self, name: String, session: SessionId, end: SessionWaitEnd) {
+        let _prior = self.wait.ready.send_replace(Some((name, session, end)));
+        self.wait.ended.cancelled().await;
+    }
+
+    /// The original child ended or took the wake.
+    pub fn ended(&self) -> CancellationToken {
+        self.wait.ended.clone()
+    }
+}
+
+impl Drop for ChildWaitRegistration {
+    fn drop(&mut self) {
+        self.wait.ended.cancel();
+        let mut entries = lock(&self.owner.0);
+        if matches!(entries.get(&self.id), Some(Entry::Wait(wait)) if Arc::ptr_eq(wait, &self.wait))
+        {
+            entries.remove(&self.id);
+        }
+    }
 }
 
 /// Persists a server task's stop before sending it to the server.
@@ -143,11 +195,11 @@ impl BackgroundCalls {
         }
         lock(&self.0).insert(
             task.id.clone(),
-            Entry {
+            Entry::Task(Task {
                 task: Arc::clone(&task),
                 claimed: task.terminal.is_some() || started.is_none(),
                 delivered: false,
-            },
+            }),
         );
         task
     }
@@ -156,6 +208,7 @@ impl BackgroundCalls {
     pub fn find(&self, session: SessionId, id: &str) -> Option<Arc<BackgroundCall>> {
         lock(&self.0)
             .get(id)
+            .and_then(Entry::task)
             .filter(|entry| entry.task.session_id == session)
             .map(|entry| Arc::clone(&entry.task))
     }
@@ -164,6 +217,10 @@ impl BackgroundCalls {
     pub fn for_call(&self, run: RunId, call: &str) -> Option<Arc<BackgroundCall>> {
         lock(&self.0)
             .values_mut()
+            .filter_map(|entry| match entry {
+                Entry::Task(task) => Some(task),
+                Entry::Wait(_) => None,
+            })
             .find(|entry| {
                 !entry.claimed
                     && entry.task.run_id == run
@@ -178,6 +235,15 @@ impl BackgroundCalls {
     /// A child has no session queue to receive a result once it exits. A lead's calls continue.
     pub fn end_run(&self, run: RunId) {
         lock(&self.0).retain(|_, entry| {
+            let Entry::Task(entry) = entry else {
+                if let Entry::Wait(wait) = entry
+                    && wait.run == run
+                {
+                    wait.ended.cancel();
+                    return false;
+                }
+                return true;
+            };
             let task = &entry.task;
             if task.run_id != run {
                 return true;
@@ -198,7 +264,7 @@ impl BackgroundCalls {
     /// Releases the driver's hold once the final tool row has landed.
     pub fn reported(&self, id: &str) {
         let mut entries = lock(&self.0);
-        if let Some(entry) = entries.get_mut(id) {
+        if let Some(Entry::Task(entry)) = entries.get_mut(id) {
             entry.task.reported.cancel();
             if entry.delivered {
                 entries.remove(id);
@@ -209,7 +275,7 @@ impl BackgroundCalls {
     /// Releases the notification after the caller's queue took it.
     pub fn delivered(&self, id: &str) {
         let mut entries = lock(&self.0);
-        if let Some(entry) = entries.get_mut(id) {
+        if let Some(Entry::Task(entry)) = entries.get_mut(id) {
             entry.delivered = true;
             if entry.task.reported.is_cancelled() {
                 entries.remove(id);
@@ -217,14 +283,69 @@ impl BackgroundCalls {
         }
     }
 
+    /// Join the same last-chance hook as a background task, without issuing a task handle.
+    pub fn wait_on_child(
+        self: &Arc<Self>,
+        run: RunId,
+        id: String,
+    ) -> Option<ChildWaitRegistration> {
+        let id = format!("wait:{id}");
+        let wait = Arc::new(ChildWait {
+            run,
+            ready: watch::Sender::new(None),
+            ended: CancellationToken::new(),
+        });
+        let mut entries = lock(&self.0);
+        let std::collections::hash_map::Entry::Vacant(entry) = entries.entry(id.clone()) else {
+            return None;
+        };
+        entry.insert(Entry::Wait(Arc::clone(&wait)));
+        Some(ChildWaitRegistration {
+            owner: Arc::clone(self),
+            id,
+            wait,
+        })
+    }
+
     /// A child takes each answer once, as added context or at its last chance before finishing.
-    pub async fn take_child_answers(&self, run: RunId, finishing: bool) -> String {
+    pub async fn take_child_answers(
+        &self,
+        run: RunId,
+        finishing: bool,
+        render: fn(&str, SessionId, &SessionWaitEnd) -> String,
+    ) -> String {
         loop {
             let waiting = {
                 let mut entries = lock(&self.0);
                 let mut answers = Vec::new();
-                let mut waiting = Vec::new();
+                let mut waiting: Vec<BoxFuture<'static, ()>> = Vec::new();
                 entries.retain(|_, entry| {
+                    let entry = match entry {
+                        Entry::Task(entry) => entry,
+                        Entry::Wait(wait) => {
+                            if wait.run != run {
+                                return true;
+                            }
+                            if wait.ended.is_cancelled() {
+                                return false;
+                            }
+                            if let Some((name, session, end)) = wait.ready.borrow().as_ref() {
+                                answers.push(render(name, *session, end));
+                                wait.ended.cancel();
+                                return false;
+                            }
+                            if finishing {
+                                let mut ready = wait.ready.subscribe();
+                                let ended = wait.ended.clone();
+                                waiting.push(Box::pin(async move {
+                                    let _ = ended
+                                        .run_until_cancelled(ready.wait_for(Option::is_some))
+                                        .await;
+                                }));
+                            }
+                            return true;
+                        }
+                    };
                     let task = &entry.task;
                     if task.run_id != run || !task.child || entry.delivered {
                         return true;
@@ -236,7 +357,10 @@ impl BackgroundCalls {
                         return !task.reported.is_cancelled();
                     }
                     if finishing {
-                        waiting.push(Arc::clone(task));
+                        let task = Arc::clone(task);
+                        waiting.push(Box::pin(async move {
+                            let _ = task.caller_ended.run_until_cancelled(task.wait()).await;
+                        }));
                     }
                     true
                 });
@@ -246,12 +370,7 @@ impl BackgroundCalls {
                 waiting
             };
             // A server can refuse a stop. A retired route must still release its last hook.
-            futures::future::select_all(
-                waiting
-                    .iter()
-                    .map(|task| Box::pin(task.caller_ended.run_until_cancelled(task.wait()))),
-            )
-            .await;
+            futures::future::select_all(waiting).await;
         }
     }
 }

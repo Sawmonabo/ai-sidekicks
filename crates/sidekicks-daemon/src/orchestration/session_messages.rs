@@ -90,6 +90,9 @@ pub(crate) struct SessionMessageService {
     /// Keeps waits recoverable after the calling tool returns or the daemon restarts.
     pub(crate) waits: SessionWaitStore,
     pending: PendingCalls,
+    /// Shared with the provider hooks when the tool host registers before recovery.
+    pub(crate) child_waits:
+        std::sync::OnceLock<Arc<sidekicks_provider::callback_tools::tasks::BackgroundCalls>>,
     notes: notes::PendingNotes,
     // Advertise new context only after the event and its pending note commit together.
     _delivery_notes: FollowerAttachment,
@@ -136,6 +139,7 @@ impl SessionMessageService {
             alarm: ArmedInstant::new(scheduler, "session reminders", "session reminders retry"),
             arming: Mutex::new(()),
             pending: PendingCalls::default(),
+            child_waits: std::sync::OnceLock::new(),
             notes: notes::PendingNotes::default(),
             _delivery_notes: {
                 let messages: Weak<Self> = own.clone();

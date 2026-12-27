@@ -399,6 +399,18 @@ impl SessionMessageService {
         context: &SendContext,
     ) -> Result<(), SessionSendError> {
         let _hold = self.deliveries.acquire(context.target_session_id).await;
+        if self
+            .receipt(
+                delivery.message_id,
+                &delivery.sender,
+                &delivery.target,
+                context.source,
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
         let send = payload_of(delivery, context, SessionMessageState::Delivered, None);
         self.write_move(send, context, None, Progress::Initial(&[]))
             .await?;

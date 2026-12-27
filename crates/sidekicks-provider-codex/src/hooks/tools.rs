@@ -380,7 +380,7 @@ impl HookToolServer for CodexSessionHookTools {
                     let answers = tokio::select! {
                         biased;
                         () = token.cancelled() => return HookToolAnswer::Canceled,
-                        answers = tasks.take_child_answers(run, true) => answers,
+                        answers = tasks.take_child_answers(run, true, crate::messages::compose_codex_wake_up_text) => answers,
                     };
                     return HookToolAnswer::Answered(if answers.is_empty() {
                         String::new()
@@ -468,7 +468,7 @@ impl HookToolServer for CodexSessionHookTools {
                     .tools
                     .routes
                     .background_tasks
-                    .take_child_answers(run, false)
+                    .take_child_answers(run, false, crate::messages::compose_codex_wake_up_text)
                     .await;
                 if !answers.is_empty() {
                     if let CodexHookAnswer::Context { additional_context } = &mut answer {

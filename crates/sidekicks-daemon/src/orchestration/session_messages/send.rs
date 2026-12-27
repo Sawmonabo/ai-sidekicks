@@ -18,7 +18,6 @@ use sidekicks_contracts::session::draft::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::domain_error::DomainError;
@@ -411,6 +410,7 @@ impl SessionMessageService {
     pub(super) async fn held_reply(
         &self,
         key: &super::waits::WaitKey,
+        wake: QueueItemId,
         source: MessageSource,
         name: String,
         body: String,
@@ -439,7 +439,7 @@ impl SessionMessageService {
         self.record_held_reply(
             SessionMessageDelivery {
                 target: SessionMessageTarget::Hosted(key.0),
-                message_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted message id"),
+                message_id: wake,
                 sender: context.peer_sender().ok_or(SessionSendError::Denied)?,
                 sender_name: name,
                 attachments: Vec::new(),

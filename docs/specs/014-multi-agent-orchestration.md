@@ -362,7 +362,7 @@ Results, in the row's own state words:
 
 A state after `sent` reaches the sender once, as a note in the same words.
 
-A send to the calling session itself goes: the message is absorbed into its own running turn and gets no answer of its own. With `wait: true` it is refused with `session_wait`'s text for the calling session, below.
+A send to the calling session itself is refused. Without a wait, it reads `Not sent: planner is this session.` for a session named planner. With `wait: true`, it uses the same refusal as `session_wait` below.
 
 #### `session_ask`
 
