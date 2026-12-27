@@ -19,11 +19,13 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 
+const WORKSPACE = path.resolve(import.meta.dirname, "..");
+const STANDARD_INPUT = 0;
 const LICENSES_FOLDER = "THIRD_PARTY_LICENSES";
 
 /** The `wasm-bindgen` crate's version in the workspace's lock. Throws unless it locks one. */
 function lockedWasmBindgenVersion(): string {
-  const lock = readFileSync(new URL("../Cargo.lock", import.meta.url), "utf8");
+  const lock = readFileSync(path.join(WORKSPACE, "Cargo.lock"), "utf8");
   const versions = [
     ...lock
       .replaceAll("\r\n", "\n")
@@ -42,7 +44,7 @@ function lockedWasmBindgenVersion(): string {
 export function locateWasmBindgen(): { version: string; program: string; installed: boolean } {
   const version = lockedWasmBindgenVersion();
   const executable = process.platform === "win32" ? "wasm-bindgen.exe" : "wasm-bindgen";
-  const local = path.resolve(import.meta.dirname, "../.cache/windows", executable);
+  const local = path.join(WORKSPACE, ".cache/windows", executable);
   for (const program of [executable, local]) {
     const result = spawnSync(program, ["--version"], { encoding: "utf8" });
     if (result.error !== undefined) {
@@ -61,27 +63,22 @@ export function locateWasmBindgen(): { version: string; program: string; install
 const LEGAL_FILE_NAME = /^(licen[cs]e|copying|notice)/i;
 
 /** What one package's `dist/` is laid out from. */
-export interface WasmDistSource {
+interface WasmDistSource {
   /** The package whose `dist/` is written. */
   readonly packageDirectory: string;
-  /** The Cargo workspace the module was built in, where `cargo metadata` runs. */
-  readonly workspaceDirectory: string;
-  /** Cargo's output under `--message-format=json-render-diagnostics`: one JSON message a line. */
-  readonly buildMessages: string;
   /** The library name of the `cdylib` crate the module is. */
   readonly crateLibraryName: string;
-  /** Whether that crate was written outside this repository, so the notices name it too. */
-  readonly isCrateThirdParty: boolean;
   /** The module's file name in `dist/`. */
   readonly moduleFile: string;
-  /** The module to copy when a step after Cargo rewrote it; Cargo's own output otherwise. */
-  readonly builtModulePath?: string;
-  /** The JavaScript glue a step after Cargo wrote for the module, copied into `dist/` by name. */
-  readonly glueFiles?: readonly string[];
+  /** When needed, link the module and write its JavaScript glue in the scratch folder. */
+  readonly link?: (
+    modulePath: string,
+    directory: string,
+  ) => { readonly modulePath: string; readonly glueFiles: readonly string[] };
 }
 
 /** The fields read from one of Cargo's JSON build messages. */
-export interface BuildMessage {
+interface BuildMessage {
   readonly reason: string;
   readonly package_id?: string;
   readonly target?: { readonly name: string; readonly kind: readonly string[] };
@@ -139,34 +136,28 @@ interface CarriedProject {
  * for a carried project, in what it publishes or in its repository.
  */
 export function writeWasmDist(source: WasmDistSource): void {
-  const built = builtModuleOf(source.buildMessages, source.crateLibraryName);
-  const modulePath = source.builtModulePath ?? built.modulePath;
-
-  const metadata = JSON.parse(
-    // Cargo describes every crate the workspace resolves, which passes Node's 1 MiB default.
-    execFileSync("cargo", ["metadata", "--format-version", "1"], {
-      cwd: source.workspaceDirectory,
-      encoding: "utf8",
-      maxBuffer: Infinity,
-    }),
-  ) as CargoMetadata;
-  // License files fetched from a crate's repository are written here, and the folder is removed
-  // once they are copied into `dist/`.
+  const built = readBuiltModule(source.crateLibraryName);
   const scratchDirectory = mkdtempSync(path.join(tmpdir(), "wasm-dist-"));
   try {
-    const carried = linkedCratesOf(
-      built.packageId,
-      source.isCrateThirdParty,
-      built.artifacts,
-      metadata,
-      scratchDirectory,
-    );
+    const linked = source.link?.(built.modulePath, scratchDirectory);
+    const metadata = JSON.parse(
+      // Cargo describes every crate the workspace resolves, which passes Node's 1 MiB default.
+      execFileSync("cargo", ["metadata", "--format-version", "1"], {
+        cwd: WORKSPACE,
+        encoding: "utf8",
+        maxBuffer: Infinity,
+      }),
+    ) as CargoMetadata;
+    const carried = linkedCratesOf(built, metadata, scratchDirectory);
 
     const distDirectory = path.join(source.packageDirectory, "dist");
     rmSync(distDirectory, { recursive: true, force: true });
     mkdirSync(distDirectory);
-    copyFileSync(modulePath, path.join(distDirectory, source.moduleFile));
-    for (const glueFile of source.glueFiles ?? []) {
+    copyFileSync(
+      linked?.modulePath ?? built.modulePath,
+      path.join(distDirectory, source.moduleFile),
+    );
+    for (const glueFile of linked?.glueFiles ?? []) {
       copyFileSync(glueFile, path.join(distDirectory, path.basename(glueFile)));
     }
     writeFileSync(
@@ -184,7 +175,7 @@ export function writeWasmDist(source: WasmDistSource): void {
 }
 
 /** A crate's WebAssembly module as Cargo built it, and what the build compiled. */
-export interface BuiltModule {
+interface BuiltModule {
   /** The crate's package id in `cargo metadata`. */
   readonly packageId: string;
   /** The module Cargo wrote. */
@@ -197,8 +188,8 @@ export interface BuiltModule {
  * The module Cargo's JSON build messages say it wrote for the `cdylib` crate `crateLibraryName`.
  * Throws when the build failed or wrote no module for the crate.
  */
-export function builtModuleOf(buildMessages: string, crateLibraryName: string): BuiltModule {
-  const messages = buildMessages
+function readBuiltModule(crateLibraryName: string): BuiltModule {
+  const messages = readFileSync(STANDARD_INPUT, "utf8")
     .split("\n")
     .filter((line) => line.startsWith("{"))
     .map((line) => JSON.parse(line) as BuildMessage);
@@ -228,9 +219,7 @@ export function builtModuleOf(buildMessages: string, crateLibraryName: string): 
  * workspace's; any other crate that ships none takes the files from its repository.
  */
 function linkedCratesOf(
-  crateId: string,
-  isCrateThirdParty: boolean,
-  artifacts: readonly BuildMessage[],
+  { packageId, artifacts }: BuiltModule,
   metadata: CargoMetadata,
   scratchDirectory: string,
 ): CarriedProject[] {
@@ -241,8 +230,10 @@ function linkedCratesOf(
       .map((artifact) => artifact.package_id),
   );
   const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
-  const linkedIds = new Set<string>(isCrateThirdParty ? [crateId] : []);
-  const pending = [crateId];
+  const workspace = new Set(metadata.workspace_members);
+  const linkedIds = new Set<string>();
+  if (!workspace.has(packageId)) linkedIds.add(packageId);
+  const pending = [packageId];
   for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
     const node = nodes.get(id);
     if (node === undefined) {
@@ -276,7 +267,7 @@ function linkedCratesOf(
       if (legalFilesIn(crateDirectory).length > 0) {
         return { ...project, legalDirectory: crateDirectory };
       }
-      if (metadata.workspace_members.includes(crate.id)) {
+      if (workspace.has(crate.id)) {
         return { ...project, legalDirectory: metadata.workspace_root };
       }
       return { ...project, ...repositories.fetchLegalFiles(crate, crateDirectory) };
