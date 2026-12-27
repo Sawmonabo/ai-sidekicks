@@ -571,11 +571,11 @@ impl WorkflowTools {
         input: WorkflowRunIdToolInput,
     ) -> Result<String, WorkflowToolError> {
         let run = input.workflow_run_id;
-        let results = self
-            .engine
-            .poster
-            .finished(run)
+        let results = caller
+            .authority()?
+            .prepare(self.engine.poster.finished(run))
             .await
+            .ok_or_else(|| HandlerError::from(super::expired()))?
             .map_err(|error| match error {
                 HandlerError::Refused(error)
                     if error.code == RefusalCode::WorkflowInvalidTransition =>
@@ -587,13 +587,14 @@ impl WorkflowTools {
                 | HandlerError::Canceled) => other.into(),
             })?;
         let target = self.engine.version_target(results.version_id).await?;
-        caller.require(WorkflowAction::Author(target)).await?;
+        let grant = caller.require(WorkflowAction::Author(target)).await?;
         self.engine
             .poster
             .post(
                 results,
                 caller.session_id,
-                caller.cancel_before_queue.clone(),
+                caller.native_request_key.as_ref(),
+                Some(grant.clone()),
             )
             .await
             .map_err(HandlerError::from)?;

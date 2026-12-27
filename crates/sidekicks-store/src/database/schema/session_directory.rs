@@ -7,7 +7,9 @@
 //! and the console state the spawn path reads. A session's close deletes its kept context reading
 //! in the close's own write, by a trigger on its state.
 
-use rusqlite::{Connection, OptionalExtension};
+use std::borrow::Cow;
+
+use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::repo::mount::ExecutionMode;
 use sidekicks_contracts::review_note::{ReviewNoteScope, ReviewNoteSide};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
@@ -20,6 +22,7 @@ use strum::{IntoStaticStr, VariantArray};
 
 use crate::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool, ReadLength};
 use crate::database::sql_list::{sql_list_of, sql_list_of_every};
+use crate::database::statement::{StatementBindings, WriteStatement, text_binding};
 use crate::database::stored_column::{closed_word, text_column};
 
 /// A converted file's outcome once its copy lands, as the `session_convert_files.outcome` column
@@ -481,6 +484,28 @@ pub fn insert_session_row(
             TEST_SESSION_ROW_AT
         ])
         .expect("the test stores a session");
+}
+
+// Reads a row only while the session the `@sessionId` parameter names has a directory row.
+const SESSION_EXISTS_SQL: &str = "SELECT 1 FROM sessions WHERE id = @sessionId";
+
+/// Whether the session has a directory row, read on `reader`. Fails when SQLite refuses the read.
+pub fn session_exists(reader: &Connection, session_id: &SessionId) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(SESSION_EXISTS_SQL)?
+        .exists(named_params! { "@sessionId": session_id.text().as_str() })
+}
+
+/// Holds only while the session has a directory row: the write refuses and rolls back otherwise.
+pub fn session_exists_statement(session_id: &SessionId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(SESSION_EXISTS_SQL),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@sessionId",
+            session_id.text().as_str(),
+        )]),
+        expected_row_count: Some(1),
+    }
 }
 
 const SESSION_STATE_SQL: &str = "SELECT state FROM sessions WHERE id = ?";

@@ -26,15 +26,19 @@ use sidekicks_store::database::stored_column::{optional_text_column, text_column
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_contracts::workflow::run::events::WorkflowResultsPostedPayload;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_store::database::schema::session_directory::session_exists_statement;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::log_service::EventLogService;
@@ -43,6 +47,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 
 use crate::not_found::WorkflowNotFound;
@@ -54,6 +59,35 @@ const RESULTS_RUN_CHECK_STATEMENT_INDEX: usize = 0;
 // The position in a post's write of the statement that refuses the write unless the run has
 // finished.
 const RESULTS_FINISHED_CHECK_STATEMENT_INDEX: usize = 1;
+
+// Check the receiving session before creating its file references.
+const RECIPIENT_CHECK_STATEMENT_INDEX: usize = 2;
+
+// Only a provider's stable request id identifies a replay. Refuse a different target or a
+// damaged receipt before recognizing a matching post. Both checks precede any file copies.
+const CONFLICT_INDEX: usize = 3;
+const REPLAY_INDEX: usize = 4;
+
+static PRIOR_POST: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM session_events AS post
+      WHERE post.session_id = @session AND post.type = '{}'
+        AND post.correlation_id = @key AND post.causation_id IS NULL",
+        SessionEventType::WorkflowResultsPosted.as_str()
+    )
+});
+
+static CONFLICTING_POST: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} AND CASE WHEN {} THEN
+          json_extract(post.payload, '$.workflowRunId') IS NOT @workflow_run_id
+          OR json_extract(post.payload, '$.sessionId') IS NOT @session
+          OR json_extract(post.payload, '$.automatic') IS NOT 0
+        ELSE 1 END",
+        PRIOR_POST.as_str(),
+        outside_skipped_ranges_sql("post"),
+    )
+});
 
 // Matches the run while a row has it, so a post's write refuses a run there is none of, deleted
 // ones included.
@@ -73,6 +107,12 @@ pub(crate) enum WorkflowResultsPostError {
     /// No run has the id (`workflow.run.notFound`).
     #[error(transparent)]
     NotFound(#[from] WorkflowNotFound),
+    /// The session requesting the post has gone away.
+    #[error("The session {0} no longer exists.")]
+    RecipientMissing(SessionId),
+    /// The provider reused the request id but the retained post does not match.
+    #[error("This request already posted results and cannot be reused.")]
+    ReusedRequest,
     /// The run is still going or parked (`workflow.invalidTransition`).
     #[error("Workflow run {workflow_run_id} has not finished, so it has no results to post.")]
     Unfinished {
@@ -262,6 +302,7 @@ impl WorkflowResultsPoster {
         &self,
         mut source: RunResults,
         session_id: SessionId,
+        native_key: Option<&ClientUuid>,
         cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<(), WorkflowResultsPostError> {
         let workflow_run_id = source.run_id;
@@ -280,15 +321,41 @@ impl WorkflowResultsPoster {
             )]),
             expected_row_count: Some(1),
         };
+        let mut transactional_prelude = vec![
+            run_check(RUN_ROW_SQL),
+            run_check(FINISHED_RUN_SQL.as_str()),
+            session_exists_statement(&session_id),
+        ];
+        let correlation_id = native_key.map(|key| {
+            let bindings = vec![
+                text_binding("@session", session_id.text().as_str()),
+                text_binding("@key", key.as_str()),
+            ];
+            let mut target = bindings.clone();
+            target.push(text_binding(
+                "@workflow_run_id",
+                workflow_run_id.text().as_str(),
+            ));
+            transactional_prelude.extend([
+                WriteStatement {
+                    sql: Cow::Borrowed(CONFLICTING_POST.as_str()),
+                    bindings: StatementBindings::Named(target),
+                    expected_row_count: Some(0),
+                },
+                WriteStatement {
+                    sql: Cow::Borrowed(PRIOR_POST.as_str()),
+                    bindings: StatementBindings::Named(bindings),
+                    expected_row_count: Some(0),
+                },
+            ]);
+            FreeFormText::new(key.as_str().to_owned())
+                .expect("a native request UUID fits an event correlation")
+        });
+        transactional_prelude.extend(files);
         let linkage = SessionEventLinkage {
             cancel_before_queue,
-            transactional_prelude: vec![
-                run_check(RUN_ROW_SQL),
-                run_check(FINISHED_RUN_SQL.as_str()),
-            ]
-            .into_iter()
-            .chain(files)
-            .collect(),
+            correlation_id,
+            transactional_prelude,
             ..SessionEventLinkage::default()
         };
         match self.appender.append(draft, linkage).await {
@@ -300,6 +367,13 @@ impl WorkflowResultsPoster {
                 Some(RESULTS_FINISHED_CHECK_STATEMENT_INDEX) => {
                     Err(WorkflowResultsPostError::Unfinished { workflow_run_id })
                 }
+                Some(RECIPIENT_CHECK_STATEMENT_INDEX) => {
+                    Err(WorkflowResultsPostError::RecipientMissing(session_id))
+                }
+                Some(CONFLICT_INDEX) if native_key.is_some() => {
+                    Err(WorkflowResultsPostError::ReusedRequest)
+                }
+                Some(REPLAY_INDEX) if native_key.is_some() => Ok(()),
                 _ => Err(append.into()),
             },
         }
@@ -314,13 +388,15 @@ impl From<WorkflowResultsPostError> for HandlerError {
             WorkflowResultsPostError::Append(SessionEventAppendError::Append(
                 EventAppendError::Canceled,
             )) => Self::Refused(crate::agent_tools::expired()),
-            WorkflowResultsPostError::NotFound(not_found) => Self::Refused(not_found.into()),
-            unfinished @ WorkflowResultsPostError::Unfinished { .. } => {
-                Self::Refused(DomainError::new(
-                    unfinished.to_string(),
-                    RefusalCode::WorkflowInvalidTransition,
-                ))
+            WorkflowResultsPostError::RecipientMissing(session) => {
+                Self::Refused(session_not_found(&session))
             }
+            WorkflowResultsPostError::NotFound(not_found) => Self::Refused(not_found.into()),
+            refused @ (WorkflowResultsPostError::Unfinished { .. }
+            | WorkflowResultsPostError::ReusedRequest) => Self::Refused(DomainError::new(
+                refused.to_string(),
+                RefusalCode::WorkflowInvalidTransition,
+            )),
             fault @ (WorkflowResultsPostError::Draft(_)
             | WorkflowResultsPostError::Append(_)
             | WorkflowResultsPostError::Read(_)
@@ -335,15 +411,32 @@ pub(super) fn register(
     engine: &Arc<WorkflowEngine>,
 ) -> Result<(), RegistrationError> {
     let engine = Arc::clone(engine);
-    builder.register::<WorkflowResultsPost, _>(move |request, _| {
+    builder.register::<WorkflowResultsPost, _>(move |request, context| {
         let engine = Arc::clone(&engine);
         async move {
             let workflow_run_id = request.workflow_run_id;
             let results = engine.poster.finished(workflow_run_id).await?;
             engine
                 .poster
-                .post(results, request.session_id, None)
-                .await?;
+                .post(
+                    results,
+                    request.session_id,
+                    None,
+                    Some(context.cancellation.into()),
+                )
+                .await
+                .map_err(|error| {
+                    if matches!(
+                        error,
+                        WorkflowResultsPostError::Append(SessionEventAppendError::Append(
+                            EventAppendError::Canceled,
+                        ))
+                    ) {
+                        HandlerError::Canceled
+                    } else {
+                        HandlerError::from(error)
+                    }
+                })?;
             Ok(WorkflowResultsPostResponse {
                 workflow_run_id,
                 posted: True::default(),
@@ -364,6 +457,7 @@ mod tests {
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
     use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+    use sidekicks_store::database::schema::session_directory::insert_session_row;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
     use sidekicks_store::events::log_service::{
@@ -405,6 +499,7 @@ mod tests {
         }));
         let rows = database.reader();
         insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
+        insert_session_row(&rows, ASKING_SESSION_ID, None, None);
         (
             WorkflowResultsPoster::new(event_log, pool, Arc::new(KeptPayloads::default())),
             rows,
@@ -471,7 +566,7 @@ mod tests {
             .await
             .expect("the run has results");
         poster
-            .post(results, asking_session_id(), None)
+            .post(results, asking_session_id(), None, None)
             .await
             .expect("a finished run's results post");
 

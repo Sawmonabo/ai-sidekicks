@@ -2,7 +2,6 @@
 //! row, whether its create never finished, where it runs, the states of a session that has ended,
 //! closed or being purged, and a write kept only while its session has a row.
 
-use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
@@ -12,11 +11,12 @@ use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
+pub use sidekicks_store::database::schema::session_directory::{
+    session_exists, session_exists_statement,
+};
 pub use sidekicks_store::database::session_place::read_session_place;
 use sidekicks_store::database::sql_list::sql_list_of;
-use sidekicks_store::database::statement::{
-    StatementBindings, StatementResult, WriteStatement, text_binding,
-};
+use sidekicks_store::database::statement::{StatementResult, WriteStatement};
 use sidekicks_store::database::writer::{CommitHook, DatabaseWriter, WriteError};
 
 /// The states of a session that has ended, closed or being purged, as a SQL list of quoted words
@@ -24,16 +24,6 @@ use sidekicks_store::database::writer::{CommitHook, DatabaseWriter, WriteError};
 pub static ENDED_SESSION_STATES_SQL: LazyLock<String> = LazyLock::new(|| {
     sql_list_of([SessionState::Closed, SessionState::PurgeRequested].map(<&'static str>::from))
 });
-
-// Reads a row only while the session the `@sessionId` parameter names has a directory row.
-const SESSION_EXISTS_SQL: &str = "SELECT 1 FROM sessions WHERE id = @sessionId";
-
-/// Whether the session has a directory row, read on `reader`. Fails when SQLite refuses the read.
-pub fn session_exists(reader: &Connection, session_id: &SessionId) -> rusqlite::Result<bool> {
-    reader
-        .prepare_cached(SESSION_EXISTS_SQL)?
-        .exists(named_params! { "@sessionId": session_id.text().as_str() })
-}
 
 /// A SQL condition that holds while the session `session_id_sql` names was never activated:
 /// `session.activated` is written once, by its create's finish, so its create never finished.
@@ -78,18 +68,6 @@ pub fn is_unfinished_create(reader: &Connection, session_id: &SessionId) -> rusq
     reader
         .prepare_cached(&UNFINISHED_CREATE_SQL)?
         .exists(named_params! { "@sessionId": session_id.text().as_str() })
-}
-
-/// Holds only while the session has a directory row: the write refuses and rolls back otherwise.
-pub fn session_exists_statement(session_id: &SessionId) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(SESSION_EXISTS_SQL),
-        bindings: StatementBindings::Named(vec![text_binding(
-            "@sessionId",
-            session_id.text().as_str(),
-        )]),
-        expected_row_count: Some(1),
-    }
 }
 
 /// Why a write kept only while its session has a row was not kept.
