@@ -229,9 +229,9 @@ export function CheckoutReview({
   );
   const ready = sameRequest ? checkout.isCurrent : showNotes;
   const reason = moved
-    ? `${words.name} moved on — reload`
+    ? `${words.name} changed · Reload`
     : !showNotes && branch.change && branch.change !== checkout.change
-      ? "Tree changed — reload"
+      ? "Tree changed · Reload"
       : undefined;
   const reloadTitle =
     branch.mode === "slowTick"
@@ -340,7 +340,7 @@ export function CheckoutReview({
           recovered={recovered}
           record={checked}
         />
-        {moved && <div>{words.name} moved on — reload before submitting a review.</div>}
+        {moved && <div>{reason} before submitting a review</div>}
         {held.failed && (
           <InlineRefusal
             isQuiet
@@ -377,7 +377,7 @@ export function CheckoutReview({
           <AnnouncedLine
             element="div"
             politeness="polite"
-            words="This note belongs to an earlier version of the file."
+            words="Note refers to an earlier file version"
           />
         )}
         {host.failed && (

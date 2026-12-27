@@ -103,8 +103,8 @@ export function MachineBody(props: MachineBodyProps): React.JSX.Element {
             politeness="assertive"
             words={
               failure === "overPage"
-                ? "The background service couldn't format this much text at once."
-                : "The background service couldn't finish formatting this message."
+                ? "Couldn't format this message · Too much text at once"
+                : "Couldn't finish formatting this message"
             }
           />
         )}

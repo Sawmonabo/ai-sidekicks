@@ -41,7 +41,7 @@ export function SteerWithNotes({
   const [first, ...rest] = placed ?? notes;
   if (!first && !save.refusal && reading.status !== "refused") return null;
   const reason = edits.size
-    ? "Save or cancel your note edits first."
+    ? "Save or cancel note edits first"
     : isLive && placed === undefined
       ? "Send from the chat box while the sidekick is working"
       : undefined;
@@ -148,9 +148,9 @@ export function ReviewSend({
   const { pending, reading, run } = useReviewAct(review.session, target.requestUrl);
   const busy = pending || awaitingConfirmation;
   const approvalReason = request.viewerIsAuthor
-    ? `You opened this ${words.name.toLowerCase()} and can't approve it.`
+    ? `Authors can’t approve their own ${words.name.toLowerCase()}s`
     : olderCommit
-      ? "Review the latest commit before approving."
+      ? "Review the latest commit before approving"
       : undefined;
   const hasNotes = notes.some(
     (note) =>
