@@ -1,22 +1,46 @@
-import { useState } from "react";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useCallback, useState } from "react";
 
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
+import { keepStandingRefusal } from "#renderer/lib/reads/refresh/standing-refusal.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
+import { useClock } from "../../platform/hooks/useClock.js";
 import type { DaemonReply } from "../reply.js";
 
 const CLOSED = {};
 
-/** Bind a cancelable view read to its stable request. An absent request clears the answer. */
+/** Bind an automatic read to its request or to a stable address when a new snapshot revises it. */
 export function useDaemonRead<Value>(
   read: ((signal: AbortSignal) => Promise<DaemonReply<Value>>) | undefined,
-  revision = 0,
-): { readonly reply: DaemonReply<Value> | undefined; readonly retry: () => void } {
+  revision: number | object = 0,
+  address?: { readonly subject: object; readonly key: string },
+): {
+  readonly reply: DaemonReply<Value> | undefined;
+  /** User retry after the automatic attempts have run out. */
+  readonly retry: (() => void) | undefined;
+  /** An edit or focus change can call for a fresh read at any time. */
+  readonly refresh: () => void;
+} {
+  const clock = useClock();
   const [attempt, setAttempt] = useState(0);
+  const refresh = useCallback(() => setAttempt((current) => current + 1), []);
+  const subject = read === undefined ? CLOSED : (address?.subject ?? read);
+  const key = structuralKey([address?.key ?? "", String(attempt)]);
+  const { value: attempts } = useSubjectScopedState(subject, key, () => new ReadRetries(clock));
   const { value } = useSubjectRead<DaemonReply<Value>, DaemonReply<Value> | undefined>(
-    read ?? CLOSED,
-    String(attempt),
+    subject,
+    key,
     (_key, signal) => read?.(signal),
-    { unsettled: () => undefined, settled: (reply) => reply },
+    {
+      unsettled: () => undefined,
+      retry: { attempts, failed: (reply) => reply.status === "refused" },
+      settled: (reply, prior) =>
+        reply.status === "refused" && prior?.status === "refused"
+          ? { status: "refused", refusal: keepStandingRefusal(prior.refusal, reply.refusal, []) }
+          : reply,
+    },
     revision,
   );
-  return { reply: value, retry: () => setAttempt((current) => current + 1) };
+  return { reply: value, retry: attempts.standing === "spent" ? refresh : undefined, refresh };
 }

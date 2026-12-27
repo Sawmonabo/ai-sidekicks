@@ -8,14 +8,14 @@ export function FileReadFailure({
   retry,
 }: {
   readonly failure: Refusal;
-  readonly retry: () => void;
+  readonly retry: (() => void) | undefined;
 }): React.JSX.Element {
   return (
     <Nothing
       kind="error"
       placement="block"
       title="Couldn't load file"
-      action={<TryAgainButton onPress={retry} />}
+      action={retry && <TryAgainButton onPress={retry} />}
       attempt={failure}
     />
   );

@@ -1,3 +1,4 @@
+import { TryAgainButton } from "../TryAgainButton/TryAgainButton.js";
 import type {
   ProviderUsageReset,
   ProviderUsageAccount,
@@ -29,7 +30,8 @@ export function UsageResets(props: {
   readonly open: boolean;
   readonly setOpen: (open: boolean) => void;
   readonly list: ProviderUsageResets | null | undefined;
-  readonly retry: () => void;
+  readonly refresh: () => void;
+  readonly retry: (() => void) | undefined;
   readonly redeem: (
     request: ProviderUsageResetRequest,
   ) => Promise<ProviderUsageResetOutcome | null>;
@@ -56,10 +58,8 @@ export function UsageResets(props: {
         if (!list?.credits?.length)
           return (
             <>
-              <p>Couldn't load usage limit resets. Please try again.</p>
-              <button type="button" className="meridian-clickable-word" onClick={props.retry}>
-                Try again
-              </button>
+              <p>Couldn't load usage limit resets</p>
+              {props.retry && <TryAgainButton onPress={props.retry} />}
             </>
           );
         return (
@@ -133,7 +133,7 @@ export function UsageResets(props: {
                   type="button"
                   className="meridian-action-button meridian-action-button--compact meridian-action-button--outline"
                   onClick={() => {
-                    props.retry();
+                    props.refresh();
                     setStep({ kind: "list" });
                   }}
                 >

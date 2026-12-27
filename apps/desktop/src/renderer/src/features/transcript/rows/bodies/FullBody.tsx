@@ -32,6 +32,7 @@ export function FullBody({
       <InlineRefusal
         code={reply.refusal.code}
         detail={`Couldn't load the ${name}`}
+        isQuiet
         onTryAgain={retry}
       />
     );

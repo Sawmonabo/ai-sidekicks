@@ -12,9 +12,11 @@ import { type Listing, PLUGINS_PER_PAGE } from "./services/catalog.js";
 /** Reserve a scroll range for both marketplace and installed-only pages without mounting their rows. */
 export function PluginPages({
   count,
+  questions,
   children,
 }: {
   readonly count: number;
+  readonly questions: readonly { readonly position: number }[];
   readonly children: RenderPage;
 }): React.JSX.Element {
   return (
@@ -22,7 +24,14 @@ export function PluginPages({
       {Array.from({ length: Math.ceil(count / PLUGINS_PER_PAGE) }, (_, index) => {
         const offset = index * PLUGINS_PER_PAGE;
         return (
-          <PageWindow key={offset} offset={offset} end={Math.min(count, offset + PLUGINS_PER_PAGE)}>
+          <PageWindow
+            key={offset}
+            held={questions.some(
+              ({ position }) => position >= offset && position < offset + PLUGINS_PER_PAGE,
+            )}
+            offset={offset}
+            end={Math.min(count, offset + PLUGINS_PER_PAGE)}
+          >
             {children}
           </PageWindow>
         );
@@ -42,10 +51,18 @@ export function CatalogPage({
   renderRow,
 }: PageProps): React.JSX.Element {
   const clock = useClock();
-  const { reply, retry } = useCatalogPage(provider, search, offset, offset ? listing : undefined);
-  if (reply?.status === "refused") return <PluginRefusal refusal={reply.refusal} retry={retry} />;
-  const page = offset === 0 ? first : reply?.value;
+  const {
+    reply,
+    retry,
+    page: loaded,
+  } = useCatalogPage(provider, search, offset, offset ? listing : undefined);
+  const failure =
+    reply?.status === "refused" ? (
+      <PluginRefusal refusal={reply.refusal} retry={retry} />
+    ) : undefined;
+  const page = offset === 0 ? first : loaded;
   if (!page) {
+    if (failure) return failure;
     return (
       <div style={{ blockSize }}>
         <LoadingNotice clock={clock} title="Loading plugins…" />
@@ -55,26 +72,29 @@ export function CatalogPage({
   const workspaceStart = first.total - first.sharedWithMeTotal - first.workspaceTotal;
   const sharedStart = first.total - first.sharedWithMeTotal;
   return (
-    <ul className="meridian-plugins__rows">
-      {page.plugins.map((entry, index) => {
-        const position = offset + index;
-        const heading =
-          entry.section === "workspace" && position === workspaceStart
-            ? "Workspace"
-            : entry.section === "sharedWithMe" && position === sharedStart
-              ? "Shared with me"
-              : undefined;
-        const row = renderRow(entry, position);
-        return heading === undefined
-          ? row
-          : [
-              <li key={heading} role="presentation">
-                <h3>{heading}</h3>
-              </li>,
-              row,
-            ];
-      })}
-    </ul>
+    <>
+      {failure}
+      <ul className="meridian-plugins__rows">
+        {page.plugins.map((entry, index) => {
+          const position = offset + index;
+          const heading =
+            entry.section === "workspace" && position === workspaceStart
+              ? "Workspace"
+              : entry.section === "sharedWithMe" && position === sharedStart
+                ? "Shared with me"
+                : undefined;
+          const row = renderRow(entry, position, offset > 0 && reply?.status !== "served");
+          return heading === undefined
+            ? row
+            : [
+                <li key={heading} role="presentation">
+                  <h3>{heading}</h3>
+                </li>,
+                row,
+              ];
+        })}
+      </ul>
+    </>
   );
 }
 
@@ -87,17 +107,19 @@ interface PageProps {
   readonly search: string;
   readonly offset: number;
   readonly listing: Listing;
-  readonly renderRow: (plugin: ListedPlugin, position: number) => ReactNode;
+  readonly renderRow: (plugin: ListedPlugin, position: number, stale: boolean) => ReactNode;
 }
 
 /** Keep the measured space when a page leaves the window, releasing rows and detail reads. */
 function PageWindow({
   offset,
   end,
+  held,
   children,
 }: {
   readonly offset: number;
   readonly end: number;
+  readonly held: boolean;
   readonly children: RenderPage;
 }): React.JSX.Element {
   const watch = useContext(PageVisibility);
@@ -114,21 +136,21 @@ function PageWindow({
     },
     [watch],
   );
+  const mounted = nearby || focused || held;
   const blockSize = height ?? `calc(${end - offset} * var(--meridian-plugin-row-height))`;
   return (
     <div
       className="meridian-plugins__page"
       ref={observe}
+      role="group"
+      aria-label={`Plugins ${offset + 1} to ${end}`}
+      tabIndex={mounted ? -1 : 0}
       onFocusCapture={() => setFocused(true)}
       onBlurCapture={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
       }}
     >
-      {nearby || focused ? (
-        children(offset, blockSize)
-      ) : (
-        <div aria-hidden="true" style={{ blockSize }} />
-      )}
+      {mounted ? children(offset, blockSize) : <div aria-hidden="true" style={{ blockSize }} />}
     </div>
   );
 }

@@ -11,6 +11,7 @@ import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 export function usePluginList<Value>(
   key: string,
   request: (signal: AbortSignal, forceRefetch: boolean) => Promise<DaemonReply<Value>>,
+  isPartlyFailed?: (value: Value) => boolean,
 ): AlwaysOpenWindowTriggeredReadHold<Value> {
   const bridge = usePlatformBridge();
   const clock = useClock();
@@ -19,6 +20,8 @@ export function usePluginList<Value>(
     return new PushDrivenRead<Value>({
       clock,
       origin: "plugin-list",
+      shouldRetryFailedReads: true,
+      ...(isPartlyFailed && { isPartlyFailed }),
       subscribe: () => () => undefined,
       read: async (signal) => {
         const pending = request(signal, forceRefetch);

@@ -1,4 +1,4 @@
-import { useCallback, useRef, type ReactNode } from "react";
+import { useCallback, useRef, useState, type ReactNode } from "react";
 import type { PluginOption, PluginSummary } from "@ai-sidekicks/contracts/plugin";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -40,11 +40,14 @@ export function PluginQuestion({
   const bridge = usePlatformBridge();
   const { provider, id, revision, displayName } = plugin;
   const name = useProviderName(provider);
+  // Keep typed values in their inputs if a refresh cannot fetch the option list.
+  const [lastFields, keepFields] = useState(options);
+  if (change !== "remove" && options && options !== lastFields) keepFields(options);
   const fields = useRef(new Map<string, HTMLInputElement>());
-  const { pending, checking, refusal, registerQuestion } = submission;
+  const { pending, checking, refusal, registerQuestion, position } = submission;
   const register = useCallback(
-    (form: HTMLFormElement | null) => (form ? registerQuestion(id) : undefined),
-    [id, registerQuestion],
+    (form: HTMLFormElement | null) => (form ? registerQuestion(id, position) : undefined),
+    [id, position, registerQuestion],
   );
   const confirmation = useInlineConfirm(() => {
     if (!pending) onCancel();
@@ -105,7 +108,7 @@ export function PluginQuestion({
           <div className="meridian-plugins__note">{impact}</div>
         </AnnouncedLine>
         {children}
-        {options?.map((option) => (
+        {(options ?? lastFields)?.map((option) => (
           <label key={option.key} className="meridian-form__field">
             <span>
               {option.title}
@@ -131,7 +134,7 @@ export function PluginQuestion({
               required={option.isRequired && !option.isSet}
               autoComplete="off"
               spellCheck={false}
-              disabled={pending}
+              disabled={pending || !options}
             />
           </label>
         ))}

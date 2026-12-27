@@ -13,14 +13,12 @@ import type { PluginChange } from "./PluginQuestion.js";
 export function PluginRow({
   plugin,
   revision,
-  position,
   total,
   submission,
   onDismiss,
 }: {
   readonly plugin: ListedPlugin;
   readonly revision: number;
-  readonly position: number;
   readonly total: number;
   readonly submission: PluginSubmission;
   readonly onDismiss: () => void;
@@ -55,7 +53,7 @@ export function PluginRow({
     <li
       className="meridian-plugins__row"
       ref={observe}
-      aria-posinset={position + 1}
+      aria-posinset={submission.position + 1}
       aria-setsize={total}
     >
       <div className="meridian-plugins__line">

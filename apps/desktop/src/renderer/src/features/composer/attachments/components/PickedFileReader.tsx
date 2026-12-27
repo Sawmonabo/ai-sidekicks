@@ -60,7 +60,7 @@ export function PickedFileReader({
   return (
     <FileReaderDialog name={file.name} close={close} restoreFocus={restoreFocus}>
       {reply?.status === "refused" ? (
-        <InlineRefusal {...reply.refusal} onTryAgain={retry} />
+        <InlineRefusal {...reply.refusal} isQuiet onTryAgain={retry} />
       ) : preview === undefined ? (
         <LoadingNotice placement="block" title="Loading…" clock={clock} />
       ) : preview.naturalSize !== undefined ? (

@@ -16,8 +16,9 @@ export interface PluginSubmission {
   readonly pending: boolean;
   readonly checking: boolean;
   readonly refusal: ExtendedRefusal | undefined;
-  /** Report failures at the form until it closes or its page leaves the window. */
-  readonly registerQuestion: (id: string) => () => void;
+  readonly position: number;
+  /** Keep an open question in its page, including offscreen. */
+  readonly registerQuestion: (id: string, position: number) => () => void;
   /** True only when this press was admitted and the provider confirmed the change. */
   readonly submit: (send: () => Promise<PluginChangeReply>) => Promise<boolean>;
 }

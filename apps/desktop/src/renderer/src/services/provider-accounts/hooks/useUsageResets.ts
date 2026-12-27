@@ -27,7 +27,7 @@ export function useUsageResets({ accountId, credentialGeneration }: ProviderUsag
         : undefined,
     [accountId, bridge, credentialGeneration, open],
   );
-  const { reply, retry } = useDaemonRead(read);
+  const { reply, retry, refresh } = useDaemonRead(read);
   return {
     account: { accountId, credentialGeneration },
     locale,
@@ -35,6 +35,7 @@ export function useUsageResets({ accountId, credentialGeneration }: ProviderUsag
     setOpen,
     list: reply?.status === "refused" ? null : reply?.value,
     retry,
+    refresh,
     redeem: async (request: ProviderUsageResetRequest) => {
       const result = await callDaemon(bridge, "provider.account.usageResets.redeem", request);
       return result.status === "served" ? result.value : null;

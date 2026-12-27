@@ -29,17 +29,17 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
     (signal: AbortSignal) => callDaemon(bridge, "browser.siteData.list", {}, { signal }),
     [bridge],
   );
-  const { reply, retry } = useDaemonRead(read);
+  const { reply, retry, refresh } = useDaemonRead(read);
   const [confirm, setConfirm] = useState(false);
-  const action = useSiteAction(retry);
+  const action = useSiteAction(refresh);
   const locale = useClockLocale();
   const owner = useOwnerWindow();
   useEffect(() => {
-    owner.addEventListener("focus", retry);
+    owner.addEventListener("focus", refresh);
     return () => {
-      owner.removeEventListener("focus", retry);
+      owner.removeEventListener("focus", refresh);
     };
-  }, [owner, retry]);
+  }, [owner, refresh]);
   const [signIn, setSignIn] = useState<{
     origin: string;
     pageId: PreviewPageId;
@@ -115,6 +115,7 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
         <InlineRefusal
           code={reply.refusal.code}
           detail={refusedActWords("read saved sites", reply.refusal)}
+          isQuiet
           onTryAgain={retry}
         />
       ) : null}
@@ -197,7 +198,7 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
             setSignIn(undefined);
             access.current?.abort();
             access.current = new AbortController();
-            retry();
+            refresh();
           }}
         />
       ) : null}
@@ -213,8 +214,8 @@ export function BrowserInUse({ bridge }: BrowserProps): React.JSX.Element {
     (signal: AbortSignal) => callDaemon(bridge, "browser.chromium.read", {}, { signal }),
     [bridge],
   );
-  const { reply, retry } = useDaemonRead(read);
-  const action = useSiteAction(retry);
+  const { reply, retry, refresh } = useDaemonRead(read);
+  const action = useSiteAction(refresh);
   const current = reply?.status === "served" ? reply.value : undefined;
   const isFetching = action.pending || current?.fetchingVersion !== undefined;
   const fault = current?.cannotStart;
@@ -233,6 +234,7 @@ export function BrowserInUse({ bridge }: BrowserProps): React.JSX.Element {
         <InlineRefusal
           code={reply.refusal.code}
           detail={refusedActWords("read the browser version", reply.refusal)}
+          isQuiet
           onTryAgain={retry}
         />
       ) : null}

@@ -26,7 +26,11 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
   const bridge = usePlatformBridge();
   const { name, provider } = section;
   const controls = sectionControls(section);
-  const { reply: rules, retry } = useDaemonRead(
+  const {
+    reply: rules,
+    retry,
+    refresh,
+  } = useDaemonRead(
     useCallback(
       (signal: AbortSignal) =>
         callDaemon(bridge, "provider.standingRule.list", { provider }, { signal }),
@@ -40,7 +44,7 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
     [bridge, provider],
   );
   const { reply: paths, retry: retryPaths } = useDaemonRead(
-    rules === undefined ? undefined : readPaths,
+    rules === undefined || (rules.status === "refused" && !retry) ? undefined : readPaths,
   );
   const [change, setChange] = useState<Revoke>();
   const saving = change?.phase === "saving";
@@ -53,7 +57,7 @@ export function ProviderRules({ section }: { readonly section: ProviderSection }
       return;
     }
     setChange(undefined);
-    retry();
+    refresh();
   }
 
   return (
@@ -202,7 +206,7 @@ function Notices({
 }: {
   readonly section: ProviderSection;
   readonly reply: DaemonReply<Rules | Paths> | undefined;
-  readonly retry: () => void;
+  readonly retry: (() => void) | undefined;
   readonly shown?: Rules["ignored"];
 }): ReactNode {
   const clock = useClock();
@@ -240,7 +244,7 @@ function Failure({
 }: {
   readonly refusal: ExtendedRefusal;
   readonly action: "read settings" | "revoke this rule";
-  readonly retry?: () => void;
+  readonly retry?: (() => void) | undefined;
 }): ReactNode {
   return (
     <InlineRefusal

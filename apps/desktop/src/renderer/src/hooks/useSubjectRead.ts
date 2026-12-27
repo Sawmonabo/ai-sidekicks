@@ -10,6 +10,7 @@
 
 import { useEffect } from "react";
 
+import type { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import type { SubjectKey, SubjectScopedPublish } from "#renderer/lib/subject-scoped/holder.js";
 import { useSubjectScopedState } from "./subject-scoped/useSubjectScopedState.js";
 import { isReadAbandoned, settleUnlessAbandoned } from "#renderer/lib/reads/scope.js";
@@ -20,7 +21,9 @@ export interface SubjectReadProjection<TValue, TState> {
   /** What is true before an answer exists: nothing asked, or a read in flight. */
   readonly unsettled: (key: SubjectKey) => TState;
   /** The state an answer becomes. */
-  readonly settled: (value: TValue) => TState;
+  readonly settled: (value: TValue, previous: TState) => TState;
+  /** Only automatic reads opt into retries, within the original read round. */
+  readonly retry?: { readonly attempts: ReadRetries; readonly failed: (value: TValue) => boolean };
 }
 
 /**
@@ -47,7 +50,7 @@ export function useSubjectRead<TValue, TState>(
     project.unsettled(key),
   );
   const readScope = useReadScope(subject, key);
-  const { settled } = project;
+  const { settled, retry } = project;
   useEffect(() => {
     const round = readScope.openRound();
     // A round that is already over: React's double mount abandons the scope this render
@@ -55,18 +58,21 @@ export function useSubjectRead<TValue, TState>(
     if (isReadAbandoned(round.signal)) {
       return;
     }
-    const pending = read(key, round.signal);
-    if (pending === undefined) {
-      return;
-    }
-    void settleUnlessAbandoned(pending, round.signal).then((settlement) => {
-      if (settlement.status === "abandoned") {
-        return;
-      }
-      round.settle(() => {
-        publish(settled(settlement.value));
+    function request(): void {
+      if (round.signal.aborted) return;
+      const pending = read(key, round.signal);
+      if (pending === undefined) return;
+      void settleUnlessAbandoned(pending, round.signal).then((settlement) => {
+        if (settlement.status === "abandoned") return;
+        round.settle(() => {
+          if (retry?.failed(settlement.value)) retry.attempts.noteFailed(request);
+          else retry?.attempts.noteRead();
+          publish((previous: TState) => settled(settlement.value, previous));
+        });
       });
-    });
+    }
+    request();
+    return () => retry?.attempts.cancel();
     // `read` and `settled` are closures rebuilt every render over the subject and key already
     // named here, so listing them would re-read on every render.
   }, [subject, key, publish, readRevision, readScope]);

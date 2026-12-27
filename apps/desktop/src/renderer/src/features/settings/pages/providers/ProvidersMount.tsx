@@ -65,6 +65,7 @@ export function ProvidersMount({
     <>
       {refresh.reply?.status === "refused" && (
         <InlineRefusal
+          isQuiet
           code={refresh.reply.refusal.code}
           detail="Couldn't check provider commands"
           onTryAgain={refresh.retry}
@@ -80,6 +81,7 @@ export function ProvidersMount({
       />
       {status.reply?.status === "refused" && (
         <InlineRefusal
+          isQuiet
           code={status.reply.refusal.code}
           detail="Couldn't check credential storage and wake settings"
           onTryAgain={status.retry}

@@ -2,20 +2,18 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
 /** Preserve the provider's own words for a failed read, install or change. */
-export function PluginRefusal({
-  refusal,
-  retry,
-  onDismiss,
-}: {
+export function PluginRefusal(props: {
   readonly refusal: ExtendedRefusal;
-  readonly retry?: () => void;
+  readonly retry?: (() => void) | undefined;
   readonly onDismiss?: (() => void) | undefined;
 }): React.JSX.Element {
+  const { refusal, retry, onDismiss } = props;
   return (
     <InlineRefusal
       code={refusal.code}
       detail={refusal.providerFailureDetail ?? refusal.detail}
       providerFailureDetail={refusal.providerFailureDetail}
+      isQuiet={"retry" in props}
       onTryAgain={retry}
       action={
         onDismiss && (
@@ -24,7 +22,7 @@ export function PluginRefusal({
           </button>
         )
       }
-      attempt={refusal}
+      attempt={"retry" in props ? undefined : refusal}
     />
   );
 }

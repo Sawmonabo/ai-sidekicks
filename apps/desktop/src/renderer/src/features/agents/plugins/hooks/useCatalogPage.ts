@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useLayoutEffect } from "react";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { PluginCatalogListResponse } from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
-import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -15,30 +16,34 @@ export function useCatalogPage(
   offset: number,
   listing: Listing | undefined,
 ): {
+  readonly page: PluginCatalogListResponse | undefined;
   readonly reply: DaemonReply<PluginCatalogListResponse> | undefined;
-  readonly retry: () => void;
+  readonly retry: (() => void) | undefined;
 } {
   const bridge = usePlatformBridge();
-  const [attempt, setAttempt] = useState(0);
-  const { value: reply } = useSubjectRead<
-    DaemonReply<PluginCatalogListResponse>,
-    DaemonReply<PluginCatalogListResponse> | undefined
-  >(
+  const key = structuralKey([
+    provider,
+    search,
+    String(offset),
+    listing?.first?.terminal ?? "",
+    String(Boolean(listing?.catalogFailure)),
+  ]);
+  const { value, publish } = useSubjectScopedState<PluginCatalogListResponse | undefined>(
     bridge,
-    structuralKey([
-      provider,
-      search,
-      String(offset),
-      String(attempt),
-      listing?.first?.terminal ?? "",
-      String(Boolean(listing?.catalogFailure)),
-    ]),
-    (_key, signal) =>
-      listing?.first
-        ? readPluginCatalog(bridge, provider, search, offset, signal, listing)
-        : undefined,
-    { unsettled: () => undefined, settled: (value) => value },
-    listing,
+    key,
+    () => undefined,
   );
-  return { reply, retry: () => setAttempt((current) => current + 1) };
+  const { reply, retry } = useDaemonRead<PluginCatalogListResponse>(
+    listing?.first
+      ? (signal) => readPluginCatalog(bridge, provider, search, offset, signal, listing)
+      : undefined,
+    listing,
+    { subject: bridge, key },
+  );
+  // Preserve form controls on a refused refresh. Only a fresh page authorizes submission.
+  const page = reply?.status === "served" ? reply.value : undefined;
+  useLayoutEffect(() => {
+    if (page) publish(page);
+  }, [page, publish]);
+  return { reply, retry, page: page ?? value };
 }

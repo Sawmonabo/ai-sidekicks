@@ -22,6 +22,7 @@ export function TerminalDisconnectNotice(): ReactNode {
       <InlineRefusal
         code={reply.refusal.code}
         detail="Couldn't check which terminal sessions will disconnect."
+        isQuiet
         onTryAgain={retry}
       />
     );

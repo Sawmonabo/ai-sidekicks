@@ -103,7 +103,7 @@ export function PickedFilePane({
         </button>
       </header>
       {reply?.status === "refused" ? (
-        <InlineRefusal {...reply.refusal} onTryAgain={retry} />
+        <InlineRefusal {...reply.refusal} isQuiet onTryAgain={retry} />
       ) : !current || !content ? (
         <LoadingNotice title="Loading…" placement="block" clock={clock} />
       ) : first.digest !== current.digest ? (

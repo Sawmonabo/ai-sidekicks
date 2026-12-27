@@ -27,7 +27,12 @@ export function AppLinks({ plugin }: { readonly plugin: PluginRef }): React.JSX.
   );
   if (state.kind === "not-loaded") return <LoadingNotice clock={clock} title="Loading apps…" />;
   if (state.kind === "failed")
-    return <PluginRefusal refusal={state.refusal} retry={() => read.refresh("user-request")} />;
+    return (
+      <PluginRefusal
+        refusal={state.refusal}
+        retry={state.retryStanding === "spent" ? () => read.refresh("user-request") : undefined}
+      />
+    );
   return (
     <dl className="meridian-plugins__items">
       {state.value.apps.map(({ appId, name, accounts }) => (

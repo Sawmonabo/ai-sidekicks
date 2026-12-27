@@ -57,17 +57,24 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
         requestedRefresh.current = revision;
         return readListing(bridge, provider, signal, force);
       },
+      (listing) => Boolean(listing.catalogFailure || listing.installedFailure),
     );
     // Keep rows mounted while the refresh confirms the effect of a change.
     const [listing, setListing] = useState<Listing>();
-    if (state.kind === "loaded" && state.value !== listing) setListing(state.value);
+    if (state.kind === "loaded" && state.value.first && state.value !== listing)
+      setListing(state.value);
     const terminal = listing?.first?.terminal;
     useEffect(() => {
       onTerminal(provider, terminal);
       return () => onTerminal(provider, undefined);
     }, [onTerminal, provider, terminal]);
-    const { reply, retry } = useCatalogPage(provider, search, 0, search ? listing : undefined);
-    const first = search ? (reply?.status === "served" ? reply.value : undefined) : listing?.first;
+    const { reply, retry, page } = useCatalogPage(
+      provider,
+      search,
+      0,
+      search ? listing : undefined,
+    );
+    const first = search ? page : listing?.first;
     const refreshing = state.kind === "not-loaded" || Boolean(search && listing?.first && !reply);
     const known = state.kind === "loaded" && !state.value.installedFailure;
     // A failed refresh cannot undo a confirmed installation or removal.
@@ -79,16 +86,18 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
       () => new Map(),
     );
     const submissions = useGenerationLatch();
-    const [questions, setQuestions] = useState<readonly string[]>([]);
-    const registerQuestion = useCallback((id: string) => {
-      setQuestions((open) => [...open, id]);
-      return () => setQuestions((open) => open.filter((key) => key !== id));
+    const [questions, setQuestions] = useState<readonly { id: string; position: number }[]>([]);
+    const registerQuestion = useCallback((id: string, position: number) => {
+      const question = { id, position };
+      setQuestions((open) => [...open, question]);
+      return () => setQuestions((open) => open.filter((item) => item !== question));
     }, []);
     const [attempts, setAttempts] = useState<
       ReadonlyMap<string, { name: string; refusal?: ExtendedRefusal }>
     >(() => new Map());
     const total = first?.total ?? 0;
-    const refreshInstalled = (): void => read.refresh("user-request");
+    const retrying = state.kind !== "not-loaded" && state.retryStanding === "retrying";
+    const refreshInstalled = retrying ? undefined : (): void => read.refresh("user-request");
     function dismiss(id: string): void {
       setAttempts((previous) => {
         if (!previous.has(id)) return previous;
@@ -126,7 +135,7 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
       // Only an inventory requested after this reply can decide whether to offer it again.
       setInstallRevision((current) => current + 1);
     }
-    function renderRow(entry: ListedPlugin, position: number): React.JSX.Element {
+    function renderRow(entry: ListedPlugin, position: number, stale: boolean): React.JSX.Element {
       const confirmedRow = changes.value.get(entry.id);
       const plugin = !changes.value.has(entry.id)
         ? entry
@@ -139,13 +148,13 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
           key={structuralKey([plugin.id, String(plugin.accountScoped)])}
           plugin={plugin}
           revision={revision + installRevision}
-          position={position}
           total={total}
           submission={{
             registerQuestion,
+            position,
             refusal: attempt?.refusal,
             pending: attempt !== undefined && !attempt.refusal,
-            checking: !known,
+            checking: !known || stale || Boolean(search && reply?.status !== "served"),
             submit: (send) => submit(plugin, send),
           }}
           onDismiss={() => dismiss(plugin.id)}
@@ -166,7 +175,7 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
             type="button"
             className="meridian-clickable-word"
             aria-label={`Refresh ${name} catalog`}
-            disabled={refreshing}
+            disabled={refreshing || retrying}
             onClick={() => onRefresh(provider)}
           >
             Refresh catalog
@@ -176,7 +185,10 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
           <p className="meridian-plugins__note">{listing.first.warning}</p>
         )}
         {state.kind === "loaded" && state.value.catalogFailure && (
-          <PluginRefusal refusal={state.value.catalogFailure} retry={() => onRefresh(provider)} />
+          <PluginRefusal
+            refusal={state.value.catalogFailure}
+            retry={retrying ? undefined : () => onRefresh(provider)}
+          />
         )}
         {state.kind === "loaded" && state.value.installedFailure && (
           <PluginRefusal refusal={state.value.installedFailure} retry={refreshInstalled} />
@@ -196,21 +208,24 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
             onDismiss={() => setMarketplaceFailure(undefined)}
           />
         )}
-        {first && listing && first.marketplaceTotal > 0 && (
-          <MarketplaceList
-            provider={provider}
-            key={search}
-            first={first}
-            listing={listing}
-            search={search}
-            onSettled={(failure) => {
-              setMarketplaceFailure(failure);
-              onRefresh(provider);
-            }}
-          />
-        )}
+        {first &&
+          listing &&
+          first.marketplaceTotal > 0 &&
+          (!search || reply?.status === "served") && (
+            <MarketplaceList
+              provider={provider}
+              key={search}
+              first={first}
+              listing={listing}
+              search={search}
+              onSettled={(failure) => {
+                setMarketplaceFailure(failure);
+                onRefresh(provider);
+              }}
+            />
+          )}
         {Array.from(attempts, ([id, failure]) =>
-          !failure.refusal || questions.includes(id) ? null : (
+          !failure.refusal || questions.some((question) => question.id === id) ? null : (
             <div className="meridian-plugins__actions" key={id}>
               <strong>{failure.name}</strong>
               <PluginRefusal
@@ -235,7 +250,11 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
           <StandingContent isOpening={refreshing}>
             <PageVisibility value={observePages}>
               {listing && first && (
-                <PluginPages count={first.total}>
+                <PluginPages
+                  key={structuralKey([provider, terminal ?? "", search])}
+                  count={first.total}
+                  questions={questions}
+                >
                   {(offset, blockSize) => (
                     <CatalogPage
                       first={first}

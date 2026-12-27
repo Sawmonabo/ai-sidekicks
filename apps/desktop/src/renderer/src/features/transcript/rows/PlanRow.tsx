@@ -74,6 +74,7 @@ export function SeedPlan({
         code={reply.refusal.code}
         detail={refusedActWords("load the plan", reply.refusal)}
         attempt={reply.refusal}
+        isQuiet
         onTryAgain={retry}
       />
     );

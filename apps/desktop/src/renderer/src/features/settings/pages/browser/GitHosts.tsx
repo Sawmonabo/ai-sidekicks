@@ -15,7 +15,7 @@ export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React
     (signal: AbortSignal) => callDaemon(bridge, "git.host.list", {}, { signal }),
     [bridge],
   );
-  const { reply, retry } = useDaemonRead(read);
+  const { reply, retry, refresh } = useDaemonRead(read);
   const [host, setHost] = useState("");
   const [pending, setPending] = useState(false);
   const [refused, setRefused] = useState<{ host: string; refusal: ExtendedRefusal }>();
@@ -33,7 +33,7 @@ export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React
       return;
     }
     if (action === "git.host.add") setHost("");
-    retry();
+    refresh();
   };
   const control = BROWSER_CONTROLS.host;
   return (
@@ -60,6 +60,7 @@ export function GitHosts({ bridge }: { readonly bridge: PlatformBridge }): React
         <InlineRefusal
           code={reply.refusal.code}
           detail={refusedActWords("read git hosts", reply.refusal)}
+          isQuiet
           onTryAgain={retry}
         />
       ) : null}

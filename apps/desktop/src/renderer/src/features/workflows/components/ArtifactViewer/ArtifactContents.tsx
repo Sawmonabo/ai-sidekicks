@@ -50,7 +50,7 @@ export function ArtifactContents(props: {
         kind="error"
         placement="block"
         title={refusedActWords("open artifact", read.refusal)}
-        action={<TryAgainButton onPress={retry} />}
+        action={retry && <TryAgainButton onPress={retry} />}
         attempt={read.refusal}
       />
     );
