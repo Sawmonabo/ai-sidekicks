@@ -19,11 +19,12 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::callback_tool::{CallbackToolResult, CallbackToolStanding};
+use sidekicks_session::agent_tree::agent_queue_handle;
 use sidekicks_session::agent_tree::read::head::{
     read_run_final_message, read_run_structured_output,
 };
 use sidekicks_session::checkpoints::store::kept::KEPT_CHECKPOINT_SQL;
-use sidekicks_session::queue_store::{QueueItemReader, RecordedQueueItemState};
+use sidekicks_session::queue_store::{QUEUE_TARGET_SQL, QueueItemReader, RecordedQueueItemState};
 use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_std::bounded_wait::wait_within;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -41,8 +42,9 @@ use super::{AgentBridge, BridgeResult, HandleKey, Peer};
 // A report that reaches its deadline during commit keeps the hold until the writer answers.
 static STEER_REPORTS: LazyLock<KeyedLock<HandleKey>> = LazyLock::new(KeyedLock::new);
 
-// The queue can reorder messages or deliver one to a different run. Advance in admission
-// order, using the send only for the person's words. A steer may precede its checkpoint.
+// A helper's message keeps its queue even when this run delivers it. Match the person's
+// queue as well as the admitting run and advance in admission order, including steers
+// that precede their checkpoints.
 static ADMITTED_STEERS: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT admitted.sequence, json_extract(sent.payload, '$.message') AS words,
@@ -51,13 +53,13 @@ static ADMITTED_STEERS: LazyLock<String> = LazyLock::new(|| {
      JOIN session_events AS admitted ON admitted.session_id = h.session_id
        AND admitted.sequence > h.reported_sequence AND admitted.type = '{admitted}'
        AND json_extract(admitted.payload, '$.runId') = @run_id
-     JOIN queue_items AS item ON item.session_id = h.session_id
-       AND item.id = json_extract(admitted.payload, '$.queueItemId')
-       AND item.target_run_id = @run_id AND item.state = '{taken}' AND item.device_id IS NOT NULL
+     JOIN queue_items ON queue_items.session_id = h.session_id
+       AND queue_items.id = json_extract(admitted.payload, '$.queueItemId')
+       AND queue_items.target_run_id = @run_id AND queue_items.state = '{taken}' AND {target}
      JOIN session_events AS sent ON sent.session_id = h.session_id
-       AND sent.correlation_id = item.id AND sent.type = '{sent}'
-       AND json_extract(sent.payload, '$.queueItemId') = item.id
-       AND json_extract(sent.payload, '$.message') = json_extract(item.payload, '$.content')
+       AND sent.correlation_id = queue_items.id AND sent.type = '{sent}'
+       AND json_extract(sent.payload, '$.queueItemId') = queue_items.id
+       AND json_extract(sent.payload, '$.message') = json_extract(queue_items.payload, '$.content')
      LEFT JOIN session_checkpoints AS kept ON kept.session_id = h.session_id
        AND kept.message_sequence = sent.sequence
      WHERE h.session_id = @sessionId AND h.number = @number AND h.closed_at IS NULL
@@ -67,6 +69,7 @@ static ADMITTED_STEERS: LazyLock<String> = LazyLock::new(|| {
        AND (kept.checkpoint_id IS NULL OR (kept.run_id = @run_id AND {kept}))",
         admitted = SessionEventType::AgentQueueItemAdmitted.as_str(),
         taken = <&'static str>::from(QueueItemState::Admitted),
+        target = *QUEUE_TARGET_SQL,
         sent = SessionEventType::UserMessageSent.as_str(),
         readable_sent = readable_event_sql("sent"),
         readable_admitted = readable_event_sql("admitted"),
@@ -227,6 +230,8 @@ impl AgentBridge {
     ) -> BridgeResult<Option<CallbackToolResult>> {
         let (session, number) = peer.key();
         let run = peer.run_id;
+        let handle = agent_queue_handle(peer.handle.bridged_agent_id);
+        let target = handle.clone();
         let bound = self.bound(session);
         let read = async {
             let hold = STEER_REPORTS.acquire(peer.key()).await;
@@ -240,6 +245,7 @@ impl AgentBridge {
                                 named_params! {
                                     "@sessionId": session.text().as_str(),
                                     "@run_id": run.text().as_str(),
+                                    "@child_handle": target.as_str(),
                                     "@number": i64::from(number),
                                     "@read_bound": bound,
                                 },
@@ -257,18 +263,19 @@ impl AgentBridge {
                 .await?;
             Ok((hold, steer))
         };
-        let (hold, steer) = deadline.read(self, read).await?;
-        let Some((sequence, words, summary)) = steer else {
-            return Ok((!standing.is_current()).then(CallbackToolResult::expired));
-        };
+        let read = deadline.read(self, read).await;
         if !standing.is_current() {
             return Ok(Some(CallbackToolResult::expired()));
         }
+        let (hold, Some((sequence, words, summary))) = read? else {
+            return Ok(None);
+        };
         let claim = WriteStatement {
             sql: Cow::Borrowed(&CLAIM_STEER),
             bindings: StatementBindings::Named(vec![
                 text_binding("@sessionId", session.text().as_str()),
                 text_binding("@run_id", run.text().as_str()),
+                text_binding("@child_handle", handle.as_str()),
                 ("@number".into(), i64::from(number).into()),
                 ("@read_bound".into(), self.bound(session).into()),
                 ("@sequence".into(), sequence.into()),
@@ -277,10 +284,9 @@ impl AgentBridge {
             ]),
             expected_row_count: Some(1),
         };
-        // The deadline may win while the write is queued. Closing the receiver then
-        // refuses the savepoint. Once the guard passes, return the words even if
-        // commit is slow and keep the reporting lock until it settles.
-        let (confirm, mut confirmed) = tokio::sync::oneshot::channel();
+        // Closing the receiver refuses a late savepoint. A savepoint that already
+        // passed can still roll back with its batch, so only commit releases the words.
+        let (pass, mut guard) = tokio::sync::oneshot::channel();
         let writer = Arc::clone(&self.writer);
         let grant = standing.clone();
         let mut pending = Box::pin(async move {
@@ -289,7 +295,7 @@ impl AgentBridge {
                     vec![claim],
                     Some(Box::new(move |_| drop(hold))),
                     move |_, _| {
-                        if grant.is_current() && confirm.send(()).is_ok() {
+                        if grant.is_current() && pass.send(()).is_ok() {
                             Ok(())
                         } else {
                             Err(rusqlite::Error::QueryReturnedNoRows)
@@ -298,31 +304,41 @@ impl AgentBridge {
                 )
                 .await
         });
-        match wait_within(pending.as_mut(), deadline.remaining(), Some(&self.stop)).await {
-            Some(Ok(())) => {}
-            Some(Err(WriteError::Refused { .. })) => return Ok(None),
-            Some(Err(error)) => {
-                if !standing.is_current() {
-                    return Ok(Some(CallbackToolResult::expired()));
-                }
-                return Err(error.into());
-            }
-            None => {
-                confirmed.close();
-                if confirmed.try_recv().is_err() {
-                    return Err(
-                        "the wait ended before the agent's message could be confirmed".into(),
+        let remaining = deadline.remaining();
+        let outcome = if remaining.is_zero() {
+            None
+        } else {
+            wait_within(pending.as_mut(), remaining, Some(&self.stop)).await
+        };
+        guard.close();
+        let settling = outcome.is_none() && guard.try_recv().is_ok();
+        if settling {
+            tokio::spawn(async move {
+                if let Err(error) = pending.await {
+                    tracing::error!(
+                        run_id = %run,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "recording a reported steer failed"
                     );
                 }
-                tokio::spawn(async move {
-                    if let Err(error) = pending.await {
-                        tracing::error!(
-                            run_id = %run,
-                            error = &error as &(dyn std::error::Error + 'static),
-                            "recording a reported steer failed"
-                        );
-                    }
-                });
+            });
+        }
+        if !standing.is_current() {
+            return Ok(Some(CallbackToolResult::expired()));
+        }
+        match outcome {
+            Some(Ok(())) => {}
+            Some(Err(WriteError::Refused { .. })) => return Ok(None),
+            Some(Err(error)) => return Err(error.into()),
+            None if settling => {
+                return Ok(Some(completed(
+                    "The person sent it a message from its row. The wait ended before the \
+                     service confirmed the report."
+                        .into(),
+                )));
+            }
+            None => {
+                return Err("the wait ended before the agent's message could be confirmed".into());
             }
         }
         let words = if words.trim().is_empty() {
