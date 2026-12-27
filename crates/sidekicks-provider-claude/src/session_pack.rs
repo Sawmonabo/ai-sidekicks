@@ -13,7 +13,6 @@ use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::{ClaudeDriver, ClaudeSessionParts};
-use crate::session::permissions::hold_claude_permission_sends;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{ClaudeControlRequest, ClaudeFlagSettings};
 use crate::spawn::settings::ClaudeSpawnSettings;
@@ -123,21 +122,14 @@ impl ClaudeDriver {
                     })
                     .await?;
             }
-            // A plugin reload can start a new local program. The process that
-            // moved onto Sandboxed in place has no protected prefix. Its idle
-            // replacement loads the new pack with the correct launcher.
-            let permission = hold_claude_permission_sends(live.session_id).await;
-            if live.launch_held.held_programs().is_none() {
-                live.channel
-                    .send_control_request(ClaudeControlRequest::ReloadPlugins {})
-                    .await?;
-                drop(permission);
-                // The process reader already applied this reply and later pushes in order.
-                parts.session_controls.send_live_list(live.session_id);
-                *lock(held) = pack;
-                if plugins_changed {
-                    live.read_mcp_status().await;
-                }
+            live.channel
+                .send_control_request(ClaudeControlRequest::ReloadPlugins {})
+                .await?;
+            // The process reader already applied this reply and any later pushes in order.
+            parts.session_controls.send_live_list(live.session_id);
+            *lock(held) = pack;
+            if plugins_changed {
+                live.read_mcp_status().await;
             }
         }
         if self

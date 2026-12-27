@@ -1,12 +1,11 @@
 //! The sealed files passed between command parties and the daemon.
 
-use std::io::{self, ErrorKind, Read as _, Write as _};
+use std::io::{self, ErrorKind, Read as _};
 use std::path::Path;
 
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_platforms::{
-    HeldFolder, LeftoverSweep, RegularFileChange, RegularFileOpen, ReplacementMode,
-    create_file_atomically, open_regular_file,
+    LeftoverSweep, RegularFileOpen, create_file_atomically, open_regular_file,
 };
 
 use super::{ChannelPublicKey, ENCAPSULATED_KEY_BYTES, parse_public_key, public_key_hex};
@@ -69,36 +68,6 @@ pub(super) fn write_record(folder: &Path, name: &str, sealed: &[u8]) -> io::Resu
     }
     create_file_atomically(&folder.join(name), sealed, 0o600, LeftoverSweep::Unswept)
         .map_err(io::Error::other)
-}
-
-/// Stage first, acquire the original authorization at the final check and keep it
-/// through the atomic creation only. A revoked grant never publishes a verdict.
-pub(super) fn publish_record<G>(
-    held: &HeldFolder,
-    folder: &Path,
-    name: &str,
-    sealed: &[u8],
-    authorize: impl FnOnce() -> io::Result<G>,
-) -> io::Result<()> {
-    if sealed.len() > SEALED_RECORD_BYTES {
-        return Err(oversized_record());
-    }
-    let mut guard = None;
-    let created = held.write_regular_file_while(
-        folder,
-        Path::new(name),
-        ReplacementMode::Exact(0o600),
-        |file| file.write_all(sealed),
-        || {
-            guard = Some(authorize()?);
-            Ok(RegularFileChange::Create)
-        },
-    )?;
-    drop(guard);
-    if !created {
-        return Err(ErrorKind::AlreadyExists.into());
-    }
-    Ok(())
 }
 
 fn oversized_record() -> io::Error {

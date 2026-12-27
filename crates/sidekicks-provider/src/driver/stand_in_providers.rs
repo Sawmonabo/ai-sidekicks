@@ -146,7 +146,6 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         variable: "STAND_IN_A_SHELL_PREFIX",
         shell_variable: "SHELL",
         read_agent_command: read_stand_in_agent_command,
-        read_prefix_hook: |_| None,
     }),
     terminal_resume_command: "stand-in-a --resume",
 };

@@ -616,29 +616,6 @@ pub(crate) enum ClaudeSandboxSend {
     On(ClaudeSandboxSettings),
 }
 
-/// Claude Code's own `allowedMcpServers` letting in only the servers at an address, each of which
-/// `serverUrl` `*` matches and no stdio server does, so every stdio server is kept out from any
-/// source, until the session's sandbox wraps them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ClaudeServersAtAnAddressOnly;
-
-/// What a flag-settings send says of `allowedMcpServers`, for a process that keeps its stdio
-/// servers out in place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ClaudeStdioKeepOutSend {
-    /// `null`: the list a previous send gave goes, so the stdio servers are let in again.
-    Lifted,
-    /// Only the servers at an address.
-    KeptOut,
-}
-
-// One `allowedMcpServers` entry, which lets in the servers whose address matches it.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudeAllowedMcpServer {
-    server_url: &'static str,
-}
-
 /// The flag settings sent to a process right after its `initialize` and at each later change.
 /// Each top-level key replaces the one sent before it whole, so `permissions` always carries the
 /// session's whole document; an absent key is unchanged.
@@ -664,10 +641,6 @@ pub(crate) struct ClaudeFlagSettings {
     /// The command sandbox: on at Sandboxed, removed or turned off at every other level.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) sandbox: Option<ClaudeSandboxSend>,
-    /// The stdio servers kept out, or let in again, in a process launched without keeping them
-    /// out.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) allowed_mcp_servers: Option<ClaudeStdioKeepOutSend>,
     /// The session's advisor model, `""` for none, which outranks the person's own advisor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) advisor_model: Option<String>,
@@ -696,21 +669,6 @@ impl Serialize for ClaudeSandboxSend {
                 off.end()
             }
             Self::On(settings) => settings.serialize(serializer),
-        }
-    }
-}
-
-impl Serialize for ClaudeServersAtAnAddressOnly {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        [ClaudeAllowedMcpServer { server_url: "*" }].serialize(serializer)
-    }
-}
-
-impl Serialize for ClaudeStdioKeepOutSend {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::Lifted => serializer.serialize_none(),
-            Self::KeptOut => ClaudeServersAtAnAddressOnly.serialize(serializer),
         }
     }
 }

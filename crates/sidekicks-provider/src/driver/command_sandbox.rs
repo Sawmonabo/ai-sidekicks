@@ -121,8 +121,6 @@ pub enum SandboxInput {
     Stdio {
         /// Credential locations on the machine running this child.
         deny_paths: Vec<CredentialDenyPath>,
-        /// Session rules the provider resolved before the server could start.
-        session: Option<Box<stdio::StdioSession>>,
         /// The driver's own personal settings, without project grants.
         profiles: Vec<serde_json::Value>,
     },

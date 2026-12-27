@@ -15,12 +15,9 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
-use sidekicks_provider::command::channel::prefix::ProgramChange;
-use sidekicks_provider::driver::command_sandbox::stdio::StdioHelper;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::session_control::RuleFileChange;
-use sidekicks_provider::driver::written_name::WrittenNameKind;
 use sidekicks_provider::port::session_rules::SessionRulePort;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
@@ -35,7 +32,6 @@ use crate::session::added_folders::{
 use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::ignored_settings::{ClaudeSettingsReport, read_claude_managed_memory};
 use crate::session::inspector_reads::{ClaudeMemoryAnswer, ClaudeMemoryRead};
-use crate::session::mcp_server_readings::ClaudeResourceChange;
 use crate::session::rules::{
     ClaudeProjectFolder, ClaudeRulesError, edit_kept_project_rule, remove_claude_project_rule,
     resolve_claude_local_settings_file, write_claude_project_rule,
@@ -47,15 +43,6 @@ use crate::session::transport::control::{
 };
 use crate::spawn::settings::launch_held::ClaudeRulesChange;
 use crate::spawn::settings::{ClaudePermissionsRequest, compose_claude_permissions};
-use crate::written_names::CLAUDE_WRITTEN_NAME_FORMS;
-
-// Claude Code's own tools that list and read a tool server's resources, each kept from a server by
-// a rule naming it.
-const CLAUDE_MCP_RESOURCE_TOOLS: [&str; 3] = [
-    "ListMcpResourcesTool",
-    "ReadMcpResourceTool",
-    "ReadMcpResourceDirTool",
-];
 
 // Each session's turn to send its permissions; see `hold_claude_permission_sends`.
 static PERMISSION_SENDS: LazyLock<KeyedLock<SessionId>> = LazyLock::new(KeyedLock::new);
@@ -143,7 +130,7 @@ pub(crate) async fn hold_claude_permission_sends(
 impl ClaudePermissionSendTurn {
     /// Share this send's settings read between the policy check and the permissions document.
     /// A refused request fails the read.
-    pub(crate) async fn settings(
+    async fn settings(
         &self,
         live: &LiveClaudeSession,
     ) -> Result<&ClaudeSettingsReply, ClaudeAddedFoldersError> {
@@ -161,14 +148,6 @@ impl ClaudePermissionSendTurn {
 }
 
 impl LiveClaudeSession {
-    /// The process that reported a change loses its old grants before any read can wait.
-    pub(crate) fn suspend_programs(&self) -> Option<ProgramChange> {
-        self.spawn_bound_legs
-            .command_channel
-            .as_ref()?
-            .suspend_programs(self.channel.as_ref())
-    }
-
     /// Whether the current permissions document can include app-granted memory folders.
     pub(crate) fn uses_memory_grants(&self) -> bool {
         self.spawn_bound_legs.can_grant_memory()
@@ -186,7 +165,6 @@ impl ClaudeRunStart {
         &self,
         live: &Arc<LiveClaudeSession>,
         turn: &ClaudePermissionSendTurn,
-        programs: Option<(ClaudeResourceChange, Option<ProgramChange>)>,
     ) {
         let resent = async {
             if !self.is_live(live) {
@@ -206,39 +184,12 @@ impl ClaudeRunStart {
             .await
             .map_err(DriverError::from)
         };
-        let resent = resent.await;
-        let mut relaunch = resent.is_err() && live.uses_memory_grants();
-        if let Some((resources, programs)) = programs {
-            // Reuse the permissions send's read. A changed sandbox needs a
-            // fresh process. Neither type of server can reuse a failed read.
-            let mut retained = resent.is_ok() && self.is_live(live);
-            if let Some(programs) = programs {
-                retained = retained
-                    && live
-                        .current_program_settings(turn, StdioHelper::Prefix)
-                        .await
-                        .is_ok_and(|(sandbox, reply)| {
-                            // A successful read can still lack a usable local policy.
-                            // Keep native-only access if that remains the case.
-                            programs.unchanged(sandbox.resolve(reply).ok().as_ref())
-                        });
-                if !retained && let Err(error) = programs.retire().await {
-                    tracing::warn!(
-                        kind = ?error.kind(), "could not confirm protected server retirement"
-                    );
-                }
+        if let Err(error) = resent.await {
+            // A failed replacement may leave a previously granted memory folder writable.
+            if live.uses_memory_grants() {
+                live.launch_held.require_relaunch_before_next_turn();
+                self.restarts.start_owed_relaunch(live);
             }
-            if retained {
-                resources.resume();
-            } else {
-                relaunch = true;
-            }
-        }
-        if relaunch {
-            live.launch_held.require_relaunch_before_next_turn();
-            self.restarts.start_owed_relaunch(live);
-        }
-        if let Err(error) = resent {
             record_unheard_claude_failure(
                 DriverDiagnosticKind::ProcessReportFailed,
                 live.session_id,
@@ -285,7 +236,7 @@ impl ClaudeRunStart {
             return None;
         }
         if resend {
-            self.follow_settings_change(live, &turn, None).await;
+            self.follow_settings_change(live, &turn).await;
         }
         report
     }
@@ -294,15 +245,13 @@ impl ClaudeRunStart {
 /// The live session's whole permissions document at `level` with `writable_roots` and the rules
 /// in force, `session_rules`, from the legs its process was started with and the folders the
 /// person's own settings add as the process reports them now, which the session's record then
-/// shows, every call to the stdio servers `stdio_servers_kept_out` names denied; composed holding
-/// the session's turn, `turn`. Fails as the folders cannot be read or the session's own rules fail
-/// to compose.
+/// shows. The caller holds the session's permission turn. Fails if the folders or the
+/// session's rules cannot be read.
 pub(crate) async fn compose_live_claude_permissions(
     turn: &ClaudePermissionSendTurn,
     live: &LiveClaudeSession,
     writable_roots: &[FilesystemPath],
     level: Option<PermissionLevel>,
-    stdio_servers_kept_out: &[String],
     session_rules: &[ProviderAskRule],
     path_rules: PathRules,
 ) -> Result<(ClaudePermissionsDocument, Option<ClaudeControlGuard>), ClaudePermissionsError> {
@@ -328,7 +277,7 @@ pub(crate) async fn compose_live_claude_permissions(
     } else {
         None
     };
-    let mut permissions = compose_claude_permissions(
+    let permissions = compose_claude_permissions(
         &ClaudePermissionsRequest {
             credential_deny_paths: &legs.credential_deny_paths,
             memory_folders: &legs.file_memory_folders(grant.is_some()),
@@ -342,20 +291,6 @@ pub(crate) async fn compose_live_claude_permissions(
         level,
     )
     .map_err(ClaudePermissionsError::Compose)?;
-    for server in stdio_servers_kept_out {
-        // Its tools under the prefix Claude Code writes their names with, then its resources.
-        permissions.deny.extend(
-            CLAUDE_WRITTEN_NAME_FORMS
-                .iter()
-                .filter(|form| form.kind == WrittenNameKind::ToolServerTool)
-                .map(|form| form.write(Some(server), "*")),
-        );
-        permissions.deny.extend(
-            CLAUDE_MCP_RESOURCE_TOOLS
-                .iter()
-                .map(|tool| format!("{tool}(server:{server})")),
-        );
-    }
     live.added_folder_reports
         .report(live.session_id, &added_folders)
         .await;
@@ -383,7 +318,6 @@ pub(crate) async fn resend_claude_permissions(
         live,
         writable_roots,
         level,
-        &live.launch_held.stdio_servers_kept_out_in_place(),
         session_rules,
         path_rules,
     )

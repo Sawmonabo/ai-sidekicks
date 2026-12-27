@@ -293,7 +293,6 @@ impl WorkflowTools {
                         working_folder: target.working_folder.to_owned(),
                         guest_command: guest.as_ref().and_then(|home| home.command.clone()),
                         deny_paths: guest.map_or(policy.deny_paths, |home| home.deny_paths.clone()),
-                        session: None,
                         profiles: Vec::new(),
                     },
                 },

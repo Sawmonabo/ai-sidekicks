@@ -461,9 +461,10 @@ pub async fn serve_sandboxed_stdio(
     spawner: &Spawner,
     records: &Arc<dyn DaemonChildRecords>,
 ) -> io::Result<()> {
-    let Some(mut child) = StdioSandbox::guest(&mut stream, driver, spawner, records).await? else {
-        return Ok(());
-    };
+    let sandbox = stream.read_reply::<StdioSandbox>().await?;
+    let mut child = sandbox
+        .launch(driver, spawner, records, ChildRegistration::new)
+        .await?;
     stream
         .reply(&(child.process_id, child.registration.key()))
         .await?;

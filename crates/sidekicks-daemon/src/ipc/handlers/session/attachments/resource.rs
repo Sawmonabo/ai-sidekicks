@@ -3,8 +3,6 @@
 //! own read over the reach where the driver hands one. A resource's address names it on its server
 //! and is never read as a path.
 
-use std::sync::Arc;
-
 use sha2::{Digest as _, Sha256};
 use sidekicks_artifact::staging::StagingSource;
 use sidekicks_artifact::validation::normalize_file_name;
@@ -65,7 +63,7 @@ pub(crate) fn listed_name(name: &ComposedText, server: &McpServerName) -> Compos
 /// not asked for a server that is not working.
 pub(crate) async fn read_resource(
     servers: &McpServerMethods,
-    driver: &Arc<dyn ProviderDriver>,
+    driver: &dyn ProviderDriver,
     provider_name: &str,
     session_id: SessionId,
     server_name: &McpServerName,
@@ -88,14 +86,7 @@ pub(crate) async fn read_resource(
         McpResourceReadSource::Read(contents) => contents,
         McpResourceReadSource::Reach(target) => servers
             .client
-            .read_server_resource(
-                session_id,
-                Arc::clone(driver),
-                *target,
-                uri.as_str(),
-                &servers.spawner,
-                cancel,
-            )
+            .read_server_resource(session_id, *target, uri.as_str(), &servers.spawner, cancel)
             .await
             .map_err(|error| copy_failed(client_failure_cause(&error)))?,
         McpResourceReadSource::SignedInByProvider => {

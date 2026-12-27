@@ -193,27 +193,11 @@ impl ServerPipes {
             .await?
     }
 
-    async fn send_server(
-        &mut self,
-        server: McpStdioServer,
-        opening: Option<&McpServerOpening>,
-    ) -> io::Result<()> {
+    async fn send_server(&mut self, server: McpStdioServer) -> io::Result<()> {
         self.read_ready().await?;
         let mut frame = serde_json::to_vec(&server)?;
         frame.push(b'\n');
-        // The helper starts the program only when it receives the entire line. A stalled
-        // write must not complete that line after the original registration is gone.
-        {
-            let write = self.input.write_all(&frame);
-            tokio::pin!(write);
-            std::future::poll_fn(|context| {
-                if let Some(opening) = opening {
-                    opening.check().map_err(io::Error::other)?;
-                }
-                write.as_mut().poll(context)
-            })
-            .await?;
-        }
+        self.input.write_all(&frame).await?;
         self.input.flush().await?;
         self.read_ready().await
     }
@@ -337,10 +321,7 @@ impl McpServerConnection {
             let mut pipes = start
                 .launch(sandbox.start(spawner, &scope, scrubber, sandbox_profiles))
                 .await?;
-            if let Err(error) = start
-                .launch(pipes.send_server(server, opening.as_ref()))
-                .await
-            {
+            if let Err(error) = start.launch(pipes.send_server(server)).await {
                 drop((pipes.input, pipes.output));
                 start.hold(pipes.process);
                 return Err(start.end_failed_start(error).await);

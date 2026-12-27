@@ -30,13 +30,12 @@ use crate::session::permissions::{
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::{
     ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSandboxSend,
-    ClaudeSettingsReply, ClaudeStdioKeepOutSend, LOCAL_SETTINGS_SOURCE, PROJECT_SETTINGS_SOURCE,
+    ClaudeSettingsReply, LOCAL_SETTINGS_SOURCE, PROJECT_SETTINGS_SOURCE,
 };
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
-use crate::session::transport::mcp_status::ClaudeMcpStatusReply;
 use crate::session::transport::readings::ClaudeModelCatalogReading;
 use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
-use crate::spawn::settings::launch_held::{ClaudeHeldPrograms, ClaudeRulesChange};
+use crate::spawn::settings::launch_held::ClaudeRulesChange;
 
 /// The level and mode a new session starts at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,11 +260,7 @@ impl LiveClaudeSession {
 
 /// Moves a live session to the posture `params` names, at its level and writable roots: its
 /// permission mode, unless the session plans, then its whole permission rules with `session_rules`
-/// in force and its command sandbox. A protected entry holds its stricter sandbox until
-/// idle replacement. A move onto
-/// Sandboxed in a process launched below it keeps out every stdio server Claude Code reports, in
-/// place, and a move off it lets them in again; what the process holds that the session no longer
-/// gives, or keeps out in place, is recorded as an owed relaunch. A move that fails after its mode
+/// in force and its command sandbox. A move that fails after its mode
 /// went out sends the mode back, and one that cannot, or whose rules went out unanswered, owes the
 /// relaunch at the session's level before the next turn. Refused before anything is sent for a
 /// model without Reviewed. The caller checks sandbox support for a person's move. A reported
@@ -285,45 +280,27 @@ pub(crate) async fn move_claude_permission_level(
         .and_then(|check| check.report_mode(params.is_provider_reported))
         .unwrap_or_else(|| lock(&live.settings).session_mode);
     let launch_held = &live.launch_held;
-    let kept_out_before = launch_held.held_programs();
-    let stdio_servers_kept_out =
-        if level == PermissionLevel::Sandboxed && !launch_held.holds_sandbox() {
-            let held = kept_out_before.as_deref().cloned().unwrap_or_default();
-            Some(read_stdio_servers_to_keep_out(live, held).await?)
-        } else {
-            None
-        };
-    let names: Vec<_> = stdio_servers_kept_out
-        .iter()
-        .flat_map(|held| held.keys().cloned())
-        .collect();
     let (permissions, grant) = compose_live_claude_permissions(
         turn,
         live,
         posture.writable_roots(),
         Some(level),
-        &names,
         session_rules,
         path_rules,
     )
     .await?;
-    let protected = launch_held.protects_programs();
     let sandbox = if level == PermissionLevel::Sandboxed {
-        Some(ClaudeSandboxSend::On(
+        ClaudeSandboxSend::On(
             live.spawn_bound_legs
                 .live_sandbox(posture)
                 .await
                 .map_err(ClaudePermissionsError::Compose)?,
-        ))
-    } else if protected {
-        // This process still uses the protected prefix. Removing native isolation
-        // would also remove the evidence that identifies its Bash commands.
-        None
+        )
     } else if launch_held.holds_sandbox() {
-        Some(ClaudeSandboxSend::Off)
+        ClaudeSandboxSend::Off
     } else {
         // A sandbox the person's own settings turn on is left to Claude Code.
-        Some(ClaudeSandboxSend::Removed)
+        ClaudeSandboxSend::Removed
     };
     if level == PermissionLevel::Reviewed
         && !live
@@ -335,24 +312,6 @@ pub(crate) async fn move_claude_permission_level(
         ));
     }
     live.verify_permission(params.check.as_ref()).await?;
-    let scope_changed = lock(&live.settings).execution_posture.as_ref() != Some(posture);
-    let resources = scope_changed.then(|| live.invalidate_resource_programs());
-    let retains_launch = protected
-        && (level != PermissionLevel::Sandboxed
-            || live.spawn_bound_legs.execution_posture.as_ref() == Some(posture));
-    if scope_changed
-        && !retains_launch
-        && let Some(programs) = live.suspend_programs()
-    {
-        // Applying flags does not disconnect existing stdio servers. A new
-        // scope requires retirement of this launch even if a later send fails.
-        launch_held.require_relaunch_before_next_turn();
-        programs
-            .retire()
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        live.verify_permission(params.check.as_ref()).await?;
-    }
     let mut mode_before = None;
     // A planning session stays in plan mode; the level's own mode returns when it builds again.
     let reported_auto = live.permission_mode.newest_report() == Some(ClaudePermissionMode::Auto);
@@ -399,14 +358,7 @@ pub(crate) async fn move_claude_permission_level(
             ClaudeControlRequest::ApplyFlagSettings {
                 settings: ClaudeFlagSettings {
                     permissions: Some(permissions.clone()),
-                    sandbox,
-                    allowed_mcp_servers: if stdio_servers_kept_out.is_some() {
-                        Some(ClaudeStdioKeepOutSend::KeptOut)
-                    } else if kept_out_before.is_some() {
-                        Some(ClaudeStdioKeepOutSend::Lifted)
-                    } else {
-                        None
-                    },
+                    sandbox: Some(sandbox),
                     ..ClaudeFlagSettings::default()
                 },
             },
@@ -417,9 +369,6 @@ pub(crate) async fn move_claude_permission_level(
     if let Err(error) = rules_sent {
         settle_partial_move(live, mode_before, may_have_applied(&error)).await;
         return Err(level_request_failure(error));
-    }
-    if stdio_servers_kept_out.as_ref() != kept_out_before.as_deref() {
-        live.keep_out_programs(stdio_servers_kept_out);
     }
     launch_held.record_owed(&permissions, Some(level), &ClaudeRulesChange::LevelMoved);
     if params.is_provider_reported {
@@ -434,32 +383,12 @@ pub(crate) async fn move_claude_permission_level(
     let mut settings = lock(&live.settings);
     settings.execution_posture = Some(posture.clone());
     settings.session_mode = session_mode;
-    drop(settings);
-    if let Some(change) = resources {
-        change.resume();
-    }
     Ok(())
 }
 
 // Whether a failed send may still have reached the process: one that went out unanswered.
 fn may_have_applied(error: &ClaudeSessionError) -> bool {
     matches!(error, ClaudeSessionError::Unanswered { .. })
-}
-
-// The stdio servers a move onto Sandboxed keeps out in place: `kept_out` and each server Claude
-// Code's `mcp_status` now reports reaching over stdio, whose processes run on until the
-// relaunch the move then owes. Fails as the read does.
-async fn read_stdio_servers_to_keep_out(
-    live: &LiveClaudeSession,
-    mut kept_out: ClaudeHeldPrograms,
-) -> Result<ClaudeHeldPrograms, ClaudePermissionsError> {
-    let answer = live
-        .channel
-        .send_control_request(ClaudeControlRequest::McpStatus {})
-        .await?;
-    let reply = ClaudeMcpStatusReply::read(answer.response.as_deref());
-    live.record_program_bindings(&reply, &mut kept_out);
-    Ok(kept_out)
 }
 
 impl From<ClaudeLevelMoveError> for DriverError {

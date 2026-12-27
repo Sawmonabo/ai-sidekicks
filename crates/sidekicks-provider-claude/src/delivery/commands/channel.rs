@@ -7,24 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::inspector::SessionProviderEventHook;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_platforms::{PinnedProcess, Spawner};
 use sidekicks_provider::command::askpass::command_prompt_environment;
 use sidekicks_provider::command::channel::endpoint::{CommandEndpoint, CommandWatch};
 use sidekicks_provider::command::channel::follower::CommandChannelFollower;
-use sidekicks_provider::command::channel::prefix::{
-    Decision, GuestLaunch, HookRead, Origin, PrefixPolicy, ProgramChange, ProgramKey, Programs,
-};
 use sidekicks_provider::command::channel::records::{LineCapture, follow_channel_records};
 use sidekicks_provider::command::channel::{CommandChannel, command_channel_root};
 use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::command::waiting_checks::InputWaitReader;
 use sidekicks_provider::command::wrapper::COMMAND_PROVIDER_VARIABLE;
-use sidekicks_provider::driver::command_sandbox::StepCommands;
-use sidekicks_provider::driver::mcp_server::status::sandbox_start_failure;
-use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -35,9 +28,6 @@ use crate::DESCRIPTOR;
 use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
 use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::run::routes::ClaudeBoundRun;
-use crate::session::transport::channel::ClaudeProcessChannel;
-use crate::session::transport::control::{ClaudeFlagSettings, ClaudeSandboxSend};
-use crate::session::transport::mcp_status::{ClaudeMcpServerStatus, ClaudeMcpStatusReply};
 
 type Distribution<'a> = Option<(&'a Spawner, &'a GuestHome)>;
 
@@ -63,7 +53,6 @@ pub(crate) struct ClaudeCommandChannels {
     /// The running commands every channel's records reach, which find a command's wrapper.
     pub(crate) command_output: Arc<PortRegistration<Arc<RunningCommandSets>>>,
     line_capture: LineCapture,
-    sandbox: Option<Arc<dyn StepCommands>>,
     sessions: Mutex<HashMap<SessionId, Arc<ClaudeCommandChannel>>>,
     // Each session's channels apart from its own, while their callers hold them.
     apart: Mutex<HashMap<SessionId, Vec<Weak<ClaudeCommandChannel>>>>,
@@ -96,7 +85,6 @@ impl ClaudeCommandChannels {
             caller_processes: Arc::clone(&self.caller_processes),
             input_waits: Arc::clone(&self.input_waits),
             command_output: Arc::clone(&self.command_output),
-            sandbox: self.sandbox.clone(),
             line_capture,
             sessions: Mutex::default(),
             apart: Mutex::default(),
@@ -111,7 +99,6 @@ impl ClaudeCommandChannels {
         caller_processes: Arc<dyn CallerProcessReader>,
         input_waits: Arc<dyn InputWaitReader>,
         command_output: Arc<PortRegistration<Arc<RunningCommandSets>>>,
-        sandbox: Option<Arc<dyn StepCommands>>,
         line_capture: LineCapture,
     ) -> Self {
         Self {
@@ -120,7 +107,6 @@ impl ClaudeCommandChannels {
             caller_processes,
             input_waits,
             command_output,
-            sandbox,
             line_capture,
             sessions: Mutex::default(),
             apart: Mutex::default(),
@@ -233,14 +219,7 @@ impl ClaudeCommandChannels {
         };
         let name = mint_uuid_v7();
         let (channel, watch) = if let Some((spawner, guest)) = distribution {
-            CommandEndpoint::open_guest(
-                spawner,
-                &guest.place,
-                session_id,
-                name,
-                GuestLaunch::Prefix(DESCRIPTOR.provider_id()),
-            )
-            .await?
+            CommandEndpoint::open_guest(spawner, &guest.place, session_id, name, None).await?
         } else {
             let folder = self
                 .root
@@ -252,13 +231,7 @@ impl ClaudeCommandChannels {
             // The open makes its folders, a blocking call.
             let channel = Arc::new(
                 tokio::task::spawn_blocking(move || {
-                    CommandChannel::open_prefix(
-                        folder,
-                        caller_processes,
-                        &wrapper,
-                        &askpass,
-                        &DESCRIPTOR.provider_id(),
-                    )
+                    CommandChannel::open(folder, caller_processes, &wrapper, &askpass)
                 })
                 .await
                 .map_err(io::Error::other)??,
@@ -326,7 +299,6 @@ impl ClaudeCommandChannels {
         Ok(Arc::new(ClaudeCommandChannel {
             session_id,
             channel: channel.clone(),
-            sandbox: self.sandbox.clone(),
             environment,
             apart_run,
             sets,
@@ -356,7 +328,6 @@ impl ClaudeCommandChannels {
 pub(crate) struct ClaudeCommandChannel {
     session_id: SessionId,
     channel: CommandEndpoint,
-    sandbox: Option<Arc<dyn StepCommands>>,
     environment: Vec<(&'static str, String)>,
     apart_run: Option<ClaudeApartRunCommands>,
     sets: Arc<RunningCommandSets>,
@@ -395,132 +366,6 @@ impl ClaudeCommandChannel {
     /// The folder of the daemon's requests to its parties, which the sandbox keeps read-only.
     pub(crate) fn requests_folder(&self) -> PathBuf {
         self.channel.requests_folder()
-    }
-
-    /// Select the actual installed entry and its policy together. Without
-    /// either one, leave this launch's address-only restriction in place.
-    pub(crate) fn prefix_policy(
-        &self,
-        session: &str,
-        permissions: &ClaudeFlagSettings,
-    ) -> Option<(
-        &str,
-        impl FnOnce(ProviderProcessIdentity) -> Arc<dyn PrefixPolicy> + use<>,
-    )> {
-        let Some(ClaudeSandboxSend::On(_)) = &permissions.sandbox else {
-            return None;
-        };
-        let program = self.channel.protected_program()?.to_str()?;
-        let driver = self.sandbox.clone()?;
-        let session = session.to_owned();
-        Some((program, move |process| {
-            Arc::new(LaunchPolicy {
-                session,
-                process,
-                driver,
-                programs: Programs::default(),
-                hooks: Mutex::default(),
-            }) as Arc<dyn PrefixPolicy>
-        }))
-    }
-
-    /// Bind only prefix decisions during a fork. Until adoption, ordinary command
-    /// traffic continues to belong to the predecessor.
-    pub(crate) async fn prepare_prefix(
-        &self,
-        process: &dyn ClaudeProcessChannel,
-        policy: Arc<dyn PrefixPolicy>,
-    ) -> io::Result<()> {
-        if let Some(pin) = process.pinned_process() {
-            self.channel.prepare_prefix(pin, policy);
-        } else if let Some(key) = process.guest_key() {
-            self.channel.prepare_guest_prefix(key, policy).await?;
-        } else {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
-        self.start_following();
-        Ok(())
-    }
-
-    /// Withdraw only this process's outstanding server grants before a settings change.
-    pub(crate) fn suspend_programs(
-        &self,
-        process: &dyn ClaudeProcessChannel,
-    ) -> Option<ProgramChange> {
-        self.channel
-            .suspend_programs(process.pinned_process(), process.guest_key())
-    }
-
-    /// Close the startup hook exception on the same process and owning machine.
-    pub(crate) async fn end_prefix_startup(
-        &self,
-        process: &dyn ClaudeProcessChannel,
-        programs: &Programs,
-    ) -> io::Result<()> {
-        programs
-            .end_startup(&self.channel, process.guest_key())
-            .await
-    }
-
-    /// Match a hook catalog read to the originating launch and settings revision.
-    pub(crate) fn hook_read(&self, process: &dyn ClaudeProcessChannel) -> Option<HookRead> {
-        self.channel
-            .hook_read(process.pinned_process(), process.guest_key())
-    }
-
-    /// A refused prefix and an ordinary crash both reach Claude Code as a
-    /// closed connection. Explain only an unambiguous refusal from this process.
-    pub(crate) fn explain_program_failures(
-        &self,
-        process: &dyn ClaudeProcessChannel,
-        reply: &mut ClaudeMcpStatusReply,
-    ) {
-        let Some(rows) = &mut reply.servers else {
-            return;
-        };
-        let failures = self
-            .channel
-            .program_failures(process.pinned_process(), process.guest_key());
-        if failures.is_empty() {
-            return;
-        }
-        let mut unique = HashMap::new();
-        for (index, row) in rows.0.iter().enumerate().filter(|(_, row)| row.is_stdio()) {
-            let Some((command, arguments)) = row
-                .config
-                .as_ref()
-                .filter(|config| config.complete_args)
-                .and_then(|config| config.command.as_deref().zip(config.args.as_ref()))
-            else {
-                // An unnamed launch could be another copy of any of these programs.
-                return;
-            };
-            let key = ProgramKey::for_argv(
-                std::iter::once(command).chain(arguments.iter().map(String::as_str)),
-            );
-            if let Some(&cause) = failures.get(&key) {
-                unique
-                    .entry(key)
-                    .and_modify(|found| *found = None)
-                    .or_insert(Some((index, cause)));
-            }
-        }
-        for (index, cause) in unique.into_values().flatten() {
-            let row = &mut rows.0[index];
-            if row.status != Some(ClaudeMcpServerStatus::Failed)
-                || row.error.as_deref() != Some("Connection closed")
-            {
-                continue;
-            }
-            row.error = Some(sandbox_start_failure(match cause {
-                io::ErrorKind::PermissionDenied => "Sandbox access wasn’t available",
-                io::ErrorKind::TimedOut => "Sandbox setup timed out",
-                io::ErrorKind::NotFound => "A required program or folder was missing",
-                io::ErrorKind::NotConnected => "The sandbox connection was unavailable",
-                io::ErrorKind::Unsupported => "Sandboxed launch isn’t available here",
-                _ => "Sandbox setup failed",
-            }));
-        }
     }
 
     /// Binds the channel to the pinned provider process and follows its records into
@@ -607,61 +452,4 @@ fn environment_text(value: OsString) -> io::Result<String> {
             format!("the path {} is no text", value.to_string_lossy()),
         )
     })
-}
-
-struct LaunchPolicy {
-    session: String,
-    process: ProviderProcessIdentity,
-    driver: Arc<dyn StepCommands>,
-    programs: Programs,
-    hooks: Mutex<Vec<(String, [u8; 32])>>,
-}
-
-impl PrefixPolicy for LaunchPolicy {
-    fn process(&self) -> ProviderProcessIdentity {
-        self.process
-    }
-
-    fn decide(&self, origin: Origin) -> Decision {
-        match origin {
-            Origin::Isolated => return Decision::Native,
-            Origin::ProviderInput(input) => {
-                if input.session == self.session {
-                    if self.programs.starting()
-                        && matches!(input.event.as_str(), "SessionStart" | "Setup")
-                    {
-                        return Decision::StartupHook;
-                    }
-                    if lock(&self.hooks)
-                        .iter()
-                        .any(|(event, line)| event == &input.event && line == &input.line)
-                    {
-                        return Decision::Hook;
-                    }
-                }
-            }
-            Origin::Other => {}
-        }
-        Decision::Protect {
-            provider: DESCRIPTOR.provider_id(),
-            driver: Arc::clone(&self.driver),
-        }
-    }
-
-    fn programs(&self) -> &Programs {
-        &self.programs
-    }
-
-    fn note_hooks(&self, hooks: &[SessionProviderEventHook]) {
-        *lock(&self.hooks) = hooks
-            .iter()
-            .filter(|row| !row.disabled && row.hook_type.as_str() == "command")
-            .map(|row| {
-                (
-                    row.event.as_str().to_owned(),
-                    *blake3::hash(row.command_text.as_str().as_bytes()).as_bytes(),
-                )
-            })
-            .collect();
-    }
 }

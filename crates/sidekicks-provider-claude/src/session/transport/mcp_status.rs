@@ -3,8 +3,9 @@
 //! down to its transport, its stripped address and its program, and the error text's credentials
 //! scrubbed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer};
@@ -19,7 +20,7 @@ use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpToolAnnot
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 
-use crate::mcp::config::{HTTP_TYPE, SSE_TYPE, STDIO_TYPE, WS_TYPE, normalize_transport_type};
+use crate::mcp::config::{HTTP_TYPE, STDIO_TYPE};
 
 /// An `mcp_status` answer: one row per MCP server the process holds, under `mcpServers`. Each
 /// member is read leniently. A row's private transport stays in memory for this process alone.
@@ -105,9 +106,30 @@ pub(crate) struct ClaudeMcpServerStatusConfig {
     pub(crate) command: Option<String>,
     /// A program's arguments.
     pub(crate) args: Option<Vec<String>>,
-    /// Whether the reported argument list can identify a specific program start.
-    pub(crate) complete_args: bool,
 }
+
+/// The exact command of a connected server. Arguments can contain credentials.
+pub(crate) struct ClaudeMcpProgram {
+    command: String,
+    arguments: Vec<String>,
+}
+
+impl ClaudeMcpProgram {
+    /// Compare after expansion, preserving argument boundaries and order.
+    pub(crate) fn matches(&self, command: &str, arguments: &[String]) -> bool {
+        self.command == command && self.arguments == arguments
+    }
+}
+
+impl fmt::Debug for ClaudeMcpProgram {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClaudeMcpProgram")
+            .finish_non_exhaustive()
+    }
+}
+
+type ProgramArguments = LenientList<LenientElement<String>>;
 
 // The members of a row's `config` the read takes.
 #[derive(Deserialize)]
@@ -125,7 +147,7 @@ struct ClaudeMcpServerStatusConfigMembers {
     #[serde(default, deserialize_with = "read_lenient")]
     command: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
-    args: Option<LenientList<LenientElement<String>>>,
+    args: Option<LenientElement<ProgramArguments>>,
 }
 
 /// An MCP server's status as an `mcp_status` row sends it.
@@ -155,62 +177,47 @@ impl ClaudeMcpStatusReply {
             .unwrap_or_default()
     }
 
-    /// Only a unique native row can establish the transport of a named call.
-    /// A missing list provides no replacement for this process's last reading.
-    pub(crate) fn address_sources(&self) -> Option<BTreeMap<String, Option<String>>> {
-        let mut sources = BTreeMap::new();
-        let mut seen = BTreeSet::new();
-        for row in &self.servers.as_ref()?.0 {
+    /// Only one connected native row can authorize a copy. Keep a queued read's identity
+    /// through unchanged status refreshes, never through replacement or disconnection.
+    pub(crate) fn update_programs(&self, programs: &mut HashMap<String, Arc<ClaudeMcpProgram>>) {
+        let mut previous = std::mem::take(programs);
+        let mut seen = HashSet::new();
+        for row in self.servers.iter().flat_map(|servers| &servers.0) {
             let Some(name) = row.name.as_deref() else {
                 continue;
             };
-            if row.is_sdk() {
+            if !seen.insert(name) {
+                programs.remove(name);
                 continue;
             }
-            if !seen.insert(name) {
-                sources.remove(name);
-            } else if row.has_address_transport() {
-                sources.insert(name.to_owned(), row.origin().map(str::to_owned));
+            let Some(config) = &row.config else { continue };
+            if row.status != Some(ClaudeMcpServerStatus::Connected)
+                || row.transport.as_deref() != Some(STDIO_TYPE)
+                || config
+                    .transport
+                    .as_deref()
+                    .is_some_and(|kind| kind != STDIO_TYPE)
+            {
+                continue;
             }
+            let (Some(command), Some(arguments)) = (&config.command, &config.args) else {
+                continue;
+            };
+            let program = previous
+                .remove(name)
+                .filter(|previous| previous.matches(command, arguments))
+                .unwrap_or_else(|| {
+                    Arc::new(ClaudeMcpProgram {
+                        command: command.clone(),
+                        arguments: arguments.clone(),
+                    })
+                });
+            programs.insert(name.to_owned(), program);
         }
-        Some(sources)
-    }
-
-    /// The names of the servers Claude Code reports reaching over stdio, by the row's own
-    /// `transport`.
-    pub(crate) fn stdio_server_names(&self) -> impl Iterator<Item = &str> {
-        self.servers
-            .iter()
-            .flat_map(|servers| &servers.0)
-            .filter(|row| row.is_stdio())
-            .filter_map(|row| row.name.as_deref())
     }
 }
 
 impl ClaudeMcpServerStatusRow {
-    // Claude Code can identify an address by config.type alone. A source
-    // (including a managed one) says nothing about the transport.
-    fn has_address_transport(&self) -> bool {
-        let config = self.config.as_ref();
-        if config.is_some_and(|entry| entry.command.is_some()) {
-            return false;
-        }
-        let outer = normalize_transport_type(self.transport.as_deref());
-        let inner = normalize_transport_type(config.and_then(|entry| entry.transport.as_deref()));
-        if outer.zip(inner).is_some_and(|(a, b)| a != b) {
-            return false;
-        }
-        matches!(
-            outer.or(inner),
-            Some(HTTP_TYPE | SSE_TYPE | WS_TYPE | "claudeai-proxy")
-        )
-    }
-
-    /// Only the provider's transport field identifies a native program.
-    pub(crate) fn is_stdio(&self) -> bool {
-        self.transport.as_deref() == Some(STDIO_TYPE)
-    }
-
     /// An in-process server has no independent declaration for a session to front.
     pub(crate) fn is_sdk(&self) -> bool {
         self.origin() == Some("sdk")
@@ -298,15 +305,14 @@ impl Lenient for ClaudeMcpServerStatusConfig {
                 headers: members.headers,
                 has_headers_helper: members.headers_helper.is_some(),
                 command: members.command,
-                // Preserve lenient inventory reads. A dropped argument must
-                // never identify the start behind a connection error.
-                complete_args: members
-                    .args
-                    .as_ref()
-                    .is_some_and(|args| args.0.iter().all(|arg| arg.0.is_some())),
-                args: members
-                    .args
-                    .map(|args| args.0.into_iter().filter_map(|arg| arg.0).collect()),
+                // Missing means no arguments. Never silently omit a malformed element
+                // when comparing the provider's command with a private resource copy.
+                args: match members.args {
+                    None => Some(Vec::new()),
+                    Some(list) => list
+                        .0
+                        .and_then(|args| args.0.into_iter().map(|arg| arg.0).collect()),
+                },
             }),
         )
     }

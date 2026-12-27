@@ -232,12 +232,8 @@ fn wrap(
         }
         SandboxInput::Stdio {
             deny_paths,
-            session,
             profiles,
         } => {
-            if session.is_some() {
-                return Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into());
-            }
             request.environment = sandbox_environment(environment);
             // Each layer has a fresh name so the repository cannot extend any of them.
             let mut parent = CODEX_WORKSPACE_PROFILE.to_owned();

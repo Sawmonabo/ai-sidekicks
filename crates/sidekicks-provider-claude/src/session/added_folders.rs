@@ -74,7 +74,7 @@ pub(crate) struct ClaudeAddedFolder {
     /// The folder as written, with its list's reach.
     pub(crate) folder: SessionAddedFolder,
     /// The place it names, absent where the daemon cannot place it.
-    pub(crate) place: Option<PathBuf>,
+    place: Option<PathBuf>,
     // The settings source that lists it.
     source: &'static str,
 }
@@ -115,7 +115,7 @@ pub(crate) struct ClaudeSandboxSource<'a> {
 }
 
 /// Reads only the user's and administrator's settings from the live reply.
-pub(crate) fn claude_sandbox_sources(
+fn claude_sandbox_sources(
     reply: &ClaudeSettingsReply,
 ) -> Result<Vec<ClaudeSandboxSource<'_>>, ClaudeAddedFoldersError> {
     let unreadable = |what| ClaudeAddedFoldersError::Unreadable { what };
@@ -156,15 +156,7 @@ pub(crate) fn read_claude_added_folders(
     reply: &ClaudeSettingsReply,
     places: &ClaudeAddedFolderPlaces<'_>,
 ) -> Result<Vec<ClaudeAddedFolder>, ClaudeAddedFoldersError> {
-    placed_claude_folders(claude_sandbox_sources(reply)?, places)
-}
-
-/// Applies the same placement rules when a command needs both the folders and
-/// the remaining sandbox settings from a single provider reading.
-pub(crate) fn placed_claude_folders(
-    sources: Vec<ClaudeSandboxSource<'_>>,
-    places: &ClaudeAddedFolderPlaces<'_>,
-) -> Result<Vec<ClaudeAddedFolder>, ClaudeAddedFoldersError> {
+    let sources = claude_sandbox_sources(reply)?;
     let unreadable = |what| ClaudeAddedFoldersError::Unreadable { what };
     let mut folders: Vec<ClaudeAddedFolder> = Vec::new();
     for ClaudeSandboxSource { name, settings } in sources {
@@ -239,7 +231,7 @@ impl<'a> ClaudeAddedFolderPlaces<'a> {
     /// The place `entry` names in the list of `reach` in the settings of `source`, where the
     /// placement is plain, absent for other entries or when the home or config folder
     /// is unknown.
-    pub(crate) fn resolve(
+    fn resolve(
         &self,
         entry: &str,
         source: &str,

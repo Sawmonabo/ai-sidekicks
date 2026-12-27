@@ -1,17 +1,11 @@
-//! The `--settings` document every Claude Code process starts with: how long Claude Code keeps a
-//! conversation, its agent view held off, every message from another session let in, a session's
-//! advisor, output style and set `Auto memory` switch, in its `env` the variables the app sets on
-//! every process, a session process's command variables and the telemetry switches, the tool
-//! servers a session process keeps out, the protected entry for eligible local programs at
-//! Sandboxed, every hook of the person's off in a process no one watches, and
-//! on an account's home what keeps the process on that account over the person's settings copy
-//! there.
-//! Beside it, the flag settings a session process is sent right after `initialize`: the
-//! session's whole permission rules and the command sandbox at Sandboxed, which a launch value
-//! would stack under every later send; for a process pre-approved nothing, no allow rule and no
-//! sandbox, the person's own deny rules carried beside the session's. A process that continues an
-//! interrupted turn starts that turn before `initialize` answers, so its document also holds every
-//! deny rule. At Sandboxed the launch requires the sandbox, holding only permanent roots.
+//! Claude Code's launch settings include conversation retention, agent visibility, output style,
+//! memory, command variables, telemetry, server exclusions and hook availability. Account pins
+//! keep an account's home bound to the payer over a copy of the person's settings.
+//!
+//! After initialization the session sends its complete permission rules and command sandbox.
+//! An unattended process keeps the person's own deny rules beside the session's. Claude Code can
+//! resume an interrupted turn before initialization answers, so its launch settings also hold
+//! every deny rule. At Sandboxed the launch requires the sandbox with permanent roots only.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -37,7 +31,6 @@ use sidekicks_workspace::git::process::environment::{
 };
 
 use crate::DESCRIPTOR;
-use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
 use crate::delivery::commands::ClaudeCommandChannel;
 use crate::hooks::command_capture::CLAUDE_POWERSHELL_TOOL_NAME;
 use crate::session::added_folders::ClaudeAddedFolder;
@@ -46,7 +39,7 @@ use crate::session::rules::{
 };
 use crate::session::transport::control::{
     ClaudeFixedSwitch, ClaudeFlagSettings, ClaudePermissionsDocument, ClaudeSandboxFilesystem,
-    ClaudeSandboxSend, ClaudeSandboxSettings, ClaudeServersAtAnAddressOnly,
+    ClaudeSandboxSend, ClaudeSandboxSettings,
 };
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::settings::account_pins::ClaudeAccountPins;
@@ -83,11 +76,9 @@ pub(crate) struct CrossSessionInboundAccepted;
 
 /// The `--settings` document. `advisor_model` is `""` when the session's advisor is off, which
 /// outranks the person's own advisor, and absent where no advisor was picked, so Claude Code's own
-/// settings resolve it; `output_style` is absent where the session chose none. Only a process that
-/// continues an interrupted turn carries rules and a sandbox, its deny rules alone and the sandbox
-/// writable only where the session always lets it write; every other process gets them after
-/// `initialize` in the flag settings. A short process's document carries
-/// no advisor or style either.
+/// settings resolve it. The output style is absent when none was picked. A session at Sandboxed
+/// starts with the sandbox writable only where the session always lets it write. Only a process
+/// continuing an interrupted turn carries deny rules before initialization.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudeSpawnSettings {
@@ -134,13 +125,10 @@ pub(crate) struct ClaudeSpawnSettings {
     pub(crate) disabled_mcpjson_servers: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     denied_mcp_servers: Vec<ClaudeServerExclusion>,
-    /// Local programs stay out until the launch has a protected entry.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) allowed_mcp_servers: Option<ClaudeServersAtAnAddressOnly>,
     /// The deny rules a process that continues an interrupted turn holds from its launch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) permissions: Option<ClaudePermissionsDocument>,
-    /// The sandbox a continuing turn holds from launch, or the model catalog's availability check.
+    /// The sandbox a session holds from launch, or the model catalog's availability check.
     #[serde(skip_serializing_if = "Option::is_none")]
     sandbox: Option<ClaudeLaunchSandbox>,
     /// On an account's home, what keeps the process on that account over the person's settings
@@ -229,7 +217,6 @@ impl ClaudeSpawnSettings {
             otel_headers_helper: None,
             disabled_mcpjson_servers: Vec::new(),
             denied_mcp_servers: Vec::new(),
-            allowed_mcp_servers: None,
             permissions: None,
             sandbox: None,
             account_pins: None,
@@ -278,32 +265,16 @@ impl ClaudeSpawnSettings {
         }
     }
 
-    /// Discovery has finished under the address-only policy. Replace that
-    /// restriction only for the actual provider launch. The credential
-    /// switches, including a refusal to prompt, remain unchanged.
-    pub(crate) fn protect_programs(&mut self, held: &mut ClaudeLaunchHeldRules, program: &str) {
-        self.env.insert(
-            Cow::Borrowed(CLAUDE_SHELL_PREFIX_COMMAND.variable),
-            program.to_owned(),
-        );
-        self.allowed_mcp_servers = None;
-        held.keeps_out_stdio_servers = false;
-    }
-
     /// Puts into the document what a process of `legs` holds from its launch, `start_permissions`
     /// being the flags it gets after `initialize`. Sandboxed requires a sandbox from startup,
-    /// writable only in the git and command channel folders until the first send. The probe bars
-    /// local programs and confines the file tools to the working directories. A turn continuing
+    /// writable only in the git and command channel folders until the first send.
+    /// The file tools stay confined to the working directories. A turn continuing
     /// before `initialize` also needs the deny rules from startup, but no irrevocable allow.
     pub(crate) fn hold_from_launch(
         &mut self,
         legs: &ClaudeSpawnBoundLegs,
         start_permissions: &ClaudeFlagSettings,
     ) -> ClaudeLaunchHeldRules {
-        let posture = legs.execution_posture.as_ref();
-        let keeps_out_stdio_servers =
-            posture.map(ExecutionPosture::permission_level) == Some(PermissionLevel::Sandboxed);
-        self.allowed_mcp_servers = keeps_out_stdio_servers.then_some(ClaudeServersAtAnAddressOnly);
         let held_document = start_permissions.permissions.as_ref();
         // The start's send carries it, and no later send lifts it.
         let blocks_writes_outside = held_document.is_some_and(|permissions| {
@@ -329,7 +300,6 @@ impl ClaudeSpawnSettings {
         self.sandbox = sandbox.clone().map(ClaudeLaunchSandbox::Session);
         if !legs.continues_interrupted_turn {
             return ClaudeLaunchHeldRules {
-                keeps_out_stdio_servers,
                 blocks_writes_outside,
                 sandbox,
                 ..ClaudeLaunchHeldRules::default()
@@ -347,8 +317,6 @@ impl ClaudeSpawnSettings {
         ClaudeLaunchHeldRules {
             uses_launch_switches: false,
             withheld_users: Vec::new(),
-            sandbox_switch_offs: None,
-            keeps_out_stdio_servers,
             blocks_writes_outside,
             deny,
             sandbox,
@@ -428,7 +396,6 @@ impl fmt::Debug for ClaudeSpawnSettings {
             .field("otel_headers_helper", &self.otel_headers_helper)
             .field("disabled_mcpjson_servers", &self.disabled_mcpjson_servers)
             .field("excluded_server_count", &self.denied_mcp_servers.len())
-            .field("allowed_mcp_servers", &self.allowed_mcp_servers)
             .field("permissions", &self.permissions)
             .field("sandbox", &self.sandbox)
             .field("account_pins", &self.account_pins)
@@ -522,7 +489,6 @@ pub(crate) fn compose_claude_spawn_settings(legs: &ClaudeSpawnBoundLegs) -> Clau
         otel_headers_helper: None,
         disabled_mcpjson_servers: Vec::new(),
         denied_mcp_servers: Vec::new(),
-        allowed_mcp_servers: None,
         permissions: None,
         sandbox: None,
         account_pins: None,

@@ -13,7 +13,6 @@ use sidekicks_platforms::{
 };
 
 use super::guest::{Call, GuestChannel, Launch, Operation};
-use super::prefix::{GuestLaunch, GuestPolicy};
 use super::stop::{CommandParties, StoppedCommandParties};
 use super::{CommandChannel, DaemonRequest, PartyId, REQUESTS_FOLDER};
 use crate::wsl::Request;
@@ -66,9 +65,9 @@ impl CommandEndpoint {
         place: &sidekicks_contracts::place::WslPlace,
         session: sidekicks_contracts::session::id::SessionId,
         name: uuid::Uuid,
-        launch: GuestLaunch,
+        executor: Option<uuid::Uuid>,
     ) -> io::Result<(Self, CommandWatch)> {
-        let mut stream = if matches!(launch, GuestLaunch::Executor(_)) {
+        let mut stream = if executor.is_some() {
             wsl::observe(spawner, place, &Request::Commands)
                 .await?
                 .ok_or(io::ErrorKind::NotConnected)?
@@ -79,7 +78,7 @@ impl CommandEndpoint {
             .reply(&Call::Open {
                 session,
                 name,
-                launch,
+                executor,
             })
             .await?;
         let launch = stream.read_reply::<Launch>().await?;
@@ -87,7 +86,6 @@ impl CommandEndpoint {
             spawner: spawner.clone(),
             place: place.clone(),
             launch,
-            policy: GuestPolicy::default(),
         };
         Ok((
             Self(Owner::Distribution(Arc::new(channel))),

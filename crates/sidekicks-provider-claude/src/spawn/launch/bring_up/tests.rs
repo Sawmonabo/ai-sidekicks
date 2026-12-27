@@ -105,7 +105,6 @@ async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor
             spawner: spawner.clone(),
         }),
         command_output,
-        None,
         LineCapture {
             capture: Arc::new(PortRegistration::new("command capture")),
             noted_calls: None,
@@ -239,10 +238,8 @@ async fn a_fork_that_fails_before_adoption_leaves_the_channel_on_its_predecessor
 // a `.mcp.json` name of any source left out of the keep-outs, by the project's servers on the
 // command line, and by their file left readable to others or left after the process. A process
 // that continues an interrupted turn starts it before `initialize` answers: killed by its deny
-// rules or sandbox left off its launch settings, by an allow rule put on, or by either put on a
-// fresh process's, whose rules a later send could then never take back. Killed too by a sandbox
-// held writable past the git folder, and by every stdio server let in at Sandboxed or kept out
-// below it.
+// rules left off its launch settings or by an irrevocable allow rule put on. The command
+// sandbox must hold from launch with its permanent root and leave MCP transport policy alone.
 #[rstest]
 #[case::fresh(PermissionLevel::Sandboxed, false)]
 #[case::continuing_a_turn(PermissionLevel::Sandboxed, true)]
@@ -456,22 +453,20 @@ async fn a_session_process_starts_with_the_persons_servers_less_every_switched_o
             settings["disabledMcpjsonServers"],
             json!(["person-legacy-json-off"])
         );
-        let allowed = settings.get("allowedMcpServers");
-        if level == PermissionLevel::Sandboxed {
-            assert_eq!(allowed, Some(&json!([{"serverUrl": "*"}])));
-        } else {
-            assert_eq!(allowed, None);
-        }
+        assert_eq!(settings.get("allowedMcpServers"), None);
         if continues_interrupted_turn {
             assert_eq!(settings["permissions"]["allow"], json!([]));
             assert_ne!(settings["permissions"]["deny"], json!([]));
+        } else {
+            assert_eq!(settings.get("permissions"), None);
+        }
+        if level == PermissionLevel::Sandboxed {
             assert_eq!(settings["sandbox"]["enabled"], json!(true));
             assert_eq!(
                 settings["sandbox"]["filesystem"]["allowWrite"],
                 json!([git_folder.as_str()])
             );
         } else {
-            assert_eq!(settings.get("permissions"), None);
             assert_eq!(settings.get("sandbox"), None);
         }
         std::fs::write(record.path().join("release"), "").expect("the stand-in is released");

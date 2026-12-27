@@ -8,13 +8,12 @@
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceProgram, McpResourceReadSource, McpResourceSource, McpResourceTarget,
-    McpServerLaunch, McpServerReach, not_a_session_server,
+    McpResourceReadSource, McpResourceSource, McpResourceTarget, McpServerLaunch, McpServerReach,
+    not_a_session_server,
 };
 
 use crate::lifecycle::ClaudeDriver;
@@ -78,9 +77,8 @@ impl ClaudeDriver {
             }));
         }
         let grant = live.resource_program_grant(&server_name, &binding);
-        let sandboxed = matches!(grant, Some((PermissionLevel::Sandboxed, _)));
         let launch = McpServerLaunch {
-            sandboxed,
+            sandboxed: false,
             guest: live.spawn_bound_legs.guest.clone(),
             binding: binding.clone(),
             root_folder: None,
@@ -91,23 +89,14 @@ impl ClaudeDriver {
         let Some(reach) = self.read_reach(launch).await? else {
             return Ok(None);
         };
-        let program = if matches!(reach, McpServerReach::Stdio { .. }) {
+        let program = if let McpServerReach::Stdio {
+            program, arguments, ..
+        } = &reach
+        {
             let (_, current) = grant
-                .filter(|(_, current)| current())
+                .filter(|(connected, current)| connected.matches(program, arguments) && current())
                 .ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
-            let sandbox = if sandboxed {
-                let policy = self
-                    .resource_sandbox(&live)
-                    .await
-                    .map_err(|error| DriverError::Internal(error.into()))?;
-                if !current() {
-                    return Err(not_a_session_server(&server_name).into());
-                }
-                Some(policy)
-            } else {
-                None
-            };
-            Some(McpResourceProgram { current, sandbox })
+            Some(current)
         } else {
             None
         };

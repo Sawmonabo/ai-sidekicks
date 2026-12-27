@@ -370,7 +370,7 @@ async fn list_resources(
         },
         McpResourceSource::Reach(target) => methods
             .client
-            .list_server_resources(session_id, driver, *target, &methods.spawner)
+            .list_server_resources(session_id, *target, &methods.spawner)
             .await
             .map_err(|error| {
                 // Provider transport errors can contain credential-bearing addresses.

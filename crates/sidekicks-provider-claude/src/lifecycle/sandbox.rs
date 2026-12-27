@@ -17,7 +17,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::platform::Arch;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_platforms::{
     ChildTree, LoginEnvironment, PathRules, PerSystem, RUNNING_ARCH, Spawner, command_shell,
 };
@@ -26,16 +25,14 @@ use sidekicks_provider::driver::child_records::{
     DaemonChildRecords, SPAWN_NONCE_ENVIRONMENT_NAME, spawn_recorded_child,
 };
 use sidekicks_provider::driver::command_sandbox::stdio::{
-    SandboxPipes, StdioHelper, StdioSandbox, TerminalSandbox,
+    SandboxPipes, StdioSandbox, TerminalSandbox,
 };
 use sidekicks_provider::driver::command_sandbox::{
     BrokerOverlay, GuestStepServices, SandboxCommand, SandboxInput, SandboxRequest, StepCommands,
     TEMPORARY_FOLDER_VARIABLES, sandbox_environment,
 };
-use sidekicks_provider::driver::mcp_server::resources::McpProgramSandbox;
 use sidekicks_provider::port::bun_program::BunProgram;
 use sidekicks_provider::spawn_environment::append_sandbox_programs;
-use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::data_folder::tools_folder;
 use tempfile::TempDir;
@@ -48,15 +45,11 @@ use super::ClaudeDriver;
 use crate::command_shape::CLAUDE_SHELL_PREFIX_COMMAND;
 use crate::descriptor::DESCRIPTOR;
 use crate::session::added_folders::ClaudeSandboxSource;
-use crate::session::permissions::{ClaudePermissionSendTurn, hold_claude_permission_sends};
 use crate::session::settings_file::{
     ClaudeSettingsFiles, find_claude_setting, read_claude_managed_settings,
     read_claude_settings_file, refuse_unread_settings,
 };
-use crate::session::state::LiveClaudeSession;
-use crate::session::transport::control::{
-    ClaudeSettingsReply, POLICY_SETTINGS_SOURCE, USER_SETTINGS_SOURCE,
-};
+use crate::session::transport::control::{POLICY_SETTINGS_SOURCE, USER_SETTINGS_SOURCE};
 
 mod filesystem;
 
@@ -197,54 +190,6 @@ fn selected_shell(environment: &[(String, String)]) -> io::Result<PathBuf> {
     }
 }
 
-impl ClaudeDriver {
-    /// Resolve the private copy under one permission turn, with the same
-    /// settings and service rules as a provider-launched server.
-    pub(crate) async fn resource_sandbox(
-        &self,
-        live: &LiveClaudeSession,
-    ) -> io::Result<McpProgramSandbox> {
-        let turn = hold_claude_permission_sends(live.session_id).await;
-        let (sandbox, reply) = live
-            .current_program_settings(&turn, StdioHelper::Server)
-            .await?;
-        Ok(McpProgramSandbox {
-            command: sandbox.resolve(reply)?,
-            records: Arc::clone(&self.sandbox.records),
-        })
-    }
-}
-
-impl LiveClaudeSession {
-    /// Share the permission turn's settings read across a policy change and
-    /// any other consumers of this process's current sandbox.
-    pub(crate) async fn current_program_settings<'a>(
-        &self,
-        turn: &'a ClaudePermissionSendTurn,
-        helper: StdioHelper,
-    ) -> io::Result<(filesystem::ClaudeServerSandbox, &'a ClaudeSettingsReply)> {
-        let legs = &self.spawn_bound_legs;
-        // During a level relaxation the original sandbox stays in force for the
-        // provider's protected prefix. A separate resource launch uses its own level.
-        let posture = lock(&self.settings)
-            .execution_posture
-            .clone()
-            .filter(|posture| posture.permission_level() == PermissionLevel::Sandboxed)
-            .or_else(|| {
-                (helper == StdioHelper::Prefix && self.launch_held.protects_programs())
-                    .then(|| legs.execution_posture.clone())
-                    .flatten()
-            })
-            .ok_or(io::ErrorKind::PermissionDenied)?;
-        let flags = legs
-            .live_sandbox(&posture)
-            .await
-            .map_err(io::Error::other)?;
-        let settings = turn.settings(self).await.map_err(io::Error::other)?;
-        Ok((legs.server_sandbox(helper, &flags.filesystem), settings))
-    }
-}
-
 impl TerminalSandbox for ClaudeDriver {
     fn sandbox_terminal(
         &self,
@@ -347,19 +292,11 @@ impl Sandboxes {
         }
         let folders = spawner.sandbox_program_folders(DESCRIPTOR.command_sandbox_programs);
         append_sandbox_programs(&mut request.environment, &folders, PathRules::NATIVE);
-        let (filesystem, network) = Filesystem::prepare(&mut request, self.tools.clone()).await?;
+        let filesystem = Filesystem::prepare(&request, self.tools.clone()).await?;
+        let files =
+            crate::mcp::config::ClaudePersonConfigFiles::resolve(&environment, &self.home).await;
         let policy = SandboxPolicy {
-            network: match network {
-                Some(network) => network,
-                None => {
-                    let files = crate::mcp::config::ClaudePersonConfigFiles::resolve(
-                        &environment,
-                        &self.home,
-                    )
-                    .await;
-                    Network::read(&files.user_settings).await?
-                }
-            },
+            network: Network::read(&files.user_settings).await?,
             filesystem: USES_BROKER.then(|| filesystem.clone()),
         };
         let mut runtimes = self.runtimes.lock().await;

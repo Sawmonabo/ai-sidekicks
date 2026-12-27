@@ -143,15 +143,6 @@ impl RecordedNotes {
 }
 
 impl NotedWrapperCalls for RecordedNotes {
-    fn take_native_wrapper(
-        &self,
-        _: SessionId,
-        _: super::ProviderProcessIdentity,
-        _: &[u8; 32],
-    ) -> Option<super::NotedWrapperCall> {
-        None
-    }
-
     fn pair_started_wrapper(
         &self,
         _session_id: SessionId,
@@ -397,7 +388,7 @@ async fn a_nested_wrapper_is_answered_go_and_let_go_at_its_end() {
 // Fails when an askpass's answer is removed before the askpass reads it, so its git or ssh waits
 // for good, or when an askpass that dies unanswered leaves its prompt on the row and its place on
 // the channel. Mutations: forget the askpass in its answer's closure, right after the answer is
-// written; drop the `helper_ended` call at an askpass's process end.
+// written; drop the `askpass_ended` call at an askpass's process end.
 #[tokio::test]
 async fn an_askpass_s_answer_waits_for_it_and_its_end_closes_its_prompt() {
     let folder = tempfile::tempdir().expect("a folder");
@@ -528,7 +519,7 @@ async fn a_wrapper_s_exit_written_just_before_its_end_settles_its_row() {
         waits: Arc::new(NoTerminals),
         line_capture: unnoted(unregistered_capture()),
         wrappers: HashMap::new(),
-        helpers: HashMap::new(),
+        askpasses: HashMap::new(),
         process_ended,
         followings: 0,
     };

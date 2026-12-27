@@ -24,7 +24,6 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::prefix::{GuestLaunch, GuestPolicy};
 use super::{
     CommandChannel, DaemonRequest, PartyId, PartyRecord, ReceivedRecord, command_channel_root,
     public_key_hex,
@@ -75,7 +74,7 @@ pub(super) enum Call {
     Open {
         session: SessionId,
         name: Uuid,
-        launch: GuestLaunch,
+        executor: Option<Uuid>,
     },
     Control {
         channel: Uuid,
@@ -86,9 +85,6 @@ pub(super) enum Call {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Operation {
     Bind(Uuid),
-    Prepare(Uuid),
-    Retire(Uuid),
-    Advance(Uuid, u64),
     Send(PartyId, DaemonRequest),
     Hold(PartyId),
     LimitMemory(PartyId, u64),
@@ -113,7 +109,6 @@ pub(super) struct Launch {
     pub(super) folder: PathBuf,
     pub(super) key: String,
     pub(super) wrapper: PathBuf,
-    pub(super) prefix: Option<PathBuf>,
     pub(super) askpass: PathBuf,
 }
 
@@ -121,51 +116,18 @@ pub(super) struct GuestChannel {
     pub(super) spawner: Spawner,
     pub(super) place: WslPlace,
     pub(super) launch: Launch,
-    pub(super) policy: GuestPolicy,
 }
 
 impl GuestChannel {
-    pub(super) async fn retire(&self, key: Uuid) -> io::Result<()> {
-        tokio::time::timeout(
-            super::stop::COMMAND_STOP_WAIT * 2,
-            self.request(Operation::Retire(key)),
-        )
-        .await?
-    }
-
-    pub(super) async fn advance(&self, key: Uuid, revision: u64) -> io::Result<()> {
-        tokio::time::timeout(
-            super::stop::COMMAND_STOP_WAIT,
-            self.request(Operation::Advance(key, revision)),
-        )
-        .await?
-    }
-
     pub(super) async fn open(&self, operation: Operation) -> io::Result<WslStream> {
         let mut stream = match &operation {
-            Operation::Bind(_)
-            | Operation::Prepare(_)
-            | Operation::Advance(..)
-            | Operation::Send(
-                _,
-                DaemonRequest::Go {
-                    permit: Some(_), ..
-                },
-            )
-            | Operation::Send(_, DaemonRequest::Prefix { .. })
-            | Operation::Retire(_)
-            | Operation::Close(_) => wsl::observe(&self.spawner, &self.place, &Request::Commands)
-                .await?
-                .ok_or(io::ErrorKind::NotConnected)?,
+            Operation::Bind(_) | Operation::Close(_) => {
+                wsl::observe(&self.spawner, &self.place, &Request::Commands)
+                    .await?
+                    .ok_or(io::ErrorKind::NotConnected)?
+            }
             _ => wsl::open(&self.spawner, &self.place, &Request::Commands).await?,
         };
-        // The guest validates the process pin again before publishing the verdict.
-        // Check the host-owned settings after the last wait before handoff.
-        if let Operation::Send(_, request) = &operation
-            && let Some(access) = request.prefix_access()
-        {
-            access.check_guest(&self.policy)?;
-        }
         stream
             .reply(&Call::Control {
                 channel: self.launch.id,
@@ -207,15 +169,17 @@ pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
         Call::Open {
             session,
             name,
-            launch,
+            executor,
         } => {
             // The transport drops its operation on disconnect. Keep the folder's owner alive
             // through cleanup even if the disconnect races a blocking open.
             let spawner = spawner.clone();
             let close = CancellationToken::new();
             let _guard = close.clone().drop_guard();
-            tokio::spawn(async move { open(&spawner, stream, session, name, launch, close).await })
-                .await?
+            tokio::spawn(
+                async move { open(&spawner, stream, session, name, executor, close).await },
+            )
+            .await?
         }
         Call::Control { channel, operation } => {
             let entry = lock(&CHANNELS).get(&channel).and_then(Weak::upgrade);
@@ -234,12 +198,6 @@ pub(crate) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Resul
                 return Err(io::ErrorKind::NotConnected.into());
             };
             match operation {
-                Operation::Advance(key, revision) => entry.channel.advance_prefix(key, revision)?,
-                Operation::Retire(key) => entry.channel.retire_prefix(key).await?,
-                Operation::Prepare(key) => {
-                    entry.channel.prepare(guest_child_process(key)?, key, None);
-                    return stream.reply(&()).await;
-                }
                 Operation::Bind(key) => {
                     entry.channel.bind(guest_child_process(key)?);
                     return stream.reply(&true).await;
@@ -318,25 +276,17 @@ async fn open(
     mut stream: WslStream,
     session: SessionId,
     name: Uuid,
-    launch: GuestLaunch,
+    executor: Option<Uuid>,
     close: CancellationToken,
 ) -> io::Result<()> {
     let data = &wsl::guest_folders(spawner)?.data;
     let programs = sidekicks_store::data_folder::program_link_folder(data);
     let folder = channel_folder(data, session, name);
-    let executor = launch.executor();
     let (channel, wrapper, askpass, identity) = tokio::task::spawn_blocking(move || {
         let reader = ProcessTableReader::for_this_program().map_err(io::Error::other)?;
         let wrapper = command_wrapper_program_path(&programs);
         let askpass = command_askpass_program_path(&programs);
-        let channel = match &launch {
-            GuestLaunch::Executor(_) => {
-                CommandChannel::open(folder, Arc::new(reader), &wrapper, &askpass)?
-            }
-            GuestLaunch::Prefix(id) => {
-                CommandChannel::open_prefix(folder, Arc::new(reader), &wrapper, &askpass, id)?
-            }
-        };
+        let channel = CommandChannel::open(folder, Arc::new(reader), &wrapper, &askpass)?;
         let identity = DirectoryIdentity::read(channel.folder()).and_then(|identity| {
             channel.held.require_identity(channel.folder(), identity)?;
             Ok(identity)
@@ -363,11 +313,6 @@ async fn open(
             folder: entry.channel.folder.clone(),
             key: public_key_hex(&entry.channel.keys.1),
             wrapper,
-            prefix: entry
-                .channel
-                .prefix
-                .as_ref()
-                .map(|entry| entry.program.clone()),
             askpass,
         };
         let mut watch = entry.channel.watch().await?;
@@ -428,9 +373,7 @@ async fn follow(
         for received in channel.channel.take_records(arrivals).await {
             let party = received.party;
             match &received.record {
-                PartyRecord::Prefix { .. }
-                | PartyRecord::Starting { .. }
-                | PartyRecord::Asking {} => {
+                PartyRecord::Starting { .. } | PartyRecord::Asking {} => {
                     let Some(process) = channel.channel.party_process(party) else {
                         continue;
                     };

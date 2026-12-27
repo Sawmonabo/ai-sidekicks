@@ -4,7 +4,7 @@
 //! id is never read.
 
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsRawFd, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,11 +23,6 @@ const PARENT_FIELD: usize = 4;
 /// before 6.5, which records no descriptor, and `Other` for a process outside this pid namespace.
 pub fn read_peer_process(stream: &Stream) -> io::Result<Option<PinnedProcess>> {
     let Stream::UdSocket(socket) = stream;
-    socket_peer(socket.inner())
-}
-
-/// Pin the socket's recorded peer, including the creator of a connected socket pair.
-pub(super) fn socket_peer(socket: &impl AsRawFd) -> io::Result<Option<PinnedProcess>> {
     let mut descriptor: libc::c_int = -1;
     let mut length = libc::socklen_t::try_from(size_of::<libc::c_int>())
         .expect("an int's size fits in a socklen_t");
@@ -35,7 +30,7 @@ pub(super) fn socket_peer(socket: &impl AsRawFd) -> io::Result<Option<PinnedProc
     // given, which the call fills with a new descriptor this process then owns.
     let status = unsafe {
         libc::getsockopt(
-            socket.as_raw_fd(),
+            socket.inner().as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_PEERPIDFD,
             (&raw mut descriptor).cast(),

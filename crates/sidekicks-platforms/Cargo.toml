@@ -60,7 +60,6 @@ tree-sitter.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 # Maps the background browser's pipe to descriptors 3 and 4 on Linux.
 command-fds.workspace = true
-nix = { workspace = true, features = ["socket", "uio"] }
 procfs-core.workspace = true
 zbus.workspace = true
 

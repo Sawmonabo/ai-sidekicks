@@ -30,7 +30,6 @@ pub const PARTY_PROCESS_TEST: &str = "a_party_process_waits_for_its_input_to_end
 
 /// An admitted wrapper without a memory group or an attributed tool call.
 pub const GO: DaemonRequest = DaemonRequest::Go {
-    permit: None,
     memory_group: None,
     owner: None,
 };

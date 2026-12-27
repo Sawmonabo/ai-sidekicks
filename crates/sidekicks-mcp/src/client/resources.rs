@@ -9,7 +9,6 @@ use rmcp::service::ServiceError;
 use sidekicks_contracts::session::controls::methods::SessionMcpResource;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::Spawner;
-use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::resources::{
     McpResourceContent, McpResourceTarget, McpServerOpening, McpServerReach,
     read_listed_mcp_resource, read_mcp_resource_content,
@@ -20,7 +19,6 @@ use tokio_util::sync::CancellationToken;
 use crate::binding::store::McpBindingKey;
 use crate::client::McpClient;
 use crate::client::connection::McpServerConnection;
-use crate::client::stdio::McpServerSandbox;
 
 /// What a server offers to attach.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,12 +68,11 @@ impl McpClient {
     pub async fn list_server_resources(
         &self,
         session_id: SessionId,
-        driver: Arc<dyn ProviderDriver>,
         target: McpResourceTarget,
         spawner: &Spawner,
     ) -> Result<McpServerResources, McpResourceListError> {
         let opened = self
-            .open_resource_connection(session_id, driver, target, spawner)
+            .open_resource_connection(session_id, target, spawner)
             .await
             .map_err(McpResourceListError::Reach)?;
         let listed = opened.connection.list_all_resources().await;
@@ -104,7 +101,6 @@ impl McpClient {
     pub async fn read_server_resource(
         &self,
         session_id: SessionId,
-        driver: Arc<dyn ProviderDriver>,
         target: McpResourceTarget,
         uri: &str,
         spawner: &Spawner,
@@ -116,7 +112,7 @@ impl McpClient {
             )))
         };
         let opened = cancel
-            .run_until_cancelled(self.open_resource_connection(session_id, driver, target, spawner))
+            .run_until_cancelled(self.open_resource_connection(session_id, target, spawner))
             .await
             .ok_or_else(interrupted)?
             .map_err(McpResourceReadError::Reach)?;
@@ -144,7 +140,6 @@ impl McpClient {
     async fn open_resource_connection(
         &self,
         session_id: SessionId,
-        driver: Arc<dyn ProviderDriver>,
         target: McpResourceTarget,
         spawner: &Spawner,
     ) -> Result<ResourceConnection<'_>, Box<dyn Error + Send + Sync>> {
@@ -166,14 +161,9 @@ impl McpClient {
         let opening = async {
             let mut scope = self.connection_scope(session_id, binding.server_name().clone());
             let copy = if matches!(reach, McpServerReach::Stdio { .. }) {
-                let program =
+                let current =
                     program.ok_or("The provider did not authorize a tool server copy.")?;
-                scope.opening = Some(McpServerOpening::Resource(program.current));
-                scope.sandbox = program.sandbox.map(|policy| McpServerSandbox {
-                    driver,
-                    provider: binding.provider().clone(),
-                    policy,
-                });
+                scope.opening = Some(McpServerOpening::Resource(current));
                 Some(
                     self.resource_copies
                         .acquire(McpBindingKey::of(&binding))

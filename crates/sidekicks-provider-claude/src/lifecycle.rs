@@ -130,7 +130,7 @@ pub(crate) struct ClaudeDriver {
     // The windows and notes of every session's commands, which the command channels pair each
     // line with and every compose of the session pieces shares.
     command_windows: Arc<ClaudeCommandWindows>,
-    sandbox: Arc<sandbox::Sandboxes>,
+    sandbox: sandbox::Sandboxes,
     /// Each session's list of the person's own tool servers and its switch of one.
     pub(crate) project_servers: Arc<ClaudeProjectServers>,
     /// Independent conversations selected by a run or its binding.
@@ -266,7 +266,6 @@ impl ClaudeDriver {
         let command_windows = Arc::new(ClaudeCommandWindows::new(Arc::clone(
             &services.ports.command_capture,
         )));
-        let sandbox = Arc::new(sandbox::Sandboxes::new(services));
         let sources = Arc::new(ClaudeSpawnSources {
             agent: None,
             own_setup: Arc::clone(&own_setup),
@@ -291,7 +290,6 @@ impl ClaudeDriver {
                 Arc::clone(&services.caller_processes),
                 Arc::clone(&services.input_waits),
                 Arc::clone(&services.ports.command_output),
-                Some(Arc::clone(&sandbox) as _),
                 LineCapture {
                     capture: Arc::clone(&services.ports.command_capture),
                     noted_calls: Some(Arc::clone(&command_windows) as _),
@@ -351,7 +349,7 @@ impl ClaudeDriver {
                 )),
             )),
             command_windows,
-            sandbox,
+            sandbox: sandbox::Sandboxes::new(services),
             agents,
             agent_openings: KeyedReadWriteLock::new(),
             parts,

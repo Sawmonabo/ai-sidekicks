@@ -560,22 +560,20 @@ impl ClaudeSessionTask {
                 .await;
             }
             ClaudeRequestRoute::ReadSettingsAgain { request_id } => {
-                let answer = answer_claude_request(
+                live.invalidate_mcp_settings();
+                let refresh = services
+                    .ignored_settings
+                    .read_again(live, &services.self_started.start);
+                answer_claude_request(
                     &*live.channel,
                     &session_id,
                     account,
                     request_id,
                     &ClaudeHookAnswer::Pass,
-                );
-                services
-                    .ignored_settings
-                    .read_again(
-                        live,
-                        &services.self_started.start,
-                        &services.sources,
-                        answer,
-                    )
-                    .await;
+                )
+                .await;
+                // The reader must stay free to process the replies.
+                tokio::spawn(refresh);
             }
             ClaudeRequestRoute::DeliveryNotes {
                 request_id,

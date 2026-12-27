@@ -1,7 +1,6 @@
 //! The `sidekicks-command-wrapper` mode a provider runs every shell command through. A line that is
 //! no agent's command (a hook, a status line, a tool server's start) is run at once by the POSIX
-//! shell, `sh -c <line>`, except for protected entries that require a sealed decision.
-//! An agent's command is told to the daemon over the
+//! shell, `sh -c <line>`, and nothing else. An agent's command is told to the daemon over the
 //! conversation's channel, started in a process group of its own (an agent's line by the shell the
 //! provider wrote it for), its stop signals passed on to that group and its end told and taken as
 //! the wrapper's own; one the provider starts with a terminal runs in a terminal the wrapper opens,
@@ -19,9 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use sidekicks_platforms::sandbox_programs::wait_for_prefix;
 use sidekicks_platforms::{
-    POSIX_SHELL, PathRules, PinnedProcess, TerminalSignal, USES_COMMAND_GROUPS, end_as_child_ended,
+    POSIX_SHELL, PathRules, TerminalSignal, USES_COMMAND_GROUPS, end_as_child_ended,
     end_by_stop_signal, exec_command, handle_wrapper_signals, name_program, read_child_exit,
     read_descriptor_path, reap_taken_in_orphans_except, run_foreground_job, signal_command_group,
     start_in_own_group, stop_signal_number, take_in_orphans, wait_for_exit,
@@ -39,10 +37,7 @@ use crate::command::channel::{
 };
 use crate::driver::ProviderDescriptorLookup;
 
-mod prefix;
 mod terminal;
-
-pub use prefix::run_protected_target;
 
 /// The name of the link a provider runs every shell command through, which reaches this mode.
 pub const COMMAND_WRAPPER_PROGRAM_NAME: &str = "sidekicks-command-wrapper";
@@ -142,16 +137,6 @@ pub(crate) fn run_command_wrapper_with(
         Ok(launch) => launch,
         Err(error) => return exec_failed(&error),
     };
-    if let Some(id) = own_arguments
-        .first()
-        .and_then(|arg| arg.to_str())
-        .and_then(|arg| arg.strip_prefix(crate::command::channel::prefix::PROTECTED_PREFIX))
-    {
-        if own_arguments.len() != 1 {
-            return ExitCode::from(126);
-        }
-        return prefix::run(launch, id, find_descriptor);
-    }
     let Some(form) = read_form(own_arguments) else {
         write_error_line(
             "sidekicks-command-wrapper takes one line, or the relay's flags and words",
@@ -213,17 +198,7 @@ fn run_line_command(
     command: String,
 ) -> ExitCode {
     let (records, requests) = join_channel(launch, false);
-    run_line(shell_line(shell, line), command, records, requests, false)
-}
-
-fn run_line(
-    program: Command,
-    command: String,
-    records: SharedRecords,
-    requests: Option<PartyRequests>,
-    required: bool,
-) -> ExitCode {
-    let state = command_group(&records, false);
+    let state = command_group(&records);
     let stdout_path = read_descriptor_path(io::stdout()).ok();
     send_record(
         &records,
@@ -233,23 +208,21 @@ fn run_line(
             process: None,
         },
     );
-    run_piped(program, None, state.as_ref(), &records, requests, required)
+    run_piped(
+        shell_line(shell, line),
+        None,
+        state.as_ref(),
+        &records,
+        requests,
+    )
 }
 
-fn command_group(records: &SharedRecords, server: bool) -> Option<SharedState> {
-    if !USES_COMMAND_GROUPS {
-        return None;
-    }
-    let state = Arc::new(Mutex::new(CommandState::NotStarted));
-    if let Err(error) = pass_signals_to_group(&state, records, server) {
-        if server {
-            return None;
-        }
-        write_error_line(&format!(
-            "sidekicks-command-wrapper cannot pass its signals on: {error}"
-        ));
-    }
-    Some(state)
+fn command_group(records: &SharedRecords) -> Option<SharedState> {
+    USES_COMMAND_GROUPS.then(|| {
+        let state = Arc::new(Mutex::new(CommandState::NotStarted));
+        pass_signals_to_group(&state, records);
+        state
+    })
 }
 
 // A relayed command already carries its own run. Only uniquely paired lines receive a
@@ -258,16 +231,12 @@ fn apply_agent_hook(command: &mut Command, owner: Option<CommandOwner>) {
     if let Some(owner) = owner
         && let Some(wrapper) = std::env::args_os().next()
     {
-        let additions = command_environment(
+        command.envs(command_environment(
             owner,
             Path::new(&wrapper),
             PathRules::NATIVE,
-            |name| match command.get_envs().find(|(key, _)| *key == name) {
-                Some((_, value)) => value?.to_str().map(str::to_owned),
-                None => std::env::var(name).ok(),
-            },
-        );
-        command.envs(additions);
+            |name| std::env::var(name).ok(),
+        ));
     }
 }
 
@@ -277,13 +246,12 @@ fn run_piped(
     state: Option<&SharedState>,
     records: &SharedRecords,
     mut requests: Option<PartyRequests>,
-    required: bool,
 ) -> ExitCode {
     let Some(state) = state else {
         return run_observed(command, arg0, None, records, requests);
     };
     if let Some(requests) = requests.as_mut() {
-        match wait_for_go(requests, records, required) {
+        match wait_for_go(requests, records) {
             GoWait::Go {
                 is_covered, owner, ..
             } => {
@@ -298,7 +266,7 @@ fn run_piped(
             }
         }
     }
-    run_child(command, state, records, requests, None)
+    run_child(command, state, records, requests)
 }
 
 /// Reports a relayed command by its process handle, then runs it in the requested terminal or
@@ -316,7 +284,7 @@ fn run_relayed_command(
     let state = if is_tty {
         None
     } else {
-        command_group(&records, false)
+        command_group(&records)
     };
     send_record(
         &records,
@@ -346,7 +314,6 @@ fn run_relayed_command(
             state.as_ref(),
             &records,
             requests,
-            false,
         )
     }
 }
@@ -541,11 +508,7 @@ fn end_as_command_ended(status: ExitStatus) -> ExitCode {
 /// Hands each stop signal the wrapper receives to its command's process group from now on: before
 /// the command starts, the signal's end is told and taken as the wrapper's own. Each orphan of the
 /// command the wrapper took in is reaped as it ends, never the command, which `run_child` reaps.
-fn pass_signals_to_group(
-    state: &SharedState,
-    records: &SharedRecords,
-    server: bool,
-) -> io::Result<()> {
+fn pass_signals_to_group(state: &SharedState, records: &SharedRecords) {
     let (reaped_state, reaped_records) = (Arc::clone(state), Arc::clone(records));
     let reap_orphans = move || {
         // Held across the reap, as across the command's start and its reap, so the command is
@@ -578,8 +541,6 @@ fn pass_signals_to_group(
             ));
         }
         CommandState::Running { group } => {
-            // Loss of the server's channel is final, even when the server ignores hangup.
-            let signal = if server { TerminalSignal::Kill } else { signal };
             if let Err(error) = signal_command_group(group, signal) {
                 note(
                     &signaled_records,
@@ -589,21 +550,20 @@ fn pass_signals_to_group(
         }
         CommandState::Reaped => {}
     };
-    handle_wrapper_signals(pass_on, reap_orphans)
+    if let Err(error) = handle_wrapper_signals(pass_on, reap_orphans) {
+        write_error_line(&format!(
+            "sidekicks-command-wrapper cannot pass its signals on: {error}"
+        ));
+    }
 }
 
 /// Waits up to [`ACKNOWLEDGMENT_WAIT`] for acknowledgment, then without a deadline for `go`.
 /// An unreadable request is reported through `records` and the wait goes on.
-fn wait_for_go(
-    requests: &mut PartyRequests,
-    records: &Mutex<Option<PartyRecords>>,
-    required: bool,
-) -> GoWait {
+fn wait_for_go(requests: &mut PartyRequests, records: &Mutex<Option<PartyRecords>>) -> GoWait {
     let mut deadline = Some(Instant::now() + ACKNOWLEDGMENT_WAIT);
     loop {
         match requests.next_request(deadline) {
             Ok(Some(DaemonRequest::Go {
-                permit: _,
                 memory_group,
                 owner,
             })) => {
@@ -613,11 +573,7 @@ fn wait_for_go(
                     owner,
                 };
             }
-            Ok(Some(DaemonRequest::Acknowledged {})) => {
-                deadline = required.then(|| Instant::now() + prefix::LIMIT);
-            }
-            Ok(Some(DaemonRequest::Prefix { .. })) => return GoWait::Stopped,
-            Ok(None) | Err(_) if required => return GoWait::Stopped,
+            Ok(Some(DaemonRequest::Acknowledged {})) => deadline = None,
             Ok(Some(DaemonRequest::Stop {})) => return GoWait::Stopped,
             Ok(Some(DaemonRequest::Answer { .. })) => {}
             Ok(None) => {
@@ -669,7 +625,6 @@ fn run_child(
     state: &SharedState,
     records: &SharedRecords,
     requests: Option<PartyRequests>,
-    owner: Option<PinnedProcess>,
 ) -> ExitCode {
     start_in_own_group(&mut command);
     let mut child = {
@@ -682,9 +637,9 @@ fn run_child(
             Err(error) => return exec_failed(&error),
         }
     };
-    let following = requests.is_some_and(|requests| {
+    if let Some(requests) = requests {
         let (state, records) = (Arc::clone(state), Arc::clone(records));
-        follow_stops(requests, Arc::clone(&records), owner.is_some(), move || {
+        follow_stops(requests, Arc::clone(&records), move || {
             // Held until `Stopped` is sent, so the wait's `Exited` comes after it.
             let state = lock(&state);
             if let CommandState::Running { group } = *state {
@@ -692,35 +647,10 @@ fn run_child(
                 send_record(&records, &PartyRecord::Stopped {});
             }
             Ok(())
-        })
-    });
+        });
+    }
     // The child stays unreaped until its state reads reaped, so no stop reaches a reused id.
-    let exited = match owner {
-        None => wait_for_exit(child.id(), None),
-        Some(owner) => {
-            let ended = following && matches!(wait_for_prefix(child.id(), &owner), Ok(true));
-            // On owner loss kill this exact group. On the normal path also retire
-            // survivors while their leader remains ours and cannot be reused.
-            if signal_command_group(child.id(), TerminalSignal::Kill).is_err() && !ended {
-                let _ = child.kill();
-            }
-            if ended {
-                Ok(true)
-            } else {
-                wait_for_exit(
-                    child.id(),
-                    Some(crate::command::channel::stop::COMMAND_STOP_WAIT),
-                )
-                .and_then(|done| {
-                    if done {
-                        Ok(true)
-                    } else {
-                        Err(io::ErrorKind::TimedOut.into())
-                    }
-                })
-            }
-        }
-    };
+    let exited = wait_for_exit(child.id(), None);
     let mut state = lock(state);
     *state = CommandState::Reaped;
     let waited = exited.and_then(|_| child.wait());
@@ -743,9 +673,8 @@ fn run_child(
 fn follow_stops(
     mut requests: PartyRequests,
     records: SharedRecords,
-    server: bool,
     stop: impl Fn() -> io::Result<()> + Send + 'static,
-) -> bool {
+) {
     let followed = thread::Builder::new()
         .name("command requests".to_owned())
         .spawn(move || {
@@ -761,7 +690,6 @@ fn follow_stops(
                     Ok(
                         Some(
                             DaemonRequest::Acknowledged {}
-                            | DaemonRequest::Prefix { .. }
                             | DaemonRequest::Go { .. }
                             | DaemonRequest::Answer { .. },
                         )
@@ -773,15 +701,6 @@ fn follow_stops(
                             &format!("lost a request from the daemon: {error}"),
                         );
                     }
-                    Err(RequestError::Watch(_)) if server => {
-                        if let Err(error) = stop() {
-                            note(
-                                &records,
-                                &format!("could not stop a protected server: {error}"),
-                            );
-                        }
-                        return;
-                    }
                     Err(RequestError::Watch(error)) => {
                         write_error_line(&format!(
                             "sidekicks-command-wrapper stopped reading its requests, so the \
@@ -792,16 +711,12 @@ fn follow_stops(
                 }
             }
         });
-    if let Err(error) = &followed {
-        if server {
-            return false;
-        }
+    if let Err(error) = followed {
         write_error_line(&format!(
             "sidekicks-command-wrapper cannot follow its requests, so the daemon cannot stop the \
              command: {error}"
         ));
     }
-    followed.is_ok()
 }
 
 #[cfg(test)]

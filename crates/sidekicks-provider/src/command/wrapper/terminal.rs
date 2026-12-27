@@ -72,7 +72,7 @@ pub(super) fn run_observed(
     let mut status = CommandStatus::default();
     let mut memory_group = None;
     if let Some(requests) = &mut requests {
-        match wait_for_go(requests, records, false) {
+        match wait_for_go(requests, records) {
             GoWait::Go {
                 is_covered,
                 memory_group: group,
@@ -157,7 +157,7 @@ impl RelayedTerminalObserver for TerminalChannel {
     fn follow_stops(&self, stop: RelayedTerminalStop) {
         if let Some(requests) = lock(&self.requests).take() {
             let records = Arc::clone(&self.records);
-            follow_stops(requests, Arc::clone(&records), false, move || {
+            follow_stops(requests, Arc::clone(&records), move || {
                 stop(&|| send_record(&records, &PartyRecord::Stopped {}))
             });
         }

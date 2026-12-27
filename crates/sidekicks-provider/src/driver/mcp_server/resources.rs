@@ -33,20 +33,11 @@ pub struct McpResourceTarget {
     pub binding: McpServerBindingRef,
     /// The transport and values selected for this read.
     pub reach: McpServerReach,
-    /// Only a live program registration may authorize another copy.
-    pub program: Option<McpResourceProgram>,
+    /// Recheck the original provider's grant before starting a private program copy.
+    pub program: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
-/// A private copy must keep its original authority across waits for another copy or a helper.
-#[derive(Clone)]
-pub struct McpResourceProgram {
-    /// Whether the original provider leg still admits this program and level.
-    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// Protection required before handing the helper the server's command and environment.
-    pub sandbox: Option<McpProgramSandbox>,
-}
-
-/// The same working root and credential policy protect workflow and resource programs.
+/// The sandbox and child registry for a workflow's local tool server.
 #[derive(Clone)]
 pub struct McpProgramSandbox {
     /// The provider's complete sandbox in the server's own place.

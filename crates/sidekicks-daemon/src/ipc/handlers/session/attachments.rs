@@ -348,7 +348,7 @@ async fn add_attachments(
                 } => {
                     let contents = read_resource(
                         &methods.servers,
-                        &driver,
+                        &*driver,
                         provider_name,
                         session_id,
                         server_name,

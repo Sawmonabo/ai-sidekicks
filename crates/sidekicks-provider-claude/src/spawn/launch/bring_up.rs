@@ -13,9 +13,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
-use sidekicks_provider::command::channel::prefix::Programs;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
-use sidekicks_provider::driver::command_sandbox::stdio::StdioHelper;
 use sidekicks_provider::driver::native_helpers::PackAgent;
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::git_folder::protected_set::ProtectedGitNames;
@@ -26,7 +24,6 @@ use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolSe
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
 use crate::DESCRIPTOR;
-use crate::delivery::commands::ClaudeCommandChannel;
 use crate::hooks::registration::compose_claude_initialize_request;
 use crate::mcp::config::{
     ClaudeLaunchProbe, list_claude_session_config_homes, read_claude_session_tool_servers,
@@ -40,7 +37,6 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::ignored_settings::{ClaudeSettingsReport, read_claude_settings_report};
 use crate::session::inspector_reads::ClaudeMemoryAnswer;
 use crate::session::permission_level::claude_permission_mode_for;
-use crate::session::permission_level::confirm_started_sandbox;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{
     ClaudeCodeProcess, ClaudeProcessLaunch, ClaudeProcessLifetime, ClaudeProcessListener,
@@ -51,8 +47,7 @@ use crate::session::transport::channel::{
     ClaudeProcessChannel, request_thinking_summaries, set_claude_model,
 };
 use crate::session::transport::control::{
-    ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSandboxSend,
-    ClaudeSettingsReply,
+    ClaudeControlRequest, ClaudeFlagSettings, ClaudePermissionMode, ClaudeSettingsReply,
 };
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
@@ -266,24 +261,8 @@ pub(crate) async fn bring_up_claude_process(
             }
         }
     }
-    // The discovery probe has no launch pin. Only the actual process may
-    // use the protected entry. Copies without personal sources gain none.
-    let policy = if sandboxed && (persons_servers.is_some() || has_managed_mcp_file) {
-        legs.command_channel.as_ref().and_then(|channel| {
-            let (program, policy) =
-                channel.prefix_policy(&request.provider_session_id, &start_permissions)?;
-            settings.protect_programs(&mut launch_held_rules, program);
-            Some(policy)
-        })
-    } else {
-        None
-    };
     launch_held_rules.uses_launch_switches = uses_launch_switches;
     if let Some(read) = &mut persons_servers {
-        if settings.allowed_mcp_servers.is_some() {
-            launch_held_rules.sandbox_switch_offs =
-                Some(std::mem::take(&mut read.disabled_server_names));
-        }
         launch_held_rules.withheld_users = std::mem::take(&mut read.withheld_users);
     }
     let tool_servers = match &persons_servers {
@@ -377,15 +356,6 @@ pub(crate) async fn bring_up_claude_process(
             request.turn_holds,
         )
         .await?;
-    let policy = policy.map(|prepare| prepare(process.identity()));
-    if let (Some(policy), Some(channel)) = (&policy, &legs.command_channel)
-        && let Err(error) = channel
-            .prepare_prefix(process.as_ref(), Arc::clone(policy))
-            .await
-    {
-        process.terminate().await;
-        return Err(ClaudeLaunchError::Spawn(error));
-    }
     if binds_command_channel && let Some(channel) = &legs.command_channel {
         if let Some(pinned) = process.pinned_process() {
             channel.follow(pinned);
@@ -408,17 +378,10 @@ pub(crate) async fn bring_up_claude_process(
             request.has_hand_off_plan,
         )
     };
-    let mut programs = None;
     match configure(
         &process,
         legs.effort.as_ref(),
-        (
-            initialize,
-            policy
-                .as_ref()
-                .map(|policy| policy.programs())
-                .zip(legs.command_channel.as_deref()),
-        ),
+        initialize,
         request
             .confirm_model_for
             .map(|agent| (agent, legs.model.as_str())),
@@ -428,48 +391,31 @@ pub(crate) async fn bring_up_claude_process(
             &legs.spawn_environment,
             legs.path_rules(),
         ),
-        |reading, reply| {
+        |reading| {
             // Preflight approved the prompt before launch. Once prepared, it cannot be
             // removed from this process if the live policy no longer allows it.
             if has_notes && !reading.memory.grants_for(legs) {
                 return Err(ClaudeLaunchError::MemoryUnavailable);
             }
-            let settings = compose_claude_session_start_permissions(
+            compose_claude_session_start_permissions(
                 &spawn,
                 ClaudePreApprovals::Kept,
                 &reading.added_folders,
                 Some(&reading.memory),
                 git.as_ref(),
             )
-            .map_err(ClaudeLaunchError::from)?;
-            if policy.is_some()
-                && let Some(ClaudeSandboxSend::On(rules)) = &settings.sandbox
-            {
-                programs = legs
-                    .server_sandbox(StdioHelper::Prefix, &rules.filesystem)
-                    .resolve(reply)
-                    .ok();
-            }
-            Ok(settings)
+            .map_err(ClaudeLaunchError::from)
         },
     )
     .await
     {
-        Ok((initialize, settings_readback)) => {
-            if let Some(policy) = policy {
-                // Session establishment owns the provider's refusal. Pending
-                // servers must not receive a grant before the same confirmation.
-                let ready = confirm_started_sandbox(initialize.sandbox_enabled).is_ok();
-                policy.programs().initialized(ready, programs);
-            }
-            Ok(ClaudeBroughtUp {
-                local_server_names,
-                initialize,
-                settings_readback,
-                launch_held_rules,
-                process,
-            })
-        }
+        Ok((initialize, settings_readback)) => Ok(ClaudeBroughtUp {
+            local_server_names,
+            initialize,
+            settings_readback,
+            launch_held_rules,
+            process,
+        }),
         Err(error) => {
             process.terminate().await;
             Err(error)
@@ -550,26 +496,15 @@ pub(crate) async fn confirm_requested_model(
 async fn configure(
     process: &ClaudeCodeProcess,
     effort: Option<&RequestedEffort>,
-    (initialize, programs): (
-        ClaudeControlRequest,
-        Option<(&Programs, &ClaudeCommandChannel)>,
-    ),
+    initialize: ClaudeControlRequest,
     model: Option<(AgentId, &str)>,
     memory_session: Option<SessionId>,
     places: &ClaudeAddedFolderPlaces<'_>,
     compose_start_permissions: impl FnOnce(
         &ClaudeSettingsReadback,
-        &ClaudeSettingsReply,
     ) -> Result<ClaudeFlagSettings, ClaudeLaunchError>,
 ) -> Result<(ClaudeInitializeDeclaration, ClaudeSettingsReadback), ClaudeLaunchError> {
-    let response = process.send_initialize(initialize).await;
-    if let Some((programs, channel)) = programs {
-        channel
-            .end_prefix_startup(process, programs)
-            .await
-            .map_err(ClaudeLaunchError::Spawn)?;
-    }
-    let response = response?;
+    let response = process.send_initialize(initialize).await?;
     let initialize =
         initialize_reply::read_claude_initialize_declaration(response.response.as_deref());
     confirm_requested_model(process, &initialize, model).await?;
@@ -589,7 +524,7 @@ async fn configure(
     }
     process
         .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
-            settings: compose_start_permissions(&settings_readback, &reply)?,
+            settings: compose_start_permissions(&settings_readback)?,
         })
         .await?;
     request_thinking_summaries(process).await?;
