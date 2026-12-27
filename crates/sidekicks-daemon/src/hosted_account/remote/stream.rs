@@ -70,34 +70,31 @@ impl HostedSignIn {
         let mut next = Instant::now();
         let mut failures = 0usize;
         loop {
-            tokio::select! {
+            let failed = tokio::select! {
                 () = grant.stop.cancelled() => return Ok(()),
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) = wake.recv() => {
-                    next = Instant::now();
-                    failures = 0;
-                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) = wake.recv() => false,
                 signal = network.changed() => {
                     if signal.is_err() {
                         return Ok(());
                     }
-                    next = Instant::now();
-                    failures = 0;
+                    false
                 }
                 signal = connected.changed() => {
                     if signal.is_err() {
                         return Ok(());
                     }
                     // The initial connection and the stream start together.
-                    if *connected.borrow() > 1 || live.is_none() {
-                        next = Instant::now();
-                        failures = 0;
+                    if *connected.borrow() <= 1 && live.is_some() {
+                        continue;
                     }
+                    false
                 }
                 () = sleep_until(next), if pending.is_none() => {
                     if live.is_none() {
                         devices.connecting();
                     }
                     pending = Some(timeout(CALL_TIMEOUT, self.dial(grant)).boxed());
+                    continue;
                 }
                 result = async {
                     pending.as_mut().expect("a dial is pending").await
@@ -109,13 +106,9 @@ impl HostedSignIn {
                         failures = 0;
                         next = source.renew_at;
                         live = Some(source);
-                    } else {
-                        if live.is_none() {
-                            devices.unreachable();
-                        }
-                        next = Instant::now() + retry_wait(failures);
-                        failures = failures.saturating_add(1);
+                        continue;
                     }
+                    true
                 }
                 update = async {
                     live.as_mut().expect("a stream is open").events.next().await
@@ -134,13 +127,23 @@ impl HostedSignIn {
                         Some(Ok(DeviceListEvent::Row(_))) => true,
                         Some(Err(())) | None => false,
                     };
-                    if !accepted {
-                        live = None;
-                        devices.unreachable();
-                        next = Instant::now() + retry_wait(failures);
-                        failures = failures.saturating_add(1);
+                    if accepted {
+                        continue;
                     }
+                    live = None;
+                    true
                 }
+            };
+            if failed {
+                // A failed renewal does not retire the still-working stream.
+                if live.is_none() {
+                    devices.unreachable();
+                }
+                next = Instant::now() + retry_wait(failures);
+                failures = failures.saturating_add(1);
+            } else {
+                next = Instant::now();
+                failures = 0;
             }
         }
     }

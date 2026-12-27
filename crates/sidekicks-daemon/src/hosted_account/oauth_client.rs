@@ -8,8 +8,8 @@ use jiff::Timestamp;
 use jiff::fmt::rfc2822::DateTimeParser;
 use reqwest::header::{DATE, HeaderMap};
 use reqwest::{StatusCode, Url};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::account::oauth::{
     OAUTH_CLIENT_ID, OAuthAuthorizationCodeRequest, OAuthAuthorizationCodeResponse, OAuthClientId,
     OAuthErrorCode, OAuthErrorDescription, OAuthErrorResponse, OAuthPushedAuthorizationRequest,
@@ -19,7 +19,8 @@ use sidekicks_contracts::account::oauth::{
 use sidekicks_contracts::account::sign_in::{
     ACCOUNT_MACHINE_KEY_CHANGED, ACCOUNT_RELAY_UNREACHABLE, AccountSignInFailureReason,
 };
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::jsonrpc::refusal::{RefusalCode, category::RefusalCategory};
+use sidekicks_contracts::method::Method;
 use sidekicks_contracts::relay::{RelayConnectionFailedDetails, RelayConnectionFailureReason};
 use sidekicks_contracts::webauthn::ceremony::RefreshToken;
 use sidekicks_ipc::domain_error::DomainError;
@@ -242,26 +243,7 @@ impl RelayOAuthError {
                 "The relay is limiting calls.",
                 RefusalCode::RelayRateLimited,
             )),
-            Self::Procedure(code) => {
-                let message = match code {
-                    RefusalCode::MachinePermissionDenied => "No access to this computer",
-                    RefusalCode::MachineRemoteControlOnlyAtThisComputer => {
-                        "Turn on Remote Control at that computer"
-                    }
-                    RefusalCode::MachineRemoteControlOff => "Remote Control is off",
-                    RefusalCode::MachineKeyChanged => ACCOUNT_MACHINE_KEY_CHANGED,
-                    RefusalCode::DeviceStatementNotFound => "That statement isn’t on this account",
-                    RefusalCode::DevicePushRefused => "Couldn’t update this device’s push address",
-                    RefusalCode::DeviceStatementRefused => {
-                        "Couldn’t verify the change · Check the device list and try again"
-                    }
-                    RefusalCode::DeviceLinkExpired => {
-                        "This link has expired. Make a new one on a device you have already linked."
-                    }
-                    _ => return None,
-                };
-                Some(DomainError::new(message, *code))
-            }
+            Self::Procedure(code) => Some(DomainError::new(procedure_message(*code)?, *code)),
             Self::Client(_)
             | Self::Tls(_)
             | Self::Refused { .. }
@@ -327,8 +309,55 @@ fn is_clock_skewed(response: &AuthorizationServerResponse) -> bool {
         )
 }
 
+#[derive(Deserialize)]
+struct ProcedureRefusal {
+    code: RefusalCode,
+    category: RefusalCategory,
+    #[serde(rename = "message")]
+    _message: String,
+}
+
+// Only codes with local wording may leave the signed procedure reader.
+// Never surface the relay's message, even when its code is recognized.
+fn procedure_message(code: RefusalCode) -> Option<&'static str> {
+    Some(match code {
+        RefusalCode::MachinePermissionDenied => "No access to this computer",
+        RefusalCode::MachineRemoteControlOnlyAtThisComputer => {
+            "Turn on Remote Control at that computer"
+        }
+        RefusalCode::MachineRemoteControlOff => "Remote Control is off",
+        RefusalCode::MachineKeyChanged => ACCOUNT_MACHINE_KEY_CHANGED,
+        RefusalCode::DeviceStatementNotFound => "That statement isn’t on this account",
+        RefusalCode::DevicePushRefused => "Couldn’t update this device’s push address",
+        RefusalCode::DeviceStatementRefused => {
+            "Couldn’t verify the change · Check the device list and try again"
+        }
+        RefusalCode::DeviceLinkExpired => {
+            "This link has expired. Make a new one on a device you have already linked."
+        }
+        _ => return None,
+    })
+}
+
+/// A signed procedure can return only its own declared refusals, with matching
+/// category and status. OAuth, rate limit and transport errors stay separate.
+pub(super) fn read_procedure_reply<M: Method>(
+    reply: &AuthorizationServerResponse,
+) -> Result<M::Result, RelayOAuthError> {
+    if reply.status != StatusCode::OK
+        && let Ok(refusal) = serde_json::from_slice::<ProcedureRefusal>(&reply.body)
+        && M::DESCRIPTOR.refusals.contains(&refusal.code)
+        && refusal.code.category() == refusal.category
+        && refusal.code.http_status() == Some(reply.status.as_u16())
+        && procedure_message(refusal.code).is_some()
+    {
+        return Err(RelayOAuthError::Procedure(refusal.code));
+    }
+    read_reply(reply, StatusCode::OK)
+}
+
 /// Decodes a success inside the size bound. Serde's errors can quote credentials.
-pub(super) fn read_reply<T: DeserializeOwned + Validate<Context = ()>>(
+fn read_reply<T: DeserializeOwned + Validate<Context = ()>>(
     response: &AuthorizationServerResponse,
     expected: StatusCode,
 ) -> Result<T, RelayOAuthError> {

@@ -4,18 +4,17 @@ use std::error::Error;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use reqwest::Method;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
-use reqwest::{Method, StatusCode};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sidekicks_contracts::account::sign_in::AccountDelete;
 use sidekicks_contracts::dpop::DPOP_AUTHORIZATION_SCHEME;
-use sidekicks_contracts::jsonrpc::refusal::{RefusalCode, category::RefusalCategory};
 use sidekicks_contracts::method::Method as ContractMethod;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::webauthn::ceremony::AccessToken;
 use sidekicks_mcp::oauth::dpop_proof::{DpopKey, DpopSendError, make_proof, read_response};
 
-use super::oauth_client::{CALL_TIMEOUT, RelayOAuthClient, RelayOAuthError, read_reply};
+use super::oauth_client::{CALL_TIMEOUT, RelayOAuthClient, RelayOAuthError, read_procedure_reply};
 use crate::control_plane_credential::{
     DPOP_PROOF_HEADER_NAME, DaemonCredentialAttempt, DaemonCredentialMaterial,
     DaemonCredentialProvider, check_dpop_credential_material,
@@ -26,14 +25,6 @@ use crate::control_plane_credential::{
 pub(super) struct SignedCalls {
     pub(super) client: Arc<RelayOAuthClient>,
     credentials: Arc<dyn DaemonCredentialProvider>,
-}
-
-#[derive(Deserialize)]
-struct Refusal {
-    code: RefusalCode,
-    category: RefusalCategory,
-    #[serde(rename = "message")]
-    _message: String,
 }
 
 struct AccessCredentials {
@@ -85,26 +76,7 @@ impl SignedCalls {
             .map_err(DpopSendError::from)?;
         let reply = read_response(response).await?;
         self.client.learn_relay_clock(&reply.headers);
-        if reply.status != StatusCode::OK
-            && let Ok(refusal) = serde_json::from_slice::<Refusal>(&reply.body)
-            && M::DESCRIPTOR.refusals.contains(&refusal.code)
-            && refusal.code.category() == refusal.category
-            && refusal.code.http_status() == Some(reply.status.as_u16())
-            && matches!(
-                refusal.code,
-                RefusalCode::DeviceStatementNotFound
-                    | RefusalCode::DeviceLinkExpired
-                    | RefusalCode::DevicePushRefused
-                    | RefusalCode::DeviceStatementRefused
-                    | RefusalCode::MachineKeyChanged
-                    | RefusalCode::MachinePermissionDenied
-                    | RefusalCode::MachineRemoteControlOff
-                    | RefusalCode::MachineRemoteControlOnlyAtThisComputer
-            )
-        {
-            return Err(RelayOAuthError::Procedure(refusal.code));
-        }
-        read_reply(&reply, StatusCode::OK)
+        read_procedure_reply::<M>(&reply)
     }
 
     /// Sign a single POST. A live read uses the same proof and issuer with a streaming deadline.
