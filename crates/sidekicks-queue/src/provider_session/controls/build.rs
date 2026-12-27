@@ -18,7 +18,7 @@ use sidekicks_session::permission_level::SessionPermission;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
-use super::{PermissionTarget, ProviderSessionError, ProviderSessions};
+use super::{LevelAction, PermissionTarget, ProviderSessionError, ProviderSessions};
 
 /// Keeps a plan's permission check, answer and mode publication under one transition.
 pub struct BuildPermission<'a> {
@@ -64,8 +64,15 @@ impl ProviderSessions {
                     && level.effective == PermissionLevel::Reviewed =>
             {
                 let next = SessionPermission::at(Some(level.requested), PermissionLevel::Ask);
-                self.apply_level(id, *level, next, SessionMode::Plan, target, None)
-                    .await?;
+                self.apply_level(
+                    id,
+                    *level,
+                    next,
+                    SessionMode::Plan,
+                    target,
+                    LevelAction::Control(None),
+                )
+                .await?;
                 *level = next;
                 self.verify_scope(id, target).await?;
                 Ok(send(level.effective).await?)
@@ -110,7 +117,7 @@ impl BuildPermission<'_> {
                         check: self
                             .target
                             .as_ref()
-                            .map(|scope| scope.check(self.sessions, session_id, level)),
+                            .map(|scope| scope.check(self.sessions, session_id, level, None)),
                     },
                 },
             })

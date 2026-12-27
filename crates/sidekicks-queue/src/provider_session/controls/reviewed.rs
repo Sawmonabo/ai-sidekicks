@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountHealthState, ProviderAccountId,
 };
@@ -46,7 +46,7 @@ pub struct PermissionTarget {
     /// The working folder and execution place.
     pub folder: SessionWorkingFolder,
     sequence: i64,
-    leg: Option<RuntimeBindingId>,
+    pub(super) leg: Option<RuntimeBindingId>,
     opening: bool,
     generation: Option<CredentialGeneration>,
     authenticated: bool,
@@ -147,7 +147,9 @@ impl PermissionTarget {
         sessions: &ProviderSessions,
         id: SessionId,
         level: PermissionLevel,
+        selection: Option<&AgentProviderBinding>,
     ) -> PermissionCheck {
+        let binding = selection.unwrap_or(&self.lead.binding);
         let pool = Arc::clone(&sessions.deps.pool);
         let damaged = Arc::clone(&sessions.deps.read_damaged_from_sequence);
         let original = Arc::new(self.clone());
@@ -155,15 +157,11 @@ impl PermissionTarget {
             level,
             self.account.clone(),
             SelectedModel {
-                model: self.lead.binding.model_id.as_str().to_owned(),
-                effort: self
-                    .lead
-                    .binding
-                    .effort
-                    .clone()
-                    .map(RequestedEffort::from_token),
-                larger_window: self.lead.binding.larger_window,
+                model: binding.model_id.as_str().to_owned(),
+                effort: binding.effort.clone().map(RequestedEffort::from_token),
+                larger_window: binding.larger_window,
             },
+            selection.is_some(),
             move || {
                 let pool = Arc::clone(&pool);
                 let damaged = Arc::clone(&damaged);
@@ -259,7 +257,9 @@ impl ProviderSessions {
         stored: SessionPermission,
         level: PermissionLevel,
     ) -> Result<PermissionTarget, ProviderSessionError> {
-        let (effective, scope) = self.read_scoped_level(id, None, stored, level).await?;
+        let (effective, scope) = self
+            .read_scoped_level(id, None, stored, level, None)
+            .await?;
         scope
             .filter(|_| effective == level)
             .ok_or_else(|| permission_level_not_offered(level).into())
@@ -272,6 +272,7 @@ impl ProviderSessions {
         opening: Option<(&SessionLead, &ProviderAccountId)>,
         stored: SessionPermission,
         requested: PermissionLevel,
+        model: Option<&ProviderToken>,
     ) -> Result<(PermissionLevel, Option<PermissionTarget>), ProviderSessionError> {
         let fallback = if stored.effective == PermissionLevel::Readonly {
             PermissionLevel::Readonly
@@ -296,7 +297,7 @@ impl ProviderSessions {
             .list_modes(ListModesParams {
                 session_id: Some(id),
                 provider_account_id: Some(target.account.clone()),
-                model: Some(binding.model_id.clone()),
+                model: Some(model.unwrap_or(&binding.model_id).clone()),
             })
             .await
         else {

@@ -248,6 +248,9 @@ pub(crate) struct CodexTurnStartParams {
 pub(crate) struct CodexThreadSettingsUpdateParams {
     /// The conversation to update.
     pub(crate) thread_id: String,
+    /// The explicit model choice, also carried by the active collaboration mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
     /// Replace the thread’s selection after a resume or fork. Omission preserves it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) environments: Option<Vec<TurnEnvironmentParams>>,

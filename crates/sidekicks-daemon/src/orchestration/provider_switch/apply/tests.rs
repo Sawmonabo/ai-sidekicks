@@ -50,6 +50,8 @@ fn low_effort_catalog() -> Vec<ProviderModel> {
         effort_levels: Some(vec![test_token("low")]),
         output_speed_levels: None,
         unlisted_output_speed: None,
+        review_on_selection: None,
+        yolo_note: None,
         larger_window: false,
         is_default: false,
         context_window: None,

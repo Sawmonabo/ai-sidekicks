@@ -113,7 +113,7 @@ pub(crate) async fn read_codex_starting_level(
             let connection = service.connection()?;
             let _hold = service.hold_payer(account, &connection)?;
             let allowed =
-                read_allowed_levels(&connection, folder, Some(params.model.as_str())).await?;
+                read_allowed_levels(&connection, folder, Some(params.model.as_str()), None).await?;
             let sandbox_ready = if StartingLevel::nearest_available(requested, &allowed, true)
                 == PermissionLevel::Sandboxed
             {
@@ -152,6 +152,7 @@ pub(crate) async fn read_allowed_levels(
     connection: &CodexAppServerConnection,
     folder: Option<&Path>,
     model: Option<&str>,
+    thread: Option<&str>,
 ) -> Result<Vec<PermissionLevel>, CodexError> {
     let requirements = read_codex_requirements::<CodexPermissionRequirements>(connection)
         .await?
@@ -208,10 +209,26 @@ pub(crate) async fn read_allowed_levels(
             break;
         }
     }
-    Ok(candidates
+    let mut allowed = candidates
         .into_iter()
         .filter_map(|(level, _, allowed)| allowed.then_some(level))
-        .collect())
+        .collect::<Vec<_>>();
+    // Codex can turn off its reviewer even when managed policy names no restriction.
+    // A missing reading cannot authorize Auto, but still leaves manual choices usable.
+    if allowed.contains(&PermissionLevel::Reviewed)
+        && !matches!(
+            crate::config_read::read_feature_switch(
+                connection,
+                thread.map(str::to_owned),
+                "guardian_approval",
+            )
+            .await,
+            Ok(Some(true))
+        )
+    {
+        allowed.retain(|level| *level != PermissionLevel::Reviewed);
+    }
+    Ok(allowed)
 }
 
 /// Read-only with Codex's words where `error` is Codex's refusal of the settings; `error` itself
@@ -416,7 +433,8 @@ mod tests {
         assert_eq!(requested, level);
 
         let (connection, mut service, _frames) = scripted_connection();
-        let reading = read_allowed_levels(&connection, Some(Path::new("/work/project")), None);
+        let reading =
+            read_allowed_levels(&connection, Some(Path::new("/work/project")), None, None);
         let answered = async {
             let requirements = service.next_sent().await;
             assert_eq!(requirements["method"], "configRequirements/read");

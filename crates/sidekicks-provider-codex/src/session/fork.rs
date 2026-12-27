@@ -42,7 +42,7 @@ use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::trust::ThreadHooks;
 use crate::session::calls::CodexSessionTask;
-use crate::session::controls::update_codex_turn_defaults;
+use crate::session::controls::{update_codex_selection, update_codex_turn_defaults};
 use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CodexError, classify_rewind_fork_failure};
 use crate::session::establishment::adoption::registration::{Opening, Reservation};
@@ -109,6 +109,7 @@ pub(crate) enum CodexForkBoundary<'turn> {
 
 // A fork carries the same settings through the request, its checks and the binding move.
 struct CodexForkReply {
+    model_default: bool,
     realtime_model: Option<String>,
     reply: Box<RawValue>,
     thread_id: String,
@@ -457,6 +458,10 @@ async fn request_codex_fork(
     .await;
     next.applied_effort = next.restored_effort(&reply);
     Ok(CodexForkReply {
+        model_default: matches!(
+            boundary,
+            CodexForkBoundary::Whole(Some(check)) if check.applies_model_default()
+        ),
         realtime_model,
         reply,
         thread_id: thread.id,
@@ -520,14 +525,24 @@ async fn read_codex_fork(
         ));
     }
     // A fork starts in the session's mode before the session moves onto it.
-    update_codex_turn_defaults(
-        connection,
-        &forked.thread_id,
-        Some(settings.collaboration_mode(record.session_mode, None)),
-        Some(fallback_level.unwrap_or(settings.level)),
-        None,
-    )
-    .await?;
+    let mode = Some(settings.collaboration_mode(record.session_mode, None));
+    if forked.model_default && profile_fallback.is_none() {
+        // Leaving full access requires a fresh profile before the paired update.
+        let posture = crate::permission_level::compose_codex_level_settings(
+            settings.level,
+            &settings.profile_folders,
+        );
+        update_codex_selection(connection, &forked.thread_id, mode, Some(posture)).await?;
+    } else {
+        update_codex_turn_defaults(
+            connection,
+            &forked.thread_id,
+            mode,
+            Some(fallback_level.unwrap_or(settings.level)),
+            None,
+        )
+        .await?;
+    }
     let turns = read_codex_turns(connection, &forked.thread_id).await?;
     call.check()?;
     Ok((

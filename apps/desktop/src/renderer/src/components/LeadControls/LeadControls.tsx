@@ -365,7 +365,10 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
                 value={level}
                 word={LEVEL_WORDS[level]}
                 disabled={reason !== undefined}
-                note={reason ?? permissionNote(level, resolved.additionalWritableFolders.length)}
+                note={
+                  reason ??
+                  permissionNote(level, resolved.additionalWritableFolders.length, model?.yoloNote)
+                }
                 hover={
                   reason ?? (sandbox ? resolved.additionalWritableFolders.join("\n") : undefined)
                 }
@@ -803,7 +806,11 @@ function Choice(props: {
   );
 }
 
-function permissionNote(level: PermissionLevel, count: number): string {
+function permissionNote(
+  level: PermissionLevel,
+  count: number,
+  yoloNote: string | undefined,
+): string {
   switch (level) {
     case "readonly":
       return "reads on its own, asks before any change";
@@ -816,6 +823,6 @@ function permissionNote(level: PermissionLevel, count: number): string {
         ? "never asks, writes only inside the worktree and its git folder, no network except allowed hosts"
         : `never asks, writes only inside the worktree, its git folder and ${formatCount(count)} added ${count === 1 ? "folder" : "folders"}, no network except allowed hosts`;
     case "yolo":
-      return "no limits, asks only before a dangerous delete";
+      return yoloNote ?? "no limits, asks only before a dangerous delete";
   }
 }

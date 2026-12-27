@@ -240,6 +240,7 @@ impl ProviderSwitches {
                 pending,
                 &changed,
                 store_hand_over_brief(&row.session_id, &switch_id, &brief.text),
+                None,
             )
             .await?
         {

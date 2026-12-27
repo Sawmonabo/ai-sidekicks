@@ -285,6 +285,9 @@ pub(crate) fn reserve_choices(
         })?;
     reserve.id = CatalogText::new(RESERVE_MODEL.to_owned()).expect("the native slug fits");
     reserve.is_default = false;
+    // A temporary route borrows only display and effort choices.
+    reserve.review_on_selection = None;
+    reserve.yolo_note = None;
     if let Some(toggle) = &mut reserve.effort_toggle {
         toggle.model = reserve.id.clone();
         toggle.can_enable = false;
@@ -452,6 +455,8 @@ impl CodexModelCatalogReader {
                 programs,
             },
         );
+        let cyber =
+            model.is_some() && row.get("modelSpecialty").and_then(Value::as_str) == Some("cyber");
         let effort_toggle = model.map(|model| {
             persistent_toggle(
                 model,
@@ -461,6 +466,18 @@ impl CodexModelCatalogReader {
             )
         });
         self.models.push(ProviderModel {
+            review_on_selection: cyber.then(|| {
+                FreeFormText::new(
+                    r#"Cyber models default to "Approve for me" for safety reasons."#.to_owned(),
+                )
+                .expect("the provider's warning fits")
+            }),
+            yolo_note: cyber.then(|| {
+                FreeFormText::new(
+                    "Cyber models carry a higher risk of dangerous actions.".to_owned(),
+                )
+                .expect("the provider's caution fits")
+            }),
             id,
             name,
             capabilities: Vec::new(),

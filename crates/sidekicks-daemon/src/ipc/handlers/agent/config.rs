@@ -40,6 +40,7 @@ impl From<ProviderSwitchError> for HandlerError {
         match error {
             ProviderSwitchError::Refused(refusal) => Self::Refused(refusal),
             ProviderSwitchError::Driver(driver) => driver.into(),
+            ProviderSwitchError::Selection(error) => (*error).into(),
             fault @ (ProviderSwitchError::Read(_)
             | ProviderSwitchError::Query(_)
             | ProviderSwitchError::MissingDevice

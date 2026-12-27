@@ -59,6 +59,7 @@ pub(crate) async fn select_environment(
                     &settings.working_directory,
                 )),
                 collaboration_mode: None,
+                model: None,
                 permissions: None,
                 approval_policy: None,
                 approvals_reviewer: None,

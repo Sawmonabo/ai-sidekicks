@@ -383,6 +383,7 @@ impl CodexFrameDelivery {
                     .unwrap_or(&record.thread_settings.working_directory),
             ),
             reading.model.as_deref(),
+            Some(thread),
         )
         .await?;
         if !levels.contains(&level)

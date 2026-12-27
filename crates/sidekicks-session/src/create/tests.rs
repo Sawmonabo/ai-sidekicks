@@ -224,6 +224,8 @@ impl Fixture {
                     effort_levels: None,
                     output_speed_levels: None,
                     unlisted_output_speed: None,
+                    review_on_selection: None,
+                    yolo_note: None,
                     larger_window: false,
                     is_default: true,
                     context_window: None,

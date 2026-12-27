@@ -28,6 +28,8 @@ use sidekicks_provider::driver::session_control::{PermissionCheck, conversation_
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, write_output_speed};
 use sidekicks_queue::agent_switch::RunTarget;
+use sidekicks_queue::provider_session::controls::{ModelReview, NoticeWriteError};
+use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch, clear_pending_switch};
 use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::run::agent::{SessionLead, replace_provider_model};
@@ -299,7 +301,7 @@ impl ProviderSwitches {
         let SwitchLanding {
             leg,
             payer: landed_provider_account_id,
-            ..
+            conversation,
         } = landing;
         let changes_provider = row.binding.provider_name != to.provider_name;
         // The pending switch excludes new starts until this settlement or hand-over lands.
@@ -361,7 +363,22 @@ impl ProviderSwitches {
                 hand_over_brief_bytes: None,
             });
         if !self
-            .commit_settlement(row.session_id, agent_id, &pending, &changed, patch)
+            .commit_settlement(
+                row.session_id,
+                agent_id,
+                &pending,
+                &changed,
+                patch,
+                checked
+                    .review_on_selection
+                    .filter(|_| row.ancestry.is_empty())
+                    .zip(leg)
+                    .map(|(warning, leg)| ModelReview {
+                        warning,
+                        leg,
+                        conversation,
+                    }),
+            )
             .await?
         {
             return Ok(SwitchSettlement::Abandoned);
@@ -436,7 +453,7 @@ impl ProviderSwitches {
             },
         );
         if !self
-            .commit_settlement(row.session_id, row.agent_id, pending, &failed, None)
+            .commit_settlement(row.session_id, row.agent_id, pending, &failed, None, None)
             .await?
         {
             return Ok(SwitchSettlement::Abandoned);
@@ -461,6 +478,7 @@ impl ProviderSwitches {
         pending: &StoredPendingSwitch,
         event: &SessionEvent,
         patch: impl IntoIterator<Item = WriteStatement>,
+        review_on_selection: Option<ModelReview>,
     ) -> Result<bool, ProviderSwitchError> {
         let mut transactional_prelude =
             vec![clear_pending_switch(&agent_id, &pending.switch.switch_id)];
@@ -471,25 +489,37 @@ impl ProviderSwitches {
         if selected_model {
             transactional_prelude.push(replace_provider_model(&session_id, &agent_id));
         }
-        let appended = self
-            .appender
-            .append(
-                SessionEventDraft::of_session(session_id, event)?,
-                SessionEventLinkage {
-                    transactional_prelude,
-                    ..SessionEventLinkage::default()
-                },
-            )
-            .await;
-        match appended {
-            Ok(_receipt) => {
-                self.keep_lead_move_as_last_pick(event, selected_model, pending)
-                    .await;
-                Ok(true)
+        let draft = SessionEventDraft::of_session(session_id, event)?;
+        let linkage = SessionEventLinkage {
+            transactional_prelude,
+            ..SessionEventLinkage::default()
+        };
+        if let (Some(review), SessionEvent::AgentProviderBindingChanged(change)) =
+            (review_on_selection, event)
+        {
+            match self
+                .sessions
+                .apply_model_selection(change, review, draft, linkage)
+                .await
+            {
+                Ok(()) => {}
+                Err(ProviderSessionError::LevelNotStored {
+                    cause: NoticeWriteError::Emit(error),
+                    ..
+                }) if error.refused_statement_index() == Some(SWITCH_STANDS_INDEX) => {
+                    return Ok(false);
+                }
+                Err(error) => return Err(ProviderSwitchError::Selection(Box::new(error))),
             }
-            Err(error) if error.refused_statement_index() == Some(SWITCH_STANDS_INDEX) => Ok(false),
-            Err(error) => Err(error.into()),
+        } else if let Err(error) = self.appender.append(draft, linkage).await {
+            if error.refused_statement_index() == Some(SWITCH_STANDS_INDEX) {
+                return Ok(false);
+            }
+            return Err(error.into());
         }
+        self.keep_lead_move_as_last_pick(event, selected_model, pending)
+            .await;
+        Ok(true)
     }
 }
 

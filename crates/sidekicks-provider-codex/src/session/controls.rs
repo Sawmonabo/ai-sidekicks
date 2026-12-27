@@ -18,8 +18,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::native_helpers::IdleHelperMessage;
 use sidekicks_provider::driver::session_control::{
-    PermissionCheck, RequestedEffort, SelectedModel, UpdatePermissionLevelParams,
-    UpdateSessionModeParams, permission_level_not_offered,
+    PermissionCheck, RequestedEffort, SelectedModel, StartingLevel, UpdatePermissionLevelParams,
+    UpdateSessionModeParams, conversation_key, permission_level_not_offered,
 };
 use sidekicks_provider::run::posture::{RunDelivery, compose_execution_posture};
 
@@ -30,8 +30,8 @@ use crate::lifecycle::CodexDriverParts;
 use crate::notification_routing::CodexRoutedFrames;
 use crate::output_speed::compose_codex_service_tier;
 use crate::permission_level::{
-    CodexApprovalPolicy, compose_codex_approval_policy, compose_codex_approvals_reviewer,
-    compose_codex_level_settings,
+    CodexApprovalPolicy, CodexLevelSettings, compose_codex_approval_policy,
+    compose_codex_approvals_reviewer, compose_codex_level_settings,
 };
 use crate::service::hook_listing::HookAdmission;
 use crate::session::calls::{CodexSessionTask, call_codex_session};
@@ -157,6 +157,7 @@ pub(crate) async fn update_codex_turn_defaults(
                 thread_id: thread_id.to_owned(),
                 environments: None,
                 collaboration_mode,
+                model: None,
                 permissions: None,
                 approval_policy: None,
                 approvals_reviewer: level
@@ -389,6 +390,7 @@ pub(crate) async fn prepare_codex_agent(
             call.connection,
             Some(&settings.working_directory),
             Some(&selected.model),
+            Some(&record.thread_id),
         )
         .await?;
         if !allowed.contains(&level) {
@@ -438,21 +440,28 @@ pub(crate) async fn move_codex_permission_level(
     parts: &CodexDriverParts,
     params: &UpdatePermissionLevelParams,
 ) -> Result<CodexRoutedFrames, CodexError> {
-    let level = params.execution_posture.permission_level();
+    let mut level = params.execution_posture.permission_level();
     let record = &mut *task.record;
+    let previous = record.effective_level();
     let destination = review_destination(params);
+    let model_default = destination.is_some_and(PermissionCheck::applies_model_default);
+    let adjusted;
+    let mut model_only = destination.is_some_and(PermissionCheck::model_only);
     let model = destination
         .and_then(PermissionCheck::selected_settings)
         .map_or(&record.thread_settings.model, |choice| &choice.model);
     // A level move can wait for another turn or a service replacement. The thread's
     // own serving connection must still allow the requested level at dispatch.
     let _payer = if !params.is_provider_reported
-        && (matches!(
-            level,
-            PermissionLevel::Reviewed | PermissionLevel::Sandboxed
-        ) || (level == PermissionLevel::Ask
-            && record.effective_level() != PermissionLevel::Reviewed
-            && !record.service.is_coming_back()))
+        && !model_only
+        && (model_default
+            || matches!(
+                level,
+                PermissionLevel::Reviewed | PermissionLevel::Sandboxed
+            )
+            || (level == PermissionLevel::Ask
+                && record.effective_level() != PermissionLevel::Reviewed
+                && !record.service.is_coming_back()))
     {
         let refuse = || CodexError::Driver(permission_level_not_offered(level).into());
         if record.service.is_coming_back() {
@@ -466,9 +475,19 @@ pub(crate) async fn move_codex_permission_level(
             &connection,
             Some(&record.thread_settings.working_directory),
             Some(model),
+            Some(&record.thread_id),
         )
         .await?;
-        if !allowed.contains(&level) {
+        if model_default {
+            let offered = StartingLevel::nearest_allowed(PermissionLevel::Reviewed, |candidate| {
+                allowed.contains(&candidate)
+            });
+            if matches!(offered, PermissionLevel::Ask | PermissionLevel::Reviewed) {
+                level = offered;
+            } else {
+                model_only = true;
+            }
+        } else if !allowed.contains(&level) {
             return Err(refuse());
         }
         if level == PermissionLevel::Sandboxed {
@@ -483,6 +502,15 @@ pub(crate) async fn move_codex_permission_level(
     } else {
         None
     };
+    let params = if level == params.execution_posture.permission_level() {
+        params
+    } else {
+        adjusted = UpdatePermissionLevelParams {
+            execution_posture: compose_execution_posture(level, None),
+            ..params.clone()
+        };
+        &adjusted
+    };
     if let Some(check) = &params.check {
         record
             .verify_permission(check, params.is_provider_reported)
@@ -494,6 +522,22 @@ pub(crate) async fn move_codex_permission_level(
                 .ok_or_else(|| CodexError::Driver(PermissionCheck::expired().into()))?;
             check.remember_model(process, record.thread_settings.selected_model());
         }
+    }
+    if model_only
+        && let Some(check) = destination
+        && let Some(choice) = check.selected_settings()
+    {
+        let connection = record.service.connection()?;
+        let _hold = record
+            .service
+            .hold_payer(&record.provider_account_id, &connection)?;
+        let mode = record
+            .thread_settings
+            .collaboration_mode(record.session_mode, Some(choice));
+        update_codex_selection(&connection, &record.thread_id, Some(mode), None).await?;
+        record.accept_selection(choice);
+        check.confirm_selection(previous, None, None);
+        return Ok(CodexRoutedFrames::default());
     }
     if !params.is_provider_reported && record.leaves_full_access(level) {
         // A settings update would select a name the project could have written while at YOLO.
@@ -519,7 +563,20 @@ pub(crate) async fn move_codex_permission_level(
                 "Codex refused the permission level",
             )
         })?;
-        task.record.execution_posture = params.execution_posture.clone();
+        let effective = task.record.effective_level();
+        if let Some(check) = destination {
+            let replacement = task
+                .record
+                .binding_id
+                .as_ref()
+                .map(|_| conversation_key(&task.record.thread_id));
+            check.confirm_selection(previous, Some(effective), replacement);
+        }
+        task.record.execution_posture = if effective == level {
+            params.execution_posture.clone()
+        } else {
+            compose_execution_posture(effective, None)
+        };
         task.record.is_config_fork_owed = false;
         return Ok(routed);
     }
@@ -539,6 +596,11 @@ pub(crate) async fn move_codex_permission_level(
         parts.config_forks.owe(record);
     }
     moved?;
+    if let Some(check) = destination
+        && !record.service.is_coming_back()
+    {
+        check.confirm_selection(previous, Some(record.effective_level()), None);
+    }
     Ok(CodexRoutedFrames::default())
 }
 
@@ -554,10 +616,12 @@ async fn move_codex_level_in_place(
     let posture = compose_codex_level_settings(level, folders);
     let config_changed = record.changes_level_config(level);
     let is_coming_back = record.service.is_coming_back();
+    let model_default =
+        review_destination(params).is_some_and(PermissionCheck::applies_model_default);
     if !is_coming_back && !params.is_provider_reported {
         let destination = review_destination(params).and_then(PermissionCheck::selected_settings);
         let collaboration_mode = destination
-            .filter(|choice| record.thread_settings.changes_mode_settings(choice))
+            .filter(|choice| model_default || record.thread_settings.changes_mode_settings(choice))
             .map(|choice| {
                 record
                     .thread_settings
@@ -568,26 +632,13 @@ async fn move_codex_level_in_place(
             .service
             .hold_payer(&record.provider_account_id, &connection)?;
         record.permission_profiles.note_asked(&posture.permissions);
-        connection
-            .request(
-                THREAD_SETTINGS_UPDATE_METHOD,
-                &CodexThreadSettingsUpdateParams {
-                    thread_id: record.thread_id.clone(),
-                    environments: None,
-                    collaboration_mode,
-                    permissions: Some(posture.permissions),
-                    approval_policy: Some(posture.approval_policy.into()),
-                    approvals_reviewer: Some(posture.approvals_reviewer.into()),
-                    service_tier: None,
-                },
-            )
-            .await
-            .map_err(|error| {
-                error.refused_as(
-                    RefusalCode::SessionPermissionLevelNotOffered,
-                    "Codex refused the permission level",
-                )
-            })?;
+        update_codex_selection(
+            &connection,
+            &record.thread_id,
+            collaboration_mode,
+            Some(posture),
+        )
+        .await?;
         if let Some(selected) = destination {
             record.accept_selection(selected);
         }
@@ -600,12 +651,53 @@ async fn move_codex_level_in_place(
     record.is_fallback_level_owed = false;
     record.execution_posture = params.execution_posture.clone();
     if config_changed {
-        if is_coming_back {
+        // Keep the checked handle stable until the model's guarded write settles.
+        // The next turn must install the new connector defaults before dispatch.
+        if is_coming_back || model_default {
             record.is_config_fork_owed = true;
         } else {
             config_forks.owe(record);
         }
     }
+    Ok(())
+}
+
+/// Commit a model, its collaboration mode and the allowed permission settings in one
+/// request. Omit the entire permission tuple when managed policy allows neither reviewer.
+/// Fails if the serving connection rejects the change.
+pub(super) async fn update_codex_selection(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    collaboration_mode: Option<CollaborationMode>,
+    posture: Option<CodexLevelSettings>,
+) -> Result<(), CodexError> {
+    connection
+        .request(
+            THREAD_SETTINGS_UPDATE_METHOD,
+            &CodexThreadSettingsUpdateParams {
+                thread_id: thread_id.to_owned(),
+                environments: None,
+                model: collaboration_mode
+                    .as_ref()
+                    .map(|mode| mode.settings.model.clone()),
+                collaboration_mode,
+                approval_policy: posture
+                    .as_ref()
+                    .map(|settings| settings.approval_policy.into()),
+                approvals_reviewer: posture
+                    .as_ref()
+                    .map(|settings| settings.approvals_reviewer.into()),
+                permissions: posture.map(|settings| settings.permissions),
+                service_tier: None,
+            },
+        )
+        .await
+        .map_err(|error| {
+            error.refused_as(
+                RefusalCode::SessionPermissionLevelNotOffered,
+                "Codex refused the permission level",
+            )
+        })?;
     Ok(())
 }
 

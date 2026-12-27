@@ -145,7 +145,9 @@ impl CodexDriver {
                 let modes = if refused.is_some() {
                     Vec::new()
                 } else {
-                    match read_allowed_levels(&connection, folder, Some(model_id.as_str())).await {
+                    match read_allowed_levels(&connection, folder, Some(model_id.as_str()), None)
+                        .await
+                    {
                         Ok(allowed) => allowed,
                         Err(error) => {
                             refused = Some(settle_refusal(error)?);

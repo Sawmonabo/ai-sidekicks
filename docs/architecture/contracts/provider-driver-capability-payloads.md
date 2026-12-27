@@ -59,6 +59,8 @@ interface ProviderModel {
   id: string;
   name: string;
   capabilities: string[];
+  // The provider's full-access caution for this model, in place of the usual YOLO note.
+  yoloNote?: string;
   // The provider's own reason, as sent, where it lists the model as unusable for this account; the
   // row stays in the list, grayed with that reason. Absent on a usable row.
   unavailableReason?: string;

@@ -10,7 +10,9 @@ use sidekicks_contracts::agent::provider_binding::{
 };
 use sidekicks_contracts::provider::declaration::{ProviderOptionSetting, ProviderOptionSettings};
 use sidekicks_contracts::provider::driver::capabilities::find_provider_model_row;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 
 use crate::driver::capabilities::DriverCapabilityFlag;
 use crate::driver::contract::error::DriverError;
@@ -28,6 +30,8 @@ pub struct CheckedBindingSwitch {
     pub effort: Option<ProviderToken>,
     /// The target model's window in tokens when the catalog reports it.
     pub context_window: Option<SafeInt<1>>,
+    /// The warning to publish if the model's default actually enables automatic review.
+    pub review_on_selection: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
 /// Checks the target provider, options, speed and window before a switch is accepted or applied.
@@ -73,6 +77,7 @@ pub async fn check_binding_switch(
     }
     let mut effort = target.effort.clone().or_else(|| current.effort.clone());
     let mut context_window = None;
+    let mut review_on_selection = None;
     let names_catalog_axis = toggle.is_some()
         || target.model_id.is_some()
         || target
@@ -112,6 +117,19 @@ pub async fn check_binding_switch(
         }
         if let Some(row) = if is_larger_window { larger } else { standard } {
             context_window = row.context_window;
+            // A hand-over starts a conversation. Effort commands may name a model
+            // and a different picker row can still address the same native model.
+            if !is_provider_moved && toggle.is_none() && target.model_id.is_some() {
+                let previous = find_provider_model_row(
+                    &rows,
+                    current.model_id.as_str(),
+                    current.larger_window.is_some(),
+                );
+                if previous.map_or(&current.model_id, |model| model.native_id()) != row.native_id()
+                {
+                    review_on_selection = row.review_on_selection.clone();
+                }
+            }
             if target.effort.is_none()
                 && !row.effort_levels_incomplete
                 && (model_id != &current.model_id || is_provider_moved)
@@ -156,6 +174,7 @@ pub async fn check_binding_switch(
         applies_at,
         effort,
         context_window,
+        review_on_selection,
     })
 }
 
@@ -275,6 +294,8 @@ mod tests {
             ),
             output_speed_levels: None,
             unlisted_output_speed: None,
+            review_on_selection: None,
+            yolo_note: None,
             larger_window: false,
             is_default: false,
             context_window: None,

@@ -5,6 +5,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
@@ -47,10 +48,18 @@ pub struct SelectedModel {
 struct Selection {
     level: PermissionLevel,
     prior: Arc<OnceLock<PriorModel>>,
+    confirmed: Arc<OnceLock<ConfirmedSelection>>,
+    model_default: bool,
     rolling_back: bool,
     account: ProviderAccountId,
     settings: SelectedModel,
     current: Arc<dyn Fn() -> BoxFuture<'static, bool> + Send + Sync>,
+}
+
+struct ConfirmedSelection {
+    previous: PermissionLevel,
+    effective: Option<PermissionLevel>,
+    conversation: Option<ProviderToken>,
 }
 
 struct PriorModel {
@@ -63,6 +72,7 @@ impl fmt::Debug for Selection {
         formatter
             .debug_struct("Selection")
             .field("level", &self.level)
+            .field("model_default", &self.model_default)
             .field("rolling_back", &self.rolling_back)
             .field("account", &self.account)
             .field("settings", &self.settings)
@@ -73,6 +83,7 @@ impl fmt::Debug for Selection {
 impl PartialEq for Selection {
     fn eq(&self, other: &Self) -> bool {
         self.level == other.level
+            && self.model_default == other.model_default
             && self.rolling_back == other.rolling_back
             && self.account == other.account
             && self.settings == other.settings
@@ -87,12 +98,15 @@ impl PermissionCheck {
         level: PermissionLevel,
         account: ProviderAccountId,
         settings: SelectedModel,
+        model_default: bool,
         current: impl Fn() -> BoxFuture<'static, bool> + Send + Sync + 'static,
     ) -> Self {
         Self {
             selection: Some(Selection {
                 level,
                 prior: Arc::default(),
+                confirmed: Arc::default(),
+                model_default,
                 rolling_back: false,
                 account,
                 settings,
@@ -109,6 +123,68 @@ impl PermissionCheck {
         {
             scope.prior.get_or_init(|| PriorModel { process, settings });
         }
+    }
+
+    /// Record the outcome of an acknowledged settings change, including a replacement
+    /// conversation when a stricter permission profile required a fork.
+    pub fn confirm_selection(
+        &self,
+        previous: PermissionLevel,
+        effective: Option<PermissionLevel>,
+        replacement: Option<ProviderToken>,
+    ) {
+        if let Some(scope) = &self.selection
+            && !scope.rolling_back
+        {
+            scope.confirmed.get_or_init(|| ConfirmedSelection {
+                previous,
+                effective,
+                conversation: replacement,
+            });
+        }
+    }
+
+    /// Neither reviewer was permitted. The change and any rollback must omit
+    /// permissions entirely and leave the saved level alone.
+    pub fn model_only(&self) -> bool {
+        self.selection
+            .as_ref()
+            .and_then(|scope| scope.confirmed.get())
+            .is_some_and(|confirmed| confirmed.effective.is_none())
+    }
+
+    /// The provider's effective access after a successful paired change.
+    pub fn confirmed_level(&self) -> Option<PermissionLevel> {
+        let confirmed = self.selection.as_ref()?.confirmed.get()?;
+        Some(confirmed.effective.unwrap_or(confirmed.previous))
+    }
+
+    /// Whether the provider actually changed the reviewer to automated review.
+    pub fn enabled_review(&self) -> bool {
+        self.selection
+            .as_ref()
+            .and_then(|scope| scope.confirmed.get())
+            .is_some_and(|confirmed| {
+                confirmed.previous != PermissionLevel::Reviewed
+                    && confirmed.effective == Some(PermissionLevel::Reviewed)
+            })
+    }
+
+    /// An acknowledged fork may replace the native handle on this same binding.
+    pub fn replacement_conversation(&self) -> Option<&ProviderToken> {
+        self.selection
+            .as_ref()?
+            .confirmed
+            .get()?
+            .conversation
+            .as_ref()
+    }
+
+    /// An explicit model switch permits the model's automatic review default to fall back.
+    pub fn applies_model_default(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|scope| scope.model_default && !scope.rolling_back)
     }
 
     /// A failed publication can undo only the change this move actually made.
@@ -209,7 +285,7 @@ impl PermissionCheck {
         if let Some(scope) = &self.selection
             && scope.rolling_back
             && (scope.prior.get().map(|prior| prior.process) != process
-                || running.0 != Some(scope.level)
+                || running.0 != Some(self.confirmed_level().unwrap_or(scope.level))
                 || latest.is_some())
         {
             return Err(Self::expired().into());

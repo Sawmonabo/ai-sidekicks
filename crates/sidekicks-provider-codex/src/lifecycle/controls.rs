@@ -587,30 +587,52 @@ impl CodexDriver {
             Some(account) => account,
             None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
         };
+        let account = &account;
+        let read = |service: Arc<CodexService>,
+                    folder: Option<std::path::PathBuf>,
+                    thread: Option<String>| async move {
+            let connection = service.connection()?;
+            let _hold = service.hold_payer(account, &connection)?;
+            let allowed = read_allowed_levels(
+                &connection,
+                folder.as_deref(),
+                params.model.as_ref().map(|id| id.as_str()),
+                thread.as_deref(),
+            )
+            .await?;
+            let sandbox = if allowed.contains(&PermissionLevel::Sandboxed) {
+                service.sandbox_readiness(account).await
+            } else {
+                SandboxReadiness::Unread
+            };
+            Ok::<_, DriverError>(list_codex_modes(|level| allowed.contains(&level), &sandbox))
+        };
+        if let Some(view) = params
+            .session_id
+            .and_then(|id| self.sessions.views.conversation(id))
+            .filter(|view| &view.provider_account_id == account)
+        {
+            let modes = read(
+                view.service,
+                Some(view.working_directory),
+                Some(view.thread_id),
+            )
+            .await?;
+            if !matches!(view.registration.has_changed(), Ok(false)) {
+                return Err(crate::service::command::changed_command_home().into());
+            }
+            return Ok(modes);
+        }
         let (guest, folder) = match params.session_id {
             Some(id) => (
-                self.registry.session_guest(id, &account).await?,
+                self.registry.session_guest(id, account).await?,
                 Some(require_run_folder(&self.spawn_contexts, id).await?),
             ),
-            None => (self.registry.preferred_guest(Some(&account)).await?, None),
+            None => (self.registry.preferred_guest(Some(account)).await?, None),
         };
-        let account = &account;
         self.registry
-            .read_on_account_home(account, guest.as_ref(), |service| async move {
-                let connection = service.connection()?;
-                let _hold = service.hold_payer(account, &connection)?;
-                let allowed = read_allowed_levels(
-                    &connection,
-                    folder.as_deref(),
-                    params.model.as_ref().map(|id| id.as_str()),
-                )
-                .await?;
-                let sandbox = if allowed.contains(&PermissionLevel::Sandboxed) {
-                    service.sandbox_readiness(account).await
-                } else {
-                    SandboxReadiness::Unread
-                };
-                Ok(list_codex_modes(|level| allowed.contains(&level), &sandbox))
+            .read_on_account_home(account, guest.as_ref(), |service| {
+                read(service, folder, None)
             })
             .await
     }

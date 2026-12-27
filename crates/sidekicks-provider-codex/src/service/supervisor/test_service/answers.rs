@@ -135,6 +135,14 @@ pub(crate) async fn answer_as_codex_service(
                 "resources": [],
                 "resourceTemplates": [],
             }], "nextCursor": null}}),
+            Some("experimentalFeature/list")
+                if request["params"]["names"] == json!(["guardian_approval"]) =>
+            {
+                json!({"id": id, "result": {
+                    "data": [{"name": "guardian_approval", "enabled": true}],
+                    "nextCursor": null,
+                }})
+            }
             Some("permissionProfile/list") => json!({"id": id, "result": {
                 "data": [
                     {"id": ":read-only", "allowed": true},

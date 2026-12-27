@@ -120,6 +120,9 @@ pub(crate) enum ProviderSwitchError {
     /// A failed move left a process on the destination provider.
     #[error("the failed hand-over's destination could not be closed")]
     Close(#[source] Box<ProviderSessionError>),
+    /// The provider's model and permission settings could not be applied together.
+    #[error("the selected model's settings could not be applied")]
+    Selection(#[source] Box<ProviderSessionError>),
     /// The terminal event breaks one of its type's checks.
     #[error("the switch's terminal event could not be drafted")]
     Draft(#[from] SessionEventDraftError),

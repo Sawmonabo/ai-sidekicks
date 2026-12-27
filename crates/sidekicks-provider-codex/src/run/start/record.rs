@@ -509,6 +509,7 @@ pub(crate) async fn check_turn_authority(
         connection,
         Some(&record.thread_settings.working_directory),
         Some(model.unwrap_or(&record.thread_settings.model)),
+        Some(&record.thread_id),
     )
     .await;
     if !allowed

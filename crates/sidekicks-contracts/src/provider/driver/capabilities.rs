@@ -27,6 +27,18 @@ pub struct ProviderModel {
     pub name: FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>,
     /// What the model can do, in the provider's words.
     pub capabilities: Vec<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>,
+    /// The provider's caution on the full-access row for this model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+    pub yolo_note: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    /// A model change requests automatic review when present. These are the provider's
+    /// warning words for a confirmed move. Only the service can apply the default.
+    #[serde(skip)]
+    pub review_on_selection: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     /// The readable effort levels the installed build offers. Absent when none can be shown.
     #[serde(
         default,

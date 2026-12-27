@@ -235,6 +235,8 @@ fn read_catalog_row(row: ModelRow, speed_available: bool) -> Option<(ProviderMod
                     .collect()
             }),
         unlisted_output_speed: None,
+        review_on_selection: None,
+        yolo_note: None,
         // Marked once the whole catalog is read, since the pointer may follow its named row.
         is_default: false,
         context_window: None,
