@@ -230,7 +230,7 @@ impl EngineTick {
         };
         match ended_wait {
             Some(EndedPersonWait::Question { wait_id, outcome }) => {
-                commit.settle_wait_question(&wait_id, outcome, &at);
+                commit.settle_wait_question(&wait_id, outcome, None, &at);
             }
             Some(EndedPersonWait::Card { wait_id }) => live.withdrawn_cards.push((step, wait_id)),
             Some(EndedPersonWait::Chain) => live.needs_chain_check = true,

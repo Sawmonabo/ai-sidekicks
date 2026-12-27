@@ -4,10 +4,10 @@
 //! resume and its settlement, which the step's turn writes in one write with the card's answer.
 
 use sidekicks_contracts::question::QuestionWaitOutcome;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
-use sidekicks_contracts::workflow::run::status::WorkflowWaitCause;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{PersonWaitAnswer, PersonWaitRefusal, WaitingPersonStep, settle_person_wait};
@@ -39,6 +39,16 @@ pub enum WaitAnswerError {
     Closed,
 }
 
+/// A form or reply takes its device from the answering connection. An approval already has
+/// that device on its gate and card.
+#[derive(Clone)]
+pub(crate) enum AnswerSource {
+    /// The device answering a form or reply.
+    Question(DeviceId),
+    /// The gate answer and the approval card it settles.
+    Gate(Box<(WorkflowGateAnswer, ApprovalCardAnswer)>),
+}
+
 /// A person's answer as the tick's inbox takes it: the wait it names, the answer, an approval
 /// card's gate answer and the card's own, when it was given and where the tick replies once the
 /// answer is settled.
@@ -47,9 +57,8 @@ pub(crate) struct PersonWaitIntake {
     pub(crate) wait_id: UuidTextForm,
     /// The answer.
     pub(crate) answer: PersonWaitAnswer,
-    /// The gate answer's row and the card's own answer an approval card's answer carries; `None`
-    /// for a form or a reply.
-    pub(crate) gate: Option<(WorkflowGateAnswer, ApprovalCardAnswer)>,
+    /// The authenticated device or the approval carrying it.
+    pub(crate) source: AnswerSource,
     /// When the person answered.
     pub(crate) at: WireInstant,
     /// Where the tick replies: settled, or refused because the step no longer waits on it.
@@ -61,8 +70,8 @@ pub(crate) struct PersonWaitIntake {
 pub(crate) struct AnsweredStep {
     /// The waiting step the answer resumes.
     waiting: WaitingPersonStep,
-    /// An approval's gate answer and its card's own, whose rows and events come first.
-    gate: Option<(WorkflowGateAnswer, ApprovalCardAnswer)>,
+    /// Only the winning answer's source goes into the settlement.
+    source: AnswerSource,
     /// When the person answered.
     at: WireInstant,
     /// The step's settlement on the answer.
@@ -84,9 +93,15 @@ impl EngineAnswers {
         &self,
         wait_id: UuidTextForm,
         answer: PersonWaitAnswer,
+        device: DeviceId,
     ) -> Result<(), WaitAnswerError> {
-        self.send_answer(wait_id, answer, None, WireInstant::now())
-            .await
+        self.send_answer(
+            wait_id,
+            answer,
+            AnswerSource::Question(device),
+            WireInstant::now(),
+        )
+        .await
     }
 
     /// Answers the approval wait `wait_id` with `gate`'s decision at its `resolved_at`, writing
@@ -100,8 +115,13 @@ impl EngineAnswers {
     ) -> Result<(), WaitAnswerError> {
         let answer = PersonWaitAnswer::Approval(gate.outcome);
         let at = gate.resolved_at.clone();
-        self.send_answer(wait_id, answer, Some((gate, card)), at)
-            .await
+        self.send_answer(
+            wait_id,
+            answer,
+            AnswerSource::Gate(Box::new((gate, card))),
+            at,
+        )
+        .await
     }
 
     /// Keeps going the chain whose question `gate` approves on its first run, writing `card`, the
@@ -134,14 +154,14 @@ impl EngineAnswers {
         &self,
         wait_id: UuidTextForm,
         answer: PersonWaitAnswer,
-        gate: Option<(WorkflowGateAnswer, ApprovalCardAnswer)>,
+        source: AnswerSource,
         at: WireInstant,
     ) -> Result<(), WaitAnswerError> {
         let (reply, replied) = oneshot::channel();
         let intake = PersonWaitIntake {
             wait_id,
             answer,
-            gate,
+            source,
             at,
             reply,
         };
@@ -175,11 +195,13 @@ pub(crate) fn answered_step(
     intake: &PersonWaitIntake,
     input: Vec<WorkflowItem>,
 ) -> Result<AnsweredStep, PersonWaitRefusal> {
-    let is_gate_answer_its_own = match (&intake.answer, &intake.gate) {
-        (PersonWaitAnswer::Approval(decision), Some((gate, _card))) => gate.outcome == *decision,
-        (PersonWaitAnswer::Form(_) | PersonWaitAnswer::Reply(_), None) => true,
-        (PersonWaitAnswer::Approval(_), None)
-        | (PersonWaitAnswer::Form(_) | PersonWaitAnswer::Reply(_), Some(_)) => false,
+    let is_gate_answer_its_own = match (&intake.answer, &intake.source) {
+        (PersonWaitAnswer::Approval(decision), AnswerSource::Gate(pair)) => {
+            pair.0.outcome == *decision
+        }
+        (PersonWaitAnswer::Form(_) | PersonWaitAnswer::Reply(_), AnswerSource::Question(_)) => true,
+        (PersonWaitAnswer::Approval(_), AnswerSource::Question(_))
+        | (PersonWaitAnswer::Form(_) | PersonWaitAnswer::Reply(_), AnswerSource::Gate(_)) => false,
     };
     if !is_gate_answer_its_own {
         return Err(PersonWaitRefusal::NotWaiting);
@@ -187,7 +209,7 @@ pub(crate) fn answered_step(
     let settlement = settle_person_wait(waiting, intake.answer.clone(), &intake.at, input)?;
     Ok(AnsweredStep {
         waiting: waiting.clone(),
-        gate: intake.gate.clone(),
+        source: intake.source.clone(),
         at: intake.at.clone(),
         settlement,
     })
@@ -202,24 +224,27 @@ impl AnsweredStep {
     pub(crate) fn resume(self, commit: &mut RunTurnCommit) -> StepReport {
         let Self {
             waiting,
-            gate,
+            source,
             at,
             settlement,
         } = self;
-        if let Some((gate, card)) = gate {
-            let row = gate_resolution_statement(&gate);
-            commit.answer_gate(&gate, card, vec![row], &at);
-        }
-        commit.resume_step(&waiting.step, Some(&waiting.wait_id), waiting.cause, &at);
-        match waiting.cause {
-            WorkflowWaitCause::Form | WorkflowWaitCause::Reply => {
-                commit.settle_wait_question(&waiting.wait_id, QuestionWaitOutcome::Answered, &at);
+        let question_device = match source {
+            AnswerSource::Gate(pair) => {
+                let (gate, card) = *pair;
+                let row = gate_resolution_statement(&gate);
+                commit.answer_gate(&gate, card, vec![row], &at);
+                None
             }
-            // An approval's card was settled with its gate answer above.
-            WorkflowWaitCause::Approval
-            | WorkflowWaitCause::Account
-            | WorkflowWaitCause::Timer
-            | WorkflowWaitCause::Chain => {}
+            AnswerSource::Question(device) => Some(device),
+        };
+        commit.resume_step(&waiting.step, Some(&waiting.wait_id), waiting.cause, &at);
+        if let Some(device) = question_device {
+            commit.settle_wait_question(
+                &waiting.wait_id,
+                QuestionWaitOutcome::Answered,
+                Some(device),
+                &at,
+            );
         }
         StepReport {
             step: waiting.step,

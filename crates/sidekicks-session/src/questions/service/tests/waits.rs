@@ -55,6 +55,7 @@ async fn a_waits_settled_mark_settles_its_sessions_question_live_and_in_a_rebuil
         session_id: fixture.session_id,
         wait_id,
         outcome,
+        device_id: None,
     });
     fixture
         .questions

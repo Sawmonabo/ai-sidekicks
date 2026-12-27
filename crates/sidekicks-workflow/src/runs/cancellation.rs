@@ -211,6 +211,7 @@ pub(crate) fn workflow_run_cancellation_statements(
                         session_id,
                         wait_id,
                         outcome: QuestionWaitOutcome::Ended,
+                        device_id: None,
                     },
                 ));
             }

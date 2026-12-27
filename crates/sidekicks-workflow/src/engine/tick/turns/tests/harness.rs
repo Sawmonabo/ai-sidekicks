@@ -56,7 +56,7 @@ use crate::engine::tick::turns::tests::harness::ports::{
 use crate::engine::tick::turns::{EngineTickInput, RunCancelIntake};
 use crate::engine::tick::{RunGraph, RunScope, StepReport, test_run_scope};
 use crate::engine::under_way::RunsUnderWay;
-use crate::engine::waits::answers::PersonWaitIntake;
+use crate::engine::waits::answers::{AnswerSource, PersonWaitIntake};
 use crate::engine::waits::{PersonWaitAnswer, PersonWaitRefusal};
 use crate::kinds::{NodeKindTable, uncoded_step_error};
 use crate::runs::creation::{
@@ -559,7 +559,14 @@ impl Harness {
         self.send(EngineTickInput::Answer(PersonWaitIntake {
             wait_id,
             answer,
-            gate: gate.map(|gate| with_card_answer(gate, self.scope.session_id)),
+            source: match gate {
+                Some(gate) => {
+                    AnswerSource::Gate(Box::new(with_card_answer(gate, self.scope.session_id)))
+                }
+                None => AnswerSource::Question(
+                    DeviceId::new("device-1".to_owned()).expect("a device id"),
+                ),
+            },
             at: WireInstant::now(),
             reply,
         }))

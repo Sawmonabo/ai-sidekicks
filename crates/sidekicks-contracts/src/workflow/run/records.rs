@@ -9,6 +9,7 @@ use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::session::id::SessionId;
+use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
 use crate::wire::instant::WireInstant;
@@ -106,6 +107,14 @@ pub enum WorkflowChainQuestion {
         /// When it was answered.
         #[garde(dive)]
         answered_at: WireInstant,
+        /// The answering device when the committed gate receipt has been read.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "DeviceId")]
+        device_id: Option<DeviceId>,
     },
 }
 

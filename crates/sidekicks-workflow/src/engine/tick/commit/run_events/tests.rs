@@ -5,6 +5,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use sidekicks_contracts::approval::ApprovalDecision;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::instant;
@@ -30,7 +31,7 @@ use crate::engine::tick::commit::tests::{
 };
 use crate::engine::tick::run_status::{RunPersonWait, RunStepCounts};
 use crate::engine::tick::{StepReportKind, StepSettlement};
-use crate::engine::waits::answers::{PersonWaitIntake, answered_step};
+use crate::engine::waits::answers::{AnswerSource, PersonWaitIntake, answered_step};
 use crate::engine::waits::{PersonWaitAnswer, PersonWaitRefusal, WaitingPersonStep};
 use crate::runs::gate_resolution::RunEventKeys;
 use crate::runs::gate_resolution::tests::{gate_answer, with_card_answer};
@@ -109,7 +110,12 @@ async fn an_answer_resumes_its_step_only_while_its_wait_holds(#[case] case: Answ
     let intake = PersonWaitIntake {
         wait_id: waiting.wait_id,
         answer,
-        gate,
+        source: match gate {
+            Some(pair) => AnswerSource::Gate(Box::new(pair)),
+            None => {
+                AnswerSource::Question(DeviceId::new("device-1".to_owned()).expect("a device id"))
+            }
+        },
         at: instant(at),
         reply: oneshot::channel().0,
     };

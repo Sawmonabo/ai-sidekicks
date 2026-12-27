@@ -629,6 +629,7 @@ fn step_resolution(row: &Row<'_>) -> rusqlite::Result<Option<WorkflowStepResolut
         return Ok(Some(WorkflowStepResolution {
             kind: WorkflowStepResolutionKind::Declined,
             at,
+            device_id: None,
             decline_reason: optional_text_column(row, column(row, "decline_reason")?, closed_word)?,
         }));
     }
@@ -638,6 +639,7 @@ fn step_resolution(row: &Row<'_>) -> rusqlite::Result<Option<WorkflowStepResolut
     Ok(Some(WorkflowStepResolution {
         kind,
         at: text_column(row, column(row, "answer_at")?, WireInstant::try_from)?,
+        device_id: optional_text_column(row, column(row, "answer_device")?, closed_word)?,
         decline_reason: None,
     }))
 }

@@ -96,6 +96,7 @@ static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
         CASE WHEN {FIX_SENT} THEN fix.session_id END AS fix_session_id,
         (run.chain_root_run_id = run.id AND {chain_wait}) AS chain_wait,
         answer.outcome AS chain_decision, answer.resolved_at AS chain_at,
+        answer.device_id AS chain_device,
         json_extract(answer.decision_context, '$.runCount') AS chain_count
       FROM workflow_runs AS run
       JOIN workflow_versions AS version ON version.id = run.workflow_version_id
@@ -134,8 +135,8 @@ fn step_rows(selected: &str, join: &str, position: &str) -> String {
     ), answers AS MATERIALIZED (
       SELECT json_extract(resumed.payload, '$.executionIndex') AS position,
         resumed.occurred_at AS at,
-        CASE WHEN gate.type IS NOT NULL THEN json_extract(gate.payload, '$.outcome')
-          ELSE json_extract(question.payload, '$.outcome') END AS kind
+        json_extract(coalesce(gate.payload, question.payload), '$.outcome') AS kind,
+        json_extract(coalesce(gate.payload, question.payload), '$.deviceId') AS device
       FROM selected
       JOIN session_events AS resumed ON resumed.session_id = selected.run_session_id
         AND resumed.workflow_run_id = selected.run_id AND resumed.type = 'workflow.phase.resumed'
@@ -157,7 +158,7 @@ fn step_rows(selected: &str, join: &str, position: &str) -> String {
     context.point_capture_error,
     json_extract(context.review_pauses_json, '$."' || step.execution_index || '"') AS review_pause_json,
     child.id AS child_run_id, agents.configuration AS resolved_configuration,
-    answers.kind AS answer_kind, answers.at AS answer_at,
+    answers.kind AS answer_kind, answers.at AS answer_at, answers.device AS answer_device,
     CASE WHEN step.wait_cause IN ('approval', 'form') THEN (
       SELECT json_array(json_extract(asked.payload, '$.prompt'),
           json_extract(asked.payload, '$.approvalPurpose'))
@@ -511,6 +512,11 @@ impl<'connection> WorkflowRunStore<'connection> {
             match optional_text_column(first, column(first, "chain_decision")?, closed_word)? {
                 Some(decision) => Some(WorkflowChainQuestion::Answered {
                     decision,
+                    device_id: Some(text_column(
+                        first,
+                        column(first, "chain_device")?,
+                        closed_word,
+                    )?),
                     answered_at: text_column(
                         first,
                         column(first, "chain_at")?,

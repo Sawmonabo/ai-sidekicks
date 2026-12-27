@@ -15,6 +15,7 @@ use crate::provider::id::ProviderId;
 use crate::question::QuestionId;
 use crate::run::control::{ProcessExitWithCode, ProcessExitWithSignal};
 use crate::session::controls::methods::PermissionLevel;
+use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
 use crate::wire::id::UuidTextForm;
@@ -184,6 +185,14 @@ pub struct WorkflowStepResolution {
     /// When.
     #[garde(dive)]
     pub at: WireInstant,
+    /// The connection whose answer settled the step's wait, where recorded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "DeviceId")]
+    pub device_id: Option<DeviceId>,
     /// The words the person typed on the `Decline`'s `why not` line; present only on a `declined`
     /// resolution whose Decline carried words.
     #[serde(

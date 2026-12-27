@@ -618,6 +618,14 @@ pub struct QuestionWaitSettledPayload {
     pub wait_id: UuidTextForm,
     /// How the wait ended.
     pub outcome: QuestionWaitOutcome,
+    /// The device whose answer settled the wait. A timeout or a stopped run has no answerer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "DeviceId")]
+    pub device_id: Option<DeviceId>,
 }
 
 /// The answer to one question: the picked labels, typed text, a secret, a picked folder's path, or

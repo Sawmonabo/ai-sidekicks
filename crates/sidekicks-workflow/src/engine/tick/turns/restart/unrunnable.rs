@@ -92,7 +92,7 @@ impl EngineTick {
             };
             match row.wait_cause {
                 Some(WorkflowWaitCause::Form | WorkflowWaitCause::Reply) => {
-                    commit.settle_wait_question(&wait_id, QuestionWaitOutcome::Ended, &now);
+                    commit.settle_wait_question(&wait_id, QuestionWaitOutcome::Ended, None, &now);
                 }
                 Some(WorkflowWaitCause::Approval) => cards.push((row.step.clone(), wait_id)),
                 Some(

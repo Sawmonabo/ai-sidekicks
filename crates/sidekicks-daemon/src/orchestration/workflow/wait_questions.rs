@@ -110,7 +110,7 @@ impl QuestionWaits for WorkflowAnswers {
             settled_state(
                 engine
                     .answers
-                    .answer_wait(answer.wait_id, wait_answer)
+                    .answer_wait(answer.wait_id, wait_answer, answer.device_id)
                     .await,
             )
         }

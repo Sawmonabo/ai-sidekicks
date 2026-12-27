@@ -728,6 +728,7 @@ interface QuestionWaitSettledPayload {
   sessionId: SessionId;
   waitId: string; // a UUID
   outcome: "answered" | "timedOut" | "ended";
+  deviceId?: DeviceId; // The connection that answered, absent on timeout or cancellation.
 }
 
 // question.resolve — one call answers every page, or closes a tool server's form unanswered.

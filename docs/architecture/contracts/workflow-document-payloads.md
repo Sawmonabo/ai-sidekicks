@@ -281,6 +281,7 @@ interface WorkflowStep {
   resolution?: {
     kind: "approved" | "rejected" | "answered" | "declined";
     at: string;
+    deviceId?: DeviceId; // The device whose answer settled the wait, where recorded.
     declineReason?: string; // only on `declined`, and only when words were typed
   };
   // Present on an approval step of a run that captured its checkout: the pause's snapshot. Pinned, it

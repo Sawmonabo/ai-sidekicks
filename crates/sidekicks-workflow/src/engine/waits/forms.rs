@@ -8,6 +8,8 @@ use futures::FutureExt as _;
 use rusqlite::{Connection, params};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::method::Method as _;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -32,7 +34,7 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::database::writer::WriteError;
 
 use super::PersonWaitAnswer;
-use super::answers::WaitAnswerError;
+use super::answers::{AnswerSource, WaitAnswerError};
 use super::form_check::{FormAnswerCheckError, check_form_answer};
 use crate::engine::WorkflowEngine;
 use crate::engine::ports::PortError;
@@ -375,15 +377,20 @@ impl WorkflowEngine {
             },
         )?;
         let engine = Arc::clone(self);
-        builder.register::<WorkflowHumanFormSubmit, _>(move |request, _: HandlerContext| {
+        builder.register::<WorkflowHumanFormSubmit, _>(move |request, context: HandlerContext| {
             let engine = Arc::clone(&engine);
-            async move { engine.submit_form(request).await }.boxed()
+            async move {
+                let device = context.calling_device(WorkflowHumanFormSubmit::DESCRIPTOR.method)?;
+                engine.submit_form(request, device).await
+            }
+            .boxed()
         })
     }
 
     async fn submit_form(
         &self,
         request: WorkflowHumanFormSubmitRequest,
+        device: DeviceId,
     ) -> Result<WorkflowHumanFormSubmitResponse, HandlerError> {
         let step = WorkflowStepKey {
             workflow_run_id: request.workflow_run_id,
@@ -418,7 +425,7 @@ impl WorkflowEngine {
             .send_answer(
                 form.wait_id,
                 PersonWaitAnswer::Form(fields),
-                None,
+                AnswerSource::Question(device),
                 submitted_at.clone(),
             )
             .await

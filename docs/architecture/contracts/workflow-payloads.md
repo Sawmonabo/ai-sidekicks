@@ -238,7 +238,13 @@ type WorkflowRunReadResponse = WorkflowRun & {
   // rejecting stops every run in it.
   chainQuestion?:
     | { state: "open" }
-    | { state: "answered"; decision: ApprovalDecision; runCount: number; answeredAt: string };
+    | {
+        state: "answered";
+        decision: ApprovalDecision;
+        runCount: number;
+        answeredAt: string;
+        deviceId?: DeviceId;
+      };
 };
 
 // WorkflowRunCancel — workflow.run.cancel. It is the named producer of the `canceled` run

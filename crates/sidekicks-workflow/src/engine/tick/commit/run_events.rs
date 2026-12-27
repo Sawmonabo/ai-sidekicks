@@ -7,6 +7,7 @@
 
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::question::{QuestionWaitOutcome, QuestionWaitSettledPayload};
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::WorkflowVersionId;
@@ -149,6 +150,7 @@ impl RunTurnCommit {
         &mut self,
         wait_id: &UuidTextForm,
         outcome: QuestionWaitOutcome,
+        device_id: Option<DeviceId>,
         at: &WireInstant,
     ) {
         let session_id = self.keys.session_id;
@@ -158,6 +160,7 @@ impl RunTurnCommit {
                 session_id,
                 wait_id: *wait_id,
                 outcome,
+                device_id,
             }),
         );
     }
