@@ -4,6 +4,8 @@
 interface ImportMetaEnv {
   /** Vite's development-mode flag: `true` only under `electron-vite dev`. */
   readonly DEV: boolean;
+  /** Local development only. Set to 1 to report transcript render timings in DevTools. */
+  readonly RENDERER_VITE_TRANSCRIPT_TIMINGS?: string;
   /** Vite's production-mode flag. */
   readonly PROD: boolean;
 }

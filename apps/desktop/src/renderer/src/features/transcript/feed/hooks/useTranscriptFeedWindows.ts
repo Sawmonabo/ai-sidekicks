@@ -18,6 +18,7 @@ import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubject
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { transcriptWindowDiagnostics } from "#renderer/lib/transcript-window-diagnostics.js";
 import { type Clock } from "#renderer/lib/clock.js";
+import type { AnimationFrameScheduler } from "../../animation-frame-scheduler.js";
 import { useAnimationFrameScheduler } from "../../hooks/useAnimationFrameScheduler.js";
 import { useReveal, type RevealBinding } from "../../reveal/hooks/useReveal.js";
 import {
@@ -109,6 +110,7 @@ export interface TranscriptFeedWindowsInputs {
 /** The chain's windows, unfolded and as the feed draws them, with what the feed does over them. */
 export interface TranscriptFeedWindows {
   readonly firstReadSettled: boolean;
+  readonly frameScheduler: AnimationFrameScheduler;
   /** Calls and questions that have not settled, independent of text reveal. */
   readonly changingRowIds: ReadonlySet<string>;
   readonly childLinks: readonly ChildRunLink[];
@@ -645,6 +647,7 @@ export function useTranscriptFeedWindows(
 
   return {
     firstReadSettled,
+    frameScheduler,
     changingRowIds,
     childLinks,
     dispatches,

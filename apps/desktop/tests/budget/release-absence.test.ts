@@ -76,6 +76,7 @@ const RENDERER_PRESENCE_MARKER = "meridian-frame";
 const RELEASE_ABSENT_METER_KINDS = [
   "apply-latency",
   "store-size",
+  "live-row-render",
 ] as const satisfies readonly PerformanceMeterKind[];
 
 /** Which built files carry a marker. */

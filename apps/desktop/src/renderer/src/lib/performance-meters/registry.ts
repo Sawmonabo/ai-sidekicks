@@ -1,18 +1,20 @@
 // The dev-tier perf meters: frame time per feed, reveal drain per frame, apply latency and store
-// size. Only frame time has a budget row (`tests/budget/document.json`, a p95 within one refresh);
-// the other three are ways of spending that p95 which the p95 alone does not show.
+// size, and opt-in live row draw time. Only frame time has a budget row in
+// `tests/budget/document.json`. The other meters help explain its p95.
 //
 // Compiled out of built bundles rather than gated at runtime: each recording entry point is an
 // `if (import.meta.env.DEV)` body, which Vite replaces with a literal, so the registry is
-// unreachable from a built entry. One bounded series type serves all four readings. The meters
+// unreachable from a built entry. One bounded series type serves all readings. The meters
 // never schedule anything: a producer records what it already measured.
 
 import { PERFORMANCE_METER_BOUNDS } from "./bounds.js";
 
-/** The four things the app meters. */
+/** The things the app meters. */
 export const PERFORMANCE_METER_KINDS = [
   // Milliseconds one scheduled frame spent draining its phases.
   "frame-time",
+  // React render time for the active transcript's drawn rows, in milliseconds.
+  "live-row-render",
   // Reveal units one engine drained in one frame.
   "reveal-drain",
   // Milliseconds one store's apply chokepoint took to fold one batch.
@@ -51,24 +53,24 @@ export class PerformanceMeterRegistry {
   #openSeriesCount = 0;
   #refusedSeriesCount = 0;
 
-  /** Record one sample. The series bound is over the whole registry, not each kind's map. */
-  public record(kind: PerformanceMeterKind, seriesKey: string, sample: number): void {
+  /** Return the recorded count, or zero for a refused sample. The bound spans all kinds. */
+  public record(kind: PerformanceMeterKind, seriesKey: string, sample: number): number {
     // A non-finite sample is a failed measurement; folding it in would skew every percentile.
     if (!Number.isFinite(sample)) {
-      return;
+      return 0;
     }
     const boundedKey = seriesKey.slice(0, PERFORMANCE_METER_BOUNDS.seriesKeyCharacterCount);
     let seriesForKind = this.#seriesByKind.get(kind);
     const existing = seriesForKind?.get(boundedKey);
     if (existing !== undefined) {
       existing.record(sample);
-      return;
+      return existing.recordedCount;
     }
     if (this.#openSeriesCount >= PERFORMANCE_METER_BOUNDS.seriesCount) {
       // Counted, not dropped silently: it means a key is minted per event, or a per-producer key
       // is never retired.
       this.#refusedSeriesCount += 1;
-      return;
+      return 0;
     }
     if (seriesForKind === undefined) {
       seriesForKind = new Map<string, BoundedSampleSeries>();
@@ -78,6 +80,7 @@ export class PerformanceMeterRegistry {
     opened.record(sample);
     seriesForKind.set(boundedKey, opened);
     this.#openSeriesCount += 1;
+    return opened.recordedCount;
   }
 
   /**

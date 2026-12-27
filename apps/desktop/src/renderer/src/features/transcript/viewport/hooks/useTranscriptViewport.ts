@@ -54,6 +54,8 @@ import { useObserveDisplaySettings } from "./useObserveDisplaySettings.js";
 export interface TranscriptViewportBinding {
   readonly snapshot: ViewportSnapshot;
   readonly virtualItems: readonly VirtualItem[];
+  /** The same band sampled between renders. Its identity tracks indexes and measurements. */
+  readonly readDrawnLayout: () => readonly VirtualItem[];
   readonly attachScrollContainer: (element: HTMLElement | null) => void;
   /** The size container the virtualizer writes the total height onto. */
   readonly attachSizer: (element: HTMLElement | null) => void;
@@ -456,6 +458,7 @@ export function useTranscriptViewport(
   return {
     snapshot,
     virtualItems,
+    readDrawnLayout: virtualizer.getVirtualItems,
     clock,
     attachScrollContainer: useCallback(
       (element: HTMLElement | null) => {

@@ -16,7 +16,7 @@ import {
 } from "#renderer/services/platform/bridge.fixture.js";
 import { SessionStore } from "#renderer/store/session/store.js";
 import { EMPTY_SESSION_SCENARIO } from "#fixtures/scenarios/empty-session.js";
-import { TYPEFACE_WAIT_MS } from "../../hooks/useTypefacesSettled.js";
+import { TYPEFACE_WAIT_MS } from "../../hooks/useFirstDraw.js";
 import {
   SESSION_ID,
   openSessionStoreWithGeneralLog,

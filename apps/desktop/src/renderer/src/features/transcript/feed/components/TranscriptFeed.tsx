@@ -71,7 +71,7 @@ import { isRunSettled } from "#renderer/lib/run-state.js";
 import { useTranscriptFeedWindows } from "../hooks/useTranscriptFeedWindows.js";
 import { useTranscriptFindAndJump } from "../hooks/useTranscriptFindAndJump.js";
 import { useTranscriptStructureActs } from "../hooks/useTranscriptStructureActs.js";
-import { useTypefacesSettled } from "../../hooks/useTypefacesSettled.js";
+import { useFirstDraw } from "../../hooks/useFirstDraw.js";
 import { ConversationSelection } from "./ConversationSelection.js";
 import { useConversationCopy } from "../../copy/hooks/useConversationCopy.js";
 import {
@@ -195,13 +195,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     }
     return affected;
   }, [resend, windows.unfurledWindow, transcriptWindow]);
-  // The first rows are in the document once the virtualizer holds some, or there are none to hold,
-  // and no row still held out would join the rows drawn.
-  const areRowsCommitted =
-    windows.firstReadSettled &&
-    (transcriptWindow.viewportRows.length === 0 || viewport.virtualItems.length > 0) &&
-    !windows.holdsRowJoiningView();
-  const isDrawable = useTypefacesSettled(areRowsCommitted);
+  const isDrawable = useFirstDraw(windows);
   // A link whose message the whole history does not hold, or that named a session no longer there,
   // says so in `Jump to latest`'s place instead of moving the page, until the next act.
   const arrivalKey = String(props.routeWriteCount ?? 0);

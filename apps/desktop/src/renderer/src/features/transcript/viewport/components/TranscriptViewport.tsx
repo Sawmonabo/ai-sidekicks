@@ -13,6 +13,7 @@
 
 import { useLayoutEffect } from "react";
 
+import { LiveRowTimings } from "./LiveRowTimings.js";
 import { EmptyTranscript } from "./EmptyTranscript.js";
 import { VirtualRow, type ViewportRowRenderer } from "./VirtualRow.js";
 import { JumpToLatest } from "./JumpToLatest.js";
@@ -82,6 +83,30 @@ export function TranscriptViewport(props: TranscriptViewportProps): React.JSX.El
     noteShown(props.isShown);
   }, [noteShown, props.isShown]);
 
+  const band = (
+    <DrawnBandContext value={snapshot.nestedBandScreenHeights}>
+      {binding.virtualItems.map((virtualItem) => {
+        const row = snapshot.rows[virtualItem.index];
+        return row === undefined ? null : (
+          <VirtualRow
+            key={virtualItem.key}
+            rowIndex={virtualItem.index}
+            row={row}
+            totalRowCount={snapshot.rows.length}
+            renderRow={props.renderRow}
+            attachRow={binding.attachRow}
+            clock={binding.clock}
+          />
+        );
+      })}
+    </DrawnBandContext>
+  );
+  const rows =
+    import.meta.env.DEV && import.meta.env.RENDERER_VITE_TRANSCRIPT_TIMINGS === "1" ? (
+      <LiveRowTimings active={props.isShown && props.hasActiveTurn === true}>{band}</LiveRowTimings>
+    ) : (
+      band
+    );
   return (
     <ViewportSelectionTrackerContext value={tracker}>
       <TranscriptBodyViewportProvider
@@ -133,22 +158,7 @@ export function TranscriptViewport(props: TranscriptViewportProps): React.JSX.El
                   })}
             >
               {/* Its own value, so a moving band draws again only the windows that read it. */}
-              <DrawnBandContext value={snapshot.nestedBandScreenHeights}>
-                {binding.virtualItems.map((virtualItem) => {
-                  const row = snapshot.rows[virtualItem.index];
-                  return row === undefined ? null : (
-                    <VirtualRow
-                      key={virtualItem.key}
-                      rowIndex={virtualItem.index}
-                      row={row}
-                      totalRowCount={snapshot.rows.length}
-                      renderRow={props.renderRow}
-                      attachRow={binding.attachRow}
-                      clock={binding.clock}
-                    />
-                  );
-                })}
-              </DrawnBandContext>
+              {rows}
             </div>
             {props.tailLine}
             {/*
