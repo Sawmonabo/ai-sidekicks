@@ -5,7 +5,8 @@ import type {
 } from "@ai-sidekicks/contracts/repo/git-reads";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
-import { formatCount } from "#renderer/lib/wire/figures.js";
+import { formatCount, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useBrowserBack } from "#renderer/hooks/useBrowserBack.js";
 import { isPlainEscape, isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import "./BasePicker.css";
@@ -58,6 +59,11 @@ export function BasePicker({
   );
   const first = Math.floor(index / BRANCH_ROWS) * BRANCH_ROWS;
   const visible = filtered.slice(first, first + BRANCH_ROWS);
+  const locale = useClockLocale();
+  const lastUpdated =
+    visible.length > 0 && listing?.countsAsOf !== undefined
+      ? ` · Last updated ${formatZonedDateTime(listing.countsAsOf, locale)}`
+      : "";
   const list = useId();
   function heldByOther(branch: ProjectBranchListEntry): string | undefined {
     return source !== undefined && branch.name !== source && branch.heldBy
@@ -178,6 +184,7 @@ export function BasePicker({
                     : item.name === listing?.defaultBranch
                       ? " · default"
                       : ""}
+                  {lastUpdated}
                 </button>
               </HoverLabel>
             ))}
