@@ -309,7 +309,7 @@ impl SessionMessageService {
         };
         let created_at = self.write_move(send, context, None, progress).await?;
         if result == SessionMessageSent::Queued {
-            self.states.close(&id);
+            self.states.queued(&id);
         }
         Ok((created_at, result))
     }
@@ -461,7 +461,7 @@ impl SessionMessageService {
         self.write_move(send, context, receiver_run_id, Progress::Reading(&event_id))
             .await?;
         if change.state == SessionMessageState::Queued {
-            self.states.close(&change.message_id);
+            self.states.queued(&change.message_id);
             self.drain(target).await?;
         }
         Ok(true)
@@ -674,21 +674,22 @@ impl SessionMessageService {
         if matches!(context.source, MessageSource::Remote(_)) {
             self.receipt_changed();
         }
+        if matches!(progress, Progress::Continued(_))
+            && matches!(
+                send.state,
+                SessionMessageState::NotDelivered | SessionMessageState::Refused
+            )
+        {
+            self.states.close(&send.message_id);
+            self.end_queued_wait(
+                &send.message_id,
+                context,
+                send.reason
+                    .as_deref()
+                    .unwrap_or("The message was not delivered."),
+            );
+        }
         if sender {
-            if matches!(progress, Progress::Continued(_))
-                && matches!(
-                    send.state,
-                    SessionMessageState::NotDelivered | SessionMessageState::Refused
-                )
-            {
-                self.end_queued_wait(
-                    &send.message_id,
-                    context,
-                    send.reason
-                        .as_deref()
-                        .unwrap_or("The message was not delivered."),
-                );
-            }
             self.publish_progress(
                 context,
                 send.state,
@@ -741,6 +742,7 @@ impl SessionMessageService {
         let id = id.to_owned();
         let reason = reason.to_owned();
         tokio::spawn(async move {
+            drop(service.deliveries.acquire(context.target_session_id).await);
             if let Err(error) = service.fail_queued_wait(&id, &context, &reason).await {
                 tracing::error!(
                     error = &error as &(dyn std::error::Error + 'static),

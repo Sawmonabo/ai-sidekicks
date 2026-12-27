@@ -2,13 +2,11 @@
 //! never supplies message text or authorizes a read of the latest turn.
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::peer::stop::PeerTurn;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::session_messages::TerminalTurn;
 use sidekicks_session::agent_tree::read::head::read_run_final_message;
-use sidekicks_session::messaging::paused_queue::read_message_receipt;
+use sidekicks_session::messaging::paused_queue::{read_message_receipt, receiver_opening};
 use sidekicks_store::events::session::read::session_read_bound;
 
-use super::super::waits::read_outcome;
 use super::{
     Delivery, PeerReceipt, ReadLength, SessionMessageService, SessionMessageUpdatedPayload,
     SessionSendError, SessionWaitEnd, State,
@@ -117,10 +115,7 @@ impl SessionMessageService {
                 (Some(_), Some(notice)) => Some(SessionWaitEnd::Failed {
                     notice: notice.clone(),
                 }),
-                (Some(run), None) => {
-                    self.exact_outcome(row, run, send.receiver_turn_number)
-                        .await?
-                }
+                (Some(run), None) => self.exact_outcome(row, run, send.clone()).await?,
                 (None, _) => None,
             }
         } else {
@@ -150,24 +145,22 @@ impl SessionMessageService {
         &self,
         row: &Delivery,
         run: RunId,
-        turn: Option<SafeInt<1>>,
+        send: SessionMessageUpdatedPayload,
     ) -> Result<Option<SessionWaitEnd>, SessionSendError> {
         let session = row.local;
         let bound = session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
         self.directory
             .pool
             .read(ReadLength::Short, move |reader| {
-                if let Some(turn) = turn {
-                    // A provider can confirm the answer before its run finishes.
-                    // A later turn on the same run cannot supply its words.
-                    let answer = read_run_final_message(reader, &session, run, Some(turn), bound)?;
-                    Ok(Some(SessionWaitEnd::Finished {
-                        answer: answer.unwrap_or_default(),
-                    }))
-                } else {
-                    let (_, end) = read_outcome(reader, session, bound, Some(run), false)?;
-                    Ok(end)
-                }
+                let Some((_, turn)) =
+                    receiver_opening(reader, &send, bound)?.filter(|(opening, _)| *opening == run)
+                else {
+                    return Ok(Some(SessionWaitEnd::NotFound {}));
+                };
+                let answer = read_run_final_message(reader, &session, run, Some(turn), bound)?;
+                Ok(Some(SessionWaitEnd::Finished {
+                    answer: answer.unwrap_or_default(),
+                }))
             })
             .await
     }

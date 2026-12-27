@@ -26,7 +26,7 @@ use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_session::agent_tree::read::head::read_run_final_message;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::directory::lookups::session_exists_statement;
-use sidekicks_session::messaging::paused_queue::read_message_receipt;
+use sidekicks_session::messaging::paused_queue::{read_message_receipt, receiver_opening};
 use sidekicks_session::messaging::waits::{SessionWait, SessionWaitStore, WaitTarget};
 use sidekicks_session::queue_store::{CurrentLeadRun, QueueItemReader};
 use sidekicks_session::run::read::RunStateReader;
@@ -60,7 +60,7 @@ pub(super) enum HostedWait<'a> {
     /// A remote observer already selected this run before registration.
     Peer(RunId),
     /// An existing delivery receipt identifies this exact run.
-    Reply(RunId),
+    Reply(RunId, &'a str),
 }
 
 /// Only the original waiting tool call can acquire this receiving turn.
@@ -416,13 +416,21 @@ impl SessionMessageService {
         &self,
         session: SessionId,
         exact: Option<RunId>,
+        message: Option<String>,
         waiting_for_delivery: bool,
     ) -> Result<(Option<RunId>, Option<SessionWaitEnd>), SessionSendError> {
         let bound = session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
         self.directory
             .pool
             .read(ReadLength::Short, move |reader| {
-                read_outcome(reader, session, bound, exact, waiting_for_delivery)
+                read_outcome(
+                    reader,
+                    session,
+                    bound,
+                    exact,
+                    message.as_deref(),
+                    waiting_for_delivery,
+                )
             })
             .await
     }
@@ -432,19 +440,25 @@ impl SessionMessageService {
         session: SessionId,
         watch: HostedWait<'_>,
     ) -> Result<Option<SessionWaitEnd>, SessionSendError> {
-        let (mut exact, waiting_for_delivery) = match watch {
+        let (mut exact, message, waiting_for_delivery) = match watch {
             HostedWait::Local {
                 run,
                 waiting_for_delivery,
+                target,
                 ..
-            } => (run, waiting_for_delivery),
-            HostedWait::Peer(id) | HostedWait::Reply(id) => (Some(id), false),
+            } => (
+                run,
+                target.message_id.map(|id| id.to_string()),
+                waiting_for_delivery,
+            ),
+            HostedWait::Peer(id) => (Some(id), None, false),
+            HostedWait::Reply(id, message) => (Some(id), Some(message.to_owned()), false),
         };
         let mut changed = self.log.change_count(&session);
         let mut deleted = self.log.change_count(&DAEMON_SCOPE_SENTINEL_SESSION_ID);
         loop {
             let (run, end) = self
-                .hosted_outcome(session, exact, waiting_for_delivery)
+                .hosted_outcome(session, exact, message.clone(), waiting_for_delivery)
                 .await?;
             if exact.is_none()
                 && !waiting_for_delivery
@@ -458,7 +472,7 @@ impl SessionMessageService {
             match end {
                 None => {}
                 Some(SessionWaitEnd::NeedsPerson { .. })
-                    if matches!(watch, HostedWait::Reply(_)) => {}
+                    if matches!(watch, HostedWait::Reply(..)) => {}
                 _ => return Ok(end),
             }
             exact = run;
@@ -776,11 +790,12 @@ impl SessionMessageService {
 }
 
 /// Read the exact receiving run, or pin the lead run on the first observation.
-pub(super) fn read_outcome(
+fn read_outcome(
     reader: &rusqlite::Connection,
     session: SessionId,
     bound: i64,
     exact: Option<RunId>,
+    message: Option<&str>,
     waiting_for_delivery: bool,
 ) -> Result<(Option<RunId>, Option<SessionWaitEnd>), SessionSendError> {
     if !session_exists(reader, &session)? {
@@ -812,9 +827,28 @@ pub(super) fn read_outcome(
             }),
         ));
     };
+    let mut turn = None;
+    if let Some(id) = message
+        && (state.is_terminal()
+            || matches!(
+                state,
+                RunState::WaitingForInput | RunState::WaitingForApproval
+            ))
+    {
+        let opening = match read_message_receipt(reader, session, id)? {
+            Some((_, send)) if send.target_session_id == session && send.starts_turn => {
+                receiver_opening(reader, &send, bound)?
+            }
+            _ => None,
+        };
+        let Some((_, number)) = opening.filter(|(opening, _)| *opening == run_id) else {
+            return Ok((Some(run_id), Some(SessionWaitEnd::NotFound {})));
+        };
+        turn = Some(number);
+    }
     let end = match state {
         RunState::Completed => SessionWaitEnd::Finished {
-            answer: read_run_final_message(reader, &session, run_id, None, bound)?
+            answer: read_run_final_message(reader, &session, run_id, turn, bound)?
                 .unwrap_or_default(),
         },
         RunState::WaitingForInput | RunState::WaitingForApproval => {

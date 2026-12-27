@@ -14,11 +14,12 @@ use sidekicks_contracts::session::messaging::{
     SessionWebhookId,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{
-    StoredJsonFault, optional_text_column, text_column,
+    StoredJsonFault, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::read::readable_event_sql;
 
@@ -308,37 +309,49 @@ pub fn receiver_record(
         return Ok(None);
     };
     check_route(send, &arrival)?;
-    // An automatic answer cannot come from a reopened, rolled back or later
-    // turn. A held queue item has no user.message.sent sequence, so its
-    // checkpoint points to the actual turn-start event.
+    let run = receiver_opening(reader, &arrival, read_bound)?.map(|(run, _)| run);
+    Ok(Some((arrival, run)))
+}
+
+/// Only the provider's exact opening or the checkpoint for this message can select a reply.
+/// A reopened, rolled back or hidden opening cannot authorize reading a later answer.
+pub fn receiver_opening(
+    reader: &Connection,
+    send: &SessionMessageUpdatedPayload,
+    read_bound: i64,
+) -> rusqlite::Result<Option<(RunId, SafeInt<1>)>> {
     static OPENING: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "SELECT event.run_id
-          FROM session_checkpoints AS point
-          JOIN session_events AS event ON event.session_id = point.session_id
-             AND event.sequence = point.message_sequence AND event.run_id = point.run_id
-         WHERE point.session_id = @target AND point.turn_opening_id = @id
-           AND event.type = @start AND {}
-           AND NOT EXISTS (SELECT 1 FROM session_events AS later
-             WHERE later.session_id = event.session_id AND later.run_id = event.run_id
-               AND later.sequence > event.sequence AND later.type IN (@start, @rollback))
-         LIMIT 2",
+            "SELECT event.run_id, event.turn_number
+               FROM session_events AS event
+              WHERE event.session_id = @target AND event.type = @start AND {}
+                AND (@run IS NULL OR event.run_id = @run)
+                AND (event.turn_number = @turn OR (@turn IS NULL AND EXISTS (
+                    SELECT 1 FROM session_checkpoints AS point
+                     WHERE point.session_id = event.session_id AND point.run_id = event.run_id
+                       AND point.message_sequence = event.sequence AND point.turn_opening_id = @id)))
+                AND NOT EXISTS (SELECT 1 FROM session_events AS later
+                  WHERE later.session_id = event.session_id AND later.run_id = event.run_id
+                    AND later.sequence > event.sequence AND later.type IN (@start, @rollback))
+              LIMIT 2",
             readable_event_sql("event")
         )
     });
     let mut query = reader.prepare_cached(&OPENING)?;
     let mut rows = query.query(rusqlite::named_params! {
-        "@target": target.text().as_str(), "@id": send.message_id,
+        "@target": send.target_session_id.text().as_str(), "@id": send.message_id,
+        "@run": send.receiver_run_id.map(|id| id.to_string()),
+        "@turn": send.receiver_turn_number.filter(|_| send.receiver_run_id.is_some()).map(i64::from),
         "@start": SessionEventType::AgentTurnStarted.as_str(),
         "@rollback": SessionEventType::AgentRunRolledBack.as_str(),
         "@read_bound": read_bound,
     })?;
-    let run = match rows.next()? {
-        Some(row) => Some(text_column(row, 0, |text| RunId::new(&text))?),
-        None => return Ok(Some((arrival, None))),
+    let Some(row) = rows.next()? else {
+        return Ok(None);
     };
-    let unique = if rows.next()?.is_none() { run } else { None };
-    Ok(Some((arrival, unique)))
+    let run = text_column(row, 0, |text| RunId::new(&text))?;
+    let turn = safe_int_column(row, 1)?;
+    Ok(rows.next()?.is_none().then_some((run, turn)))
 }
 
 /// A late reply must not wake a session after the exchange was interrupted.

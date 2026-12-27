@@ -279,6 +279,38 @@ impl SendStates {
         true
     }
 
+    /// Only a still-running terminal carries process authority across a queue hold.
+    pub(super) fn queued(&self, id: &str) {
+        let mut open = self.lock();
+        if let Some(entry) = open.get_mut(id)
+            && entry.terminal.is_some()
+        {
+            entry.state = Some(SessionMessageState::Queued);
+            entry.run_id = None;
+            entry.peer_turn_number = None;
+            entry.turn_record = None;
+        } else {
+            open.remove(id);
+        }
+    }
+
+    /// A queue row can reuse the live terminal proof only for its original exchange.
+    pub(super) fn resume(&self, delivery: &SessionMessageDelivery, context: SendContext) -> bool {
+        {
+            let mut open = self.lock();
+            if let Some(entry) = open.get_mut(&delivery.message_id.to_string())
+                && entry.state == Some(SessionMessageState::Queued)
+                && entry.context.source == context.source
+                && entry.context.target_session_id == context.target_session_id
+                && entry.context.selected_conversation == context.selected_conversation
+            {
+                entry.state = None;
+                return true;
+            }
+        }
+        self.open(delivery, context, None)
+    }
+
     /// A reservation alone cannot release a long call. Keep any reading the
     /// driver published before it returned its acceptance.
     pub(super) fn accepted(&self, message_id: &str) {

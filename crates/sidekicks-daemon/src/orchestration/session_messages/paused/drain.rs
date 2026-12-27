@@ -6,13 +6,15 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_provider::driver::contract::error::{DriverError, is_session_turn_in_flight};
-use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
-    SessionMessageTarget,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt, SessionMessageSender,
+    SessionMessageSent, SessionMessageTarget,
 };
-use sidekicks_session::messaging::paused_queue::{MessageSource, attempt_statement, next_held};
+use sidekicks_session::messaging::paused_queue::{
+    HeldMessage, MessageSource, attempt_statement, next_held, receiver_record,
+};
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::read::session_read_bound;
 
 impl SessionMessageService {
     pub(super) async fn drain(&self, target: SessionId) -> Result<(), SessionSendError> {
@@ -60,6 +62,67 @@ impl SessionMessageService {
             let mut send = held.send.clone();
             let webhook = matches!(held.source, MessageSource::Webhook(_));
             let remote = matches!(held.source, MessageSource::Remote(_));
+            // A reserved message might have arrived before a crash or a lost answer.
+            // A grant controls dispatch, never observation of a previous handoff.
+            if held.attempts > 0 {
+                let receipt = self.queued_receipt(&held, &context, &delivery).await;
+                match receipt {
+                    Ok(SessionMessageReceipt::Absent)
+                        if held.attempts == 1 && !webhook && !remote => {}
+                    Ok(SessionMessageReceipt::Absent) => {
+                        send.state = SessionMessageState::NotDelivered;
+                        send.reason = Some("The provider did not take this message.".into());
+                        self.write_move(send, &context, None, Progress::Continued(&held))
+                            .await?;
+                        continue;
+                    }
+                    result => {
+                        // Keep uncertainty on the same open index as a send awaiting an echo.
+                        // The queue transfer commits the actual receipt before releasing its wait.
+                        let turn = match result {
+                            Ok(SessionMessageReceipt::Delivered { turn_record }) => {
+                                send.state = SessionMessageState::Delivered;
+                                turn_record.filter(|_| {
+                                    matches!(delivery.kind, SessionMessageKind::Message { .. })
+                                })
+                            }
+                            other => {
+                                if let Err(error) = other
+                                    && !webhook
+                                {
+                                    tracing::warn!(
+                                        error = &error as &(dyn std::error::Error + 'static),
+                                        "could not verify a queued message"
+                                    );
+                                }
+                                send.state = SessionMessageState::Sent;
+                                None
+                            }
+                        };
+                        send.receiver_run_id = turn
+                            .as_deref()
+                            .and_then(|id| sidekicks_contracts::run::id::RunId::new(id).ok());
+                        send.starts_turn = send.receiver_run_id.is_some();
+                        send.receiver_turn_number = None;
+                        self.write_move(
+                            send.clone(),
+                            &context,
+                            send.receiver_run_id,
+                            Progress::Continued(&held),
+                        )
+                        .await?;
+                        if !self.states.resume(&delivery, context.clone()) {
+                            return Err(SessionSendError::Denied);
+                        }
+                        if send.state == SessionMessageState::Delivered {
+                            self.resume_receipt(send, context, turn);
+                        } else {
+                            self.states.accepted(&send.message_id);
+                        }
+                        continue;
+                    }
+                }
+            }
             if remote
                 && held.attempts == 0
                 && matches!(delivery.kind, SessionMessageKind::Message { .. })
@@ -92,69 +155,14 @@ impl SessionMessageService {
             if !self.can_drain(target, held.source).await? {
                 break;
             }
-            if held.attempts > 0 {
-                // A restart can lose a provider answer even before the handoff
-                // event commits. Never treat a failed lookup as an absent id.
-                let listing = self.directory.read_entries().await?;
-                let Some(entry) = Self::recipient(&listing, &context, &delivery.kind) else {
-                    if !self.can_drain(target, held.source).await? {
-                        break;
-                    }
-                    send.state = SessionMessageState::NotDelivered;
-                    send.reason =
-                        Some("The original receiving conversation could not be verified.".into());
-                    self.write_move(send, &context, None, Progress::Continued(&held))
-                        .await?;
-                    continue;
-                };
-                let driver = self.directory.providers.lookup(&entry.provider)?;
-                let lookup = driver
-                    .find_taken_messages(FindTakenMessagesParams {
-                        session_id: target,
-                        run_id: send.receiver_run_id,
-                        message_ids: vec![delivery.message_id],
-                    })
-                    .await;
-                match lookup {
-                    Ok(result) if result.taken == [delivery.message_id] => {
-                        send.state = SessionMessageState::Delivered;
-                    }
-                    Ok(result)
-                        if result.unreadable.is_empty()
-                            && result.taken.is_empty()
-                            && held.attempts == 1
-                            && !webhook
-                            && !remote => {}
-                    Ok(_) => {
-                        send.state = SessionMessageState::NotDelivered;
-                        send.reason = Some("The provider could not confirm delivery.".to_owned());
-                    }
-                    Err(error) => {
-                        if !webhook {
-                            tracing::warn!(error = &error as &(dyn std::error::Error + 'static), session_id = %target, "could not verify a queued message");
-                        }
-                        send.state = SessionMessageState::NotDelivered;
-                        send.reason = Some("The provider could not confirm delivery.".to_owned());
-                    }
-                }
-                if matches!(
-                    send.state,
-                    SessionMessageState::Delivered | SessionMessageState::NotDelivered
-                ) {
-                    self.write_move(send, &context, None, Progress::Continued(&held))
-                        .await?;
-                    continue;
-                }
-                if !self.can_drain(target, held.source).await? {
-                    break;
-                }
-            }
             self.writer
                 .write(vec![attempt_statement(&held, true)])
                 .await
                 .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
             let changes = webhook.then(|| self.log.change_count(&target));
-            self.states.open(&delivery, context.clone(), None);
+            if !self.states.resume(&delivery, context.clone()) {
+                return Err(SessionSendError::Denied);
+            }
             let result = self.hand_over(delivery, &context, None, false).await;
             let result = match result {
                 Err(SessionSendError::Driver(error))
@@ -166,7 +174,7 @@ impl SessionMessageService {
             };
             match result {
                 Ok(SessionMessageSent::Queued) => {
-                    self.states.close(&send.message_id);
+                    self.states.queued(&send.message_id);
                     self.writer
                         .write(vec![attempt_statement(&held, false)])
                         .await
@@ -177,22 +185,9 @@ impl SessionMessageService {
                     break;
                 }
                 Ok(result) => (send.state, send.reason) = initial_state(&result),
-                Err(SessionSendError::Driver(DriverError::Unanswered(_))) if webhook || remote => {
-                    // The provider may have taken it. Keep the reservation for a
-                    // receipt lookup, never a second dispatch.
-                    self.states.close(&send.message_id);
+                Err(SessionSendError::Driver(DriverError::Unanswered(_))) => {
+                    self.states.queued(&send.message_id);
                     continue;
-                }
-                Err(error @ SessionSendError::Driver(DriverError::Unanswered(_))) => {
-                    // A transport failure can come after the provider took the message.
-                    // Keep its original id for the history check on the next drain.
-                    self.states.close(&send.message_id);
-                    tracing::warn!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        session_id = %target,
-                        "could not confirm a message, leaving it queued"
-                    );
-                    break;
                 }
                 Err(error) => {
                     send.state = SessionMessageState::NotDelivered;
@@ -203,12 +198,35 @@ impl SessionMessageService {
                     });
                 }
             }
-            if send.state != SessionMessageState::Sent {
-                self.states.close(&send.message_id);
-            }
             self.write_move(send, &context, None, Progress::Continued(&held))
                 .await?;
         }
         Ok(())
+    }
+
+    async fn queued_receipt(
+        &self,
+        held: &HeldMessage,
+        context: &super::SendContext,
+        delivery: &SessionMessageDelivery,
+    ) -> Result<SessionMessageReceipt, SessionSendError> {
+        let target = context.target_session_id;
+        if (self.directory.read_damaged_from_sequence)(&target).is_some() {
+            return Ok(SessionMessageReceipt::Unconfirmed);
+        }
+        let bound = session_read_bound(&*self.directory.read_damaged_from_sequence, &target, None);
+        let original = held.send.clone();
+        let Some((_, opening)) = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                receiver_record(reader, &original, bound).map_err(SessionSendError::from)
+            })
+            .await?
+        else {
+            return Ok(SessionMessageReceipt::Unconfirmed);
+        };
+        self.provider_receipt(context, &delivery.kind, delivery.message_id, opening)
+            .await
     }
 }

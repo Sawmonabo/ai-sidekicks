@@ -204,9 +204,6 @@ impl SessionMessageService {
         }
         let receipt = match receipt {
             Some(receipt) => receipt,
-            None if !self.sender_allowed(&context, send, id).await? => {
-                SessionMessageReceipt::Absent
-            }
             None => self.provider_receipt(&context, kind, id, opening).await?,
         };
         let reading = match receipt {
@@ -234,7 +231,43 @@ impl SessionMessageService {
         self.advance(change).await
     }
 
-    async fn provider_receipt(
+    /// The queue transfer already committed the receipt and wait binding.
+    /// Release its gate before the wait can send a wake in the opposite direction.
+    pub(super) fn resume_receipt(
+        &self,
+        send: SessionMessageUpdatedPayload,
+        context: SendContext,
+        turn: Option<String>,
+    ) {
+        let reading = SessionMessageReading::Delivered {
+            message_id: send.message_id.clone(),
+            turn_record: turn.clone(),
+        };
+        let Some(change) = self.states.read(&reading, None) else {
+            return;
+        };
+        let Some(service) = self.own.upgrade() else {
+            return;
+        };
+        tokio::spawn(async move {
+            drop(service.deliveries.acquire(send.target_session_id).await);
+            if context.waiting
+                && let Err(error) = service
+                    .follow_delivery(&send.message_id, &context, turn)
+                    .await
+            {
+                tracing::error!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "could not follow a recovered delivery"
+                );
+            }
+            if change.starts_turn {
+                service.follow_answer(send);
+            }
+        });
+    }
+
+    pub(super) async fn provider_receipt(
         &self,
         context: &SendContext,
         kind: &SessionMessageKind,
@@ -298,7 +331,9 @@ impl SessionMessageService {
         tokio::spawn(async move {
             let answer = async {
                 if let Some(run) = run {
-                    return service.observe_hosted(target, HostedWait::Reply(run)).await;
+                    return service
+                        .observe_hosted(target, HostedWait::Reply(run, &message_id))
+                        .await;
                 }
                 if send.is_terminal_target
                     && let Ok(turn) = serde_json::from_str::<TerminalTurn>(&turn_record)
@@ -325,13 +360,13 @@ impl SessionMessageService {
                     turn_record,
                     notice,
                 },
+                Ok(Some(SessionWaitEnd::NotFound {})) => SessionMessageReading::Failed {
+                    message_id,
+                    turn_record,
+                    notice: "The original receiving turn is no longer available.".into(),
+                },
                 Ok(
-                    None
-                    | Some(
-                        SessionWaitEnd::NeedsPerson { .. }
-                        | SessionWaitEnd::Deleted {}
-                        | SessionWaitEnd::NotFound {},
-                    ),
+                    None | Some(SessionWaitEnd::NeedsPerson { .. } | SessionWaitEnd::Deleted {}),
                 ) => return,
                 Err(error) => {
                     tracing::warn!(

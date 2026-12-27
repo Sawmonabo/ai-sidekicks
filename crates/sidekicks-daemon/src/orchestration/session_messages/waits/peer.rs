@@ -77,7 +77,7 @@ impl SessionMessageService {
                 }
                 Some(PeerWaitTurn::Terminal { .. }) => return Ok(missing()),
                 None => {
-                    let (run, end) = self.hosted_outcome(session, None, false).await?;
+                    let (run, end) = self.hosted_outcome(session, None, None, false).await?;
                     if end.is_none()
                         && let Some(run_id) = run
                     {
