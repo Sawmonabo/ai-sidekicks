@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use sidekicks_contracts::command::{BridgeWait, BridgeWaitId};
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use tokio::sync::oneshot;
@@ -31,6 +32,15 @@ pub struct BridgeWaitRegistration<'a> {
     session: SessionId,
     id: BridgeWaitId,
     request: oneshot::Receiver<oneshot::Sender<()>>,
+}
+
+/// A bridge wait returns when the child ends, pauses or needs the person.
+pub fn should_wait_for_child(state: RunState) -> bool {
+    !state.is_terminal()
+        && !matches!(
+            state,
+            RunState::WaitingForInput | RunState::WaitingForApproval | RunState::Paused
+        )
 }
 
 impl RunningCommandSets {
@@ -73,7 +83,7 @@ impl RunningCommandSets {
             .lock()
             .get_mut(&session)
             .and_then(|commands| commands.waits.calls.get_mut(&wait.wait_id))
-            .filter(|call| call.target == wait && call.offered && Instant::now() < call.until)
+            .filter(|call| call.target == wait && call.is_foreground(Instant::now()))
             .and_then(|call| call.request.take());
         let Some(request) = request else { return false };
         let (receipt, accepted) = oneshot::channel();
@@ -113,13 +123,14 @@ impl BridgeWaitRegistration<'_> {
             return false;
         };
         let child = call.target.child_run_id;
-        let accepted = Instant::now() < call.until;
+        let now = Instant::now();
+        let accepted = call.is_foreground(now);
         if accepted
             && !commands
                 .waits
                 .calls
                 .values()
-                .any(|other| other.offered && other.target.child_run_id == child)
+                .any(|other| other.target.child_run_id == child && other.is_foreground(now))
         {
             commands.waits.background.insert(child);
         }
@@ -155,9 +166,10 @@ impl BridgeWaits {
     }
 
     pub(super) fn foreground(&self) -> Vec<BridgeWait> {
+        let now = Instant::now();
         self.calls
             .values()
-            .filter(|call| call.offered)
+            .filter(|call| call.is_foreground(now))
             .map(|call| call.target)
             .collect()
     }
@@ -166,13 +178,22 @@ impl BridgeWaits {
         self.background.iter().copied().collect()
     }
 
-    pub(super) fn end_run(&mut self, run: RunId) -> bool {
-        let mut changed = self.background.remove(&run);
+    // A pause or question ends waits on this run. Only an ending also withdraws waits
+    // made by this run and clears the person's earlier move to the background.
+    pub(super) fn retire_waits(&mut self, run: RunId, run_ended: bool) -> bool {
+        let mut changed = run_ended && self.background.remove(&run);
         self.calls.retain(|_, call| {
-            let ended = call.target.caller_run_id == run || call.target.child_run_id == run;
+            let ended =
+                call.target.child_run_id == run || (run_ended && call.target.caller_run_id == run);
             changed |= ended && call.offered;
             !ended
         });
         changed
+    }
+}
+
+impl PendingWait {
+    fn is_foreground(&self, now: Instant) -> bool {
+        self.offered && now < self.until
     }
 }

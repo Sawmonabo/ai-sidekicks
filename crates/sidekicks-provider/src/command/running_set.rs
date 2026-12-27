@@ -67,7 +67,7 @@ pub use test_support::{
     TEST_COMMAND_BINDING, TestCommandStart, test_bound_running_command_sets,
     unbound_running_command_sets,
 };
-pub use waits::BridgeWaitRegistration;
+pub use waits::{BridgeWaitRegistration, should_wait_for_child};
 
 /// A session's current binding for usage readings without a known run.
 pub type SessionBindingLookup = Arc<dyn Fn(&SessionId) -> Option<RuntimeBindingId> + Send + Sync>;

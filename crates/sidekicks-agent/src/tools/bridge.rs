@@ -235,8 +235,9 @@ pub const TOOLS: [AgentTool; 6] = [
                       Each call returns within 10 seconds with the agent still working and its \
                       output so far, or with how it ended and its answer.",
             body: "{\"handle\": \"h-3\"}\n\n\
-                   Call agent_wait again when you need an update. Between calls, do work that \
-                   does not depend on its answer. If the person steered or stopped \
+                   A wait can return early while the subagent keeps working. Continue your own \
+                   work without waiting for its answer. Call agent_wait again when you need \
+                   an update. If the person steered or stopped \
                    the agent from its row, the result says so. Pass that on to whoever asked you.",
         },
         CallbackToolGate::Read,

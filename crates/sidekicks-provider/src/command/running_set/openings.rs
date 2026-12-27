@@ -7,12 +7,13 @@ use std::sync::LazyLock;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::transcript::run_facts::RunStateEventType;
 use sidekicks_contracts::transcript::turn_attribution::transcript_tool_call_id_of;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::events::session::followers::CommittedEvent;
 
-use super::{RunningCommandSets, SessionCommands};
+use super::{RunningCommandSets, SessionCommands, should_wait_for_child};
 use crate::driver::agent_tools::SHELL_RUN;
 use crate::mcp::tool_name::compose_tool_server_tool_name;
 use crate::port::running_command_publisher::CommandStart;
@@ -55,13 +56,18 @@ impl RunningCommandSets {
         let Some(run) = envelope.run() else { return };
         let run_id = run.run_id;
         let session = envelope.session_id();
-        if kind == SessionEventType::AgentRunRolledBack
-            || RunStateEventType::try_from(kind).is_ok_and(|event| event.state().is_terminal())
-        {
+        let state = RunStateEventType::try_from(kind)
+            .ok()
+            .map(RunStateEventType::state);
+        let run_ended = kind == SessionEventType::AgentRunRolledBack
+            || state.is_some_and(RunState::is_terminal);
+        if run_ended || state.is_some_and(|state| !should_wait_for_child(state)) {
             let mut sessions = self.lock();
             if let Some(commands) = sessions.get_mut(&session) {
-                commands.openings.0.retain(|(run, _, _)| *run != run_id);
-                if commands.waits.end_run(run_id) {
+                if run_ended {
+                    commands.openings.0.retain(|(run, _, _)| *run != run_id);
+                }
+                if commands.waits.retire_waits(run_id, run_ended) {
                     commands.publish_commands();
                 }
                 SessionCommands::prune(&mut sessions, session);

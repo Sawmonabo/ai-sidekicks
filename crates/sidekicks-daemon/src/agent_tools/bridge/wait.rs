@@ -19,6 +19,7 @@ use sidekicks_contracts::run::queue::{
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
+use sidekicks_provider::command::running_set::should_wait_for_child;
 use sidekicks_provider::driver::callback_tool::{CallbackToolResult, CallbackToolStanding};
 use sidekicks_session::agent_tree::agent_queue_handle;
 use sidekicks_session::agent_tree::read::head::{
@@ -39,9 +40,6 @@ use tokio::time::Instant;
 
 use super::handler::completed;
 use super::{AgentBridge, BridgeResult, HandleKey, Peer};
-
-const RELEASED_WAIT: &str =
-    " The person released this wait. Continue without waiting for the subagent.";
 
 // A report that reaches its deadline during commit keeps the hold until the writer answers.
 static STEER_REPORTS: LazyLock<KeyedLock<HandleKey>> = LazyLock::new(KeyedLock::new);
@@ -231,7 +229,6 @@ impl AgentBridge {
         peer: &Peer,
         deadline: &WaitDeadline,
         standing: &CallbackToolStanding,
-        release: &str,
     ) -> BridgeResult<Option<CallbackToolResult>> {
         let (session, number) = peer.key();
         let run = peer.run_id;
@@ -336,10 +333,11 @@ impl AgentBridge {
             Some(Err(WriteError::Refused { .. })) => return Ok(None),
             Some(Err(error)) => return Err(error.into()),
             None if settling => {
-                return Ok(Some(completed(format!(
-                    "The person sent it a message from its row. The wait ended before \
-                     the service confirmed the report.{release}"
-                ))));
+                return Ok(Some(completed(
+                    "The person sent it a message from its row. The wait ended before the \
+                     service confirmed the report."
+                        .into(),
+                )));
             }
             None => {
                 return Err("the wait ended before the agent's message could be confirmed".into());
@@ -351,7 +349,7 @@ impl AgentBridge {
             words
         };
         Ok(Some(completed(format!(
-            "The person sent it a message from its row: \"{words}\".{release}"
+            "The person sent it a message from its row: \"{words}\"."
         ))))
     }
 
@@ -378,16 +376,7 @@ impl AgentBridge {
                     .await?
                     .ok_or("the peer's run is no longer present")?
                     .state;
-                Ok::<_, CallbackToolPortError>(
-                    !state.is_terminal()
-                        && !matches!(
-                            state,
-                            RunState::WaitingForInput
-                                | RunState::WaitingForApproval
-                                | RunState::Paused
-                        )
-                        && current(),
-                )
+                Ok::<_, CallbackToolPortError>(should_wait_for_child(state) && current())
             };
             changes.borrow_and_update();
             if !needs_wait().await? {
@@ -422,8 +411,7 @@ impl AgentBridge {
                 }
             }
         }
-        let release = if released { RELEASED_WAIT } else { "" };
-        if let Some(answer) = self.take_steer(peer, &deadline, standing, release).await? {
+        if let Some(answer) = self.take_steer(peer, &deadline, standing).await? {
             return Ok(answer);
         }
         let bound = self.bound(session);
@@ -477,7 +465,7 @@ impl AgentBridge {
         let output = output.unwrap_or_default();
         Ok(completed(match state {
             RunState::WaitingForInput => {
-                let next = if released { release } else { " Keep waiting." };
+                let next = if released { "" } else { " Keep waiting." };
                 format!(
                     "{label} asked the person a question and is waiting for their answer.{next}"
                 )
@@ -504,7 +492,7 @@ impl AgentBridge {
             | RunState::WaitingForApproval
             | RunState::Pausing
             | RunState::Paused => format!(
-                "{label} is {}.{release} Output so far:\n{output}",
+                "{label} is {}. Output so far:\n{output}",
                 Peer::status(state)
             ),
         }))
