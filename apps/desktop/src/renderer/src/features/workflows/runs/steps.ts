@@ -5,10 +5,7 @@
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { attachedToolIds } from "../canvas/nodes.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import type {
-  WorkflowStepStatus,
-  WorkflowWaitCause,
-} from "@ai-sidekicks/contracts/workflow/run/status";
+import type { WorkflowWaitCause } from "@ai-sidekicks/contracts/workflow/run/status";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
@@ -36,14 +33,17 @@ export function isLaterStep(step: WorkflowStep, current: WorkflowStep | undefine
   return current === undefined || step.executionIndex > current.executionIndex;
 }
 
-/** The latest execution of any node in this state, by execution order. */
-export function latestStepWith(
-  steps: readonly WorkflowStep[],
-  status: WorkflowStepStatus,
-): WorkflowStep | undefined {
+/** The failed or stopped step to show in the header and open in its panel. */
+export function blockingStep(run: WorkflowRunReadResponse): WorkflowStep | undefined {
+  if (run.status !== "failed" && run.status !== "stopped") return undefined;
+  const nodeId = run.error?.nodeId;
   let latest: WorkflowStep | undefined;
-  for (const step of steps) {
-    if (step.status === status && isLaterStep(step, latest)) {
+  for (const step of run.steps) {
+    if (
+      step.status === run.status &&
+      (nodeId === undefined || step.nodeId === nodeId) &&
+      isLaterStep(step, latest)
+    ) {
       latest = step;
     }
   }

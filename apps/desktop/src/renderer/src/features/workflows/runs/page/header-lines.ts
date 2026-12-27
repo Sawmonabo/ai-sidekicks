@@ -3,7 +3,10 @@
 
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { WorkflowWaitCause } from "@ai-sidekicks/contracts/workflow/run/status";
-import { WORKFLOW_STEP_TIMED_OUT_CODE } from "@ai-sidekicks/contracts/workflow/run/failures";
+import {
+  WORKFLOW_STEP_TIMED_OUT_CODE,
+  type WorkflowStepTimedOutCause,
+} from "@ai-sidekicks/contracts/workflow/run/failures";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
@@ -11,9 +14,9 @@ import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { costFigures } from "../cost.js";
 import { restartLabel, spentAccountWords, stepSubject, WAIT_CAUSE_WORDS } from "../../words.js";
-import { hasQuietWait, isGoing } from "../controls.js";
-import { currentStep, isPersonWaitCause, latestStepWith } from "../steps.js";
-import { liveStepWords } from "../row.js";
+import { isGoing, runHeaderControlAvailability } from "../controls.js";
+import { blockingStep, currentStep, isPersonWaitCause } from "../steps.js";
+import { liveStepPosition, liveStepWords } from "../row.js";
 import { credentialRemedy, isPersonWaitTimeout } from "./step/receipts.js";
 
 /** One stretch of the live line; `isAttention` marks the one blocker that needs a person. */
@@ -42,7 +45,7 @@ interface RunHeaderNames {
   readonly workflowName: string | undefined;
 }
 
-/** What a failed run needs, unless the failure was a person's wait running out. */
+/** The default action for a parked failure. */
 const FIX_AND_RESUME = "Fix it and press Resume, or cancel the run";
 
 /** What a run that has nothing left to do needs. */
@@ -63,16 +66,14 @@ export function runHeaderLines(
     case "running":
       return { happened: [`${runName} is running`], needs: "Nothing · it is still going" };
     case "waiting":
-      return hasQuietWait(run)
-        ? runWaitingStepLine(run, names.nodeName, runName)
-        : waitingLines(run, names);
+      return waitingLines(run, names, runName);
     case "stopped": {
-      const step = latestStepWith(run.steps, "stopped");
+      const step = blockingStep(run);
       const kind = step === undefined ? undefined : names.nodeKind(step.nodeId);
       return { name: runName, step: [restartLabel(kind)] };
     }
     case "failed":
-      return failedLines(run, latestStepWith(run.steps, "failed"), names);
+      return failedLines(run, names);
     case "succeeded":
       return { happened: [`${runName} finished every step`], needs: NOTHING_FINISHED };
     case "canceled":
@@ -96,14 +97,7 @@ export function runLiveLine(run: WorkflowRunReadResponse): readonly RunLiveLineP
   }
   const parts: RunLiveLinePart[] = [];
   if (run.liveStep !== undefined) {
-    parts.push(
-      plain([
-        "Step ",
-        { wire: formatCount(run.liveStep.index) },
-        " of ",
-        { wire: formatCount(run.liveStep.total) },
-      ]),
-    );
+    parts.push(plain(["Step ", ...liveStepPosition(run.liveStep)]));
   }
   const live = currentStep(run);
   if (live?.waitCause !== undefined) {
@@ -129,50 +123,53 @@ export function chainRunsWords(runCount: number): readonly FigureSentencePart[] 
  * read refuses a waiting run with no waiting step, so a missing one here is a broken contract and
  * throws.
  */
-function runWaitingStepLine(
+function waitingLines(
   run: WorkflowRunReadResponse,
-  nodeName: (nodeId: string) => string,
+  names: RunHeaderNames,
   runName: string,
 ): RunHeaderLines {
   const step = currentStep(run);
   if (step === undefined) {
     throw new Error(`The waiting run ${run.workflowRunId} carries no step that waits.`);
   }
+  if (step.waitCause === "account") {
+    const until = step.resumeAt === undefined ? "" : " until the window resets";
+    return {
+      happened: [
+        `The ${spentAccountWords(step.waitAccount, names.providerSections)} is spent${until}`,
+      ],
+      needs: "Nothing until the account can run again",
+    };
+  }
   const line =
     run.liveStep === undefined
-      ? [nodeName(step.nodeId)]
+      ? [names.nodeName(step.nodeId)]
       : ["Step ", ...liveStepWords(run.liveStep)];
-  const deadlineAt = step.waitCause === "timer" ? step.resumeAt : step.waitDeadlineAt;
+  const deadlineAt = waitDeadline(step);
   return deadlineAt === undefined
     ? { name: runName, step: line }
     : { name: runName, step: [...line, " · until"], until: deadlineAt };
 }
 
-/**
- * The lines of a waiting run, read from the step that waits. The run read refuses a waiting run
- * with no waiting step, so a missing one here is a broken contract and throws.
- */
-function waitingLines(run: WorkflowRunReadResponse, names: RunHeaderNames): RunHeaderLines {
-  const step = currentStep(run);
-  if (step?.waitCause !== "account") {
-    throw new Error(`The waiting run ${run.workflowRunId} carries no account that waits.`);
-  }
-  const until = step.resumeAt === undefined ? "" : " until the window resets";
-  return {
-    happened: [
-      `The ${spentAccountWords(step.waitAccount, names.providerSections)} is spent${until}`,
-    ],
-    needs: "Nothing until the account can run again",
-  };
+function waitDeadline(step: WorkflowStep): string | undefined {
+  return step.waitCause === "timer" ? step.resumeAt : step.waitDeadlineAt;
 }
 
-function failedLines(
-  run: WorkflowRunReadResponse,
-  step: WorkflowStep | undefined,
-  names: RunHeaderNames,
-): RunHeaderLines {
+function failedLines(run: WorkflowRunReadResponse, names: RunHeaderNames): RunHeaderLines {
+  const needs =
+    runHeaderControlAvailability("resume", run).kind === "allowed"
+      ? FIX_AND_RESUME
+      : NOTHING_FINISHED;
+  // A run cap can end a parked run without replacing its step's earlier failure.
+  if (
+    run.error?.code === WORKFLOW_STEP_TIMED_OUT_CODE &&
+    run.error.details?.["cause"] === ("runCap" satisfies WorkflowStepTimedOutCause)
+  ) {
+    return { happened: [run.error.message], needs };
+  }
+  const step = blockingStep(run);
   if (step === undefined) {
-    return { happened: [run.error?.message ?? "This run failed"], needs: FIX_AND_RESUME };
+    return { happened: [run.error?.message ?? "This run failed"], needs };
   }
   const remedy = credentialRemedy(step);
   if (remedy !== undefined && step.error !== undefined) {
@@ -186,15 +183,15 @@ function failedLines(
       happened: [`${subject} timed out`],
       needs: isPersonWaitTimeout(step, kind)
         ? "Press Retry from this step to wait for an answer again"
-        : FIX_AND_RESUME,
+        : needs,
     };
   }
   if (step.resolution?.kind === "declined") {
-    return { happened: [`${subject} was declined`], needs: FIX_AND_RESUME };
+    return { happened: [`${subject} was declined`], needs };
   }
   return {
     happened: [`${subject} failed `, ...failedTimes(step.attempt)],
-    needs: FIX_AND_RESUME,
+    needs,
   };
 }
 
@@ -219,7 +216,7 @@ function waitingParts(
   step: WorkflowStep,
   cause: WorkflowWaitCause,
 ): RunLiveLinePart[] {
-  const deadlineAt = step.waitCause === "timer" ? step.resumeAt : step.waitDeadlineAt;
+  const deadlineAt = waitDeadline(step);
   const blocker: RunLiveLinePart = {
     words: [`waiting on ${WAIT_CAUSE_WORDS[cause]}${deadlineAt === undefined ? "" : " until"}`],
     at: deadlineAt,

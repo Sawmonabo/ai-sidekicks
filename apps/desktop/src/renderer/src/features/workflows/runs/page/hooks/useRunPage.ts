@@ -14,7 +14,7 @@ import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/use
 import { useRunRead } from "#renderer/features/workflows/hooks/useRunRead.js";
 import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
 import type { WorkflowReadSources } from "#renderer/features/workflows/reading.js";
-import { currentStep, isPersonWaitCause, latestStepWith } from "../../steps.js";
+import { blockingStep, currentStep, isPersonWaitCause } from "../../steps.js";
 import { stepKeyText, type StepAddress } from "../step/address.js";
 import type { HeldStepAnswer } from "../step/held-answer.js";
 import { recordReadFailure } from "../read-failure.js";
@@ -80,12 +80,15 @@ export function useRunPage(options: {
   }>();
   // The step the page opened on, kept once the run is first read: a wait answered elsewhere
   // leaves the panel on its receipt rather than closing it.
+  const waiting = personWaitStep(run);
   const [opened, setOpened] = useState<{ readonly nodeId: string | undefined } | undefined>();
+  const opening =
+    opened === undefined && run !== undefined ? (blockingStep(run) ?? waiting)?.nodeId : undefined;
   useEffect(() => {
     if (run !== undefined && opened === undefined) {
-      setOpened({ nodeId: openingNode(run) });
+      setOpened({ nodeId: opening });
     }
-  }, [run, opened]);
+  }, [run, opened, opening]);
   const [answers, setAnswers] = useState<ReadonlyMap<string, HeldStepAnswer>>(() => new Map());
 
   const isMissing =
@@ -114,7 +117,6 @@ export function useRunPage(options: {
   );
   // `Answer this run` with no answer on screen opens the panel on the step waiting on a person,
   // and the press goes on to that step's answer once it is offered.
-  const waiting = personWaitStep(run);
   const subject = waiting === undefined ? undefined : stepKeyText(waiting);
   useWorkflowCommandTarget(
     answerThisRun,
@@ -157,20 +159,13 @@ export function useRunPage(options: {
     isRunMissing: isMissing,
     readRunAgain,
     document,
-    selectedNodeId: (picked ?? opened ?? { nodeId: openingNode(run) }).nodeId,
+    selectedNodeId: (picked ?? opened ?? { nodeId: opening }).nodeId,
     selectedExecution: picked?.executionIndex,
     selectNode,
     hasLocalQuestion: waiting !== undefined && waiting.waitCause !== "chain",
     answers,
     holdAnswered,
   };
-}
-
-/** The node the panel opens on, where a step needs an answer, a fix or a restart. */
-function openingNode(run: WorkflowRunReadResponse | undefined): string | undefined {
-  return run?.status === "failed" || run?.status === "stopped"
-    ? latestStepWith(run.steps, run.status)?.nodeId
-    : personWaitStep(run)?.nodeId;
 }
 
 function personWaitStep(run: WorkflowRunReadResponse | undefined): WorkflowStep | undefined {

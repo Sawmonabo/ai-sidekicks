@@ -41,7 +41,7 @@ import { useRunList } from "./hooks/useRunList.js";
 import { AttachmentChip } from "#renderer/components/AttachmentChip/AttachmentChip.js";
 import { useRunDocument } from "./page/hooks/useRunDocument.js";
 import { NO_RUN_FILTERS } from "./filters.js";
-import { liveStepWords, rowDuration } from "./row.js";
+import { hasLiveDuration, liveStepWords, rowDuration } from "./row.js";
 import { OlderRuns } from "./components/OlderRuns.js";
 import { currentStep } from "./steps.js";
 import { runDurationWords } from "./duration.js";
@@ -208,7 +208,7 @@ function SessionRuns({
   const history = compact ? undefined : answer?.response.runs;
   const nowMs = useRunTimesNow({
     drawn: [history],
-    isTicking: history?.some((run) => run.durationMs === undefined && isGoing(run.status)) ?? false,
+    isTicking: history?.some(hasLiveDuration) ?? false,
     namesDays: history !== undefined && history.length > 0,
     isPartOfDayShown: false,
   });

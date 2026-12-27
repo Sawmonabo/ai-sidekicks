@@ -35,7 +35,7 @@ import { RunsTable } from "./components/RunsTable.js";
 import { useHaveBothSettled } from "./hooks/useHaveBothSettled.js";
 import type { RunFiltersHold } from "./hooks/useRunFilters.js";
 import { useRunTimesNow } from "../hooks/useRunTimesNow.js";
-import { isGoing } from "./controls.js";
+import { hasLiveDuration } from "./row.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { NO_RUN_FILTERS, hasRunFilters, noRunMatchSentence } from "./filters.js";
 import type { RunListAnswer, RunListAsk } from "./list-pages.js";
@@ -91,8 +91,7 @@ export function RunsTab(props: RunsTabProps): React.JSX.Element {
     props.answeredCount > 0;
   const nowMs = useRunTimesNow({
     drawn: haveBothSettled ? [runs, attentionEntries, isPartOfDayShown] : [],
-    isTicking:
-      haveBothSettled && runs.some((run) => run.durationMs === undefined && isGoing(run.status)),
+    isTicking: haveBothSettled && runs.some(hasLiveDuration),
     namesDays:
       haveBothSettled &&
       (runs.length > 0 ||

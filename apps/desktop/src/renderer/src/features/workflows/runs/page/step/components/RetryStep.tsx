@@ -27,11 +27,7 @@ export function RetryStep(props: {
   return (
     <RunControl
       label="Retry from this step"
-      availability={
-        step === undefined
-          ? { kind: "refused", reason: "Retry · this step was not reached" }
-          : retryAvailability(run, step)
-      }
+      availability={retryAvailability(run, step)}
       act={retry.state}
       onPress={() => {
         if (step !== undefined) retry.take(step);

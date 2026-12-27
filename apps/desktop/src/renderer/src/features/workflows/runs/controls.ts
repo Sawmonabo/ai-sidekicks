@@ -12,7 +12,7 @@ import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/rec
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { GOING_RUN_STATUSES } from "@ai-sidekicks/contracts/workflow/run/status";
 
-import { currentStep, isLaterStep } from "./steps.js";
+import { isLaterStep } from "./steps.js";
 
 /** Whether a control may act now, or the sentence saying why not. */
 export type RunControlAvailability =
@@ -26,13 +26,14 @@ const ALLOWED: RunControlAvailability = { kind: "allowed" };
 
 /** The header controls drawn on this run, in order: `Cancel` alone while a timer or an answer is pending. */
 export function runHeaderControls(run: WorkflowRunReadResponse): readonly RunHeaderControl[] {
-  return hasQuietWait(run) ? WAIT_CONTROLS : EVERY_HEADER_CONTROL;
+  return run.status === "waiting" && resumeAvailability(run).kind === "refused"
+    ? WAIT_CONTROLS
+    : EVERY_HEADER_CONTROL;
 }
 
 /** The builder shows one action for the attached run until it ends. */
 export function builderRunControl(run: WorkflowRunReadResponse): "resume" | "cancel" | undefined {
-  if (runHeaderControls(run).includes("resume") && resumeAvailability(run).kind === "allowed")
-    return "resume";
+  if (resumeAvailability(run).kind === "allowed") return "resume";
   return cancelAvailability(run).kind === "allowed" ? "cancel" : undefined;
 }
 
@@ -57,8 +58,11 @@ export function runHeaderControlAvailability(
  */
 export function retryAvailability(
   run: WorkflowRunReadResponse,
-  step: WorkflowStep,
+  step: WorkflowStep | undefined,
 ): RunControlAvailability {
+  if (step === undefined) {
+    return { kind: "refused", reason: "Retry · this step was not reached" };
+  }
   if (isGoing(run.status)) {
     return { kind: "refused", reason: "Retry · this run is still going" };
   }
@@ -81,26 +85,20 @@ export function isGoing(status: WorkflowRunStatus): boolean {
   return GOING_RUN_STATUSES.some((going) => going === status);
 }
 
-/** Spent accounts are the only waits a person can lift by resuming the run. */
-export function hasQuietWait(run: WorkflowRunReadResponse): boolean {
-  return run.status === "waiting" && currentStep(run)?.waitCause !== "account";
-}
-
-/** A stopped run is always parked. A failed run can also have ended. */
-function isParked(run: WorkflowRunReadResponse): boolean {
-  return (
-    run.status === "waiting" ||
-    run.status === "stopped" ||
-    (run.status === "failed" && run.finishedAt === undefined)
-  );
-}
-
 function cancelAvailability(run: WorkflowRunReadResponse): RunControlAvailability {
   return run.finishedAt === undefined ? ALLOWED : CANCEL_REFUSED;
 }
 
 function resumeAvailability(run: WorkflowRunReadResponse): RunControlAvailability {
-  return isParked(run) ? ALLOWED : RESUME_REFUSED;
+  // Resume lifts every spent account, even when another branch waits for an answer.
+  if (run.status === "waiting") {
+    return run.steps.some((step) => step.status === "waiting" && step.waitCause === "account")
+      ? ALLOWED
+      : RESUME_REFUSED;
+  }
+  return run.status === "stopped" || (run.status === "failed" && run.finishedAt === undefined)
+    ? ALLOWED
+    : RESUME_REFUSED;
 }
 
 /** Why `Cancel` cannot act on a run that has finished, canceled or not. */
