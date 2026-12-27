@@ -172,8 +172,8 @@ pub(crate) enum CodexSessionCall {
     RegisterSteer {
         /// The run the steer goes to.
         run_id: RunId,
-        /// The turn the steer names to Codex, where the caller pins one.
-        expected_turn_id: Option<String>,
+        /// The original turn or caller to verify before selecting the connection.
+        target: Option<crate::intervention::CodexSteerTarget>,
         /// The original owner of a held answer. Ordinary steers have no adoption.
         held: Option<Arc<CodexAnswerTarget>>,
         /// The steered message's id.

@@ -147,7 +147,7 @@ fn steer(run_id: RunId, message_id: QueueItemId) -> CodexSteerRunRequest {
         content: MessageText::new("also check the tests".to_owned()).expect("the words"),
         skills: Vec::new(),
         attachments: Vec::new(),
-        expected_turn_id: None,
+        target: None,
         client_idempotency_key: message_id,
     }
 }

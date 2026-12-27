@@ -158,6 +158,13 @@ pub struct SessionMessageDelivery {
 pub enum SessionMessageTarget {
     /// A session the daemon hosts.
     Hosted(SessionId),
+    /// A background result belongs to the original caller even if the session changes hands.
+    Caller {
+        /// Hosted session that owns the task.
+        session_id: SessionId,
+        /// Provider, home, execution place and native thread at the time of the call.
+        conversation: SessionId,
+    },
     /// A session a person typed in a terminal, by its private conversation reference.
     Terminal(String),
 }

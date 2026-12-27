@@ -98,8 +98,8 @@ pub(crate) enum CodexTurnKind {
 pub(crate) struct CodexTurnBegin {
     /// A guardian approval can only continue its original conversation.
     pub(crate) approval: Option<Arc<IdleApproval>>,
-    /// The exact external message whose grant must still apply at dispatch.
-    pub(crate) webhook: Option<crate::session::peer_delivery::CodexWebhook>,
+    /// A webhook grant or task destination to verify after rebinding.
+    pub(crate) peer_guard: Option<crate::session::peer_delivery::CodexPeerGuard>,
     /// The independent opening recorded before any last-minute repair.
     pub(crate) agent_opening: Option<Arc<ProviderSessionHandle>>,
     /// An opening's gate and receipt. Turns of an existing run have no new opening.
@@ -393,9 +393,9 @@ pub(crate) async fn begin_codex_turn_start(
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(error);
     }
-    // All binding waits have settled. Check the webhook on this exact thread under its payer.
-    if let Some(grant) = begin.webhook
-        && let Err(error) = grant.verify(record, begin.run_id).await
+    // Only this final thread can receive the prepared input.
+    if let Some(guard) = begin.peer_guard
+        && let Err(error) = guard.verify(record, begin.run_id).await
     {
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(error);

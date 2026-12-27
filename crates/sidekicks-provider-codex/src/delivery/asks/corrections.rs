@@ -153,7 +153,7 @@ impl CodexAskHandOff {
         let reply = steer_codex_run(
             inbound,
             held.run_id,
-            Some(turn.clone()),
+            Some(crate::intervention::CodexSteerTarget::Turn(turn.clone())),
             message_id,
             content,
             input,

@@ -156,7 +156,7 @@ impl CodexRunControl {
         steer_codex_run(
             &inbound,
             run_id,
-            request.expected_turn_id,
+            request.target,
             request.client_idempotency_key,
             if request.requires_build {
                 CodexSteerContent::Build
@@ -401,7 +401,9 @@ impl CodexRunControl {
             steer_codex_run(
                 inbound,
                 params.run_id,
-                Some(turn_id.to_owned()),
+                Some(crate::intervention::CodexSteerTarget::Turn(
+                    turn_id.to_owned(),
+                )),
                 message_id,
                 CodexSteerContent::Message,
                 input,

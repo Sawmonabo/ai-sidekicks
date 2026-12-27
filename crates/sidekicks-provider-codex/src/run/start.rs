@@ -187,7 +187,7 @@ impl CodexRunStart {
         self: &Arc<Self>,
         params: StartRunParams,
         agent_opening: Option<Arc<ProviderSessionHandle>>,
-        webhook: Option<crate::session::peer_delivery::CodexWebhook>,
+        peer_guard: Option<crate::session::peer_delivery::CodexPeerGuard>,
     ) -> Result<(), CodexError> {
         let (content, attachments, skills) = match &params.opening.item {
             RunOpeningItem::Message {
@@ -245,7 +245,7 @@ impl CodexRunStart {
         };
         let begin = CodexTurnBegin {
             approval: None,
-            webhook,
+            peer_guard,
             agent_opening,
             delivery: params.delivery,
             run_id,
@@ -277,7 +277,7 @@ impl CodexRunStart {
     ) -> Result<(), CodexError> {
         let begin = CodexTurnBegin {
             approval: None,
-            webhook: None,
+            peer_guard: None,
             agent_opening: None,
             delivery: None,
             run_id,

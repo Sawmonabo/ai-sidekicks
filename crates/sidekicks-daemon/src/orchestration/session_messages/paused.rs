@@ -197,7 +197,10 @@ impl SessionMessageService {
             target: if terminal.is_some() {
                 SessionMessageTarget::Terminal(session.to_string())
             } else {
-                SessionMessageTarget::Hosted(session)
+                SessionMessageTarget::Caller {
+                    session_id: session,
+                    conversation: task.conversation,
+                }
             },
             sender: SessionMessageSender::Session(session),
             sender_name: session.to_string(),
@@ -359,6 +362,10 @@ impl SessionMessageService {
             if task_changed.is_some() {
                 let _subscribers = self.incoming.send(target);
             }
+        } else if result == SessionMessageSent::Queued
+            && let Some(changed) = task_changed
+        {
+            self.wait_for_writer(target, false, Some(changed))?;
         }
         Ok(result)
     }

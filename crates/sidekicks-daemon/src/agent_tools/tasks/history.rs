@@ -9,21 +9,52 @@ use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::event::envelope::HydratedSessionEventContent;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::messaging::SessionMessageKind;
+use sidekicks_contracts::session::messaging::{SessionMessageKind, SessionMessageOrigin};
 use sidekicks_mcp::client::dispatch::agent::{AgentCall, AgentCallReceipt};
 use sidekicks_provider::callback_tools::tasks::{BackgroundResult, BackgroundStart};
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_session::messaging::paused_queue::read_message_receipt;
+use sidekicks_session::messaging::receipts;
 use sidekicks_session::run::held_tool_calls::{read_held_task, read_task_end};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
 
 use super::{AgentToolError, BackgroundTasks, ToolResult, record_stop, same_agent, unknown};
 
+// A local question has no MCP command receipt. Its own handle must still identify
+// the original caller after a rebind, even for children that never queue a notification.
+fn question_digest(session: SessionId, run: RunId, conversation: SessionId) -> ToolResult {
+    crate::orchestration::session_messages::peers::digest(&(
+        ask::DESCRIPTION.name,
+        session,
+        run,
+        conversation,
+    ))
+    .map_err(AgentToolError::failed)
+}
+
 impl BackgroundTasks {
+    /// Save the original caller before returning a local task handle.
+    pub(super) async fn record_question(&self, task: &BackgroundStart) -> ToolResult<()> {
+        let id = QueueItemId::new(&task.id).map_err(AgentToolError::failed)?;
+        let digest = question_digest(task.session_id, task.run_id, task.conversation)?;
+        self.messages
+            .writer
+            .write(vec![receipts::claim(
+                id,
+                task.session_id,
+                &digest,
+                receipts::Destination::Send(task.session_id),
+            )])
+            .await
+            .map_err(AgentToolError::failed)?;
+        Ok(())
+    }
+
     /// Reads a finished task only for the conversation that received the handle.
     pub(super) async fn stored_output(
         &self,
@@ -52,6 +83,10 @@ impl BackgroundTasks {
                     if damage(&session).is_none()
                         && let Some((_, send)) = read_message_receipt(reader, session, &id)?
                         && let Some(SessionMessageKind::TaskResult { body }) = send.content
+                        && send.sender_origin == SessionMessageOrigin::Hosted
+                        && send.source_session_id == session.text().as_str()
+                        && send.target_session_id == session
+                        && !send.is_terminal_target
                         && send.receiver_conversation == Some(conversation)
                         && let Some(run) = send.run_id
                         && same_agent(reader, session, current, run)?
@@ -60,25 +95,26 @@ impl BackgroundTasks {
                     }
                     return Err(unknown(&id));
                 };
-                let label = match AgentCallReceipt::read_background_label(
-                    reader,
-                    run,
-                    &id,
-                    conversation,
-                )? {
-                    Some(label) => label,
-                    None if (tool == ask::DESCRIPTION.name
-                        || tool
-                            == compose_tool_server_tool_name(
-                                DAEMON_TOOL_SERVER_NAME,
-                                ask::DESCRIPTION.name,
-                            ))
-                        && super::current_conversation(reader, &owner, session, run)?
-                            == Some(conversation) =>
-                    {
-                        format!("{DAEMON_TOOL_SERVER_NAME}/{}", ask::DESCRIPTION.name)
-                    }
-                    None => return Err(unknown(&id)),
+                let label = if let Some(label) =
+                    AgentCallReceipt::read_background_label(reader, run, &id, conversation)?
+                {
+                    label
+                } else if (tool == ask::DESCRIPTION.name
+                    || tool
+                        == compose_tool_server_tool_name(
+                            DAEMON_TOOL_SERVER_NAME,
+                            ask::DESCRIPTION.name,
+                        ))
+                    && let Ok(key) = QueueItemId::new(&id)
+                    && let Some(saved) = receipts::submission(reader, key)?
+                    && saved.source == session
+                    && saved.target == Some(session)
+                    && saved.admitted
+                    && saved.digest == question_digest(session, run, conversation)?
+                {
+                    format!("{DAEMON_TOOL_SERVER_NAME}/{}", ask::DESCRIPTION.name)
+                } else {
+                    return Err(unknown(&id));
                 };
                 Ok(result.text(&id, &label))
             })

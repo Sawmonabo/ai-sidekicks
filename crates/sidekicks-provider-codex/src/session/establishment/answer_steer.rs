@@ -375,7 +375,9 @@ impl CodexAnswerSteers {
         }]);
         let registered = call_codex_session(inbound, |reply| CodexSessionCall::RegisterSteer {
             run_id: steer.run_id,
-            expected_turn_id: Some(steer.turn_id.clone()),
+            target: Some(crate::intervention::CodexSteerTarget::Turn(
+                steer.turn_id.clone(),
+            )),
             held: Some(Arc::clone(&steer.target)),
             message_id: steer.target.answer.message_id,
             content: CodexSteerContent::HeldAnswer,

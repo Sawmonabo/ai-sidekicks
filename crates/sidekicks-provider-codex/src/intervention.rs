@@ -23,6 +23,15 @@ use sidekicks_provider::driver::run_control::{
     SteerTurnEndedError, WaitingMessage,
 };
 
+/// A steer can name an exact turn or follow a task's original conversation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CodexSteerTarget {
+    /// A specific turn chosen before registration.
+    Turn(String),
+    /// The native caller, even if the same session has since forked.
+    Caller(sidekicks_contracts::session::id::SessionId),
+}
+
 /// One steer, as handed to the runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexSteerRunRequest {
@@ -38,8 +47,8 @@ pub(crate) struct CodexSteerRunRequest {
     pub(crate) skills: Vec<PickedSkill>,
     /// The message's staged files, in staging order.
     pub(crate) attachments: Vec<ArtifactId>,
-    /// Pins the steer to a turn; `None` means the live turn, reported back as `targeted_turn_id`.
-    pub(crate) expected_turn_id: Option<String>,
+    /// An additional restriction on the live turn.
+    pub(crate) target: Option<CodexSteerTarget>,
     /// The message's own id, placed on the wire unchanged.
     pub(crate) client_idempotency_key: QueueItemId,
 }
@@ -109,7 +118,7 @@ impl CodexRunControl {
                             content,
                             skills,
                             attachments,
-                            expected_turn_id: payload.expected_turn_id,
+                            target: payload.expected_turn_id.map(CodexSteerTarget::Turn),
                             client_idempotency_key,
                         })
                         .await?;

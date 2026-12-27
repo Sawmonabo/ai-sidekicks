@@ -122,7 +122,7 @@ pub(crate) async fn deliver_claude_session_message(
     delivery: &SessionMessageDelivery,
 ) -> Result<SessionMessageSent, DriverError> {
     let terminal = match &delivery.target {
-        SessionMessageTarget::Hosted(_) => None,
+        SessionMessageTarget::Hosted(_) | SessionMessageTarget::Caller { .. } => None,
         SessionMessageTarget::Terminal(reference) => driver.terminal_receiver(reference).await?,
     };
     let mut attachments = Cow::Borrowed(delivery.attachments.as_slice());
@@ -182,6 +182,9 @@ pub(crate) async fn deliver_claude_session_message(
     };
     let peer_replies = inboxes.peer_replies();
     let written = match &delivery.target {
+        // Claude backgrounds its own calls. A daemon task for another provider
+        // must wait for its original caller and cannot use this session's inbox.
+        SessionMessageTarget::Caller { .. } => return Ok(SessionMessageSent::Queued),
         SessionMessageTarget::Hosted(session_id) => {
             let daemon_inbox = inboxes
                 .bind_daemon_inbox()
@@ -268,7 +271,8 @@ pub(crate) async fn deliver_claude_session_message(
         // the message was sent to.
         Err(ClaudeInboxDeliveryError::Gone) => Ok(SessionMessageSent::Refused {
             words: no_session_named(&match &delivery.target {
-                SessionMessageTarget::Hosted(session_id) => session_id.to_string(),
+                SessionMessageTarget::Hosted(session_id)
+                | SessionMessageTarget::Caller { session_id, .. } => session_id.to_string(),
                 SessionMessageTarget::Terminal(provider_session_id) => provider_session_id.clone(),
             }),
         }),

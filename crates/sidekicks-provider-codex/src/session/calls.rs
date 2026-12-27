@@ -14,6 +14,7 @@ use sidekicks_provider::driver::session_control::SelectedModel;
 use tokio::sync::oneshot;
 
 use crate::app_server_protocol::TurnItemsView;
+use crate::intervention::CodexSteerTarget;
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::run::control::record::run_codex_run_control_call;
 use crate::run::faster_model_retry::{restore_codex_retried_turn, stop_codex_turn_for_retry};
@@ -137,12 +138,29 @@ pub(crate) async fn run_codex_session_call(
     match call {
         CodexSessionCall::RegisterSteer {
             run_id,
-            expected_turn_id,
+            target,
             held,
             message_id,
             content,
             reply,
         } => {
+            // Registration captures this very connection and thread for the wire,
+            // even if another steer is still waiting for its answer.
+            let expected_turn_id = match target {
+                Some(CodexSteerTarget::Turn(turn)) => Some(turn),
+                Some(CodexSteerTarget::Caller(expected)) => {
+                    if let Err(error) = super::peer_delivery::CallerChanged::check(
+                        expected,
+                        &task.record.service,
+                        &task.record.thread_id,
+                    ) {
+                        let _unheard = reply.send(Err(error));
+                        return routed;
+                    }
+                    None
+                }
+                None => None,
+            };
             let untaken = held.as_ref().is_some_and(|target| {
                 !target.matches(task.record)
                     || !expected_turn_id

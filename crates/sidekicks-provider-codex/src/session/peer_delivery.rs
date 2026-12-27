@@ -26,7 +26,7 @@ use sidekicks_provider::driver::run_control::{
 };
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
-    message_with_files, webhook_text,
+    SessionMessageTarget, message_with_files, webhook_text,
 };
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::port::run_host::RunHost;
@@ -39,7 +39,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::task::TaskTracker;
 
 use crate::DESCRIPTOR;
-use crate::intervention::{CodexSteerAcknowledgment, CodexSteerRunRequest};
+use crate::intervention::{CodexSteerAcknowledgment, CodexSteerRunRequest, CodexSteerTarget};
 use crate::messages::{
     CodexArrivalMoment, compose_codex_answer_text, compose_codex_arrival_text,
     compose_codex_reminder_text, compose_codex_wake_up_text,
@@ -54,25 +54,68 @@ use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionCall;
 use crate::session::slots::CodexSessionSlots;
 
-/// The grant stays with this exact input through every turn admission wait.
+/// The destination or grant stays with this exact input through every admission wait.
 #[derive(Clone)]
-pub(crate) struct CodexWebhook {
-    readings: Arc<dyn SessionMessageReadingPublisher>,
-    subscription_id: sidekicks_contracts::session::messaging::SessionWebhookId,
-    message_id: QueueItemId,
+pub(crate) enum CodexPeerGuard {
+    /// A daemon task can answer only its original caller.
+    Caller(SessionId),
+    /// A webhook requires the original grant.
+    Webhook {
+        /// The grant owner.
+        readings: Arc<dyn SessionMessageReadingPublisher>,
+        /// The original subscription.
+        subscription_id: sidekicks_contracts::session::messaging::SessionWebhookId,
+        /// The particular event.
+        message_id: QueueItemId,
+    },
 }
 
-impl CodexWebhook {
+/// Only this pre-dispatch failure returns a task to its original queue.
+#[derive(Debug, thiserror::Error)]
+#[error("the task's original conversation is no longer active")]
+pub(crate) struct CallerChanged;
+
+impl CallerChanged {
+    fn caused(error: &(dyn Error + 'static)) -> bool {
+        std::iter::successors(Some(error), |&cause| cause.source()).any(<dyn Error>::is::<Self>)
+    }
+
+    /// Compare the actual connection's home, execution place and selected thread.
+    pub(crate) fn check(
+        expected: SessionId,
+        service: &crate::service::supervisor::CodexService,
+        thread: &str,
+    ) -> Result<(), DriverError> {
+        if service.conversation_reference(thread) == expected {
+            Ok(())
+        } else {
+            Err(DriverError::Internal(Box::new(Self)))
+        }
+    }
+}
+
+impl CodexPeerGuard {
     /// Recheck the final thread and payer after any account switch or configuration fork.
     pub(crate) fn verify(
         &self,
         record: &crate::session::state::CodexSessionRecord,
         run_id: RunId,
     ) -> futures::future::BoxFuture<'_, Result<(), CodexError>> {
-        let allowed = self.readings.verify_webhook(
+        let (readings, subscription_id, message_id) = match self {
+            Self::Caller(expected) => {
+                let checked = CallerChanged::check(*expected, &record.service, &record.thread_id);
+                return futures::future::ready(checked.map_err(CodexError::Driver)).boxed();
+            }
+            Self::Webhook {
+                readings,
+                subscription_id,
+                message_id,
+            } => (readings, *subscription_id, *message_id),
+        };
+        let allowed = readings.verify_webhook(
             sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff {
-                subscription_id: self.subscription_id,
-                message_id: self.message_id,
+                subscription_id,
+                message_id,
                 session_id: record.session_id,
                 account_id: record.provider_account_id.clone(),
                 native: record.thread_id.clone(),
@@ -188,6 +231,7 @@ impl CodexPeerDelivery {
             .await
         {
             Ok(_run_id) => Ok(SessionMessageSent::Sent),
+            Err(error) if CallerChanged::caused(&error) => Ok(SessionMessageSent::Queued),
             Err(CodexError::SessionTurnInFlight { .. }) if webhook => {
                 Ok(SessionMessageSent::Queued)
             }
@@ -239,17 +283,27 @@ impl CodexPeerDelivery {
         self.give_back(taken);
     }
 
-    /// Drops what is kept for a session that closed: the messages it was handed, and
-    /// the messages held for it, each of which reads not delivered.
+    /// Retire the closed process and return unsent tasks to their original queue.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
         self.dependencies.sent.forget_session(session_id);
         let held = lock(&self.held)
             .remove(&session_id)
             .map_or_default(|session| session.messages);
+        self.release_unhanded(held);
+    }
+
+    // A replacement process can take ordinary messages but never another caller's
+    // result. The daemon can resume that result when the original route returns.
+    fn release_unhanded(&self, held: VecDeque<CodexHeldMessage>) {
         for message in held {
-            self.publish(SessionMessageReading::NotDelivered {
-                message_id: message.message_id.to_string(),
-            });
+            let message_id = message.message_id.to_string();
+            self.publish(
+                if matches!(message.target, SessionMessageTarget::Caller { .. }) {
+                    SessionMessageReading::GivenBack { message_id }
+                } else {
+                    SessionMessageReading::NotDelivered { message_id }
+                },
+            );
         }
     }
 
@@ -314,12 +368,7 @@ impl CodexPeerDelivery {
                     %session_id,
                     "a codex session holding messages could not be waited on"
                 );
-                let unhanded = self.take_held_after_wait(session_id);
-                for message in unhanded {
-                    self.publish(SessionMessageReading::NotDelivered {
-                        message_id: message.message_id.to_string(),
-                    });
-                }
+                self.release_unhanded(self.take_held_after_wait(session_id));
                 return;
             }
             Some(Err(_)) | None => false,
@@ -394,6 +443,12 @@ impl CodexPeerDelivery {
     // Reads a held message the conversation could not be handed: refused with the provider's
     // words where it refused it, else not delivered.
     fn publish_unhanded(&self, message_id: QueueItemId, error: DriverError) {
+        if CallerChanged::caused(&error) {
+            self.publish(SessionMessageReading::GivenBack {
+                message_id: message_id.to_string(),
+            });
+            return;
+        }
         tracing::warn!(
             error = &error as &(dyn Error + 'static),
             %message_id,
@@ -454,6 +509,12 @@ impl CodexPeerDelivery {
                     reply,
                 })
                 .await?;
+                if let IdleTurn::Message(message) = &input
+                    && let SessionMessageTarget::Caller { conversation, .. } = message.target
+                {
+                    CallerChanged::check(conversation, &reading.service, &reading.thread_id)
+                        .map_err(CodexError::Driver)?;
+                }
                 if let IdleTurn::Approval(target) = &input {
                     target.conversation.verify(
                         &inbound,
@@ -514,14 +575,18 @@ impl CodexPeerDelivery {
                                 .map_err(DriverError::from)?;
                         }
                         IdleTurn::Message(message) => {
-                            let webhook = if let SessionMessageSender::Webhook(subscription_id) =
+                            let guard = if let SessionMessageSender::Webhook(subscription_id) =
                                 &message.sender
                             {
-                                Some(CodexWebhook {
+                                Some(CodexPeerGuard::Webhook {
                                     readings: Arc::clone(readings.require_port()?),
                                     subscription_id: *subscription_id,
                                     message_id: message.message_id,
                                 })
+                            } else if let SessionMessageTarget::Caller { conversation, .. } =
+                                message.target
+                            {
+                                Some(CodexPeerGuard::Caller(conversation))
                             } else {
                                 None
                             };
@@ -545,7 +610,10 @@ impl CodexPeerDelivery {
                                                 skills: Vec::new(),
                                             },
                                         },
-                                        origin: if webhook.is_some() {
+                                        origin: if matches!(
+                                            &guard,
+                                            Some(CodexPeerGuard::Webhook { .. })
+                                        ) {
                                             OutboundTextOrigin::SystemNarration
                                         } else {
                                             OutboundTextOrigin::HumanText
@@ -562,7 +630,7 @@ impl CodexPeerDelivery {
                                         step_bound: binding.step_bound,
                                     },
                                     None,
-                                    webhook,
+                                    guard,
                                 )
                                 .await
                                 .inspect_err(|_| {
@@ -618,7 +686,12 @@ impl CodexPeerDelivery {
                 content: compose_codex_message(message, CodexArrivalMoment::MidTurn).into(),
                 skills: Vec::new(),
                 attachments: Vec::new(),
-                expected_turn_id: None,
+                target: match message.target {
+                    SessionMessageTarget::Caller { conversation, .. } => {
+                        Some(CodexSteerTarget::Caller(conversation))
+                    }
+                    _ => None,
+                },
                 client_idempotency_key: message.message_id,
             })
             .await

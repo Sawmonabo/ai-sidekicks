@@ -45,7 +45,20 @@ impl SessionMessageService {
             }
             let context = self.restore_sender(held.source, &held.send).await?;
             let delivery = SessionMessageDelivery {
-                target: SessionMessageTarget::Hosted(target),
+                target: if matches!(
+                    held.send.content,
+                    Some(SessionMessageKind::TaskResult { .. })
+                ) {
+                    SessionMessageTarget::Caller {
+                        session_id: target,
+                        conversation: held
+                            .send
+                            .receiver_conversation
+                            .ok_or(SessionSendError::Denied)?,
+                    }
+                } else {
+                    SessionMessageTarget::Hosted(target)
+                },
                 message_id: QueueItemId::new(&held.send.message_id)
                     .map_err(|error| SessionSendError::Internal(Box::new(error)))?,
                 sender: match held.source {

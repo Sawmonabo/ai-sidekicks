@@ -209,7 +209,7 @@ pub(crate) fn register_codex_steer_on_turn(
 /// task: registers it on the session's task before anything is written, waits for its `input`,
 /// writes it once the steer before it was answered, and takes it back when Codex surely did not
 /// take it: refused, or never sent; one whose answer never came keeps its place.
-/// `expected_turn_id`, where the caller pins one, is the turn the steer names. Answers the turn it
+/// `target` pins the turn or the calling conversation. Answers the turn it
 /// targeted and the turn Codex acknowledged. Fails with `SteerTurnEnded` when the run has no live
 /// turn, an interrupt is stopping it, its session's task ended or Codex refused it for its turn,
 /// with `session.message.tooLarge` when its text passes Codex's input limit, and as `input` and the
@@ -217,7 +217,7 @@ pub(crate) fn register_codex_steer_on_turn(
 pub(crate) async fn steer_codex_run(
     inbound: &CodexSessionInboundSender,
     run_id: RunId,
-    expected_turn_id: Option<String>,
+    target: Option<crate::intervention::CodexSteerTarget>,
     message_id: QueueItemId,
     content: CodexSteerContent,
     input: impl Future<Output = Result<Vec<UserInput>, DriverError>>,
@@ -226,7 +226,7 @@ pub(crate) async fn steer_codex_run(
     let registered = if inbound
         .push(CodexSessionInbound::Call(CodexSessionCall::RegisterSteer {
             run_id,
-            expected_turn_id,
+            target,
             held: None,
             message_id,
             content,

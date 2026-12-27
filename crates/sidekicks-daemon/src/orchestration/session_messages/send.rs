@@ -636,7 +636,12 @@ impl SessionMessageService {
         };
         let sender_log = matches!(origin, MessageSource::Hosted(_)).then_some(source);
         let receiver_log = match target {
-            SessionMessageTarget::Hosted(id) if Some(*id) != sender_log => Some(*id),
+            SessionMessageTarget::Hosted(id)
+            | SessionMessageTarget::Caller { session_id: id, .. }
+                if Some(*id) != sender_log =>
+            {
+                Some(*id)
+            }
             _ => None,
         };
         let prior = self
@@ -678,6 +683,15 @@ impl SessionMessageService {
         let same_target = match target {
             SessionMessageTarget::Hosted(id) => {
                 (!send.is_terminal_target || send.by_person) && send.target_session_id == *id
+            }
+            SessionMessageTarget::Caller {
+                session_id,
+                conversation,
+            } => {
+                !send.is_terminal_target
+                    && send.target_session_id == *session_id
+                    && send.receiver_conversation == Some(*conversation)
+                    && matches!(send.content, Some(SessionMessageKind::TaskResult { .. }))
             }
             SessionMessageTarget::Terminal(id) => {
                 send.is_terminal_target && send.target_session_id.text().as_str() == id

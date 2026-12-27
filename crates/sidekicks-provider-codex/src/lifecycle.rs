@@ -532,7 +532,8 @@ impl CodexDriver {
         delivery: SessionMessageDelivery,
     ) -> Result<SessionMessageSent, DriverError> {
         match delivery.target.clone() {
-            SessionMessageTarget::Hosted(session_id) => {
+            SessionMessageTarget::Hosted(session_id)
+            | SessionMessageTarget::Caller { session_id, .. } => {
                 self.parts()?
                     .peer_delivery
                     .deliver(session_id, delivery)

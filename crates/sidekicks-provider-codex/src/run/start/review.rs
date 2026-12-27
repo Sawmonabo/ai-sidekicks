@@ -62,7 +62,7 @@ impl CodexRunStart {
             step_bound: params.step_bound,
         };
         let begin = CodexTurnBegin {
-            webhook: None,
+            peer_guard: None,
             approval: None,
             agent_opening,
             delivery: params.delivery.clone(),

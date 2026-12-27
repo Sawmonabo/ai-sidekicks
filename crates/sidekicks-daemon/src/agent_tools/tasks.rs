@@ -233,6 +233,14 @@ impl BackgroundTasks {
                 return Ok(work.await);
             }
             call.survives_restart = receipt.can_resume();
+        } else if caller.terminal.is_none()
+            && let Err(error) = self.record_question(&call).await
+        {
+            tracing::error!(
+                error = &error as &(dyn Error + 'static),
+                "could not record the background question, keeping it in the foreground"
+            );
+            return Ok(work.await);
         }
         let seconds = started.elapsed().as_secs();
         let tool = call.tool.clone();
