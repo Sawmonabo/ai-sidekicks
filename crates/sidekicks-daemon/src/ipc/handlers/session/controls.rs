@@ -197,7 +197,20 @@ pub(crate) fn register_session_controls(
                     .await
                 {
                     if let ProviderSessionError::NoConversation { .. } = error {
-                        return Ok(SessionCommandAnswer::NotAnswered {});
+                        // A missing conversation cannot turn a session setting into a prompt.
+                        let (provider, _) = methods.sources.resolve_driver(session_id).await?;
+                        let word = request.text.as_str().strip_prefix('/').and_then(|text| {
+                            text.split(sidekicks_contracts::wire::text::is_ecmascript_whitespace)
+                                .next()
+                        });
+                        let routes = methods
+                            .sources
+                            .providers
+                            .descriptor(&provider)?
+                            .command_routes;
+                        if !routes.iter().any(|&(name, _)| Some(name) == word) {
+                            return Ok(SessionCommandAnswer::NotAnswered {});
+                        }
                     }
                     return Err(error.into());
                 }

@@ -39,6 +39,7 @@ use crate::wire::instant::WireInstant;
 use crate::wire::integer::{BoundedInt, SafeInt};
 use crate::wire::list::{ListKey, UniqueList};
 use crate::wire::number::Percent;
+use crate::wire::record::Record;
 use crate::wire::text::FreeFormText;
 
 pub mod rules;
@@ -333,6 +334,21 @@ impl ListKey for ProviderBuiltInTool {
     }
 }
 
+/// How a reserved provider spelling is handled even before the session's live list arrives.
+/// These are routing rules, never evidence that the command is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderCommandRoute {
+    /// The provider has no supported operation for this spelling here.
+    Unavailable,
+    /// Ask the driver for a session-only answer before considering a turn.
+    Answer,
+    /// Use the provider's own review through the session queue.
+    Review,
+    /// Accept enable and disable alongside the tool server switch's on and off.
+    McpAliases,
+}
+
 /// One provider's section as `provider.list` reads it, one per registered driver: the fixed facts
 /// its driver declares, the moves to the background it can make, whether it can compact on the
 /// person's ask, the rows every provider offers, and the rows and session options its driver
@@ -353,6 +369,8 @@ pub struct ProviderSection {
     pub command_word: ProviderDeclarationText,
     /// Whether extra `o` characters in `/goal` still address this provider's goal command.
     pub allows_extended_goal_spelling: bool,
+    /// Reserved slash words, excluding the slash. Other names come from session discovery.
+    pub command_routes: Record<String, ProviderCommandRoute>,
     /// The provider's own word for its settings file, such as `config file`, which the
     /// conversation's ignored-settings line names when the provider's report names no file.
     pub settings_file_word: ProviderDeclarationText,
@@ -784,6 +802,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderAutoCompactBound>(),
         Definition::read::<ProviderPlanWord>(),
         Definition::read::<ProviderBuiltInTool>(),
+        Definition::read::<ProviderCommandRoute>(),
         Definition::read::<ProviderSection>(),
         Definition::read::<ProviderSettingsResponse>(),
         Definition::read::<ProviderRequest>(),

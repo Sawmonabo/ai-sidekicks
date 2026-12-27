@@ -49,11 +49,11 @@ export function AccountCommand(
       choices: () =>
         accounts.map(({ accountId, label }) => ({
           name: label,
-          choose: () => {
+          choose: async () => {
             setFailure(undefined);
-            void read?.setCurrent(accountId).then((reply) => {
-              setFailure(reply.status === "refused" ? reply.refusal : undefined);
-            });
+            const reply = await read?.setCurrent(accountId);
+            if (reply?.status === "refused") setFailure(reply.refusal);
+            return reply?.status === "served";
           },
         })),
     },

@@ -101,6 +101,8 @@ pub(crate) enum ClaudeAnsweredCommand {
         /// The words after it.
         argument: String,
     },
+    /// A protected assignment cannot be combined with other changes or omit its value.
+    InvalidConfig,
     /// `/config` naming a key a console control owns.
     Config {
         /// The control owning the key.
@@ -176,15 +178,14 @@ pub(crate) fn unreadable_claude_command_choices(detail: &str) -> ClaudeCommandCh
     }
 }
 
-/// The command typed `text` is when the daemon answers it itself, or `None` for text that goes to
-/// Claude Code as typed. Only text that starts with the command reads as one, as Claude Code reads
-/// it.
-pub(crate) fn read_claude_answered_command(text: &str) -> Option<ClaudeAnsweredCommand> {
-    let typed = text.strip_prefix('/')?;
-    let mut words = typed
+/// Read an eligible spelling and its original arguments, preserving ordinary provider input.
+pub(crate) fn read_claude_answered_command(
+    command: &str,
+    arguments: &str,
+) -> Option<ClaudeAnsweredCommand> {
+    let words = arguments
         .split(is_ecmascript_whitespace)
         .filter(|word| !word.is_empty());
-    let command = words.next()?;
     match command {
         "output-style" => Some(ClaudeAnsweredCommand::OutputStyle {
             argument: words.collect::<Vec<_>>().join(" "),
@@ -192,21 +193,37 @@ pub(crate) fn read_claude_answered_command(text: &str) -> Option<ClaudeAnsweredC
         "advisor" => Some(ClaudeAnsweredCommand::Advisor {
             argument: words.collect::<Vec<_>>().join(" "),
         }),
-        "config" => {
-            let (key, value) = words.next()?.split_once('=')?;
-            if words.next().is_some() || value.is_empty() {
-                return None;
+        "config" | "settings" => {
+            let mut arguments = words.enumerate().peekable();
+            while let Some((index, argument)) = arguments.next() {
+                let (key, value) = match argument.split_once('=') {
+                    Some(pair) => pair,
+                    None if arguments
+                        .peek()
+                        .is_some_and(|(_, next)| next.starts_with('=')) =>
+                    {
+                        (argument, "")
+                    }
+                    None => continue,
+                };
+                let word = match key.to_ascii_lowercase().as_str() {
+                    "model" => "model",
+                    "permissionmode" => "level",
+                    "autocompact" => "autocompact",
+                    _ => continue,
+                };
+                return Some(
+                    if index == 0 && !value.is_empty() && arguments.peek().is_none() {
+                        ClaudeAnsweredCommand::Config {
+                            word,
+                            value: value.to_owned(),
+                        }
+                    } else {
+                        ClaudeAnsweredCommand::InvalidConfig
+                    },
+                );
             }
-            let word = match key.to_lowercase().as_str() {
-                "model" => "model",
-                "permissionmode" => "level",
-                "autocompact" => "autocompact",
-                _ => return None,
-            };
-            Some(ClaudeAnsweredCommand::Config {
-                word,
-                value: value.to_owned(),
-            })
+            None
         }
         _ => None,
     }
@@ -222,6 +239,9 @@ pub(crate) fn answer_claude_output_style(
 ) -> Option<ClaudeCommandOutcome<String>> {
     if !argument.is_empty() {
         let requested = argument.to_lowercase();
+        if matches!(requested.as_str(), "list" | "show") {
+            return None;
+        }
         return styles
             .iter()
             .find(|name| name.to_lowercase() == requested)

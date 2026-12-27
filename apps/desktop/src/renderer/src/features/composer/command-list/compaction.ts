@@ -2,9 +2,7 @@
 // the palette alike, its answer read through `lib/compaction.ts`. Sent from the line it settles at
 // the first of three: the session's reading turning `isCompacting` on, the answer `held`, or any
 // other answer; the line clears then, and an answer that says the compaction did not compact is
-// drawn beside the message box once it comes. An answer that says the provider has no compaction
-// to ask, and `/compact` followed by words, which only the provider's own command takes, go to the
-// provider as typed.
+// drawn beside the message box once it comes. A refusal before compaction starts keeps the line.
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -23,7 +21,7 @@ import { COMPOSE_COMMAND_GROUP } from "../contributions/commands.js";
 import type { FollowedSessionContext } from "../followed-session-context.js";
 import { SLASH_COMMAND_TRIGGER, splitFirstWord } from "../slash-command-syntax.js";
 import type { CommandOutcome, ComposerCommandLine } from "../types.js";
-import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./console/recognizer.js";
+import { commandUnavailable, CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./console/recognizer.js";
 
 /** What `/compact` needs to compact: the session it names and that session's context reading. */
 export interface CompactionInput {
@@ -67,7 +65,7 @@ export async function compactFromLine(
   input: CompactionInput,
 ): Promise<CommandOutcome> {
   if (splitFirstWord(line.text.slice(SLASH_COMMAND_TRIGGER.length)).rest.trim().length > 0) {
-    return { status: "send-as-typed" };
+    return commandUnavailable(line.commandName, "Use /compact without arguments");
   }
   // Begun before the call, so a reading that turns on while the call travels is heard.
   const startWait = input.sessionContext?.waitForCompactionStart();
@@ -83,10 +81,8 @@ export async function compactFromLine(
   if (first.kind === "started") {
     return { status: "applied", lateRefusal: answer.then(lineRefusalFor) };
   }
-  if (first.kind === "sendAsTyped") {
-    return { status: "send-as-typed" };
-  }
-  return { status: "applied", lateRefusal: Promise.resolve(lineRefusalFor(first)) };
+  const refusal = lineRefusalFor(first);
+  return refusal ? { status: "refused", refusal } : { status: "applied" };
 }
 
 /** How a compaction was answered: taken, at once or held behind the running turn, or not. */

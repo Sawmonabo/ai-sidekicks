@@ -43,7 +43,9 @@ export function CommandListPopover(props: {
         !mention &&
         event.key === "Enter" &&
         ((active.source === "argument" && active.text.trimEnd() === text.trimEnd()) ||
-          (active.source === "provider" && text === "/" + active.name))
+          (active.source === "provider" &&
+            [active.name, ...(active.aliases ?? [])].some((name) => text === "/" + name)) ||
+          (active.source === "console" && text === "$" + active.name))
       )
         return false;
       onPick(active, event.key === "Tab");

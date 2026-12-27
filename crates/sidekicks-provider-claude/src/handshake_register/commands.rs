@@ -145,23 +145,19 @@ impl ClaudeCommands {
     /// A typed name can be ordinary text. Reject only a known restriction, with an
     /// exact command or skill taking precedence over an alias on another command.
     pub(crate) fn typed_refusal(&self, name: &str) -> Option<&'static str> {
+        lock(&self.current).typed_command(name).err()
+    }
+
+    /// Only a declared builtin alias can name another session operation. An exact
+    /// command or skill shadows every alias, just as it does on the typed route.
+    pub(crate) fn answer_word(&self, name: &str) -> Result<Option<String>, &'static str> {
         let held = lock(&self.current);
-        let restriction = |name: &str, row: Option<&ClaudeListedCommand>| {
-            if held.terminal.contains(name) {
-                Some("Run this command in the Claude Code terminal.")
-            } else if is_private_command(name, row) {
-                Some("Claude Code reserves this command for internal use.")
-            } else {
-                None
-            }
-        };
-        let exact = held.exact(name);
-        let refusal = restriction(name, exact);
-        if refusal.is_some() || exact.is_some() || held.skills.iter().any(|skill| skill == name) {
-            return refusal;
+        match held.typed_command(name)? {
+            Some(row) if is_custom(row) => Ok(None),
+            Some(row) => Ok(Some(row.name.clone())),
+            None if held.skills.iter().any(|skill| skill == name) => Ok(None),
+            None => Ok(Some(name.to_owned())),
         }
-        held.alias_targets(name)
-            .find_map(|row| restriction(&row.name, Some(row)))
     }
 
     /// Settings can ask a local command for choices, including an unlisted
@@ -225,6 +221,29 @@ impl ClaudeCommands {
 }
 
 impl CommandList {
+    fn typed_command(&self, name: &str) -> Result<Option<&ClaudeListedCommand>, &'static str> {
+        let check = |name: &str, row: Option<&ClaudeListedCommand>| {
+            if self.terminal.contains(name) {
+                Err("Run this command in the Claude Code terminal.")
+            } else if is_private_command(name, row) {
+                Err("Claude Code reserves this command for internal use.")
+            } else {
+                Ok(())
+            }
+        };
+        let exact = self.exact(name);
+        check(name, exact)?;
+        if exact.is_some() || self.skills.iter().any(|skill| skill == name) {
+            return Ok(exact);
+        }
+        let mut target = None;
+        for row in self.alias_targets(name) {
+            check(&row.name, Some(row))?;
+            target.get_or_insert(row);
+        }
+        Ok(target)
+    }
+
     fn exact(&self, name: &str) -> Option<&ClaudeListedCommand> {
         self.rows
             .as_ref()?
@@ -233,7 +252,7 @@ impl CommandList {
             .find(|row| row.name == name)
     }
 
-    fn alias_targets<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a ClaudeListedCommand> {
+    fn alias_targets<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a ClaudeListedCommand> {
         self.rows
             .iter()
             .flat_map(|rows| &rows.entries)
@@ -334,7 +353,10 @@ pub(crate) fn command_entries<'scope>(
 // Private workflow entry points exist in Claude's builtin list. A project can use
 // the same spelling for its own command.
 fn is_private_command(name: &str, row: Option<&ClaudeListedCommand>) -> bool {
-    matches!(name, "__remote-workflow" | "workflow-launch-exec") && !row.is_some_and(is_custom)
+    DESCRIPTOR.command_routes.contains(&(
+        name,
+        sidekicks_contracts::provider::settings::ProviderCommandRoute::Unavailable,
+    )) && !row.is_some_and(is_custom)
 }
 
 // The server and prompt of a name Claude Code lists as `server:prompt (MCP)`; `None` for any other.

@@ -20,6 +20,7 @@ use sidekicks_contracts::provider::settings::{
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
+use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
@@ -264,6 +265,14 @@ async fn read_section(
         name: declaration_text(descriptor.name),
         command_word: declaration_text(descriptor.command_word()),
         allows_extended_goal_spelling: descriptor.allows_extended_goal_spelling,
+        command_routes: Record::new(
+            descriptor
+                .command_routes
+                .iter()
+                .map(|&(word, route)| (word.to_owned(), route))
+                .collect(),
+        )
+        .expect("a declared slash command is a valid record key"),
         settings_file_word: declaration_text(descriptor.settings_file_word),
         token_limits_line: descriptor.token_limits_line.map(declaration_text),
         reset_auth_mode: driver

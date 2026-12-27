@@ -16,6 +16,8 @@ import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProj
 import { mountedActions } from "../console/session.js";
 import { applyComposerControl } from "../console/lead.js";
 import { CONSOLE_WORDS } from "../console/words.js";
+import { commandUnavailable, PROVIDER_ANSWER } from "../console/recognizer.js";
+import type { ProviderCommandEnumeration } from "../provider/enumeration.js";
 import { splitFirstWord } from "../../slash-command-syntax.js";
 import type { FollowedSessionContext } from "../../followed-session-context.js";
 import { useRegisterCommands } from "#renderer/registries/commands/hooks/useRegisterCommands.js";
@@ -32,6 +34,7 @@ import type { WorkflowStartOperations } from "../workflow/start-from-line.js";
 export function useComposerCommandLineHandlers(
   input: ComposerProps & {
     readonly controls: ComposerControls;
+    readonly commandEnumeration?: ProviderCommandEnumeration;
     readonly sessionId: string;
     /** The two calls a typed `/workflow run <name>` makes: the definition read and the start. */
     readonly workflowStartOperations: WorkflowStartOperations;
@@ -80,34 +83,49 @@ export function useComposerCommandLineHandlers(
     if (word === "daybreak" || handlers.has(word)) continue;
     handlers.set(word, async (line) => {
       const argument = splitFirstWord(line.text).rest.trim();
-      return applyComposerControl(input.controls, word, argument) ?? { status: "send-as-typed" };
+      return (
+        applyComposerControl(input.controls, word, argument) ??
+        commandUnavailable(line.commandName, input.controls.read(word)?.unavailable)
+      );
     });
   }
   if (sessionId !== undefined) {
-    for (const word of ["daybreak", "advisor", "output-style", "config"]) {
-      handlers.set(word, async (line) => {
-        const reply = await callDaemon(bridge, "session.providerCommand.answer", {
-          sessionId,
-          text: line.text,
-        });
-        if (reply.status === "refused") return reply;
-        const result = reply.value;
-        switch (result.status) {
-          case "notAnswered":
-            return word === "daybreak" ? daybreakUnavailable() : { status: "send-as-typed" };
-          case "applyControl": {
-            const handler = handlers.get(result.word);
-            return handler === undefined || result.word === word
-              ? { status: "send-as-typed" }
-              : handler({ commandName: result.word, text: "/" + result.word + " " + result.value });
-          }
-          case "choose":
-          case "answered":
-            setAnswer(result);
-            return { status: "applied" };
-        }
+    handlers.set(PROVIDER_ANSWER, async (line) => {
+      const before = input.commandEnumeration?.snapshot();
+      const reply = await callDaemon(bridge, PROVIDER_ANSWER, {
+        sessionId,
+        text: line.text,
       });
-    }
+      if (reply.status === "refused") return reply;
+      const result = reply.value;
+      if (
+        result.status !== "answered" &&
+        before?.phase === "served" &&
+        input.commandEnumeration?.snapshot() !== before
+      ) {
+        return commandUnavailable(line.commandName, "The command list changed. Try again");
+      }
+      switch (result.status) {
+        case "notAnswered":
+          return line.commandName === "daybreak"
+            ? daybreakUnavailable()
+            : { status: "send-as-typed" };
+        case "applyControl": {
+          const handler = handlers.get(result.word);
+          if (handler === undefined || result.word === PROVIDER_ANSWER)
+            return commandUnavailable(line.commandName);
+          const outcome = await handler({
+            commandName: result.word,
+            text: "/" + result.word + " " + result.value,
+          });
+          return outcome.status === "send-as-typed" ? commandUnavailable(result.word) : outcome;
+        }
+        case "choose":
+        case "answered":
+          setAnswer(result);
+          return { status: "applied" };
+      }
+    });
   }
   return { commandLineHandlers: handlers, answer, dismissAnswer };
 }

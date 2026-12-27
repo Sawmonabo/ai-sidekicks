@@ -32,9 +32,15 @@ export function followProviderCommands(
     subject: SESSION_PROVIDER_COMMAND_STREAM,
     firstOpenFailure: "refuseAndRetry",
     open: (deliver, end) =>
-      bridge.daemon.subscribe(SESSION_PROVIDER_COMMAND_STREAM, { sessionId }, deliver, end),
-    onFrame: (frame: unknown) =>
-      publish({ phase: "served", list: frame as SessionProviderCommandList }),
+      bridge.daemon.subscribe(SESSION_PROVIDER_COMMAND_STREAM, { sessionId }, deliver, (reason) => {
+        // Retire the last process's list during the reconnect delay.
+        publish({ phase: "not-loaded" });
+        end(reason);
+      }),
+    onFrame: (frame: unknown) => {
+      const list = frame as SessionProviderCommandList;
+      if (list.sessionId === sessionId) publish({ phase: "served", list });
+    },
     onReopenRefusal: (refusal) => {
       if (refusal !== undefined) publish({ phase: "refused", refusal });
     },

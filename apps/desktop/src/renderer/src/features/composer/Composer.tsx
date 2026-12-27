@@ -34,7 +34,11 @@ import {
   ComposerControlsContext,
   useComposerControls,
 } from "#renderer/hooks/useComposerControls.js";
-import { consoleWord } from "./command-list/console/words.js";
+import {
+  commandScope,
+  commandUnavailable,
+  resolveCommand,
+} from "./command-list/console/recognizer.js";
 import { applyComposerControl } from "./command-list/console/lead.js";
 import { readSlashCommandName, splitFirstWord } from "./slash-command-syntax.js";
 import { CommandChoices, CommandList } from "./command-list/components/CommandList.js";
@@ -198,6 +202,7 @@ function ComposerBody({
   const { commandLineHandlers, answer, dismissAnswer } = useComposerCommandLineHandlers({
     ...props,
     controls,
+    commandEnumeration,
     sessionId: props.sessionStore.sessionId,
     workflowStartOperations,
     sessionContext,
@@ -214,7 +219,7 @@ function ComposerBody({
     heldDraft,
     lineCaret,
   });
-  const cloud = useCloudMessage(props);
+  const cloud = useCloudMessage(props, ordinary.recognizeConsoleCommand);
   const sendController = cloud.options === undefined ? ordinary : { ...ordinary, send: cloud.send };
   const notices = useRunNotices(props);
   const working = (
@@ -456,10 +461,31 @@ function FirstMessage(
     const line = draftStore.read(draftId);
     const text = line?.text ?? "";
     const spelling = readSlashCommandName(text);
-    const name = spelling === undefined ? undefined : consoleWord(spelling);
+    const section =
+      sections?.status === "served"
+        ? sections.sections.find((candidate) => candidate.provider === props.providerName)
+        : undefined;
+    const command = spelling
+      ? resolveCommand(spelling, commandScope(props.providerName, section))
+      : undefined;
     const argument = splitFirstWord(text).rest.trim();
     setFailure(undefined);
-    const action = name === undefined ? undefined : applyComposerControl(controls, name, argument);
+    if (
+      line &&
+      spelling &&
+      (command?.kind === "blocked" ||
+        command?.kind === "answer" ||
+        (command?.kind === "control" && command.word === "new"))
+    ) {
+      const reason =
+        command.kind === "blocked" ? command.reason : "Open a session to use this command";
+      setFailure({ line, refusal: commandUnavailable(spelling, reason).refusal });
+      return;
+    }
+    const action =
+      command?.kind === "control"
+        ? applyComposerControl(controls, command.word, argument)
+        : undefined;
     if (action !== undefined) {
       const outcome = await action;
       if (draftStore.read(draftId) !== line) return;

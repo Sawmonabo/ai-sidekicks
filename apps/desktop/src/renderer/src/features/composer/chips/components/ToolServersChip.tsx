@@ -1,6 +1,6 @@
 import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
 import { Popover } from "@base-ui/react/popover";
-import { useState } from "react";
+import { useContext, useState } from "react";
 
 import type { SessionMcpServer } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -18,6 +18,7 @@ import { MCP_SERVER_STATUS_WORDS } from "#renderer/lib/mcp/server-status-words.j
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { useSessionMcpServers } from "../hooks/useSessionMcpServers.js";
+import { ComposerLeadContext } from "../hooks/useComposerLead.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { updateSessionMcpServerEnabled } from "#renderer/services/daemon/session-mcp-servers.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
@@ -37,6 +38,11 @@ export interface ToolServersChipProps {
 /** The tool-servers chip, always drawn. */
 export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element {
   const clock = useClock();
+  const lead = useContext(ComposerLeadContext);
+  const provider = lead?.lead?.binding.providerName;
+  const aliases =
+    provider !== undefined &&
+    lead?.controls.sectionOf(provider).commandRoutes?.["mcp"] === "mcpAliases";
   const { frame, readAgain } = useSessionMcpServers(props.bridge, props.sessionId, clock);
   // A read's `Try again` can end in the same words; the press count says them again.
   const [readAgainCount, setReadAgainCount] = useState(0);
@@ -62,30 +68,33 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
   const isProjectSwitch = frame?.kind === "listed" && frame.switchScope === "project";
   // A chat keeps its own switch; a project session's is the project's.
   const offPlace = session?.shape === "chat" ? "this chat" : project?.name;
-  const setEnabled = (serverName: string, enabled: boolean): void => {
-    if (changes.get(serverName)?.kind === "sending") return;
+  const setEnabled = async (serverName: string, enabled: boolean): Promise<boolean> => {
+    if (changes.get(serverName)?.kind === "sending") return false;
     const request: SwitchChange = { kind: "sending" };
     setChanges((held) => new Map(held).set(serverName, request));
-    void updateSessionMcpServerEnabled(props.bridge, props.sessionId, serverName, enabled).then(
-      (reply) => {
-        setChanges((held) => {
-          if (held.get(serverName) !== request) return held;
-          const next = new Map(held);
-          if (reply.status === "served") {
-            next.delete(serverName);
-          } else {
-            const { refusal } = reply;
-            const detail = refusedActWords(enabled ? "switch on" : "switch off", {
-              ...refusal,
-              providerFailureDetail: refusal.providerFailureDetail ?? refusal.cause,
-            });
-            next.set(serverName, { kind: "refused", enabled, detail });
-          }
-          return next;
-        });
-        if (!isOpen && reply.status === "refused") setIsOpen(true);
-      },
+    const reply = await updateSessionMcpServerEnabled(
+      props.bridge,
+      props.sessionId,
+      serverName,
+      enabled,
     );
+    setChanges((held) => {
+      if (held.get(serverName) !== request) return held;
+      const next = new Map(held);
+      if (reply.status === "served") {
+        next.delete(serverName);
+      } else {
+        const { refusal } = reply;
+        const detail = refusedActWords(enabled ? "switch on" : "switch off", {
+          ...refusal,
+          providerFailureDetail: refusal.providerFailureDetail ?? refusal.cause,
+        });
+        next.set(serverName, { kind: "refused", enabled, detail });
+      }
+      return next;
+    });
+    if (!isOpen && reply.status === "refused") setIsOpen(true);
+    return reply.status === "served";
   };
   useBindComposerControls({
     mcp: {
@@ -96,13 +105,15 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
         return true;
       },
       choices: () =>
-        frame?.kind === "listed"
+        frame?.kind === "listed" && frame.hasProviderReported
           ? frame.servers.flatMap((server) =>
               changes.get(server.serverName)?.kind === "sending"
                 ? []
                 : [true, false].map((enabled) => ({
                     name: (enabled ? "on " : "off ") + server.serverName,
-                    aliases: [(enabled ? "enable " : "disable ") + server.serverName],
+                    aliases: aliases
+                      ? [(enabled ? "enable " : "disable ") + server.serverName]
+                      : [],
                     choose: () => setEnabled(server.serverName, enabled),
                   })),
             )
@@ -152,7 +163,7 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
           disabled={change?.kind === "sending"}
           label={server.serverName}
           onCheckedChange={(enabled) => {
-            setEnabled(server.serverName, enabled);
+            void setEnabled(server.serverName, enabled);
           }}
         />
         {failure !== undefined && (

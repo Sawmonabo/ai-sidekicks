@@ -1,24 +1,112 @@
-// Which `/name` the composer runs, and the origin a failure of a command it ran carries. A
-// recognized id is executed by the client and never composes into a message or provider turn.
-// A name it does not recognize, a registered command that does not run here included, is sent
-// as typed and answered by the provider. The match is on the exact id, with no alias vocabulary.
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import type { SessionProviderCommandList } from "@ai-sidekicks/contracts/session/controls/methods";
+import { commandFailedRefusal } from "#renderer/registries/commands/refusal.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { readSlashCommandName } from "../../slash-command-syntax.js";
+import type { CommandOutcome } from "../../types.js";
+import { consoleWord, type ConsoleWord } from "./words.js";
 
-/** The subsystem name a failure of a command the composer's command zone ran carries. */
+/** Only the session's provider may contribute spellings. A new draft has no inventory. */
+export interface CommandScope {
+  readonly providerName: ProviderId | undefined;
+  readonly section: ProviderSection | undefined;
+  readonly list: SessionProviderCommandList | undefined;
+  readonly exact: ReadonlyMap<string, CommandRow>;
+  readonly aliases: ReadonlyMap<string, CommandRow>;
+}
+
+/** Both the picker and Send resolve the original spelling against the latest inventory. */
+export type CommandResolution =
+  | { readonly kind: "control"; readonly word: ConsoleWord }
+  | { readonly kind: "answer"; readonly word: string }
+  | { readonly kind: "blocked"; readonly reason: string }
+  | { readonly kind: "typed" };
+
+/** The subsystem name a failure of a command the composer ran carries. */
 export const CONSOLE_COMMAND_REFUSAL_ORIGIN = "composer-commands";
 
-/** What the recognizer was given to decide against. */
-export interface ConsoleCommandRecognitionInput {
-  /** Every command that would run where this composer is: offered here and not closed. */
-  readonly runnableCommandIds: readonly string[];
+/** The line handler for a driver answer. It never appears as a slash word. */
+export const PROVIDER_ANSWER = "session.providerCommand.answer";
+
+/** Index one frame once for completion. A restriction on any alias target wins a tie. */
+export function commandScope(
+  providerName: ProviderId | undefined,
+  section: ProviderSection | undefined,
+  list?: SessionProviderCommandList,
+): CommandScope {
+  const exact = new Map<string, CommandRow>();
+  const aliases = new Map<string, CommandRow>();
+  for (const row of list?.commands ?? []) {
+    if (row.binding.providerName !== providerName || row.kind === "prompt") continue;
+    if (row.kind === "command" || !exact.has(row.name)) exact.set(row.name, row);
+    if (row.kind !== "command") continue;
+    for (const alias of row.declaration?.aliases ?? []) {
+      if (!aliases.has(alias) || row.scope === "terminal" || row.enabled === false)
+        aliases.set(alias, row);
+    }
+  }
+  return { providerName, section, list, exact, aliases };
 }
 
-/**
- * Whether this console runs one typed name here, without running anything. Takes the name alone
- * because the router's predicate does, so no line has to be fabricated.
- */
-export function recognizeConsoleCommand(
-  name: string,
-  input: ConsoleCommandRecognitionInput,
-): boolean {
-  return input.runnableCommandIds.includes(name);
+/** A command's own name takes precedence over an alias on another command. */
+export function resolveCommand(spelling: string, scope: CommandScope): CommandResolution {
+  const { section } = scope;
+  const local = consoleWord(spelling, section);
+  if (local === "goal" || local === "voice") return { kind: "control", word: local };
+  const exact = scope.exact.get(spelling);
+  const row = exact ?? scope.aliases.get(spelling);
+  const custom =
+    row?.kind === "command" &&
+    (row.declaration !== undefined
+      ? row.declaration.builtin !== true
+      : row.scope === "project" || row.scope === "user");
+  if (local === "reload" && !custom) return { kind: "control", word: local };
+  if (row?.scope === "terminal")
+    return { kind: "blocked", reason: "Use the provider’s terminal for this command" };
+  if (row?.kind === "command" && row.enabled === false)
+    return { kind: "blocked", reason: "The provider disabled this command" };
+  if (
+    custom &&
+    spelling !== "clear" &&
+    spelling !== "reset" &&
+    (spelling !== "new" || exact !== undefined)
+  ) {
+    return { kind: "typed" };
+  }
+  const name = row?.kind === "command" && row.declaration?.builtin ? row.name : spelling;
+  const routes = section?.commandRoutes;
+  const route = routes && Object.hasOwn(routes, name) ? routes[name] : undefined;
+  if (route === "unavailable")
+    return { kind: "blocked", reason: "This command isn’t available here" };
+  if (route === "answer") return { kind: "answer", word: name };
+  const word = local ?? (route === "review" ? "review" : consoleWord(name, section));
+  return word === undefined ? { kind: "typed" } : { kind: "control", word };
 }
+
+/** Refuse in place, without invoking a palette action or sending the line as text. */
+export function commandUnavailable(
+  word: string,
+  reason = "This command can’t run here with that input",
+): Extract<CommandOutcome, { status: "refused" }> {
+  return {
+    status: "refused",
+    refusal: commandFailedRefusal(
+      CONSOLE_COMMAND_REFUSAL_ORIGIN,
+      { title: "run /" + word },
+      reason,
+    ),
+  };
+}
+
+/** A secondary sender cannot invoke lead controls or silently turn one into prose. */
+export function blockedCommand(
+  line: string,
+  reason: string,
+  recognized: (name: string) => boolean,
+): Refusal | undefined {
+  const name = readSlashCommandName(line);
+  return name && recognized(name) ? commandUnavailable(name, reason).refusal : undefined;
+}
+
+type CommandRow = SessionProviderCommandList["commands"][number];

@@ -29,7 +29,7 @@ export const CONSOLE_WORDS = [
   ["memory", "Inspect memory", "memories"],
   ["pause-memory", "Toggle auto memory", "memory-pause", "toggle-memory"],
   ["hooks", "Inspect hooks"],
-  ["tasks", "Show running commands", "bashes", "ps"],
+  ["tasks", "Show tasks", "bashes", "ps"],
   ["stop", "Stop commands", "clean"],
   ["background", "Move a command to the background", "bg"],
   ["goal", "View or change the goal"],

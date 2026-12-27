@@ -10,11 +10,9 @@ import type { AppRoute } from "#renderer/routing/routes.js";
 import type { CommandExecutor } from "../../types.js";
 import type { ConsoleCommandPredicate } from "../../draft-line/send/resolutions.js";
 import { createConsoleCommandExecutor } from "../console/executor.js";
-import { recognizeConsoleCommand } from "../console/recognizer.js";
+import { commandScope, resolveCommand, type CommandResolution } from "../console/recognizer.js";
 import { LINE_READING_COMMAND_IDS, type ComposerCommandLineHandlers } from "../line-handlers.js";
 import type { ProviderCommandEnumeration } from "../provider/enumeration.js";
-import { consoleWord } from "../console/words.js";
-import { providerOwns } from "../entries.js";
 import { readComposerCommands } from "../registry-view.js";
 
 /**
@@ -35,45 +33,47 @@ export function useCommandHandling(options: {
 }): CommandHandling {
   const { route, commandLineHandlers, commandEnumeration, readTarget } = options;
   const sections = useContext(ProviderSectionsContext)?.state;
-  const providerRef = useLatestRef({ readTarget, sections });
-  const readProvider = useCallback(() => {
-    const current = providerRef.current;
-    const provider = current.readTarget()?.providerName;
-    return current.sections?.status === "served"
-      ? current.sections.sections.find((section) => section.provider === provider)
-      : undefined;
-  }, [providerRef]);
+  const providerRef = useLatestRef({ readTarget, sections, commandEnumeration });
+  const resolve = useCallback(
+    (name: string): CommandResolution => {
+      const current = providerRef.current;
+      const target = current.readTarget();
+      const providerName = target?.providerName;
+      const section =
+        current.sections?.status === "served"
+          ? current.sections.sections.find((entry) => entry.provider === providerName)
+          : undefined;
+      const state = current.commandEnumeration.snapshot();
+      const list =
+        state.phase === "served" && state.list.sessionId === target?.sessionId
+          ? state.list
+          : undefined;
+      const result = resolveCommand(name, commandScope(providerName, section, list));
+      // Opening a new session must not swallow an exact custom /new on a pending read.
+      if (name === "new" && target && !list)
+        return { kind: "blocked", reason: "Wait for this session’s commands to load" };
+      return result;
+    },
+    [providerRef],
+  );
   const handlersRef = useLatestRef(commandLineHandlers);
   const readCommands = useCallback(
     () => readComposerCommands(route, handlersRef.current),
     [route, handlersRef],
   );
   const recognizeName = useCallback<ConsoleCommandPredicate>(
-    (commandName) => {
-      const normalized =
-        consoleWord(commandName, readProvider()) ??
-        (handlersRef.current.has(commandName) ? commandName : undefined);
-      const state = commandEnumeration.snapshot();
-      return (
-        normalized !== undefined &&
-        (normalized === "goal" ||
-          !providerOwns(state.phase === "served" ? state.list : undefined, commandName)) &&
-        recognizeConsoleCommand(normalized, {
-          runnableCommandIds: readCommands().runnableCommandIds,
-        })
-      );
-    },
-    [readCommands, commandEnumeration, handlersRef, readProvider],
+    (commandName) => resolve(commandName).kind !== "typed",
+    [resolve],
   );
   const commandExecutor = useMemo(
     () =>
       createConsoleCommandExecutor({
-        readProvider,
+        resolve,
         readCommands,
         readCommandLineHandlers: () => handlersRef.current,
         lineReadingCommandIds: LINE_READING_COMMAND_IDS,
       }),
-    [readCommands, handlersRef, readProvider],
+    [readCommands, handlersRef, resolve],
   );
   return { recognizeConsoleCommand: recognizeName, commandExecutor };
 }

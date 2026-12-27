@@ -6,9 +6,15 @@ import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings"
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { commandFailure } from "#renderer/registries/commands/refusal.js";
-import { selectsLead } from "./lead.js";
 import type { CommandExecutor, CommandOutcome, ComposerCommandLine } from "../../types.js";
-import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
+import {
+  CONSOLE_COMMAND_REFUSAL_ORIGIN,
+  commandScope,
+  commandUnavailable,
+  PROVIDER_ANSWER,
+  resolveCommand,
+  type CommandResolution,
+} from "./recognizer.js";
 import { readComposerCommands, type ComposerCommands } from "../registry-view.js";
 import {
   composerLineHandlers,
@@ -20,7 +26,6 @@ import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { WORKFLOW_COMMAND_ROOT, WORKFLOW_COMMAND_TITLE } from "../workflow/grammar.js";
 import { workflowStartOperationsOver } from "../workflow/start-from-line.js";
 import { sessionActions } from "./session.js";
-import { consoleWord } from "./words.js";
 import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax.js";
 
 /**
@@ -29,27 +34,30 @@ import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax
  * over the composer's address, which moves.
  */
 export function createConsoleCommandExecutor(options: {
-  readonly readProvider?: () => ProviderSection | undefined;
+  readonly resolve?: (name: string) => CommandResolution;
   readonly readCommands: () => {
     readonly runnableCommands: readonly Pick<CommandDefinition, "id" | "title" | "name">[];
     readonly invoke: ComposerCommands["invoke"];
   };
   readonly readCommandLineHandlers: () => ComposerCommandLineHandlers;
   /**
-   * Commands that read their arguments off the typed line. One with no handler settles as
-   * `not-run`; the argument-free registry act would report `applied` for a dropped line.
+   * Commands that read their arguments off the typed line. Never fall back to a palette act
+   * that would drop their arguments.
    */
   readonly lineReadingCommandIds: readonly string[];
 }): CommandExecutor {
   return async (line: ComposerCommandLine): Promise<CommandOutcome> => {
+    const result = options.resolve?.(line.commandName);
+    if (result?.kind === "blocked") return commandUnavailable(line.commandName, result.reason);
+    if (result?.kind === "typed") return { status: "send-as-typed" };
     const commands = options.readCommands();
-    const name = consoleWord(line.commandName, options.readProvider?.()) ?? line.commandName;
-    const command = commands.runnableCommands.find((candidate) => candidate.id === name);
+    const name = result?.word ?? line.commandName;
+    const command =
+      result?.kind === "answer"
+        ? { id: PROVIDER_ANSWER, title: "run /" + line.commandName }
+        : commands.runnableCommands.find((candidate) => candidate.id === name);
     if (command === undefined) {
-      // The registry changed since the router claimed the name or the list was drawn.
-      return name === "goal" || selectsLead(name)
-        ? { status: "not-run" }
-        : { status: "send-as-typed" };
+      return commandUnavailable(line.commandName);
     }
     const refused = (failure: unknown): CommandOutcome => ({
       status: "refused",
@@ -59,15 +67,18 @@ export function createConsoleCommandExecutor(options: {
       // Argument-reading commands need the typed line. Running their palette act would drop it.
       const handler = options.readCommandLineHandlers().get(command.id);
       if (handler !== undefined) {
-        const result = await handler(line);
-        return result.status === "refused" ? refused(result.refusal) : result;
+        const outcome = await handler(line);
+        if (
+          outcome.status === "send-as-typed" &&
+          result?.kind === "control" &&
+          !(name === "background" && splitFirstWord(line.text).rest.trim() === "")
+        ) {
+          return commandUnavailable(line.commandName);
+        }
+        return outcome.status === "refused" ? refused(outcome.refusal) : outcome;
       }
-      if (
-        command.id === "goal" ||
-        selectsLead(command.id) ||
-        options.lineReadingCommandIds.includes(command.id)
-      ) {
-        return { status: "not-run" };
+      if (result !== undefined || options.lineReadingCommandIds.includes(command.id)) {
+        return commandUnavailable(line.commandName, "Open a session to use this command");
       }
       if (splitFirstWord(line.text).rest.length !== 0) return { status: "send-as-typed" };
       const outcome = commands.invoke(command.id);
@@ -103,10 +114,11 @@ export function firstLineCommand(
   );
   const actions = sessionActions({ bridge, sessionId, lead, sessionStore: target.sessionStore });
   for (const [word, handler] of actions) handlers.set(word, handler);
-  // A palette id typed before a session mounts is just text.
-  if (!handlers.has(consoleWord(commandName, provider) ?? commandName)) return undefined;
+  const resolve = (name: string) =>
+    resolveCommand(name, commandScope(provider?.provider, provider));
+  if (resolve(commandName).kind === "typed") return undefined;
   const execute = createConsoleCommandExecutor({
-    readProvider: () => provider,
+    resolve,
     readCommands: () => {
       const commands = readComposerCommands({ kind: "session", sessionId }, handlers);
       return {

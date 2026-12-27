@@ -1,4 +1,5 @@
 import { useMentionEntries } from "../hooks/useMentionEntries.js";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type {
   SessionCommandChoice,
   SessionServerPrompt,
@@ -9,7 +10,7 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useBindComposerControls, useControlChoices } from "#renderer/hooks/useComposerControls.js";
 import { settingsRoute, voiceControlId } from "#renderer/routing/readers.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { consoleWord } from "../console/words.js";
+import { commandScope, resolveCommand } from "../console/recognizer.js";
 import { REVIEW_TARGETS } from "../console/session.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { ComposerProps, DraftComposerProps } from "#renderer/registries/composer/registry.js";
@@ -65,7 +66,18 @@ export function CommandList(props: PickerProps & ComposerProps): React.JSX.Eleme
 /** Bind the same provider actions before and after the first send. */
 export function CommandChoices(props: CommandChoicesProps): React.JSX.Element {
   const section = useProviderSections().find((entry) => entry.provider === props.providerName);
+  const show = (text: string) => ({
+    press: (argument: string) => {
+      if (argument !== "") return false;
+      props.draftStore.write(props.draftKey, text);
+      if (props.region.current) draftLineIn(props.region.current)?.focus();
+      return true;
+    },
+  });
   useBindComposerControls({
+    help: show("/"),
+    skills: show("/skills "),
+    review: show("/review "),
     voice: {
       press: (argument) => {
         if (argument !== "settings") return false;
@@ -78,7 +90,7 @@ export function CommandChoices(props: CommandChoicesProps): React.JSX.Element {
   return (
     <>
       <AccountCommand {...props} section={section} />
-      <CommandPicker {...props} />
+      <CommandPicker {...props} section={section} />
     </>
   );
 }
@@ -90,7 +102,9 @@ type CommandChoicesProps = PickerProps &
     readonly target: ComposerTarget | undefined;
   };
 
-function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
+function CommandPicker(
+  props: CommandChoicesProps & { readonly section: ProviderSection | undefined },
+): React.JSX.Element | null {
   const {
     region,
     bridge,
@@ -114,14 +128,23 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
   const [selected, setSelected] = useState<{ prompt: SessionServerPrompt; line: string }>();
   const isOpen = prefix !== undefined;
   const { rest } = splitFirstWord(text);
-  const argumentWord = prefix === undefined || rest === "" ? undefined : consoleWord(prefix);
-  const control = useControlChoices(argumentWord ?? (isOpen ? "persistent" : undefined));
   const reading = useProviderCommandEnumeration({
     enumeration: commandEnumeration,
+    sessionStore: props.sessionStore,
     bridge,
     target,
     isOpen: isOpen || readSlashCommandName(text) !== undefined,
   });
+  const list =
+    reading.phase === "served" && reading.list.sessionId === target?.sessionId
+      ? reading.list
+      : undefined;
+  const scope = commandScope(props.providerName, props.section, list);
+  const spelling = readSlashCommandName(text);
+  const resolved =
+    prefix === undefined || spelling === undefined ? undefined : resolveCommand(spelling, scope);
+  const argumentWord = rest !== "" && resolved?.kind === "control" ? resolved.word : undefined;
+  const control = useControlChoices(argumentWord ?? (isOpen ? "persistent" : undefined));
   const skills = useSkillListState(skillListFeedFor(bridge), isOpen);
   const agents = useAgentDefinitions(agentDefinitionFeedFor(bridge), isOpen);
   const drafts = useSharedFeedsState(
@@ -217,8 +240,7 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
     );
   }
   if (prefix === undefined) return null;
-  const list = reading.phase === "served" ? reading.list : undefined;
-  if (selected?.line === text && list !== undefined) {
+  if (selected?.line === text && list?.serverPrompts.includes(selected.prompt)) {
     return (
       <ServerPrompt
         bridge={bridge}
@@ -236,6 +258,11 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
   const session = target === undefined ? undefined : listedSessionOf(directory, target.sessionId);
   const projectId = session?.shape === "project" ? session.projectId : props.projectId;
   const pick = (entry: CommandListEntry, completeOnly: boolean): void => {
+    if (
+      draftStore.read(draftKey)?.text !== text ||
+      (target && commandEnumeration.snapshot() !== reading)
+    )
+      return;
     switch (entry.source) {
       case "skill":
         insert(entry.callForm + " ");
@@ -288,7 +315,7 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
   };
   const navigation = { region, lineChoice, text, onPick: pick };
   const workflow = readWorkflowCommandLine(text);
-  if (workflow !== undefined && rest !== "") {
+  if (argumentWord === "workflow" && workflow !== undefined) {
     if (workflow.rest === "") {
       const entries = WORKFLOW_COMMAND_VERBS.filter(([verb]) =>
         verb.startsWith(workflow.typedVerb),
@@ -327,7 +354,7 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
     const typed = rest.trim().toLowerCase();
     const choices =
       argumentWord === "review"
-        ? REVIEW_TARGETS.map((name) => ({ name, description: undefined, aliases: undefined }))
+        ? REVIEW_TARGETS.map(({ name, aliases }) => ({ name, description: undefined, aliases }))
         : (control?.choices?.() ?? []);
     const rows = choices
       .filter((choice) =>
@@ -350,7 +377,7 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
       </CommandListPopover>
     );
   }
-  const onlySkills = text.startsWith("/skills ");
+  const onlySkills = argumentWord === "skills";
   if (rest.length > 0 && !onlySkills) return null;
   const project =
     target === undefined && drafts.status === "served"
@@ -360,11 +387,10 @@ function CommandPicker(props: CommandChoicesProps): React.JSX.Element | null {
     persistent: readSlashCommandName(text) !== undefined ? control?.description : undefined,
     place: session?.place ?? project?.place,
     runnableCommands: readComposerCommands(route, commandLineHandlers).runnableCommands,
-    list,
+    ...scope,
     skills: skills.state.status === "served" ? skills.state.skills : [],
     definitions: agents.state.status === "served" ? agents.state.definitions : [],
     projectId,
-    providerName: props.providerName,
   });
   const matches = onlySkills
     ? filterCommandList(

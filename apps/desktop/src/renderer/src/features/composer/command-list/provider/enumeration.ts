@@ -10,6 +10,7 @@ export interface ProviderCommandReadKey {
   readonly bridge: PlatformBridge;
   readonly sessionId: string;
   readonly providerName: ProviderId | undefined;
+  readonly providerAccountId?: string | undefined;
 }
 
 const NOT_CHECKED: ProviderCommandReadState = { phase: "not-checked" };
@@ -37,14 +38,28 @@ export class ProviderCommandEnumeration {
     if (
       this.#key?.bridge === key.bridge &&
       this.#key.sessionId === key.sessionId &&
-      this.#key.providerName === key.providerName
+      this.#key.providerName === key.providerName &&
+      this.#key.providerAccountId === key.providerAccountId
     )
       return;
     this.#release?.();
     this.#key = key;
     this.#publish({ phase: "not-loaded" });
     this.#release = followProviderCommands(key.bridge, key.sessionId, (state) => {
-      if (this.#key === key) this.#publish(state);
+      if (this.#key !== key) return;
+      if (
+        state.phase === "served" &&
+        state.list.commands.some(
+          ({ binding }) =>
+            (key.providerName !== undefined && key.providerName !== binding.providerName) ||
+            (key.providerAccountId !== undefined &&
+              key.providerAccountId !== binding.providerAccountId),
+        )
+      ) {
+        this.#publish({ phase: "not-loaded" });
+        return;
+      }
+      this.#publish(state);
     });
   }
 

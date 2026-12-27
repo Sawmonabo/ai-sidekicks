@@ -11,6 +11,7 @@ import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 
 import { useCommandHandling } from "../../command-list/hooks/useCommandHandling.js";
+import type { ConsoleCommandPredicate } from "../send/resolutions.js";
 import type { ProviderCommandEnumeration } from "../../command-list/provider/enumeration.js";
 import type { ComposerCommandLineHandlers } from "../../command-list/line-handlers.js";
 import type { ComposerStaging } from "../../attachments/staging.js";
@@ -36,7 +37,9 @@ export type ComposerSendControllerInput = ComposerProps & {
 };
 
 /** Send for the addressed draft, resolving to the wire call the addressed target admits. */
-export function useComposerSendController(input: ComposerSendControllerInput): SendController {
+export function useComposerSendController(
+  input: ComposerSendControllerInput,
+): SendController & { readonly recognizeConsoleCommand: ConsoleCommandPredicate } {
   const { sessionStore } = input;
   const readTarget = useCallback(() => readComposerTarget(sessionStore), [sessionStore]);
   // Recognizer and executor are supplied together by the zone that owns both.
@@ -47,7 +50,7 @@ export function useComposerSendController(input: ComposerSendControllerInput): S
     commandEnumeration: input.commandEnumeration,
   });
   const clock = useClock();
-  return useSendController({
+  const controller = useSendController({
     bridge: input.bridge,
     calls: input.calls,
     readTarget,
@@ -61,6 +64,7 @@ export function useComposerSendController(input: ComposerSendControllerInput): S
     recognizeConsoleCommand: commandZone.recognizeConsoleCommand,
     commandExecutor: commandZone.commandExecutor,
   });
+  return { ...controller, recognizeConsoleCommand: commandZone.recognizeConsoleCommand };
 }
 
 /**

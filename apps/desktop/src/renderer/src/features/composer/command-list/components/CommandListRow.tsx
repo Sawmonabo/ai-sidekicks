@@ -55,6 +55,9 @@ export function CommandListRow(props: {
               <span className="meridian-command-discovery__hint">{entry.hint}</span>
             </HoverLabel>
           ) : null}
+          {entry.source === "provider" && entry.hint ? (
+            <span className="meridian-command-discovery__hint">{entry.hint}</span>
+          ) : null}
           {!unavailable && entry.description !== undefined ? (
             <HoverLabel text={entry.description} textRole="visible-text">
               <span className="meridian-command-discovery__description">{entry.description}</span>

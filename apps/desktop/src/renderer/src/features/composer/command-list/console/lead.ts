@@ -1,32 +1,8 @@
 import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { commandFailedRefusal } from "#renderer/registries/commands/refusal.js";
-import { readSlashCommandName } from "../../slash-command-syntax.js";
 import type { CommandOutcome } from "../../types.js";
 import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
 import { CONSOLE_WORDS } from "./words.js";
-
-/** These controls never become a provider message when a selection cannot be applied. */
-export function selectsLead(name: string): boolean {
-  return name === "model" || name === "effort" || name === "persistent";
-}
-
-/** Editing a message or steering another conversation cannot change the lead’s controls. */
-export function blockedLeadControl(
-  line: string,
-  editing: boolean,
-  recognized?: (word: string) => boolean,
-): Refusal | undefined {
-  const word = readSlashCommandName(line);
-  if (word === undefined || !selectsLead(word) || recognized?.(word) === false) return undefined;
-  return commandFailedRefusal(
-    CONSOLE_COMMAND_REFUSAL_ORIGIN,
-    { title: "run /" + word },
-    editing
-      ? "Finish editing the message first"
-      : "Model and effort controls aren’t available in this box",
-  );
-}
 
 /** Drafts and live sessions keep refused controls on the line. A cancelled menu or a failed
  * write has its own presentation. Only an accepted action clears the command. */
@@ -41,7 +17,7 @@ export function applyComposerControl(
       accepted ? { status: "applied" } : { status: "not-run" },
     );
   }
-  if (!selectsLead(name)) return undefined;
+  if (name !== "model" && name !== "effort" && name !== "persistent") return undefined;
   const cause =
     name === "persistent" && argument !== ""
       ? "Use /persistent without arguments"

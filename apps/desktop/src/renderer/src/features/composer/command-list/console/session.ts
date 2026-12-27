@@ -19,14 +19,18 @@ import type { CommandExecutor, CommandOutcome } from "../../types.js";
 import type { CompactionInput } from "../compaction.js";
 import { runGoalCommand } from "../goal.js";
 import { inspectFromComposer } from "../registry-view.js";
-import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
+import { commandUnavailable, CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
 import type { ConsoleWord } from "./words.js";
 
 const AS_TYPED = { status: "send-as-typed" } as const;
 const APPLIED = { status: "applied" } as const;
 
 /** The target words accepted by both the completion list and the review sender. */
-export const REVIEW_TARGETS = ["working tree", "staged", "branch"] as const;
+export const REVIEW_TARGETS = [
+  { name: "working tree", target: "workingTree", aliases: [] },
+  { name: "staged", target: "staged", aliases: [] },
+  { name: "branch", target: "branch", aliases: ["this branch"] },
+] as const;
 
 /** Commands that can run as soon as a session exists, before its controls mount. */
 export function sessionActions({
@@ -37,13 +41,16 @@ export function sessionActions({
   controls,
 }: SessionActions): Map<string, CommandExecutor> {
   const actions = new Map<string, CommandExecutor>();
+  actions.set("background", async () => AS_TYPED);
   actions.set("voice", async (line) => {
     const argument = splitFirstWord(line.text).rest.trim();
     const applied =
       argument === "settings"
         ? await controls?.apply("voice", argument)
         : voices.acquire(bridge).command(sessionId, argument);
-    return applied ? APPLIED : AS_TYPED;
+    return applied
+      ? APPLIED
+      : commandUnavailable(line.commandName, "This voice action isn’t available");
   });
   actions.set("goal", async (line) =>
     settled(await runGoalCommand(bridge, sessionId, lead(), line.text)),
@@ -51,33 +58,39 @@ export function sessionActions({
   actions.set("btw", async (line) => {
     const question = splitFirstWord(line.text).rest.trim();
     return question === ""
-      ? AS_TYPED
+      ? commandUnavailable(line.commandName, "Enter a side question")
       : settled(await callDaemon(bridge, "session.sideQuestion.ask", { sessionId, question }));
   });
   actions.set("rename", async (line) => {
     const name = splitFirstWord(line.text).rest.trim();
     return name === ""
-      ? AS_TYPED
+      ? commandUnavailable(line.commandName, "Enter a session name")
       : settled(await callDaemon(bridge, "session.rename", { sessionId, name }));
   });
   actions.set("review", async (line) => {
     const word = splitFirstWord(line.text).rest.trim().toLowerCase();
-    const choice = REVIEW_TARGETS.find((candidate) => candidate === word);
-    if (choice === undefined) return AS_TYPED;
+    if (word === "" && (await controls?.apply("review", ""))) return APPLIED;
+    const choice = REVIEW_TARGETS.find(
+      (candidate) => candidate.name === word || candidate.aliases.some((alias) => alias === word),
+    );
+    if (choice === undefined)
+      return commandUnavailable(line.commandName, "Choose working tree, staged or branch");
     return settled(
       await callDaemon(bridge, "session.codeReview.start", {
         sessionId,
-        target: choice === "working tree" ? "workingTree" : choice,
+        target: choice.target,
         clientIdempotencyKey: crypto.randomUUID(),
       }),
     );
   });
   actions.set("reload", async (line) => {
-    if (splitFirstWord(line.text).rest.trim() !== "") return AS_TYPED;
+    if (splitFirstWord(line.text).rest.trim() !== "")
+      return commandUnavailable(line.commandName, "Use /reload without arguments");
     return settled(await callDaemon(bridge, "session.definition.reload", { sessionId }));
   });
   actions.set("pause-memory", async (line) => {
-    if (splitFirstWord(line.text).rest.trim() !== "") return AS_TYPED;
+    if (splitFirstWord(line.text).rest.trim() !== "")
+      return commandUnavailable(line.commandName, "Use /pause-memory without arguments");
     const reply = await callDaemon(bridge, "session.memory.read", { sessionId });
     if (reply.status === "refused") return reply;
     return settled(await toggleAutoMemory(bridge, sessionId, reply.value.autoMemory, sessionStore));
@@ -109,20 +122,24 @@ export function mountedActions(
   };
   actions.set("diff", async (line) => {
     if (session?.shape !== "project" || splitFirstWord(line.text).rest.trim() !== "")
-      return AS_TYPED;
+      return commandUnavailable(
+        line.commandName,
+        "Use /diff in a project session without arguments",
+      );
     const panes = input.frameStore.paneOpenRequests;
     const { signal, finish } = panes.beginFileOpen(sessionId);
     try {
       const workspace = await readSessionWorkspace(bridge, sessionId, { signal });
       if (isReadAbandoned(signal)) return { status: "not-run" };
       if (workspace.status === "refused") return workspace;
-      if (workspace.value === undefined) return AS_TYPED;
+      if (workspace.value === undefined)
+        return commandUnavailable(line.commandName, "No workspace is available");
       const changes = await readComparison(bridge, { sessionId, scope: "changes" }, signal);
       if (isReadAbandoned(signal)) return { status: "not-run" };
       if (changes.status === "refused") return changes;
       if (changes.value.fileCount === 0) {
         changes.value.release();
-        return AS_TYPED;
+        return commandUnavailable(line.commandName, "No changes to show");
       }
       const refusal = showSelectedChanges(input.frameStore, sessionStore, changes.value);
       return refusal ? { status: "refused", refusal } : APPLIED;
@@ -132,19 +149,20 @@ export function mountedActions(
   });
   actions.set("copy", async (line) => {
     const value = splitFirstWord(line.text).rest.trim();
-    if (value !== "" && !/^[1-9]\d*$/u.test(value)) return AS_TYPED;
+    if (value !== "" && (!/^[1-9]\d*$/u.test(value) || !Number.isSafeInteger(Number(value))))
+      return commandUnavailable(line.commandName, "Enter a reply number");
     return sessionStore.composerRequests.transcript?.copy(value === "" ? 1 : Number(value))
       ? APPLIED
-      : AS_TYPED;
+      : commandUnavailable(line.commandName, "That reply isn’t available");
   });
   actions.set("fork", async (line) =>
     sessionStore.composerRequests.transcript?.fork(splitFirstWord(line.text).rest.trim())
       ? APPLIED
-      : AS_TYPED,
+      : commandUnavailable(line.commandName),
   );
   actions.set("new", async (line) => {
     if (destinations === undefined || (session?.shape === "project" && project === undefined))
-      return AS_TYPED;
+      return commandUnavailable(line.commandName, "The project isn’t ready");
     const name = splitFirstWord(line.text).rest.trim();
     if (name !== "") {
       const renamed = await callDaemon(bridge, "session.rename", { sessionId, name });
@@ -159,8 +177,8 @@ export function mountedActions(
   });
   for (const word of ["status", "context", "usage", "memory", "hooks"] as const) {
     actions.set(word, async (line) => {
-      if (splitFirstWord(line.text).rest.trim() !== "") return AS_TYPED;
-      return inspectFromComposer(input, word) ? APPLIED : { status: "not-run" };
+      if (splitFirstWord(line.text).rest.trim() !== "") return commandUnavailable(line.commandName);
+      return inspectFromComposer(input, word) ? APPLIED : commandUnavailable(line.commandName);
     });
   }
   press("background", () => {

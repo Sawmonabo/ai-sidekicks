@@ -38,7 +38,7 @@ import { callDaemon, CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/re
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { composerDraftKey } from "../../draft-key.js";
 import { blockedGoalCommand } from "#renderer/features/composer/command-list/goal.js";
-import { blockedLeadControl } from "#renderer/features/composer/command-list/console/lead.js";
+import { blockedCommand } from "#renderer/features/composer/command-list/console/recognizer.js";
 import type { DraftEdit } from "#renderer/store/session/composer-requests.js";
 import type { ComposerTarget } from "#renderer/features/composer/target.js";
 import { useComposerActState } from "../../hooks/useComposerActState.js";
@@ -382,7 +382,8 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     if (edit !== undefined) {
       const provider = readTarget().providerName;
       const refusal =
-        blockedLeadControl(body, true, recognizeConsoleCommand) ??
+        (recognizeConsoleCommand &&
+          blockedCommand(body, "Finish editing the message first", recognizeConsoleCommand)) ??
         blockedGoalCommand(
           body,
           "editing",

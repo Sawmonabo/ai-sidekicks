@@ -15,6 +15,8 @@ import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTri
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import { composerDraftKey } from "../../draft-line/draft-key.js";
+import { blockedCommand } from "../../command-list/console/recognizer.js";
+import type { ConsoleCommandPredicate } from "../../draft-line/send/resolutions.js";
 import { requestComposerFocus } from "../../focus-requests.js";
 
 /** Options for one message. Cancel and a successful send both return to the ordinary composer. */
@@ -35,11 +37,10 @@ export interface CloudSubmission {
 }
 
 /** The menu and palette arm the same send. A rejected start leaves the words in the box. */
-export function useCloudMessage({
-  bridge,
-  sessionStore,
-  draftStore,
-}: ComposerProps): CloudSubmission {
+export function useCloudMessage(
+  { bridge, sessionStore, draftStore }: ComposerProps,
+  recognizeConsoleCommand: ConsoleCommandPredicate,
+): CloudSubmission {
   const clock = useClock();
   const { sessionId, composerRequests } = sessionStore;
   const { state } = useWindowTriggeredRead(
@@ -110,6 +111,15 @@ export function useCloudMessage({
     }
     const key = composerDraftKey(sessionId);
     const prompt = draftStore.read(key)?.text ?? "";
+    const refusal = blockedCommand(
+      prompt,
+      "Cancel the cloud message to use session controls",
+      recognizeConsoleCommand,
+    );
+    if (refusal) {
+      setFailure(refusal.detail);
+      return;
+    }
     if (prompt.trim().length === 0) {
       setFailure("Enter a message to send to the cloud");
       return;
@@ -141,7 +151,7 @@ export function useCloudMessage({
       draftStore.write(key, "");
     }
     setOptions(undefined);
-  }, [bridge, composerRequests, draftStore, sessionId, options]);
+  }, [bridge, composerRequests, draftStore, sessionId, options, recognizeConsoleCommand]);
 
   return {
     options: edit === undefined ? options : undefined,

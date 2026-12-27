@@ -721,10 +721,10 @@ impl ClaudeDriver {
     ) -> Result<SessionCommandAnswer, DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
-        Ok(parts
+        parts
             .session_controls
             .answer_session_command(&live, &params.text)
-            .await?)
+            .await
     }
 
     /// Follows the session's command list, idle or busy: the live process's list, else the list

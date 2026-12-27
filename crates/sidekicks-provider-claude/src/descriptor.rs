@@ -3,6 +3,9 @@
 
 use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchBoundary;
 use sidekicks_contracts::mcp::server::config::{McpDeclaredConfigMember, McpTransport};
+use sidekicks_contracts::provider::settings::ProviderCommandRoute::{
+    Answer, McpAliases, Review, Unavailable,
+};
 use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
@@ -139,6 +142,16 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     // settings`).
     settings_file_word: "settings",
     allows_extended_goal_spelling: false,
+    command_routes: &[
+        ("advisor", Answer),
+        ("output-style", Answer),
+        ("config", Answer),
+        ("settings", Answer),
+        ("mcp", McpAliases),
+        (crate::session::controls::CLAUDE_REVIEW_SKILL_NAME, Review),
+        ("__remote-workflow", Unavailable),
+        ("workflow-launch-exec", Unavailable),
+    ],
     token_limits_line: Some(
         "With automatic checks on, a short message checks limits every 5 minutes. \
          Each check adds to spend.",

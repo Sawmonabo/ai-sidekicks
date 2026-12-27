@@ -20,7 +20,11 @@ import type { DraftStore } from "#renderer/store/drafts.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { blockedGoalCommand, goalCommand } from "../../command-list/goal.js";
-import { blockedLeadControl } from "../../command-list/console/lead.js";
+import {
+  blockedCommand,
+  commandScope,
+  resolveCommand,
+} from "../../command-list/console/recognizer.js";
 import { instantOf } from "../../draft-line/send/delivery.js";
 import { leaveMessageEdit } from "../../draft-line/returned-words.js";
 import { STEER_FORMS, SteerForms } from "../forms.js";
@@ -81,7 +85,14 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       const clientIdempotencyKey = crypto.randomUUID();
       const current = composerRequests.editSnapshot();
       const edit = current?.queueItemId === undefined ? undefined : current;
-      const blocked = blockedLeadControl(content, edit !== undefined);
+      const blocked = blockedCommand(
+        content,
+        edit ? "Finish editing the message first" : "Use the main composer for session controls",
+        (name) => {
+          const match = resolveCommand(name, commandScope(provider?.provider, provider));
+          return match.kind !== "typed" && !(match.kind === "control" && match.word === "goal");
+        },
+      );
       if (blocked !== undefined) {
         forms.refuse(childHandle, blocked);
         return;

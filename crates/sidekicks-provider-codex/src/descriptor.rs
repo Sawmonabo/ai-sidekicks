@@ -4,6 +4,7 @@
 use serde::Deserialize;
 use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchBoundary;
 use sidekicks_contracts::mcp::server::config::{McpDeclaredConfigMember, McpTransport};
+use sidekicks_contracts::provider::settings::ProviderCommandRoute::{Answer, Unavailable};
 use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
@@ -97,6 +98,49 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     // Its own word for `config.toml`, as its loader's messages and its app-server protocol say it.
     settings_file_word: "config file",
     allows_extended_goal_spelling: true,
+    // The terminal handles these words locally. A turn with the same text cannot run them.
+    command_routes: &[
+        ("daybreak", Answer),
+        ("presets", Unavailable),
+        ("ide", Unavailable),
+        ("keymap", Unavailable),
+        ("vim", Unavailable),
+        ("setup-default-sandbox", Unavailable),
+        ("experimental", Unavailable),
+        ("approve", Unavailable),
+        ("import", Unavailable),
+        ("archive", Unavailable),
+        ("delete", Unavailable),
+        ("resume", Unavailable),
+        ("app", Unavailable),
+        ("init", Unavailable),
+        ("recap", Unavailable),
+        ("dot", Unavailable),
+        ("export", Unavailable),
+        ("raw", Unavailable),
+        ("tui", Unavailable),
+        ("mention", Unavailable),
+        ("daemon", Unavailable),
+        ("rc", Unavailable),
+        ("remote", Unavailable),
+        ("warnings", Unavailable),
+        ("debug-config", Unavailable),
+        ("title", Unavailable),
+        ("statusline", Unavailable),
+        ("theme", Unavailable),
+        ("pets", Unavailable),
+        ("pet", Unavailable),
+        ("apps", Unavailable),
+        ("plugins", Unavailable),
+        ("logout", Unavailable),
+        ("quit", Unavailable),
+        ("exit", Unavailable),
+        ("feedback", Unavailable),
+        ("rollout", Unavailable),
+        ("test-approval", Unavailable),
+        ("debug-m-drop", Unavailable),
+        ("debug-m-update", Unavailable),
+    ],
     token_limits_line: None,
     release_notes_address,
     plan_words: &[

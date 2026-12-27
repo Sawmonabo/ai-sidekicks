@@ -19,14 +19,11 @@ import { visibleBadges } from "../strip/badge.js";
 
 /**
  * The narrow face of the console's command list the composer reads and acts through. Only what
- * runs here is listed and recognized: a command hidden or closed here is neither drawn in the
- * popover nor run when typed, and is sent as typed instead.
+ * runs here is listed. The resolver also protects unavailable spellings on explicit use.
  */
 export interface ComposerCommands {
   /** Every command offered where this composer is and not closed, ordered by group then title. */
   readonly runnableCommands: readonly Pick<CommandDefinition, "id" | "title" | "name">[];
-  /** The ids of `runnableCommands`, which a typed name is recognized against. */
-  readonly runnableCommandIds: readonly string[];
   /** Run one by id, fail-closed on visibility. Never awaits the command itself. */
   invoke(commandId: string): CommandInvocationOutcome;
 }
@@ -45,14 +42,10 @@ export function readComposerCommands(
     ...CONSOLE_WORDS.filter(([id]) => id !== "daybreak" || handlers?.has(id) === true).map(
       ([id, title]) => ({ id, title }),
     ),
-    ...Array.from(handlers?.keys() ?? [])
-      .filter((id) => !CONSOLE_WORDS.some(([word]) => word === id))
-      .map((id) => ({ id, title: "/" + id })),
     ...registered,
   ];
   return {
     runnableCommands,
-    runnableCommandIds: runnableCommands.map((command) => command.id),
     invoke: (commandId: string) => commandRegistry.invoke(commandId, whenContext),
   };
 }

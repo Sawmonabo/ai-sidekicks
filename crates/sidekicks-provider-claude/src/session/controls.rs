@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::events::{
     SessionNotice, SessionNoticePostedPayload, SessionSideQuestionAnsweredPayload,
@@ -27,7 +28,7 @@ use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::error_causes::side_question_refusal;
+use sidekicks_provider::driver::error_causes::{actionable_refusal, side_question_refusal};
 use sidekicks_provider::driver::session_control::SideQuestionPurpose;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::in_process_tool_servers::InProcessToolServers;
@@ -267,13 +268,40 @@ impl ClaudeSessionControls {
         &self,
         live: &LiveClaudeSession,
         text: &str,
-    ) -> Result<SessionCommandAnswer, ClaudeSessionError> {
-        let Some(command) = read_claude_answered_command(text) else {
+    ) -> Result<SessionCommandAnswer, DriverError> {
+        let refused = |reason: &'static str| -> DriverError {
+            actionable_refusal(
+                &DESCRIPTOR.provider_id(),
+                reason,
+                RefusalCode::ProviderUnavailable,
+                std::io::Error::other(reason),
+            )
+            .into()
+        };
+        let Some(typed) = text.strip_prefix('/') else {
             return Ok(SessionCommandAnswer::NotAnswered {});
         };
-        let choices = live.command_choices.clone().await;
+        let (word, arguments) = typed
+            .split_once(sidekicks_contracts::wire::text::is_ecmascript_whitespace)
+            .unwrap_or((typed, ""));
+        let Some(name) = live.commands.answer_word(word).map_err(refused)? else {
+            return Ok(SessionCommandAnswer::NotAnswered {});
+        };
+        let Some(command) = read_claude_answered_command(&name, arguments) else {
+            return Ok(SessionCommandAnswer::NotAnswered {});
+        };
         let line = match command {
+            ClaudeAnsweredCommand::InvalidConfig => {
+                return Err(refused("Set one session option at a time using key=value."));
+            }
+            ClaudeAnsweredCommand::Config { word, value } => {
+                return Ok(SessionCommandAnswer::ApplyControl {
+                    word: word.to_owned(),
+                    value,
+                });
+            }
             ClaudeAnsweredCommand::OutputStyle { argument } => {
+                let choices = live.command_choices.clone().await;
                 let current = lock(&live.settings)
                     .output_style
                     .clone()
@@ -293,6 +321,7 @@ impl ClaudeSessionControls {
                 }
             }
             ClaudeAnsweredCommand::Advisor { argument } => {
+                let choices = live.command_choices.clone().await;
                 let (current, attached) = {
                     let settings = lock(&live.settings);
                     (
@@ -314,12 +343,6 @@ impl ClaudeSessionControls {
                     }
                     ClaudeCommandOutcome::Listing(answer) => return Ok(answer),
                 }
-            }
-            ClaudeAnsweredCommand::Config { word, value } => {
-                return Ok(SessionCommandAnswer::ApplyControl {
-                    word: word.to_owned(),
-                    value,
-                });
             }
         };
         Ok(SessionCommandAnswer::Answered { line })

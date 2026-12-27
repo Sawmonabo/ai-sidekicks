@@ -24,7 +24,9 @@ use sidekicks_contracts::provider::driver::output_speed::{
     OutputSpeedKind, ProviderOutputSpeedLevel,
 };
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::provider::settings::{ProviderPlanWord, ProviderVersion};
+use sidekicks_contracts::provider::settings::{
+    ProviderCommandRoute, ProviderPlanWord, ProviderVersion,
+};
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::SessionNotice;
@@ -139,6 +141,8 @@ pub struct ProviderDescriptor {
     pub settings_file_word: &'static str,
     /// Whether the native command accepts one or more `o` characters in `/goal`.
     pub allows_extended_goal_spelling: bool,
+    /// Reserved spellings with no ordinary turn dispatch, even before discovery.
+    pub command_routes: &'static [(&'static str, ProviderCommandRoute)],
     /// What checking limits costs a person who registers a pasted token, where it costs them.
     pub token_limits_line: Option<&'static str>,
     /// The address of the provider's official release notes for a version as its command printed
