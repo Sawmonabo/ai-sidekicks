@@ -60,6 +60,7 @@ use crate::delivery::state::{
     DeliveryState, HandReply, HandRoute, PendingReceipt, is_kept_by_process,
 };
 use crate::provider_session::ProviderSessions;
+use crate::read;
 use crate::recorder::{QueueRecordError, QueueRecorder};
 use crate::refusals::UnreturnedReason;
 use crate::session_lock::QueueSessionLock;
@@ -670,30 +671,6 @@ impl QueueDelivery {
         read_run_through(&self.shared.deps.pool, run_id).await
     }
 
-    async fn read_item(
-        &self,
-        item_id: QueueItemId,
-    ) -> Result<Option<QueueItemRecord>, DeliveryError> {
-        self.shared
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, DeliveryError>(QueueItemReader::new(reader).get(&item_id)?)
-            })
-            .await
-    }
-
-    async fn read_waiting(&self, run_id: RunId) -> Result<Vec<QueueItemRecord>, DeliveryError> {
-        self.shared
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                let waiting = QueueItemReader::new(reader).public_waiting_for_run(&run_id)?;
-                Ok::<_, DeliveryError>(waiting)
-            })
-            .await
-    }
-
     // The hands of the lead items waiting for `run_id` that a hand sends now, in the queue's order,
     // each at the rank the provider reads it, beside the state locked to hand them: none when the
     // run is gone, takes none now or an interrupt holds it, as `hand_rank` reads it.
@@ -745,7 +722,10 @@ impl QueueDelivery {
     ) -> Result<(Vec<QueueItemRecord>, MutexGuard<'_, DeliveryState>), DeliveryError> {
         loop {
             let forgotten = self.lock_state().forgotten_hands();
-            let lead_waiting = self.lead_waiting(self.read_waiting(run_id).await?, false);
+            let lead_waiting = self.lead_waiting(
+                read::public_waiting::<DeliveryError>(&self.shared.deps.pool, run_id).await?,
+                false,
+            );
             let state = self.lock_state();
             if state.forgotten_hands() == forgotten {
                 return Ok((lead_waiting, state));

@@ -36,7 +36,7 @@ use sidekicks_session::queue_store::{
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
+use sidekicks_session::run::read::read_turn_taken_through;
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::start_request::{DaemonStopRefusal, RunStartRequest};
 use sidekicks_std::keyed_lock::KeyHold;
@@ -60,6 +60,7 @@ use crate::delivery::QueueDelivery;
 use crate::error::QueueError;
 use crate::memory_gate::{MemoryAdmission, MemoryAdmissionState, MemoryGate};
 use crate::provider_session::ProviderSessions;
+use crate::read;
 use crate::recorder::QueueRecorder;
 use crate::run_token_limit::RunTokenLimitReader;
 use crate::session_lock::QueueSessionLock;
@@ -387,8 +388,7 @@ impl QueueAdmission {
         let Some(opening) = self.deps.openings.get(run_id) else {
             return Ok(());
         };
-        if self
-            .read_item(&opening)
+        if read::item::<QueueError>(&self.deps.pool, opening.id)
             .await?
             .as_ref()
             .is_some_and(is_waiting)
@@ -670,9 +670,7 @@ impl QueueAdmission {
                 if DaemonStopRefusal::is_among_causes(&start_error) {
                     return Err(start_error.into());
                 }
-                let state = read_run_through::<QueueError>(&self.deps.pool, run_id)
-                    .await?
-                    .map(|run| run.state);
+                let state = read::run_state(&self.deps.pool, run_id).await?;
                 let is_unended = state == Some(RunState::Starting)
                     && matches!(start_error, RunEngineError::Several(_));
                 if state != Some(RunState::Failed) && !is_unended {
@@ -684,8 +682,7 @@ impl QueueAdmission {
                     hand_over.settle(false).await?;
                 }
                 if let Some(opening) = opening
-                    && self
-                        .read_item(&opening)
+                    && read::item::<QueueError>(&self.deps.pool, opening.id)
                         .await?
                         .as_ref()
                         .is_some_and(is_waiting)
@@ -829,19 +826,6 @@ impl QueueAdmission {
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, QueueError>(QueueItemReader::new(reader).list_waiting_for_run(&run_id)?)
-            })
-            .await
-    }
-
-    async fn read_item(
-        &self,
-        item: &QueueItemRecord,
-    ) -> Result<Option<QueueItemRecord>, QueueError> {
-        let item_id = item.id;
-        self.deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).get(&item_id)?)
             })
             .await
     }

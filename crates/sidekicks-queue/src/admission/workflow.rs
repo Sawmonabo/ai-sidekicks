@@ -41,7 +41,6 @@ use sidekicks_session::queue_store::{
     RecordedQueueItemState,
 };
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::read_run_through;
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
 use sidekicks_session::run::stored_state_change::StoredRunStateChange;
@@ -66,6 +65,7 @@ use super::QueueAdmission;
 use super::gate::provider_work;
 use crate::error::QueueError;
 use crate::memory_gate::MemoryAdmissionState;
+use crate::read;
 use crate::recorder::{RecordSendError, RecordedSend, SendRoute};
 use crate::service::RunQueue;
 
@@ -462,12 +462,9 @@ impl WorkflowTurn {
     }
 
     async fn state(&self) -> Result<RunState, PortError> {
-        Ok(
-            read_run_through::<QueueError>(&self.admission.deps.pool, self.run_id)
-                .await?
-                .ok_or("the agent run is absent")?
-                .state,
-        )
+        read::run_state(&self.admission.deps.pool, self.run_id)
+            .await?
+            .ok_or_else(|| "the agent run is absent".into())
     }
 
     async fn stop(&self) -> Result<(), PortError> {
@@ -536,12 +533,13 @@ impl WorkflowTurn {
 
     async fn failed_start(&self, error: &PortError) -> Result<(), QueueError> {
         let admission = &self.admission;
-        let state = read_run_through::<QueueError>(&admission.deps.pool, self.run_id).await?;
-        if state.is_some_and(|run| run.state == RunState::Queued) {
+        let state = read::run_state(&admission.deps.pool, self.run_id).await?;
+        if state == Some(RunState::Queued) {
             admission
                 .fail_queued_start(self.session_id, self.run_id, error.as_ref())
                 .await?;
-        } else if let Some(opening) = admission.read_item(&self.message).await?
+        } else if let Some(opening) =
+            read::item::<QueueError>(&admission.deps.pool, self.message.id).await?
             && matches!(opening.state, RecordedQueueItemState::Queued)
         {
             admission

@@ -33,6 +33,7 @@ use crate::delivery::{
     reordered_of,
 };
 use crate::error::QueueError;
+use crate::read;
 use crate::refusals::{
     UnreturnedReason, change_refused, left_queue_refusal, queue_item_not_found, unreturned_refusal,
 };
@@ -172,7 +173,7 @@ impl RunQueue {
         run_id: RunId,
         item: &QueueItemRecord,
     ) -> Result<Vec<QueueItemRecord>, QueueError> {
-        let mut waiting = self.read_waiting(run_id).await?;
+        let mut waiting = read::public_waiting::<QueueError>(&self.pool, run_id).await?;
         waiting.retain(|row| {
             row.child_handle == item.child_handle
                 && QueueDelivery::is_send_now_target(run_id, item.child_handle.is_some(), row)
@@ -350,7 +351,7 @@ impl RunQueue {
             }
             // The message left the queue.
             return Ok(SendNowOutcome::Refused(
-                match self.read_item(item.id).await? {
+                match read::item::<QueueError>(&self.pool, item.id).await? {
                     Some(left) => left_queue_refusal(&left),
                     None => queue_item_not_found(item.id),
                 },

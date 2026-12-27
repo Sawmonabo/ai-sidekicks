@@ -29,6 +29,7 @@ use crate::delivery::chain::ChainJob;
 use crate::delivery::run_end::failed_delivery;
 use crate::delivery::state::{HandReply, HandRoute};
 use crate::delivery::{DeliveryError, QueueDelivery, QueueWithdrawal, WITHDRAW_DEADLINE};
+use crate::read;
 use crate::refusals::UnreturnedReason;
 
 /// The answer a withdraw job sends its caller: each candidate's withdrawal, or the failure that
@@ -442,8 +443,7 @@ impl QueueDelivery {
             queue_item_id = %item.id,
             "the withdraw of a queued message {what}"
         );
-        let is_waiting = self
-            .read_item(item.id)
+        let is_waiting = read::item::<DeliveryError>(&self.shared.deps.pool, item.id)
             .await?
             .is_some_and(|current| current.state == RecordedQueueItemState::Queued);
         if is_waiting {

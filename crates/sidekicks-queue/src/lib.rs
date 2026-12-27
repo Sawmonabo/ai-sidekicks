@@ -10,6 +10,7 @@ pub mod delivery;
 pub mod error;
 pub mod memory_gate;
 pub mod provider_session;
+mod read;
 pub(crate) mod recorder;
 pub(crate) mod refusals;
 pub(crate) mod run_lifecycle;

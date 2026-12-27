@@ -17,12 +17,13 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
-use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
+use sidekicks_session::run::read::read_turn_taken_through;
 use tracing::Instrument as _;
 
 use super::{QueueAdmission, log_failure};
 use crate::changes::QueueKey;
 use crate::error::QueueError;
+use crate::read;
 
 /// Runs the held compactions of the lead's queue, which the queue's own service owns.
 pub(crate) trait QueuedCompactions: Send + Sync {
@@ -80,7 +81,7 @@ impl QueueAdmission {
         run_id: RunId,
         continue_version: Option<i64>,
     ) -> Result<CompactionsRun, QueueError> {
-        let Some(state) = self.read_run_state(run_id).await? else {
+        let Some(state) = read::run_state(&self.deps.pool, run_id).await? else {
             return Ok(CompactionsRun::Ran { has_ended: false });
         };
         let mut has_ended = false;
@@ -129,7 +130,7 @@ impl QueueAdmission {
                     }
                 }
             }
-            if self.read_run_state(run_id).await? != Some(state) {
+            if read::run_state(&self.deps.pool, run_id).await? != Some(state) {
                 return Ok(CompactionsRun::Ran { has_ended });
             }
         }
@@ -166,7 +167,7 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(), QueueError> {
-        while self.read_run_state(run_id).await? == Some(RunState::WaitingForInput) {
+        while read::run_state(&self.deps.pool, run_id).await? == Some(RunState::WaitingForInput) {
             match self
                 .deps
                 .compactions
@@ -229,11 +230,5 @@ impl QueueAdmission {
             .await?
             .into_iter()
             .find(|item| item.child_handle.is_none() && !self.deps.delivery.is_handed(&item.id)))
-    }
-
-    async fn read_run_state(&self, run_id: RunId) -> Result<Option<RunState>, QueueError> {
-        Ok(read_run_through::<QueueError>(&self.deps.pool, run_id)
-            .await?
-            .map(|run| run.state))
     }
 }

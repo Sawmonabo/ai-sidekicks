@@ -40,6 +40,7 @@ use crate::delivery::state::{
 };
 use crate::delivery::{DeliveryError, QueueDelivery, needs_speed_opening, reordered_of};
 use crate::provider_session::held_run_continue::{KeptMessages, KeptWords};
+use crate::read;
 use crate::recorder::QueueRecordError;
 
 // The provider sessions were dropped: the daemon is stopping, so no session opens.
@@ -309,7 +310,7 @@ impl QueueDelivery {
             .collect();
         let mut by_run: HashMap<RunId, Vec<QueueItemRecord>> = HashMap::new();
         for (item_id, run_id) in kept {
-            if let Some(item) = self.read_item(item_id).await?
+            if let Some(item) = read::item::<DeliveryError>(&self.shared.deps.pool, item_id).await?
                 && item.session_id == session_id
                 && item.state == RecordedQueueItemState::Queued
             {
@@ -392,12 +393,12 @@ impl QueueDelivery {
         run_id: RunId,
         queried: &[QueueItemId],
     ) -> Result<(Vec<QueueItemRecord>, RunWriteCompanions), DeliveryError> {
-        let waiting: Vec<QueueItemRecord> = self
-            .read_waiting(run_id)
-            .await?
-            .into_iter()
-            .filter(|item| queried.contains(&item.id))
-            .collect();
+        let waiting: Vec<QueueItemRecord> =
+            read::public_waiting::<DeliveryError>(&self.shared.deps.pool, run_id)
+                .await?
+                .into_iter()
+                .filter(|item| queried.contains(&item.id))
+                .collect();
         let companions =
             not_delivered_ends(&waiting, &WireInstant::now()).map_err(QueueRecordError::from)?;
         Ok((waiting, companions))
@@ -445,7 +446,7 @@ impl QueueDelivery {
         item_id: QueueItemId,
         run_id: RunId,
     ) -> Result<(), DeliveryError> {
-        match self.read_item(item_id).await? {
+        match read::item::<DeliveryError>(&self.shared.deps.pool, item_id).await? {
             Some(item) if item.state == RecordedQueueItemState::Queued => {
                 self.record_admission(&item, run_id).await?;
             }

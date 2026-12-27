@@ -12,13 +12,13 @@ use sidekicks_session::agent_tree::controls::ChildRunControlError;
 use sidekicks_session::agent_tree::discussion::{Discussion, Participant, resolve_discussion};
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::queue_store::{BridgeTask, NewQueueItem, QueueItemBody, QueueMessageBody};
-use sidekicks_session::run::read::read_run_through;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::read::session_read_bound;
 
 use super::{AgentRunStart, BridgeMessage, BridgeRecipient, ChildFollowup, child_message};
 use crate::error::QueueError;
+use crate::read;
 use crate::recorder::SendRoute;
 use crate::refusals::queue_item_not_found;
 use crate::send::{QueueSendItem, QueueSendMessage, SendTarget};
@@ -195,9 +195,9 @@ impl RunQueue {
         }
         if interrupted {
             self.lifecycle.settle_ended_run(session_id, run_id);
-        } else if read_run_through::<QueueError>(&self.pool, run_id)
+        } else if read::run_state(&self.pool, run_id)
             .await?
-            .is_some_and(|run| !matches!(run.state, RunState::Queued | RunState::Starting))
+            .is_some_and(|state| !matches!(state, RunState::Queued | RunState::Starting))
         {
             self.delivery.accept_send(&hold, &saved, run_id).await?;
         }

@@ -36,7 +36,7 @@ use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::pause::RunPauseControl;
-use sidekicks_session::run::read::{RunStateReader, read_run_through};
+use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::stored_state_change::{
     StoredRunStateChange, read_stored_run_state_change,
 };
@@ -54,6 +54,7 @@ use crate::delivery::{InterruptedRunContinuation, QueueDelivery};
 use crate::error::QueueError;
 use crate::memory_gate::MemoryGate;
 use crate::provider_session::ProviderSessions;
+use crate::read;
 use crate::recorder::QueueRecorder;
 use crate::session_lock::QueueSessionLock;
 
@@ -361,8 +362,7 @@ impl QueueRunLifecycle {
             }
             self.rest(session_id, run_id);
         }
-        let has_waiting = self
-            .read_waiting(run_id)
+        let has_waiting = read::public_waiting::<QueueError>(&self.deps.pool, run_id)
             .await?
             .iter()
             .any(QueueItemRecord::goes_to_lead);
@@ -584,9 +584,9 @@ impl QueueRunLifecycle {
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(), QueueError> {
-        let is_ended = read_run_through::<QueueError>(&self.deps.pool, run_id)
+        let is_ended = read::run_state(&self.deps.pool, run_id)
             .await?
-            .is_some_and(|run| run.state.is_terminal());
+            .is_some_and(RunState::is_terminal);
         let is_resting = self.lock().resting_run_by_session.get(&session_id) == Some(&run_id);
         if !is_ended || is_resting {
             return Ok(());
@@ -799,15 +799,6 @@ impl QueueRunLifecycle {
         for run_id in ends_awaiting.into_iter().flatten() {
             self.deps.admission.release(run_id);
         }
-    }
-
-    async fn read_waiting(&self, run_id: RunId) -> Result<Vec<QueueItemRecord>, QueueError> {
-        self.deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).public_waiting_for_run(&run_id)?)
-            })
-            .await
     }
 
     // The lifecycle's state. No holder awaits or panics while it changes the state, so a poisoned

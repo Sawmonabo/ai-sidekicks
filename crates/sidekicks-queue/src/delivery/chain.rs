@@ -26,6 +26,7 @@ use crate::delivery::run_end::failed_delivery_outcome;
 use crate::delivery::state::{DeliveryState, HandReply, HandRoute, LeadHoldId, PendingReceipt};
 use crate::delivery::withdraw::{LateWithdraw, WithdrawJob};
 use crate::delivery::{DeliveryError, LeadHand, QueueDelivery, accepts_steer, steer_of};
+use crate::read;
 
 /// One session's jobs in push order, and the run a `Hand` or `ToolBoundary` job is inside its
 /// driver call for.
@@ -560,7 +561,7 @@ impl QueueDelivery {
             let Some((run_id, provider_id)) = next else {
                 return Ok(());
             };
-            if let Some(item) = self.read_item(item_id).await?
+            if let Some(item) = read::item::<DeliveryError>(&self.shared.deps.pool, item_id).await?
                 && item.session_id == session_id
                 && self
                     .matches_dispatch(session_id, item_id, provider_id)
@@ -645,7 +646,7 @@ impl QueueDelivery {
         item_id: QueueItemId,
         outcome: QueueItemOutcome,
     ) -> Result<(), DeliveryError> {
-        match self.read_item(item_id).await? {
+        match read::item::<DeliveryError>(&self.shared.deps.pool, item_id).await? {
             Some(item) if item.state == RecordedQueueItemState::Queued => {
                 self.record_failed(&item, outcome).await
             }
@@ -709,7 +710,7 @@ impl QueueDelivery {
                 if !error.is_refused() {
                     return Err(error.into());
                 }
-                match self.read_item(item_id).await? {
+                match read::item::<DeliveryError>(&self.shared.deps.pool, item_id).await? {
                     Some(item)
                         if matches!(
                             item.state,

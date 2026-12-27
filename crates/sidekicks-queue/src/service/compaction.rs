@@ -56,6 +56,7 @@ use crate::delivery::run_end::failed_delivery;
 use crate::delivery::{CompactionCall, LeadHoldId};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
+use crate::read;
 use crate::send::QueueSendItem;
 
 /// Holds a session's provider process up through a compaction, waking it first where it sleeps,
@@ -271,8 +272,7 @@ impl RunQueue {
             {
                 return Ok(FirstCompaction::Stopped);
             }
-            let first = self
-                .read_waiting(run_id)
+            let first = read::public_waiting::<QueueError>(&self.pool, run_id)
                 .await?
                 .into_iter()
                 .find(|item| item.child_handle.is_none() && !self.delivery.is_handed(&item.id));

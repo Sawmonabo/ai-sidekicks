@@ -796,22 +796,6 @@ impl RunQueue {
             .await
     }
 
-    async fn read_item(&self, item_id: QueueItemId) -> Result<Option<QueueItemRecord>, QueueError> {
-        self.pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).get(&item_id)?)
-            })
-            .await
-    }
-
-    async fn read_waiting(&self, run_id: RunId) -> Result<Vec<QueueItemRecord>, QueueError> {
-        self.pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).public_waiting_for_run(&run_id)?)
-            })
-            .await
-    }
-
     async fn read_queue(
         &self,
         session_id: SessionId,

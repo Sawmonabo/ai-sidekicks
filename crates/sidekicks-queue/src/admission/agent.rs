@@ -40,7 +40,7 @@ use sidekicks_session::queue_store::{
 };
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead, read_session_lead};
 use sidekicks_session::run::read::grants::read_agent_opening;
-use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_through};
+use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::start_request::{
     DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
 };
@@ -57,6 +57,7 @@ use crate::agent_switch::prepare_delivery;
 use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
+use crate::read;
 
 /// The provider conversation that created a native helper, even if its original turn ended.
 pub(crate) enum HelperParent {
@@ -381,8 +382,8 @@ impl QueueAdmission {
                 .start_dispatch(session_id, run_id, parent, dispatch)
                 .await;
             if let Err(error) = result {
-                let run = read_run_through::<QueueError>(&admission.deps.pool, run_id).await;
-                if matches!(run, Ok(Some(ref run)) if run.state == RunState::Interrupted) {
+                let state = read::run_state(&admission.deps.pool, run_id).await;
+                if matches!(state, Ok(Some(RunState::Interrupted))) {
                     let hold = admission.deps.session_lock.hold_session(session_id).await;
                     admission.release(run_id);
                     let reason = failed_delivery_reason(
@@ -429,10 +430,10 @@ impl QueueAdmission {
             let mut changes = self.run_changes.follow(session_id);
             let mut stopping = self.stopping.subscribe();
             loop {
-                let pending = read_run_through::<QueueError>(&self.deps.pool, previous)
+                if read::run_state(&self.deps.pool, previous)
                     .await?
-                    .is_some_and(|run| !run.state.is_terminal());
-                if !pending {
+                    .is_none_or(RunState::is_terminal)
+                {
                     // A canceled task can finish ahead of the run it was waiting on.
                     let bound = session_read_bound(
                         &*self.deps.read_damaged_from_sequence,
@@ -456,9 +457,9 @@ impl QueueAdmission {
                     previous = earlier;
                     continue;
                 }
-                if read_run_through::<QueueError>(&self.deps.pool, run_id)
+                if read::run_state(&self.deps.pool, run_id)
                     .await?
-                    .is_none_or(|run| run.state.is_terminal())
+                    .is_none_or(RunState::is_terminal)
                 {
                     return Ok(());
                 }
@@ -497,9 +498,8 @@ impl QueueAdmission {
             self.prepare_dispatch(session_id, agent, Some(account), task.as_ref(), None, None)
                 .await?
         };
-        let is_continue = read_run_through::<QueueError>(&self.deps.pool, run_id)
-            .await?
-            .is_some_and(|run| run.state == RunState::Interrupted);
+        let is_continue =
+            read::run_state(&self.deps.pool, run_id).await? == Some(RunState::Interrupted);
         let provider = &agent.binding.provider_name;
         let driver = self.deps.providers.lookup(provider)?;
         let starts_process = driver
@@ -592,10 +592,7 @@ impl QueueAdmission {
                 self.release(run_id);
                 return Ok(());
             }
-            if read_run_through::<QueueError>(&self.deps.pool, run_id)
-                .await?
-                .is_some_and(|run| run.state == RunState::Failed)
-            {
+            if read::run_state(&self.deps.pool, run_id).await? == Some(RunState::Failed) {
                 self.record_failed_opening(
                     &turn.message,
                     error.as_ref(),

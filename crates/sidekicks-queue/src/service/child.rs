@@ -58,6 +58,7 @@ use super::{RunQueue, created_response_of};
 use crate::admission::Dispatch;
 use crate::admission::agent::{HelperParent, helper_followup};
 use crate::error::QueueError;
+use crate::read;
 use crate::recorder::{SendRoute, session_agent_queued};
 use crate::refusals::queue_item_not_found;
 use crate::send::{QueueSendItem, QueueSendMessage, SendTarget};
@@ -307,8 +308,7 @@ impl RunQueue {
             if self.delivery.is_handed(&saved.id) {
                 self.delivery.settle(session_id).await;
             }
-            let settled = self
-                .read_item(saved.id)
+            let settled = read::item::<QueueError>(&self.pool, saved.id)
                 .await?
                 .ok_or_else(|| queue_item_not_found(saved.id))?;
             return Ok(created_response_of(settled));

@@ -38,9 +38,7 @@ use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_session::console_state::read_session_max_steps_per_turn;
 use sidekicks_session::queue_store::plan_message::PlanPrompt;
-use sidekicks_session::queue_store::{
-    QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
-};
+use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord, QueueMessageBody};
 use sidekicks_session::run::agent::{LeadOpening, RunAgentReader, SessionLead};
 use sidekicks_session::run::read::read_turn_taken_through;
 use sidekicks_session::run::start_request::RunTurnStart;
@@ -58,6 +56,7 @@ use crate::error::QueueError;
 use crate::provider_session::OpeningTarget;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::hand_over::RecoveryHandOver;
+use crate::read;
 
 mod hand_over;
 
@@ -505,13 +504,7 @@ impl QueueAdmission {
         } = opening;
         let turn_in_flight = || QueueError::from(DriverError::SessionTurnInFlight { session_id });
         if binding.is_none() {
-            let current = self
-                .deps
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    Ok::<_, QueueError>(QueueItemReader::new(reader).get(&opening_id)?)
-                })
-                .await?;
+            let current = read::item::<QueueError>(&self.deps.pool, opening_id).await?;
             if current.and_then(|current| current.target_run_id) != Some(run_id) {
                 return Err(turn_in_flight());
             }

@@ -32,6 +32,7 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 use super::RunQueue;
 use crate::delivery::{InterruptHoldRelease, QueueWithdrawal, reordered_of};
 use crate::error::QueueError;
+use crate::read;
 use crate::session_lock::UnreleasedInterrupts;
 
 mod send_now;
@@ -462,7 +463,7 @@ impl RunQueue {
         {
             let mut leftovers = Vec::with_capacity(moved.len());
             for id in moved {
-                if let Some(item) = self.read_item(id).await?
+                if let Some(item) = read::item::<QueueError>(&self.pool, id).await?
                     && item.session_id == *hold.key()
                     && item.target_run_id == Some(next_run)
                     && item.state == RecordedQueueItemState::Queued
@@ -476,7 +477,7 @@ impl RunQueue {
             }
             self.lifecycle.forget_moved_leftovers(run_id);
         }
-        let mut waiting = self.read_waiting(run_id).await?;
+        let mut waiting = read::public_waiting::<QueueError>(&self.pool, run_id).await?;
         if let Some(first) = choice.deliver_first {
             waiting =
                 self.delivery

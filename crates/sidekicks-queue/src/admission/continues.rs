@@ -36,6 +36,7 @@ use super::{
 };
 use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
+use crate::read;
 
 impl QueueAdmission {
     /// An ordinary interruption can continue with any waiting words. An interruption at a
@@ -216,7 +217,8 @@ impl QueueAdmission {
             .any(|error| error.is::<AfterDelivery>())
             {
                 let admission = async {
-                    if let Some(current) = self.read_item(&opening).await?
+                    if let Some(current) =
+                        read::item::<QueueError>(&self.deps.pool, opening.id).await?
                         && current.target_run_id == Some(run_id)
                         && is_waiting(&current)
                     {
@@ -239,7 +241,7 @@ impl QueueAdmission {
             if is_invalid_transition(&error) || !is_turn_taken_refusal(&error) && !is_interrupted {
                 return Err(error);
             }
-            let current = self.read_item(&opening).await?;
+            let current = read::item::<QueueError>(&self.deps.pool, opening.id).await?;
             // A newer lead run that took the session's turn, or the messages even while the driver
             // held the continue back, takes the opening with them.
             if is_turn_taken_refusal(&error)

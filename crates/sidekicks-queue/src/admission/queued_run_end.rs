@@ -22,7 +22,7 @@ use sidekicks_session::draft_store::returned_messages_statement;
 use sidekicks_session::interventions::interrupt_queue::QueuedChildStop;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::{read_run_through, read_turn_taken_through};
+use sidekicks_session::run::read::read_turn_taken_through;
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::start_request::{DaemonStopRefusal, RunningCompanions};
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
@@ -43,6 +43,7 @@ use crate::delivery::run_end::{
     failed_delivery_outcome, failed_delivery_reason, outcome_companions, stop_message_ends,
 };
 use crate::error::QueueError;
+use crate::read;
 use crate::recorder::QueueRecordError;
 
 static START_FAILED_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> =
@@ -112,7 +113,7 @@ impl QueueAdmission {
         error: RunEngineError,
     ) -> Result<(), QueueError> {
         let settled = async {
-            let Some(current) = self.read_item(item).await? else {
+            let Some(current) = read::item::<QueueError>(&self.deps.pool, item.id).await? else {
                 return Ok(());
             };
             if current.target_run_id == Some(run_id) {
@@ -155,10 +156,7 @@ impl QueueAdmission {
         let switch_failed = hand_over.is_some() || matches!(error, Some(QueueError::Switch(_)));
         if switch_failed {
             self.deps.provider_sessions.refuse_stopping(session_id)?;
-            if read_run_through::<QueueError>(&self.deps.pool, run_id)
-                .await?
-                .is_none_or(|run| run.state != RunState::Queued)
-            {
+            if read::run_state(&self.deps.pool, run_id).await? != Some(RunState::Queued) {
                 return Ok(());
             }
             if let Some(hand_over) = hand_over
@@ -213,8 +211,8 @@ impl QueueAdmission {
         {
             return;
         }
-        let state = match read_run_through::<QueueError>(&self.deps.pool, run_id).await {
-            Ok(run) => run.map(|run| run.state),
+        let state = match read::run_state(&self.deps.pool, run_id).await {
+            Ok(state) => state,
             Err(read) => {
                 log_failure(
                     session_id,

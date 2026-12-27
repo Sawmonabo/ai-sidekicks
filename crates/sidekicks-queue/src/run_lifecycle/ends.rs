@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::admission::agent::{HelperParent, helper_followup};
 use crate::delivery::run_end::failed_delivery;
+use crate::read;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, read_message_words};
@@ -24,7 +25,7 @@ use sidekicks_session::queue_store::{
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::pause::RunPauseError;
-use sidekicks_session::run::read::{RunStateReader, read_run_through};
+use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -170,8 +171,7 @@ impl QueueRunLifecycle {
             }
             delivery.end_run(session_id, run_id);
             self.deps.admission.settle_opening(run_id).await?;
-            let mut waiting: Vec<_> = self
-                .read_waiting(run_id)
+            let mut waiting: Vec<_> = read::public_waiting::<QueueError>(&self.deps.pool, run_id)
                 .await?
                 .into_iter()
                 .filter(|item| !item.goes_to_lead())
@@ -222,10 +222,7 @@ impl QueueRunLifecycle {
                 else {
                     return Ok(());
                 };
-                if !read_run_through::<QueueError>(&self.deps.pool, run_id)
-                    .await?
-                    .is_some_and(|current| current.state == RunState::Interrupted)
-                {
+                if read::run_state(&self.deps.pool, run_id).await? != Some(RunState::Interrupted) {
                     return Err(error.into());
                 }
                 continuation_error = Some(error);
@@ -310,12 +307,12 @@ impl QueueRunLifecycle {
             return self.continue_interrupted_run(hold, run_id).await;
         }
         // A message the provider's process keeps for its next turn is not sent again.
-        let waiting: Vec<QueueItemRecord> = self
-            .read_waiting(run_id)
-            .await?
-            .into_iter()
-            .filter(|item| item.goes_to_lead() && !delivery.is_handed(&item.id))
-            .collect();
+        let waiting: Vec<QueueItemRecord> =
+            read::public_waiting::<QueueError>(&self.deps.pool, run_id)
+                .await?
+                .into_iter()
+                .filter(|item| item.goes_to_lead() && !delivery.is_handed(&item.id))
+                .collect();
         self.move_leftovers(hold, run_id, current, waiting).await
     }
 

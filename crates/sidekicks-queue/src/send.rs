@@ -50,6 +50,7 @@ use self::item::{admitted_with, message_extras, new_item};
 use crate::admission::QueueAdmission;
 use crate::delivery::{QueueDelivery, QueueWithdrawal};
 use crate::error::QueueError;
+use crate::read;
 use crate::recorder::{
     QueueRecordError, QueueRecorder, RecordSendError, RecordedSend, SendRefusal, SendRoute,
     session_agent_queued,
@@ -657,7 +658,7 @@ impl QueueSends {
         }
         let mut taken_back = vec![replaces.clone()];
         taken_back.extend(
-            self.read_waiting(run_id)
+            read::public_waiting::<QueueError>(&self.deps.pool, run_id)
                 .await?
                 .into_iter()
                 .filter(|item| item.id != replaces.id && item.position > replaces.position),
@@ -833,15 +834,6 @@ impl QueueSends {
             .await?
             .filter(|item| item.session_id == session_id)
             .ok_or_else(|| queue_item_not_found(id).into())
-    }
-
-    async fn read_waiting(&self, run_id: RunId) -> Result<Vec<QueueItemRecord>, QueueError> {
-        self.deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).public_waiting_for_run(&run_id)?)
-            })
-            .await
     }
 }
 

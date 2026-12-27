@@ -14,7 +14,6 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_session::queue_store::{
     QueueItemOutcome, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
 };
-use sidekicks_session::run::read::read_run_through;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -22,6 +21,7 @@ use super::RunQueue;
 use super::withdrawal::CancelOutcome;
 use crate::delivery::QueueWithdrawal;
 use crate::error::QueueError;
+use crate::read;
 use crate::refusals::{
     UnreturnedReason, change_refused, left_queue_refusal, queue_item_not_found, unreturned_refusal,
 };
@@ -49,8 +49,7 @@ impl RunQueue {
         let session_id = found.session_id;
         let hold = self.session_lock.hold_checked(session_id).await?;
         // A purge of the session while the removal waited took its rows.
-        let item = self
-            .read_item(item_id)
+        let item = read::item::<QueueError>(&self.pool, item_id)
             .await?
             .ok_or_else(|| queue_item_not_found(item_id))?;
         if item.body.is_hand_off_seed() {
@@ -159,7 +158,10 @@ impl RunQueue {
         if !error.is_refused() {
             return Err(error.into());
         }
-        match self.read_item(item.id).await?.map(|current| current.state) {
+        match read::item::<QueueError>(&self.pool, item.id)
+            .await?
+            .map(|current| current.state)
+        {
             Some(RecordedQueueItemState::Admitted) => Ok(CancelOutcome::Taken),
             Some(RecordedQueueItemState::Canceled) => Ok(CancelOutcome::Canceled),
             Some(
@@ -178,10 +180,7 @@ impl RunQueue {
         run_id: RunId,
         removed: &[QueueItemId],
     ) -> Result<bool, QueueError> {
-        let is_queued = read_run_through::<QueueError>(&self.pool, run_id)
-            .await?
-            .is_some_and(|run| run.state == RunState::Queued);
-        if !is_queued {
+        if read::run_state(&self.pool, run_id).await? != Some(RunState::Queued) {
             return Ok(false);
         }
         let waiting = self.admission.read_waiting(run_id).await?;

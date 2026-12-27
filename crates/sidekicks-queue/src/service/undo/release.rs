@@ -16,6 +16,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use super::UndoHold;
 use crate::delivery::{LeadHoldId, reordered_of};
 use crate::error::QueueError;
+use crate::read;
 use crate::service::RunQueue;
 use crate::service::receipts::MessageSource;
 
@@ -150,7 +151,7 @@ impl RunQueue {
         item_id: QueueItemId,
         device: &DeviceId,
     ) -> Result<Option<QueueItemRecord>, QueueError> {
-        let Some(resent) = self.read_item(item_id).await? else {
+        let Some(resent) = read::item::<QueueError>(&self.pool, item_id).await? else {
             return Ok(None);
         };
         if resent.session_id != session_id
@@ -164,8 +165,7 @@ impl RunQueue {
         let Some(run_id) = resent.target_run_id else {
             return Ok(None);
         };
-        let waiting: Vec<_> = self
-            .read_waiting(run_id)
+        let waiting: Vec<_> = read::public_waiting::<QueueError>(&self.pool, run_id)
             .await?
             .into_iter()
             .filter(|item| item.child_handle.is_none() && !self.delivery.is_handed(&item.id))

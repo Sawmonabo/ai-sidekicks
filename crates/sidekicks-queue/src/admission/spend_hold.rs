@@ -11,7 +11,6 @@ use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_provider::driver::session_messages::WriterRead;
-use sidekicks_session::run::read::read_run_through;
 use sidekicks_std::port_registration::PortRegistrationError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
@@ -20,6 +19,7 @@ use tokio::sync::watch;
 use super::QueueAdmission;
 use crate::error::QueueError;
 use crate::memory_gate::MemoryAdmissionState;
+use crate::read;
 
 /// The accountant's admission check. A hold never consumes a queue item.
 pub trait SpendHold: Send + Sync {
@@ -113,9 +113,10 @@ impl QueueAdmission {
         if self.lock().released_before_enqueue.contains(&run_id) {
             return Ok(false);
         }
-        Ok(read_run_through::<QueueError>(&self.deps.pool, run_id)
-            .await?
-            .is_some_and(|run| matches!(run.state, RunState::Queued | RunState::Interrupted)))
+        Ok(matches!(
+            read::run_state(&self.deps.pool, run_id).await?,
+            Some(RunState::Queued | RunState::Interrupted)
+        ))
     }
 
     /// Lead work already accepted remains queued while the provider has an

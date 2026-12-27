@@ -36,6 +36,7 @@ use sidekicks_store::events::session::read::{readable_event_sql, session_read_bo
 use super::RunQueue;
 use super::receipts::SendKey;
 use crate::error::QueueError;
+use crate::read;
 use crate::send::{QueueSendItem, QueueSendMessage, SendTarget, continue_words};
 
 static LIMITED_RUNS: LazyLock<String> = LazyLock::new(|| {
@@ -438,7 +439,7 @@ impl RunQueue {
                 if self.delivery.is_message_kept_for_run(session_id, run_id) {
                     return Ok::<_, QueueError>(None);
                 }
-                let waiting = self.read_waiting(run_id).await?;
+                let waiting = read::public_waiting::<QueueError>(&self.pool, run_id).await?;
                 let mut grants = Vec::new();
                 for item in waiting {
                     if item.body.as_message().is_none()
