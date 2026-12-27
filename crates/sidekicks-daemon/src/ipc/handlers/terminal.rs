@@ -71,8 +71,7 @@ pub(crate) fn register_terminal_methods(
             let shells = Arc::clone(&open_shells);
             async move {
                 if request.resume_binding_id.is_some() {
-                    let device = context.calling_device(TerminalOpen::DESCRIPTOR.method)?;
-                    shells.require_host(&device)?;
+                    shells.require_host(&context, TerminalOpen::DESCRIPTOR.method)?;
                 }
                 shells.open(request).await
             }

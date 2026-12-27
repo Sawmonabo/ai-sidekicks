@@ -34,14 +34,23 @@ use crate::stream::feed::{Feed, SendGate};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TransportId(pub u64);
 
+/// The gateway stamps the source of the connection independently of its device ID.
+/// Only the local gateway can establish that an action came from this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallOrigin {
+    /// A local connection. While the database is being repaired its device row is unavailable.
+    Local(Option<DeviceId>),
+    /// A linked device identified by an authenticated forwarding channel.
+    Forwarded(DeviceId),
+}
+
 /// What the gateway stamps on every call: never read from the request.
 #[derive(Clone, Debug)]
 pub struct HandlerContext {
     /// The connection the call arrived on.
     pub transport_id: TransportId,
-    /// The device that connection comes from, which a handler records as the call's author;
-    /// `None` on the socket of a service repairing its database file, which holds the device's row.
-    pub device_id: Option<DeviceId>,
+    /// Where the call came from and which device to record as its author.
+    pub origin: CallOrigin,
     /// The process the system names at the client's end of the connection, pinned at the
     /// connect; `None` where the system could not name it.
     pub caller_process: Option<PinnedProcess>,
@@ -266,14 +275,46 @@ impl fmt::Debug for AfterReply {
     }
 }
 
+impl CallOrigin {
+    /// Whether the call came through the local gateway, even during repair.
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    /// The authenticated device, absent only during local database repair.
+    pub fn device_id(&self) -> Option<&DeviceId> {
+        match self {
+            Self::Local(device) => device.as_ref(),
+            Self::Forwarded(device) => Some(device),
+        }
+    }
+
+    /// The device for operations restricted to this computer, such as posting banners.
+    pub fn local_device(&self) -> Option<&DeviceId> {
+        self.device_id().filter(|_| self.is_local())
+    }
+}
+
 impl HandlerContext {
     /// The device the call came from, for `method`'s handler. Fails `Internal` when the connection
     /// carries none: a handler that needs one was wired on a repairing service's socket, a fault in
     /// the daemon.
     pub fn calling_device(&self, method: &'static str) -> Result<DeviceId, HandlerError> {
-        self.device_id
-            .clone()
+        self.origin
+            .device_id()
+            .cloned()
             .ok_or_else(|| HandlerError::Internal(Box::new(CallingDeviceMissing { method })))
+    }
+
+    /// Whether the local gateway identified this machine's device. A missing device is
+    /// the same wiring fault as for [`Self::calling_device`].
+    pub fn called_on_this_machine(
+        &self,
+        method: &'static str,
+        machine: &DeviceId,
+    ) -> Result<bool, HandlerError> {
+        let device = self.calling_device(method)?;
+        Ok(self.origin.is_local() && &device == machine)
     }
 }
 

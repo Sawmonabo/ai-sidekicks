@@ -19,7 +19,11 @@ pub(super) fn register_banner_settle(
             let attention = Arc::clone(&attention);
             async move {
                 attention
-                    .settle(&request.entry_id, request.state, context.device_id.as_ref())
+                    .settle(
+                        &request.entry_id,
+                        request.state,
+                        context.origin.local_device(),
+                    )
                     .await?;
                 Ok(EmptyPayload {})
             }

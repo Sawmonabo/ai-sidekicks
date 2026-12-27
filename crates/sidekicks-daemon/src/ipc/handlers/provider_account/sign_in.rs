@@ -30,8 +30,10 @@ pub(super) fn register_provider_account_sign_in(
     let starting = Arc::clone(sources);
     registry.register_ordered::<ProviderAccountSignIn, _, _, _>(
         move |context, request| {
-            let device = context.calling_device(ProviderAccountSignIn::DESCRIPTOR.method)?;
-            let origin = if device == starting.machine_device_id {
+            let origin = if context.called_on_this_machine(
+                ProviderAccountSignIn::DESCRIPTOR.method,
+                &starting.machine_device_id,
+            )? {
                 SignInOrigin::ThisMachine
             } else {
                 SignInOrigin::AnotherDevice

@@ -33,7 +33,7 @@ pub(crate) fn register_artifact_access(
         let payloads = Arc::clone(&store);
         let reads = Arc::clone(&pool);
         async move {
-            if context.calling_device(ArtifactExport::DESCRIPTOR.method)? != machine {
+            if !context.called_on_this_machine(ArtifactExport::DESCRIPTOR.method, &machine)? {
                 return Err(HandlerError::from(DomainError::new(
                     "Choose a destination on the machine that holds the file.",
                     RefusalCode::RequestMethodNotAllowed,

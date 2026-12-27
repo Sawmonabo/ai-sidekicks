@@ -126,9 +126,10 @@ pub(crate) fn register_session_attachments(
               subscription_id: SubscriptionId| {
             let methods = Arc::clone(&previewing);
             async move {
-                if context.calling_device(SessionAttachmentPreview::DESCRIPTOR.method)?
-                    != methods.machine_device_id
-                {
+                if !context.called_on_this_machine(
+                    SessionAttachmentPreview::DESCRIPTOR.method,
+                    &methods.machine_device_id,
+                )? {
                     return Err(HandlerError::from(DomainError::new(
                         PATH_FROM_ANOTHER_DEVICE,
                         RefusalCode::SessionAttachmentRefused,
@@ -308,8 +309,10 @@ async fn add_attachments(
         .providers
         .descriptor(&provider)?
         .name;
-    let is_local = context.calling_device(SessionAttachmentAdd::DESCRIPTOR.method)?
-        == methods.machine_device_id;
+    let is_local = context.called_on_this_machine(
+        SessionAttachmentAdd::DESCRIPTOR.method,
+        &methods.machine_device_id,
+    )?;
     let rules = read_session_rules(methods, &*driver, session_id).await?;
     let mut count = count_of(methods.store.staged_set(session_id).await?.len());
     let mut staged = Vec::new();

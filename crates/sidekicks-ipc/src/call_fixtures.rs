@@ -22,7 +22,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::registry::{
-    AfterReply, DispatchError, EncodedFeed, EncodedValue, HandlerContext, Request, TransportId,
+    AfterReply, CallOrigin, DispatchError, EncodedFeed, EncodedValue, HandlerContext, Request,
+    TransportId,
 };
 use crate::stream::feed::SendGate;
 
@@ -58,7 +59,9 @@ struct ChannelFeed {
 pub fn context(transport: u64) -> HandlerContext {
     HandlerContext {
         transport_id: TransportId(transport),
-        device_id: Some(DeviceId::new("device".to_owned()).expect("the id is well formed")),
+        origin: CallOrigin::Local(Some(
+            DeviceId::new("device".to_owned()).expect("the id is well formed"),
+        )),
         caller_process: None,
         hook_origin: None,
         cancellation: CancellationToken::new(),

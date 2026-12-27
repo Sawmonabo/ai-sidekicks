@@ -16,10 +16,9 @@ use sidekicks_contracts::terminal::{
     TerminalId, TerminalOpenRequest, TerminalOpenResponse, TerminalShellStatus,
     TerminalStartFailure,
 };
-use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::not_found::session::session_not_found;
-use sidekicks_ipc::registry::HandlerError;
+use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_platforms::{PathRules, ShellLaunchFailure};
 use sidekicks_provider::cloud::terminal::{
     CloudTerminal, OpenConversation, ProviderTerminal, handoff_refused,
@@ -77,8 +76,12 @@ enum Launch {
 impl ShellTable {
     /// A conversation transfer is only available on the device hosting this session.
     /// Refuses another device, even if it can open a regular shell.
-    pub fn require_host(&self, device: &DeviceId) -> Result<(), HandlerError> {
-        if device != &self.shared.deps.machine_device_id {
+    pub fn require_host(
+        &self,
+        context: &HandlerContext,
+        method: &'static str,
+    ) -> Result<(), HandlerError> {
+        if !context.called_on_this_machine(method, &self.shared.deps.machine_device_id)? {
             return Err(handoff_refused());
         }
         Ok(())

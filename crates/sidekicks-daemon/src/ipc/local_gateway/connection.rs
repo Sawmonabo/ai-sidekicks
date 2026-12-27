@@ -30,7 +30,7 @@ use sidekicks_contracts::wire::attachment::parse_received;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::jsonrpc_error_mapping::{CallFailure, map_json_rpc_error};
 use sidekicks_ipc::registry::{
-    AfterReply, DispatchError, HandlerContext, Reply, Request, TransportId,
+    AfterReply, CallOrigin, DispatchError, HandlerContext, Reply, Request, TransportId,
 };
 use sidekicks_ipc::stream::subscriptions::subscription_limit_reached;
 use sidekicks_platforms::PinnedProcess;
@@ -600,7 +600,7 @@ impl ConnectionReader {
         let after_reply = AfterReply::default();
         let context = HandlerContext {
             transport_id: self.transport,
-            device_id: self.services.device_id.clone(),
+            origin: CallOrigin::Local(self.services.device_id.clone()),
             caller_process: self.caller_process.clone(),
             hook_origin: None,
             cancellation,

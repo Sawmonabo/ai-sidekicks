@@ -3,10 +3,9 @@
 use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::voice::{VoiceBinding, VoiceState};
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_ipc::registry::{HandlerContext, HandlerError, TransportId};
+use sidekicks_ipc::registry::{CallOrigin, HandlerContext, HandlerError, TransportId};
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::{LatestValueFeed, LatestValueOutlets};
 use sidekicks_std::mutex_lock::lock;
@@ -22,7 +21,7 @@ pub struct VoiceOwner {
     pub binding: VoiceBinding,
     operation: ClientUuid,
     transport: TransportId,
-    device: Option<DeviceId>,
+    origin: CallOrigin,
     disconnected: CancellationToken,
 }
 
@@ -33,7 +32,7 @@ impl VoiceOwner {
             operation,
             binding,
             transport: context.transport_id,
-            device: context.device_id.clone(),
+            origin: context.origin.clone(),
             disconnected: context.cancellation.child_token(),
         }
     }
@@ -45,18 +44,20 @@ impl VoiceOwner {
 
     /// A delayed stop must never end a replacement call, even in the same session.
     pub fn owns(&self, context: &HandlerContext, operation: &ClientUuid) -> bool {
-        self.transport == context.transport_id && self.operation == *operation
+        self.transport == context.transport_id
+            && self.origin == context.origin
+            && self.operation == *operation
     }
 
-    /// A recording may continue on another connection only after the old one has closed.
+    /// A recording may reconnect only from the same origin after the old connection closes.
     pub fn resume(&mut self, context: &HandlerContext, operation: &ClientUuid) -> bool {
         if self.owns(context, operation) {
             return true;
         }
         if self.operation != *operation
             || !self.disconnected.is_cancelled()
-            || self.device.is_none()
-            || self.device != context.device_id
+            || self.origin.device_id().is_none()
+            || self.origin != context.origin
         {
             return false;
         }

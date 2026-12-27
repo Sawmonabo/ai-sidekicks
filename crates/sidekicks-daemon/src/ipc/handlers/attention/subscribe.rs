@@ -33,7 +33,7 @@ pub(super) fn register_attention_subscribe(
             async move {
                 // This machine's app following every entry posts the banners itself.
                 let is_local_app = request.session_id.is_none()
-                    && attention.is_this_machine(context.device_id.as_ref());
+                    && attention.is_this_machine(context.origin.local_device());
                 let feed = LatestValueFeed::open(|outlet| {
                     follow_projection(attention, request, is_local_app, outlet)
                 })
@@ -131,7 +131,7 @@ mod tests {
     use sidekicks_contracts::trust_statement::DeviceId;
     use sidekicks_ipc::call_fixtures::{context, request};
     use sidekicks_ipc::presence::PresenceRegister;
-    use sidekicks_ipc::registry::{Dispatch as _, MethodRegistryBuilder, Reply};
+    use sidekicks_ipc::registry::{CallOrigin, Dispatch as _, MethodRegistryBuilder, Reply};
     use sidekicks_platforms::WallClockTimer;
     use sidekicks_provider::driver::stand_in_providers::stand_in_descriptor_of;
     use sidekicks_session::attention::banner_launcher::counting_starter::CountingStarter;
@@ -189,9 +189,9 @@ mod tests {
         register_attention_subscribe(&mut builder, attention)
             .expect("the subscribe method registers");
         let registry = builder.freeze();
-        let subscribe = |device_id: &str| {
+        let subscribe = |origin| {
             let mut call_context = context(1);
-            call_context.device_id = Some(device(device_id));
+            call_context.origin = origin;
             registry.dispatch(
                 request(
                     AttentionSubscribe::DESCRIPTOR.method,
@@ -201,7 +201,9 @@ mod tests {
             )
         };
 
-        let Ok(Reply::Subscription { feed: phone, .. }) = subscribe("device-phone").await else {
+        let Ok(Reply::Subscription { feed: phone, .. }) =
+            subscribe(CallOrigin::Forwarded(device("device-phone"))).await
+        else {
             panic!("another device's whole subscription answers a subscription");
         };
         launcher.request_start();
@@ -214,7 +216,9 @@ mod tests {
         // The first start's exit is ready, so once its task runs no start is in flight.
         tokio::task::yield_now().await;
 
-        let Ok(Reply::Subscription { feed: local, .. }) = subscribe(MACHINE_DEVICE).await else {
+        let Ok(Reply::Subscription { feed: local, .. }) =
+            subscribe(CallOrigin::Local(Some(device(MACHINE_DEVICE)))).await
+        else {
             panic!("this machine's whole subscription answers a subscription");
         };
         launcher.request_start();
