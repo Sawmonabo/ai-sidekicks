@@ -781,9 +781,10 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
             })?
         }
     };
+    let enabled = current && trigger.disabled != Some(true) && row.get(column(row, "enabled")?)?;
     let schedule = if trigger.kind.0.as_str() == "trigger.schedule" {
         let next = optional_text_column(row, column(row, "next_fire_at")?, WireInstant::try_from)?;
-        crate::triggers::schedule::describe(&trigger.params, next.filter(|_| current))
+        crate::triggers::schedule::describe(&trigger.params, next.filter(|_| enabled))
     } else {
         None
     };
@@ -810,7 +811,7 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
         None
     };
     Ok(WorkflowDefinitionSummary {
-        enabled: current && trigger.disabled != Some(true) && row.get(column(row, "enabled")?)?,
+        enabled,
         schedule,
         last_missed_fire,
         last_skipped_fire,

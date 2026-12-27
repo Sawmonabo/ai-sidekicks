@@ -624,7 +624,7 @@ impl Worker {
                         .timestamp()
                         .ok_or_else(|| unarmable("The saved schedule time is invalid."))?;
                     if at < self.resumed_at {
-                        definition.last_missed_fire = Some(WorkflowMissedFire {
+                        definition.pending_missed_fire = Some(WorkflowMissedFire {
                             scheduled_at: due.clone(),
                             disposition: clock.missed_fire,
                         });

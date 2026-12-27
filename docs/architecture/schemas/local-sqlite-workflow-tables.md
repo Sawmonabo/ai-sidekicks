@@ -384,6 +384,8 @@ CREATE TABLE workflow_triggers (
   last_fire_at      TEXT,                          -- NULL until it has fired once
   -- Saved with the recovered timer, independent of any overlap skip.
   last_missed_fire_json TEXT CHECK(last_missed_fire_json IS NULL OR json_valid(last_missed_fire_json)),
+  -- Only the next delivery can carry that decision. Disarming drops the delivery.
+  missed_fire_pending INTEGER NOT NULL DEFAULT 0 CHECK(missed_fire_pending IN (0, 1)),
   last_skipped_at   TEXT,
   running_since     TEXT,
   enabled           INTEGER NOT NULL DEFAULT 0

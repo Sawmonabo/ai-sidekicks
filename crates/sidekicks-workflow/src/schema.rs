@@ -602,6 +602,8 @@ CREATE TABLE workflow_triggers (
   last_fire_at      TEXT,                          -- NULL until it first fires
   -- The last outage decision, including a skip that made no run.
   last_missed_fire_json TEXT CHECK(last_missed_fire_json IS NULL OR json_valid(last_missed_fire_json)),
+  -- Only the next delivery can carry that decision. Disarming drops the delivery.
+  missed_fire_pending INTEGER NOT NULL DEFAULT 0 CHECK(missed_fire_pending IN (0, 1)),
   -- A skipped occurrence and the start of the run it overlapped.
   last_skipped_at   TEXT,
   running_since     TEXT,

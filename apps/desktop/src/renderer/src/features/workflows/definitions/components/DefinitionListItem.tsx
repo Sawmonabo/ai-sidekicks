@@ -105,14 +105,26 @@ export function DefinitionListItem(props: {
       </th>
       <td>{nodeKindWords(definition.triggerKind)}</td>
       <td>
-        {schedule === undefined ? (
+        {definition.triggerKind !== "trigger.schedule" ? (
           "—"
+        ) : schedule === undefined ? (
+          "Off"
         ) : (
           <>
             {schedule.expression} · {schedule.timeZone}
-            {schedule.nextFireAt !== undefined && (
-              <small>Next {scheduledFire(schedule.nextFireAt, locale, schedule.timeZone)}</small>
-            )}
+            <small>
+              {schedule.nextFireAt === undefined ? (
+                "Off"
+              ) : (
+                <>
+                  Next{" "}
+                  <WireFigure
+                    value={scheduledFire(schedule.nextFireAt, locale, schedule.timeZone)}
+                    hoverLabel={formatZonedDateTime(schedule.nextFireAt, locale)}
+                  />
+                </>
+              )}
+            </small>
           </>
         )}
         {definition.lastMissedFire && (

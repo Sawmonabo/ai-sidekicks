@@ -223,6 +223,7 @@ impl Armed {
         }
         self.definition.last = Some(last);
         self.definition.next = next;
+        self.definition.pending_missed_fire = None;
         if let Some(row) = event {
             self.definition.cursor = row;
         }
@@ -324,19 +325,7 @@ impl Worker {
             let id = armed.definition.id;
             let input = json!({"scheduledInstant":at});
             let mut fire = Occurrence::new(at.clone(), input, WorkflowStartedBy::Schedule {});
-            // Only the first delivery after recovery carries the decision. The guarded
-            // advance moves last even for a pause, an overlap or a final refusal.
-            let definition = &armed.definition;
-            fire.missed_fire = definition
-                .last_missed_fire
-                .as_ref()
-                .filter(|missed| {
-                    definition
-                        .last
-                        .as_ref()
-                        .is_none_or(|last| last.as_str() < missed.scheduled_at.as_str())
-                })
-                .cloned();
+            fire.missed_fire = armed.definition.pending_missed_fire.clone();
             if let Err(error) = armed.deliver(&self.services, fire, None).await {
                 tracing::error!(error = error.as_ref() as &(dyn Error + 'static), %id, "a scheduled workflow could not start");
                 if !super::paused::refused(&error) {
@@ -373,6 +362,7 @@ impl Worker {
                         }
                         armed.definition.next = next;
                         armed.definition.last = Some(at);
+                        armed.definition.pending_missed_fire = None;
                     }
                     Err(error) => {
                         tracing::error!(error = &error as &(dyn Error + 'static), %id, "the next schedule could not be saved");

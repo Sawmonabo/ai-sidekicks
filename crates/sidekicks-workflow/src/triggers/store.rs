@@ -39,25 +39,31 @@ const DEFINITION_SQL: &str = "
         WHERE definition_id=d.id AND node_id=t.node_id AND key='event'),
     (SELECT value_json FROM workflow_node_state
         WHERE definition_id=d.id AND node_id=t.node_id AND key='waiting'),
-    t.last_missed_fire_json
+    CASE WHEN t.missed_fire_pending THEN t.last_missed_fire_json END
     FROM workflow_definitions d
     LEFT JOIN workflow_triggers t ON t.definition_id=d.id AND t.enabled=1
     WHERE d.deleted_at IS NULL AND ((?1 IS NULL AND t.node_id IS NOT NULL) OR d.id=?1)";
 
+// The library keeps the last decision across a disarm. Re-enabling the same
+// trigger starts a new timer without attaching that history to its first fire.
 const ARM_SQL: &str = "INSERT INTO workflow_triggers
-    (definition_id,node_id,kind,config_hash,next_fire_at,last_fire_at,last_missed_fire_json,enabled)
-    SELECT @id,@node,@kind,@hash,@next,@last,@missed,1 FROM workflow_definitions
+    (definition_id,node_id,kind,config_hash,next_fire_at,last_fire_at,
+     last_missed_fire_json,missed_fire_pending,enabled)
+    SELECT @id,@node,@kind,@hash,@next,@last,@missed,@missed IS NOT NULL,1 FROM workflow_definitions
     WHERE id=@id AND deleted_at IS NULL AND provider IS @provider AND @version=(
         SELECT id FROM workflow_versions WHERE definition_id=@id
         ORDER BY version_number DESC LIMIT 1
     ) ON CONFLICT(definition_id,node_id) DO UPDATE SET
         enabled=1, kind=@kind, config_hash=@hash, next_fire_at=@next, last_fire_at=@last,
-        last_missed_fire_json=@missed,
+        last_missed_fire_json=COALESCE(@missed,CASE WHEN config_hash=@hash THEN last_missed_fire_json END),
+        missed_fire_pending=excluded.missed_fire_pending,
         last_skipped_at=CASE WHEN config_hash=@hash THEN last_skipped_at END,
         running_since=CASE WHEN config_hash=@hash THEN running_since END";
 
+// Releasing an older queued start leaves the next fire and its decision intact.
 const ADVANCE_SQL: &str = "UPDATE workflow_triggers SET
     next_fire_at=@next,last_fire_at=@last,
+    missed_fire_pending=CASE WHEN @due IS @next THEN missed_fire_pending ELSE 0 END,
     last_skipped_at=CASE WHEN @running IS NULL THEN last_skipped_at ELSE @last END,
     running_since=COALESCE(@running,running_since)
     WHERE definition_id=@id AND node_id=@node AND config_hash=@hash AND enabled=1
@@ -78,7 +84,7 @@ pub(super) struct Definition {
     pub(super) hash: String,
     pub(super) next: Option<WireInstant>,
     pub(super) last: Option<WireInstant>,
-    pub(super) last_missed_fire: Option<WorkflowMissedFire>,
+    pub(super) pending_missed_fire: Option<WorkflowMissedFire>,
     pub(super) cursor: i64,
     pub(super) waiting: Option<QueuedFire>,
     unchanged: bool,
@@ -109,7 +115,7 @@ impl Definition {
             unchanged,
             next: None,
             last: None,
-            last_missed_fire: None,
+            pending_missed_fire: None,
             cursor: row.get(9)?,
             waiting: None,
         };
@@ -123,7 +129,7 @@ impl Definition {
                 definition.cursor = cursor.min(definition.cursor);
             }
             definition.waiting = optional_text_column(row, 11, |text| serde_json::from_str(&text))?;
-            definition.last_missed_fire =
+            definition.pending_missed_fire =
                 optional_text_column(row, 12, |text| serde_json::from_str(&text))?;
         }
         Ok(definition)
@@ -210,7 +216,7 @@ fn clear_state(id: WorkflowDefinitionId) -> WriteStatement {
 pub(crate) fn disarm_statements(id: WorkflowDefinitionId) -> [WriteStatement; 2] {
     [
         WriteStatement {
-            sql: "UPDATE workflow_triggers SET enabled=0,next_fire_at=NULL
+            sql: "UPDATE workflow_triggers SET enabled=0,next_fire_at=NULL,missed_fire_pending=0
                  WHERE definition_id=@id"
                 .into(),
             bindings: StatementBindings::Named(vec![text_binding("@id", id.text().as_str())]),
@@ -296,7 +302,7 @@ impl TriggerServices {
                 nullable_text_binding(
                     "@missed",
                     definition
-                        .last_missed_fire
+                        .pending_missed_fire
                         .as_ref()
                         .map(serde_json::to_string)
                         .transpose()?
