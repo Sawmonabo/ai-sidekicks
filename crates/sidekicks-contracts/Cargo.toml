@@ -56,12 +56,26 @@ x25519-dalek = { workspace = true, features = ["static_secrets"] }
 proptest.workspace = true
 rstest.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+llrt_buffer = { workspace = true, optional = true }
+llrt_crypto = { workspace = true, optional = true }
+llrt_util = { workspace = true, optional = true }
+rquickjs = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 getrandom_03 = { workspace = true, features = ["wasm_js"] }
 uuid = { workspace = true, features = ["js"] }
 
 [features]
+native-passkey = [
+  "dep:llrt_buffer",
+  "dep:llrt_crypto",
+  "dep:llrt_util",
+  "dep:rquickjs",
+  "dep:tokio"
+]
 # What other crates' tests build: environment rows, instants spelled out and a WSL place.
 test-support = []
 workflow-check-wasm = ["dep:wasm-bindgen", "workflow-expressions", "workflow-layout"]

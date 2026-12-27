@@ -11,7 +11,6 @@ publish.workspace = true
 ignored = [
   # The statements the machine's identity key signs.
   "ed25519-dalek",
-  "x-wing",
   # A machine's certificate.
   "instant-acme",
   # The DPoP proofs on the program's control-plane calls.
@@ -55,9 +54,6 @@ jiff.workspace = true
 jwt-simple.workspace = true
 # Its version is the one `rusqlite` bundles, whose SQLite the vendored shell is checked against.
 libsqlite3-sys.workspace = true
-llrt_buffer.workspace = true
-llrt_crypto.workspace = true
-llrt_util.workspace = true
 lru.workspace = true
 mdns-sd.workspace = true
 memchr.workspace = true
@@ -72,7 +68,6 @@ quinn-udp.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
-rquickjs.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
@@ -87,7 +82,7 @@ sidekicks-artifact.workspace = true
 sidekicks-browser.workspace = true
 # The `hook provider` mode dials the daemon through it.
 sidekicks-client.workspace = true
-sidekicks-contracts.workspace = true
+sidekicks-contracts = { workspace = true, features = ["native-passkey"] }
 sidekicks-ipc.workspace = true
 sidekicks-mcp.workspace = true
 sidekicks-platforms = { workspace = true, features = ["crash-handler"] }
@@ -124,7 +119,6 @@ url.workspace = true
 uuid.workspace = true
 walkdir.workspace = true
 web-push-native.workspace = true
-x509-parser.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
@@ -164,7 +158,6 @@ sidekicks-workflow = { workspace = true, features = ["test-support"] }
 sidekicks-workspace = { workspace = true, features = ["test-support"] }
 # The paused clock the local gateway's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
-x-wing.workspace = true
 
 [build-dependencies]
 # The SQLite shell, compiled from its vendored source, and the price list, packed with gzip, each

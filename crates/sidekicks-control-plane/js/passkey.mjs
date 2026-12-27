@@ -10,7 +10,7 @@ const RSA_MODULUS_BITS_MAX = 8192;
 const REFUSED = JSON.stringify({ verified: false });
 
 function refuseThrown(leg) {
-  console.error(`passkey ${leg} check threw`);
+  globalThis.console?.error(`passkey ${leg} check threw`);
   return REFUSED;
 }
 

@@ -36,6 +36,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 unicode-segmentation.workspace = true
 vte.workspace = true
+x509-parser = { workspace = true, optional = true }
 yaml-edit.workspace = true
 
 [dev-dependencies]
@@ -48,7 +49,12 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 # The outbound HTTP client's shared settings, for the crates that call out over HTTP.
-outbound-http = ["dep:reqwest", "dep:rustls-platform-verifier", "dep:tokio-rustls"]
+outbound-http = [
+  "dep:reqwest",
+  "dep:rustls-platform-verifier",
+  "dep:tokio-rustls",
+  "dep:x509-parser"
+]
 # Helpers other crates' tests use: the pause point a test holds a task at, the bounded read's stall,
 # the keyed lock's count of queued holders and the scheduler's names of waiting jobs.
 test-support = []

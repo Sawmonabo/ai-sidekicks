@@ -16,6 +16,9 @@ use crate::webauthn::ceremony::{
 };
 use crate::wire::record::JsonRecord;
 
+#[cfg(all(feature = "native-passkey", not(target_arch = "wasm32")))]
+pub mod native;
+
 /// `verifyAuthenticationResponse`'s options: the assertion, the challenge, origins and relying
 /// party it must name, and the stored passkey it is checked under. User verification is required.
 #[derive(Debug, Serialize)]

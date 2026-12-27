@@ -13,6 +13,7 @@ use sidekicks_contracts::app_identity::APP_DISPLAY_NAME;
 
 use crate::mutex_lock::lock;
 
+pub mod certificate;
 pub mod download;
 
 /// The `Authorization` scheme of a token presented as it is, with no proof (RFC 6750).

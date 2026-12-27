@@ -384,7 +384,6 @@ mockall = "0.15.0"
 proptest = "1.12.0"
 rstest = { version = "0.27.0", default-features = false }
 standardwebhooks = "1.0.1"
-x-wing = { version = "0.1.1", features = ["hazmat"] }
 
 [workspace.lints.clippy]
 allow_attributes = "warn"

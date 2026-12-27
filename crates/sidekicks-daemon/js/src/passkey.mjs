@@ -1,2 +1,6 @@
-// Only the assertion check enters QuickJS. Registration and logging belong to the Worker.
-export { verifyAssertion } from "@ai-sidekicks/worker/passkey";
+// The daemon verifies statements. The native relay also verifies the two live ceremonies.
+export {
+  verifyAssertion,
+  verifyAuthentication,
+  verifyRegistration,
+} from "@ai-sidekicks/worker/passkey";

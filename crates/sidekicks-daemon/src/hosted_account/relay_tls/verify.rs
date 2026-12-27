@@ -5,18 +5,14 @@ use std::fmt;
 use std::sync::Arc;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::verify_server_name;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::server::ParsedCertificate;
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, Error, SignatureScheme};
 use rustls_platform_verifier::Verifier;
-use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::relay::RelayHost;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::outbound_http::certificate::ServerLeaf;
 use url::{Host, Url};
-use x509_parser::parse_x509_certificate;
-use x509_parser::time::ASN1Time;
 
 use super::{Policy, RelayTls};
 
@@ -82,32 +78,6 @@ fn invalid_certificate(error: impl std::error::Error + Send + Sync + 'static) ->
     Error::InvalidCertificate(CertificateError::Other(rustls::OtherError(Arc::new(error))))
 }
 
-fn check_leaf(
-    leaf: &CertificateDer<'_>,
-    parsed: &ParsedCertificate<'_>,
-    name: &ServerName<'_>,
-    now: UnixTime,
-) -> Result<(), Error> {
-    verify_server_name(parsed, name)?;
-    let (_, cert) = parse_x509_certificate(leaf).map_err(invalid_certificate)?;
-    let seconds = i64::try_from(now.as_secs()).map_err(invalid_certificate)?;
-    if !cert
-        .validity()
-        .is_valid_at(ASN1Time::from_timestamp(seconds).map_err(invalid_certificate)?)
-        || cert
-            .key_usage()
-            .map_err(invalid_certificate)?
-            .is_some_and(|usage| !usage.value.digital_signature())
-        || cert
-            .extended_key_usage()
-            .map_err(invalid_certificate)?
-            .is_some_and(|usage| !usage.value.any && !usage.value.server_auth)
-    {
-        return Err(rejected());
-    }
-    Ok(())
-}
-
 impl ServerCertVerifier for RelayVerifier {
     fn verify_server_cert(
         &self,
@@ -134,8 +104,8 @@ impl ServerCertVerifier for RelayVerifier {
             Policy::Private(_) if self.tls.refused() => return Err(rejected()),
             Policy::Private(_) | Policy::FirstLink => {}
         }
-        let parsed = ParsedCertificate::try_from(leaf)?;
-        let digest = Sha256::digest(parsed.subject_public_key_info().as_ref());
+        let parsed = ServerLeaf::parse(leaf)?;
+        let digest = parsed.spki_digest();
         let presented = Sha256Hex::new(base16ct::lower::encode_string(&digest))
             .expect("a SHA-256 digest is 64 lowercase hex digits");
         if let Policy::Private(key) = &*policy
@@ -148,7 +118,7 @@ impl ServerCertVerifier for RelayVerifier {
         match platform {
             Ok(valid) => Ok(valid),
             Err(Error::InvalidCertificate(CertificateError::UnknownIssuer)) => {
-                check_leaf(leaf, &parsed, name, now)?;
+                parsed.check(name, now)?;
                 // Only the first sign-in attempt can reach this branch without a pin.
                 // This value is private to the attempt until sign-in commits.
                 if matches!(*policy, Policy::FirstLink) {
