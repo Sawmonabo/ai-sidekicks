@@ -128,6 +128,8 @@ pub struct SessionCostReceiptAccountRow {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionCostReceiptVoiceRow {
+    /// Distinct billing modes of the accounts that paid for the priced calls.
+    pub billing_modes: Vec<BillingMode>,
     /// How long the calls ran, in seconds.
     pub seconds: SafeInt<0>,
     /// The priced calls' value, or null when none has a published duration rate.

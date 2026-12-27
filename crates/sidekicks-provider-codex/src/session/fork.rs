@@ -112,6 +112,7 @@ pub(crate) enum CodexForkBoundary<'turn> {
 
 // A fork carries the same settings through the request, its checks and the binding move.
 struct CodexForkReply {
+    realtime_model: Option<String>,
     reply: Box<RawValue>,
     thread_id: String,
     daybreak: crate::daybreak::Daybreak,
@@ -133,6 +134,7 @@ impl CodexForkReply {
             hooks.bind_lead(&self.thread_id);
         }
         record.thread_id = self.thread_id;
+        record.realtime_model = self.realtime_model;
         record.daybreak = self.daybreak;
         record.has_daemon_hook_rows = self.hooks.has_daemon;
         record.needs_hook_fork = false;
@@ -389,7 +391,7 @@ async fn request_codex_fork(
     let service_tier =
         compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
     let thread_id = record.thread_id.as_str();
-    let (reply, hooks) = send_with_stale_name_resend(
+    let (reply, hooks, realtime_model) = send_with_stale_name_resend(
         connection,
         &settings.working_directory,
         CodexServerRead::Session,
@@ -442,7 +444,7 @@ async fn request_codex_fork(
                 let reply = connection
                     .request_guarded_start(THREAD_FORK_METHOD, &fork, &hooks.guards(&[]))
                     .await?;
-                Ok((reply, hooks))
+                Ok((reply, hooks, loaded.realtime_model))
             }
         },
     )
@@ -458,6 +460,7 @@ async fn request_codex_fork(
     .await;
     next.applied_effort = next.restored_effort(&reply);
     Ok(CodexForkReply {
+        realtime_model,
         reply,
         thread_id: thread.id,
         daybreak,

@@ -233,26 +233,28 @@ impl HeldPriceList {
     /// Adds `model_ids` to the models in use. When any is new, the held copy is read again for
     /// them, each new id is logged once, the rows are sent when the copy prices one of them, and an
     /// id the copy lacks is reported missing.
-    pub async fn mark_in_use(&self, model_ids: &[&str]) {
-        let added = {
-            let mut fetch_state = lock(&self.fetch_state);
-            let mut added = Vec::new();
-            for &model_id in model_ids {
-                if fetch_state.in_use.insert(model_id.to_owned()) {
-                    added.push(model_id);
-                }
+    /// Returns false only when the held copy could not be read. In that case callers
+    /// cannot conclude a rate is absent and a later attempt can still read the model.
+    pub async fn mark_in_use(&self, model_ids: &[&str]) -> bool {
+        {
+            let fetch_state = lock(&self.fetch_state);
+            if model_ids.iter().all(|id| fetch_state.in_use.contains(*id)) {
+                return true;
             }
-            added
-        };
-        if added.is_empty() {
-            return;
         }
-        for model_id in &added {
-            tracing::info!(model_id, "a model's prices are read from now on");
-        }
+        // Serialize a first read with other registrations and fetches. Publish membership only
+        // after the table, so cancellation or a concurrent quote cannot turn an unread rate into
+        // a permanent fallback.
         let held_copy = self.held_copy.lock().await;
-        // Read under the copy's lock, so the rows sent last hold every model marked before them.
-        let in_use = lock(&self.fetch_state).in_use.clone();
+        let mut in_use = lock(&self.fetch_state).in_use.clone();
+        let added: Vec<&str> = model_ids
+            .iter()
+            .copied()
+            .filter(|id| in_use.insert((*id).to_owned()))
+            .collect();
+        if added.is_empty() {
+            return true;
+        }
         let decoded = match decode_source(held_copy.source.clone(), in_use).await {
             Ok(decoded) => decoded,
             Err(error) => {
@@ -260,7 +262,7 @@ impl HeldPriceList {
                     error = &error as &(dyn Error + 'static),
                     "the held price list did not decode, so the models added go unpriced"
                 );
-                return;
+                return false;
             }
         };
         log_refused_fields(&decoded.refused_fields);
@@ -272,10 +274,17 @@ impl HeldPriceList {
         if lacking.len() < added.len() {
             self.table.send_replace(Arc::new(decoded.table));
         }
+        lock(&self.fetch_state)
+            .in_use
+            .extend(added.iter().copied().map(str::to_owned));
         drop(held_copy);
+        for model_id in added {
+            tracing::info!(model_id, "a model's prices are read from now on");
+        }
         for model_id in lacking {
             self.report_missing(model_id);
         }
+        true
     }
 
     /// Reports a key in use that the held copy lacks: it wakes the task for one fetch, unless the

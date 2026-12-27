@@ -26,6 +26,7 @@ impl CodexLoadedServers {
         let is_legacy_memories_key_set = is_codex_legacy_memories_key_set(&read);
         let mut loaded = Self {
             model: ProviderToken::deserialize(&read.config["model"]).ok(),
+            realtime_model: crate::realtime::thread_call_model(&read),
             model_pending: project_may_override(
                 read.layers.as_deref(),
                 &["model", "model_provider", "model_providers"],

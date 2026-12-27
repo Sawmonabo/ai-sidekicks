@@ -71,6 +71,8 @@ pub(crate) struct VoiceMethods {
     pub(crate) appender: Arc<SessionEventAppender>,
     /// Stores the time each call ran.
     pub(crate) writer: Arc<DatabaseWriter>,
+    /// Publishes usage changes after the call's duration is committed.
+    pub(crate) limits: Arc<crate::orchestration::budget_accountant::limits::LimitChanges>,
 }
 
 struct Selection {
@@ -326,6 +328,7 @@ impl VoiceMethods {
             _hold: hold,
             appender: Arc::clone(&self.appender),
             writer: Arc::clone(&self.writer),
+            limits: Arc::clone(&self.limits),
             prices: Arc::clone(&self.sources.price_list),
         };
         let owner = VoiceOwner::new(&context, request.operation_id);

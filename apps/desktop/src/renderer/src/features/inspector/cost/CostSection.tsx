@@ -6,6 +6,7 @@ import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { sessionContextFeed } from "#renderer/services/daemon/session/context-reading.js";
@@ -15,7 +16,6 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { ProviderAccountListResponse } from "@ai-sidekicks/contracts/provider/account/record";
 import { useInspectorHeading } from "../hooks/useInspectorHeading.js";
-import { voices } from "#renderer/services/voice/controller.js";
 import { useSharedFeedState } from "#renderer/store/hooks/useSharedFeedState.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
@@ -46,7 +46,11 @@ export function CostSection({
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     session,
-    session.sessionId,
+    structuralKey([
+      session.sessionId,
+      ...(registry?.accounts.flatMap(({ accountId, billingMode }) => [accountId, billingMode]) ??
+        []),
+    ]),
     () =>
       new PushDrivenRead<SessionCostReceipt>({
         clock,
@@ -64,11 +68,19 @@ export function CostSection({
         subscribe: (refresh) => {
           const release = subscribeToSessionEventKinds(
             session,
-            ["usage.cost.updated", "session.notice.posted", "session.spendLimit.reached"],
+            [
+              "usage.tokenCount.recorded",
+              "usage.cost.updated",
+              "session.notice.posted",
+              "session.spendLimit.reached",
+            ],
             refresh,
           );
-          const stop = voices.acquire(bridge).subscribeCalls((id) => {
-            if (id === session.sessionId) refresh();
+          let seen = feed.state?.costChange;
+          const stop = feed.watch(() => {
+            if (seen === feed.state?.costChange) return;
+            seen = feed.state?.costChange;
+            refresh();
           });
           return () => {
             stop();
@@ -85,7 +97,9 @@ export function CostSection({
   const limits = receipt ? sessionLimits(receipt, steps) : [];
   const copy = useClipboardCopy(() => ({
     text: [
-      ...rows.map((row) => [row.name, row.quantity, row.amount].filter(Boolean).join(" · ")),
+      ...rows.map((row) =>
+        [row.name, row.quantity, row.amount, row.billing].filter(Boolean).join(" · "),
+      ),
       ...limits.map((row) => `${row.name} · ${row.label}`),
     ].join("\n"),
   }));
@@ -133,6 +147,7 @@ export function CostSection({
             <span className="meridian-cost__figures">
               {row.quantity ? <WireFigure value={row.quantity} /> : null}
               {row.amount ? <WireFigure value={row.amount} /> : null}
+              {row.billing ? <span className="meridian-cost__note">{row.billing}</span> : null}
             </span>
           </div>
         ),

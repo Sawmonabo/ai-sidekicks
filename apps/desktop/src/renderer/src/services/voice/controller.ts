@@ -69,7 +69,6 @@ export class VoiceController {
   readonly #bridge: PlatformBridge;
   readonly #listeners = new Emitter<void>("voice change");
   readonly #meter = new Emitter<void>("microphone level");
-  readonly #calls = new Emitter<SessionId>("voice call end");
   #release: Unsubscribe | undefined;
   #reading = IDLE;
   #level = 0;
@@ -87,8 +86,6 @@ export class VoiceController {
   level = (): number => this.#level;
   subscribe = (notify: () => void): Unsubscribe => this.#listeners.subscribe(notify);
   subscribeLevel = (notify: () => void): Unsubscribe => this.#meter.subscribe(notify);
-  subscribeCalls = (notify: (sessionId: SessionId) => void): Unsubscribe =>
-    this.#calls.subscribe(notify);
 
   constructor(bridge: PlatformBridge) {
     this.#bridge = bridge;
@@ -331,16 +328,12 @@ export class VoiceController {
   }
 
   #close(): void {
-    const { selection } = this.#reading;
     const recording = this.#dictation;
     this.#dictation = undefined;
     recording?.cancel();
-    if (this.#call && selection.state === "prepared") {
-      const call = this.#call;
-      this.#call = undefined;
-      call.dispose();
-      this.#calls.emit(selection.sessionId);
-    }
+    const call = this.#call;
+    this.#call = undefined;
+    call?.dispose();
     this.#binding = undefined;
     this.#retry = undefined;
   }
@@ -389,7 +382,6 @@ export class VoiceController {
     const call: Conversation = new Conversation(target, held, (failure, requests) => {
       if (this.#call !== call) return;
       this.#call = undefined;
-      this.#calls.emit(press.sessionId);
       this.#publish({ interim: "", press: undefined, listening: undefined });
       if (failure?.reason === "notSent") {
         this.report(press.sessionId, failure, () => this.#conversation(press, requests).connect());

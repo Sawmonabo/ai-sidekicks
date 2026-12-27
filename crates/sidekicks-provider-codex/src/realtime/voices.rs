@@ -15,7 +15,8 @@ use crate::app_server_protocol::{
     ACCOUNT_VOICE_SETTINGS_READ_METHOD, AccountVoiceSettingsReadParams,
 };
 use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
-use crate::config_read::read_codex_config;
+use crate::compaction::bound::project_may_override;
+use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::lifecycle::CodexDriver;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
@@ -70,28 +71,39 @@ pub(super) async fn selected_name(
     read_non_empty_text(voice, "name").filter(|name| !name.as_str().trim().is_empty())
 }
 
-#[derive(Deserialize)]
-struct CallConfig {
-    experimental_realtime_ws_model: Option<NonEmptyText>,
+const MODEL: &str = "experimental_realtime_ws_model";
+
+/// V3 uses the accepted thread configuration when the caller supplies no model.
+/// A project layer that may become active on start makes the earlier read inconclusive.
+pub(crate) fn thread_call_model(read: &CodexConfigRead<Value>) -> Option<String> {
+    if project_may_override(read.layers.as_deref(), &[MODEL]) {
+        return None;
+    }
+    v3_model(&read.config)
 }
 
-/// The V3 start response does not report a model. Only a successful read with no override
-/// implies Codex's V3 default. An unreadable configuration leaves the duration unpriced.
+fn v3_model(config: &Value) -> Option<String> {
+    let config = config.as_object()?;
+    match config.get(MODEL) {
+        None => Some("gpt-live-1.1-codex".to_owned()),
+        Some(value) => Some(NonEmptyText::deserialize(value).ok()?.into_string()),
+    }
+}
+
+/// Recheck only the effective folder setting. A new setting alone cannot establish
+/// which configuration the live conversation accepted.
 pub(super) async fn call_model(
     connection: &CodexAppServerConnection,
     folder: &Path,
 ) -> Option<String> {
     let config = tokio::time::timeout(
         CODEX_ACCOUNT_READ_TIMEOUT,
-        read_codex_config::<CallConfig>(connection, Some(folder), false),
+        read_codex_config::<Value>(connection, Some(folder), false),
     )
     .await
     .ok()?
     .ok()?;
-    Some(config.config.experimental_realtime_ws_model.map_or_else(
-        || "gpt-live-1.1-codex".to_owned(),
-        NonEmptyText::into_string,
-    ))
+    v3_model(&config.config)
 }
 
 /// Published duration prices, in micro-dollars per minute. Token-priced models have no

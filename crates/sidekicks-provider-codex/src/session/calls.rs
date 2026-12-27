@@ -70,6 +70,8 @@ pub(crate) struct CodexSessionCallDependencies {
 /// a session: the service and connection its conversation is on, the conversation, the state of
 /// its turns, and the posture and account a turn the daemon starts on it runs at.
 pub(crate) struct CodexSessionReading {
+    /// Model used for V3 calls when the accepted thread settings establish one.
+    pub(crate) realtime_model: Option<String>,
     /// The saved hooks for the specific conversation being read.
     pub(crate) hook_target: Option<crate::hooks::agents::AgentHookTarget>,
     /// The service, which a reopened helper is registered on.
@@ -597,6 +599,7 @@ pub(crate) async fn wait_for_codex_turns(
 fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> CodexSessionReading {
     let record = &*task.record;
     CodexSessionReading {
+        realtime_model: record.realtime_model.clone(),
         hook_target: crate::hooks::agents::AgentHookTarget::on(record, thread_id),
         service: Arc::clone(&record.service),
         connection: record.service.connection(),

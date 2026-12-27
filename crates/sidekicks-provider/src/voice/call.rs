@@ -84,6 +84,8 @@ struct Picture {
     sequence: u64,
     user: Option<(u64, String)>,
     agent: Option<(u64, String)>,
+    closed_at: Option<Instant>,
+    storage_failed: bool,
     end: Option<VoiceCallFrame>,
 }
 
@@ -111,7 +113,7 @@ impl Call {
     /// Starts the clock on the provider's first acknowledgment.
     pub fn started(&self, model: Option<&str>, micros_per_minute: Option<u64>) {
         self.picture.send_if_modified(|picture| {
-            if picture.started.is_some() || picture.end.is_some() {
+            if picture.started.is_some() || picture.closed_at.is_some() {
                 return false;
             }
             picture.started = Some((Instant::now(), model.map(str::to_owned), micros_per_minute));
@@ -119,10 +121,15 @@ impl Call {
         });
     }
 
+    /// A failed negotiation without an acknowledgment has no running clock to stop.
+    pub fn has_started(&self) -> bool {
+        self.picture.borrow().started.is_some()
+    }
+
     /// Extends the person's current utterance.
     pub fn heard(&self, delta: &str) {
         self.picture.send_if_modified(|picture| {
-            if delta.is_empty() || picture.end.is_some() {
+            if delta.is_empty() || picture.closed_at.is_some() {
                 return false;
             }
             picture.heard.push_str(delta);
@@ -155,15 +162,61 @@ impl Call {
         Ok(())
     }
 
-    /// Settles the time once and releases the hold even when the transport dropped.
-    pub async fn end(&self, cause: End) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let ended = Instant::now();
+    /// Stop the clock before scheduling storage or waiting for a final transcript.
+    /// The first terminal observation wins even if another closer reaches the log first.
+    pub fn end(
+        self: &Arc<Self>,
+        cause: End,
+    ) -> impl Future<Output = Result<(), Box<dyn Error + Send + Sync>>> + Send + use<> {
+        self.picture.send_if_modified(|picture| {
+            if picture.closed_at.is_some() {
+                return false;
+            }
+            picture.closed_at = Some(Instant::now());
+            true
+        });
+        let call = Arc::clone(self);
+        async move { call.settle_end(cause).await }
+    }
+
+    async fn settle_end(&self, cause: End) -> Result<(), Box<dyn Error + Send + Sync>> {
+        const FAILED: &str = "Couldn't save the call duration.";
         let mut guard = self.log.lock().await;
         let Some(log) = guard.take() else {
-            return Ok(());
+            return if self.picture.borrow().storage_failed {
+                Err(FAILED.into())
+            } else {
+                Ok(())
+            };
         };
+        let (started, ended) = {
+            let picture = self.picture.borrow();
+            (
+                picture.started.clone(),
+                picture
+                    .closed_at
+                    .expect("end stops the clock before settlement"),
+            )
+        };
+        let result = match started {
+            Some((start, model, rate)) => {
+                log.duration(
+                    model.as_deref(),
+                    rate,
+                    ended.saturating_duration_since(start),
+                )
+                .await
+            }
+            None => Ok(()),
+        };
+        drop(log);
         let session_id = self.session;
         let kind = VoiceCallEndedKind::Value;
+        let cause = if result.is_err() {
+            End::Error(NonEmptyText::new(FAILED.to_owned()).expect("the failure has words"))
+        } else {
+            cause
+        };
         let frame = match cause {
             End::Stopped => VoiceCallFrame::Stopped(VoiceCallStoppedFrame {
                 session_id,
@@ -183,20 +236,10 @@ impl Call {
                 message,
             }),
         };
-        let started = self.picture.borrow().started.clone();
-        let result = match started {
-            Some((start, model, rate)) => {
-                log.duration(
-                    model.as_deref(),
-                    rate,
-                    ended.saturating_duration_since(start),
-                )
-                .await
-            }
-            None => Ok(()),
-        };
-        self.picture
-            .send_modify(|picture| picture.end = Some(frame));
+        self.picture.send_modify(|picture| {
+            picture.storage_failed = result.is_err();
+            picture.end = Some(frame);
+        });
         result
     }
 

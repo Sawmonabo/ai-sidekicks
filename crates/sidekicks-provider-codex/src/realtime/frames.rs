@@ -27,11 +27,7 @@ impl Calls {
     pub(crate) fn service_closed(&self, service: &Arc<CodexService>, tasks: &TaskTracker) {
         let active = lock(&self.0).take_if(|active| Arc::ptr_eq(&active.service, service));
         if let Some(active) = active {
-            tasks.spawn(async move {
-                active
-                    .finish(End::Closed(Some("transport_closed".to_owned())))
-                    .await;
-            });
+            tasks.spawn(active.finish(End::Closed(Some("transport_closed".to_owned()))));
         }
     }
 
@@ -63,7 +59,11 @@ impl Calls {
             return;
         };
         if let Some(end) = active.frame(method, members).await {
-            active.finish(end).await;
+            // Keep settlement alive if the session task is replaced during this write.
+            let settlement = active.tasks.spawn(active.finish(end));
+            if let Err(error) = settlement.await {
+                tracing::error!(%error, "the call ended before its duration could be saved");
+            }
             self.remove(&active);
         }
     }
@@ -76,10 +76,11 @@ impl Active {
         }
         *lock(&self.failure) = Some(failure(message));
         self.stopping.cancel();
-        if let Err(error) = self.send_stop().await {
+        let (stopped, ()) =
+            tokio::join!(self.send_stop(), self.finish(End::Error(failure(message))));
+        if let Err(error) = stopped {
             tracing::warn!(%error, "the failed call did not accept a stop");
         }
-        self.finish(End::Error(failure(message))).await;
         if let Some(route) = self.route.upgrade() {
             route.remove(self);
         }
@@ -94,7 +95,15 @@ impl Active {
                 self.answer(answer);
             }
             THREAD_REALTIME_STARTED_METHOD => {
-                let model = self.model.as_deref();
+                if let Some(id) = read_non_empty_string(members, "realtimeSessionId")
+                    && id != self.id
+                {
+                    return None;
+                }
+                let model = self
+                    .model
+                    .as_deref()
+                    .filter(|_| read_non_empty_string(members, "version") == Some("v3"));
                 self.call
                     .started(model, model.and_then(voices::minute_rate));
             }

@@ -43,6 +43,8 @@ mod frames;
 mod spoken_turns;
 mod voices;
 
+pub(crate) use voices::thread_call_model;
+
 type Answer = Result<VoiceCallStartResponse, DriverError>;
 
 /// The live route, installed before the request is sent and removed when its service ends.
@@ -211,7 +213,7 @@ impl VoiceCallLeg for CodexDriver {
                 thread: view.thread_id,
                 service: view.service,
                 connection,
-                model,
+                model: model.filter(|value| current.realtime_model.as_ref() == Some(value)),
                 id,
                 answer: Mutex::new(Some(answer)),
                 turns: Mutex::default(),
@@ -297,22 +299,9 @@ impl VoiceCallLeg for CodexDriver {
                 .clone()
                 .filter(|active| active.call.session == session);
             let Some(active) = active else { return Ok(()) };
-            active.stopping.cancel();
-            let result = active.send_stop().await;
-            if result.is_ok()
-                && tokio::time::timeout(CODEX_REQUEST_TIMEOUT, active.closed.cancelled())
-                    .await
-                    .is_err()
-            {
-                calls.remove(&active);
-                return Err(timeout());
-            }
+            let result = active.stop(true).await;
             calls.remove(&active);
-            if active.closed.is_cancelled() {
-                Ok(())
-            } else {
-                result.map_err(DriverError::from)
-            }
+            result
         })
     }
 }
@@ -333,14 +322,31 @@ impl Drop for PendingOffer {
 impl Active {
     async fn cancel_offer(self: &Arc<Self>) {
         if !self.stopping.is_cancelled() && !self.closed.is_cancelled() {
-            self.stopping.cancel();
-            if let Err(error) = self.send_stop().await {
+            if let Err(error) = self.stop(false).await {
                 tracing::warn!(%error, "could not close a failed voice start");
             }
+            self.finish(End::Stopped).await;
             if let Some(route) = self.route.upgrade() {
                 route.remove(self);
             }
         }
+    }
+
+    // The stop reply only acknowledges submission. A started call can still be running,
+    // even if the offer failed its final account check after the peer was accepted.
+    async fn stop(&self, accepted: bool) -> Result<(), DriverError> {
+        self.stopping.cancel();
+        let result = self.send_stop().await;
+        if self.closed.is_cancelled() {
+            return Ok(());
+        }
+        result?;
+        if accepted || self.call.has_started() {
+            tokio::time::timeout(CODEX_REQUEST_TIMEOUT, self.closed.cancelled())
+                .await
+                .map_err(|_| timeout())?;
+        }
+        Ok(())
     }
 
     async fn send_stop(&self) -> Result<(), CodexError> {
@@ -361,7 +367,7 @@ impl Active {
         }
     }
 
-    async fn finish(&self, end: End) {
+    fn finish(&self, end: End) -> impl Future<Output = ()> + Send + use<> {
         let message = match &end {
             End::Error(message) => message.as_str(),
             End::Closed(Some(reason)) => reason,
@@ -371,10 +377,14 @@ impl Active {
         };
         self.stopping.cancel();
         self.answer(Err(start_failed(message)));
-        if let Err(error) = self.call.end(end).await {
-            tracing::error!(%error,"could not record a voice call's time");
+        let settlement = self.call.end(end);
+        let closed = self.closed.clone();
+        async move {
+            if let Err(error) = settlement.await {
+                tracing::error!(%error,"could not record a voice call's time");
+            }
+            closed.cancel();
         }
-        self.closed.cancel();
     }
 }
 

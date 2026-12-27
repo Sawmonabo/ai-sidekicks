@@ -1,8 +1,12 @@
 import type { SessionLimitKind } from "#renderer/lib/wire/limits.js";
-import type { ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
+import type { BillingMode, ProviderAccount } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { SessionCostReceipt } from "@ai-sidekicks/contracts/session/cost";
-import { payerWords, readPayer } from "#renderer/lib/provider-accounts/listing.js";
+import {
+  SPEND_MODE_WORDS,
+  payerWords,
+  readPayer,
+} from "#renderer/lib/provider-accounts/listing.js";
 import { formatCount, formatUsdMicros } from "#renderer/lib/wire/figures.js";
 
 /** The service's order, labels and figures are also the plain lines on the clipboard. */
@@ -10,6 +14,7 @@ export interface CostLine {
   readonly name: string;
   readonly quantity?: string;
   readonly amount?: string;
+  readonly billing?: string;
   readonly heading?: boolean;
   readonly explanation?: string;
   readonly key: string;
@@ -30,33 +35,38 @@ export function costLines(
   accounts: readonly ProviderAccount[] | undefined,
 ): CostLine[] {
   const lines: CostLine[] = [];
+  const total = new Set<BillingMode>();
   for (const provider of receipt.providers) {
     const id = provider.providerName;
+    const subtotal = new Set<BillingMode>();
     const section = sections.find((candidate) => candidate.provider === id);
     lines.push({ name: section?.name ?? "Unavailable provider", heading: true, key: id });
     for (const row of provider.accounts) {
+      if (row.usdMicros !== null) subtotal.add(row.billingMode);
       const payer = readPayer(accounts, sections, row.providerAccountId);
       const name = payerWords(payer) ?? "Account";
       lines.push({
         name,
         quantity: formatCount(row.tokens),
         key: `${id}-${row.providerAccountId}`,
-        ...(row.usdMicros === null ? {} : { amount: formatUsdMicros(row.usdMicros) }),
+        ...amount(row.usdMicros, [row.billingMode]),
       });
     }
     const { voice } = provider;
     if (voice) {
+      for (const mode of voice.billingModes) subtotal.add(mode);
       lines.push({
         name: "Voice",
         quantity: `${formatCount(voice.seconds / 60)} min`,
         key: `${id}-voice`,
-        ...(voice.usdMicros === null ? {} : { amount: formatUsdMicros(voice.usdMicros) }),
+        ...amount(voice.usdMicros, voice.billingModes),
       });
     }
+    for (const mode of subtotal) total.add(mode);
     if (provider.accounts.length + (voice ? 1 : 0) > 1) {
       lines.push({
         name: "Subtotal",
-        amount: formatUsdMicros(provider.subtotalUsdMicros),
+        ...amount(provider.subtotalUsdMicros, subtotal),
         key: `${id}-subtotal`,
       });
     }
@@ -70,7 +80,7 @@ export function costLines(
   }
   lines.push({
     name: "Total",
-    amount: formatUsdMicros(receipt.sessionTotal.committedSpendUsdMicros),
+    ...amount(receipt.sessionTotal.committedSpendUsdMicros, total),
     key: "total",
   });
   return lines;
@@ -102,4 +112,15 @@ export function sessionLimits(
       label: tokensPerRun === null ? "Unlimited" : formatCount(tokensPerRun),
     },
   ];
+}
+
+function amount(
+  value: number | null,
+  modes: Iterable<BillingMode>,
+): Pick<CostLine, "amount" | "billing"> {
+  if (value === null) return {};
+  return {
+    amount: formatUsdMicros(value),
+    billing: Array.from(modes, (mode) => SPEND_MODE_WORDS[mode]).join(" + "),
+  };
 }

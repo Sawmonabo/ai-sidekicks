@@ -13,11 +13,11 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 use tokio_util::sync::CancellationToken;
 
+use super::CodexSessionEstablishment;
 use super::adoption::registration::Reservation;
 use super::mcp_read::{
     CodexCall, CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
 };
-use super::{CodexSessionEstablishment, ResumeKind, ResumeReply};
 use crate::app_server_protocol::{THREAD_RESUME_METHOD, ThreadResumeParams, TurnItemsView};
 use crate::capabilities::read_codex_service_model_catalog;
 use crate::exec_relay::selection::{check_owner, select_environment};
@@ -30,6 +30,7 @@ use crate::output_speed::{
 use crate::permission_level::{CodexProfileFolders, compose_codex_level_settings};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
+use crate::service::trust::ThreadHooks;
 use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
 use crate::session::fork::CodexRecoveryFork;
@@ -54,6 +55,35 @@ use crate::thread::view::{
     CodexThreadPaths, CodexThreadStatus, read_thread, request_thread_reading,
 };
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
+
+/// Whether Codex is applying a new configuration or returning a loaded conversation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResumeKind {
+    /// Start from saved history and the requested settings.
+    Cold,
+    /// Keep an existing subscription.
+    Held,
+    /// Reopen this service's conversation after changing browser tools.
+    Reopen,
+    /// Check the live turn's items before accepting an adopted route.
+    LoadedAdoption {
+        /// The subscription was already ours.
+        was_held: bool,
+    },
+}
+
+/// Only the request Codex accepted establishes settings. A retry can load a different table.
+pub(super) struct ResumeReply {
+    /// V3 call model where the conversation's original settings are known.
+    pub(super) realtime_model: Option<String>,
+    /// The accepted response.
+    pub(super) reply: Box<RawValue>,
+    /// A different permission profile applied by the service.
+    pub(super) fallback: Option<CodexProfileFallback>,
+    /// Hooks from this attempt's server table.
+    pub(super) hooks: ThreadHooks,
+    needs_hook_fork: bool,
+}
 
 impl CodexSessionEstablishment {
     /// Resume with the saved settings, checking the returned profile and hooks.
@@ -84,7 +114,7 @@ impl CodexSessionEstablishment {
             kind,
             ResumeKind::Cold | ResumeKind::LoadedAdoption { was_held: false }
         );
-        let (reply, hooks, environment, _payer) = send_with_stale_name_resend(
+        let (reply, hooks, environment, realtime_model, _payer) = send_with_stale_name_resend(
             connection,
             &settings.working_directory,
             CodexServerRead::Session,
@@ -140,7 +170,7 @@ impl CodexSessionEstablishment {
                     if newly_claimed && resumed.as_ref().is_err_and(is_subscription_uncertain) {
                         unsubscribe_codex_thread(connection, thread_id).await;
                     }
-                    resumed.map(|reply| (reply, hooks, environment, payer))
+                    resumed.map(|reply| (reply, hooks, environment, loaded.realtime_model, payer))
                 }
             },
         )
@@ -173,7 +203,17 @@ impl CodexSessionEstablishment {
                 }
             };
             settings.hook_admission()?.verify(service)?;
+            // A loaded conversation can retain its old settings. A fresh read proves
+            // nothing about an adopted thread whose original model we never observed.
+            let realtime_model = match kind {
+                ResumeKind::Cold => realtime_model,
+                ResumeKind::Held | ResumeKind::Reopen => {
+                    realtime_model.filter(|model| record.realtime_model.as_ref() == Some(model))
+                }
+                ResumeKind::LoadedAdoption { .. } => None,
+            };
             Ok(ResumeReply {
+                realtime_model,
                 needs_hook_fork,
                 reply,
                 fallback,
@@ -205,6 +245,8 @@ pub(super) struct CodexResumedThread {
     pub(super) needs_hook_fork: bool,
     /// Which hook route the accepted resume left available to helpers.
     pub(super) has_daemon_hook_rows: bool,
+    /// V3 call model confirmed for this resume.
+    pub(super) realtime_model: Option<String>,
     /// Where the conversation stands, as the reply reads it.
     pub(super) status: Option<CodexThreadStatus>,
     /// The tier the reply declares.
@@ -467,7 +509,7 @@ pub(super) async fn read_resumed_thread(
     service: &CodexService,
     record: &CodexSessionRecord,
     connection: &CodexAppServerConnection,
-    accepted: super::ResumeReply,
+    accepted: ResumeReply,
     was_held: bool,
 ) -> Result<CodexResumedThread, CodexError> {
     let reply = &*accepted.reply;
@@ -493,6 +535,7 @@ pub(super) async fn read_resumed_thread(
         newest_turn_id,
         was_held,
         has_daemon_hook_rows: accepted.hooks.has_daemon,
+        realtime_model: accepted.realtime_model,
         needs_hook_fork: accepted.needs_hook_fork,
         status: thread.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),

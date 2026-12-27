@@ -16,7 +16,7 @@ use super::adoption::answer_codex_resumed_turns;
 use super::adoption::registration::{Opening, Reservation};
 use super::mcp_read::CodexCall;
 use super::resumed_thread::{
-    CodexResumedThread, ContinuationSettings, accept_adoption, prepare_adoption,
+    CodexResumedThread, ContinuationSettings, ResumeKind, accept_adoption, prepare_adoption,
     read_resumed_thread,
 };
 use super::{
@@ -352,6 +352,7 @@ impl CodexSessionEstablishment {
         }
         record.install_thread_settings(settings);
         record.has_daemon_hook_rows = resumed.has_daemon_hook_rows;
+        record.realtime_model = resumed.realtime_model;
         record.service = service;
         let previous = record
             .mcp_proxy()
@@ -443,11 +444,11 @@ impl CodexSessionEstablishment {
         let adoption = service.begin_request_adoption(std::slice::from_ref(&record.thread_id));
         drop(payer);
         let kind = if moved {
-            super::ResumeKind::LoadedAdoption { was_held }
+            ResumeKind::LoadedAdoption { was_held }
         } else if was_held {
-            super::ResumeKind::Held
+            ResumeKind::Held
         } else {
-            super::ResumeKind::Cold
+            ResumeKind::Cold
         };
         let mut accepted = match Self::request_resume_with_settings(
             &self.dependencies.services,

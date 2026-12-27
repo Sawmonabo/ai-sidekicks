@@ -4,7 +4,6 @@
 use std::io;
 use std::sync::Arc;
 
-use futures::stream::{self, BoxStream, StreamExt as _};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::keyed_wait::KeyedWaits;
@@ -17,32 +16,7 @@ use super::distribution::Listener;
 use super::listener::{ClaudeSessionInboxes, record_inbox_failure};
 
 /// Wake followers when their listener or a shared receipt socket changes availability.
-#[derive(Clone, Default)]
-pub(crate) struct AddressChanges {
-    followed: KeyedWaits<SessionId, ()>,
-}
-
-impl AddressChanges {
-    /// Arm before the first read and before every later read. Changes while a wake is
-    /// pending coalesce into the snapshot taken after that wake.
-    pub(super) fn follow(&self, session: SessionId) -> BoxStream<'static, ()> {
-        let waits = self.followed.clone();
-        let first = waits.arm(session);
-        stream::unfold((waits, first), move |(waits, pending)| async move {
-            pending.settled().await;
-            let next = waits.arm(session);
-            Some(((), (waits, next)))
-        })
-        .boxed()
-    }
-
-    fn changed(&self, session: Option<SessionId>) {
-        match session {
-            Some(id) => self.followed.settle_all(&id, ()),
-            None => self.followed.settle_where(|_| true, ()),
-        }
-    }
-}
+pub(crate) type AddressChanges = KeyedWaits<SessionId, ()>;
 
 #[derive(Clone)]
 enum Status {
@@ -62,7 +36,10 @@ impl Publication {
         let visible = matches!(next, Status::Listening(_));
         let previous = self.status.send_replace(next);
         if visible || matches!(previous, Status::Listening(_)) {
-            self.changes.changed(self.session);
+            match self.session {
+                Some(id) => self.changes.settle_all(&id, ()),
+                None => self.changes.settle_where(|_| true, ()),
+            }
         }
     }
 }

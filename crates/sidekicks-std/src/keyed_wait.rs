@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
+use futures::stream::{self, BoxStream, StreamExt as _};
 use tokio::sync::oneshot;
 
 use crate::mutex_lock::lock;
@@ -79,6 +80,21 @@ impl<Key, Settlement, Context> Default for KeyedWaits<Key, Settlement, Context> 
                 next_waiter_id: 0,
             })),
         }
+    }
+}
+
+impl<Key: Eq + Hash + Clone + Send + 'static> KeyedWaits<Key, ()> {
+    /// Follow changes to one key. Arm before the first read and before every later read.
+    /// Changes while a wake is pending coalesce into the snapshot taken after that wake.
+    pub fn follow(&self, key: Key) -> BoxStream<'static, ()> {
+        let waits = self.clone();
+        let first = waits.arm(key.clone());
+        stream::unfold((waits, first, key), |(waits, pending, key)| async move {
+            pending.settled().await;
+            let next = waits.arm(key.clone());
+            Some(((), (waits, next, key)))
+        })
+        .boxed()
     }
 }
 

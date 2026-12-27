@@ -26,6 +26,7 @@ export type SessionContextFrame =
   | { readonly kind: "lost" };
 
 interface SessionContextState {
+  readonly costChange?: symbol;
   readonly unreadableUsageFile?: string | null;
   readonly tags?: readonly Tag[];
   readonly frame?: SessionContextFrame;
@@ -50,6 +51,7 @@ export function sessionContextFeed(
         {
           initial: undefined,
           open: () => (state, update) => {
+            if (update === "costChanged") return { ...state, costChange: Symbol() };
             if (update === "disconnected")
               return {
                 ...state,
@@ -116,7 +118,7 @@ function followSessionContextReading(
         onEnded(end);
       }),
     onFrame: (update) => {
-      if ("reading" in update) {
+      if (update !== "costChanged" && "reading" in update) {
         provider = currentProvider();
         latest = update.reading;
         publish(latest);

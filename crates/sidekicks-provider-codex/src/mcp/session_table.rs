@@ -51,6 +51,8 @@ pub(crate) struct CodexLoadedServers {
     pub(crate) session_instructions: Option<&'static str>,
     /// Model configured on the service that will take this request.
     pub(crate) model: Option<ProviderToken>,
+    /// V3 call model from the same settings that supply the conversation's model and window.
+    pub(crate) realtime_model: Option<String>,
     /// A currently disabled project layer can select another model at start.
     pub(crate) model_pending: bool,
     /// Window overrides for the same folder and login.

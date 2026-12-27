@@ -70,9 +70,13 @@ static SELECT_SPEND_SQL: LazyLock<String> = LazyLock::new(|| {
            FROM ({charges})
           GROUP BY run_id, provider_name, charged_account
           UNION ALL
-         SELECT NULL, SUM(usd_micros), provider_name, NULL, NULL, NULL, SUM(elapsed_ms) / 1000,
-                MIN(after_sequence)
-           FROM session_voice_calls WHERE session_id = @session_id GROUP BY provider_name
+         SELECT NULL, SUM(c.usd_micros), c.provider_name, NULL,
+                json_group_array(DISTINCT COALESCE(a.billing_mode, 'unknown'))
+                    FILTER (WHERE c.usd_micros IS NOT NULL),
+                NULL, SUM(c.elapsed_ms) / 1000, MIN(c.after_sequence)
+           FROM session_voice_calls AS c
+           LEFT JOIN provider_accounts AS a ON a.account_id = c.account_id
+          WHERE c.session_id = @session_id GROUP BY c.provider_name
           ORDER BY first_sequence",
         charges = request_charges_sql("@session_id"),
     )
@@ -235,6 +239,7 @@ pub fn read_session_spend(
         let cost = optional_safe_int_column(row, 1)?.map(UsdMicros);
         if let Some(seconds) = optional_safe_int_column(row, 6)? {
             provider.voice = Some(SessionCostReceiptVoiceRow {
+                billing_modes: text_column(row, 4, |text| serde_json::from_str(&text))?,
                 seconds,
                 usd_micros: cost,
             });

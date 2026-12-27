@@ -21,13 +21,12 @@ use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use tokio::time::Instant;
 
 use self::registration::Reservation;
-use super::ResumeReply;
 use super::continuation::{answer_continued_runs, find_cut_turns, read_cut_turns};
 use super::helpers::{CodexReopenedHelper, bind_codex_helper_run, order_parents_first};
 use super::mcp_read::CodexCall;
 use super::resumed_thread::{
-    CodexResumedThread, ContinuationSettings, ReopenTarget, accept_adoption, prepare_adoption,
-    read_resumed_thread, request_thread_resume,
+    CodexResumedThread, ContinuationSettings, ReopenTarget, ResumeKind, ResumeReply,
+    accept_adoption, prepare_adoption, read_resumed_thread, request_thread_resume,
 };
 use super::{CodexEstablishedSession, CodexHandleResume, CodexSessionEstablishment};
 use crate::app_server_protocol::TurnItemsView;
@@ -261,6 +260,7 @@ impl CodexSessionEstablishment {
             let mut resumed =
                 read_resumed_thread(&record.service, &record, &connection, accepted, false).await?;
             record.thread_settings.applied_effort = resumed.reasoning_effort.take();
+            record.realtime_model = resumed.realtime_model.take();
             read_helper_newest_turns(
                 &connection,
                 &record,
@@ -435,9 +435,9 @@ impl CodexSessionEstablishment {
         let mut writers_let_go = None;
         loop {
             let kind = if is_loaded {
-                super::ResumeKind::LoadedAdoption { was_held: false }
+                ResumeKind::LoadedAdoption { was_held: false }
             } else {
-                super::ResumeKind::Cold
+                ResumeKind::Cold
             };
             let reply = Self::request_resume_with_settings(
                 &self.dependencies.services,

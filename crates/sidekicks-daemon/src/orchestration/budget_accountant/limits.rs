@@ -23,12 +23,13 @@ use sidekicks_session::directory::lookups::{ENDED_SESSION_STATES_SQL, write_whil
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::read::read_session_live_runs;
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::keyed_wait::KeyedWaits;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
-use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::database::writer::{CommitHook, DatabaseWriter};
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
@@ -61,6 +62,8 @@ pub(crate) enum Change {
 
 /// One listener for the runtime. The writer never waits on a provider or on another write.
 pub(crate) struct LimitChanges {
+    /// Cost changes committed outside the session event log, scoped to the receipt's readers.
+    pub(crate) receipts: KeyedWaits<SessionId, ()>,
     accountant: Arc<BudgetAccountant>,
     writer: Arc<DatabaseWriter>,
     engine: Arc<RunEngine>,
@@ -100,11 +103,7 @@ impl LimitChanges {
                         SessionEventType::UsageTokenCountRecorded
                             | SessionEventType::UsageCostUpdated
                             | SessionEventType::AgentRunRunning
-                    ) || (kind == SessionEventType::SessionNoticePosted
-                        && envelope
-                            .payload()
-                            .get("kind")
-                            .is_some_and(|kind| kind == "voiceEnded")),
+                    ),
                     interrupted: kind == SessionEventType::AgentRunInterrupted
                         && envelope
                             .payload()
@@ -135,8 +134,33 @@ impl LimitChanges {
                 queue,
                 appender,
                 changes: Arc::default(),
+                receipts: KeyedWaits::default(),
                 pending: Mutex::default(),
                 _following: following,
+            }
+        })
+    }
+
+    /// Publish a saved duration or later price from the committing writer. A call can end
+    /// without a transcript notice, and a missing price may arrive after its caller leaves.
+    pub(crate) fn voice_commit(
+        self: &Arc<Self>,
+        sessions: impl IntoIterator<Item = SessionId> + Send + 'static,
+    ) -> CommitHook {
+        let runtime = Handle::current();
+        let service = Arc::clone(self);
+        Box::new(move |_| {
+            for id in sessions {
+                service.receipts.settle_all(&id, ());
+                service.queue.admission().note_spend_change(id);
+                service.note(
+                    &runtime,
+                    id,
+                    Reports {
+                        spend: true,
+                        ..Reports::default()
+                    },
+                );
             }
         })
     }

@@ -12,6 +12,7 @@ use reqwest::Url;
 use sidekicks_agent::tools::listener::ToolServerListener;
 use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::WallClock;
 use sidekicks_provider::account::registry::publication::AccountUpdate;
@@ -23,6 +24,7 @@ use sidekicks_provider::pricing::quote::quote_call;
 use sidekicks_provider::pricing::receiver::{TelemetryReceiver, TelemetryTarget};
 use sidekicks_provider::pricing::store::{HeldPriceList, PriceListConfig};
 use sidekicks_std::port_registration::PortRegistrationError;
+use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
@@ -35,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::daemon::process::method_inputs::error::MethodInputsError;
 use crate::daemon::process::providers::Providers;
+use crate::orchestration::budget_accountant::limits::LimitChanges;
 use crate::price_list_seed::price_list_seed;
 
 /// The public model price list, read from its main branch: the one list requests are priced from.
@@ -79,6 +82,8 @@ pub(crate) fn mount_telemetry(
 
 /// What the pricing's build takes from the steps before it.
 pub(crate) struct PricingStart<'a> {
+    /// Enforces spend changes when a held call acquires a price.
+    pub(crate) limits: Arc<LimitChanges>,
     /// The drivers, whose pricers the repricing calls, and the ports the pricing registers on.
     pub(crate) providers: &'a Providers,
     /// The one read pool.
@@ -120,6 +125,7 @@ pub(crate) struct PricingTasks {
 /// record is not registered yet, or when either port is registered already.
 pub(crate) async fn build_pricing(start: PricingStart<'_>) -> Result<Pricing, MethodInputsError> {
     let PricingStart {
+        limits,
         providers,
         reads,
         writer,
@@ -153,6 +159,7 @@ pub(crate) async fn build_pricing(start: PricingStart<'_>) -> Result<Pricing, Me
         })
         .collect();
     let calls = CallPrices {
+        limits,
         reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),
         drivers: Arc::clone(&providers.registry),
@@ -238,6 +245,7 @@ async fn follow_account_notices(
 
 // Voice models can first acquire a duration price from the list or a new driver release.
 struct CallPrices {
+    limits: Arc<LimitChanges>,
     reads: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
     drivers: Arc<ProviderRegistry>,
@@ -246,13 +254,28 @@ struct CallPrices {
 impl CallPrices {
     async fn follow(self, prices: Arc<HeldPriceList>, stop: CancellationToken) {
         let mut table = prices.subscribe();
+        let mut retries = RETRY_WAITS.into_iter();
         loop {
             let Some(result) = stop.run_until_cancelled(self.fill(&prices)).await else {
                 return;
             };
             match result {
-                Ok(waiting) => prices.set_calls_held(waiting),
+                Ok(waiting) => {
+                    prices.set_calls_held(waiting);
+                    retries = RETRY_WAITS.into_iter();
+                }
                 Err(error) => {
+                    prices.set_calls_held(true);
+                    if let Some(wait) = retries.next() {
+                        if stop
+                            .run_until_cancelled(tokio::time::sleep(wait))
+                            .await
+                            .is_none()
+                        {
+                            return;
+                        }
+                        continue;
+                    }
                     tracing::warn!(
                         error = error.as_ref() as &dyn std::error::Error,
                         "unpriced voice calls could not be read or updated"
@@ -276,7 +299,7 @@ impl CallPrices {
                 .reads
                 .read(ReadLength::Short, move |reader| {
                     let mut statement = reader.prepare(
-                        "SELECT call_id, provider_name, model, elapsed_ms
+                        "SELECT call_id, provider_name, model, elapsed_ms, session_id
                      FROM session_voice_calls
                      WHERE call_id>? AND usd_micros IS NULL AND model IS NOT NULL
                      ORDER BY call_id LIMIT 64",
@@ -290,6 +313,7 @@ impl CallPrices {
                                     provider,
                                     row.get::<_, String>(2)?,
                                     unsigned_integer_column(row, 3)?,
+                                    text_column(row, 4, |id| SessionId::new(&id))?,
                                 ))
                             })?
                             .collect::<rusqlite::Result<Vec<_>>>()?,
@@ -302,37 +326,43 @@ impl CallPrices {
             after = *last;
             let models: Vec<&str> = calls
                 .iter()
-                .map(|(_, _, model, _)| model.as_str())
+                .map(|(_, _, model, _, _)| model.as_str())
                 .collect();
-            prices.mark_in_use(&models).await;
+            if !prices.mark_in_use(&models).await {
+                return Err("could not read the held rates for voice calls".into());
+            }
             let table = prices.table();
             let mut writes = Vec::new();
-            for (id, provider, model, elapsed) in calls {
-                let per_second = table.row(&model).and_then(|row| row.input_cost_per_second);
+            let mut sessions = HashSet::new();
+            for (id, provider, model, elapsed, session) in calls {
                 let per_minute = self
                     .drivers
                     .drivers()
                     .find(|(id, _)| **id == provider)
                     .and_then(|(_, driver)| driver.voice_call())
                     .and_then(|leg| leg.minute_rate(&model));
-                let Some(cost) = quote_call(per_second, per_minute, elapsed)? else {
+                let Some(cost) = quote_call(&table, &model, per_minute, elapsed) else {
                     waiting = true;
                     continue;
                 };
+                sessions.insert(session);
                 writes.push(WriteStatement {
                     sql: Cow::Borrowed(
                         "UPDATE session_voice_calls SET usd_micros=?1
-                         WHERE call_id=?2 AND usd_micros IS NULL",
+                         WHERE call_id=?2 AND session_id=?3 AND usd_micros IS NULL",
                     ),
                     bindings: StatementBindings::Positional(vec![
                         i64::from(cost.0).into(),
                         id.into(),
+                        session.text().as_str().to_owned().into(),
                     ]),
                     expected_row_count: None,
                 });
             }
             if !writes.is_empty() {
-                self.writer.write(writes).await?;
+                self.writer
+                    .write_then(writes, self.limits.voice_commit(sessions))
+                    .await?;
             }
         }
     }

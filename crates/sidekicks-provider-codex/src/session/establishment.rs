@@ -1,13 +1,10 @@
-//! A Codex session's establishment: its conversation started on its account's service, adopted
-//! in place by its handle (`adoption`), or resumed in place after its service came back or moved
-//! (`resume`); then its record composed, its routing band bound and its conversation registered on
-//! the service. A failed resume never becomes a new conversation: it answers the failure.
+//! Starts, adopts or resumes a conversation on the account's service, then binds its routes.
+//! A failed resume never becomes a new conversation.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Map;
-use serde_json::value::RawValue;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
@@ -29,6 +26,7 @@ use sidekicks_provider::usage_delta_accountant::{ThreadBaseEstablishment, UsageA
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::port_registration::PortRegistration;
 
+use self::resumed_thread::ResumeKind;
 use crate::agent_list::CodexCallbackTools;
 use crate::app_server_protocol::{THREAD_RESUME_METHOD, THREAD_START_METHOD};
 use crate::auth_status::classify_codex_resume_recovery_condition;
@@ -46,7 +44,6 @@ use crate::service::home::CodexConversationHome;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::threads::ThreadClaim;
-use crate::service::trust::ThreadHooks;
 use crate::session::context_reading::CodexContextStart;
 use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::establishment::adoption::CodexRestoredHelper;
@@ -86,23 +83,6 @@ pub(crate) mod mcp_read;
 mod resume;
 pub(super) mod resumed_thread;
 pub(crate) mod settings;
-
-// A loaded adoption needs the live turn's items and checks hooks after the tool route is known.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ResumeKind {
-    Cold,
-    Held,
-    Reopen,
-    LoadedAdoption { was_held: bool },
-}
-
-// Carry the hooks from the attempt Codex accepted. A retry can load a different server table.
-struct ResumeReply {
-    reply: Box<RawValue>,
-    fallback: Option<CodexProfileFallback>,
-    hooks: ThreadHooks,
-    needs_hook_fork: bool,
-}
 
 /// What the establishment reads and composes through, shared by every session of the driver.
 pub(crate) struct CodexSessionEstablishmentDependencies {
@@ -320,6 +300,7 @@ impl CodexSessionRecord {
             .settle_opening_settings(call, &resumed.reply, None)
             .await?;
         self.has_daemon_hook_rows = resumed.hooks.has_daemon;
+        self.realtime_model = resumed.realtime_model;
         self.note_resumed_profile(resumed.fallback, true);
         switch.finish_reopen();
         tracing::debug!(
@@ -477,61 +458,74 @@ impl CodexSessionEstablishment {
             &claim,
         );
         let start_service = &service;
-        let (reply, hooks, compaction, deferred_speed, _payer) = send_with_stale_name_resend(
-            start_connection,
-            &settings.working_directory,
-            CodexServerRead::Session,
-            move |mut loaded| async move {
-                call.check()?;
-                let (compaction, service_tier) = start_settings
-                    .start_options(params, start_service, start_connection, &loaded)
+        let (reply, hooks, compaction, deferred_speed, realtime_model, _payer) =
+            send_with_stale_name_resend(
+                start_connection,
+                &settings.working_directory,
+                CodexServerRead::Session,
+                move |mut loaded| async move {
+                    call.check()?;
+                    let (compaction, service_tier) = start_settings
+                        .start_options(params, start_service, start_connection, &loaded)
+                        .await?;
+                    let (table, hooks) = compose_codex_call_table(
+                        services,
+                        call,
+                        start_settings,
+                        servers,
+                        &mut loaded,
+                        false,
+                    )
                     .await?;
-                let (table, hooks) = compose_codex_call_table(
-                    services,
-                    call,
-                    start_settings,
-                    servers,
-                    &mut loaded,
-                    false,
-                )
-                .await?;
-                let mut start = compose_codex_thread_start_params(
-                    start_settings,
-                    selected.map(|choice| choice.model.as_str()),
-                    compaction.token_limit,
-                    table,
-                    start_environment,
-                    &loaded,
-                );
-                set_codex_project_config(
-                    &mut start.config,
-                    &start_settings.working_directory,
-                    true,
-                    &loaded,
-                    start_settings.level,
-                )
-                .await;
-                hooks.apply(&mut start.config);
-                let deferred_speed = params
-                    .output_speed
-                    .as_ref()
-                    .filter(|_| service_tier.is_none());
-                start.service_tier = service_tier;
-                // This persistent preference grants no program access.
-                start.daybreak_enabled = Some(crate::daybreak::initial_choice(&params.row_values));
-                // The servers' read answered first, after every warning of `initialize`.
-                start_claim
-                    .send_start(async {
-                        let payer = call.hold()?;
-                        let reply = start_connection
-                            .request_guarded_start(THREAD_START_METHOD, &start, &hooks.guards(&[]))
-                            .await?;
-                        Ok((reply, hooks, compaction, deferred_speed, payer))
-                    })
-                    .await
-            },
-        )
-        .await?;
+                    let mut start = compose_codex_thread_start_params(
+                        start_settings,
+                        selected.map(|choice| choice.model.as_str()),
+                        compaction.token_limit,
+                        table,
+                        start_environment,
+                        &loaded,
+                    );
+                    set_codex_project_config(
+                        &mut start.config,
+                        &start_settings.working_directory,
+                        true,
+                        &loaded,
+                        start_settings.level,
+                    )
+                    .await;
+                    hooks.apply(&mut start.config);
+                    let deferred_speed = params
+                        .output_speed
+                        .as_ref()
+                        .filter(|_| service_tier.is_none());
+                    start.service_tier = service_tier;
+                    // This persistent preference grants no program access.
+                    start.daybreak_enabled =
+                        Some(crate::daybreak::initial_choice(&params.row_values));
+                    // The servers' read answered first, after every warning of `initialize`.
+                    start_claim
+                        .send_start(async {
+                            let payer = call.hold()?;
+                            let reply = start_connection
+                                .request_guarded_start(
+                                    THREAD_START_METHOD,
+                                    &start,
+                                    &hooks.guards(&[]),
+                                )
+                                .await?;
+                            Ok((
+                                reply,
+                                hooks,
+                                compaction,
+                                deferred_speed,
+                                loaded.realtime_model,
+                                payer,
+                            ))
+                        })
+                        .await
+                },
+            )
+            .await?;
         let thread = read_thread(&reply, THREAD_START_METHOD)?;
         settings.compaction = compaction;
         let (inbound, receiver) = self.inbound(params.session_id);
@@ -559,6 +553,7 @@ impl CodexSessionEstablishment {
             daemon_tool_servers: tool_servers,
         });
         record.has_daemon_hook_rows = hooks.has_daemon;
+        record.realtime_model = realtime_model;
         // Queue account moves immediately. Binding and usage reads can outlast
         // the next switch, and the queue opens only once those reads finish.
         let reservation = adoption::registration::Reservation::new(

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use futures::stream::{BoxStream, StreamExt as _};
+use futures::stream::{self, BoxStream, StreamExt as _};
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::session::controls::methods::SessionAddressedRequest;
 use sidekicks_contracts::session::id::SessionId;
@@ -21,6 +21,7 @@ use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_session::addresses::SessionInboxAddresses;
 use sidekicks_session::readings::context::{ContextReadings, UsageFileFollow};
 use sidekicks_session::tags::{SessionTagFollow, SessionTagService};
+use sidekicks_std::keyed_wait::KeyedWaits;
 
 /// Registers `session.context.subscribe`, refusing missing sessions before following inboxes.
 /// Fails startup if the method is already registered.
@@ -29,6 +30,7 @@ pub(crate) fn register_context_subscribe(
     readings: Arc<ContextReadings>,
     addresses: Arc<SessionInboxAddresses>,
     tags: Arc<SessionTagService>,
+    receipts: KeyedWaits<SessionId, ()>,
 ) -> Result<(), RegistrationError> {
     registry.register_subscription::<SessionContextSubscribe, _>(
         move |request: SessionAddressedRequest,
@@ -37,6 +39,7 @@ pub(crate) fn register_context_subscribe(
             let readings = Arc::clone(&readings);
             let addresses = Arc::clone(&addresses);
             let tags = Arc::clone(&tags);
+            let receipts = receipts.clone();
             async move {
                 let session_id = request.session_id;
                 let context = LatestValueFeed::open(|outlet| async move {
@@ -50,6 +53,9 @@ pub(crate) fn register_context_subscribe(
                     addresses,
                     previous: None,
                     tags: tags.follow(session_id),
+                    costs: stream::once(async {})
+                        .chain(receipts.follow(session_id))
+                        .boxed(),
                     usage_files: readings.follow_usage_files(session_id),
                     needs_tags: true,
                     is_opening: true,
@@ -70,6 +76,7 @@ struct SessionContextFeed<Detach: FnOnce() + Send> {
     previous: Option<SessionAddresses>,
     is_opening: bool,
     tags: SessionTagFollow,
+    costs: BoxStream<'static, ()>,
     usage_files: UsageFileFollow,
     needs_tags: bool,
 }
@@ -104,6 +111,9 @@ impl<Detach: FnOnce() + Send> Feed for SessionContextFeed<Detach> {
                         },
                         () = self.tags.changed() => {
                             return Ok(Some(SessionContextUpdate::Tags(self.tags.read().await?)));
+                        },
+                        Some(()) = self.costs.next() => {
+                            return Ok(Some(SessionContextUpdate::CostChanged));
                         },
                         value = reading => Some(value),
                         Some(()) = self.changes.next() => None,

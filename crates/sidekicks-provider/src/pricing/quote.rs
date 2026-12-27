@@ -227,6 +227,19 @@ pub(crate) fn split_figure(figure: UsdMicros, weights: &[u64]) -> Vec<UsdMicros>
 /// The cost of one completed voice call. A duration rate on the exact model wins over the
 /// bundled rate. A model with only token rates has no duration figure.
 pub fn quote_call(
+    table: &PriceTable,
+    model: &str,
+    micros_per_minute: Option<u64>,
+    elapsed_ms: u64,
+) -> Option<UsdMicros> {
+    let per_second = table.row(model).and_then(|row| row.input_cost_per_second);
+    duration_price(per_second, micros_per_minute, elapsed_ms).unwrap_or_else(|error| {
+        tracing::warn!(%error, "voice duration cannot be priced");
+        None
+    })
+}
+
+fn duration_price(
     per_second: Option<ExactDecimal>,
     micros_per_minute: Option<u64>,
     elapsed_ms: u64,

@@ -27,6 +27,7 @@ use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
 use self::worktree::{WorktreeServiceStart, WorktreeServices, build_worktree_services};
+use super::provider_accounts::{ProviderAccountPlaneStart, build_provider_account_plane};
 use crate::daemon::backup::methods::BackupMethodsDeps;
 use crate::daemon::config_methods::ConfigMethodsDeps;
 use crate::daemon::machine_settings::methods::{
@@ -44,9 +45,6 @@ use crate::daemon::process::method_inputs::recovery::{
 };
 use crate::daemon::process::method_inputs::wire_forms::filesystem_path;
 use crate::daemon::process::method_tables::{MethodTableServices, register_method_tables};
-use crate::daemon::process::provider_accounts::{
-    ProviderAccountPlaneStart, build_provider_account_plane,
-};
 use crate::daemon::process::provider_port::{ProviderPortStart, build_provider_port};
 use crate::daemon::process::providers::stored_rows::apply_stored_rows;
 use crate::daemon::process::providers::{
@@ -651,6 +649,7 @@ pub(crate) async fn register_method_inputs(
         accounts.starts,
     )?;
     let voice = Arc::new(crate::ipc::handlers::voice::VoiceMethods {
+        limits: Arc::clone(&limits),
         sources: Arc::clone(&driver_methods),
         activity: Arc::clone(&session.changes.voice),
         transitions: Arc::clone(session.changes.transition_lock()),
@@ -759,6 +758,7 @@ pub(crate) async fn register_method_inputs(
             turn_readings: Arc::clone(&session.turn_readings),
             tool_call_statuses: Arc::clone(&session.tool_call_statuses),
             context_readings: Arc::clone(&session.context_readings),
+            receipts: limits.receipts.clone(),
             installations: Arc::clone(&providers.installations),
             event_log: Arc::clone(&database.event_log),
             mcp_methods: McpMethodSources {

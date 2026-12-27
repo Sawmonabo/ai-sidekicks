@@ -200,6 +200,8 @@ pub type UsageFileName = BoundedText<1, { crate::free_form_string::FILE_PATH_MAX
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum SessionContextUpdate {
+    /// Read the cost receipt on open and after committed voice charges or durations.
+    CostChanged,
     /// The provider's latest context reading.
     Reading(#[garde(dive)] SessionContextReading),
     /// One unreadable file during fallback, cleared when reading or export resumes.

@@ -32,8 +32,7 @@ use sidekicks_store::database::connection::writer_open::{
 use sidekicks_store::machine::identity_key::MachineIdentity;
 use sidekicks_store::machine::local::read_or_mint_local_machine;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
-use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::{runtime::Handle, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent_tools::bridge::{AgentBridge, Callers};
@@ -485,6 +484,7 @@ impl DaemonProcess {
         self.workflows = Some(inputs.workflows);
         // Before the recovery pass and any session start, so every held request reaches it.
         let pricing = build_pricing(PricingStart {
+            limits: Arc::clone(&inputs.limits),
             providers: &providers,
             reads: Arc::clone(&reads),
             writer: Arc::clone(&writer),

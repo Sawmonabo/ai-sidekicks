@@ -36,6 +36,7 @@ use sidekicks_store::events::session::appender::{
 use sidekicks_store::events::session::read::{SessionEventReads, readable_event_sql};
 
 use super::{VoiceMethods, internal};
+use crate::orchestration::budget_accountant::limits::LimitChanges;
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -165,6 +166,8 @@ impl VoiceMethods {
 
 /// The event writer and lifetime of one call.
 pub(super) struct SpokenLog {
+    /// Notify the session's open receipts and enforce its budget after the duration commits.
+    pub(super) limits: Arc<LimitChanges>,
     pub(super) session: SessionId,
     pub(super) account: ProviderAccountId,
     pub(super) provider: ProviderId,
@@ -237,24 +240,32 @@ impl CallLog for SpokenLog {
     ) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
             let elapsed_ms = u64::try_from(duration.as_millis())?;
-            let prices = self.prices.require_port()?;
-            let cost = if let Some(model) = model {
-                prices.mark_in_use(&[model]).await;
-                let per_second = prices
-                    .table()
-                    .row(model)
-                    .and_then(|row| row.input_cost_per_second);
-                quote_call(per_second, rate, elapsed_ms)?.map(|price| i64::from(price.0))
+            let prices = self
+                .prices
+                .require_port()
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "saving a voice duration without prices");
+                })
+                .ok();
+            let cost = if let (Some(model), Some(prices)) = (model, prices)
+                && prices.mark_in_use(&[model]).await
+            {
+                quote_call(&prices.table(), model, rate, elapsed_ms).map(|price| i64::from(price.0))
             } else {
                 None
             };
+            let unpriced = prices
+                .filter(|_| model.is_some() && cost.is_none())
+                .cloned();
+            let committed = self.limits.voice_commit([self.session]);
             self.writer
-                .write(vec![WriteStatement {
+                .write_then(vec![WriteStatement {
                     sql: Cow::Borrowed(
                         "INSERT INTO session_voice_calls
                     (session_id, provider_name, account_id, model, elapsed_ms, usd_micros, after_sequence)
-                    SELECT ?1, ?2, ?3, ?4, ?5, ?6, COALESCE(MAX(sequence),0)
-                    FROM session_events WHERE session_id=?1",
+                    SELECT id, ?2, ?3, ?4, ?5, ?6,
+                        (SELECT COALESCE(MAX(sequence),0) FROM session_events WHERE session_id=?1)
+                    FROM sessions WHERE id=?1 AND state <> 'purgeRequested'",
                     ),
                     bindings: StatementBindings::Positional(vec![
                         self.session.text().as_str().to_owned().into(),
@@ -265,11 +276,13 @@ impl CallLog for SpokenLog {
                         cost.into(),
                     ]),
                     expected_row_count: Some(1),
-                }])
+                }], Box::new(move |sequences| {
+                    committed(sequences);
+                    if let Some(prices) = unpriced {
+                        prices.call_unpriced();
+                    }
+                }))
                 .await?;
-            if model.is_some() && cost.is_none() {
-                prices.call_unpriced();
-            }
             Ok(())
         })
     }

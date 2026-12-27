@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use sidekicks_approval::service::ApprovalService;
 use sidekicks_artifact::staging::StagedAttachmentStore;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_ipc::presence::PresenceRegister;
@@ -39,6 +40,7 @@ use sidekicks_session::tags::SessionTagService;
 use sidekicks_session::working_folder::SessionWorkingFolders;
 use sidekicks_shell::table::ShellTable;
 use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::keyed_wait::KeyedWaits;
 use sidekicks_store::data_folder::removal::RemovalRoot;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
@@ -171,6 +173,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) tool_call_statuses: Arc<ToolCallStatuses>,
     /// Each session's latest context reading, which the context subscription follows.
     pub(crate) context_readings: Arc<ContextReadings>,
+    /// Subscription wakes for costs recorded outside of the event log.
+    pub(crate) receipts: KeyedWaits<SessionId, ()>,
     /// Provider command checks shared with install jobs.
     pub(crate) installations: Arc<crate::ipc::handlers::driver::installation::Installations>,
     /// The event log, which the session and run-state subscriptions read.
@@ -401,6 +405,7 @@ pub(crate) fn register_method_tables(
         Arc::clone(&services.context_readings),
         services.inbox_addresses,
         Arc::clone(&services.tags),
+        services.receipts,
     )?;
     register_session_restart(
         builder,

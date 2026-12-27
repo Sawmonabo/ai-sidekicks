@@ -245,6 +245,7 @@ async fn run_a_busy_session(
         match item {
             CodexSessionInbound::Call(CodexSessionCall::ReadSession { reply, .. }) => {
                 let _unheard = reply.send(CodexSessionReading {
+                    realtime_model: None,
                     hook_target: None,
                     service: Arc::clone(&reading.service),
                     connection: reading.service.connection(),
