@@ -78,29 +78,68 @@ pub(crate) struct ClaudeHeldCall {
     /// Its opening, on the run that started it.
     pub(crate) opened: ClaudeOpenToolCall,
     owner: CallOwner,
-    task_run: ClaudeTaskRun,
+    evidence: ClaudeCallEvidence,
+    backgrounded: bool,
+}
+
+/// Evidence belongs to one task in one process. A later run can be a different
+/// tool call, so even contradictory frames advance the high point.
+#[derive(Default)]
+pub(crate) struct ClaudeCallEvidence {
+    latest: ClaudeTaskRun,
+    identity: CallIdentity,
     // Only a native terminal notification closes this number. Inferred settlements can
     // still receive their first notification for the same run.
     notified: bool,
-    backgrounded: bool,
-    // The native stop addresses only a task id. A contradictory start or list
-    // rules that out until the provider identifies the original call again.
-    stop_conflict: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum CallIdentity {
+    #[default]
+    Matched,
+    AwaitingTool,
+    Conflict,
+}
+
+impl ClaudeCallEvidence {
+    /// Whether the original call still owns the task id.
+    pub(crate) fn matches(&self) -> bool {
+        self.identity == CallIdentity::Matched
+    }
+
+    /// Compare before applying identity evidence. Missing tool ids are normal on
+    /// a list but cannot resolve a conflicting start, even on a newer run.
+    pub(crate) fn observe(&mut self, run: Option<&str>, agrees: bool, names_call: bool) -> bool {
+        if let Some(id) = run {
+            match self.latest.observe(id) {
+                Ordering::Less => return false,
+                Ordering::Equal if self.notified && agrees => return false,
+                Ordering::Equal => {}
+                Ordering::Greater => {
+                    self.notified = false;
+                    if self.identity == CallIdentity::Conflict {
+                        self.identity = CallIdentity::AwaitingTool;
+                    }
+                }
+            }
+        }
+        if !agrees {
+            self.identity = CallIdentity::Conflict;
+        } else if names_call && self.identity == CallIdentity::AwaitingTool {
+            self.identity = CallIdentity::Matched;
+        }
+        self.matches()
+    }
 }
 
 impl ClaudeHeldCall {
-    fn accept_run(&mut self, run_id: Option<&str>) -> bool {
-        let Some(run_id) = run_id else {
-            return true;
-        };
-        match self.task_run.observe(run_id) {
-            Ordering::Less => false,
-            Ordering::Equal => !self.notified,
-            Ordering::Greater => {
-                self.notified = false;
-                true
-            }
-        }
+    fn observe(&mut self, frame: &ClaudeTaskFrame) -> bool {
+        self.evidence.observe(
+            frame.run_id(),
+            frame.matches_mcp_call(&self.tool_use_id)
+                && self.owner.accepts_parent(frame.parent_task_id()),
+            frame.tool_use_id().is_some(),
+        )
     }
 }
 
@@ -165,14 +204,14 @@ pub(crate) struct ClaudeHeldCalls<'a> {
 }
 
 impl ClaudeToolServerTasks {
-    /// Keep an explicit contradiction across later lists that omit the tool id.
+    /// A non-MCP start can displace an existing MCP task before the next list.
     pub(super) fn check_stop_target(&mut self, frame: &ClaudeTaskFrame) {
-        if let Some(call) = frame.task_id().and_then(|task| self.task_mut(task)) {
-            let matches = frame.matches_mcp_call(&call.tool_use_id)
-                && call.owner.accepts_parent(frame.parent_task_id());
-            if !matches {
-                call.stop_conflict = true;
-            }
+        if frame
+            .task_type()
+            .is_some_and(|kind| kind != CLAUDE_TOOL_SERVER_TASK_TYPE)
+            && let Some(call) = frame.task_id().and_then(|task| self.task_mut(task))
+        {
+            call.observe(frame);
         }
     }
 
@@ -212,18 +251,11 @@ impl ClaudeToolServerTasks {
             .or_else(|| self.settled.peek_mut(task_id))
     }
 
-    /// Check every supplied identifier before comparing runs of the same task.
     fn observe_task_run(&mut self, frame: &ClaudeTaskFrame) -> bool {
-        let Some(call) = frame.task_id().and_then(|task| self.task_mut(task)) else {
-            return false;
-        };
-        let accepted = frame.matches_mcp_call(&call.tool_use_id)
-            && call.owner.accepts_parent(frame.parent_task_id())
-            && call.accept_run(frame.run_id());
-        if accepted && frame.tool_use_id().is_some() {
-            call.stop_conflict = false;
-        }
-        accepted
+        frame
+            .task_id()
+            .and_then(|task| self.task_mut(task))
+            .is_some_and(|call| call.observe(frame))
     }
 
     /// Holds the call a tool server's task `frame` starts, moving its opening out of
@@ -270,10 +302,11 @@ impl ClaudeToolServerTasks {
                 tool_use_id: tool_use_id.to_owned(),
                 opened,
                 owner: helper_id.map_or(CallOwner::Lead, |id| CallOwner::Helper(id.to_owned())),
-                task_run: ClaudeTaskRun::new(frame.run_id()),
-                notified: false,
+                evidence: ClaudeCallEvidence {
+                    latest: ClaudeTaskRun::new(frame.run_id()),
+                    ..Default::default()
+                },
                 backgrounded: false,
-                stop_conflict: false,
             }
         };
         self.held.insert(task_id.to_owned(), call);
@@ -389,7 +422,7 @@ impl ClaudeToolServerTasks {
         };
         if current.tool_use_id != saved.tool_call_id.as_str()
             || current.opened.run().run_id != saved.run_id
-            || current.stop_conflict
+            || !current.evidence.matches()
             || self.stopping.contains_key(task_id)
         {
             return false;
@@ -439,11 +472,24 @@ impl ClaudeToolServerTasks {
         }
     }
 
+    /// Recheck a live close or a reserved undo at the first byte of its stop.
+    pub(crate) fn owns_stop(&self, task: &str, tool: &str, reserved: bool) -> bool {
+        let held = if reserved {
+            match self.stopping.get(task) {
+                Some(ClaudeStoppingCall::Running { call, .. }) => Some(call),
+                _ => None,
+            }
+        } else {
+            self.held.get(task)
+        };
+        held.is_some_and(|call| call.tool_use_id == tool && call.evidence.matches())
+    }
+
     /// Each held call whose task id still selects the original call.
     pub(crate) fn stop_targets(&self) -> impl Iterator<Item = (&str, &str)> {
         self.held
             .iter()
-            .filter(|(_, held)| !held.stop_conflict)
+            .filter(|(_, held)| held.evidence.matches())
             .map(|(task_id, held)| (task_id.as_str(), held.tool_use_id.as_str()))
     }
 
@@ -484,7 +530,7 @@ impl ClaudeToolServerTasks {
         let (outcome, text) = read_end_outcome(frame);
         if pending_stop.is_none() && outcome != ClaudeToolCallOutcome::Completed {
             if frame.run_id().is_some() && matches!(frame.status(), Some("failed" | "stopped")) {
-                call.notified = true;
+                call.evidence.notified = true;
             }
             return Some(self.settle(task_id.to_owned(), call, outcome, text));
         }
@@ -523,11 +569,19 @@ impl ClaudeToolServerTasks {
             let Some(call) = self.task_mut(task_id) else {
                 continue;
             };
-            if !entry.matches_mcp_call(&call.tool_use_id)
-                || !call.owner.accepts_parent(entry.parent_task_id())
+            call.evidence.observe(
+                entry.run_id(),
+                entry.matches_mcp_call(&call.tool_use_id)
+                    && call.owner.accepts_parent(entry.parent_task_id()),
+                entry.names_call(),
+            );
+        }
+        for task_id in &listed {
+            if self
+                .held
+                .get(*task_id)
+                .is_some_and(|call| call.evidence.matches())
             {
-                call.stop_conflict = true;
-            } else if call.accept_run(entry.run_id()) {
                 restored.confirm(task_id);
             }
         }
@@ -588,10 +642,8 @@ impl ClaudeToolServerTasks {
             tool_use_id: call.tool_use_id.clone(),
             opened: call.opened.without_arguments(),
             owner: call.owner,
-            task_run: call.task_run,
-            notified: call.notified,
+            evidence: call.evidence,
             backgrounded: call.backgrounded,
-            stop_conflict: call.stop_conflict,
         };
         self.settled.push(task_id.clone(), settled);
         ClaudeHeldCallEnd {
@@ -635,11 +687,6 @@ impl ClaudeTaskRun {
             self.0 = Some(run_id.to_owned());
         }
         order
-    }
-
-    /// Accept an unnumbered frame or one at least as new as the last numbered run.
-    pub(super) fn accept(&mut self, run_id: Option<&str>) -> bool {
-        run_id.is_none_or(|id| !self.observe(id).is_lt())
     }
 }
 

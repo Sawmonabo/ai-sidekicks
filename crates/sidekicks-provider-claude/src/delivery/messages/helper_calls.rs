@@ -13,7 +13,7 @@ use super::{
     read_raw_value, take_raw_value,
 };
 use crate::delivery::commands::ClaudeTaskFrame;
-use crate::delivery::mcp_tasks::{ClaudeTaskRun, ClaudeToolServerTasks};
+use crate::delivery::mcp_tasks::{ClaudeCallEvidence, ClaudeToolServerTasks};
 
 /// The raw trace of a helper call whose opening had no accepted child run.
 pub(crate) struct ClaudeHelperToolCall {
@@ -22,14 +22,17 @@ pub(crate) struct ClaudeHelperToolCall {
     tool_name: String,
     is_mcp: bool,
     arguments: KeptToolCallArguments,
-    task_run: ClaudeTaskRun,
+    evidence: ClaudeCallEvidence,
 }
 
 impl ClaudeHelperToolCall {
     fn accepts(&mut self, frame: &ClaudeTaskFrame) -> bool {
-        frame.matches_mcp_call(&self.call_id)
-            && frame.parent_task_id().is_none_or(|id| id == self.helper_id)
-            && self.task_run.accept(frame.run_id())
+        self.evidence.observe(
+            frame.run_id(),
+            frame.matches_mcp_call(&self.call_id)
+                && frame.parent_task_id().is_none_or(|id| id == self.helper_id),
+            frame.tool_use_id().is_some(),
+        )
     }
 
     /// The provider's tool call id.
@@ -170,7 +173,7 @@ impl ClaudeHelperToolCalls {
                     call_id: call_id.clone(),
                     tool_name: tool_name.clone(),
                     is_mcp,
-                    task_run: ClaudeTaskRun::default(),
+                    evidence: ClaudeCallEvidence::default(),
                     arguments: arguments.keep(take_raw_value(&mut block.input)),
                 });
         }
@@ -234,7 +237,7 @@ impl ClaudeHelperToolCalls {
             }
             HelperOpenings::Unbound(open) => {
                 if let Some(mut call) = open.remove(tool_use_id) {
-                    call.task_run.accept(frame.run_id());
+                    call.accepts(frame);
                     self.held.insert(task_id.to_owned(), call);
                 }
             }
@@ -256,13 +259,15 @@ impl ClaudeHelperToolCalls {
             return;
         };
         for (id, entry) in frame.listed_entries() {
-            if let Some(call) = self.held.get_mut(id)
-                && entry.matches_mcp_call(&call.call_id)
-                && entry
-                    .parent_task_id()
-                    .is_none_or(|parent| parent == call.helper_id)
-            {
-                call.task_run.accept(entry.run_id());
+            if let Some(call) = self.held.get_mut(id) {
+                call.evidence.observe(
+                    entry.run_id(),
+                    entry.matches_mcp_call(&call.call_id)
+                        && entry
+                            .parent_task_id()
+                            .is_none_or(|parent| parent == call.helper_id),
+                    entry.names_call(),
+                );
             }
         }
         let listed: HashSet<&str> = listed.collect();

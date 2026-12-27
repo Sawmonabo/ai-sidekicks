@@ -111,11 +111,13 @@ pub(crate) struct ClaudeListedTask {
 impl ClaudeListedTask {
     /// Lists normally omit the call id. Respect it if the provider supplies one.
     pub(crate) fn matches_mcp_call(&self, saved: &str) -> bool {
-        matches_mcp_call(
-            self.task_type.as_deref(),
-            self.tool_use_id.as_deref(),
-            saved,
-        )
+        self.task_type.as_deref() == Some(CLAUDE_TOOL_SERVER_TASK_TYPE)
+            && self.tool_use_id.as_deref().is_none_or(|id| id == saved)
+    }
+
+    /// Whether the entry supplies a specific tool call.
+    pub(crate) fn names_call(&self) -> bool {
+        self.tool_use_id.is_some()
     }
 
     /// The parent task, when the list identifies one.
@@ -124,7 +126,7 @@ impl ClaudeListedTask {
     }
 
     /// The numbered run, when the list identifies one.
-    pub(super) fn run_id(&self) -> Option<&str> {
+    pub(crate) fn run_id(&self) -> Option<&str> {
         filter_non_empty(self.run_id.as_deref())
     }
 
@@ -143,11 +145,6 @@ impl ClaudeListedTask {
     fn is_command(&self) -> bool {
         is_command_task(filter_non_empty(self.task_type.as_deref()))
     }
-}
-
-fn matches_mcp_call(kind: Option<&str>, tool: Option<&str>, saved: &str) -> bool {
-    kind.is_none_or(|kind| kind == CLAUDE_TOOL_SERVER_TASK_TYPE)
-        && tool.is_none_or(|id| id == saved)
 }
 
 // The `command` of a Bash or Monitor call's input.
@@ -207,11 +204,10 @@ impl ClaudeTaskFrame {
 
     /// An omitted tool id leaves the task's saved opening in force.
     pub(crate) fn matches_mcp_call(&self, saved: &str) -> bool {
-        matches_mcp_call(
-            self.task_type.as_deref(),
-            self.tool_use_id.as_deref(),
-            saved,
-        )
+        self.task_type
+            .as_deref()
+            .is_none_or(|kind| kind == CLAUDE_TOOL_SERVER_TASK_TYPE)
+            && self.tool_use_id.as_deref().is_none_or(|id| id == saved)
     }
 
     /// Each task a background list names by a non-empty id, with its entry.

@@ -2,7 +2,6 @@
 //! lock, and every live session's stream by session.
 
 use std::collections::HashMap;
-use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -26,7 +25,7 @@ use uuid::Uuid;
 use super::compaction::ClaudeCompactionReading;
 use crate::delivery::commands::ClaudeHeldCommand;
 use crate::delivery::file_tool_writes::ClaudeFileToolWrites;
-use crate::delivery::mcp_tasks::restore::{ClaudeKeptCall, ClaudeKeptCallsSource};
+use crate::delivery::mcp_tasks::restore::ClaudeKeptCallsSource;
 use crate::delivery::run_readings::{ClaudeOpenTurn, ClaudeStreamSession, ClaudeTakenMessage};
 use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::delivery::turn_end::{
@@ -548,35 +547,6 @@ impl ClaudeSessionStream {
     /// The running command `task_id` of the session's own process, where its tasks hold it.
     pub(crate) fn held_command(&self, task_id: &str) -> Option<ClaudeHeldCommand> {
         self.lock().command_tasks.held_command(task_id)
-    }
-
-    /// The tasks of the tool-server calls the session's process holds that Claude Code's record
-    /// says still run, which outlive the process; none, with nothing read, when no call is held.
-    /// Fails as the read of what Claude Code keeps fails.
-    pub(crate) async fn surviving_held_tasks(&self) -> io::Result<Vec<String>> {
-        let held: HashMap<String, String> = self
-            .lock()
-            .tool_server_tasks
-            .stop_targets()
-            .map(|(task_id, call_id)| (task_id.to_owned(), call_id.to_owned()))
-            .collect();
-        if held.is_empty() {
-            return Ok(Vec::new());
-        }
-        let kept = self.kept_calls.read().await?;
-        // A restore, completion or replacement may have arrived during the read.
-        let live = self.lock();
-        Ok(live
-            .tool_server_tasks
-            .stop_targets()
-            .filter(|&(task_id, call_id)| {
-                held.get(task_id).is_some_and(|saved| saved == call_id)
-                    && !live.restored_calls.is_awaiting(task_id)
-                    && live.command_tasks.held_command(task_id).is_none()
-                    && kept.call(call_id, task_id) == ClaudeKeptCall::Recorded
-            })
-            .map(|(task_id, _)| task_id.to_owned())
-            .collect())
     }
 
     /// The ids of the session's own running command tasks that belong to `run_id`.

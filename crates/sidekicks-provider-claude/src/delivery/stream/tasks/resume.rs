@@ -65,9 +65,10 @@ impl ClaudeDeliveryStream {
                         .keep_settled(task_id, tool_use_id, opened);
                     continue;
                 }
-                let kept_call = kept.as_ref().map_or(ClaudeKeptCall::Recorded, |kept| {
+                let kept_call = kept.as_ref().map_or(ClaudeKeptCall::Unconfirmed, |kept| {
                     kept.for_opening(&tool_use_id, &task_id, &mut opened)
                 });
+                let confirmed = kept_call == ClaudeKeptCall::Recorded;
                 if let Some((outcome, text)) = kept_call.into_end(ClaudeHeldCallSettle::ProcessExit)
                 {
                     ends.push(ClaudeHeldCallEnd {
@@ -79,9 +80,12 @@ impl ClaudeDeliveryStream {
                         notification: None,
                     });
                 } else {
-                    readings
-                        .tool_server_tasks
-                        .hold_restored(task_id.clone(), tool_use_id, opened);
+                    readings.tool_server_tasks.hold_restored(
+                        task_id.clone(),
+                        tool_use_id,
+                        opened,
+                        confirmed,
+                    );
                     readings.restored_calls.await_restore(task_id);
                 }
             }

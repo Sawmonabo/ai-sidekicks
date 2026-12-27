@@ -6,9 +6,10 @@
 //! and the start that finishes a close a restart cut short, first stops its surviving tasks in a
 //! process resumed for that alone, which runs no turn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::future::join_all;
@@ -23,6 +24,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{ClaudeDriver, internal};
 use crate::delivery::commands::ClaudeTaskFrame;
+use crate::delivery::mcp_tasks::ClaudeCallEvidence;
 use crate::delivery::mcp_tasks::restore::{
     ClaudeHeldCallSettle, ClaudeKeptCall, ClaudeKeptCalls, ClaudeKeptCallsSource,
 };
@@ -34,7 +36,7 @@ use crate::session::process::ClaudeStreamFrame;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::restart::ended_process::ClaudeEndedConversation;
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
-use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
 use crate::session::transport::control::{ClaudeControlRequest, ClaudePermissionMode};
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::spawn::arguments::ClaudeConversationStart;
@@ -62,22 +64,32 @@ struct HeldTasksNotStopped {
 /// Sends Claude Code's `stop_task` for each of `task_ids` on `channel`, all at once, and waits for
 /// their answers; the caller bounds the wait, and dropping it withdraws the stops still waiting. A
 /// refused or failed stop is logged.
-pub(super) async fn stop_held_tasks(channel: &dyn ClaudeProcessChannel, task_ids: Vec<String>) {
+pub(super) async fn stop_held_tasks(
+    channel: &dyn ClaudeProcessChannel,
+    task_ids: Vec<(String, ClaudeControlGuard)>,
+) {
     join_all(
         task_ids
             .into_iter()
-            .map(|task_id| stop_held_task(channel, task_id)),
+            .map(|(task_id, guard)| stop_held_task(channel, task_id, guard)),
     )
     .await;
 }
 
 // Sends Claude Code's `stop_task` for `task_id` on `channel` and answers whether Claude Code took
 // it; a refused or failed stop is logged.
-async fn stop_held_task(channel: &dyn ClaudeProcessChannel, task_id: String) -> bool {
+async fn stop_held_task(
+    channel: &dyn ClaudeProcessChannel,
+    task_id: String,
+    guard: ClaudeControlGuard,
+) -> bool {
     let stop = ClaudeControlRequest::StopTask {
         task_id: task_id.clone(),
     };
-    match channel.send_control_request(stop).await {
+    match channel
+        .send_control_request_if(stop, Some(guard), None)
+        .await
+    {
         Ok(_) => true,
         Err(error) => {
             tracing::warn!(
@@ -154,13 +166,21 @@ impl ClaudeDriver {
         let (calls, mut refused) =
             ClaudeDeliveryStream::begin_cut_held_call_stops(stream.as_deref(), calls);
         let channel = &*live.channel;
-        let stops = join_all(calls.iter().map(|call| async move {
-            timeout(
-                HELD_TASK_STOP_BOUND,
-                stop_held_task(channel, call.task_id.as_str().to_owned()),
-            )
-            .await
-            .unwrap_or(false)
+        let stops = join_all(calls.iter().map(|call| {
+            let stream = stream.as_ref();
+            async move {
+                let Some(stream) = stream else {
+                    return false;
+                };
+                let task = call.task_id.as_str();
+                let guard = stream.stop_guard(task, call.tool_call_id.as_str(), true);
+                timeout(
+                    HELD_TASK_STOP_BOUND,
+                    stop_held_task(channel, task.to_owned(), guard),
+                )
+                .await
+                .unwrap_or(false)
+            }
         }))
         .await;
         let settled =
@@ -516,15 +536,35 @@ async fn stop_restored_tasks(
     tool_calls: &ClaudeToolServerCalls,
     context: &ClaudeToolServerCallContext,
     arrivals: &mut mpsc::Receiver<ClaudeShortProcessMessage>,
-    mut waiting: HashMap<&str, &str>,
+    waiting: HashMap<&str, &str>,
 ) {
+    let mut candidates: HashMap<_, _> = waiting
+        .into_iter()
+        .map(|(id, tool)| {
+            (
+                id,
+                RestoringCall {
+                    tool,
+                    evidence: ClaudeCallEvidence::default(),
+                    current: Arc::new(AtomicBool::new(false)),
+                    queued: false,
+                },
+            )
+        })
+        .collect();
     let mut stops = FuturesUnordered::new();
-    while !waiting.is_empty() || !stops.is_empty() {
+    while !stops.is_empty()
+        || candidates
+            .values()
+            .any(|call| !call.queued && (call.evidence.matches() || !arrivals.is_empty()))
+    {
         tokio::select! {
-            Some(()) = stops.next(), if !stops.is_empty() => {}
+            // Claude can queue a list followed by a more specific start. Read all
+            // available evidence before polling any stop, without waiting for a start.
+            biased;
             arrival = arrivals.recv() => match arrival.map(|(arrival, _)| arrival) {
                 Some(ClaudeShortProcessArrival::Frame(frame)) => {
-                    let restored = take_restored_tasks(&frame, &mut waiting);
+                    let restored = take_restored_tasks(&frame, &mut candidates);
                     if !restored.is_empty() {
                         stops.push(stop_held_tasks(&*context.channel, restored));
                     }
@@ -535,6 +575,7 @@ async fn stop_restored_tasks(
                 Some(ClaudeShortProcessArrival::Overflow(_) | ClaudeShortProcessArrival::Exit)
                 | None => return,
             },
+            Some(()) = stops.next(), if !stops.is_empty() => {}
         }
     }
 }
@@ -582,35 +623,83 @@ async fn answer_request_event(
     }
 }
 
-// Consume contradictory starts too. A later list that omits the tool id must
-// never authorize a stop that the earlier start identified as another call.
+struct RestoringCall<'a> {
+    tool: &'a str,
+    evidence: ClaudeCallEvidence,
+    current: Arc<AtomicBool>,
+    queued: bool,
+}
+
+impl RestoringCall<'_> {
+    // One stop per task. An already queued stop still checks the latest frame at the pipe.
+    fn observe(&mut self, run: Option<&str>, agrees: bool, named: bool, restored: bool) {
+        let accepted = self.evidence.observe(run, agrees, named);
+        if !self.evidence.matches() {
+            self.current.store(false, Ordering::Release);
+        } else if accepted && restored {
+            self.current.store(true, Ordering::Release);
+        }
+    }
+}
+
 fn take_restored_tasks(
     frame: &ClaudeStreamFrame,
-    waiting: &mut HashMap<&str, &str>,
-) -> Vec<String> {
+    candidates: &mut HashMap<&str, RestoringCall<'_>>,
+) -> Vec<(String, ClaudeControlGuard)> {
     let Some(task) = ClaudeTaskFrame::read(&frame.text) else {
         return Vec::new();
     };
-    let mut restored = Vec::new();
     match ClaudeWireFrameKind::read(&frame.observation.frame_kind) {
-        Some(ClaudeWireFrameKind::SystemTaskStarted) => {
-            if let Some(id) = task.task_id()
-                && let Some(saved) = waiting.remove(id)
-                && task.matches_mcp_call(saved)
-            {
-                restored.push(id.to_owned());
-            }
-        }
         Some(ClaudeWireFrameKind::SystemBackgroundTasksChanged) => {
             for (id, entry) in task.listed_entries() {
-                if let Some(saved) = waiting.remove(id)
-                    && entry.matches_mcp_call(saved)
-                {
-                    restored.push(id.to_owned());
+                if let Some(call) = candidates.get_mut(id) {
+                    call.observe(
+                        entry.run_id(),
+                        entry.matches_mcp_call(call.tool),
+                        entry.names_call(),
+                        true,
+                    );
                 }
             }
+            if let Some(ids) = task.listed_task_ids() {
+                let listed: HashSet<_> = ids.collect();
+                candidates.retain(|id, call| {
+                    if !listed.contains(*id) && call.queued {
+                        call.current.store(false, Ordering::Release);
+                        return false;
+                    }
+                    true
+                });
+            }
         }
-        _ => {}
+        Some(
+            kind @ (ClaudeWireFrameKind::SystemTaskStarted
+            | ClaudeWireFrameKind::SystemTaskProgress
+            | ClaudeWireFrameKind::SystemTaskUpdated
+            | ClaudeWireFrameKind::SystemTaskNotification),
+        ) => {
+            if let Some(id) = task.task_id()
+                && let Some(call) = candidates.get_mut(id)
+            {
+                let terminal = kind == ClaudeWireFrameKind::SystemTaskNotification;
+                call.observe(
+                    task.run_id(),
+                    !terminal && task.matches_mcp_call(call.tool),
+                    task.tool_use_id().is_some(),
+                    kind == ClaudeWireFrameKind::SystemTaskStarted,
+                );
+            }
+        }
+        _ => return Vec::new(),
+    }
+    let mut restored = Vec::new();
+    for (id, call) in candidates {
+        if !call.queued && call.current.load(Ordering::Acquire) {
+            let current = Arc::clone(&call.current);
+            let guard: ClaudeControlGuard = Arc::new(move || current.load(Ordering::Acquire));
+            restored.push(((*id).to_owned(), guard));
+            call.queued = true;
+        }
     }
     restored
 }

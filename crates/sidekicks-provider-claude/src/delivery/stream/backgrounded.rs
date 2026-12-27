@@ -114,7 +114,7 @@ impl ClaudeDeliveryStream {
 fn survives(kept: Option<ClaudeKeptCall>, stand_in: &str) -> bool {
     match kept {
         Some(ClaudeKeptCall::Ended { .. } | ClaudeKeptCall::Recorded) => true,
-        Some(ClaudeKeptCall::Unkept) | None => {
+        Some(ClaudeKeptCall::Unconfirmed | ClaudeKeptCall::Unkept) | None => {
             !stand_in.contains(ENDS_WITH_THE_PROCESS) && stand_in.contains(RUNS_ON_THE_SERVER)
         }
     }

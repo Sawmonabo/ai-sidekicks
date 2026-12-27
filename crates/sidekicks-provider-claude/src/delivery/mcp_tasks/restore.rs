@@ -20,7 +20,10 @@ use sidekicks_provider::lenient_object;
 use sidekicks_std::missing_entry::MissingEntry;
 use tokio::io::AsyncReadExt;
 
-use super::{CallOwner, ClaudeHeldCall, ClaudeHeldCallEnd, ClaudeToolServerTasks};
+use super::{
+    CallIdentity, CallOwner, ClaudeCallEvidence, ClaudeHeldCall, ClaudeHeldCallEnd,
+    ClaudeToolServerTasks,
+};
 use crate::delivery::messages::{ClaudeOpenToolCall, ClaudeToolCallOutcome};
 use crate::session::conversation_file::find_claude_conversation_file;
 use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
@@ -39,6 +42,8 @@ const RECORD_SUFFIX: &str = ".meta.json";
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeKeptCallFile {
+    #[serde(default)]
+    task_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     tool_use_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
@@ -106,6 +111,8 @@ pub(crate) enum ClaudeKeptCall {
     },
     /// Its record alone: the call survives, still running.
     Recorded,
+    /// Retain the opening for recovery. The file cannot authorize a stop.
+    Unconfirmed,
     /// Nothing.
     Unkept,
 }
@@ -132,7 +139,7 @@ impl ClaudeKeptCall {
     pub(crate) fn saved_ending(&self) -> Option<&str> {
         match self {
             Self::Ended { saved_ending, .. } => Some(saved_ending),
-            Self::Recorded | Self::Unkept => None,
+            Self::Recorded | Self::Unconfirmed | Self::Unkept => None,
         }
     }
 
@@ -152,7 +159,7 @@ impl ClaudeKeptCall {
         );
         match self {
             Self::Ended { outcome, text, .. } => Some((outcome, text)),
-            Self::Recorded => match settle {
+            Self::Recorded | Self::Unconfirmed => match settle {
                 ClaudeHeldCallSettle::ProcessExit
                 | ClaudeHeldCallSettle::Restart
                 | ClaudeHeldCallSettle::Stop => None,
@@ -197,8 +204,7 @@ pub(crate) struct ClaudeKeptCalls {
 
 impl ClaudeKeptCalls {
     /// What is kept of the call `tool_use_id` of the task `task_id`: its saved ending first, then
-    /// its record; a task with a kept file that could not be read reads as recorded, so its call
-    /// stays open until a later read.
+    /// its record. An unreadable file preserves recovery without confirming ownership.
     pub(crate) fn call(&self, tool_use_id: &str, task_id: &str) -> ClaudeKeptCall {
         self.lookup(tool_use_id, task_id).0
     }
@@ -230,10 +236,13 @@ impl ClaudeKeptCalls {
         if let Some(identity) = self.recorded.get(task_id)
             && identity.tool_use_id == tool_use_id
         {
+            if self.endings.contains_key(task_id) {
+                return (ClaudeKeptCall::Unconfirmed, None);
+            }
             return (ClaudeKeptCall::Recorded, Some(identity));
         }
         if self.unreadable_task_ids.contains(task_id) {
-            return (ClaudeKeptCall::Recorded, None);
+            return (ClaudeKeptCall::Unconfirmed, None);
         }
         (ClaudeKeptCall::Unkept, None)
     }
@@ -282,6 +291,7 @@ impl ClaudeToolServerTasks {
         task_id: String,
         tool_use_id: String,
         opened: ClaudeOpenToolCall,
+        confirmed: bool,
     ) {
         self.held.insert(
             task_id,
@@ -289,10 +299,15 @@ impl ClaudeToolServerTasks {
                 tool_use_id,
                 opened,
                 owner: CallOwner::Restored,
-                task_run: Default::default(),
-                notified: false,
+                evidence: ClaudeCallEvidence {
+                    identity: if confirmed {
+                        CallIdentity::Matched
+                    } else {
+                        CallIdentity::AwaitingTool
+                    },
+                    ..Default::default()
+                },
                 backgrounded: true,
-                stop_conflict: false,
             },
         );
     }
@@ -312,10 +327,11 @@ impl ClaudeToolServerTasks {
                 tool_use_id,
                 opened,
                 owner: CallOwner::Restored,
-                task_run: Default::default(),
-                notified: false,
+                evidence: ClaudeCallEvidence {
+                    identity: CallIdentity::AwaitingTool,
+                    ..Default::default()
+                },
                 backgrounded: true,
-                stop_conflict: false,
             },
         );
     }
@@ -383,6 +399,9 @@ pub(crate) async fn read_claude_kept_calls(
             continue;
         };
         let Some((tool_use_id, mut file)) = file.and_then(|mut file| {
+            if file.task_id.as_deref().is_some_and(|id| id != task_id) {
+                return None;
+            }
             let tool_use_id = file.tool_use_id.take().filter(|id| !id.is_empty())?;
             Some((tool_use_id, file))
         }) else {

@@ -97,11 +97,11 @@ impl ClaudeDeliveryStream {
                 ClaudeWireFrameKind::SystemTaskStarted => {
                     held.check_stop_target(&task);
                     let helpers = &mut readings.helper_tool_calls;
-                    if task
-                        .task_type()
-                        .is_none_or(|kind| kind == CLAUDE_TOOL_SERVER_TASK_TYPE)
+                    if !helpers.observe_task_run(&task)
+                        && task
+                            .task_type()
+                            .is_none_or(|kind| kind == CLAUDE_TOOL_SERVER_TASK_TYPE)
                         && let Some(task_id) = task.task_id()
-                        && !helpers.observe_task_run(&task)
                     {
                         // A restored or retried task keeps its original opener. A new task
                         // without a parent can claim only one matching call across threads.

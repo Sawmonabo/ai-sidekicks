@@ -2,13 +2,19 @@
 //! apart while its task's stop waits, and closed stopped once Claude Code takes the stop, or held
 //! again for its own ending when it does not.
 
+use std::collections::HashMap;
+use std::io;
+use std::sync::Arc;
+
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_provider::port::held_tool_calls::HeldToolCall;
 
 use super::rebuilt_opening;
+use crate::delivery::mcp_tasks::restore::ClaudeKeptCall;
 use crate::delivery::mcp_tasks::{ClaudeHeldCallEnd, ClaudeStopOutcome};
 use crate::delivery::messages::ClaudeToolCallOutcome;
 use crate::delivery::stream::{ClaudeDeliveryStream, ClaudeSessionStream};
+use crate::session::transport::channel::ClaudeControlGuard;
 
 /// The calls an undo's stops settled: the end of each to close, and the task of each whose stop
 /// Claude Code did not take and that still runs.
@@ -85,5 +91,61 @@ impl ClaudeDeliveryStream {
             }
         }
         settled
+    }
+}
+
+impl ClaudeSessionStream {
+    /// The tasks of the tool-server calls the session's process holds that Claude Code's record
+    /// says still run, which outlive the process; none, with nothing read, when no call is held.
+    /// Fails as the read of what Claude Code keeps fails.
+    pub(crate) async fn surviving_held_tasks(
+        self: &Arc<Self>,
+    ) -> io::Result<Vec<(String, ClaudeControlGuard)>> {
+        let held: HashMap<String, String> = self
+            .lock()
+            .tool_server_tasks
+            .stop_targets()
+            .map(|(task_id, call_id)| (task_id.to_owned(), call_id.to_owned()))
+            .collect();
+        if held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let kept = self.kept_calls().read().await?;
+        // A restore, completion or replacement may have arrived during the read.
+        let live = self.lock();
+        Ok(live
+            .tool_server_tasks
+            .stop_targets()
+            .filter(|&(task_id, call_id)| {
+                held.get(task_id).is_some_and(|saved| saved == call_id)
+                    && !live.restored_calls.is_awaiting(task_id)
+                    && live.command_tasks.held_command(task_id).is_none()
+                    && kept.call(call_id, task_id) == ClaudeKeptCall::Recorded
+            })
+            .map(|(task_id, call_id)| {
+                (task_id.to_owned(), self.stop_guard(task_id, call_id, false))
+            })
+            .collect())
+    }
+
+    /// The stream may have observed a replacement while the stop waited for the pipe.
+    pub(crate) fn stop_guard(
+        self: &Arc<Self>,
+        task_id: &str,
+        tool_id: &str,
+        reserved: bool,
+    ) -> ClaudeControlGuard {
+        let stream = Arc::downgrade(self);
+        let task = task_id.to_owned();
+        let tool = tool_id.to_owned();
+        Arc::new(move || {
+            let Some(stream) = stream.upgrade() else {
+                return false;
+            };
+            let live = stream.lock();
+            !live.restored_calls.is_awaiting(&task)
+                && live.command_tasks.held_command(&task).is_none()
+                && live.tool_server_tasks.owns_stop(&task, &tool, reserved)
+        })
     }
 }
