@@ -7,8 +7,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use base64::write::EncoderStringWriter;
-use futures::stream;
+use futures::{TryFutureExt as _, stream};
 use serde_json::{Map, Value, json};
+use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::mcp::server::McpToolName;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -25,9 +26,9 @@ use crate::engine::ports::artifacts::StepArtifact;
 use crate::engine::ports::tool_call::{
     StepToolCall, StepToolCallEnd, StepToolPreparation, StepToolTarget, ToolCommandId,
 };
-use crate::kinds::StepFailure;
 use crate::kinds::items::{attach, data_item, item_kind, publish};
 use crate::kinds::step_context::process_failure;
+use crate::kinds::{StepFailure, uncoded_step_error};
 
 /// An agent may use this binding through the tool output instead of running a main step.
 pub(crate) const KIND: &str = "developer.mcpTool";
@@ -118,9 +119,17 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
         .caller
         .map_or(context.is_continuing, |caller| caller.recovering)
         && let Some(end) = timed(
-            context.tool_calls.reattach(&call, target),
+            context.tool_calls.reattach(&call, target).map_err(|error| {
+                // Failed recovery cannot establish that the previous call was
+                // never sent. A new execution index would bypass its receipt.
+                match process_failure(error) {
+                    StepFailure::Failed(error) => StepFailure::OutcomeUnknown(error),
+                    other => other,
+                }
+            }),
             &mut timeout,
             &cancel,
+            keep_end,
         )
         .await?
     {
@@ -129,9 +138,18 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
     loop {
         let prepared = context
             .capture_process(timed(
-                context.tool_calls.prepare(&mut call, target),
+                context
+                    .tool_calls
+                    .prepare(&mut call, target)
+                    .map_err(process_failure),
                 &mut timeout,
                 &cancel,
+                |prepared| {
+                    matches!(
+                        prepared,
+                        StepToolPreparation::Ended(StepToolCallEnd::Stopping)
+                    )
+                },
             ))
             .await?;
         match prepared {
@@ -139,7 +157,12 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
             StepToolPreparation::Ready { action, dispatch } => {
                 context.approve(action).await?;
                 if let Some(end) = context
-                    .capture_process(timed(dispatch, &mut timeout, &cancel))
+                    .capture_process(timed(
+                        dispatch.map_err(process_failure),
+                        &mut timeout,
+                        &cancel,
+                        keep_end,
+                    ))
                     .await?
                 {
                     return output(context, end).await;
@@ -149,11 +172,21 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
     }
 }
 
+// A timeout cannot turn an unconfirmed cancellation into a retryable step.
+// Shutdown likewise leaves the receipt in flight for recovery.
+fn keep_end(end: &Option<StepToolCallEnd>) -> bool {
+    matches!(
+        end,
+        Some(StepToolCallEnd::Unknown | StepToolCallEnd::Stopping)
+    )
+}
+
 // Opening and dispatch share one deadline across reapprovals. Waiting for the person is free.
 async fn timed<T>(
-    call: impl Future<Output = Result<T, PortError>>,
+    call: impl Future<Output = Result<T, StepFailure>>,
     timeout: &mut Option<(u64, Duration)>,
     cancel: &CancellationToken,
+    keep: impl FnOnce(&T) -> bool,
 ) -> Result<T, StepFailure> {
     if let Some((limit, budget)) = timeout {
         let started = tokio::time::Instant::now();
@@ -162,14 +195,18 @@ async fn timed<T>(
             && let Ok(answer) = tokio::time::timeout(*budget, &mut call).await
         {
             *budget = budget.saturating_sub(started.elapsed());
-            return answer.map_err(process_failure);
+            return answer;
         }
         // Let the client's own cancellation race settle its receipt before the next item.
         cancel.cancel();
-        call.await.map_err(process_failure)?;
-        return Err(step_timed_out(*limit));
+        let settled = call.await?;
+        return if keep(&settled) {
+            Ok(settled)
+        } else {
+            Err(step_timed_out(*limit))
+        };
     }
-    call.await.map_err(process_failure)
+    call.await
 }
 
 async fn output(context: &StepContext, end: StepToolCallEnd) -> Items {
@@ -183,7 +220,11 @@ async fn output(context: &StepContext, end: StepToolCallEnd) -> Items {
                     .unwrap_or("The tool call failed."),
             ));
         }
-        StepToolCallEnd::Unknown => return Err(failed("The tool call’s outcome is unknown.")),
+        StepToolCallEnd::Unknown => {
+            return Err(StepFailure::OutcomeUnknown(Box::new(uncoded_step_error(
+                ToolCallEndCause::OUTCOME_UNKNOWN_WARNING.to_owned(),
+            ))));
+        }
         StepToolCallEnd::Canceled | StepToolCallEnd::Stopping => {
             if matches!(end, StepToolCallEnd::Stopping) {
                 context.is_stopping.store(true, Ordering::Relaxed);

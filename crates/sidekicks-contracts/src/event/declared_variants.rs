@@ -397,6 +397,9 @@ pub enum ToolCallEndCause {
 }
 
 impl ToolCallEndCause {
+    /// What an interrupted caller must know before it considers repeating the tool.
+    pub const OUTCOME_UNKNOWN_WARNING: &'static str = "Outcome unknown. Check before retrying.";
+
     /// The label used by transcript rows and whole-session Find.
     pub const fn label(self) -> &'static str {
         match self {

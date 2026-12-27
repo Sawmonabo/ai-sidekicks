@@ -335,6 +335,7 @@ fn settlement_json(settlement: &StepSettlement) -> Value {
                 StepFailure::Process { error, exit } => {
                     json!({"error": error, "processExit": exit})
                 }
+                StepFailure::OutcomeUnknown(error) => json!({ "outcomeUnknown": error }),
                 StepFailure::EndsRun(error) => {
                     let error = serde_json::to_value(error).expect("a step failure writes");
                     json!({ "endsRun": error })

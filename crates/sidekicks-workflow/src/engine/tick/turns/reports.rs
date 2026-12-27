@@ -194,10 +194,20 @@ impl EngineTick {
         let step = report.step.clone();
         let at = report.at.clone();
         let ended_wait = ended_person_wait(live, &report);
+        // Losing the log must not make an uncertain external effect retryable.
+        let uncertain = if let StepReportKind::Settled(StepSettlement::Failed {
+            failure: StepFailure::OutcomeUnknown(error),
+            ..
+        }) = &report.kind
+        {
+            Some(error.clone())
+        } else {
+            None
+        };
         let answer = match commit.report(report, self.reported(live, &step)).await {
             Ok(answer) => answer,
             Err(failure) => {
-                let failed = self
+                let mut failed = self
                     .fail_in_place(
                         live,
                         commit,
@@ -207,6 +217,12 @@ impl EngineTick {
                         StepFailure::Failed,
                     )
                     .await;
+                if let Some(error) = uncertain
+                    && let StepReportKind::Settled(StepSettlement::Failed { failure, .. }) =
+                        &mut failed.kind
+                {
+                    *failure = StepFailure::OutcomeUnknown(error);
+                }
                 match commit.report(failed, self.reported(live, &step)).await {
                     Ok(answer) => answer,
                     Err(failure) => {

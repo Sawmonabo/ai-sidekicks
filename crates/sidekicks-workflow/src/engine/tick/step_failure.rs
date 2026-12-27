@@ -75,10 +75,8 @@ pub(crate) enum StepFailureRoute {
     },
 }
 
-/// What follows `step`'s `failure` on `node`, a node of the kind `spec`, over `inputs`, one list
-/// per input handle of `spec`: the run's end for a failure that ends it; else a retry while tries
-/// are left, never for a decline; else what [`passed_on_outputs`] answers, or a park where
-/// `onError` goes on past nothing.
+/// A decline or an unconfirmed effect parks the step for a person. Ordinary
+/// failures follow the node's retry settings, then its `onError` policy.
 pub(crate) fn route_step_failure(
     node: &WorkflowNode,
     spec: &WorkflowNodeKindSpec,
@@ -88,7 +86,9 @@ pub(crate) fn route_step_failure(
 ) -> StepFailureRoute {
     match failure {
         StepFailure::EndsRun(_) => return StepFailureRoute::End,
-        StepFailure::Declined { .. } => return StepFailureRoute::Park,
+        StepFailure::Declined { .. } | StepFailure::OutcomeUnknown(_) => {
+            return StepFailureRoute::Park;
+        }
         StepFailure::Failed(_) | StepFailure::Process { .. } => {}
     }
     let retry = step_retry(node);
@@ -172,6 +172,7 @@ pub(crate) fn step_failure_error(
 ) -> WorkflowStepError {
     let mut error = match failure {
         StepFailure::Failed(error)
+        | StepFailure::OutcomeUnknown(error)
         | StepFailure::Process { error, .. }
         | StepFailure::EndsRun(error) => (**error).clone(),
         StepFailure::Declined { words, .. } => uncoded_step_error(match words {

@@ -216,14 +216,7 @@ impl AgentCallReceipt {
                     BackgroundResult::Completed(body)
                 }
             }
-            Err(error)
-                if matches!(
-                    *lock(&self.0.outcome),
-                    ReceiptOutcome::Pending(CommandOutcome::Unknown)
-                        | ReceiptOutcome::Settled(CommandOutcome::Unknown)
-                        | ReceiptOutcome::Stopping
-                ) =>
-            {
+            Err(error) if self.outcome_unknown() => {
                 BackgroundResult::Unknown(error.message.into_owned())
             }
             Err(error) if error.code.0 == -32800 => {
@@ -279,6 +272,15 @@ impl AgentCallReceipt {
         Ok(())
     }
 
+    fn outcome_unknown(&self) -> bool {
+        matches!(
+            *lock(&self.0.outcome),
+            ReceiptOutcome::Pending(CommandOutcome::Unknown)
+                | ReceiptOutcome::Settled(CommandOutcome::Unknown)
+                | ReceiptOutcome::Stopping
+        )
+    }
+
     fn answer(
         &self,
         dispatched: Result<McpDispatchedCall, McpToolDispatchError>,
@@ -326,7 +328,7 @@ impl AgentCallReceipt {
                 | McpToolCallEnd::ConnectionClosed
                 | McpToolCallEnd::InputLost,
             ) => Err(ErrorData::internal_error(
-                "The tool's outcome is unknown. The call was not repeated.",
+                "The server did not confirm the result.",
                 None,
             )),
             Err(
@@ -523,7 +525,8 @@ impl AgentDispatch {
                 tool_call_id,
             },
             claimed: claimed.clone(),
-            outcome: Mutex::new(ReceiptOutcome::Pending(CommandOutcome::Unknown)),
+            // Rejection while looking up the caller precedes any dispatch.
+            outcome: Mutex::new(ReceiptOutcome::Pending(CommandOutcome::Failed)),
             background: AtomicBool::new(false),
         }));
         let call = McpToolCall {
@@ -537,8 +540,21 @@ impl AgentDispatch {
             run_id: self.status.run_id,
         };
         calls
-            .hold(self.execution(receipt, stop, Execution::Call(call)))
+            .hold(self.execution(receipt.clone(), stop, Execution::Call(call)))
             .await
+            .map_err(|mut error| {
+                // A foreground error has no background notification to warn the
+                // caller. Preserve the server's original code, data and detail.
+                if receipt.outcome_unknown() {
+                    error.message = format!(
+                        "{} {}",
+                        ToolCallEndCause::OUTCOME_UNKNOWN_WARNING,
+                        error.message
+                    )
+                    .into();
+                }
+                error
+            })
     }
 
     /// Restores the original notification key and follows only the stored handle.
@@ -585,6 +601,7 @@ impl AgentDispatch {
         };
         let work = Box::pin(async move {
             let _guard = guard;
+            *lock(&result.0.outcome) = ReceiptOutcome::Pending(CommandOutcome::Unknown);
             let (send, receive) = oneshot::channel();
             // A provider disconnect drops the wait, but the server's cancel still has to run.
             let tracker = self.client.closings.clone();

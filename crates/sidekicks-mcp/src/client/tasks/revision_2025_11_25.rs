@@ -26,7 +26,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt as _;
-use rmcp::model::ErrorCode;
 use serde_json::{Map, Value, json};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
@@ -413,7 +412,7 @@ async fn read_terminal_end(
                 &connection.requests,
                 mcp_task_id,
                 RequestWait::Ordinary,
-                true,
+                status == "failed",
             )
             .await,
         ),
@@ -460,14 +459,13 @@ fn take_held_end(
     None
 }
 
-/// The task's result through `tasks/result`, waiting within `wait`'s bound, `has_ended` saying
-/// whether a poll had read the task's terminal status: the tool's result, or the JSON-RPC error
-/// the task failed with. Before the end, a `-32601` reads as the task's end being unknown.
+/// A known task failure supplies the tool's own error. Otherwise a rejected id or
+/// unavailable result method can mean the task expired, even after `completed`.
 async fn read_result(
     requests: &ServerRequests,
     mcp_task_id: &str,
     wait: RequestWait,
-    has_ended: bool,
+    failed: bool,
 ) -> Result<McpToolCallEnd, McpRequestError> {
     match requests
         .send_raw("tasks/result", Some(json!({ "taskId": mcp_task_id })), wait)
@@ -486,13 +484,18 @@ async fn read_result(
             })
         }
         Ok(result) => Ok(McpToolCallEnd::task_result(result)),
-        Err(McpRequestError::Refused { code, error })
-            if !has_ended && code == i64::from(ErrorCode::METHOD_NOT_FOUND.0) =>
-        {
-            Ok(McpToolCallEnd::TaskUnknown { error })
+        Err(refusal) => {
+            if !failed
+                && let PollFailure::TaskIdRejected { error } | PollFailure::Permanent { error } =
+                    refusal.poll_failure()
+            {
+                return Ok(McpToolCallEnd::TaskUnknown { error });
+            }
+            match refusal {
+                McpRequestError::Refused { error, .. } => Ok(McpToolCallEnd::Failed { error }),
+                error => Err(error),
+            }
         }
-        Err(McpRequestError::Refused { error, .. }) => Ok(McpToolCallEnd::Failed { error }),
-        Err(error) => Err(error),
     }
 }
 

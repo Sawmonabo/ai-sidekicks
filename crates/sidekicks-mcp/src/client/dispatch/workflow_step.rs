@@ -1,12 +1,14 @@
 //! The workflow step's tool call: a step calls a tool server's tool over its session's standing
 //! connection through the daemon's one dispatch, and its end is written inline.
 
+use std::error::Error;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::command_sandbox::stdio::{StdioHelper, StdioSandbox};
@@ -42,7 +44,7 @@ use crate::client::dispatch::{
 use crate::client::stdio::McpServerSandbox;
 use crate::client::tasks::{McpTaskContact, McpTaskDispatchIdentity, McpToolCall, McpToolCallEnd};
 use crate::client::{ConnectionOwner, McpClient, StandingKey};
-use crate::command_receipts::read_step_receipt;
+use crate::command_receipts::{CommandOutcome, CommandReceiptError, read_step_receipt};
 use crate::inventory_service::McpInventoryService;
 use crate::inventory_service::tool::{WorkflowGrant, WorkflowToolApproval};
 use crate::sign_in::service::SignInService;
@@ -133,23 +135,41 @@ async fn finish(
 ) -> Result<StepToolCallEnd, PortError> {
     let mut dispatched = match answer {
         Ok(dispatched) => dispatched,
-        Err(McpToolDispatchError::Canceled) => return Ok(StepToolCallEnd::Canceled),
+        Err(
+            McpToolDispatchError::Canceled
+            | McpToolDispatchError::Receipt(CommandReceiptError::Canceled),
+        ) => return Ok(StepToolCallEnd::Canceled),
         Err(McpToolDispatchError::ClientStopping) => return Ok(StepToolCallEnd::Stopping),
         Err(error) => return Err(error.into()),
     };
+    // The transport can return Canceled for an unconfirmed stop, or an error
+    // after sending. Use the receipt's certainty for both recovery and this wait.
+    let unknown =
+        (dispatched.outcome == CommandOutcome::Unknown).then_some(StepToolCallEnd::Unknown);
     if !matches!(command, ToolCommandId::Independent(_))
         && let Some(redaction) = redaction
-        && let Ok(end) = &dispatched.end
+        && let Some(end) = unknown
+            .clone()
+            .or_else(|| dispatched.end.as_ref().ok().cloned().map(Into::into))
     {
-        dispatched.step_answer = command.answer(end.clone().into(), redaction);
+        dispatched.step_answer = command.answer(end, redaction);
     }
     let (end, written) = dispatched.complete().await;
     match written {
         Ok(()) | Err(McpCallCompletionError::Settled) => {}
         Err(McpCallCompletionError::ClientStopping) => return Ok(StepToolCallEnd::Stopping),
+        Err(error) if unknown.is_some() => {
+            tracing::error!(
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "could not record the tool call's unknown outcome"
+            );
+        }
         Err(error) => return Err(error.into()),
     }
-    Ok(end?.into())
+    match unknown {
+        Some(end) => Ok(end),
+        None => Ok(end?.into()),
+    }
 }
 
 /// The services for resolving and launching a workflow's selected binding.
@@ -488,6 +508,9 @@ impl StepToolCaller for WorkflowTools {
                     .before_dispatch(&feed, call, target.caller, open)
                     .await?
                 {
+                    // We already have the prior receipt. Canceling this read
+                    // cannot prove that the original call was canceled.
+                    Break(StepToolCallEnd::Canceled) => return Ok(Some(StepToolCallEnd::Unknown)),
                     Break(end) => return Ok(Some(end)),
                     // Never send the saved task id to a different address.
                     Continue(_) if feed.live(&task.endpoint).is_ok() => standing = feed,

@@ -635,8 +635,8 @@ fn step_reported(line: &mut Map<String, Value>, transition: &StepTransition<'_>)
     }
 }
 
-/// A failure as the record carries it: its code, `uncoded` for a failure with none, or
-/// `declined` for a person's decline, whose words stay out.
+/// Record a decline or an unknown outcome by kind. For ordinary failures keep
+/// only the error code, or `uncoded` when there is none.
 fn failure_code(failure: &StepFailure) -> Value {
     match failure {
         StepFailure::Failed(error)
@@ -646,6 +646,7 @@ fn failure_code(failure: &StepFailure) -> Value {
             WorkflowStepError::Coded(coded) => json!(coded.code),
             WorkflowStepError::AgentResolution(resolution) => json!(resolution.code),
         },
+        StepFailure::OutcomeUnknown(_) => json!("outcomeUnknown"),
         StepFailure::Declined { .. } => json!("declined"),
     }
 }

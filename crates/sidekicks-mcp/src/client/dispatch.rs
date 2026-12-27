@@ -119,7 +119,7 @@ enum CallRace {
     Settled(Result<McpToolCallEnd, McpToolCallError>, CommandOutcome),
     /// The client is stopping.
     ClientStopping,
-    /// The caller canceled a call the server had not accepted as a task.
+    /// The sent call ended without confirmation from the server.
     Canceled,
 }
 
@@ -127,6 +127,8 @@ enum CallRace {
 enum CallerCancel {
     /// No task was held, so the call is dropped.
     Unaccepted,
+    /// A V1 server acknowledged that its task was canceled.
+    Confirmed,
     /// The held task was asked to cancel beside its follow.
     Sent {
         /// Whether the server refused the cancel.
@@ -305,13 +307,14 @@ impl McpToolDispatch {
                 }
                 Some(CallRace::Settled(
                     Ok(McpToolCallEnd::Canceled),
-                    CommandOutcome::Unknown,
+                    CommandOutcome::Failed,
                 ))
             } else if cancellation.is_cancelled() || withdrawn {
                 if call.claimed.is_some() {
                     return Err(McpToolDispatchError::Canceled);
                 }
-                Some(CallRace::Canceled)
+                // The actual request has not left the dispatch.
+                Some(CallRace::Ended(Ok(McpToolCallEnd::Canceled)))
             } else if !tool.is_current(standing)
                 || !registration.is_ok_and(|expected| {
                     tool.connection
@@ -478,13 +481,13 @@ async fn race_call(
                 contact,
             ))
             .await;
-            if let Some(is_refused) = answer {
+            if let Some(answer) = answer {
                 if let Some((receipts, id)) = sink.stop_receipt
                     && let Err(error) = receipts.settle_stop(id).await
                 {
                     tracing::warn!(%error, "the answer to a task's stop could not be recorded");
                 }
-                return CallerCancel::Sent { is_refused };
+                return answer;
             }
             if sink.stop_receipt.is_none() || !followed.task_endpoint().is_address() {
                 return CallerCancel::Sent { is_refused: false };
@@ -549,6 +552,10 @@ async fn race_call(
             }
             cancel = &mut caller_cancel, if !is_cancel_sent => match cancel {
                 CallerCancel::Unaccepted => return CallRace::Canceled,
+                CallerCancel::Confirmed if sink.stop_after_cancel => {
+                    return CallRace::Ended(Ok(McpToolCallEnd::Canceled));
+                }
+                CallerCancel::Confirmed => is_cancel_sent = true,
                 CallerCancel::Sent { .. } if sink.stop_after_cancel => return CallRace::Canceled,
                 CallerCancel::Sent { is_refused } => {
                     is_cancel_sent = true;
@@ -605,24 +612,27 @@ fn closed_error(standing: &McpStandingConnection) -> McpToolDispatchError {
     }
 }
 
-/// Requests cancellation while following the task. Returns whether the server refused, or
+/// Requests cancellation while following the task. Returns the server’s response, or
 /// `None` when no answer arrived and the stop must survive a reconnect.
 async fn cancel_followed_task(
     connection: &McpServerConnection,
     generation: McpTaskGeneration,
     mcp_task_id: &str,
     contact: &watch::Sender<McpTaskContact>,
-) -> Option<bool> {
+) -> Option<CallerCancel> {
     let owner =
         connection
             .scope
             .task_watches
             .stop_contact(&connection.scope, mcp_task_id, contact)?;
     match connection.cancel_task(generation, mcp_task_id).await {
-        Ok(McpTaskCancelOutcome::Taken) => Some(false),
+        Ok(McpTaskCancelOutcome::Taken) => Some(match generation {
+            McpTaskGeneration::V1 => CallerCancel::Confirmed,
+            McpTaskGeneration::V2 => CallerCancel::Sent { is_refused: false },
+        }),
         Ok(McpTaskCancelOutcome::Refused) => {
             owner.write_standing(McpTaskContact::CancelRefused { is_from_stop: true });
-            Some(true)
+            Some(CallerCancel::Sent { is_refused: true })
         }
         Err(error) => {
             if is_ended_task(&error) {
@@ -643,7 +653,9 @@ async fn cancel_followed_task(
                 | PollFailure::SignInRefused => None,
                 PollFailure::ErrorAnswer
                 | PollFailure::Permanent { .. }
-                | PollFailure::TaskIdRejected { .. } => Some(false),
+                | PollFailure::TaskIdRejected { .. } => {
+                    Some(CallerCancel::Sent { is_refused: false })
+                }
             }
         }
     }

@@ -179,6 +179,9 @@ pub(crate) enum StepFailure {
     /// The step failed; its node's `onError` decides what follows. Boxed, so a result that may
     /// carry it stays small.
     Failed(Box<WorkflowStepError>),
+    /// An external call may have taken effect. Park for the person's decision,
+    /// even when the node is configured to try ordinary failures again.
+    OutcomeUnknown(Box<WorkflowStepError>),
     /// A failed command's error and the process outcome recorded alongside it.
     Process {
         /// What the step reports.
@@ -203,7 +206,10 @@ impl StepFailure {
     /// The failure's error, `None` for a decline, which carries words instead.
     pub(crate) fn error_mut(&mut self) -> Option<&mut WorkflowStepError> {
         match self {
-            Self::Failed(error) | Self::EndsRun(error) | Self::Process { error, .. } => Some(error),
+            Self::Failed(error)
+            | Self::OutcomeUnknown(error)
+            | Self::EndsRun(error)
+            | Self::Process { error, .. } => Some(error),
             Self::Declined { .. } => None,
         }
     }

@@ -81,7 +81,7 @@ impl CanonicalToolResultOutcome {
             Self::Failed => "failed",
             Self::NoResult(cause) => match cause {
                 ToolCallEndCause::Stopped | ToolCallEndCause::ProcessExit => cause.label(),
-                ToolCallEndCause::OutcomeUnknown => "Outcome unknown. Check before retrying.",
+                ToolCallEndCause::OutcomeUnknown => ToolCallEndCause::OUTCOME_UNKNOWN_WARNING,
                 ToolCallEndCause::DaemonRestart => {
                     "Service restarted: outcome unknown; check before redoing"
                 }

@@ -592,7 +592,9 @@ impl RunTurnCommit {
         let (decline_reason, declined_at, process_exit) = match &failure {
             StepFailure::Declined { words, at } => (words.clone(), Some(at.clone()), None),
             StepFailure::Process { exit, .. } => (None, None, Some((**exit).clone())),
-            StepFailure::Failed(_) | StepFailure::EndsRun(_) => (None, None, None),
+            StepFailure::Failed(_) | StepFailure::OutcomeUnknown(_) | StepFailure::EndsRun(_) => {
+                (None, None, None)
+            }
         };
         self.statements.push(fail_step(
             &step,
