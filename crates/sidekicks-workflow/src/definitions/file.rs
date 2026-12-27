@@ -1,13 +1,15 @@
 //! The portable document is the stored body, schema marker, optional canvas and package locks.
 //! Pinned test data, tags, credentials and execution settings stay on this machine.
 
-use std::fs::File;
-use std::io::BufReader;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
+use serde::Deserialize as _;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::canonical_json::{CanonicalBytes, canonicalize_json};
+use sidekicks_contracts::jsonrpc::byte_length::fits_budget;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::issue::{Issue, IssuePathSegment, received_issues};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -23,7 +25,7 @@ use sidekicks_contracts::workflow::definition::methods::{
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::file::atomic_write::write_and_flush;
-use sidekicks_std::file::bounded_read::read_within_ceiling;
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::{
     closed_word, json_object_column, optional_text_column, parse_stored_json_object,
@@ -38,6 +40,10 @@ use crate::packages::locks::CodeLocks;
 use crate::runs::record::column;
 
 const CODE_LOCKS: &str = "codeLocks";
+// Each independently written object gets a full message. Include the two extra member
+// names and separators so a canonical export at all three limits still fits.
+const PORTABLE_BYTES: usize =
+    3 * MAX_MESSAGE_BYTES + r#","layout":"#.len() + r#","codeLocks":"#.len();
 
 struct VersionFile {
     bytes: CanonicalBytes,
@@ -142,14 +148,33 @@ pub(crate) async fn import_definition(
     request: WorkflowDefinitionImportRequest,
     author: &WorkflowSaveAuthor,
     provider: Option<&ProviderId>,
+    cancel: &CancellationToken,
 ) -> Result<WorkflowDefinitionCreateResponse, HandlerError> {
     let path = PathBuf::from(request.file_path.as_str());
-    let (document, locks) = read_within_ceiling(&path, |path| {
-        let input = BufReader::new(File::open(path)?);
-        Ok(read_file(input))
-    })
-    .await
-    .map_err(|error| HandlerError::Internal(Box::new(error)))??;
+    let stop = cancel.child_token();
+    let _stop_reader = stop.clone().drop_guard();
+    let read = read_within_ceiling(&path, move |path| {
+        let snapshot = FileSnapshot::read(path, PORTABLE_BYTES, |_| Ok(()))?;
+        Ok(read_file(snapshot.bytes, &stop))
+    });
+    let (document, locks) = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Err(HandlerError::Canceled),
+        result = read => result.map_err(|error| {
+            match error.kind() {
+                io::ErrorKind::FileTooLarge => {
+                    invalid_document(&[], "This workflow file is too large.")
+                }
+                io::ErrorKind::IsADirectory | io::ErrorKind::InvalidData => {
+                    invalid_document(&[], "Choose a regular workflow file.")
+                }
+                _ => HandlerError::Internal(Box::new(error)),
+            }
+        })??,
+    };
+    if cancel.is_cancelled() {
+        return Err(HandlerError::Canceled);
+    }
     let create = WorkflowDefinitionCreateRequest {
         expected_draft: None,
         origin: WorkflowCreateOrigin::FileImport {},
@@ -166,12 +191,21 @@ pub(crate) async fn import_definition(
         .await?)
 }
 
-fn read_file(input: BufReader<File>) -> Result<(WorkflowDocument, CodeLocks), HandlerError> {
-    let mut file: Map<String, Value> = serde_json::from_reader(input).map_err(|_invalid_json| {
+fn read_file(
+    mut bytes: Vec<u8>,
+    stop: &CancellationToken,
+) -> Result<(WorkflowDocument, CodeLocks), HandlerError> {
+    if stop.is_cancelled() {
+        return Err(HandlerError::Canceled);
+    }
+    let mut file: Map<String, Value> = serde_json::from_slice(&bytes).map_err(|_invalid_json| {
         invalid_document(&[], "The workflow file must be a JSON object.")
     })?;
+    if stop.is_cancelled() {
+        return Err(HandlerError::Canceled);
+    }
     if let Some(version) = file.get("schemaVersion")
-        && serde_json::from_value::<WorkflowDocumentSchemaVersion>(version.clone()).is_err()
+        && WorkflowDocumentSchemaVersion::deserialize(version).is_err()
     {
         return Err(DomainError::new(
             "This workflow file uses an unknown schema version.",
@@ -184,34 +218,71 @@ fn read_file(input: BufReader<File>) -> Result<(WorkflowDocument, CodeLocks), Ha
             return Err(invalid_field(field));
         }
     }
-    let locks = file
-        .remove(CODE_LOCKS)
+    let locks = file.remove(CODE_LOCKS);
+    let layout = file.remove("layout");
+    if fits_budget(&file, MAX_MESSAGE_BYTES).is_err() {
+        return Err(invalid_document(
+            &[],
+            "The workflow definition is too large.",
+        ));
+    }
+    if let Some(layout) = layout {
+        if fits_budget(&layout, MAX_MESSAGE_BYTES).is_err() {
+            return Err(oversized_field("layout", "layout"));
+        }
+        file.insert("layout".into(), layout);
+    }
+    if locks
+        .as_ref()
+        .is_some_and(|value| fits_budget(value, MAX_MESSAGE_BYTES).is_err())
+    {
+        return Err(oversized_field(CODE_LOCKS, "package lock list"));
+    }
+    let locks = locks
         .map(serde_json::from_value)
         .transpose()
         .map_err(|_invalid_lock| invalid_field(CODE_LOCKS))?
         .unwrap_or_default();
-    let body = serde_json::to_vec(&file).expect("a parsed JSON object writes as JSON");
-    let document =
-        parse_received::<WorkflowDocument>(&body, Vec::new()).map_err(
-            |error| match received_issues(error) {
-                Ok(issues) => {
-                    invalid_document(&issues, "The workflow file contains an invalid definition.")
-                }
-                Err(error) => HandlerError::Internal(Box::new(error)),
-            },
-        )?;
+    if stop.is_cancelled() {
+        return Err(HandlerError::Canceled);
+    }
+    // Reuse the bounded input buffer for the ordinary schema and binding checks.
+    bytes.clear();
+    serde_json::to_writer(&mut bytes, &file).expect("a parsed JSON object writes as JSON");
+    drop(file);
+    if stop.is_cancelled() {
+        return Err(HandlerError::Canceled);
+    }
+    let document = parse_received::<WorkflowDocument>(&bytes, Vec::new()).map_err(|error| {
+        match received_issues(error) {
+            Ok(issues) => {
+                invalid_document(&issues, "The workflow file contains an invalid definition.")
+            }
+            Err(error) => HandlerError::Internal(Box::new(error)),
+        }
+    })?;
     Ok((document, locks))
 }
 
 fn invalid_field(field: &str) -> HandlerError {
-    let message = format!("Invalid workflow file field: {field}.");
+    field_issue(field, &format!("Invalid workflow file field: {field}."))
+}
+
+fn oversized_field(field: &str, label: &str) -> HandlerError {
+    field_issue(
+        field,
+        &format!("The workflow's {label} exceeds {MAX_MESSAGE_BYTES} bytes."),
+    )
+}
+
+fn field_issue(field: &str, message: &str) -> HandlerError {
     invalid_document(
         &[Issue {
             path: vec![IssuePathSegment::Member(field.to_owned())],
-            message: message.clone(),
+            message: message.to_owned(),
             params: None,
         }],
-        &message,
+        message,
     )
 }
 

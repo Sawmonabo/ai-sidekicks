@@ -24,6 +24,9 @@ pub(crate) enum DefinitionRefusal {
     /// The original grant ended before a save reached the writer or package resolver.
     #[error(transparent)]
     Expired(DomainError),
+    /// The unchanged package locks and the warnings alone cannot fit a portable workflow.
+    #[error("The workflow's package locks are too large to save.")]
+    PackageLocksTooLarge,
     /// The document breaks one or more rules (`workflow.definition.refused`), every finding
     /// listed in the order the check raised them; a refusal is raised only with a finding.
     #[error("The workflow was refused with {} finding(s).", .findings.len())]
@@ -63,6 +66,10 @@ impl From<DefinitionRefusal> for DomainError {
                 DomainError::new(message, RefusalCode::WorkflowDraftChanged)
             }
             DefinitionRefusal::Expired(reason) => reason,
+            DefinitionRefusal::PackageLocksTooLarge => {
+                DomainError::new(message, RefusalCode::RequestParamsInvalid)
+                    .with_detail(json!({ "issues": [] }))
+            }
             DefinitionRefusal::Refused { findings } => {
                 let details = WorkflowDefinitionRefusedDetails {
                     findings: BoundedVec::new(findings)

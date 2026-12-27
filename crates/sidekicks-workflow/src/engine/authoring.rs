@@ -84,7 +84,14 @@ impl WorkflowEngine {
             async move {
                 let author = author::<WorkflowDefinitionImport>(&context)?;
                 let provider = default_provider().await?;
-                import_definition(&store, request, &author, provider.as_ref()).await
+                import_definition(
+                    &store,
+                    request,
+                    &author,
+                    provider.as_ref(),
+                    &context.cancellation,
+                )
+                .await
             }
             .boxed()
         })?;

@@ -7,6 +7,8 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -17,7 +19,7 @@ use sidekicks_contracts::workflow::definition::versions::WorkflowCodePackageWarn
 use sidekicks_contracts::workflow::run::control::WorkflowCodePackagesNotLockedDetails;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::file::bounded_read::FileSnapshot;
+use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
@@ -86,6 +88,15 @@ pub(super) struct BunImports {
 #[error("the step imports {0} at different versions")]
 struct ConflictingVersions(String);
 
+fn lock_over_budget() -> PackageLock {
+    PackageLock::Unresolved {
+        detail: NonEmptyText::new(format!(
+            "The workflow's package locks exceed {MAX_MESSAGE_BYTES} bytes."
+        ))
+        .expect("the package warning has a message"),
+    }
+}
+
 impl CodeLocks {
     /// Warnings for the saved version, in document order, without its dependency graphs.
     pub(crate) fn warnings(&self, nodes: &[WorkflowNode]) -> Vec<WorkflowCodePackageWarning> {
@@ -148,7 +159,8 @@ impl CodeLocks {
 
 impl CodePackages {
     /// Carries each unchanged node's lock. A package named at two versions refuses the whole
-    /// save. Other failures stay with the version so the person can fix it and save again.
+    /// save, as does a package list too large even for the unchanged locks and warnings.
+    /// Other failures stay with the version so the person can fix it and save again.
     pub(crate) async fn lock(
         &self,
         nodes: &[WorkflowNode],
@@ -156,7 +168,7 @@ impl CodePackages {
         cancel: &mut Option<AppendCancellation>,
     ) -> Result<CodeLocks, DefinitionRefusal> {
         let mut locks = BTreeMap::new();
-        let mut findings = Vec::new();
+        let mut resolve = Vec::new();
         for node in nodes {
             let Some(program) = Program::of(node) else {
                 continue;
@@ -167,8 +179,22 @@ impl CodePackages {
                     id.to_owned(),
                     previous.0.remove(id).expect("the lock just matched"),
                 );
-                continue;
+            } else {
+                // Reserve a warning for every new resolution. A large earlier graph cannot
+                // crowd out an unchanged lock or leave a later node without its warning.
+                locks.insert(id.to_owned(), lock_over_budget());
+                resolve.push((node, program));
             }
+        }
+        drop(previous);
+        let baseline = json_utf8_byte_length(&locks).expect("a package lock writes as JSON");
+        let mut remaining = MAX_MESSAGE_BYTES
+            .checked_sub(baseline)
+            .ok_or(DefinitionRefusal::PackageLocksTooLarge)?;
+        let warning =
+            json_utf8_byte_length(&lock_over_budget()).expect("a package warning writes as JSON");
+        let mut findings = Vec::new();
+        for (node, program) in resolve {
             // The first new resolution starts staging and may install a runtime.
             // Once admitted, finish this save. Reused locks leave admission to the writer.
             let _guard = self.cache_lock(program.runtime).lock().await;
@@ -195,7 +221,11 @@ impl CodePackages {
                     }
                 }
             };
-            locks.insert(id.to_owned(), entry);
+            let bytes = json_utf8_byte_length(&entry).expect("a package lock writes as JSON");
+            if let Some(left) = (remaining + warning).checked_sub(bytes) {
+                remaining = left;
+                locks.insert(node.id.as_str().to_owned(), entry);
+            }
         }
         if findings.is_empty() {
             Ok(CodeLocks(locks))
@@ -245,7 +275,7 @@ impl CodePackages {
                 )
                 .await?;
                 LockedPackages::Uv {
-                    lock: read_lock(folder, "step.py.lock").await?,
+                    lock: read_lock(folder, "step.py.lock", cancel).await?,
                 }
             }
         };
@@ -272,7 +302,7 @@ impl CodePackages {
                 cancel,
             )
             .await?;
-            read_lock(folder, "bun.lock").await?
+            read_lock(folder, "bun.lock", cancel).await?
         };
         Ok(LockedPackages::Bun { lock })
     }
@@ -362,18 +392,25 @@ impl LockedPackages {
 
 // Keep the package manager's complete lock. It must still belong to the
 // original private staging directory when the read finishes.
-async fn read_lock(folder: &StoredTree, name: &'static str) -> io::Result<String> {
+async fn read_lock(
+    folder: &StoredTree,
+    name: &'static str,
+    cancel: &CancellationToken,
+) -> io::Result<String> {
     let folder = folder.clone();
-    run_on_blocking_thread(move || {
-        let path = folder.path().join(name);
-        let lock = FileSnapshot::read_isolated(folder.held()?, &path, usize::MAX)?
+    let path = folder.path().join(name);
+    let read = read_within_ceiling(&path, move |path| {
+        let lock = FileSnapshot::read_isolated(folder.held()?, path, MAX_MESSAGE_BYTES)?
             .ok_or(io::ErrorKind::NotFound)?;
         folder.verify()?;
         String::from_utf8(lock.bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    })
-    .await
-    .map_err(io::Error::from)
+    });
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(io::ErrorKind::Interrupted.into()),
+        result = read => result,
+    }
 }
 
 /// Writes a manifest with no scripts or trust overrides. Fails on a write error.
