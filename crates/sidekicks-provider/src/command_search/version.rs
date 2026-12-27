@@ -237,6 +237,20 @@ pub(super) struct VersionRead {
     pub(super) homes: &'static [&'static str],
 }
 
+/// A private profile for one command in the place where the spawner runs it.
+pub(crate) async fn command_home(spawner: &Spawner, data: &Path) -> io::Result<ReadFolder> {
+    let site = if let Ok(runtime) = wsl::guest_folders(spawner) {
+        let runtime = runtime.clone();
+        tokio::task::spawn_blocking(move || runtime.verify()).await??;
+        ReadFolderSite::Guest
+    } else {
+        ReadFolderSite::Native
+    };
+    let (folder, _) =
+        ReadFolder::create_local(data, ReadFolderPurpose::Read(&["command-reads"]), site).await?;
+    Ok(folder)
+}
+
 impl VersionRead {
     /// Read the version on a fresh private home, retaining it through teardown.
     pub(super) async fn output(
@@ -245,16 +259,7 @@ impl VersionRead {
         data: &Path,
         native: Option<ResolveNativeProgram>,
     ) -> io::Result<Vec<u8>> {
-        let site = if let Ok(runtime) = wsl::guest_folders(spawner) {
-            let runtime = runtime.clone();
-            tokio::task::spawn_blocking(move || runtime.verify()).await??;
-            ReadFolderSite::Guest
-        } else {
-            ReadFolderSite::Native
-        };
-        let (folder, _) =
-            ReadFolder::create_local(data, ReadFolderPurpose::Read(&["command-reads"]), site)
-                .await?;
+        let folder = command_home(spawner, data).await?;
         let home = folder.path().to_str().ok_or(io::ErrorKind::InvalidInput)?;
         let mut environment = isolated_service_environment(folder.path());
         remove_environment_names(&mut environment, &["PATH"], PathRules::NATIVE);

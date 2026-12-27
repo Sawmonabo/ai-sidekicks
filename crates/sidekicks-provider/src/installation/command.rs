@@ -11,9 +11,9 @@ use sidekicks_contracts::provider::install::PROVIDER_INSTALL_FAILURE_REASON_MAX_
 use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::{
-    PathRules, Spawner, find_executables, read_child_exit, start_child_tree,
+    PathRules, Spawner, check_private_run_folder, find_executables, read_child_exit, real_path,
 };
-use sidekicks_std::child_run::run_child_to_end;
+use sidekicks_std::child_run::{ChildCleanup, run_child_to_end};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
@@ -21,7 +21,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CheckedCloud, CommandTarget, UpdateReading, UpdateSource};
 use crate::cloud::{CloudCommands, CloudHelp};
-use crate::command_search::version::{VersionProgram, runtime_environment, version_arguments};
+use crate::command_search::version::{
+    VersionProgram, command_home, runtime_environment, version_arguments,
+};
 use crate::command_search::{CommandScope, VERSION_OUTPUT_BOUND, VERSION_READ_DEADLINE};
 use crate::driver::ProviderDescriptor;
 use crate::driver::contract::params_and_results::DriverCliVersionReport;
@@ -194,13 +196,18 @@ pub async fn read_build(
     };
     let native = descriptor.command.native_program;
     let update = UpdateReading::read(
-        spawner,
         descriptor,
-        home,
-        data,
-        &build.environment,
+        UpdateSource {
+            spawner,
+            command_path: &target.command_path,
+            path: &target.resolved_path,
+            version: version.parsed_version.as_deref(),
+            login: &build.environment,
+            home,
+            data,
+        },
         &target,
-        version.parsed_version.as_deref(),
+        &program.start.program,
     )
     .await;
     let worker = spawner.clone();
@@ -337,6 +344,11 @@ impl UpdateGuard {
             let start = program.launch(&scope, environment, native)?;
             if let Some(installer) = &self.policy.installer {
                 installer.verify(&scope, environment)?;
+                installer.check_package_path(
+                    descriptor.command.read_update,
+                    &start.program,
+                    environment,
+                )?;
             }
             return Ok(Some(start));
         }
@@ -366,6 +378,18 @@ pub async fn run_installer(
     let program = program.to_owned();
     let arguments = arguments.iter().map(Into::into).collect();
     let mut environment = environment.to_vec();
+    // A package update must see exactly the manager settings used for ownership.
+    // Isolate only the provider's home, where it may load PATH overrides and find
+    // a separate managed daemon. Standalone updates retain their own settings.
+    let package_data = update
+        .as_ref()
+        .filter(|update| update.guard.policy.installer.is_some())
+        .map(|update| update.data);
+    let private_home = match package_data {
+        Some(data) => Some(command_home(spawner, data).await?),
+        None => None,
+    };
+    let private = private_home.is_some();
     let (verify, target) = match update {
         Some(UpdateLaunch {
             descriptor,
@@ -428,14 +452,24 @@ pub async fn run_installer(
     let worker = spawner.clone();
     let queued_stop = stop.child_token();
     let withdraw = queued_stop.clone().drop_guard();
-    let mut child = spawner
+    let (mut child, cleanup) = spawner
         .run_checked(verify, move || {
             let mut environment = environment;
             let (own, permit) = match target {
-                Some((descriptor, guard, permit)) => (
-                    guard.prepare(&worker, descriptor, &mut environment)?,
-                    Some(permit),
-                ),
+                Some((descriptor, guard, permit)) => {
+                    let start = guard.prepare(&worker, descriptor, &mut environment)?;
+                    if let Some(folder) = &private_home {
+                        let home = folder.path().to_str().ok_or(io::ErrorKind::InvalidInput)?;
+                        let names = descriptor.credential_home_environment_names;
+                        remove_environment_names(&mut environment, names, PathRules::NATIVE);
+                        environment.extend(
+                            names
+                                .iter()
+                                .map(|name| ((*name).to_owned(), home.to_owned())),
+                        );
+                    }
+                    (start, Some(permit))
+                }
                 None => (None, None),
             };
             let command = if let Some(start) = own {
@@ -460,10 +494,35 @@ pub async fn run_installer(
                     working_folder: None,
                 })?
             };
-            if queued_stop.is_cancelled() || permit.is_some_and(|allow| !allow()) {
-                return Err(UpdateGuard::withdrawn());
-            }
-            start_child_tree(command, std::process::id())
+            let selected = private_home.as_ref().map(|folder| folder.selection());
+            ChildCleanup::start(
+                command,
+                private_home,
+                |home| {
+                    if let Some(folder) = home {
+                        folder.leave_unremoved();
+                    }
+                },
+                || {
+                    if let Some(selected) = selected {
+                        selected.verify_entry()?;
+                        check_private_run_folder(selected.path()).map_err(io::Error::other)?;
+                        // Providers can also prepend temporary helpers under this
+                        // home. Its resolved path must be a single search entry.
+                        let path = real_path(selected.path())?;
+                        if path.to_str().is_none_or(|name| {
+                            name.contains(PathRules::NATIVE.search_path_separator())
+                        }) || std::fs::read_dir(&path)?.next().is_some()
+                        {
+                            return Err(UpdateGuard::withdrawn());
+                        }
+                    }
+                    if queued_stop.is_cancelled() || permit.is_some_and(|allow| !allow()) {
+                        return Err(UpdateGuard::withdrawn());
+                    }
+                    Ok(())
+                },
+            )
         })
         .await??;
     drop(withdraw);
@@ -490,6 +549,7 @@ pub async fn run_installer(
         result?;
     } else {
         child.end_tree().await?;
+        drop(cleanup.release());
         return Ok(InstallOutcome {
             success: false,
             tail: "Canceled.".to_owned(),
@@ -505,7 +565,12 @@ pub async fn run_installer(
         .await
         .map_err(io::Error::other)?;
     lock(&tail).push(&bytes);
-    let status = child.wait().await?;
+    let status = if private {
+        child.end_tree_with_status().await?
+    } else {
+        child.wait().await?
+    };
+    drop(cleanup.release());
     let tail = match read_child_exit(&status, None).signal_name {
         Some(signal) => format!("Stopped by {signal}."),
         None => scrub_credentials(&std::mem::take(&mut *lock(&tail)).into_text()),

@@ -167,7 +167,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         version_arguments: || {
             compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[])
         },
-        read_update: Some(crate::self_update::read_update),
+        read_update: Some(sidekicks_provider::installation::ReadUpdate {
+            policy: crate::self_update::read_update,
+            package_path: None,
+        }),
         windows: Some(ProviderCommandLookup {
             names: &["claude"],
             install_folders: &[InstallFolder {

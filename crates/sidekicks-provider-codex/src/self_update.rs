@@ -17,6 +17,46 @@ use crate::native_program::{PackageManager, contains_launcher, is_vite_plus_inst
 // The standalone install's marker file, under the Codex home.
 const AUTO_UPDATE_VERSION_FILE: [&str; 3] = ["packages", "standalone", "auto-update-version"];
 
+/// Codex prepends bundled tools before starting the installer. Resolve the native
+/// executable's package, including a macOS application bundle or Windows root entry.
+pub(crate) fn package_path(program: &Path) -> io::Result<Option<PathBuf>> {
+    const METADATA: &str = "codex-package.json";
+    let folder = program.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    if PathRules::NATIVE == PathRules::Windows {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Layout {
+            layout_version: u64,
+            entrypoint: String,
+        }
+        let file = folder.join(METADATA);
+        UpdateSource::require_native_path(&file)?;
+        if let Some(snapshot) =
+            FileSnapshot::read(&file, 64 * 1024, |_| Ok(())).none_if_missing()?
+            && let Ok(layout) = serde_json::from_slice::<Layout>(&snapshot.bytes)
+            && layout.layout_version == 1
+            && program.file_name() == Some(layout.entrypoint.as_ref())
+        {
+            return Ok(Some(folder.join("codex-path")));
+        }
+    }
+    let root = if folder.ends_with("bin") || folder.ends_with("codex-resources") {
+        folder.parent()
+    } else if folder.ends_with("CodexCLI.app/Contents/MacOS") {
+        folder.ancestors().nth(3)
+    } else {
+        None
+    };
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    let metadata = root.join(METADATA);
+    let bin = root.join("bin");
+    UpdateSource::require_native_path(&metadata)?;
+    UpdateSource::require_native_path(&bin)?;
+    Ok((metadata.is_file() && bin.is_dir()).then(|| root.join("codex-path")))
+}
+
 // Codex selects brew for any non-standalone executable under either prefix
 // on macOS. It doesn't require the executable to be an installed cask.
 const BREW_PREFIXES: PerSystem<&[&str]> = PerSystem {

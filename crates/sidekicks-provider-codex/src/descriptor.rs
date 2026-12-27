@@ -178,7 +178,10 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         version_token: |text| text.strip_prefix("codex-cli "),
         version_arguments: Vec::new,
         cloud_help: Some(cloud_help),
-        read_update: Some(crate::self_update::read_update),
+        read_update: Some(sidekicks_provider::installation::ReadUpdate {
+            policy: crate::self_update::read_update,
+            package_path: Some(crate::self_update::package_path),
+        }),
         windows: Some(ProviderCommandLookup {
             names: &["codex"],
             install_folders: &[InstallFolder {

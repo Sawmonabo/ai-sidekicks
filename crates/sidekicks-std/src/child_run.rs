@@ -186,20 +186,12 @@ pub async fn run_child_to_reap<R: Send + 'static>(
         };
         let (mut tree, mut cleanup) = spawner
             .run_checked(verify, move || {
-                let mut cleanup = ChildCleanup(None);
-                let tree = ChildTree::start_with(command, std::process::id(), |native| {
+                ChildCleanup::start(command, resource, unconfirmed, || {
                     if let Some(check) = at_spawn {
                         check()?;
                     }
-                    check_start(&queued, until)?;
-                    cleanup.0 = Some((resource, unconfirmed));
-                    native.spawn().inspect_err(|error| {
-                        if is_native_spawn_refusal(error) {
-                            drop(cleanup.0.take());
-                        }
-                    })
-                })?;
-                Ok::<_, io::Error>((tree, cleanup))
+                    check_start(&queued, until)
+                })
             })
             .await??;
         let output = cancel
@@ -232,10 +224,7 @@ pub async fn run_child_to_reap<R: Send + 'static>(
                 "the processes using a private folder could not be ended"
             );
         })?;
-        let (resource, _) = cleanup
-            .0
-            .take()
-            .expect("the started tree owns its resource");
+        let resource = cleanup.release();
         let (stdout, stderr) = output
             .ok_or(io::ErrorKind::Interrupted)?
             .map_err(io::Error::other)?;
@@ -253,8 +242,37 @@ pub async fn run_child_to_reap<R: Send + 'static>(
         .map_err(|_| io::ErrorKind::TimedOut)??
 }
 
-// A dropped handoff or a lost worker cannot confirm a dispatched tree's end.
-struct ChildCleanup<R, F: FnOnce(R)>(Option<(R, F)>);
+/// A private resource held until the child's whole tree has ended. A dropped
+/// handoff or a lost worker cannot confirm that the resource is safe to remove.
+pub struct ChildCleanup<R, F: FnOnce(R)>(Option<(R, F)>);
+
+impl<R, F: FnOnce(R)> ChildCleanup<R, F> {
+    /// Run the last check immediately before spawn. Only a definitive refusal
+    /// can drop the resource normally before the caller confirms teardown.
+    pub fn start(
+        command: Command,
+        resource: R,
+        unconfirmed: F,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<(ChildTree, Self)> {
+        let mut cleanup = Self(None);
+        let tree = ChildTree::start_with(command, std::process::id(), |native| {
+            check()?;
+            cleanup.0 = Some((resource, unconfirmed));
+            native.spawn().inspect_err(|error| {
+                if is_native_spawn_refusal(error) {
+                    drop(cleanup.0.take());
+                }
+            })
+        })?;
+        Ok((tree, cleanup))
+    }
+
+    /// Recover the resource after confirming the whole tree has ended.
+    pub fn release(mut self) -> R {
+        self.0.take().expect("the started tree owns its resource").0
+    }
+}
 
 impl<R, F: FnOnce(R)> Drop for ChildCleanup<R, F> {
     fn drop(&mut self) {

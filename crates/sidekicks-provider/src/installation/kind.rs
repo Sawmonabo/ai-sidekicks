@@ -9,7 +9,7 @@ use std::sync::{LazyLock, Mutex};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{
-    DirectoryIdentity, PathRules, Spawner, distribution_of, find_executables,
+    DirectoryIdentity, PathRules, ProgramStart, Spawner, distribution_of, find_executables,
     is_native_command_path,
 };
 use sidekicks_std::child_run::run_child_to_end;
@@ -30,7 +30,13 @@ use crate::driver::install_table::{
 use crate::program_run::{ProgramRunRequest, resolved_command, run_program_to_end};
 
 /// An update read belongs to the driver's descriptor, also available in a guest without sessions.
-pub type ReadUpdate = for<'a> fn(UpdateSource<'a>) -> BoxFuture<'a, io::Result<UpdatePolicy>>;
+#[derive(Clone, Copy)]
+pub struct ReadUpdate {
+    /// Read the selected command's installer and update preferences.
+    pub policy: for<'a> fn(UpdateSource<'a>) -> BoxFuture<'a, io::Result<UpdatePolicy>>,
+    /// The provider's own directory prepended to PATH before invoking a package manager.
+    pub package_path: Option<fn(&Path) -> io::Result<Option<PathBuf>>>,
+}
 
 /// The person's own login environment, home and resolved command.
 #[derive(Clone, Copy)]
@@ -52,10 +58,11 @@ pub struct UpdateSource<'a> {
 }
 
 /// Identity of a package manager the provider's own update will run by name.
-/// Only the command name and a digest travel across a guest boundary.
+/// Only the command name, interpreter requirement and digest cross a guest boundary.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageCommand {
     name: String,
+    uses_node: bool,
     identity: [u8; 32],
 }
 
@@ -78,12 +85,16 @@ impl PackageCommand {
         {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let candidate = find_executables(name, environment, Path::new(""), &[])
-            .next()
-            .ok_or(io::ErrorKind::NotFound)?;
-        let build = scope
-            .target(&candidate)?
-            .ok_or(io::ErrorKind::PermissionDenied)?;
+        let first_hit = |command: &str| {
+            let candidate = find_executables(command, environment, Path::new(""), &[])
+                .next()
+                .ok_or(io::ErrorKind::NotFound)?;
+            let build = scope
+                .target(&candidate)?
+                .ok_or(io::ErrorKind::PermissionDenied)?;
+            Ok::<_, io::Error>((candidate, build))
+        };
+        let (candidate, build) = first_hit(name)?;
         let selected = VersionProgram::select(
             scope,
             &candidate,
@@ -93,12 +104,21 @@ impl PackageCommand {
             None,
         )?
         .ok_or(io::ErrorKind::PermissionDenied)?;
+        // The native updater starts the script by name. Unlike a scoped probe,
+        // /usr/bin/env cannot skip a mounted interpreter on the guest PATH.
+        if rules == PathRules::Posix
+            && selected.start.leading_arguments.first() == Some(&build)
+            && first_hit(ProgramStart::NODE_COMMAND)?.1 != selected.start.program
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let mut hash = blake3::Hasher::new();
         serde_json::to_writer(&mut hash, &(&candidate, &build, selected.execution()?))
             .map_err(io::Error::other)?;
         Ok((
             Self {
                 name: name.to_owned(),
+                uses_node: !selected.start.leading_arguments.is_empty(),
                 identity: *hash.finalize().as_bytes(),
             },
             selected,
@@ -116,6 +136,45 @@ impl PackageCommand {
             return Err(super::UpdateGuard::withdrawn());
         }
         Ok(program)
+    }
+
+    /// Reject a bundled directory shadowing the verified manager or interpreter.
+    pub(super) fn check_package_path(
+        &self,
+        update: Option<ReadUpdate>,
+        program: &Path,
+        environment: &[(String, String)],
+    ) -> io::Result<()> {
+        let Some(resolve) = update.and_then(|update| update.package_path) else {
+            return Ok(());
+        };
+        let Some(path) = resolve(program)? else {
+            return Ok(());
+        };
+        UpdateSource::require_native_path(&path)?;
+        if !path.is_dir() {
+            return Ok(());
+        }
+        let rules = PathRules::NATIVE;
+        let prefix = path
+            .to_str()
+            .filter(|name| !name.contains(rules.search_path_separator()))
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        let mut search = vec![("PATH".to_owned(), prefix.to_owned())];
+        if let Some(extensions) = rules.environment_value(environment, "PATHEXT") {
+            search.push(("PATHEXT".to_owned(), extensions.to_owned()));
+        }
+        let names = std::iter::once(self.name.as_str())
+            .chain(self.uses_node.then_some(ProgramStart::NODE_COMMAND));
+        for name in names {
+            if find_executables(name, &search, Path::new(""), &[])
+                .next()
+                .is_some()
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -291,27 +350,15 @@ impl UpdateReading {
     }
 
     pub(super) async fn read(
-        spawner: &Spawner,
         descriptor: &ProviderDescriptor,
-        home: &Path,
-        data: &Path,
-        login: &[(String, String)],
+        source: UpdateSource<'_>,
         target: &CommandTarget,
-        version: Option<&str>,
+        program: &Path,
     ) -> Self {
         let lookup = descriptor
             .command_lookup(PathRules::NATIVE)
             .expect("a resolved build has a command table");
-        let source = UpdateSource {
-            spawner,
-            command_path: &target.command_path,
-            path: &target.resolved_path,
-            version,
-            login,
-            home,
-            data,
-        };
-        Self::provider_policy(descriptor, lookup, source, Some((spawner, target))).await
+        Self::provider_policy(descriptor, lookup, source, Some((target, program))).await
     }
 
     // Re-read dynamic provider settings after queueing. Ownership of a system
@@ -339,7 +386,7 @@ impl UpdateReading {
         descriptor: &ProviderDescriptor,
         lookup: &ProviderCommandLookup,
         source: UpdateSource<'_>,
-        ownership_query: Option<(&Spawner, &CommandTarget)>,
+        ownership_query: Option<(&CommandTarget, &Path)>,
     ) -> Self {
         let fallback = Self {
             installer: None,
@@ -352,7 +399,7 @@ impl UpdateReading {
         let Some(read) = descriptor.command.read_update else {
             return fallback;
         };
-        let mut policy = match read(source).await {
+        let mut policy = match (read.policy)(source).await {
             Ok(policy) => policy,
             Err(error) => {
                 tracing::warn!(
@@ -362,6 +409,19 @@ impl UpdateReading {
                 return fallback;
             }
         };
+        if let Some((_, program)) = ownership_query
+            && let Some(installer) = policy.installer.clone()
+        {
+            let environment = runtime_environment(source.login);
+            if read_within_ceiling(program, move |path| {
+                installer.check_package_path(Some(read), path, &environment)
+            })
+            .await
+            .is_err()
+            {
+                return fallback;
+            }
+        }
         for entry in lookup.kinds {
             if let ProviderInstallKind::HomebrewCask(name) = entry.kind
                 && source
@@ -374,9 +434,10 @@ impl UpdateReading {
             }
         }
         if policy.kind == ProviderInstallKind::Unknown
-            && let Some((spawner, target)) = ownership_query
+            && let Some((target, _)) = ownership_query
         {
-            policy.kind = system_package(spawner, descriptor, lookup, source.login, target).await;
+            policy.kind =
+                system_package(source.spawner, descriptor, lookup, source.login, target).await;
         }
         let mut reading = Self {
             installer: policy.installer,
