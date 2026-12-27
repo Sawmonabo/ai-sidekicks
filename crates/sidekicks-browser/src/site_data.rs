@@ -660,10 +660,10 @@ impl<L: PageLink + 'static> Browser<L> {
                 }
             };
             page.headless = Some(crate::host::viewport::Headless::default());
-            page.snapshots().track_sign_in(&page.session);
-            self.watch_origins(page.events(), page.changes());
             page
         };
+        page.snapshots().track_sign_in(&page.session);
+        self.watch_origins(page.events(), page.changes());
         page.input_owner()
             .files
             .attach(self.staging(), None, &page_id);
