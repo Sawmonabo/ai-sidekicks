@@ -25,7 +25,7 @@ use sidekicks_contracts::wire::id::{UuidText, UuidTextForm};
 use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::{
-    WorkflowName, WorkflowNode, WorkflowNodeId, WorkflowVersionId,
+    WorkflowDefinitionId, WorkflowName, WorkflowNode, WorkflowNodeId, WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
@@ -80,10 +80,12 @@ use crate::secrets::redaction::RunRedaction;
 const UNFINISHED_RUNS_SQL: &str = "SELECT run.id, run.workflow_version_id, run.provider,
     run.status, run.mode, run.trigger_json, run.node_run_json, run.retried_run_id,
     run.started_at, run.person_wait_since, run.person_wait_ms, context.execution_root,
-    workspace.repo_mount_id, mount.project_id, COALESCE(receipt.own_folder, 0),
-    run.sandbox_background_browser, mount.place
+    workspace.repo_mount_id, mount.project_id, run.folder_run_id,
+    run.sandbox_background_browser, mount.place, folder_version.definition_id
   FROM workflow_runs AS run
-  LEFT JOIN workflow_run_receipts AS receipt ON receipt.workflow_run_id = run.id
+  LEFT JOIN workflow_runs AS owner
+    ON owner.id = run.folder_run_id AND owner.session_id = run.session_id
+  LEFT JOIN workflow_versions AS folder_version ON folder_version.id = owner.workflow_version_id
   LEFT JOIN run_execution_contexts AS context
     ON context.run_id = run.id AND context.released_at IS NULL
   LEFT JOIN workspaces AS workspace ON workspace.id = context.workspace_id
@@ -333,7 +335,7 @@ struct RunRow {
     mount_place: Option<sidekicks_contracts::place::Place>,
     repo_mount_id: Option<RepoMountId>,
     project_id: Option<ProjectId>,
-    own_folder: bool,
+    private_folder: Option<(WorkflowDefinitionId, WorkflowRunId)>,
 }
 
 impl RunReloader {
@@ -604,11 +606,11 @@ fn read_session_runs(
         };
         let environment_rows = match row.repo_mount_id {
             Some(repo_mount_id) => read_mount_environment_rows(connection, repo_mount_id)?,
-            None if row.own_folder => Vec::new(),
+            None if row.private_folder.is_some() => Vec::new(),
             None => read_project_environment_rows(connection, &session)?,
         };
         let works_in_repository = row.execution_root.is_some()
-            || (!row.own_folder && session.shape == SessionShape::Project);
+            || (row.private_folder.is_none() && session.shape == SessionShape::Project);
         let has_provider = row.provider.is_some();
         let version_graph =
             |body: &str| run_version_graph(kinds, body, works_in_repository, has_provider);
@@ -649,17 +651,21 @@ fn read_session_runs(
                 .node_run
                 .as_ref()
                 .map(|node_run| graph.place(&node_run.node_id));
-            let working_folder = row
-                .execution_root
-                .clone()
-                .or_else(|| {
-                    (!row.own_folder)
-                        .then(|| session.working_folder.clone())
-                        .flatten()
-                })
-                .unwrap_or_else(|| {
-                    workflow_run_folder(data_folder.path(), &version.definition_id, &row.run_id)
-                });
+            let private_folder = row.private_folder.or_else(|| {
+                (row.execution_root.is_none() && session.working_folder.is_none())
+                    .then_some((version.definition_id, row.run_id))
+            });
+            let working_folder = match private_folder {
+                Some((definition, owner)) => {
+                    workflow_run_folder(data_folder.path(), &definition, &owner)
+                }
+                None => row
+                    .execution_root
+                    .as_ref()
+                    .or(session.working_folder.as_ref())
+                    .expect("a run without a private folder has a checkout or chat folder")
+                    .clone(),
+            };
             let node_params = nodes
                 .iter()
                 .map(|(node_id, node)| (node_id.clone(), node.params.clone()))
@@ -685,7 +691,7 @@ fn read_session_runs(
                 time_zone: TimeZone::system(),
                 environment_rows: Arc::from(environment_rows.clone()),
                 kept_values: Arc::new([]),
-                project: if row.own_folder {
+                project: if private_folder.is_some() {
                     None
                 } else {
                     row.project_id.or(session_project)
@@ -696,9 +702,9 @@ fn read_session_runs(
                 } else {
                     session.place.clone()
                 },
-                guest_folder: (row.execution_root.is_none()
-                    && (row.own_folder || session.working_folder.is_none()))
-                .then(|| crate::wsl::GuestRunFolder::new(data_folder.clone())),
+                guest_folder: private_folder.map(|(definition, owner)| {
+                    crate::wsl::GuestRunFolder::new(data_folder.clone(), definition, owner)
+                }),
                 is_bound: row.execution_root.is_some(),
                 provider: row.provider.clone(),
                 redaction: Arc::new(RunRedaction::new(&[])),
@@ -775,7 +781,12 @@ fn run_row(row: &Row<'_>) -> rusqlite::Result<RunRow> {
         execution_root: row.get::<_, Option<String>>(11)?.map(PathBuf::from),
         repo_mount_id: optional_text_column(row, 12, |text| RepoMountId::new(&text))?,
         project_id: optional_text_column(row, 13, |text| ProjectId::new(&text))?,
-        own_folder: row.get(14)?,
+        private_folder: optional_text_column(row, 14, |text| WorkflowRunId::new(&text))?
+            .map(|owner| {
+                text_column(row, 17, |text| WorkflowDefinitionId::new(&text))
+                    .map(|definition| (definition, owner))
+            })
+            .transpose()?,
         mount_place: place_column(row, 16)?,
     })
 }

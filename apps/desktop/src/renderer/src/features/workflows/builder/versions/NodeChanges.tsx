@@ -11,6 +11,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { kindOf } from "../../canvas/kinds.js";
 import { NODE_ERROR_WORDS, TRIGGER_INPUT_WORDS, nodeKindWords } from "../../words.js";
 import { isSecretField } from "../hooks/useWorkflowSecrets.js";
+import { isWorkflowField } from "../parameters.js";
 import type { VersionComparison } from "./useVersions.js";
 
 /** The same selected node on both sides of the service's structural comparison. */
@@ -146,6 +147,8 @@ function valueText(value: unknown, field?: WorkflowParamSpec): string {
       return typeof value === "string" && value.startsWith("secret://") ? value : "Hidden";
     const option = field.options?.find((entry) => entry.value === value);
     if (option !== undefined) return option.label;
+    if (isWorkflowField(field) && typeof value === "string" && !value.startsWith("="))
+      return field.options === undefined ? "Saved workflow" : "Unavailable workflow";
   }
   if (typeof value === "string") return value === "" ? "Empty text" : value;
   if (typeof value === "boolean") return value ? "Yes" : "No";

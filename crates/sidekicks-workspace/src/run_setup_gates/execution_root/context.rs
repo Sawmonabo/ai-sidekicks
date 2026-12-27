@@ -138,6 +138,15 @@ pub trait SessionRunBinder: Send + Sync {
         cancel: &'a mut Option<AppendCancellation>,
     ) -> BoxFuture<'a, Result<RunContextBinding, RunSetupGateError>>;
 
+    /// Inherit the caller's live session checkout. Refuse a released or changed binding.
+    fn bind_child_run(
+        &self,
+        session_id: SessionId,
+        workflow_run_id: WorkflowRunId,
+        parent: WorkflowRunId,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<RunContextBinding, RunSetupGateError>>;
+
     /// Binds workflow run `workflow_run_id` of `session_id`, started on the project whose folder
     /// `root` is, in a workspace of its own: a bound folder at the project's root on its attached
     /// mount, which the session's reads leave out, prepared and answered as
@@ -511,6 +520,35 @@ impl<W: Watcher + Send + Sync + 'static> SessionRunBinder for ExecutionRootSetup
                         unresolved(before.id, cause)
                     }
                 })
+        })
+    }
+
+    fn bind_child_run(
+        &self,
+        session_id: SessionId,
+        workflow_run_id: WorkflowRunId,
+        parent: WorkflowRunId,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<RunContextBinding, RunSetupGateError>> {
+        Box::pin(async move {
+            let id = workflow_run_id.text();
+            let run = RunToBind {
+                session_id,
+                run_id: id.as_str(),
+                agent_run_id: None,
+                opening_words: None,
+                workspace_id: Some(workspace_id),
+                workflow_run_id: None,
+            };
+            let workspace = self
+                .require_workspace(&run)
+                .await
+                .map_err(|cause| unresolved(workspace_id, cause))?;
+            let source =
+                RunId::try_from(uuid::Uuid::from(parent)).expect("workflow run ids are run UUIDs");
+            self.bind_helper(&run, source, &workspace)
+                .await
+                .map_err(|cause| unresolved(workspace_id, cause))
         })
     }
 

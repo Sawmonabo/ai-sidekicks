@@ -19,7 +19,9 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::AnyValue;
 use crate::wire::record::Record;
 use crate::wire::text::is_ecmascript_whitespace;
-use crate::workflow::definition::document::{WorkflowNodeKindId, WorkflowToolBinding};
+use crate::workflow::definition::document::{
+    WorkflowDefinitionId, WorkflowNodeKindId, WorkflowToolBinding,
+};
 use crate::workflow::definition::expression_template::{
     TemplateError, TemplatePart, TemplateText, is_literal_param, read_template,
 };
@@ -283,11 +285,13 @@ fn check_leaf(
         }
     } else {
         check_secret_text(value, is_sensitive, place, issues);
-        // An app tool grants a named callback to the agent without ever executing a step.
-        if spec.param_type != WorkflowParamType::CallbackTool
-            && value
-                .as_str()
-                .is_some_and(|text| matches!(read_template(text), Ok(TemplateText::Expression(_))))
+        // Callback grants and error watches are bound before a step can evaluate expressions.
+        if !matches!(
+            spec.param_type,
+            WorkflowParamType::CallbackTool | WorkflowParamType::Workflow
+        ) && value
+            .as_str()
+            .is_some_and(|text| matches!(read_template(text), Ok(TemplateText::Expression(_))))
         {
             return;
         }
@@ -309,6 +313,9 @@ fn check_leaf(
         }
         WorkflowParamType::Project => {
             check_reference::<ProjectId>(value, "expected a project id", place, issues);
+        }
+        WorkflowParamType::Workflow | WorkflowParamType::SubWorkflow => {
+            check_reference::<WorkflowDefinitionId>(value, "expected a workflow id", place, issues);
         }
         WorkflowParamType::Session => {
             check_reference::<SessionId>(value, "expected a session id", place, issues);

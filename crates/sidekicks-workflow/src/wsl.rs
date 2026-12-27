@@ -181,13 +181,22 @@ pub(crate) async fn open(
 /// A run's lazy guest folder and the original host root that admits its creation.
 pub(crate) struct GuestRunFolder {
     root: RemovalRoot,
+    definition: WorkflowDefinitionId,
+    owner: WorkflowRunId,
     folder: tokio::sync::OnceCell<PathBuf>,
 }
 
 impl GuestRunFolder {
-    pub(crate) fn new(root: RemovalRoot) -> Arc<Self> {
+    /// A child working in a private folder uses its original owner's guest path.
+    pub(crate) fn new(
+        root: RemovalRoot,
+        definition: WorkflowDefinitionId,
+        owner: WorkflowRunId,
+    ) -> Arc<Self> {
         Arc::new(Self {
             root,
+            definition,
+            owner,
             folder: tokio::sync::OnceCell::new(),
         })
     }
@@ -206,8 +215,8 @@ pub(crate) async fn working_folder(
             .get_or_try_init(|| {
                 ensure_run_folder(
                     &cell.root,
-                    scope.workflow_id,
-                    scope.run_id,
+                    cell.definition,
+                    cell.owner,
                     scope.place.as_ref(),
                     processes,
                     &scope.cancel,

@@ -47,8 +47,8 @@ pub(crate) const PARTIAL_RUN_PLAN_STATEMENT_CAPACITY: usize = 2;
 
 // The run of a node's newest settled step, one that stored an output or a branch a first-to-arrive
 // merge canceled, among the runs of every version of the workflow that worked in the repository
-// of project `@project_id`, `NULL` for none: the project of the workspace a run owns, else its
-// session's. Newest by its end, then by run, attempt and execution, so the pick is total.
+// of project `@project_id`, `NULL` for none. Prefer the recorded checkout over a later session
+// move. Newest by its end, then by run, attempt and execution, so the pick is total.
 static SOURCE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     let settled = sql_list_of(
         [WorkflowStepStatus::Succeeded, WorkflowStepStatus::Skipped].map(<&'static str>::from),
@@ -64,11 +64,12 @@ static SOURCE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
   WHERE version.definition_id = @definition_id AND step.node_id = @node_id
     AND (step.status IN ({settled})
       OR (step.status = '{canceled}' AND step.cancellation_reason = '{merge}'))
-    AND COALESCE(
-      (SELECT mount.project_id FROM workspaces AS workspace
+    AND CASE WHEN run.folder_run_id IS NULL THEN COALESCE(
+      (SELECT mount.project_id FROM run_execution_contexts AS context
+         JOIN workspaces AS workspace ON workspace.id = context.workspace_id
          JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
-        WHERE workspace.workflow_run_id = run.id),
-      {session_project}) IS @project_id
+        WHERE context.run_id = run.id),
+      {session_project}) END IS @project_id
   ORDER BY step.finished_at DESC, step.workflow_run_id DESC, step.attempt DESC,
     step.execution_index DESC
   LIMIT 1"

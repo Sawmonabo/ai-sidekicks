@@ -129,7 +129,7 @@ pub(super) fn kinds() -> [NodeKind; 8] {
                 json!({"id":"scope","type":"select","label":"Scope","default":"everyWorkflow",
                     "options":[{"value":"everyWorkflow","label":"every workflow"},
                         {"value":"oneWorkflow","label":"one workflow"}]}),
-                json!({"id":"definitionId","type":"string","label":"Workflow","required":true,
+                json!({"id":"definitionId","type":"workflow","label":"Workflow","required":true,
                     "showWhen":{"scope":["oneWorkflow"]}}),
             ],
         ),

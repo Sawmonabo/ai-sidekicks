@@ -169,23 +169,39 @@ impl PreviewSource {
         id: WorkflowDefinitionId,
         node: &WorkflowNodeId,
     ) -> Result<Option<Self>, PortError> {
-        let Some((run_id, trigger, mount, own_folder, execution_index)) = connection.query_row(
-            "SELECT run.id, run.trigger_json, workspace.repo_mount_id, COALESCE(receipt.own_folder, 0), step.execution_index
+        let Some((run_id, trigger, mount, own_folder, execution_index)) = connection
+            .query_row(
+                "SELECT run.id, run.trigger_json, workspace.repo_mount_id,
+                run.folder_run_id IS NOT NULL, step.execution_index
              FROM workflow_versions AS version
              JOIN workflow_runs AS run ON run.workflow_version_id = version.id
              JOIN workflow_steps AS step ON step.workflow_run_id = run.id
-             LEFT JOIN workflow_run_receipts AS receipt ON receipt.workflow_run_id = run.id
              LEFT JOIN run_execution_contexts AS context ON context.run_id = run.id
              LEFT JOIN workspaces AS workspace ON workspace.id = context.workspace_id
              WHERE version.definition_id = ?1 AND step.node_id = ?2
                AND (step.status NOT IN (?3, ?4, ?5) OR step.reused_from_json IS NOT NULL)
              ORDER BY run.started_at DESC, run.id DESC, step.execution_index DESC LIMIT 1",
-            (id.text().as_str(), node.as_str(), <&str>::from(WorkflowStepStatus::Skipped), <&str>::from(WorkflowStepStatus::Pending), <&str>::from(WorkflowStepStatus::WaitingMemory)),
-            |row| Ok((text_column(row, 0, |text| WorkflowRunId::new(&text))?,
-                       text_column(row, 1, |text| serde_json::from_str(&text))?,
-                       optional_text_column(row, 2, |text| RepoMountId::new(&text))?,
-                       row.get::<_, bool>(3)?, unsigned_integer_column(row, 4)?)),
-        ).optional()? else { return Ok(None); };
+                (
+                    id.text().as_str(),
+                    node.as_str(),
+                    <&str>::from(WorkflowStepStatus::Skipped),
+                    <&str>::from(WorkflowStepStatus::Pending),
+                    <&str>::from(WorkflowStepStatus::WaitingMemory),
+                ),
+                |row| {
+                    Ok((
+                        text_column(row, 0, |text| WorkflowRunId::new(&text))?,
+                        text_column(row, 1, |text| serde_json::from_str(&text))?,
+                        optional_text_column(row, 2, |text| RepoMountId::new(&text))?,
+                        row.get::<_, bool>(3)?,
+                        unsigned_integer_column(row, 4)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
         let (name, mut nodes, trigger_node) = match read_draft(connection, Some(id))? {
             Some(WorkflowDraft::Saved(draft)) => (
                 draft.document.name,

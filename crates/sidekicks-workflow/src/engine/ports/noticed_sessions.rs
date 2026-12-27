@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -36,6 +37,16 @@ impl SessionRunBinder for NoticedSessions {
         _opening_words: &'a str,
         _cancel: &'a mut Option<AppendCancellation>,
     ) -> BoxFuture<'a, Result<RunContextBinding, RunSetupGateError>> {
+        Box::pin(async { Err(RunSetupGateError::Failed(REFUSED_PORT_CALL.into())) })
+    }
+
+    fn bind_child_run(
+        &self,
+        _session_id: SessionId,
+        _workflow_run_id: WorkflowRunId,
+        _parent: WorkflowRunId,
+        _workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<RunContextBinding, RunSetupGateError>> {
         Box::pin(async { Err(RunSetupGateError::Failed(REFUSED_PORT_CALL.into())) })
     }
 

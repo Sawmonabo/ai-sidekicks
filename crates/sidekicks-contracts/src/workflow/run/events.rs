@@ -146,6 +146,14 @@ workflow_run_event! {
         #[schemars(with = "WorkflowStepKey")]
         #[garde(dive)]
         pub parent_step: Option<WorkflowStepKey>,
+        /// The run whose private folder this run works in, absent for chat and repo folders.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowRunId")]
+        pub folder_run_id: Option<WorkflowRunId>,
         /// The trigger node that started it.
         pub trigger: WorkflowRunTrigger,
         /// Its place in its chain.

@@ -95,6 +95,10 @@ impl WorkflowRunStarter {
             node_run.scope,
         );
         let plan_trigger_id = trigger_id.clone();
+        let own_folder = start
+            .receipt
+            .as_ref()
+            .is_some_and(|receipt| receipt.own_folder);
         let (mut plan, pins, trigger_steps) = self
             .pool
             .read(ReadLength::Short, move |connection| {
@@ -103,6 +107,7 @@ impl WorkflowRunStarter {
                 // Step data is reused only from runs that worked in this run's repository.
                 let project = match named_project {
                     Some(project) => Some(project),
+                    None if own_folder => None,
                     None => read_session_project(connection, &session_id)?,
                 };
                 let project = project.as_ref();

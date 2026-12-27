@@ -1,6 +1,6 @@
 //! The folder a run works in: a project session's run bound to that session's workspace, a named
-//! project's run in a workspace of its own, the session's own folder, or a folder the start makes
-//! for the run alone.
+//! project's run in a workspace of its own, the session's own folder, or a private run folder.
+//! A child inherits its caller's checkout or working path.
 
 use std::path::{Path, PathBuf};
 
@@ -14,8 +14,7 @@ use sidekicks_workspace::run_setup_gates::execution_root::context::RunContextBin
 
 use super::{CheckedStart, WorkflowRunStart, WorkflowRunStartError, WorkflowRunStarter};
 
-/// The folder a run works in: the session's, or its own, which the start made and removes when it
-/// ends without a run.
+/// Only a private folder created by this start is removed if the start fails.
 pub(super) enum RunFolder {
     Session(PathBuf),
     Own(StoredTree),
@@ -59,26 +58,42 @@ impl WorkflowRunStarter {
     ) -> Result<PreparedStart, WorkflowRunStartError> {
         let started_at = WireInstant::now();
         let session_id = start.session_id;
-        let binding = match (&checked.project_root, checked.session.shape) {
-            (Some(root), _) => Some(
+        let binding = if let Some(call) = &start.parent_step
+            && let Some(workspace) = call.session_workspace
+        {
+            Some(
                 self.binder
-                    .bind_project_run(session_id, workflow_run_id, root)
-                    .await
-                    .map_err(WorkflowRunStartError::Binding)?,
-            ),
-            // The workflow's name stands for a chat's first message in a new tree's name.
-            (None, SessionShape::Project) => Some(
-                self.binder
-                    .bind_session_run(
+                    .bind_child_run(
                         session_id,
-                        workflow_run_id.text().as_str(),
-                        checked.workflow_name.as_str(),
-                        &mut cancel_before_queue,
+                        workflow_run_id,
+                        call.step.workflow_run_id,
+                        workspace,
                     )
                     .await
-                    .map_err(|error| WorkflowRunStartError::session_binding(error, start))?,
-            ),
-            (None, SessionShape::Chat) => None,
+                    .map_err(WorkflowRunStartError::Binding)?,
+            )
+        } else {
+            match (&checked.project_root, checked.session.shape) {
+                (Some(root), _) => Some(
+                    self.binder
+                        .bind_project_run(session_id, workflow_run_id, root)
+                        .await
+                        .map_err(WorkflowRunStartError::Binding)?,
+                ),
+                // The workflow's name stands for a chat's first message in a new tree's name.
+                (None, SessionShape::Project) => Some(
+                    self.binder
+                        .bind_session_run(
+                            session_id,
+                            workflow_run_id.text().as_str(),
+                            checked.workflow_name.as_str(),
+                            &mut cancel_before_queue,
+                        )
+                        .await
+                        .map_err(|error| WorkflowRunStartError::session_binding(error, start))?,
+                ),
+                (None, SessionShape::Chat) => None,
+            }
         };
         let folder = if let Some(binding) = &binding {
             RunFolder::Session(binding.execution_root().to_path_buf())

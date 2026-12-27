@@ -213,6 +213,8 @@ CREATE TABLE workflow_runs (
   -- The step that started this child, including the attempt and execution.
   parent_step_json          TEXT
                             CHECK(parent_step_json IS NULL OR json_valid(parent_step_json)),
+  -- The run whose private folder this run uses. Finished children can outlive that record.
+  folder_run_id             TEXT,
   -- A retry's predecessor. The start event's retriedMode preserves the original trigger
   -- and posting behavior. If absent, follow retained predecessors in the same session.
   -- NULL on other runs. Run ids are event-sourced, so no foreign key.
@@ -268,6 +270,8 @@ CREATE INDEX idx_workflow_runs_status ON workflow_runs(status)
   WHERE status IN ({going_run_statuses});
 -- Stop them all cancels every run of the chain still going.
 CREATE INDEX idx_workflow_runs_chain ON workflow_runs(chain_root_run_id);
+CREATE INDEX idx_workflow_runs_folder ON workflow_runs(folder_run_id)
+  WHERE folder_run_id IS NOT NULL AND finished_at IS NULL;
 CREATE INDEX idx_workflow_runs_version ON workflow_runs(workflow_version_id);
 -- The runs list pages newest first by start, ties broken by id.
 CREATE INDEX idx_workflow_runs_started ON workflow_runs(started_at, id);
@@ -320,7 +324,6 @@ CREATE TABLE workflow_run_receipts (
   session_id             TEXT NOT NULL,
   workflow_run_id        TEXT NOT NULL UNIQUE,
   source_workflow_run_id TEXT,
-  own_folder             INTEGER NOT NULL CHECK(own_folder IN (0, 1)),
   response_json          TEXT NOT NULL CHECK(json_valid(response_json))
 ) STRICT;
 CREATE INDEX idx_workflow_run_receipts_session ON workflow_run_receipts(session_id);

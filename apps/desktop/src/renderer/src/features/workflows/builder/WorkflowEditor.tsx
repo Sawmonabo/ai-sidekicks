@@ -48,6 +48,7 @@ import { dirtyNodes, type WorkflowIssue } from "./document.js";
 import { fieldIssues } from "./fields.js";
 import { WorkflowCanvas } from "./graph/WorkflowCanvas.js";
 import { Inspector } from "./inspector/Inspector.js";
+import { workflowChoices } from "./parameters.js";
 
 /** Edit an opened workflow. Runs always use a pinned version returned from the service. */
 export function WorkflowEditor(props: {
@@ -80,6 +81,10 @@ export function WorkflowEditor(props: {
   }, [saved?.workflowVersionId]);
   const created = useRef(location.pendingRun);
   const summary = location.definitions?.find((row) => row.id === saved?.id);
+  const kinds = useMemo(
+    () => workflowChoices(start.kinds, location.definitions),
+    [start.kinds, location.definitions],
+  );
   const latest = summary?.lastRun?.workflowRunId;
   // Another trigger may fire while this window is controlling the run it started.
   const [selectedRun, setSelectedRun] = useState(location.copy?.workflowRunId);
@@ -276,7 +281,7 @@ export function WorkflowEditor(props: {
         editing={editing}
         summary={summary}
         locale={locale}
-        kinds={start.kinds}
+        kinds={kinds}
         run={overlay?.run}
         runDocument={overlay?.document}
         location={location}
@@ -488,7 +493,7 @@ export function WorkflowEditor(props: {
           <WorkflowCanvas
             key={versions.comparison?.source.workflowVersionId ?? "draft"}
             comparison={versions.comparison}
-            kinds={start.kinds}
+            kinds={kinds}
             editing={editing}
             run={comparing ? undefined : overlay?.run}
             runDocument={comparing ? undefined : overlay?.document}
@@ -512,7 +517,7 @@ export function WorkflowEditor(props: {
             editing={editing}
             versions={versions}
             close={closeVersions}
-            kinds={start.kinds}
+            kinds={kinds}
           />
         )}
       </div>

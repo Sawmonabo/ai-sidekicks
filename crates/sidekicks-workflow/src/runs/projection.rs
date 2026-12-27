@@ -405,6 +405,7 @@ impl WorkflowRunsFold {
             mode: started.mode,
             trigger: started.trigger.clone(),
             parent_step: started.parent_step.clone(),
+            folder_run_id: started.folder_run_id,
             started_by: started.started_by.clone(),
             chain: started.chain.clone(),
             execution_context: None,

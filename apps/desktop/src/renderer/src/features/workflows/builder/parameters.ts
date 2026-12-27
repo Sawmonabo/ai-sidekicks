@@ -4,12 +4,42 @@ import {
   isWorkflowConditionMet,
   isWorkflowLiteralParam,
 } from "@ai-sidekicks/contracts/workflow/definition/check";
-import type { WorkflowParamSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type {
+  WorkflowNodeKindSpec,
+  WorkflowParamSpec,
+} from "@ai-sidekicks/contracts/workflow/kind";
 
 /** A visible field as shown in both the inspector and the node's summary. */
 export interface VisibleParameter {
   readonly value: unknown;
   readonly mode: "literal" | "fixed" | "expression";
+}
+
+/** Populate the inspector, canvas and version labels from the same live library. */
+export function workflowChoices(
+  kinds: WorkflowNodeKindSpec[],
+  definitions: readonly WorkflowDefinitionSummary[] | undefined,
+): WorkflowNodeKindSpec[] {
+  const option = (row: WorkflowDefinitionSummary) => ({ value: row.id, label: row.name });
+  const options = definitions?.map(option);
+  const callable = definitions
+    ?.filter((row) => row.enabled && row.triggerKind === "trigger.subWorkflow")
+    .map(option);
+  return kinds.map((kind) => {
+    if (!kind.params.some(isWorkflowField)) return kind;
+    const params = kind.params.map((field) => {
+      if (field.type === "collection" || !isWorkflowField(field)) return field;
+      const choices = field.type === "workflow" ? options : callable;
+      return choices === undefined ? field : { ...field, options: choices };
+    });
+    return { ...kind, params };
+  });
+}
+
+/** These fields keep a definition id while showing the workflow's name. */
+export function isWorkflowField(field: WorkflowParamSpec): boolean {
+  return field.type === "workflow" || field.type === "subWorkflow";
 }
 
 /** Resolve a field against its siblings. The agent picker owns its associated binding. */
@@ -28,11 +58,12 @@ export function visibleParameter(
   )
     return undefined;
   const value = params[field.id] ?? field.default;
-  const mode = isWorkflowLiteralParam(kind, field.id)
-    ? "literal"
-    : typeof value === "string" && value.startsWith("=")
-      ? "expression"
-      : "fixed";
+  const mode =
+    field.type === "workflow" || isWorkflowLiteralParam(kind, field.id)
+      ? "literal"
+      : typeof value === "string" && value.startsWith("=")
+        ? "expression"
+        : "fixed";
   return { value, mode };
 }
 

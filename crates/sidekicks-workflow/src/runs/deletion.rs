@@ -92,13 +92,16 @@ const RUNS_PER_DELETE_WRITE: usize = 100;
 
 // A run that is neither going nor parked. A chain's first run holds the chain's
 // count and its answer, which a later run of the chain needs while it is either, so the first run
-// is not deletable while one is.
+// is not deletable while one is. A private folder can also be in use by a child whose
+// caller did not wait for it, even when the folder owner joined a chain already in progress.
 static DELETABLE_RUN_CONDITION: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{finished_run}
   AND NOT EXISTS (SELECT 1 FROM workflow_runs AS later
     WHERE later.chain_root_run_id = run.id AND later.id <> run.id
-      AND (later.status IN ({going}) OR {parked_later}))",
+      AND (later.status IN ({going}) OR {parked_later}))
+  AND NOT EXISTS (SELECT 1 FROM workflow_runs AS child
+    WHERE child.folder_run_id = run.id AND child.finished_at IS NULL)",
         finished_run = finished_run_condition("run"),
         going = *GOING_RUN_STATUSES_SQL,
         parked_later = parked_run_condition("later"),

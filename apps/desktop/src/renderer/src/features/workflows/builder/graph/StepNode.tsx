@@ -1,4 +1,4 @@
-import { visibleParameter } from "../parameters.js";
+import { isWorkflowField, visibleParameter } from "../parameters.js";
 import { PACKAGES_NOT_LOCKED } from "../../components/PackageWarnings.js";
 import { workflowHandlePlacement } from "../../canvas/handles.js";
 import { useEffect, useMemo, useState } from "react";
@@ -215,8 +215,12 @@ function stepSummary({
     if (parameter === undefined) return undefined;
     const { value, mode } = parameter;
     if (mode === "expression") return "Expression";
-    if (field.type === "select")
-      return field.options?.find((option) => option.value === value)?.label;
+    if (field.type === "select" || isWorkflowField(field)) {
+      const label = field.options?.find((option) => option.value === value)?.label;
+      if (label !== undefined || field.type === "select") return label;
+      if (value === undefined) return "Choose a workflow";
+      return field.options === undefined ? "Saved workflow" : "Unavailable workflow";
+    }
     if (field.type === "multiselect" && Array.isArray(value)) {
       return field.options
         ?.filter((option) => value.includes(option.value))

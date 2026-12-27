@@ -134,6 +134,11 @@ impl WorkflowRunStarter {
         let workflow_version_id = start.workflow_version_id;
         let session_id = start.session_id;
         let project_id = start.project_id;
+        let prospective = start
+            .parent_step
+            .as_ref()
+            .map(|call| call.folder.clone())
+            .or(prospective);
         // The workflow's row is read once its version names it.
         let (version, session, project_root) = self
             .pool

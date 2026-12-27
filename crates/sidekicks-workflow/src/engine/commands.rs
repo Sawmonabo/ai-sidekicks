@@ -649,8 +649,8 @@ impl RunReceipt {
         WriteStatement {
             sql: "INSERT INTO workflow_run_receipts (
                 client_idempotency_key, request_hash, workflow_run_id, session_id,
-                source_workflow_run_id, own_folder, response_json)
-                VALUES (@key, @hash, @run, @session, @source, @own, @response)"
+                source_workflow_run_id, response_json)
+                VALUES (@key, @hash, @run, @session, @source, @response)"
                 .into(),
             bindings: StatementBindings::Named(vec![
                 text_binding("@key", self.key.as_str()),
@@ -663,7 +663,6 @@ impl RunReceipt {
                         .as_ref()
                         .map(sidekicks_contracts::wire::id::UuidText::as_str),
                 ),
-                ("@own".into(), i64::from(self.own_folder).into()),
                 text_binding("@response", &response),
             ]),
             expected_row_count: Some(1),

@@ -21,7 +21,7 @@ pub(super) fn kind(children: Arc<ChildWorkflows>) -> NodeKind {
             "displayName": "Execute workflow", "description": "Call another workflow with these items.",
             "icon": "workflow",
             "params": [
-                { "id": "workflow", "label": "Workflow", "type": "string", "required": true },
+                { "id": "workflow", "label": "Workflow", "type": "subWorkflow", "required": true },
                 { "id": "waitForIt", "label": "Wait for it", "type": "boolean", "default": true }
             ],
             "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],

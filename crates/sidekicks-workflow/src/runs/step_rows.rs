@@ -515,7 +515,8 @@ fn keyed_statement(
     }
 }
 
-fn step_key_bindings(step: &WorkflowStepKey) -> [(Cow<'static, str>, Value); 4] {
+/// Bind the whole execution key for a step write or a child admission.
+pub(crate) fn step_key_bindings(step: &WorkflowStepKey) -> [(Cow<'static, str>, Value); 4] {
     [
         text_binding("@workflow_run_id", step.workflow_run_id.text().as_str()),
         text_binding("@node_id", step.node_id.as_str()),

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::future::BoxFuture;
 use serde_json::json;
-use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceState};
+use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowRunChainPlace;
@@ -149,6 +149,17 @@ impl SessionRunBinder for TestBinder {
             }
             Ok(binding)
         })
+    }
+
+    fn bind_child_run(
+        &self,
+        session_id: SessionId,
+        workflow_run_id: WorkflowRunId,
+        parent: WorkflowRunId,
+        workspace_id: WorkspaceId,
+    ) -> BoxFuture<'_, Result<RunContextBinding, RunSetupGateError>> {
+        self.gate
+            .bind_child_run(session_id, workflow_run_id, parent, workspace_id)
     }
 
     fn bind_project_run<'a>(

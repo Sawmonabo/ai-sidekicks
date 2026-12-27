@@ -282,6 +282,10 @@ pub enum WorkflowParamType {
     Session,
     /// One of the person's projects, or none.
     Project,
+    /// A saved workflow to watch for failures.
+    Workflow,
+    /// An enabled workflow that can be called by a step.
+    SubWorkflow,
 }
 
 named_scalar! {

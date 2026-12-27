@@ -50,9 +50,8 @@ static SOURCE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
        JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
       WHERE workspace.workflow_run_id = run.id),
     {pins}, {reference},
-    COALESCE(receipt.own_folder, 0)
+    run.folder_run_id IS NOT NULL
   FROM workflow_runs AS run
-  LEFT JOIN workflow_run_receipts AS receipt ON receipt.workflow_run_id = run.id
   WHERE run.id = @run_id",
         first_mode = FIRST_NON_RETRY_MODE_SQL.as_str(),
         pins = run_start_sql(

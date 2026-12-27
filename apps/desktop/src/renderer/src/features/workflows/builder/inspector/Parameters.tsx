@@ -1,8 +1,9 @@
-import { useId, useRef, useState } from "react";
+import { Fragment, useId, useRef, useState } from "react";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
-import { visibleParameter, type VisibleParameter } from "../parameters.js";
+import { isWorkflowField, visibleParameter, type VisibleParameter } from "../parameters.js";
 import type {
   WorkflowLeafParamSpec,
   WorkflowParamSpec,
@@ -104,19 +105,7 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
               set={set}
             />
           );
-        if (isSecretField(field))
-          return (
-            <SecretField
-              secrets={props.secrets}
-              key={field.id}
-              inspection={inspection}
-              label={field.label + (field.required === true ? " *" : "")}
-              help={field.help}
-              value={value}
-              set={set}
-            />
-          );
-        return (
+        const control = (
           <Parameter
             path={path}
             key={field.id}
@@ -125,6 +114,25 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
             parameter={parameter}
             set={set}
           />
+        );
+        if (!isSecretField(field)) return control;
+        // A sensitive string can also hold ordinary text or an expression.
+        const reference = typeof value === "string" && value.startsWith("secret://");
+        const showText = field.type !== "secret" && !reference;
+        return (
+          <Fragment key={field.id}>
+            {showText && control}
+            <SecretField
+              secrets={props.secrets}
+              inspection={inspection}
+              label={
+                showText ? "Or use a secret" : field.label + (field.required === true ? " *" : "")
+              }
+              help={showText ? undefined : field.help}
+              value={reference ? value : undefined}
+              set={set}
+            />
+          </Fragment>
         );
       })}
     </>
@@ -223,16 +231,32 @@ function Parameter({
           }}
         />
       );
-    if (field.type === "select")
+    const workflow = isWorkflowField(field);
+    if (field.type === "select" || workflow) {
+      const { definitionsFailure } = inspection.location;
+      if (workflow && definitionsFailure !== undefined)
+        return <InlineRefusal {...definitionsFailure} />;
+      const selected = choices.findIndex((choice) => choice.value === value);
+      const missing = workflow && text !== "" && selected === -1;
+      const loading = workflow && field.options === undefined;
+      const empty = workflow && choices.length === 0;
       return (
         <select
           aria-label={label}
-          value={choices.findIndex((choice) => choice.value === value)}
+          disabled={loading || (empty && !missing)}
+          value={missing ? "missing" : selected}
           onChange={(event) => {
             set(choices[Number(event.target.value)]?.value);
           }}
         >
-          <option value={-1}>Choose…</option>
+          <option value={-1}>
+            {loading ? "Loading…" : empty ? "No matching workflows" : "Choose…"}
+          </option>
+          {missing && (
+            <option value="missing" disabled>
+              {loading ? "Saved workflow" : "Unavailable workflow"}
+            </option>
+          )}
           {choices.map((choice, i) => (
             <option key={i} value={i}>
               {choice.label}
@@ -240,6 +264,7 @@ function Parameter({
           ))}
         </select>
       );
+    }
     if (field.type === "multiselect")
       return choices.map((choice, i) => {
         const values: unknown[] = Array.isArray(value) ? value : [];

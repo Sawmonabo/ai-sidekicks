@@ -803,7 +803,7 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionS
         None
     };
     Ok(WorkflowDefinitionSummary {
-        enabled: current && row.get(column(row, "enabled")?)?,
+        enabled: current && trigger.disabled != Some(true) && row.get(column(row, "enabled")?)?,
         schedule,
         last_skipped_fire,
         id: text_column(row, column(row, "id")?, |text| {

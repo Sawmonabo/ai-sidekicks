@@ -30,7 +30,7 @@ use sidekicks_contracts::workflow::run::events::{
     WorkflowChainRunJoinedPayload, WorkflowNodeRun, WorkflowRunStartedPayload,
 };
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
+use sidekicks_contracts::workflow::run::step::record::WorkflowPayloadRef;
 use sidekicks_contracts::workflow::run::trigger::{
     WorkflowRunChainPlace, WorkflowRunMode, WorkflowRunTrigger, WorkflowStartedBy,
     WorkflowTriggerKind,
@@ -57,6 +57,7 @@ use sidekicks_workspace::working_folder::{
 use tokio_util::sync::CancellationToken;
 
 use crate::definitions::kept_values::WorkflowKeptValueStore;
+use crate::definitions::versions::history::current_version_guard;
 use crate::engine::chain::read_chain_question;
 use crate::engine::event_record::{EndedRunFaults, EngineFault, EngineRecorder};
 use crate::engine::partial_run::PARTIAL_RUN_PLAN_STATEMENT_CAPACITY;
@@ -143,8 +144,8 @@ pub(crate) struct WorkflowRunStart {
     pub arrival: WorkflowStartArrival,
     /// Who or what started it.
     pub started_by: WorkflowStartedBy,
-    /// The exact execution that asked for this child run.
-    pub parent_step: Option<WorkflowStepKey>,
+    /// The exact execution that asked for this child run and its recorded placement.
+    pub parent_step: Option<Box<super::children::ChildCall>>,
     /// Its place in its chain.
     pub chain: WorkflowRunChainPlace,
     /// The first item's `json` fills the trigger's declared inputs. Omitted input uses defaults
@@ -583,11 +584,16 @@ impl WorkflowRunStarter {
             receipt,
             mode,
             started_by,
-            parent_step,
+            parent_step: caller,
             chain,
             ..
         } = start;
         let workflow_run_id = prepared.workflow_run_id;
+        let parent_step = caller.as_ref().map(|call| call.step.clone());
+        let folder_run_id = match &prepared.folder {
+            RunFolder::Own(_) => Some(workflow_run_id),
+            RunFolder::Session(_) => caller.as_ref().and_then(|call| call.folder_run_id),
+        };
         let scope_reads = self
             .read_scope(session_id, &checked, prepared.binding.as_ref(), &chain)
             .await?;
@@ -621,6 +627,7 @@ impl WorkflowRunStarter {
             trigger: checked.trigger_node.clone(),
             started_by: started_by.clone(),
             parent_step: parent_step.clone(),
+            folder_run_id,
             chain: chain.clone(),
             execution_context: prepared
                 .binding
@@ -643,6 +650,7 @@ impl WorkflowRunStarter {
                 mode,
                 started_by,
                 parent_step,
+                folder_run_id,
                 trigger: checked.trigger_node.clone(),
                 chain: chain.clone(),
                 provider: checked.provider.clone(),
@@ -673,8 +681,15 @@ impl WorkflowRunStarter {
         let mut transactional_prelude =
             workflow_run_creation_statements(&creation, chain_ask_after);
         transactional_prelude.push(stored.forget_statement());
-        let own_folder = (checked.fire.is_some() && project_id.is_none())
-            || receipt.as_ref().is_some_and(|receipt| receipt.own_folder);
+        let child_guards = caller.as_ref().map(|call| {
+            let first = transactional_prelude.len();
+            transactional_prelude.push(current_version_guard(
+                checked.definition_id,
+                workflow_version_id,
+            ));
+            transactional_prelude.push(call.guard(workflow_run_id));
+            first..transactional_prelude.len()
+        });
         if let Some(receipt) = receipt {
             transactional_prelude.push(receipt.statement(workflow_run_id, session_id));
         }
@@ -764,8 +779,9 @@ impl WorkflowRunStarter {
                     time_zone: TimeZone::system(),
                     environment_rows: Arc::from(scope_reads.environment_rows),
                     kept_values: Arc::from(scope_reads.kept_values),
-                    // A named project is the run's; else the session's own, if any.
-                    project: if own_folder {
+                    project: if let Some(call) = caller {
+                        call.project
+                    } else if folder_run_id.is_some() {
                         None
                     } else {
                         project_id.or(scope_reads.project)
@@ -774,8 +790,13 @@ impl WorkflowRunStarter {
                     place: checked
                         .project_root
                         .map_or(checked.session.place, |root| root.place),
-                    guest_folder: matches!(&prepared.folder, RunFolder::Own(_))
-                        .then(|| crate::wsl::GuestRunFolder::new(self.data_folder.clone())),
+                    guest_folder: matches!(&prepared.folder, RunFolder::Own(_)).then(|| {
+                        crate::wsl::GuestRunFolder::new(
+                            self.data_folder.clone(),
+                            checked.definition_id,
+                            workflow_run_id,
+                        )
+                    }),
                     is_bound: prepared.binding.is_some(),
                     provider: checked.provider,
                     page: self.browser.page(
@@ -812,6 +833,15 @@ impl WorkflowRunStarter {
                 },
             ) if error.refused_statement_index() == Some(CHAIN_ROOT_CHECK_STATEMENT_INDEX) => {
                 Err(WorkflowRunStartError::ChainRootMissing { chain_root_run_id })
+            }
+            (Err(error), _)
+                if child_guards.as_ref().is_some_and(|range| {
+                    error
+                        .refused_statement_index()
+                        .is_some_and(|index| range.contains(&index))
+                }) =>
+            {
+                Err(check::placement_changed().into())
             }
             (Err(error), _) => match &prepared.binding {
                 Some(binding) if error.refused_statement_index() == Some(context_index) => Err(
