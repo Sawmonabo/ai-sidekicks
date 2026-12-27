@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Session } from "electron";
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 import type { PreviewMenuTriggerSet } from "@ai-sidekicks/contracts/preview/page-host";
@@ -35,6 +36,8 @@ interface PageOptions {
 export class PreviewPages implements BrowserPlacementBridge {
   readonly #pages = new Map<string, HostedPage>();
   readonly #options: PageOptions;
+  // One partition per main process. A reconnect replaces only its transport.
+  readonly #partitionId = randomUUID();
   #partition: Session | undefined;
   #client: MainDaemonClient | undefined;
   #epoch = 0;
@@ -100,7 +103,9 @@ export class PreviewPages implements BrowserPlacementBridge {
         });
       });
     }
-    const { folder } = await client.call("preview.page.stagingFolder.read", {});
+    const { folder } = await client.call("preview.page.stagingFolder.read", {
+      partitionId: this.#partitionId,
+    });
     if (epoch !== this.#epoch) return;
     this.#folder = folder;
     for (const page of this.#pages.values()) {

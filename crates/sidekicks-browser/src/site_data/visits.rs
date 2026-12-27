@@ -77,12 +77,12 @@ impl<L: PageLink + 'static> Browser<L> {
     /// Only the registered host can publish visits. Ignore changes from dormant pages.
     pub(crate) async fn record_origins(&self, view: &LivePage) -> Result<()> {
         let held = self.inner.data.owner.lock().await;
-        if self.inner.relay.link.transport_id() != view.owner || view.page.connection.closed() {
+        if self.inner.relay.link.transport_id() != view.owner || !view.page.events().available() {
             return Ok(());
         }
         let visits = view.page.origins().await?;
         if let Some(owner) = view.owner {
-            if *held == Some(owner) {
+            if held.active == Some(owner) {
                 self.inner.pages.visit(&Profile::Desktop, visits).await?;
             }
         } else {

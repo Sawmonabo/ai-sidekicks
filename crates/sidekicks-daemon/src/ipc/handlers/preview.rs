@@ -142,14 +142,19 @@ pub(crate) fn register(
     method!(BrowserSiteDataClear, clear, _request);
 
     let link = Arc::clone(&host);
-    let staging = browser.staging().folder().to_owned();
-    registry.register::<PreviewPageStagingFolderRead, _>(move |_, context| {
+    let pages = Arc::clone(&browser);
+    registry.register::<PreviewPageStagingFolderRead, _>(move |request, context| {
         let link = Arc::clone(&link);
-        let staging = staging.clone();
+        let browser = Arc::clone(&pages);
         async move {
-            verify_host(&link, context.transport_id.0)?;
-            let folder = FilesystemPath::new(staging.to_string_lossy().into_owned())
-                .map_err(|error| HandlerError::Internal(error.into()))?;
+            let owner = verify_host(&link, context.transport_id.0)?;
+            browser
+                .bind_partition(owner, request.partition_id)
+                .await
+                .map_err(failure)?;
+            let folder =
+                FilesystemPath::new(browser.staging().folder().to_string_lossy().into_owned())
+                    .map_err(|error| HandlerError::Internal(error.into()))?;
             Ok(PreviewPageStagingFolderReadResponse { folder })
         }
         .boxed()

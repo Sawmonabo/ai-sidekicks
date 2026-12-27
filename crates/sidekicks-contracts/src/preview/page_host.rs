@@ -29,6 +29,7 @@ use crate::preview::staging::{
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::True;
+use crate::wire::id::ClientUuid;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::number::Number;
@@ -37,6 +38,15 @@ use crate::wire::text::{BoundedText, NonEmptyText, branded_text};
 branded_text! {
     /// A debug-protocol target id: the target behind one page's view.
     pub struct PreviewDebuggerTargetId(1..=usize::MAX);
+}
+
+/// Opening the download staging folder registers the current native partition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PreviewPageStagingFolderReadRequest {
+    /// A fresh id for this launch's partition, stable across helper and service restarts.
+    pub partition_id: ClientUuid,
 }
 
 /// Main reports the debug target behind one page's view, once the view exists.
@@ -502,7 +512,7 @@ methods! {
         /// makes the connection the page host.
         PreviewPageStagingFolderRead = query "preview.page.stagingFolder.read" {
             mutating: false,
-            params: EmptyPayload,
+            params: PreviewPageStagingFolderReadRequest,
             result: PreviewPageStagingFolderReadResponse,
             refusals: [PreviewPageHostAlreadyHeld, AuthCallerRefused],
         },
@@ -664,6 +674,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PreviewMenuTriggerSet>(),
         Definition::read::<PreviewPageMenu>(),
         Definition::read::<PreviewPageMenuReportRequest>(),
+        Definition::read::<PreviewPageStagingFolderReadRequest>(),
         Definition::read::<PreviewPageStagingFolderReadResponse>(),
         Definition::read::<PreviewPageLocalInputReportRequest>(),
         Definition::read::<PreviewStagedFileId>(),

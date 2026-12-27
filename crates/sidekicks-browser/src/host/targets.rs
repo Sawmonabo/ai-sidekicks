@@ -56,6 +56,11 @@ impl<L: PageLink + 'static> Browser<L> {
         let sandboxed = pin
             .or_else(|| live.get(id).map(|page| page.sandboxed))
             .unwrap_or_else(|| self.inner.browsers.sandboxed());
+        // A background page can outlive a desktop round trip and still have owner=None.
+        // Retire its old document before reseeding the sandbox or reusing its target.
+        if admission.is_none() {
+            self.retire_stale(session, live, id).await?;
+        }
         let background = if owner.is_none() {
             Some(
                 self.inner
@@ -72,7 +77,7 @@ impl<L: PageLink + 'static> Browser<L> {
         };
         if let Some(view) = live.get(id)
             && (view.owner != owner
-                || view.page.connection.closed()
+                || !view.page.events().available()
                 || background
                     .as_ref()
                     .is_some_and(|connection| !Arc::ptr_eq(connection, &view.page.connection)))

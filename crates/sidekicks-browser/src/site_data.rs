@@ -36,6 +36,7 @@ use crate::page_link::PageLink;
 use crate::pages::{Refusal, Store};
 use crate::screencast::Viewer;
 
+mod desktop;
 mod secondary;
 mod storage;
 mod visits;
@@ -45,7 +46,7 @@ pub(crate) use visits::{Profile, Visit};
 /// The transport whose profile is current and the sign-ins outside the tab list.
 #[derive(Default)]
 pub(crate) struct SiteData {
-    owner: Mutex<Option<u64>>,
+    owner: Mutex<desktop::Host>,
     sign_ins: Mutex<HashMap<PreviewPageId, Arc<SignIn>>>,
 }
 
@@ -324,51 +325,6 @@ fn statement(sql: &'static str) -> WriteStatement {
 }
 
 impl<L: PageLink + 'static> Browser<L> {
-    /// Replays clears before giving a new desktop access to the shared profile.
-    pub(crate) async fn desktop(&self, owner: u64) -> Result<()> {
-        let mut previous = self.inner.data.owner.lock().await;
-        if *previous == Some(owner) {
-            return Ok(());
-        }
-        let pending = self.inner.pages.pending().await?;
-        for clear in &pending {
-            self.clear_desktop(clear).await?;
-        }
-        // Only the transport that saved a copy can repeat that save after a canceled quit.
-        self.inner
-            .pages
-            .writer
-            .write(vec![
-                statement("DELETE FROM preview_pending_clears"),
-                statement("UPDATE preview_origins SET desktop_copy=0 WHERE desktop_copy"),
-            ])
-            .await?;
-        // Finish any outstanding sign-in before settling the old host. Its
-        // cancellation task may be waiting on this same handoff.
-        let retiring = self
-            .inner
-            .data
-            .sign_ins
-            .lock()
-            .await
-            .iter()
-            .filter(|(_, entry)| entry.owner != Some(owner))
-            .map(|(id, entry)| (id.clone(), entry.viewer.clone()))
-            .collect::<Vec<_>>();
-        for (id, viewer) in retiring {
-            self.finish_sign_in(viewer.as_ref(), &id).await?;
-        }
-        self.inner
-            .browsers
-            .with_primary(false, true, async |connection| {
-                storage::enter(self, owner, &connection).await
-            })
-            .await?;
-        self.inner.relay.link.page_lifetime(Some(owner))?;
-        *previous = Some(owner);
-        Ok(())
-    }
-
     async fn clear_desktop(&self, clear: &Clear) -> Result<()> {
         let link = &self.inner.relay.link;
         match clear {
@@ -410,7 +366,7 @@ impl<L: PageLink + 'static> Browser<L> {
         let held = self.inner.data.owner.lock().await;
         self.inner.relay.link.page_lifetime(Some(owner))?;
         // Main asks even when Preview has never used this partition.
-        if *held == Some(owner) {
+        if held.active == Some(owner) {
             let mut visits = Vec::new();
             for entry in self.inner.data.sign_ins.lock().await.values() {
                 if entry.owner == Some(owner) && !entry.closed.is_cancelled() {
