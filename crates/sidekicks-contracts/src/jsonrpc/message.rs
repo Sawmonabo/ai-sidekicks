@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use crate::jsonrpc::byte_length::json_utf8_byte_length;
+use crate::jsonrpc::byte_length::{json_utf8_byte_length, wire_byte_length};
 use crate::jsonrpc::error_code::JsonRpcErrorCode;
 use crate::jsonrpc::negotiation::CONNECTION_INITIALIZE_METHOD;
 use crate::jsonrpc::refusal::RefusalCode;
@@ -71,6 +71,11 @@ impl JsonRpcId {
     /// Whether the id encodes within [`JSON_RPC_ID_MAX_BYTES`] as JSON. Fails only where the id's
     /// own `Serialize` fails.
     pub fn is_within_bound(&self) -> serde_json::Result<bool> {
+        // A numeric id can round to a short JavaScript value while the response
+        // echoes all its digits. Strings and null have the same length in both.
+        if matches!(self, Self::Number(_)) && wire_byte_length(self)? > JSON_RPC_ID_MAX_BYTES {
+            return Ok(false);
+        }
         Ok(json_utf8_byte_length(self)? <= JSON_RPC_ID_MAX_BYTES)
     }
 }

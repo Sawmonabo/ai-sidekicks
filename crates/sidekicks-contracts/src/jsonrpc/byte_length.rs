@@ -13,7 +13,7 @@
 use std::io;
 
 use serde::Serialize;
-use serde_json::ser::Formatter;
+use serde_json::ser::{CompactFormatter, Formatter};
 
 use crate::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use crate::jsonrpc::message::{JSON_RPC_ID_MAX_BYTES, JSONRPC_VERSION};
@@ -23,9 +23,18 @@ use crate::wire::attachment::collect_attachments;
 /// members carry beside it, since those travel in the same frame. Fails where the value's own
 /// `Serialize` fails or the value holds a raw JSON fragment.
 pub fn json_utf8_byte_length<T: Serialize>(value: &T) -> serde_json::Result<usize> {
+    byte_length(value, EcmaScriptNumbers)
+}
+
+/// Bytes the gateway writes, including the spelling of any number kept as text.
+pub(super) fn wire_byte_length<T: Serialize>(value: &T) -> serde_json::Result<usize> {
+    byte_length(value, CompactFormatter)
+}
+
+fn byte_length<T: Serialize>(value: &T, formatter: impl Formatter) -> serde_json::Result<usize> {
     let (json_bytes, attachments) = collect_attachments(|| {
         let mut serializer =
-            serde_json::Serializer::with_formatter(ByteCount::default(), EcmaScriptNumbers);
+            serde_json::Serializer::with_formatter(ByteCount::default(), formatter);
         value
             .serialize(&mut serializer)
             .map(|()| serializer.into_inner().bytes)
@@ -175,10 +184,7 @@ pub fn fits_response<T: Serialize>(result: &T, growth: usize) -> bool {
     if fits_budget(result, budget).is_err() {
         return false;
     }
-    let mut count = ByteCount::default();
-    let (written, attachments) = collect_attachments(|| serde_json::to_writer(&mut count, result));
-    written.is_ok()
-        && count.bytes + attachments.iter().map(bytes::Bytes::len).sum::<usize>() <= budget
+    wire_byte_length(result).is_ok_and(|bytes| bytes <= budget)
 }
 
 #[cfg(test)]
