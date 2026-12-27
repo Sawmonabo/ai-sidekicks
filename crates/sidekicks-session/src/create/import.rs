@@ -16,6 +16,7 @@ use sidekicks_contracts::provider::account::record::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::UserMessageSentPayload;
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, RunQueuedSessionAgentPayload,
@@ -236,6 +237,10 @@ impl SessionCreation {
                 .flat_map(|turn| &turn.rows)
                 .find_map(|row| match row {
                     ImportedRow::Prompt(text, _) => Some(first_words_of(text.as_str())),
+                    ImportedRow::Spoken(spoken, _) => spoken
+                        .answer_id
+                        .is_none()
+                        .then(|| first_words_of(spoken.text.as_str())),
                     ImportedRow::Event(_) => None,
                 })
         });
@@ -305,6 +310,14 @@ impl ImportedLead<'_> {
     ) -> Result<(), SessionEventDraftError> {
         let session_id = self.session_id;
         let run_id = turn.run_id;
+        if !turn.rows.is_empty()
+            && turn
+                .rows
+                .iter()
+                .all(|row| matches!(row, ImportedRow::Spoken(..)))
+        {
+            return self.append_rows(run_id, turn.rows, appends);
+        }
         let queued = AgentRunQueuedPayload::SessionAgent(RunQueuedSessionAgentPayload {
             session_id,
             run_id,
@@ -365,8 +378,27 @@ impl ImportedLead<'_> {
                 },
             ),
         )?);
-        for row in turn.rows {
+        self.append_rows(run_id, turn.rows, appends)?;
+        appends.push(change(RunState::Running, 3, turn.end)?);
+        Ok(())
+    }
+
+    fn append_rows(
+        &self,
+        run_id: RunId,
+        rows: Vec<ImportedRow>,
+        appends: &mut Vec<Append>,
+    ) -> Result<(), SessionEventDraftError> {
+        let session_id = self.session_id;
+        for row in rows {
             match row {
+                ImportedRow::Spoken(spoken, occurred_at) => appends.push((
+                    crate::voice::spoken_message(session_id, None, spoken)?,
+                    SessionEventLinkage {
+                        occurred_at,
+                        ..SessionEventLinkage::default()
+                    },
+                )),
                 ImportedRow::Event(draft) => appends.push((*draft, SessionEventLinkage::default())),
                 ImportedRow::Prompt(message, occurred_at) => {
                     let sent = UserMessageSentPayload {
@@ -397,7 +429,6 @@ impl ImportedLead<'_> {
                 }
             }
         }
-        appends.push(change(RunState::Running, 3, turn.end)?);
         Ok(())
     }
 }

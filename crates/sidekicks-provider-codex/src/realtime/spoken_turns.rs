@@ -10,6 +10,30 @@ use crate::app_server_protocol::{
 };
 
 const MAX_SPEECH_TOKENS: usize = 990;
+const HANDOFF: &str = "<realtime_delegation>";
+const TRANSCRIPT: &str = "<transcript_delta>";
+
+/// Raw diagnostics must exclude even a quoted handoff in a nested history result.
+/// The service normally sends literal delimiters. Check decoded strings when a
+/// JSON Unicode escape could conceal a delimiter, withholding unreadable payloads.
+pub(crate) fn contains_handoff(text: &str) -> bool {
+    fn marked(text: &str) -> bool {
+        text.contains(HANDOFF)
+            || text.contains(TRANSCRIPT)
+            || text.contains("transcript_tail_flush")
+    }
+    fn has_marker(value: &Value) -> bool {
+        match value {
+            Value::String(text) => marked(text),
+            Value::Array(items) => items.iter().any(has_marker),
+            Value::Object(fields) => fields.values().any(has_marker),
+            _ => false,
+        }
+    }
+    marked(text)
+        || (text.contains("\\u")
+            && !serde_json::from_str::<Value>(text).is_ok_and(|value| !has_marker(&value)))
+}
 
 #[derive(Default)]
 pub(super) struct SpokenTurns {
@@ -66,7 +90,10 @@ impl SpokenTurns {
         let kind = item.get("type")?.as_str()?;
         match (method, kind) {
             (ITEM_STARTED_METHOD, "userMessage") => {
-                if let Some(input) = delegation(item) {
+                if let Some(handoff) = delegation(item.as_object()?)
+                    && !handoff.tail
+                {
+                    let input = handoff.input.trim().to_owned();
                     if self.typed && self.latest_voice.as_ref() == Some(&input) {
                         return None;
                     }
@@ -110,7 +137,23 @@ impl SpokenTurns {
     }
 }
 
-fn delegation(item: &Value) -> Option<String> {
+/// A possible native handoff. History must also establish the originating call.
+pub(crate) struct Handoff<'a> {
+    /// Exact native input envelope for comparison with acceptance receipts.
+    pub(crate) envelope: &'a str,
+    /// Unescaped request, or the service's instruction on a tail flush.
+    pub(crate) input: String,
+    /// Prior speaker lines that the service handed to the coding turn.
+    pub(crate) transcript: Option<String>,
+    /// A flush is context only and must never request a spoken answer.
+    pub(crate) tail: bool,
+}
+
+/// The native writer emits exactly one unannotated part, without a client id.
+pub(crate) fn delegation(item: &Map<String, Value>) -> Option<Handoff<'_>> {
+    if item.get("clientId").is_some_and(|id| !id.is_null()) {
+        return None;
+    }
     let [part] = item.get("content")?.as_array()?.as_slice() else {
         return None;
     };
@@ -123,22 +166,34 @@ fn delegation(item: &Value) -> Option<String> {
     {
         return None;
     }
-    let body = part
-        .get("text")?
-        .as_str()?
-        .trim()
-        .strip_prefix("<realtime_delegation>")?
-        .strip_suffix("</realtime_delegation>")?;
-    if body.contains("<source>transcript_tail_flush</source>") {
-        return None;
-    }
-    let (_, input) = body.split_once("<input>")?;
-    let (input, _) = input.split_once("</input>")?;
-    Some(
-        input
-            .trim()
-            .replace("&lt;", "<")
+    let envelope = part.get("text")?.as_str()?;
+    let body = envelope
+        .strip_prefix(HANDOFF)?
+        .strip_prefix('\n')?
+        .strip_suffix("\n</realtime_delegation>")?;
+    let tail = body.strip_prefix("  <source>transcript_tail_flush</source>\n");
+    let (input, rest) = tail
+        .unwrap_or(body)
+        .strip_prefix("  <input>")?
+        .split_once("</input>")?;
+    let decode = |text: &str| {
+        text.replace("&lt;", "<")
             .replace("&gt;", ">")
-            .replace("&amp;", "&"),
-    )
+            .replace("&amp;", "&")
+    };
+    let transcript = if rest.is_empty() {
+        None
+    } else {
+        Some(decode(
+            rest.strip_prefix("\n  ")?
+                .strip_prefix(TRANSCRIPT)?
+                .strip_suffix("</transcript_delta>")?,
+        ))
+    };
+    Some(Handoff {
+        envelope,
+        input: decode(input),
+        transcript,
+        tail: tail.is_some(),
+    })
 }

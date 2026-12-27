@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::voice::{
     VoiceCallAgentTranscriptDoneFrame, VoiceCallAgentTranscriptDoneKind, VoiceCallClosedCause,
@@ -14,7 +16,7 @@ use sidekicks_contracts::voice::{
     VoiceCallStoppedFrame, VoiceCallUserTranscriptDeltaFrame, VoiceCallUserTranscriptDeltaKind,
     VoiceCallUserTranscriptDoneFrame, VoiceCallUserTranscriptDoneKind,
 };
-use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText, TextError, is_blank};
 use sidekicks_ipc::stream::feed::Feed;
 use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
@@ -42,6 +44,27 @@ pub struct Utterance {
     pub assistant: bool,
     /// The spoken words.
     pub text: String,
+}
+
+/// A completed utterance, either live or read from the provider's history.
+pub struct SpokenMessage {
+    /// The words heard or spoken.
+    pub text: MessageText,
+    /// Only a spoken answer carries the provider's segment id.
+    pub answer_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
+}
+
+impl SpokenMessage {
+    /// A blank segment carries no transcript row.
+    pub fn new(text: String, answer_id: Option<String>) -> Result<Option<Self>, TextError> {
+        if is_blank(&text) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            text: MessageText::new(text)?,
+            answer_id: answer_id.map(FreeFormText::new).transpose()?,
+        }))
+    }
 }
 
 /// The same estimate governs context admission and final answers.

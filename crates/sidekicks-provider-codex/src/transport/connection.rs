@@ -742,9 +742,14 @@ impl ConnectionShared {
             .unwrap_or_else(|| "it closed".to_owned())
     }
 
-    // Call only for a classified frame without a login challenge or credential.
-    async fn record(&self, bytes: &[u8]) {
-        if let Some(raw_messages) = &self.raw_messages {
+    // A classified ordinary item or history page can still carry a spoken handoff.
+    async fn record(&self, bytes: &[u8], text: &str) {
+        if let Some(raw_messages) = &self.raw_messages
+            && raw_messages
+                .port()
+                .is_some_and(|recorder| recorder.is_recording())
+            && !crate::realtime::contains_handoff(text)
+        {
             record_raw_provider_message(raw_messages, || DESCRIPTOR.provider_id(), bytes).await;
         }
     }

@@ -20,6 +20,7 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::record_reading::ConversationAnchor;
 use crate::run::state_entry::{RunStateEntry, RunStateReport};
 use crate::runtime_binding::store::RuntimeBinding;
+use crate::voice::call::SpokenMessage;
 
 /// One scan of the person's own conversations, including files that could not be opened.
 #[derive(Default)]
@@ -85,6 +86,8 @@ pub struct ImportedConversation {
 pub enum ImportedRow {
     /// A prompt the person sent and its timestamp, where recorded.
     Prompt(MessageText, Option<WireInstant>),
+    /// A spoken exchange has no run of its own, even between two tool events.
+    Spoken(SpokenMessage, Option<WireInstant>),
     /// An assistant or tool event, with its stored body.
     Event(Box<SessionEventDraft>),
 }

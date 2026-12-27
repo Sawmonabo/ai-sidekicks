@@ -1,11 +1,13 @@
 //! Copy the person's active and archived conversations through the app-server's paged reads.
 
+mod timeline;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -225,13 +227,18 @@ impl CodexDriver {
         request: &ConversationRead,
     ) -> Result<Vec<ImportedTurn>, CodexError> {
         let shells = self.shells.snapshot();
+        let thread = &request.provider_session_id;
+        if let Some(turns) = timeline::read(connection, request, &shells.line_shells).await? {
+            return Ok(turns);
+        }
+        // Archived stores can serve turns and sealed speech independently.
+        // A server without either speech API still serves the ordinary conversation.
         let mut turns = Vec::new();
         let mut cursor = None;
         let mut cursors = CodexPageCursors::default();
-        let binding_id = mint_runtime_binding_id();
         while let Some(page) = read_turns_page(
             connection,
-            &request.provider_session_id,
+            thread,
             cursor,
             CODEX_TURNS_PAGE_LIMIT,
             TurnItemsView::Full,
@@ -243,16 +250,10 @@ impl CodexDriver {
                 let mut source: RecordedTurn = serde_json::from_str(raw.get()).map_err(internal)?;
                 source
                     .recorded
-                    .load_items(connection, &request.provider_session_id)
+                    .load_items(connection, thread)
                     .await
                     .map_err(CodexError::Driver)?;
-                turns.push(mapped_turn(
-                    &mut source,
-                    request.session_id,
-                    request.agent_id,
-                    binding_id.clone(),
-                    &shells.line_shells,
-                )?);
+                turns.push(source);
             }
             cursor = cursors.next(THREAD_TURNS_LIST_METHOD, page.next_cursor)?;
             if cursor.is_none() {
@@ -260,7 +261,7 @@ impl CodexDriver {
             }
         }
         turns.reverse();
-        Ok(turns)
+        timeline::from_turns(connection, request, turns, &shells.line_shells).await
     }
 }
 
@@ -320,7 +321,7 @@ fn mapped_turn(
         .started_at
         .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
         .and_then(WireInstant::from_timestamp);
-    let mut turn = ImportedTurn::new(at.clone());
+    let mut turn = ImportedTurn::new(at);
     turn.end = recorded_codex_turn_end(turn.run_id, &source.status, source.error.as_ref());
     let run = CodexRowRun {
         session_id,
@@ -329,23 +330,36 @@ fn mapped_turn(
         binding_id,
     };
     for item in source.recorded.items.drain(..) {
-        if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE) {
-            if let Some(inputs) = item.get("content").and_then(Value::as_array) {
-                let words = inputs
-                    .iter()
-                    .filter_map(|input| input.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                turn.prompt(MessageText::new(words).map_err(internal)?, at.clone());
-            }
-        } else {
-            let rows = recorded_codex_item(&item, &run, shells).map_err(CodexError::Driver)?;
-            for (row, timestamp) in rows {
-                turn.record(row, timestamp);
-            }
-        }
+        map_item(&mut turn, &item, &run, shells)?;
     }
     Ok(turn)
+}
+
+fn map_item(
+    turn: &mut ImportedTurn,
+    item: &Map<String, Value>,
+    run: &CodexRowRun,
+    shells: &Arc<[PathBuf]>,
+) -> Result<(), CodexError> {
+    if item_type(item) == Some(USER_MESSAGE_ITEM_TYPE) {
+        if let Some(inputs) = item.get("content").and_then(Value::as_array) {
+            let words = inputs
+                .iter()
+                .filter_map(|input| input.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n");
+            turn.prompt(
+                MessageText::new(words).map_err(internal)?,
+                turn.occurred_at.clone(),
+            );
+        }
+    } else {
+        let rows = recorded_codex_item(item, run, shells).map_err(CodexError::Driver)?;
+        for (row, timestamp) in rows {
+            turn.record(row, timestamp);
+        }
+    }
+    Ok(())
 }
 
 fn internal(error: impl std::error::Error + Send + Sync + 'static) -> CodexError {

@@ -32,6 +32,8 @@ const CODEX_SENT_TYPES: &[&str] = &[
     "ThreadStartParams",
     "ThreadMetadataUpdateParams",
     "ThreadRealtimeStartParams",
+    "ThreadRealtimeListParams",
+    "ThreadTimelineListParams",
     "ThreadRealtimeStopParams",
     "AccountVoiceSettingsReadParams",
     "ThreadRealtimeAppendSpeechParams",

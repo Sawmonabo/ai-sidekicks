@@ -101,11 +101,9 @@ async fn record_hook_input(
     if let Some(messages) = messages.port()
         && messages.is_recording()
     {
-        messages
-            .record(
-                crate::DESCRIPTOR.provider_id(),
-                serde_json::to_string(input).expect("a JSON object serializes"),
-            )
-            .await;
+        let text = serde_json::to_string(input).expect("a JSON object serializes");
+        if !crate::realtime::contains_handoff(&text) {
+            messages.record(crate::DESCRIPTOR.provider_id(), text).await;
+        }
     }
 }

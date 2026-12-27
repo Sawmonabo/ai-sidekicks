@@ -44,6 +44,7 @@ mod frames;
 mod spoken_turns;
 mod voices;
 
+pub(crate) use spoken_turns::{contains_handoff, delegation};
 pub(crate) use voices::thread_call_model;
 
 /// All call operations and events, including extensions not recognized by this driver.

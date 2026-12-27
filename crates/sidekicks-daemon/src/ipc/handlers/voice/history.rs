@@ -8,23 +8,20 @@ use std::time::Duration;
 
 use futures::future::BoxFuture;
 use rusqlite::named_params;
-use sidekicks_contracts::event::declared_variants::{AgentOutputPayload, VoiceAgentOutputPayload};
+use sidekicks_contracts::event::declared_variants::AgentOutputPayload;
 use sidekicks_contracts::event::envelope::HydratedSessionEventContent;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::queue::{MessageText, UserMessageSentPayload};
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::voice::MessageOrigin;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::pricing::quote::quote_call;
 use sidekicks_provider::pricing::store::HeldPriceList;
-use sidekicks_provider::voice::call::{CallLog, Utterance, estimated_tokens};
-use sidekicks_session::auto_title::message_first_words;
+use sidekicks_provider::voice::call::{CallLog, SpokenMessage, Utterance, estimated_tokens};
 use sidekicks_session::idle_sleep::SleepHold;
+use sidekicks_session::voice::spoken_message;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
@@ -185,47 +182,11 @@ impl CallLog for SpokenLog {
         answer_id: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
-            let session_id = self.session;
-            let draft = if let Some(id) = answer_id {
-                let event = SessionEvent::AgentMessageSent(AgentOutputPayload::Voice(
-                    VoiceAgentOutputPayload {
-                        session_id,
-                        origin: MessageOrigin::Value,
-                        provider_message_id: FreeFormText::new(id.to_owned())?,
-                        run_id: None,
-                        provider_block: None,
-                        source_epoch: None,
-                        source_position: None,
-                        content_type: Some(FreeFormText::new("text/plain".to_owned())?),
-                        content_length: None,
-                        content_encoding: None,
-                    },
-                ));
-                SessionEventDraft::of_session(session_id, &event)?
-                    .with_content_body(text.to_owned())
-            } else {
-                SessionEventDraft::new(
-                    UserMessageSentPayload {
-                        attachments: Vec::new(),
-                        mentions: Vec::new(),
-                        file_mentions: Vec::new(),
-                        session_id,
-                        actor: FreeFormText::new(self.device.as_str().to_owned())?,
-                        device_id: Some(self.device.clone()),
-                        origin: Some(MessageOrigin::Value),
-                        message: MessageText::new(text.to_owned())?,
-                        first_words: message_first_words(text, &[]),
-                        queue_item_id: None,
-                        client_idempotency_key: None,
-                        run_id: None,
-                        answers_question_id: None,
-                        answer_pages: None,
-                        plan_message: None,
-                        cloud_task: None,
-                    },
-                    SessionEvent::UserMessageSent,
-                )?
+            let Some(spoken) = SpokenMessage::new(text.to_owned(), answer_id.map(str::to_owned))?
+            else {
+                return Ok(());
             };
+            let draft = spoken_message(self.session, Some(self.device.clone()), spoken)?;
             self.appender
                 .append(draft, SessionEventLinkage::default())
                 .await?;

@@ -126,6 +126,16 @@ impl TerminalRead {
                     Some(message.into_string()),
                 ),
                 ImportedRow::Prompt(..) => continue,
+                ImportedRow::Spoken(spoken, _) => {
+                    let kind = if spoken.answer_id.is_some() {
+                        SessionEventType::AgentMessageSent
+                    } else if self.answer_only {
+                        continue;
+                    } else {
+                        SessionEventType::UserMessageSent
+                    };
+                    (kind, Map::new(), Some(spoken.text.into_string()))
+                }
                 ImportedRow::Event(event) => {
                     let kind = event.event_type();
                     match kind {

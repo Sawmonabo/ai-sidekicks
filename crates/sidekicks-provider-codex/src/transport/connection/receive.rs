@@ -93,7 +93,7 @@ impl ConnectionShared {
             return;
         }
         if permits_recording(&method) {
-            self.record(bytes).await;
+            self.record(bytes, &text).await;
             if self.retired.is_cancelled() {
                 return;
             }
@@ -174,7 +174,7 @@ impl ConnectionShared {
             return;
         };
         if !private {
-            self.record(bytes).await;
+            self.record(bytes, text).await;
         }
         // Ids only increase on this socket. After recording, a withdrawn
         // slot cannot belong to a later request.

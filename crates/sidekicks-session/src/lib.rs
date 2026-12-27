@@ -48,5 +48,6 @@ pub mod tags;
 pub mod tool_server_switch_offs;
 pub mod transcript;
 pub mod usage_record;
+pub mod voice;
 pub mod waiting_changes;
 pub mod working_folder;
