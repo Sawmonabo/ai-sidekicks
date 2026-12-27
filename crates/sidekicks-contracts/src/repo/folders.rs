@@ -264,6 +264,14 @@ pub enum MachineFolderPathSegment {
         name: FilesystemPath,
         /// Its path.
         path: FilesystemPath,
+        /// This segment is the service account's home in this place.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        home: Option<True>,
     },
 }
 
@@ -328,6 +336,15 @@ pub struct MachineFolderListFolderResponse {
     pub place: Option<Place>,
     /// The folder in view.
     pub path: FilesystemPath,
+    /// The lossless Windows form of a distribution folder, for fields accepting only
+    /// one native path. Mount requests use the original path and place.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FilesystemPath")]
+    pub host_path: Option<FilesystemPath>,
     /// The path's segments, at least the folder in view.
     pub segments: BoundedVec<MachineFolderPathSegment, 1, { usize::MAX }>,
     /// Its folders.

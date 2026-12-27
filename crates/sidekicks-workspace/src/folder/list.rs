@@ -262,6 +262,17 @@ impl FolderListService {
             segments.insert(0, MachineFolderPathSegment::Top {});
             listing.segments = BoundedVec::new(segments).expect("a folder has a root");
         }
+        if let Some(Place::Wsl(distro)) = &place {
+            let path = listing.path.as_str();
+            let host = sidekicks_platforms::wsl::host_path(Some(distro), Path::new(path));
+            // WSL escapes names into the private-use range. An ambiguous name must
+            // never choose a different folder in a field that cannot carry a place.
+            listing.host_path = sidekicks_platforms::distribution_of(&host)
+                .filter(|decoded| {
+                    decoded.distro == distro.distro.as_str() && decoded.linux_path == path
+                })
+                .and_then(|_| wire_path(host.as_os_str()).ok());
+        }
         listing.place = place;
         Ok(MachineFolderListResponse::Folder(listing))
     }
@@ -308,7 +319,8 @@ impl FolderListService {
             top: None,
             place: None,
             path: wire_path(folder.as_os_str()).map_err(FolderListError::PathNotSendable)?,
-            segments: segments_of(&folder)?,
+            host_path: None,
+            segments: segments_of(&folder, &self.home_folder)?,
             entries,
             more,
         })
@@ -627,6 +639,7 @@ fn entry_of(folder: &Path, name: &OsStr) -> Option<(PathBuf, MachineFolderListEn
 // share and the root after it are one step.
 fn segments_of(
     folder: &Path,
+    home: &Path,
 ) -> Result<BoundedVec<MachineFolderPathSegment, 1, { usize::MAX }>, FolderListError> {
     let mut walked = PathBuf::new();
     let mut segments = Vec::new();
@@ -642,6 +655,7 @@ fn segments_of(
         segments.push(MachineFolderPathSegment::Folder {
             name: wire_path(name).map_err(FolderListError::PathNotSendable)?,
             path: wire_path(walked.as_os_str()).map_err(FolderListError::PathNotSendable)?,
+            home: (walked == home).then(True::default),
         });
     }
     Ok(BoundedVec::new(segments).expect("a complete location's root is its first segment"))
