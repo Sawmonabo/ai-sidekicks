@@ -206,6 +206,10 @@ function makeHookFixture(hookName, hookBody) {
   spawnSync("git", ["init", "-q", root], { encoding: "utf8" });
   mkdirSync(join(root, "tools"), { recursive: true });
   copyFileSync(LOCK_SCRIPT, join(root, "tools", "lefthook-worktree-lock.mjs"));
+  copyFileSync(
+    join(TOOLS_DIRECTORY, "decimal-integer.mjs"),
+    join(root, "tools", "decimal-integer.mjs"),
+  );
   copyFileSync(RC_SCRIPT, join(root, "tools", "lefthook-rc.sh"));
   const hookPath = join(root, hookName);
   writeFileSync(

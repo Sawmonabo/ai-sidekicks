@@ -23,6 +23,7 @@ import {
   linkSync,
   mkdirSync,
   readFileSync,
+  rmdirSync,
   rmSync,
   statSync,
   unlinkSync,
@@ -30,6 +31,7 @@ import {
 } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
+import { decimalInteger } from "./decimal-integer.mjs";
 
 const LOCK_FILE_NAME = "lefthook-unstaged-backup.lock";
 const BREAK_SLOT_SUFFIX = ".break";
@@ -52,13 +54,13 @@ function sleepSynchronously(durationMs) {
 }
 
 /** Signal 0 only probes the pid: `EPERM` means another user owns it, only `ESRCH` means gone. */
-function isProcessAlive(processId) {
-  if (!Number.isInteger(processId) || processId <= 0) return false;
+function ownerIsGone(holder, staleAfterMs) {
+  if (holder.record === null || holder.ageMs < staleAfterMs) return false;
   try {
-    process.kill(processId, 0);
-    return true;
+    process.kill(holder.record.ownerPid, 0);
+    return false;
   } catch (error) {
-    return error.code === "EPERM";
+    return error.code === "ESRCH";
   }
 }
 
@@ -88,9 +90,20 @@ function readLockHolder(lockPath) {
   }
   let record = null;
   try {
-    record = JSON.parse(readFileSync(lockPath, "utf8"));
+    const parsed = JSON.parse(readFileSync(lockPath, "utf8"));
+    if (
+      Number.isSafeInteger(parsed?.ownerPid) &&
+      parsed.ownerPid > 0 &&
+      Number.isSafeInteger(parsed.acquiredAtMs) &&
+      parsed.acquiredAtMs > 0 &&
+      typeof parsed.worktree === "string" &&
+      typeof parsed.hookName === "string" &&
+      typeof parsed.acquiredAt === "string"
+    ) {
+      record = parsed;
+    }
   } catch {
-    // An unparseable file is still a lock, held by an unknown owner and breakable only by age.
+    // Even an old file can still belong to a live shell. Leave an unknown owner alone.
   }
   return { record, inode: fileStat.ino, ageMs: Date.now() - fileStat.mtimeMs };
 }
@@ -119,32 +132,23 @@ function breakStaleLock(lockPath, observedHolder, staleAfterMs) {
     mkdirSync(breakSlotPath);
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
-    // Another waiter is mid-break, or crashed holding the slot. A live break lasts microseconds,
-    // so a slot older than the stale window is abandoned.
-    let breakSlotStat;
-    try {
-      breakSlotStat = statSync(breakSlotPath);
-    } catch (statError) {
-      if (statError.code === "ENOENT") return false;
-      throw statError;
-    }
-    if (Date.now() - breakSlotStat.mtimeMs >= staleAfterMs) {
-      rmSync(breakSlotPath, { recursive: true, force: true });
-    }
+    // Even an old slot may belong to a waiter paused just before unlink.
     return false;
   }
   try {
     const currentHolder = readLockHolder(lockPath);
     if (currentHolder === null) return false;
     if (currentHolder.inode !== observedHolder.inode) return false;
-    if (currentHolder.record?.acquiredAtMs !== observedHolder.record?.acquiredAtMs) return false;
+    if (!ownerIsGone(currentHolder, staleAfterMs)) return false;
+    if (currentHolder.record.ownerPid !== observedHolder.record.ownerPid) return false;
+    if (currentHolder.record.acquiredAtMs !== observedHolder.record.acquiredAtMs) return false;
     unlinkSync(lockPath);
     return true;
   } catch (error) {
     if (error.code === "ENOENT") return false;
     throw error;
   } finally {
-    rmSync(breakSlotPath, { recursive: true, force: true });
+    rmdirSync(breakSlotPath);
   }
 }
 
@@ -187,8 +191,7 @@ function acquireLock({
 
     const holder = readLockHolder(lockPath);
     if (holder !== null) {
-      const ownerIsGone = !isProcessAlive(holder.record?.ownerPid);
-      if (ownerIsGone && holder.ageMs >= staleAfterMs) {
+      if (ownerIsGone(holder, staleAfterMs)) {
         breakStaleLock(lockPath, holder, staleAfterMs);
       } else if (!announcedWait) {
         announcedWait = true;
@@ -228,8 +231,8 @@ function parseCommandLine(argv) {
 
 function requireInteger(options, key) {
   const raw = options[key];
-  const value = Number.parseInt(raw ?? "", 10);
-  if (!Number.isInteger(value) || value <= 0) {
+  const value = decimalInteger(raw);
+  if (value === undefined || value === 0) {
     throw new LockUsageError(
       `--${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)} must be a positive integer`,
     );
@@ -271,7 +274,8 @@ function runCommandLine(argv, { stderr = process.stderr } = {}) {
       `lefthook: timed out waiting for ${basename(lockPath)}; held by ` +
         `${describeHolder(result.holder)}.\n` +
         `lefthook: refusing the commit rather than sharing lefthook's unstaged-changes backup.\n` +
-        `lefthook: if that process is gone, delete ${lockPath} and retry.\n`,
+        `lefthook: wait for commits in all worktrees to finish. Only after confirming no hook or waiter remains, ` +
+        `remove the abandoned ${basename(lockPath)} file and the empty ${basename(lockPath)}${BREAK_SLOT_SUFFIX} directory in the common Git directory.\n`,
     );
     return 1;
   }

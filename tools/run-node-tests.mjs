@@ -12,6 +12,7 @@
 import { globSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { decimalInteger } from "./decimal-integer.mjs";
 
 const GLOB_METACHARACTERS = /[*?]/;
 
@@ -48,11 +49,10 @@ function parseArguments(argv) {
   let minimumFiles = 0;
 
   for (const argument of argv) {
-    const minFilesMatch = /^--min-files(?:=(.*))?$/.exec(argument);
+    const minFilesMatch = /^--min-files(?:=(.*))?$/s.exec(argument);
     if (minFilesMatch) {
-      const rawValue = minFilesMatch[1];
-      const parsed = Number(rawValue);
-      if (rawValue === undefined || !Number.isInteger(parsed) || parsed < 0) {
+      const parsed = decimalInteger(minFilesMatch[1]);
+      if (parsed === undefined) {
         throw new Error(
           `--min-files requires a non-negative integer in \`--min-files=N\` form, got: ${argument}`,
         );
