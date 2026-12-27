@@ -13,20 +13,26 @@ import { sessionRestore, type SessionRestore } from "../restore.js";
 export function useRestorePrompt(
   session: SessionStore,
   location: string | undefined,
-): { readonly restore: SessionRestore; readonly prompt: RestorePromptProps | undefined } {
+): {
+  readonly restore: SessionRestore;
+  readonly prompt: RestorePromptProps | undefined;
+  readonly checkingReceipt: boolean;
+} {
   const bridge = usePlatformBridge();
   const restore = sessionRestore(session, bridge, useBridgeClock());
-  const reading = useSyncExternalStore(restore.subscribe, () => {
+  const current = useSyncExternalStore(restore.subscribe, () => {
     const active = restore.snapshot();
-    const owner = active?.checkReceipt === undefined ? active?.location : undefined;
-    return owner === location ? active : undefined;
+    if (location === undefined) return active?.checkReceipt === undefined ? undefined : active;
+    return active?.location === location ? active : undefined;
   });
+  const checkingReceipt = current?.checkReceipt !== undefined;
+  const reading = checkingReceipt && location !== undefined ? undefined : current;
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(bridge),
     location !== undefined && (reading?.question?.preview.alsoChangedBy.length ?? 0) > 0,
   );
   if (reading === undefined) {
-    return { restore, prompt: undefined };
+    return { restore, prompt: undefined, checkingReceipt };
   }
   const prompt: RestorePromptProps = {
     reading,
@@ -40,5 +46,5 @@ export function useRestorePrompt(
       void restore.confirm(reading);
     },
   };
-  return { restore, prompt };
+  return { restore, prompt, checkingReceipt };
 }

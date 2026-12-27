@@ -7,21 +7,33 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::session::restore::{
     SessionRestore, SessionRestorePreview, SessionRestorePreviewRequest, SessionRestoreReceipt,
-    SessionRestoreRequest,
+    SessionRestoreReceiptRequest, SessionRestoreReceiptResponse, SessionRestoreRequest,
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_queue::service::undo::order::{UndoError, UndoService};
+use sidekicks_recovery::divergence::{RecoveryDecisionError, RecoveryDecisions};
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
+
+use crate::ipc::handlers::run::recovery::RunRecovery;
 
 /// The restore methods share the queue, captures and checkout locks.
 pub(crate) struct RestoreMethods {
-    /// Serializes restore attempts per session.
-    pub(crate) undo: Arc<UndoService>,
-    /// Reads and restores the files in the queue's reach.
-    pub(crate) files: Arc<CheckpointFiles>,
+    undo: Arc<UndoService>,
+    files: Arc<CheckpointFiles>,
+    decisions: Arc<RecoveryDecisions>,
+}
+
+impl From<&RunRecovery> for RestoreMethods {
+    fn from(recovery: &RunRecovery) -> Self {
+        Self {
+            undo: Arc::clone(&recovery.undo),
+            files: Arc::clone(&recovery.files),
+            decisions: Arc::clone(&recovery.decisions),
+        }
+    }
 }
 
 /// Registers the dry run, undo and receipt. A duplicate method fails the start.
@@ -46,23 +58,53 @@ pub(crate) fn register_restore(
     )?;
     let receipt = Arc::clone(&restore);
     registry.register::<SessionRestoreReceipt, _>(
-        move |request: SessionRestoreRequest, context: HandlerContext| {
+        move |request: SessionRestoreReceiptRequest, context: HandlerContext| {
             let receipt = Arc::clone(&receipt);
             async move {
                 let device = context.calling_device(SessionRestoreReceipt::DESCRIPTOR.method)?;
-                receipt
-                    .undo
-                    .receipt(&request, &device)
-                    .await
-                    .map_err(|error| {
-                        let code = match error.refusal_code() {
-                            RefusalCode::SessionNotFound => RefusalCode::SessionNotFound,
-                            _ => RefusalCode::SessionRestoreFailed,
+                match request {
+                    SessionRestoreReceiptRequest::Restore { request } => {
+                        receipt.undo.receipt(&request, &device, None).await
+                    }
+                    SessionRestoreReceiptRequest::Recovery { question, undo } => {
+                        // Resolution and restart both take the run before the session.
+                        // Only the request recorded at the cut can identify this receipt.
+                        let run = question.run_id;
+                        let (_hold, saved) = match receipt
+                            .decisions
+                            .recorded_undo(run, question.question_id.receipt_key())
+                            .await
+                        {
+                            Ok(recorded) => recorded,
+                            Err(RecoveryDecisionError::Stale) => {
+                                return Ok(SessionRestoreReceiptResponse::Absent {});
+                            }
+                            Err(error) => {
+                                let code = match error {
+                                    RecoveryDecisionError::NotFound => RefusalCode::SessionNotFound,
+                                    _ => RefusalCode::SessionRestoreFailed,
+                                };
+                                return Err(HandlerError::Refused(
+                                    DomainError::new("Couldn’t check undo", code)
+                                        .with_source(error),
+                                ));
+                            }
                         };
-                        HandlerError::Refused(
-                            DomainError::new(error.to_string(), code).with_source(error),
-                        )
-                    })
+                        receipt
+                            .undo
+                            .receipt(&saved, &device, Some((run, &undo)))
+                            .await
+                    }
+                }
+                .map_err(|error| {
+                    let code = match error.refusal_code() {
+                        RefusalCode::SessionNotFound => RefusalCode::SessionNotFound,
+                        _ => RefusalCode::SessionRestoreFailed,
+                    };
+                    HandlerError::Refused(
+                        DomainError::new(error.to_string(), code).with_source(error),
+                    )
+                })
             }
             .boxed()
         },

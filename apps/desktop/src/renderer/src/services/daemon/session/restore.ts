@@ -7,6 +7,7 @@ import type {
   SessionRestoreOutcome,
   SessionRestorePreviewRequest,
   SessionRestorePreviewResponse,
+  SessionRestoreReceiptRequest,
   SessionRestoreRequest,
   SessionRestoreResend,
 } from "@ai-sidekicks/contracts/session/restore";
@@ -205,9 +206,7 @@ export class SessionRestore {
       settleEdit = undefined;
       if (composer.editSnapshot()?.held === edited?.held) composer.publishEdit(undefined);
     };
-    const reply = question.recovery
-      ? await this.#resolveRecovery(reading.location, question.recovery, sent)
-      : await this.#submit(sent, busy, acceptEdit);
+    const reply = await this.#submit(receiptFor(sent, question.recovery), busy, acceptEdit);
     if (
       reply?.status === "served" &&
       reply.value.outcome === "restoreFinished" &&
@@ -308,14 +307,17 @@ export class SessionRestore {
     return this.#preview;
   }
 
-  // A lost reply is not evidence that the edit belongs back in the draft. Keep its owner
-  // through an outage and check the exact grant on reconnect, without submitting it again.
+  // A cut can close the original question before its reply arrives. Follow the
+  // exact grant through an outage without repeating the submission or losing an edit.
   async #submit(
-    request: SessionRestoreRequest,
+    lookup: SessionRestoreReceiptRequest,
     busy: RestoreReading,
     acceptEdit: () => void,
   ): Promise<DaemonReply<SessionRestoreOutcome> | undefined> {
-    const submission = callDaemon(this.#bridge, "session.restore", request);
+    const submission =
+      lookup.kind === "recovery"
+        ? this.#resolveRecovery(busy.location, lookup)
+        : callDaemon(this.#bridge, "session.restore", lookup.request);
     const { lifetime } = this.#sessionStore.composerRequests;
     const scope = new ReadScope();
     const retries = new ReadRetries(this.#clock);
@@ -337,7 +339,7 @@ export class SessionRestore {
       // A reconnect or completion supersedes an older outstanding lookup immediately.
       retries.cancel();
       const round = scope.openRound();
-      const reply = await callDaemon(this.#bridge, "session.restore.receipt", request, {
+      const reply = await callDaemon(this.#bridge, "session.restore.receipt", lookup, {
         signal: round.signal,
       });
       if (!round.isCurrent || lifetime.aborted) return;
@@ -370,7 +372,7 @@ export class SessionRestore {
       }
     };
     const release =
-      request.resend === undefined
+      lookup.kind !== "restore" || lookup.request.resend === undefined
         ? undefined
         : pendingSaves.register(async () => {
             await submission;
@@ -380,14 +382,12 @@ export class SessionRestore {
           });
     try {
       const reply = await submission;
-      if (lifetime.aborted) return undefined;
-      if (
-        reply.status === "served" ||
-        (!answerLost(reply) && reply.refusal.code !== "session.restore.failed")
-      ) {
-        return reply;
-      }
-      interrupted = reply.refusal.code === "session.restore.failed";
+      if (lifetime.aborted || reply === undefined) return undefined;
+      if (reply.status === "served") return reply;
+      interrupted =
+        reply.refusal.code ===
+        (lookup.kind === "recovery" ? "agent.run.recoveryFailed" : "session.restore.failed");
+      if (!interrupted && !answerLost(reply)) return reply;
       lifetime.addEventListener("abort", dispose, { once: true });
       disconnect = this.#bridge.transportReconnect.subscribe(refresh);
       stopFollowing = subscribeToSessionEventKinds(
@@ -453,24 +453,18 @@ export class SessionRestore {
 
   async #resolveRecovery(
     location: string,
-    recovery: NonNullable<RestoreQuestion["recovery"]>,
-    request: SessionRestoreRequest,
+    { question, undo }: Extract<SessionRestoreReceiptRequest, { kind: "recovery" }>,
   ): Promise<DaemonReply<SessionRestoreOutcome> | undefined> {
-    const { previewDigest, ...selected } = recovery;
     const reply = await callDaemon(this.#bridge, "agent.run.recovery.resolve", {
-      ...selected,
+      ...question,
       choice: "undoToAgreed",
-      undo: {
-        previewDigest,
-        includeAlsoChanged: request.includeAlsoChanged.length > 0,
-        ...(request.restartAgreed ? { restartStops: request.stops } : {}),
-      },
+      undo,
     });
     if (reply.status === "refused") return reply;
     const result = reply.value;
     switch (result.kind) {
       case "previewChanged":
-        this.#showRecovery(location, selected, result.review, true);
+        this.#showRecovery(location, question, result.review, true);
         return undefined;
       case "undo":
         return { status: "served", value: result.result };
@@ -554,6 +548,23 @@ export function returnedDraft(
         ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
       },
       callFormByPick: new Map(),
+    },
+  };
+}
+
+function receiptFor(
+  request: SessionRestoreRequest,
+  recovery: RestoreQuestion["recovery"],
+): SessionRestoreReceiptRequest {
+  if (!recovery) return { kind: "restore", request };
+  const { previewDigest, ...question } = recovery;
+  return {
+    kind: "recovery",
+    question,
+    undo: {
+      previewDigest,
+      includeAlsoChanged: request.includeAlsoChanged.length > 0,
+      ...(request.restartAgreed ? { restartStops: request.stops } : {}),
     },
   };
 }

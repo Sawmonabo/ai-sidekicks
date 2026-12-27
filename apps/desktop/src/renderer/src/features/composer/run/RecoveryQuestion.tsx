@@ -47,14 +47,18 @@ function RecoveryChoice({
   prompt,
 }: Pick<ComposerProps, "bridge" | "sessionStore"> & {
   readonly prompt: RunRecoveryPrompt;
-}): React.JSX.Element {
+}): React.JSX.Element | null {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
   const { questionId, interrupted, recovery } = prompt;
   const provider = providerNameOf(useProviderSections(), recovery.provider);
   const { question, runId } = recovery;
   const location = `recovery:${questionId}`;
-  const { restore: sessionUndo, prompt: restore } = useRestorePrompt(sessionStore, location);
+  const {
+    restore: sessionUndo,
+    prompt: restore,
+    checkingReceipt,
+  } = useRestorePrompt(sessionStore, location);
   const preview = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => preview.current?.abort(), []);
   useDismissCompletionOnCard(runId);
@@ -115,6 +119,8 @@ function RecoveryChoice({
       </button>
     );
   }
+  // The session header owns this answer until the original receipt settles.
+  if (checkingReceipt) return null;
   if (restore !== undefined && restore.reading.phase !== "failed") {
     return <RestorePrompt {...restore} />;
   }

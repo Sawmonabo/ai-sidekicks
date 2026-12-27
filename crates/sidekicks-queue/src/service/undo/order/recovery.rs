@@ -8,6 +8,8 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::run::control::RunRecoveryUndo;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
     SessionRestoreCompletedPayload, SessionRestoreFailure, SessionRestoreOutcome,
@@ -190,9 +192,10 @@ impl UndoService {
         &self,
         request: &SessionRestoreRequest,
         device: &DeviceId,
+        recovery: Option<(RunId, &RunRecoveryUndo)>,
     ) -> Result<SessionRestoreReceiptResponse, UndoError> {
         let _one = self.queue.undos.acquire(request.session_id).await;
-        let identity = RestoreIdentity::new(request, device, None);
+        let identity = RestoreIdentity::new(request, device, recovery);
         let receipt = self
             .queue
             .pool
@@ -244,23 +247,39 @@ impl UndoService {
             identity,
         };
         let result = match self.queue.refuse_unchangeable(point.session_id).await {
-            Ok(()) => files
-                .apply_files(point, plan, &progress, deferred)
-                .await
-                .map_err(|error| {
-                    // An unconfirmed write still owns its accepted receipt and draft.
-                    sidekicks_ipc::domain_error::DomainError::new(
-                        error.to_string(),
-                        RefusalCode::SessionRestoreFailed,
-                    )
-                    .with_source(error)
-                })?,
+            Ok(()) => match files.apply_files(point, plan, &progress).await {
+                Ok(result) => result,
+                // The transparent Read wrapper skips SQLite in its source chain.
+                Err(PutBackError::Read(source)) if storage_interrupted(&source) => {
+                    return Err(QueueError::Read(source));
+                }
+                Err(error) => {
+                    // Keep the original grant through a transient read or unconfirmed
+                    // write. A retired guest gets one delayed pass unless its stage
+                    // still needs reconciliation.
+                    let pending = match &error {
+                        PutBackError::Unconfirmed(_) => true,
+                        PutBackError::InterruptedReply(_) => !deferred || plan.has_pending_stage(),
+                        _ => storage_interrupted(&error),
+                    };
+                    if pending {
+                        return Err(sidekicks_ipc::domain_error::DomainError::new(
+                            error.to_string(),
+                            RefusalCode::SessionRestoreFailed,
+                        )
+                        .with_source(error)
+                        .into());
+                    }
+                    plan.outcome(Some(&error))
+                }
+            },
+            Err(error) if storage_interrupted(&error) => return Err(error),
             Err(error) => {
                 let failure = SessionRestoreFailure {
                     code: queue_refusal(&error),
                     reason: reason_of(&error),
                 };
-                match plan.outcome() {
+                match plan.outcome(None) {
                     FilesPutBack::Partial { outcome, .. } | FilesPutBack::Restored(outcome) => {
                         FilesPutBack::Partial { outcome, failure }
                     }
@@ -327,7 +346,7 @@ impl UndoService {
         {
             result
         } else if changed {
-            match pending.plan.outcome() {
+            match pending.plan.outcome(None) {
                 FilesPutBack::Restored(outcome) => FilesPutBack::Partial {
                     outcome,
                     failure: SessionRestoreFailure {

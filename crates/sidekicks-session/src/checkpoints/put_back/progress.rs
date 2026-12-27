@@ -191,22 +191,32 @@ impl PreparedFiles {
         serde_json::to_string(state)
     }
 
-    /// Report all verified paths even after a stop before the aggregate receipt.
-    pub fn outcome(&self) -> FilesPutBack {
-        let unresolved = self
-            .plan
-            .versions
-            .iter()
-            .zip(&self.batch.paths)
-            .filter(|(_, state)| matches!(state, PathState::Pending(..)))
-            .map(|(stored, state)| {
-                state.failure_at(
+    /// Report all verified paths after an interruption or a permanent file failure.
+    /// A staged file needs its own explanation even when the whole checkout failed.
+    pub fn outcome(&self, error: Option<&PutBackError>) -> FilesPutBack {
+        let mut failures = Vec::new();
+        if let Some(error) = error {
+            failures.push(error.to_string());
+        }
+        for (stored, state) in self.plan.versions.iter().zip(&self.batch.paths) {
+            if let PathState::Pending(_, stage) = state
+                && (error.is_none() || stage.is_some())
+            {
+                failures.push(state.failure_at(
                     Path::new(stored.version.path.as_str()),
                     &"Could not verify the file",
-                )
-            })
-            .collect();
-        self.batch.outcome(&self.plan, unresolved)
+                ));
+            }
+        }
+        self.batch.outcome(&self.plan, failures)
+    }
+
+    /// A lost reply cannot settle a stage that may still need reconciliation.
+    pub fn has_pending_stage(&self) -> bool {
+        self.batch
+            .paths
+            .iter()
+            .any(|state| matches!(state, PathState::Pending(_, Some(_))))
     }
 
     /// A prior completion cannot authorize resending an edited message after
@@ -278,43 +288,14 @@ impl CheckpointFiles {
     }
 
     /// Apply only the unacknowledged paths of an accepted restore, keeping prior successes.
-    /// Leave the accepted request pending if a write or its progress remains unconfirmed.
+    /// The queue checks whether an error can settle the grant before reporting failure.
     pub async fn apply_files(
         &self,
         point: &Checkpoint,
         files: &mut PreparedFiles,
         progress: &dyn FileProgress,
-        deferred: bool,
     ) -> Result<FilesPutBack, PutBackError> {
-        let failures = match self.resume(point, files, progress).await {
-            Ok(failures) => failures,
-            Err(error @ PutBackError::Unconfirmed(_)) => return Err(error),
-            // Both guest writers have retired. Give the stored plan a delayed
-            // recovery pass. An outstanding stage still needs reconciliation
-            // even if that pass also loses its final acknowledgment.
-            Err(error @ PutBackError::InterruptedReply(_))
-                if !deferred
-                    || files
-                        .batch
-                        .paths
-                        .iter()
-                        .any(|state| matches!(state, PathState::Pending(_, Some(_)))) =>
-            {
-                return Err(error);
-            }
-            Err(error) => {
-                let mut failures = vec![error.to_string()];
-                for (stored, state) in files.plan.versions.iter().zip(&files.batch.paths) {
-                    if matches!(state, PathState::Pending(_, Some(_))) {
-                        failures.push(state.failure_at(
-                            Path::new(stored.version.path.as_str()),
-                            &"Could not verify the file",
-                        ));
-                    }
-                }
-                failures
-            }
-        };
+        let failures = self.resume(point, files, progress).await?;
         Ok(files.batch.outcome(&files.plan, failures))
     }
 

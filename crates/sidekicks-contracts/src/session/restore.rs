@@ -21,6 +21,7 @@ use crate::method::KeyedRequest;
 use crate::method::methods;
 use crate::provider::tool_call::ToolCallId;
 use crate::release_manifest::Sha256Hex;
+use crate::run::control::{AgentRunRecoveryPreviewRequest, RunRecoveryUndo};
 use crate::run::id::RunId;
 use crate::run::queue::{
     MessageText, QueueItemId, QueuedSkillPick, add_words_or_a_file_rule, check_words_or_a_file,
@@ -741,6 +742,27 @@ impl SessionRestoreOutcome {
     }
 }
 
+/// Identify the original undo without answering a question or submitting work again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub enum SessionRestoreReceiptRequest {
+    /// A restore submitted directly from the session.
+    Restore {
+        /// The exact request, including its original idempotency key.
+        #[garde(dive)]
+        request: Box<SessionRestoreRequest>,
+    },
+    /// A restore submitted as the answer to a run recovery question.
+    Recovery {
+        /// The original run and question, even after the question closes.
+        #[garde(dive)]
+        question: AgentRunRecoveryPreviewRequest,
+        /// The consent that accompanied this answer.
+        undo: RunRecoveryUndo,
+    },
+}
+
 /// A read of the original request after losing its reply. Only the service resumes work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
@@ -811,7 +833,7 @@ methods! {
         /// Reads a matching restore without repeating the cut, file changes or resend.
         SessionRestoreReceipt = query "session.restore.receipt" {
             mutating: false,
-            params: SessionRestoreRequest,
+            params: SessionRestoreReceiptRequest,
             result: SessionRestoreReceiptResponse,
             refusals: [SessionNotFound, SessionRestoreFailed],
         },
@@ -853,6 +875,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionRestoreResendState>(),
         Definition::read::<SessionRestoreFileOutcome>(),
         Definition::read::<SessionRestoreOutcome>(),
+        Definition::read::<SessionRestoreReceiptRequest>(),
         Definition::read::<SessionRestoreReceiptResponse>(),
         Definition::read::<SessionRestoreCompletedPayload>(),
     ],

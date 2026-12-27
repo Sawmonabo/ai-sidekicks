@@ -694,7 +694,7 @@ pub(crate) async fn register_method_inputs(
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
         creator: Arc::clone(&worktree_creator),
         git: git.clone(),
-        files: Arc::clone(&files),
+        files,
     });
     register_method_tables(
         builder,
@@ -790,10 +790,7 @@ pub(crate) async fn register_method_inputs(
             review_notes: Arc::clone(&repo.review_notes),
             review,
             forks: Arc::clone(&forks),
-            restore: RestoreMethods {
-                undo: Arc::clone(&session.undo),
-                files,
-            },
+            restore: RestoreMethods::from(&run_recovery),
             session_snapshots: SessionSnapshotSources {
                 reads: Arc::clone(&reads),
                 read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
