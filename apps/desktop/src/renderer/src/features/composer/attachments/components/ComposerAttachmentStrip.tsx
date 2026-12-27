@@ -10,6 +10,7 @@ import { refusalCause } from "#renderer/lib/code-words.js";
 import { useOpenArtifact } from "#renderer/services/artifacts/hooks/useOpenArtifact.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { draftLineIn } from "../../draft-line/caret.js";
+import { draftFiles, hasMissingFiles, type HeldDraftReading } from "../../held-draft/files.js";
 import { PickedFileReader } from "./PickedFileReader.js";
 import type { DraftFile } from "#renderer/services/daemon/session-draft.js";
 
@@ -39,7 +40,7 @@ export interface ComposerAttachmentStripProps extends Pick<ComposerProps, "bridg
   readonly region: React.RefObject<HTMLElement | null>;
   readonly sessionStore?: SessionStore | undefined;
   readonly review?: ComposerProps | undefined;
-  readonly files: readonly DraftFile[];
+  readonly reading: HeldDraftReading;
   readonly staging: ComposerStaging;
   readonly snapshot: ComposerStagingSnapshot;
   /** Whether a file drag is over the composer, which tints the strip. */
@@ -51,7 +52,10 @@ export function ComposerAttachmentStrip(
   props: ComposerAttachmentStripProps,
 ): React.JSX.Element | null {
   const clock = useClock();
-  const { files, snapshot, staging, review } = props;
+  const { reading, snapshot, staging, review } = props;
+  const files = draftFiles(reading);
+  const retryFiles =
+    reading.retryFiles && hasMissingFiles(reading) ? reading.retryFiles : undefined;
   const openArtifact = useOpenArtifact(props.frameStore, props.sessionStore);
   const [picked, setPicked] = useState<{ file: PendingCopy; column: Element }>();
   const close = useCallback(() => setPicked(undefined), []);
@@ -108,19 +112,25 @@ export function ComposerAttachmentStrip(
       aria-label="Attachments on this message"
     >
       <ul className="meridian-composer-attachments__list">
-        {files.map((file) => (
-          <li key={file.artifactId}>
+        {files.map(({ artifactId, file }, index) => (
+          <li key={artifactId}>
             <AttachmentChip
-              name={attachmentName(file)}
-              open={file.fileName === undefined ? undefined : () => openFile(file)}
-              markCount={file.fileName === undefined ? undefined : file.markCount}
-              sizeBytes={file.sizeBytes}
+              name={
+                file
+                  ? attachmentName(file)
+                  : retryFiles
+                    ? `File ${String(index + 1)}`
+                    : `Loading file ${String(index + 1)}…`
+              }
+              open={file?.fileName === undefined ? undefined : () => openFile(file)}
+              markCount={file?.fileName === undefined ? undefined : file.markCount}
+              sizeBytes={file?.sizeBytes}
               remove={() => {
                 const edit = props.sessionStore?.composerRequests.editSnapshot();
                 staging.unstage(
-                  file.artifactId,
-                  file.returned === true ||
-                    edit?.attachments.some((item) => item.artifactId === file.artifactId) === true,
+                  artifactId,
+                  file?.returned === true ||
+                    edit?.attachments.some((item) => item.artifactId === artifactId) === true,
                 );
               }}
             />
@@ -155,6 +165,16 @@ export function ComposerAttachmentStrip(
           </li>
         ))}
       </ul>
+      {retryFiles && (
+        <AnnouncedLine
+          element="p"
+          className="meridian-composer-attachment__remedy"
+          words="Couldn't load file details"
+          politeness="assertive"
+        >
+          Couldn't load file details <TryAgainButton onPress={retryFiles} />
+        </AnnouncedLine>
+      )}
       {picked !== undefined &&
         createPortal(
           <PickedFileReader

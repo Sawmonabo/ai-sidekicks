@@ -20,7 +20,8 @@ import { temporaryInput, type DraftStore } from "#renderer/store/drafts.js";
 import { composerDraftKey, steerDraftKey } from "../draft-line/draft-key.js";
 import type { DraftLineCaret } from "../draft-line/send/controller-contract.js";
 import { readSendReceipts } from "../draft-line/send/dispatch.js";
-import { ComposerHeldDraft, type HeldDraftReading } from "../held-draft/holder.js";
+import { ComposerHeldDraft } from "../held-draft/holder.js";
+import type { HeldDraftReading } from "../held-draft/files.js";
 
 /** The holder of one session's held draft, and what it holds now. */
 export interface HeldDraftBinding extends SessionComposition {

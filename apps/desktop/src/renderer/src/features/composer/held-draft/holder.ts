@@ -42,16 +42,7 @@ import {
   unsentMentions,
 } from "./merge.js";
 import { DraftReturns, withoutPress } from "./returns.js";
-
-/** What the composer draws beside the words: the draft's extras, its files, a refused save. */
-export interface HeldDraftReading {
-  readonly extras: SessionDraftExtras;
-  /** The staged files the extras name, as the daemon found them, in the draft's order. */
-  readonly files: readonly MessageAttachmentSummary[];
-  /** Why the last save was refused, until a save lands; a stale save is merged, never shown. */
-  readonly saveRefusal: ExtendedRefusal | undefined;
-  readonly saveWasShown?: boolean;
-}
+import type { HeldDraftReading } from "./files.js";
 
 /** How a holder saves: the daemon call, and the clock the pause is timed on. */
 export interface DraftSaving {
@@ -141,8 +132,11 @@ export class ComposerHeldDraft {
       return;
     }
     if (frame.held.revision <= this.#revision) {
-      if (frame.held.revision === this.#revision && frame.files.length > 0) {
-        this.#showFiles(this.#reading.extras, frame.files);
+      if (
+        frame.held.revision === this.#revision &&
+        (frame.files.length > 0 || frame.retryFiles !== this.#reading.retryFiles)
+      ) {
+        this.#showFiles(this.#reading.extras, frame);
       }
       if (
         frame.held.revision === this.#revision &&
@@ -169,6 +163,7 @@ export class ComposerHeldDraft {
     ) {
       // This holder's own save, heard on the stream before its reply.
       this.#synced = held;
+      this.#showFiles(this.#reading.extras, frame);
       return;
     }
     this.#checkReturnedWords();
@@ -195,7 +190,7 @@ export class ComposerHeldDraft {
       this.#returnedEntry = this.#draftStore.read(this.#draftKey);
       this.#pendingCaret = press.caret && { ...press.caret, textLength: landed.text.length };
     }
-    this.#showFiles(landed.extras, frame.files);
+    this.#showFiles(landed.extras, frame);
     if (hasUnsavedTyping || this.#saveWatchers.length > 0) {
       this.saveNow();
     }
@@ -637,12 +632,15 @@ export class ComposerHeldDraft {
     });
   }
 
-  #showFiles(extras: SessionDraftExtras, summaries: HeldDraftReading["files"]): void {
+  #showFiles(
+    extras: SessionDraftExtras,
+    { files: summaries, retryFiles }: Pick<HeldDraftReading, "files" | "retryFiles">,
+  ): void {
     const available = new Map(
       [...this.#reading.files, ...summaries].map((file) => [file.artifactId, file]),
     );
     const files = (extras.attachments ?? []).flatMap((id) => available.get(id) ?? []);
-    this.#publish({ ...this.#reading, extras, files });
+    this.#publish({ ...this.#reading, extras, files, retryFiles });
   }
 
   #hold(): void {
@@ -754,7 +752,7 @@ export class ComposerHeldDraft {
       part.sent?.extras,
       this.#callFormByPick,
     );
-    this.#showFiles(this.#returnedExtras, []);
+    this.#showFiles(this.#returnedExtras, { files: [], retryFiles: this.#reading.retryFiles });
     this.saveNow();
   }
 

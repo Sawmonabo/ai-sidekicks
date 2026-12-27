@@ -54,6 +54,7 @@ import {
   useQuestionAccess,
 } from "#renderer/features/composer/question-card/QueuedQuestions.js";
 import { leadChangeFor } from "#renderer/features/composer/chips/lead-change.js";
+import { hasMissingFiles } from "#renderer/features/composer/held-draft/files.js";
 import type { SendController, SendControllerDependencies } from "../controller-contract.js";
 
 /** Build the controller for one session's composer. */
@@ -76,8 +77,11 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
   const access = useQuestionAccess();
   const lock = useLatestRef(useConversationLock());
   const isBlocked = useCallback(
-    () => lock.current !== undefined || leadChangeFor(sessionStore).snapshot().isWriting,
-    [lock, sessionStore],
+    () =>
+      lock.current !== undefined ||
+      leadChangeFor(sessionStore).snapshot().isWriting ||
+      hasMissingFiles(heldDraft.snapshot()),
+    [heldDraft, lock, sessionStore],
   );
   const sections = useContext(ProviderSectionsContext)?.state;
   const router = useMemo(

@@ -23,6 +23,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { CloudMessageOptions } from "./cloud/CloudMessageOptions.js";
 import { useCloudMessage } from "./cloud/hooks/useCloudMessage.js";
 import { ComposerAttachmentStrip } from "./attachments/components/ComposerAttachmentStrip.js";
+import { hasMissingFiles } from "./held-draft/files.js";
 import { useComposerStaging } from "./attachments/hooks/useComposerStaging.js";
 import { PlanCard } from "./plan/PlanCard.js";
 import { SessionLeadChips, SessionLeadProvider } from "./chips/components/SessionLeadChips.js";
@@ -138,7 +139,7 @@ export function MessageComposer(
         needsLine={
           editor !== undefined ||
           leadRunControls.returning !== undefined ||
-          regular.reading.files.length !== 0 ||
+          (regular.reading.extras.attachments?.length ?? 0) !== 0 ||
           regular.reading.saveRefusal !== undefined
         }
       >
@@ -333,7 +334,10 @@ function ComposerBody({
             setOptions={cloud.setOptions}
             cancel={cloud.cancel}
             busy={cloud.busy}
-            hasFiles={reading.files.length > 0 || (staging?.snapshot.pending.length ?? 0) > 0}
+            hasFiles={
+              (reading.extras.attachments?.length ?? 0) > 0 ||
+              (staging?.snapshot.pending.length ?? 0) > 0
+            }
           />
         )}
         {answer?.status === "answered" && answer.line !== undefined ? (
@@ -371,7 +375,7 @@ function ComposerBody({
                 ? props
                 : undefined
             }
-            files={reading.files}
+            reading={reading}
             {...staging}
           />
         )}
@@ -395,6 +399,7 @@ function ComposerBody({
               {...props}
               draftStore={draftStore}
               hasPendingFiles={(staging?.snapshot.pending.length ?? 0) > 0}
+              waitingForFiles={cloud.options === undefined && hasMissingFiles(reading)}
               controller={sendController}
               heldDraft={heldDraft}
               region={regionRef}
@@ -567,7 +572,7 @@ function FirstMessage(
             region={region}
             frameStore={props.frameStore}
             bridge={props.bridge}
-            files={[]}
+            reading={composition.heldDraft.snapshot()}
             {...staging}
           />
         )}

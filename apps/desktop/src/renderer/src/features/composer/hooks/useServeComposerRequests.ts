@@ -107,11 +107,16 @@ export function useServeComposerRequests(
         composerRequests.publishEdit({
           ...edit,
           held,
-          hasChanges: () => pending() || !editor.heldDraft.matches(original),
+          // Returning to the original after submitting different words is a new draft.
+          // Only explicit discard may give it up while the claim is unresolved.
+          hasChanges: () => submitting || pending() || !editor.heldDraft.matches(original),
           beginResend: (message) => {
             submitting = true;
+            const releaseFiles =
+              staging && editor.staging?.holdResend(message.attachments ?? [], staging);
             return (serviceOwnsEdit) => {
               submitting = false;
+              releaseFiles?.(serviceOwnsEdit);
               if (serviceOwnsEdit) {
                 for (const id of message.attachments ?? []) retainedFiles.add(id);
               }

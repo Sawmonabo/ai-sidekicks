@@ -32,6 +32,7 @@ export type SendButtonProps = ComposerProps & {
   /** The composer's send controller, which the command list sends a picked row through too. */
   readonly controller: SendController;
   readonly hasPendingFiles?: boolean;
+  readonly waitingForFiles?: boolean;
   /** What rides with the words, which the dimmed circle reads. */
   readonly heldDraft: ComposerHeldDraft;
   /** The composer region whose line sends on Enter. */
@@ -67,7 +68,7 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
         size="regular"
         isEmpty={props.hasPendingFiles !== true && carriesNothing(draft.text, held.extras)}
         isSending={isSending}
-        isDisabled={isWriting}
+        isDisabled={isWriting || props.waitingForFiles === true}
         onPress={() => {
           void controller.send();
         }}

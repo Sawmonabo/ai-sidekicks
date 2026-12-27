@@ -143,6 +143,7 @@ export class ComposerStaging {
   #covering: Promise<boolean> | undefined;
   #destination: ComposerStaging | undefined;
   #discarded = false;
+  readonly #resending = new Map<ArtifactId, MessageAttachmentSummary | undefined>();
 
   /** The staging as it stands. Stable between changes. */
   public snapshot = (): ComposerStagingSnapshot => this.#snapshot;
@@ -163,6 +164,28 @@ export class ComposerStaging {
   /** An edit uses the same session calls with a separate set of picks and refusals. */
   public forEdit(heldDraft: ComposerHeldDraft): ComposerStaging {
     return new ComposerStaging(this.#calls, heldDraft, this.#newStagingId);
+  }
+
+  /** The editor can change while the service is claiming a resend. Removing a chip must
+   * leave the submitted bytes available until the service accepts or refuses that edit. */
+  public holdResend(
+    ids: readonly ArtifactId[],
+    draft: ComposerStaging,
+  ): (claimed: boolean) => void {
+    for (const id of ids) this.#resending.set(id, undefined);
+    return (claimed) => {
+      if (!claimed) {
+        for (const file of this.#resending.values()) {
+          if (
+            file &&
+            !this.#heldDraft.hasAttachment(file.artifactId) &&
+            !draft.#heldDraft.hasAttachment(file.artifactId)
+          )
+            draft.#remove(file);
+        }
+      }
+      this.#resending.clear();
+    };
   }
 
   /** The choice already in progress at Send, false if the picker failed to open or answer. */
@@ -328,6 +351,7 @@ export class ComposerStaging {
 
   /** A press of Send during the rewrite waits for the new copy or stops on failure. */
   public async cover(update: () => Promise<void>): Promise<void> {
+    if (this.#resending.size > 0) throw new Error("Wait for the edit to finish sending");
     if (this.picking || this.#destination || this.#discarded)
       throw new Error("File is no longer staged");
     const saving = update();
@@ -387,10 +411,16 @@ export class ComposerStaging {
   /** Remove only this file. Other messages can still own files from the same staged set. */
   public unstage(artifactId: ArtifactId, belongsToQueue: boolean): void {
     const file = this.#heldDraft.snapshot().files.find((each) => each.artifactId === artifactId);
-    if (file === undefined || this.#calls === undefined) {
+    if (this.#calls === undefined || !this.#heldDraft.hasAttachment(artifactId)) {
       return;
     }
     this.#heldDraft.removeFile(artifactId);
+    // Until the file read identifies the owner, remove only the draft reference.
+    if (file === undefined) return;
+    if (!belongsToQueue && this.#resending.has(artifactId)) {
+      this.#resending.set(artifactId, file);
+      return;
+    }
     if (belongsToQueue) {
       this.#setRemoval({ kind: "staged", artifactId });
       return;
