@@ -61,35 +61,50 @@ pub async fn run_child_to_end(
     let until = Instant::now() + deadline;
     let cancel = CancellationToken::new();
     let _withdraw = cancel.clone().drop_guard();
-    let start = spawner.run(move || {
-        check_start(&cancel, until)?;
-        ChildTree::start_with(build()?, std::process::id(), |native| {
-            check_start(&cancel, until)?;
-            native.spawn()
-        })
-    });
-    let mut child = timeout_at(until, start)
-        .await
-        .map_err(|_| ChildRunError::TimedOut)?
-        .map_err(ChildRunError::Start)?
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= until {
-                ChildRunError::TimedOut
-            } else {
-                ChildRunError::Start(error)
-            }
-        })?;
-    // Boxed, so a caller's future, which may hold this one deep in its own, stays small.
-    let waited = Box::pin(child.wait_with_output(input, output_bound));
-    let failure = match timeout_at(until, waited).await {
-        Ok(Ok(output)) => return Ok(output),
-        Ok(Err(error)) => ChildRunError::Output(error),
-        Err(_elapsed) => ChildRunError::TimedOut,
+    // A native spawn may still be in progress when the caller leaves. Register
+    // before enqueueing and keep that task through handoff to the teardown task.
+    let spawner = spawner.clone();
+    let cleanup = tree_ends.cloned();
+    let owner = async move {
+        let queued = cancel.clone();
+        let mut child = spawner
+            .run(move || {
+                check_start(&queued, until)?;
+                ChildTree::start_with(build()?, std::process::id(), |native| {
+                    check_start(&queued, until)?;
+                    native.spawn()
+                })
+            })
+            .await
+            .map_err(ChildRunError::Start)?
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::TimedOut && Instant::now() >= until {
+                    ChildRunError::TimedOut
+                } else {
+                    ChildRunError::Start(error)
+                }
+            })?;
+        let waited = Box::pin(child.wait_with_output(input, output_bound));
+        let failure = match cancel.run_until_cancelled(waited).await {
+            Some(Ok(output)) => return Ok(output),
+            Some(Err(error)) => ChildRunError::Output(error),
+            None => ChildRunError::TimedOut,
+        };
+        if let Some(tracker) = cleanup {
+            end_failed_tree(&tracker, child);
+        }
+        Err(failure)
     };
-    if let Some(tree_ends) = tree_ends {
-        end_failed_tree(tree_ends, child);
+    if let Some(tracker) = tree_ends {
+        timeout_at(until, tracker.spawn(owner))
+            .await
+            .map_err(|_| ChildRunError::TimedOut)?
+            .map_err(|error| ChildRunError::Start(io::Error::other(error)))?
+    } else {
+        timeout_at(until, owner)
+            .await
+            .map_err(|_| ChildRunError::TimedOut)?
     }
-    Err(failure)
 }
 
 /// Ends `child`'s whole tree, a run of which failed, on a task `tree_ends` tracks; a failure to end
