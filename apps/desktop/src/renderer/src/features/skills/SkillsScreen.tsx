@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Activity, useState } from "react";
 
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
@@ -31,9 +31,17 @@ export function Body({
     <section className="meridian-skills" aria-label="Skills">
       {!hasServiceAnswered ? (
         <CatalogHeader title="Skills" />
-      ) : route.folder === undefined ? (
-        <SkillLibrary reading={reading} frameStore={frameStore} query={query} onSearch={setQuery} />
       ) : (
+        <Activity mode={route.folder === undefined ? "visible" : "hidden"}>
+          <SkillLibrary
+            reading={reading}
+            frameStore={frameStore}
+            query={query}
+            onSearch={setQuery}
+          />
+        </Activity>
+      )}
+      {hasServiceAnswered && route.folder !== undefined && (
         <SkillEditor
           route={route}
           saved={saved.value}

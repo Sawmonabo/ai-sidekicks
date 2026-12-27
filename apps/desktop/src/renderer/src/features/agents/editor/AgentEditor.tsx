@@ -2,6 +2,7 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
@@ -39,6 +40,7 @@ import "./AgentEditor.css";
 export function AgentEditor(props: EditorProps): React.JSX.Element {
   const { frameStore, reading, definitionId, source } = props;
   const { state } = reading;
+  const folded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const bridge = usePlatformBridge();
   const clock = useClock();
   const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
@@ -170,6 +172,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   return (
     <>
       <CatalogHeader
+        foldedBack={folded ? { label: "Sidekicks", onBack: back } : undefined}
         title={draft.name || (definitionId === undefined ? "New sidekick" : "Sidekicks")}
         inert={leaving || deleting}
         detail={

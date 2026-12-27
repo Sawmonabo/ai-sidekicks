@@ -44,6 +44,17 @@
 
 /* --- the tab row and the strip ---------------------------------------------- */
 
+.meridian-workflows-back {
+  display: flex;
+  min-inline-size: 0;
+  padding: var(--meridian-space-2) var(--meridian-space-3);
+}
+
+.meridian-workflows-tabs[inert],
+.meridian-workflows-destination:has([data-workflow-step-level]) > .meridian-workflows-back {
+  display: none;
+}
+
 .meridian-workflows-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -475,6 +486,22 @@
   grid-template-columns: minmax(0, 1fr) auto;
   gap: var(--meridian-space-4);
   min-block-size: 0;
+}
+
+.meridian-workflow-run[data-workflow-step-level] {
+  & > .meridian-workflow-run__header,
+  & .meridian-workflow-run__graph {
+    display: none;
+  }
+
+  & .meridian-workflow-run__body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  & .meridian-workflow-step__scroller {
+    inline-size: auto;
+    min-inline-size: 0;
+  }
 }
 
 .meridian-workflow-run__graph {

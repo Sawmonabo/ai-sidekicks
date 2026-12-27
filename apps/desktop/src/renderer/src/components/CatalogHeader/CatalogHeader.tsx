@@ -1,11 +1,13 @@
 import type { ReactNode } from "react";
 import { quantity } from "#renderer/lib/wire/figures.js";
+import { ScreenBack } from "../ScreenBack/ScreenBack.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import "./CatalogHeader.css";
 
 /** The list and editor share a title bar. A read-only editor omits the save handler. */
 export function CatalogHeader(props: {
   readonly title: string;
+  readonly foldedBack?: { readonly label: string; readonly onBack: () => void } | undefined;
   readonly detail?: ReactNode;
   readonly editor?: EditorControls;
   readonly inert?: boolean;
@@ -14,16 +16,25 @@ export function CatalogHeader(props: {
   const { editor } = props;
   return (
     <header className="meridian-catalog-header" inert={props.inert}>
-      {editor && (
-        <button
-          type="button"
-          className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
-          disabled={editor.isSaving}
-          onClick={editor.onBack}
-        >
-          <Glyph name="chevron-left" />
-          {editor.backLabel}
-        </button>
+      {props.foldedBack ? (
+        <ScreenBack
+          label={props.foldedBack.label}
+          accessibleName={`Back to ${props.foldedBack.label}`}
+          onBack={props.foldedBack.onBack}
+          disabled={editor?.isSaving === true}
+        />
+      ) : (
+        editor && (
+          <button
+            type="button"
+            className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+            disabled={editor.isSaving}
+            onClick={editor.onBack}
+          >
+            <Glyph name="chevron-left" />
+            {editor.backLabel}
+          </button>
+        )
       )}
       <div className="meridian-catalog-title">
         <h1>{props.title}</h1>

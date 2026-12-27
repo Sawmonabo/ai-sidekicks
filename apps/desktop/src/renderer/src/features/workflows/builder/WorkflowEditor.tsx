@@ -12,6 +12,8 @@ import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDi
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { formatPercent } from "#renderer/lib/wire/figures.js";
+import { ScreenBack } from "#renderer/components/ScreenBack/ScreenBack.js";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
@@ -49,6 +51,7 @@ export function WorkflowEditor(props: {
   readonly start: EditorStart;
 }): React.JSX.Element {
   const { location, start } = props;
+  const folded = useWindowStore(location.frameStore, (state) => state.isFrameFolded);
   const { sources, files, openRun } = location;
   const locale = useClockLocale();
   const editing = useEditing(start, location);
@@ -243,9 +246,12 @@ export function WorkflowEditor(props: {
         stale={overlay?.dirty.has(selected.id) === true}
       />
     );
+  const showStep = folded && inspector !== undefined && !versions.open;
   return (
     <section
       className="meridian-workflow-editor"
+      data-folded={folded || undefined}
+      data-workflow-step-level={showStep || undefined}
       aria-label="Workflow builder"
       onKeyDown={(event) => {
         if (event.defaultPrevented || !event.currentTarget.contains(event.target as Node)) return;
@@ -274,7 +280,18 @@ export function WorkflowEditor(props: {
         }
       }}
     >
-      <div className="meridian-workflow-line meridian-workflow-toolbar" inert={editing.saving}>
+      {showStep && (
+        <ScreenBack
+          label={document.name || "Workflow"}
+          accessibleName={`Back to ${document.name || "workflow"}`}
+          disabled={editing.saving}
+          onBack={() => editing.setInspectorOpen(false)}
+        />
+      )}
+      <div
+        className="meridian-workflow-line meridian-workflow-toolbar"
+        inert={editing.saving || showStep}
+      >
         <input
           className="meridian-workflow-name"
           placeholder="Workflow name"
@@ -422,25 +439,27 @@ export function WorkflowEditor(props: {
         <ZoomReadout />
       </div>
       <div className="meridian-workflow-workspace" inert={editing.saving}>
-        <WorkflowCanvas
-          key={versions.comparison?.source.workflowVersionId ?? "draft"}
-          comparison={versions.comparison}
-          kinds={start.kinds}
-          editing={editing}
-          run={comparing ? undefined : overlay?.run}
-          runDocument={comparing ? undefined : overlay?.document}
-          dirty={comparing ? undefined : overlay?.dirty}
-          startRun={
-            control !== undefined || !runnable || panel !== undefined ? undefined : startRun
-          }
-          askSave={
-            canSave
-              ? () => {
-                  setSaveDialog("save");
-                }
-              : undefined
-          }
-        />
+        <div className="meridian-workflow-drawing-level" inert={showStep}>
+          <WorkflowCanvas
+            key={versions.comparison?.source.workflowVersionId ?? "draft"}
+            comparison={versions.comparison}
+            kinds={start.kinds}
+            editing={editing}
+            run={comparing ? undefined : overlay?.run}
+            runDocument={comparing ? undefined : overlay?.document}
+            dirty={comparing ? undefined : overlay?.dirty}
+            startRun={
+              control !== undefined || !runnable || panel !== undefined ? undefined : startRun
+            }
+            askSave={
+              canSave
+                ? () => {
+                    setSaveDialog("save");
+                  }
+                : undefined
+            }
+          />
+        </div>
         {!comparing && inspector}
         {versions.open && (
           <Versions

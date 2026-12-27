@@ -7,11 +7,13 @@ export function ScreenBack(props: {
   readonly label: string;
   readonly accessibleName: string;
   readonly onBack: () => void;
+  readonly disabled?: boolean;
 }): React.JSX.Element {
   return (
     <button
       ref={props.ref}
       type="button"
+      disabled={props.disabled}
       className="meridian-screen-back meridian-clickable-word"
       aria-label={props.accessibleName}
       onClick={props.onBack}

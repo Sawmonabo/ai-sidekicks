@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useContext, useState } from "react";
+import { Activity, lazy, Suspense, useCallback, useContext, useState } from "react";
 import { Menu } from "@base-ui/react/menu";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -20,7 +20,9 @@ import "./WorkflowsScreen.css";
 
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
-import { workflowsRunId } from "#renderer/routing/readers.js";
+import { ScreenBack } from "#renderer/components/ScreenBack/ScreenBack.js";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
+import { workflowRunsRoute, workflowsRunId } from "#renderer/routing/readers.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -161,6 +163,7 @@ function AnsweredWorkflowsScreen(props: {
     </Menu.Root>
   );
   const { listState, runCountState, openRunId } = screen;
+  const folded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const { route } = props.context;
   const builderLoading =
     route.kind === "workflows" && route.tab === "builder" && route.definitionId !== undefined ? (
@@ -191,6 +194,11 @@ function AnsweredWorkflowsScreen(props: {
             </ActionButton>
           </div>
         )}
+        <Activity
+          mode={route.kind === "workflows" && route.tab === undefined ? "visible" : "hidden"}
+        >
+          <WorkflowLibrary screen={screen} edit={edit} ask={ask} files={files} />
+        </Activity>
         {route.kind === "workflows" && route.tab === "builder" ? (
           <Suspense fallback={builderLoading}>
             <WorkflowBuilder
@@ -226,62 +234,67 @@ function AnsweredWorkflowsScreen(props: {
               }}
             />
           </Suspense>
-        ) : route.kind === "workflows" && route.tab === undefined ? (
-          <WorkflowLibrary screen={screen} edit={edit} ask={ask} files={files} />
         ) : (
-          <>
-            <RunsStrip
-              nextWaiting={screen.nextWaiting}
-              readAttentionAgain={screen.readAttentionAgain}
-              isRunPageOpen={openRunId !== undefined}
-              onOpenRun={screen.openRun}
-              feedState={screen.feedState}
-              pauseAct={screen.pauseAct}
-              onSetPaused={screen.setPaused}
-            />
-            {openRunId === undefined ? (
-              <RunsTab
-                listAsk={screen.listAsk}
-                listState={listState}
-                runCountState={runCountState}
-                readListAgain={screen.readListAgain}
-                onLoadEarlier={screen.loadEarlierRuns}
-                attentionState={screen.attentionState}
-                readAttentionAgain={screen.readAttentionAgain}
-                definitions={screen.definitions ?? []}
-                namingRefusal={screen.namingRefusal}
-                filters={screen.filters}
-                payerOf={screen.payerOf}
-                bridge={screen.sources.bridge}
-                onOpenRun={screen.openRun}
-                answeredCount={screen.answeredCount}
-                isRunMissing={screen.isRunMissing}
-                isLive={screen.feedState.kind === "open"}
-              />
-            ) : (
-              <RunPage
-                key={openRunId}
-                sources={screen.sources}
-                workflowRunId={openRunId}
-                definitionNameFor={screen.definitionNameFor}
-                payerOf={screen.payerOf}
-                onOpenRun={screen.openRun}
-                onBackToList={screen.backToList}
-                onOpenSession={screen.openSession}
-                onOpenMessage={screen.openMessage}
-                onOpenWorkflow={screen.openWorkflow}
-                onOpenReview={screen.openReview}
-                onShowVersion={(handoff) => {
-                  edit(handoff.definitionId, handoff);
-                }}
-                onCopyRun={(run) => {
-                  edit(run.definitionId, undefined, run);
-                }}
-                onRunMissing={screen.onRunMissing}
-                onAnswered={screen.onAnswered}
-              />
-            )}
-          </>
+          route.kind === "workflows" &&
+          route.tab === "runs" && (
+            <>
+              <Activity mode={folded && openRunId !== undefined ? "hidden" : "visible"}>
+                <RunsStrip
+                  nextWaiting={screen.nextWaiting}
+                  readAttentionAgain={screen.readAttentionAgain}
+                  isRunPageOpen={openRunId !== undefined}
+                  onOpenRun={screen.openRun}
+                  feedState={screen.feedState}
+                  pauseAct={screen.pauseAct}
+                  onSetPaused={screen.setPaused}
+                />
+              </Activity>
+              <Activity mode={openRunId === undefined ? "visible" : "hidden"}>
+                <RunsTab
+                  listAsk={screen.listAsk}
+                  listState={listState}
+                  runCountState={runCountState}
+                  readListAgain={screen.readListAgain}
+                  onLoadEarlier={screen.loadEarlierRuns}
+                  attentionState={screen.attentionState}
+                  readAttentionAgain={screen.readAttentionAgain}
+                  definitions={screen.definitions ?? []}
+                  namingRefusal={screen.namingRefusal}
+                  filters={screen.filters}
+                  payerOf={screen.payerOf}
+                  bridge={screen.sources.bridge}
+                  onOpenRun={screen.openRun}
+                  answeredCount={screen.answeredCount}
+                  isRunMissing={screen.isRunMissing}
+                  isLive={screen.feedState.kind === "open"}
+                />
+              </Activity>
+              {openRunId !== undefined && (
+                <RunPage
+                  isFolded={folded}
+                  key={openRunId}
+                  sources={screen.sources}
+                  workflowRunId={openRunId}
+                  definitionNameFor={screen.definitionNameFor}
+                  payerOf={screen.payerOf}
+                  onOpenRun={screen.openRun}
+                  onBackToList={screen.backToList}
+                  onOpenSession={screen.openSession}
+                  onOpenMessage={screen.openMessage}
+                  onOpenWorkflow={screen.openWorkflow}
+                  onOpenReview={screen.openReview}
+                  onShowVersion={(handoff) => {
+                    edit(handoff.definitionId, handoff);
+                  }}
+                  onCopyRun={(run) => {
+                    edit(run.definitionId, undefined, run);
+                  }}
+                  onRunMissing={screen.onRunMissing}
+                  onAnswered={screen.onAnswered}
+                />
+              )}
+            </>
+          )
         )}
       </WorkflowsDestination>
     </WorkflowCommandTargetsContext.Provider>
@@ -302,6 +315,11 @@ function WorkflowsDestination(props: {
   readonly followHeldStart?: FollowHeldStart | undefined;
   readonly children?: React.ReactNode;
 }): React.JSX.Element {
+  const folded = useWindowStore(props.frameStore, (state) => state.isFrameFolded);
+  const detail =
+    folded &&
+    (workflowsRunId(props.route) !== undefined ||
+      (props.route.kind === "workflows" && props.route.tab === "builder"));
   const isOnRunsTab = props.route.kind === "workflows" && props.route.tab === "runs";
   const destinationScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>();
   // A run's page reading its run places the line once it has drawn; before the service answers
@@ -310,7 +328,20 @@ function WorkflowsDestination(props: {
   const { stepBack, bodyTopRaise } = useGoneSessionStepBack(props.frameStore, awaitsRunPage);
   return (
     <div className="meridian-workflows-destination" ref={destinationScrollbarRef}>
-      <nav className="meridian-workflows-tabs" aria-label="Workflows">
+      {detail && (
+        <div className="meridian-workflows-back">
+          <ScreenBack
+            label="Workflows"
+            accessibleName="Back to Workflows"
+            onBack={() => {
+              props.frameStore.navigate(
+                isOnRunsTab ? workflowRunsRoute(undefined) : { kind: "workflows" },
+              );
+            }}
+          />
+        </div>
+      )}
+      <nav className="meridian-workflows-tabs" aria-label="Workflows" inert={detail}>
         <h1>Workflows</h1>
         <RouteLink
           navigation={props.frameStore}

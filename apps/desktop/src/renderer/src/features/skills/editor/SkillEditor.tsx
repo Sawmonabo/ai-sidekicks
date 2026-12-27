@@ -1,4 +1,5 @@
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
@@ -38,6 +39,7 @@ export function SkillEditor({
   const clock = useClock();
   const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
   const state = reading.state;
+  const folded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const listed =
     route.folder === "existing" && state.status === "served"
       ? saved?.skillId === route.skillId
@@ -75,6 +77,7 @@ export function SkillEditor({
   return (
     <>
       <CatalogHeader
+        foldedBack={folded ? { label: "Skills", onBack: editor.goBack } : undefined}
         title={draft.name || (route.folder === "new" ? "New skill" : "Skills")}
         inert={editor.isLeaving}
         editor={{

@@ -3,9 +3,11 @@ import { PROVIDER_WIRE_TOKEN_MAX_LEN } from "@ai-sidekicks/contracts/provider/dr
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
+import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
-import { RouteLink, type RouteNavigation } from "#renderer/components/RouteLink/RouteLink.js";
+import { RouteLink } from "#renderer/components/RouteLink/RouteLink.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { writeScrollOffset } from "#renderer/lib/scroll/chokepoint.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
@@ -15,8 +17,9 @@ import { AddMarketplace } from "./marketplaces/AddMarketplace.js";
 import "./PluginsScreen.css";
 
 /** One search across each provider's catalogs, installations and marketplaces. */
-export function PluginsScreen(props: { readonly navigation: RouteNavigation }): React.JSX.Element {
+export function PluginsScreen(props: { readonly navigation: WindowStore }): React.JSX.Element {
   const sections = useProviderSections();
+  const folded = useWindowStore(props.navigation, (state) => state.isFrameFolded);
   const scroll = useRef<HTMLDivElement>(null);
   const scrollbar = useDrawOverlayScrollbar(scroll);
   const addButton = useRef<HTMLButtonElement>(null);
@@ -47,15 +50,24 @@ export function PluginsScreen(props: { readonly navigation: RouteNavigation }): 
   }
   return (
     <section className="meridian-plugins" aria-label="Browse plugins">
-      <CatalogHeader title="Browse plugins" />
+      <CatalogHeader
+        title="Browse plugins"
+        foldedBack={
+          folded
+            ? { label: "Sidekicks", onBack: () => props.navigation.navigate({ kind: "sidekicks" }) }
+            : undefined
+        }
+      />
       <div className="meridian-plugins__toolbar">
-        <RouteLink
-          className="meridian-plugins__back"
-          navigation={props.navigation}
-          route={{ kind: "sidekicks" }}
-        >
-          <Glyph name="chevron-left" /> All sidekicks
-        </RouteLink>
+        {!folded && (
+          <RouteLink
+            className="meridian-plugins__back"
+            navigation={props.navigation}
+            route={{ kind: "sidekicks" }}
+          >
+            <Glyph name="chevron-left" /> All sidekicks
+          </RouteLink>
+        )}
         <label className="meridian-plugins__search">
           <Glyph name="search" />
           <input

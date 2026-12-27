@@ -10,6 +10,7 @@ import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
+import { ScreenBack } from "#renderer/components/ScreenBack/ScreenBack.js";
 import { RunReadFailure } from "../../components/RunReadFailure.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { isTextEntryTarget, isUnclaimedEscape } from "#renderer/lib/editable-target.js";
@@ -33,6 +34,7 @@ import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 
 /** What one run's page is drawn from, and where its links lead. */
 export interface RunPageProps {
+  readonly isFolded?: boolean;
   readonly sources: WorkflowReadSources;
   readonly workflowRunId: string;
   /** A saved workflow's current name, while the saved workflows are read and list it. */
@@ -122,6 +124,13 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
       { sessionId: run.sessionId, workflowRunId: run.workflowRunId, from, to },
       pressedControl,
     );
+  const name = workflowNameOf(run, props.definitionNameFor(run.definitionId), document);
+  const showStep =
+    props.isFolded && page.selectedNodeId !== undefined && artifacts.selected === GRAPH_TAB;
+  const backToRun = (): void => {
+    page.selectNode(undefined);
+    pageRef.current?.focus({ preventScroll: true });
+  };
   const onKeyDown = (event: React.KeyboardEvent): void => {
     if (!isUnclaimedEscape(event) || isTextEntryTarget(event.target)) {
       return;
@@ -135,15 +144,26 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
       props.onBackToList();
       return;
     }
-    page.selectNode(undefined);
-    // The panel took focus with it; the page keeps it so the next Escape reaches the list.
-    pageRef.current?.focus();
+    backToRun();
   };
   return (
-    <div className="meridian-workflow-run" ref={pageRef} tabIndex={-1} onKeyDown={onKeyDown}>
+    <div
+      className="meridian-workflow-run"
+      data-workflow-step-level={showStep || undefined}
+      ref={pageRef}
+      tabIndex={-1}
+      onKeyDown={onKeyDown}
+    >
+      {showStep && (
+        <ScreenBack
+          label={name ?? "Run"}
+          accessibleName={`Back to ${name ?? "run"}`}
+          onBack={backToRun}
+        />
+      )}
       <RunHeader
         run={run}
-        workflowName={workflowNameOf(run, props.definitionNameFor(run.definitionId), document)}
+        workflowName={name}
         onShowVersion={props.onShowVersion}
         versionNumber={documentRead.kind === "read" ? documentRead.versionNumber : undefined}
         nodeKind={nodeKind}
@@ -168,7 +188,7 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
       )}
       <RunArtifactTabs bridge={props.sources.bridge} artifacts={artifacts}>
         <div className="meridian-workflow-run__body">
-          <div className="meridian-workflow-run__graph">
+          <div className="meridian-workflow-run__graph" inert={showStep}>
             {documentRead.kind === "reading" ? (
               <UnloadedRunGraph state="loading" />
             ) : documentRead.kind === "failed" ? (
@@ -215,9 +235,7 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
               onOpenRun={props.onOpenRun}
               onOpenReview={openReview}
               onOpenSession={props.onOpenSession}
-              onClose={() => {
-                page.selectNode(undefined);
-              }}
+              onClose={backToRun}
             />
           )}
         </div>

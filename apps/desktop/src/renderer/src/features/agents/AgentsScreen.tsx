@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from "react";
+import { Activity, lazy, Suspense, useState } from "react";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
@@ -30,15 +30,10 @@ export function Body(context: ScreenContext): React.JSX.Element {
         <CatalogHeader title="Sidekicks" />
       </section>
     );
-  if (route.kind === "sidekicks-plugins")
-    return (
-      <Suspense fallback={<PendingScreenBody />}>
-        <Plugins navigation={frameStore} />
-      </Suspense>
-    );
+  const library = route.kind === "sidekicks" && route.definition === undefined;
   return (
     <section className="meridian-agents" aria-label="Sidekicks">
-      {route.definition === undefined ? (
+      <Activity mode={library ? "visible" : "hidden"}>
         <AgentLibrary
           frameStore={frameStore}
           query={query}
@@ -51,22 +46,29 @@ export function Body(context: ScreenContext): React.JSX.Element {
             frameStore.navigate({ kind: "sidekicks", definition: "new" });
           }}
         />
-      ) : (
+      </Activity>
+      {route.kind === "sidekicks-plugins" ? (
         <Suspense fallback={<PendingScreenBody />}>
-          <Editor
-            context={context}
-            key={route.definition === "new" ? "new" : route.definitionId}
-            frameStore={frameStore}
-            reading={reading}
-            definitionId={route.definition === "saved" ? route.definitionId : undefined}
-            source={route.definition === "new" ? copy : undefined}
-            onReturn={(id, saved) => {
-              setCopy(undefined);
-              setReturnTo(id);
-              if (saved) setQuery("");
-            }}
-          />
+          <Plugins navigation={frameStore} />
         </Suspense>
+      ) : (
+        route.definition !== undefined && (
+          <Suspense fallback={<PendingScreenBody />}>
+            <Editor
+              context={context}
+              key={route.definition === "new" ? "new" : route.definitionId}
+              frameStore={frameStore}
+              reading={reading}
+              definitionId={route.definition === "saved" ? route.definitionId : undefined}
+              source={route.definition === "new" ? copy : undefined}
+              onReturn={(id, saved) => {
+                setCopy(undefined);
+                setReturnTo(id);
+                if (saved) setQuery("");
+              }}
+            />
+          </Suspense>
+        )
       )}
     </section>
   );

@@ -81,6 +81,46 @@
   :is(.meridian-workflow-name, .meridian-workflow-tag-field):not(:hover, :focus) {
   border-color: transparent;
 }
+.meridian-workflow-drawing-level {
+  display: contents;
+}
+
+.meridian-workflow-editor[data-workflow-step-level] {
+  & .meridian-workflow-toolbar,
+  & .meridian-workflow-drawing-level {
+    display: none;
+  }
+
+  & .meridian-workflow-inspector {
+    inline-size: 100%;
+    border: none;
+  }
+}
+
+.meridian-workflow-editor[data-folded] {
+  & .meridian-workflow-toolbar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+
+  & .meridian-workflow-toolbar > * {
+    flex-shrink: 0;
+  }
+
+  & .meridian-workflow-workspace {
+    flex-direction: column;
+  }
+
+  & .meridian-workflow-palette {
+    inline-size: auto;
+    max-inline-size: none;
+    max-block-size: 30%;
+    border: none;
+    border-block-end: 1px solid var(--meridian-edge);
+  }
+}
+
 .meridian-workflow-workspace {
   display: flex;
   flex: 1;
