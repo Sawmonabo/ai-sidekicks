@@ -57,7 +57,7 @@ import {
 } from "./draft-line/hooks/useComposerSendController.js";
 import { sendCallsOver } from "./draft-line/send/dispatch.js";
 import { LeadWorkingLine } from "./components/LeadWorkingLine.js";
-import { WorktreeSetupCard } from "./components/WorktreeSetupCard.js";
+import { WorktreeSetupLine } from "./components/WorktreeSetupLine.js";
 import { QueuedAnswer } from "./question-card/QueuedQuestions.js";
 import { SessionPrompts } from "./question-card/SessionQuestions.js";
 import { RecoveryQuestion } from "./run/RecoveryQuestion.js";
@@ -221,7 +221,7 @@ function ComposerBody({
   );
   const composer = (
     <ComposerControlsContext value={controls}>
-      <WorktreeSetupCard {...props} />
+      <WorktreeSetupLine {...props} />
       {wireSessionId === undefined ? (
         working
       ) : (

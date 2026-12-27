@@ -19,7 +19,8 @@ use sidekicks_contracts::repo::workspace::WORKSPACE_LAST_ERROR_MAX_LEN;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_contracts::worktree::setup::{
-    WORKTREE_SETUP_OUTPUT_MAX_LEN, WorktreeSetupStage, WorktreeSetupStep, WorktreeSetupStepState,
+    WORKTREE_SETUP_OUTPUT_MAX_LEN, WorktreeSetupStage, WorktreeSetupState, WorktreeSetupStep,
+    WorktreeSetupStepState,
 };
 use sidekicks_platforms::{
     ChildTree, Spawner, async_pipe_reader, read_child_exit, shell_line_command, start_child_tree,
@@ -80,10 +81,17 @@ pub(super) struct CardStep {
     pub(super) action: StepAction,
 }
 
-/// How a step that ran ended: the failure's words, or none, and the tail of what it printed.
+/// Keep a deliberate cancellation distinct from errors, including across a guest boundary.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) enum StepFailure {
+    Canceled,
+    Error(String),
+}
+
+/// How a step ended and the tail of what it printed.
 #[derive(Serialize, Deserialize)]
 pub(super) struct StepOutcome {
-    pub(super) error: Option<String>,
+    pub(super) failure: Option<StepFailure>,
     pub(super) output: Option<FreeFormText<WORKTREE_SETUP_OUTPUT_MAX_LEN>>,
 }
 
@@ -91,15 +99,19 @@ impl StepOutcome {
     /// A step that succeeded and printed nothing.
     pub(super) fn succeeded() -> Self {
         Self {
-            error: None,
+            failure: None,
             output: None,
         }
     }
 
     /// A step that failed with `error` and printed nothing.
     pub(super) fn failed(error: impl Into<String>) -> Self {
+        Self::stopped(StepFailure::Error(error.into()))
+    }
+
+    pub(super) fn stopped(reason: StepFailure) -> Self {
         Self {
-            error: Some(error.into()),
+            failure: Some(reason),
             output: None,
         }
     }
@@ -336,7 +348,7 @@ pub(super) struct RunningCommand {
 // stop before every process it started is ended.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CommandEnd {
-    pub(super) reason: String,
+    pub(super) reason: StepFailure,
     pub(super) grace: Duration,
 }
 
@@ -360,13 +372,10 @@ impl RunningCommand {
     /// ask. Fails with the system's error from the ask or the end.
     pub(super) async fn end(
         &self,
-        reason: &'static str,
+        reason: StepFailure,
         grace: Duration,
     ) -> Result<(), SetupCommandEndError> {
-        self.ask_end(CommandEnd {
-            reason: reason.to_owned(),
-            grace,
-        });
+        self.ask_end(CommandEnd { reason, grace });
         let mut ended = self.ended.subscribe();
         let outcome = ended
             .wait_for(Option::is_some)
@@ -429,6 +438,9 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             Ok(environment) => environment,
             Err(error) => return StepOutcome::failed(describe_error(&error)),
         };
+        if let Err(failed) = made.require_current(&self.deps.git).await {
+            return failed;
+        }
         // Kept on the card before it starts, so the stop and a removal reach it from its start.
         let running = {
             let mut state = self.lock();
@@ -441,6 +453,9 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             let Some(card) = state.held_card(&worktree_id, card_id) else {
                 return StepOutcome::failed(REMOVED_END_REASON);
             };
+            if card.state == WorktreeSetupState::Canceling {
+                return StepOutcome::stopped(StepFailure::Canceled);
+            }
             Arc::clone(card.running_command.insert(Arc::new(RunningCommand::new())))
         };
         let (outcome, ended) = match made.place.as_ref() {
@@ -500,15 +515,27 @@ pub(super) async fn run_started_command(
     running: &RunningCommand,
 ) -> (StepOutcome, io::Result<()>) {
     if let Some(end) = running.asked_end() {
-        return (StepOutcome::failed(end.reason), Ok(()));
+        return (StepOutcome::stopped(end.reason), Ok(()));
     }
     let output = Arc::new(Mutex::new(CommandOutput::default()));
     let output_closed = CancellationToken::new();
-    let (mut tree, reading, time_limit) =
-        match start_command(command, &output, &output_closed).await {
-            Ok(started) => started,
-            Err(error) => return (StepOutcome::failed(describe_error(&error)), Ok(())),
-        };
+    let (mut tree, reading, time_limit) = match start_command(
+        command,
+        &output,
+        &output_closed,
+        running.is_end_asked.clone(),
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            let outcome = match running.asked_end() {
+                Some(end) => StepOutcome::stopped(end.reason),
+                None => StepOutcome::failed(describe_error(&error)),
+            };
+            return (outcome, Ok(()));
+        }
+    };
     let wait = {
         let exited = tree.wait_for_exit();
         let limit = async {
@@ -560,7 +587,7 @@ pub(super) async fn run_started_command(
                     })
                 }
             };
-            (take_outcome(error, &output), Ok(()))
+            (take_outcome(error.map(StepFailure::Error), &output), Ok(()))
         }
         CommandWait::TimeLimit => {
             let seconds = time_limit.map_or(0, |limit| limit.as_secs());
@@ -575,7 +602,10 @@ pub(super) async fn run_started_command(
                 }
             };
             linger_for_output(&output_closed).await;
-            (take_outcome(Some(error), &output), Ok(()))
+            (
+                take_outcome(Some(StepFailure::Error(error)), &output),
+                Ok(()),
+            )
         }
         CommandWait::EndAsked => {
             let end = running
@@ -583,7 +613,11 @@ pub(super) async fn run_started_command(
                 .expect("an end is set before it is asked");
             let ended = end_asked(&mut tree, end.grace, &output_closed).await;
             linger_for_output(&output_closed).await;
-            (take_outcome(Some(end.reason), &output), ended)
+            let reason = match &ended {
+                Ok(()) => end.reason,
+                Err(error) => StepFailure::Error(describe_error(error)),
+            };
+            (take_outcome(Some(reason), &output), ended)
         }
     };
     // Drops the output's reader, so a process that left the tree and still holds the output fails
@@ -600,6 +634,7 @@ async fn start_command(
     command: SetupCommand<'_>,
     output: &Arc<Mutex<CommandOutput>>,
     output_closed: &CancellationToken,
+    stop: CancellationToken,
 ) -> io::Result<(ChildTree, AbortOnDropHandle<()>, Option<Duration>)> {
     let (reader, writer) = io::pipe()?;
     let error_writer = writer.try_clone()?;
@@ -616,7 +651,12 @@ async fn start_command(
     // so only the command's own processes hold the pipe open.
     let tree = command
         .spawner
-        .run(move || start_child_tree(child, daemon_pid))
+        .run(move || {
+            if stop.is_cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            start_child_tree(child, daemon_pid)
+        })
         .await??;
     let reader = async_pipe_reader(reader)?;
     let output = Arc::clone(output);
@@ -683,10 +723,10 @@ async fn read_output(reader: impl AsyncRead + Unpin, output: &Mutex<CommandOutpu
 }
 
 // The step's outcome with the output read so far, which a command ended early may add to later.
-fn take_outcome(error: Option<String>, output: &Mutex<CommandOutput>) -> StepOutcome {
+fn take_outcome(failure: Option<StepFailure>, output: &Mutex<CommandOutput>) -> StepOutcome {
     let printed = std::mem::take(&mut *lock(output));
     StepOutcome {
-        error,
+        failure,
         output: printed.has_printed.then(|| tail_text(printed.tail)),
     }
 }

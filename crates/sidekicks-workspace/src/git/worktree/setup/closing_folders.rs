@@ -68,7 +68,12 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
             .iter()
             .filter_map(|step| step.command.clone())
             .collect();
-        end_all(&commands, REMOVED_END_REASON, REMOVAL_END_GRACE).await?;
+        end_all(
+            &commands,
+            super::StepFailure::Error(REMOVED_END_REASON.into()),
+            REMOVAL_END_GRACE,
+        )
+        .await?;
         // The step's sender drops as it ends.
         for mut step in in_folder {
             while step.step_running.changed().await.is_ok() {}

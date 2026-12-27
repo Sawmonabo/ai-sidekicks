@@ -1,6 +1,6 @@
 //! The worktree verbs: `worktree.retire`, `worktree.status.read` (a project's checkout and trees
-//! as the switcher draws them), a new tree's setup card (`worktree.setup.subscribe`,
-//! `worktree.setup.retry`), the copies across volumes a removal or a put-back makes
+//! as the switcher draws them), a new tree's setup (`worktree.setup.subscribe`,
+//! `worktree.setup.cancel` and `worktree.setup.retry`), the copies across volumes a removal or a put-back makes
 //! (`worktree.copy.subscribe`) and the kept worktrees (`worktree.removed.list`,
 //! `worktree.restore`, `worktree.removed.delete`).
 
@@ -12,14 +12,17 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::methods::{
     WorktreeCopySubscribe, WorktreeRemovedDelete, WorktreeRemovedList, WorktreeRestore,
-    WorktreeRetire, WorktreeSetupRetry, WorktreeSetupSubscribe, WorktreeStatusRead,
+    WorktreeRetire, WorktreeSetupCancel, WorktreeSetupRetry, WorktreeSetupSubscribe,
+    WorktreeStatusRead,
 };
 use sidekicks_contracts::worktree::copy_progress::{
     WorktreeCopyProgress, WorktreeCopySubscribeRequest,
 };
 use sidekicks_contracts::worktree::lifecycle::{WorktreeRetireRequest, WorktreeStatusReadRequest};
 use sidekicks_contracts::worktree::removed::{RemovedWorktreeRequest, WorktreeRemovedListRequest};
-use sidekicks_contracts::worktree::setup::{WorktreeSetupRequest, WorktreeSetupStatus};
+use sidekicks_contracts::worktree::setup::{
+    WorktreeSetupControl, WorktreeSetupRequest, WorktreeSetupStatus,
+};
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
@@ -30,7 +33,7 @@ use sidekicks_workspace::repo::errors::RepoRefusal;
 
 use crate::daemon::process::workspace_services::WorktreeMethods;
 
-/// Registers the eight worktree verbs over `methods`. A retire, whatever it answers, then forgets
+/// Registers the worktree verbs over `methods`. A retire, whatever it answers, then forgets
 /// the setup cards of retired trees and asks for the worktree cleanup, since a retire can fail
 /// after its retirement committed. The card and the copies under way are each sent whole on
 /// subscribe and on each change, a slow reader only the newest; a tree with no row refuses the
@@ -95,12 +98,25 @@ pub(crate) fn register_worktrees(
             .boxed()
         },
     )?;
+    let canceling = Arc::clone(&setup);
+    registry.register::<WorktreeSetupCancel, _>(
+        move |request: WorktreeSetupControl, _context: HandlerContext| {
+            let setup = Arc::clone(&canceling);
+            async move {
+                setup
+                    .cancel(request.worktree_id, request.attempt_id)
+                    .await?;
+                Ok(EmptyPayload {})
+            }
+            .boxed()
+        },
+    )?;
     registry.register::<WorktreeSetupRetry, _>(
-        move |request: WorktreeSetupRequest, _context: HandlerContext| {
+        move |request: WorktreeSetupControl, _context: HandlerContext| {
             let setup = Arc::clone(&setup);
             async move {
                 // Answered once the steps it ran again have ended; the card carries their progress.
-                setup.retry(request.worktree_id).await?;
+                setup.retry(request.worktree_id, request.attempt_id).await?;
                 Ok(EmptyPayload {})
             }
             .boxed()

@@ -34,6 +34,7 @@ use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
 use crate::git::worktree::removal::FolderProcessOwner;
 use crate::git::worktree::schema::schema_parts;
+use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 
 const READ_STATEMENT_CAPACITY: usize = 16;
 
@@ -132,19 +133,38 @@ impl SetupFixture {
         let worktree_id =
             WorktreeId::new(&mint_uuid_v7().to_string()).expect("a minted id is a worktree id");
         self.runner.begin(worktree_id);
-        let status = self
+        let attempt = self
             .runner
-            .tree_made(MadeWorktree {
-                worktree_id,
-                tree_path: self.tree(),
-                repository_root: self.checkout(),
-                repo_mount_id: RepoMountId::new(&mint_uuid_v7().to_string())
-                    .expect("a minted id is a mount id"),
-                place: None,
-                hook_output: None,
-            })
+            .creating(worktree_id)
+            .expect("the attempt began");
+        self.runner
+            .tree_made(
+                attempt,
+                MadeWorktree {
+                    worktree_id,
+                    registration: read_registration(
+                        &self.runner.shared.deps.git,
+                        None,
+                        &self.tree(),
+                        RegistrationRead::Register,
+                    )
+                    .await
+                    .expect("the new worktree is readable")
+                    .expect("a linked worktree"),
+                    tree_path: self.tree(),
+                    repository_root: self.checkout(),
+                    repo_mount_id: RepoMountId::new(&mint_uuid_v7().to_string())
+                        .expect("a minted id is a mount id"),
+                    place: None,
+                    hook_output: None,
+                },
+            )
             .await
             .expect("the setup runs");
+        let status = self
+            .runner
+            .finish_creation(worktree_id, attempt, None)
+            .expect("the worktree is ready");
         (worktree_id, status)
     }
 }
@@ -186,7 +206,7 @@ async fn a_failed_command_stops_the_run_and_a_retry_runs_on_from_it_keeping_the_
     fs::write(tree.join("fixed"), "").expect("written");
     let retried = fixture
         .runner
-        .retry(worktree_id)
+        .retry(worktree_id, failed.attempt_id.expect("a failed attempt"))
         .await
         .expect("the retry runs");
 
@@ -215,9 +235,15 @@ async fn a_retry_pressed_during_a_removal_is_refused() {
     let hold = FolderProcessOwner::end_processes_in_folder(&fixture.runner, &fixture.tree())
         .await
         .expect("the tree's setup commands end");
-    let during = fixture.runner.retry(worktree_id).await;
+    let during = fixture
+        .runner
+        .retry(worktree_id, failed.attempt_id.expect("a failed attempt"))
+        .await;
     drop(hold);
-    let after = fixture.runner.retry(worktree_id).await;
+    let after = fixture
+        .runner
+        .retry(worktree_id, failed.attempt_id.expect("a failed attempt"))
+        .await;
 
     assert!(
         matches!(

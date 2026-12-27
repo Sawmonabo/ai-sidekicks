@@ -71,7 +71,7 @@ pub(super) async fn command(
     let mut stream = tokio::select! {
         biased;
         () = running.is_end_asked.cancelled() => {
-            return Ok(StepOutcome::failed(running.asked_end().expect("an end was asked").reason));
+            return Ok(StepOutcome::stopped(running.asked_end().expect("an end was asked").reason));
         }
         opened = wsl::open(spawner, place, &request) => opened?,
     };

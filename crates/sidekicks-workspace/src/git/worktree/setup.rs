@@ -26,9 +26,10 @@ use notify::{RecommendedWatcher, Watcher};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectSetup;
 use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_contracts::worktree::setup::{
-    WorktreeSetupStage, WorktreeSetupState, WorktreeSetupStatus, WorktreeSetupStepState,
+    WorktreeSetupAttemptId, WorktreeSetupState, WorktreeSetupStatus, WorktreeSetupStepState,
 };
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{Spawner, command_shell};
@@ -41,15 +42,19 @@ use tokio::time::Instant;
 
 use self::closing_folders::tree_key_of;
 use self::steps::{
-    CardStep, RunningCommand, StepAction, StepOutcome, keep_succeeded_steps, output_text,
-    project_steps_of, step_error,
+    CardStep, RunningCommand, StepAction, StepFailure, StepOutcome, output_text, project_steps_of,
+    step_error,
 };
 use crate::git::process::{GitCall, GitRunner, SHUTDOWN_STOP_GRACE, in_folder};
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::path_holds::PathHolds;
+use crate::git::worktree::tree_records::ownership::{
+    RegistrationRead, TreeRegistration, read_registration,
+};
 use crate::git::worktree::watch::{WatchHold, WatchTarget, WorkingFolderWatcher};
 
 mod closing_folders;
+mod control;
 pub(crate) mod distribution;
 mod steps;
 #[cfg(any(test, feature = "test-support"))]
@@ -75,6 +80,8 @@ const SHELL_UNREAD_REASON: &str = "The account's login shell could not be read";
 pub(crate) struct MadeWorktree {
     /// The tree.
     pub(crate) worktree_id: WorktreeId,
+    /// The exact checkout and Git registration accepted by the creator.
+    pub(crate) registration: TreeRegistration,
     /// Its folder.
     pub(crate) tree_path: PathBuf,
     /// The repository's own checkout, which the files to copy are read from.
@@ -86,6 +93,32 @@ pub(crate) struct MadeWorktree {
     /// What the tree's checkout hook printed when it failed, shown on the make-tree step; `None`
     /// when it passed.
     pub(crate) hook_output: Option<String>,
+}
+
+impl MadeWorktree {
+    // A failed setup can stand across a move, a rebuild or an external replacement.
+    // Never run the person's saved commands in whatever now occupies the old path.
+    async fn require_current(&self, git: &GitRunner) -> Result<(), StepOutcome> {
+        match read_registration(
+            git,
+            self.place.as_ref(),
+            &self.tree_path,
+            RegistrationRead::Check,
+        )
+        .await
+        {
+            Ok(Some(actual)) if actual == self.registration => Ok(()),
+            Ok(_) => Err(StepOutcome::failed(
+                "The worktree changed since setup started",
+            )),
+            Err(error) => Err(StepOutcome::failed(describe_error(&error))),
+        }
+    }
+}
+
+fn new_attempt() -> WorktreeSetupAttemptId {
+    WorktreeSetupAttemptId::try_from(mint_uuid_v7())
+        .expect("a minted UUID identifies a setup attempt")
 }
 
 /// Why a setup call failed.
@@ -195,13 +228,6 @@ struct RunnerState {
     is_stopped: bool,
 }
 
-// What a retry runs: the failed warm step, at its index, alone, or the project's steps read again
-// first, as that read answered once it ran.
-enum RetryStart<Read> {
-    Warm { failed: usize },
-    ReadAgain(Read),
-}
-
 // One tree's card. Its id tells it from a later card of the same tree, so a run of a dropped card
 // changes nothing.
 struct Card {
@@ -214,7 +240,10 @@ struct Card {
     succeeded_unshown: Vec<CardStep>,
     began_at: Instant,
     listeners: HashMap<u64, WorktreeSetupListener>,
-    is_running: bool,
+    attempt_id: WorktreeSetupAttemptId,
+    // Creation checks the repository, checkout and branch once more after setup.
+    // Keep the working line live until it has accepted the result.
+    preparing: bool,
     running_command: Option<Arc<RunningCommand>>,
     // The step running now, which closes once it ends, so a folder close waits for a copy or a
     // warm step already in flight.
@@ -226,7 +255,12 @@ impl Card {
     fn status(&self, worktree_id: WorktreeId) -> WorktreeSetupStatus {
         WorktreeSetupStatus {
             worktree_id,
-            state: self.state,
+            attempt_id: Some(self.attempt_id),
+            state: if self.preparing && self.state != WorktreeSetupState::Canceling {
+                WorktreeSetupState::Running
+            } else {
+                self.state
+            },
             steps: self.steps.iter().map(|entry| entry.step.clone()).collect(),
         }
     }
@@ -240,12 +274,6 @@ impl Card {
 }
 
 impl RunnerState {
-    // Whether the tree whose key is `tree_key` lies in a folder being moved or deleted; `false`
-    // for a card whose tree was never made.
-    fn is_closing(&self, tree_key: Option<&Path>) -> bool {
-        tree_key.is_some_and(|tree_key| self.closing_folders.is_held_within(tree_key))
-    }
-
     fn next_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
@@ -292,7 +320,8 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
                 succeeded_unshown: Vec::new(),
                 began_at: Instant::now(),
                 listeners: HashMap::new(),
-                is_running: false,
+                attempt_id: new_attempt(),
+                preparing: true,
                 running_command: None,
                 step_in_flight: None,
                 watch_hold: None,
@@ -300,38 +329,58 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
         );
     }
 
-    /// Marks the tree's making failed with git's `error`; the card stands failed. Fails with
-    /// `worktree.notFound` when no card was begun for the tree.
-    pub(crate) fn tree_failed(
+    /// The initial attempt that must still own the result when creation finishes.
+    pub(crate) fn creating(
         &self,
-        worktree_id: WorktreeId,
-        error: &str,
-    ) -> Result<(), WorktreeSetupError> {
+        id: WorktreeId,
+    ) -> Result<WorktreeSetupAttemptId, WorktreeSetupError> {
         let mut state = self.shared.lock();
-        let card = state.require_card(&worktree_id)?;
-        let elapsed_ms = elapsed_ms_since(card.began_at);
-        if let Some(make_tree) = card.steps.first_mut() {
-            make_tree.step.state = WorktreeSetupStepState::Failed;
-            make_tree.step.elapsed_ms = Some(elapsed_ms);
-            make_tree.step.error = Some(step_error(error));
+        let card = state.require_card(&id)?;
+        if !card.preparing {
+            return Err(not_found(id));
         }
-        card.state = WorktreeSetupState::Failed;
-        card.emit(worktree_id);
-        Ok(())
+        Ok(card.attempt_id)
     }
 
-    /// Marks the tree made and runs the project's steps and the warm step; answers the card as it
-    /// ends, succeeded or stopped at its failed step, a failed read of the project's steps among
-    /// them, which a retry reads again. Fails with `worktree.notFound` when no card was begun for
-    /// the tree.
+    /// Publish a setup result only after the creator's final checkout check.
+    pub(crate) fn finish_creation(
+        &self,
+        worktree_id: WorktreeId,
+        attempt: WorktreeSetupAttemptId,
+        failure: Option<&str>,
+    ) -> Result<WorktreeSetupStatus, WorktreeSetupError> {
+        let mut state = self.shared.lock();
+        let card = state.require_card(&worktree_id)?;
+        if card.attempt_id != attempt || !card.preparing {
+            return Err(not_found(worktree_id));
+        }
+        card.preparing = false;
+        if let Some(error) = failure {
+            if let Some(make_tree) = card.steps.first_mut() {
+                make_tree.step.state = WorktreeSetupStepState::Failed;
+                make_tree.step.elapsed_ms = Some(elapsed_ms_since(card.began_at));
+                make_tree.step.error = Some(step_error(error));
+            }
+            card.made = None;
+            card.state = WorktreeSetupState::Failed;
+        }
+        card.emit(worktree_id);
+        Ok(card.status(worktree_id))
+    }
+
+    /// Run the project's steps and the warm step before the final creation check.
     pub(crate) async fn tree_made(
         &self,
+        attempt: WorktreeSetupAttemptId,
         made: MadeWorktree,
-    ) -> Result<WorktreeSetupStatus, WorktreeSetupError> {
+    ) -> Result<(), WorktreeSetupError> {
         let worktree_id = made.worktree_id;
         let card_id = {
             let mut state = self.shared.lock();
             let card = state.require_card(&worktree_id)?;
+            if card.attempt_id != attempt || !card.preparing {
+                return Err(not_found(worktree_id));
+            }
             let elapsed_ms = elapsed_ms_since(card.began_at);
             if let Some(make_tree) = card.steps.first_mut() {
                 make_tree.step.state = WorktreeSetupStepState::Succeeded;
@@ -358,12 +407,13 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
                         .push(CardStep::project_steps_unread(&describe_error(&error)));
                     card.state = WorktreeSetupState::Failed;
                     card.emit(worktree_id);
-                    return Ok(card.status(worktree_id));
+                    return Ok(());
                 }
             }
             self.shared.start_run(&mut state, worktree_id, made, 1)
         };
-        run.await.map_err(WorktreeSetupError::RunEnded)
+        run.await.map_err(WorktreeSetupError::RunEnded)?;
+        Ok(())
     }
 
     /// Calls `on_change` with the tree's card now and on each change until the subscription drops.
@@ -396,119 +446,8 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
             .sources
             .require_worktree(&worktree_id)
             .await?;
-        on_change(WorktreeSetupStatus {
-            worktree_id,
-            state: WorktreeSetupState::NotRun,
-            steps: Vec::new(),
-        });
+        on_change(dropped_status(worktree_id));
         Ok(WorktreeSetupSubscription { attached: None })
-    }
-
-    /// Runs the failed step again with the project's steps as now saved, then the steps after it,
-    /// and answers the card as it ends. The steps are matched by what they do, not their place, so
-    /// an edited list resumes at its first step that has not succeeded; a failed warm step runs
-    /// again alone. A card that is running or did not fail is answered as it stands, and one whose
-    /// project's steps cannot be read again is answered failed at its read, its succeeded steps
-    /// kept for the next read that succeeds. Fails with
-    /// `worktree.notFound` when the tree has no card, and `TreeNeverMade` when its tree was never
-    /// made.
-    pub async fn retry(
-        &self,
-        worktree_id: WorktreeId,
-    ) -> Result<WorktreeSetupStatus, WorktreeSetupError> {
-        let tree_path = self
-            .shared
-            .lock()
-            .require_card(&worktree_id)?
-            .made
-            .as_ref()
-            .map(|made| (made.place.clone(), made.tree_path.clone()));
-        let tree_key = match tree_path {
-            Some((place, tree_path)) => {
-                Some(tree_key_of(&self.shared.deps.git, place.as_ref(), &tree_path).await)
-            }
-            None => None,
-        };
-        let (retry, card_id, made) = {
-            let mut state = self.shared.lock();
-            let card = state.require_card(&worktree_id)?;
-            let failed = card
-                .steps
-                .iter()
-                .position(|entry| entry.step.state == WorktreeSetupStepState::Failed);
-            let (Some(failed), false, WorktreeSetupState::Failed) =
-                (failed, card.is_running, card.state)
-            else {
-                return Ok(card.status(worktree_id));
-            };
-            let Some(made) = card.made.clone() else {
-                return Err(WorktreeSetupError::TreeNeverMade);
-            };
-            let retry = match card.steps[failed].action {
-                StepAction::MakeTree => return Err(WorktreeSetupError::TreeNeverMade),
-                // The project's steps all succeeded, so they are not read again.
-                StepAction::Warm => RetryStart::Warm { failed },
-                StepAction::ReadProjectSteps
-                | StepAction::Copy { .. }
-                | StepAction::Command { .. } => RetryStart::ReadAgain(()),
-            };
-            (retry, card.id, made)
-        };
-        // The person may have fixed the step since, so the project's steps are read again.
-        let retry = match retry {
-            RetryStart::Warm { failed } => RetryStart::Warm { failed },
-            RetryStart::ReadAgain(()) => {
-                RetryStart::ReadAgain(self.read_project_steps(&worktree_id).await)
-            }
-        };
-        let run = 'run: {
-            let mut state = self.shared.lock();
-            let is_closing = state.is_closing(tree_key.as_deref());
-            let Some(card) = state.held_card(&worktree_id, card_id) else {
-                return Err(not_found(worktree_id));
-            };
-            // A tree whose removal is under way is as good as retired; every retry's run starts
-            // only past this check.
-            if is_closing {
-                return Err(not_found(worktree_id));
-            }
-            if card.is_running || card.state != WorktreeSetupState::Failed {
-                return Ok(card.status(worktree_id));
-            }
-            let read_again = match retry {
-                RetryStart::Warm { failed } => {
-                    break 'run self.shared.start_run(&mut state, worktree_id, made, failed);
-                }
-                RetryStart::ReadAgain(Ok(read_again)) => read_again,
-                RetryStart::ReadAgain(Err(error)) => {
-                    // The card stands failed at its read, as when the first read fails; the steps
-                    // that succeeded wait off the card for the next read.
-                    let succeeded = card.steps.drain(1..).filter(|entry| {
-                        entry.step.stage == WorktreeSetupStage::ProjectSteps
-                            && entry.step.state == WorktreeSetupStepState::Succeeded
-                    });
-                    card.succeeded_unshown.extend(succeeded);
-                    card.steps
-                        .push(CardStep::project_steps_unread(&describe_error(&error)));
-                    card.emit(worktree_id);
-                    return Ok(card.status(worktree_id));
-                }
-            };
-            let current: Vec<CardStep> = card
-                .succeeded_unshown
-                .drain(..)
-                .chain(card.steps.iter().cloned())
-                .collect();
-            let (kept, kept_count) = keep_succeeded_steps(&current, read_again);
-            let make_tree = card.steps[0].clone();
-            card.steps = std::iter::once(make_tree)
-                .chain(kept)
-                .chain(std::iter::once(CardStep::warm()))
-                .collect();
-            self.shared
-                .start_run(&mut state, worktree_id, made, 1 + kept_count)
-        };
-        run.await.map_err(WorktreeSetupError::RunEnded)
     }
 
     /// Ends every running setup command, each asked to stop and ended within the stop's grace or
@@ -526,7 +465,12 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
                 .chain(state.ending.values().cloned())
                 .collect()
         };
-        end_all(&running, STOPPED_END_REASON, SHUTDOWN_STOP_GRACE.min(bound)).await
+        end_all(
+            &running,
+            StepFailure::Error(STOPPED_END_REASON.into()),
+            SHUTDOWN_STOP_GRACE.min(bound),
+        )
+        .await
     }
 
     /// Drops the tree's card, lets go of the watches its warm step holds and ends its running
@@ -539,11 +483,7 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
         };
         // A failed creation can leave an open subscriber waiting for a tree that never stood.
         for listener in card.listeners.values() {
-            listener(WorktreeSetupStatus {
-                worktree_id: *worktree_id,
-                state: WorktreeSetupState::NotRun,
-                steps: Vec::new(),
-            });
+            listener(dropped_status(*worktree_id));
         }
         let Some(running) = card.running_command.clone() else {
             return;
@@ -554,7 +494,13 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
         drop(card);
         let state = Arc::clone(&self.shared.state);
         tokio::spawn(async move {
-            if let Err(error) = running.end(REMOVED_END_REASON, REMOVAL_END_GRACE).await {
+            if let Err(error) = running
+                .end(
+                    StepFailure::Error(REMOVED_END_REASON.into()),
+                    REMOVAL_END_GRACE,
+                )
+                .await
+            {
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
                     "A removed worktree's setup command could not be ended"
@@ -626,13 +572,17 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             .cards
             .get_mut(&worktree_id)
             .expect("a run starts on a card the caller holds");
-        card.is_running = true;
-        card.state = WorktreeSetupState::Running;
+        // Keep a cancellation requested while Git made the tree. Only a retry
+        // starts a new attempt.
+        if card.state != WorktreeSetupState::Canceling {
+            card.state = WorktreeSetupState::Running;
+        }
         for entry in card.steps.iter_mut().skip(first_index) {
             *entry = entry.clone().into_pending();
         }
         card.emit(worktree_id);
         let card_id = card.id;
+        let attempt_id = card.attempt_id;
         let shared = Arc::clone(self);
         tokio::spawn(async move {
             let status = shared
@@ -641,10 +591,8 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             let watch_hold = shared
                 .lock()
                 .held_card(&worktree_id, card_id)
-                .and_then(|card| {
-                    card.is_running = false;
-                    card.watch_hold.take()
-                });
+                .filter(|card| card.attempt_id == attempt_id)
+                .and_then(|card| card.watch_hold.take());
             drop(watch_hold);
             status
         })
@@ -674,6 +622,12 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
                     card.emit(worktree_id);
                     return card.status(worktree_id);
                 };
+                if card.state == WorktreeSetupState::Canceling {
+                    entry.step.state = WorktreeSetupStepState::Canceled;
+                    card.state = WorktreeSetupState::Canceled;
+                    card.emit(worktree_id);
+                    return card.status(worktree_id);
+                }
                 entry.step.state = WorktreeSetupStepState::Running;
                 let action = entry.action.clone();
                 card.emit(worktree_id);
@@ -705,11 +659,24 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             card.step_in_flight = None;
             let entry = &mut card.steps[index];
             entry.step.elapsed_ms = Some(elapsed_ms_since(started_at));
-            if let Some(error) = outcome.error {
-                entry.step.state = WorktreeSetupStepState::Failed;
-                entry.step.error = Some(step_error(&error));
+            let canceled_warm = card.state == WorktreeSetupState::Canceling
+                && matches!(entry.action, StepAction::Warm);
+            if let Some(failure) = outcome
+                .failure
+                .or(canceled_warm.then_some(StepFailure::Canceled))
+            {
+                match failure {
+                    StepFailure::Canceled => {
+                        entry.step.state = WorktreeSetupStepState::Canceled;
+                        card.state = WorktreeSetupState::Canceled;
+                    }
+                    StepFailure::Error(error) => {
+                        entry.step.state = WorktreeSetupStepState::Failed;
+                        entry.step.error = Some(step_error(&error));
+                        card.state = WorktreeSetupState::Failed;
+                    }
+                }
                 entry.step.output = outcome.output;
-                card.state = WorktreeSetupState::Failed;
                 card.emit(worktree_id);
                 return card.status(worktree_id);
             }
@@ -717,6 +684,12 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             card.emit(worktree_id);
             index += 1;
         }
+    }
+
+    fn canceling(&self, worktree_id: &WorktreeId, card_id: u64) -> bool {
+        self.lock()
+            .held_card(worktree_id, card_id)
+            .is_none_or(|card| card.state == WorktreeSetupState::Canceling)
     }
 
     async fn run_step(
@@ -732,6 +705,12 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             // steps it reads in place of a failed read, so neither runs here.
             StepAction::MakeTree | StepAction::ReadProjectSteps => StepOutcome::succeeded(),
             StepAction::Copy { path } => {
+                if let Err(failed) = made.require_current(&self.deps.git).await {
+                    return failed;
+                }
+                if self.canceling(&worktree_id, card_id) {
+                    return StepOutcome::stopped(StepFailure::Canceled);
+                }
                 distribution::copy_file(&self.deps.spawner, made, path).await
             }
             StepAction::Command { line, time_limit } => {
@@ -757,9 +736,18 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
         card_id: u64,
         made: &MadeWorktree,
     ) -> StepOutcome {
+        if let Err(failed) = made.require_current(&self.deps.git).await {
+            return failed;
+        }
+        if self.canceling(&worktree_id, card_id) {
+            return StepOutcome::stopped(StepFailure::Canceled);
+        }
         let status = GitCall::write(in_folder(&made.tree_path, &["status", "--porcelain"]));
         if let Err(error) = self.deps.git.run(made.place.as_ref(), status).await {
             return StepOutcome::failed(describe_error(&error));
+        }
+        if self.canceling(&worktree_id, card_id) {
+            return StepOutcome::stopped(StepFailure::Canceled);
         }
         let is_held = self
             .lock()
@@ -823,6 +811,7 @@ fn not_found(worktree_id: WorktreeId) -> WorktreeSetupError {
 fn dropped_status(worktree_id: WorktreeId) -> WorktreeSetupStatus {
     WorktreeSetupStatus {
         worktree_id,
+        attempt_id: None,
         state: WorktreeSetupState::NotRun,
         steps: Vec::new(),
     }
@@ -831,10 +820,15 @@ fn dropped_status(worktree_id: WorktreeId) -> WorktreeSetupStatus {
 // Ends each of `commands` with `reason` and `grace` at once; fails naming each that could not be.
 async fn end_all(
     commands: &[Arc<RunningCommand>],
-    reason: &'static str,
+    reason: StepFailure,
     grace: Duration,
 ) -> Result<(), WorktreeSetupError> {
-    let ended = join_all(commands.iter().map(|command| command.end(reason, grace))).await;
+    let ended = join_all(
+        commands
+            .iter()
+            .map(|command| command.end(reason.clone(), grace)),
+    )
+    .await;
     settle_all(ended, "ending the setup commands")
         .map(|_| ())
         .map_err(WorktreeSetupError::CommandsNotEnded)

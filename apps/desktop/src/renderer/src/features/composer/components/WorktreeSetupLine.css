@@ -1,0 +1,17 @@
+.meridian-worktree-steps {
+  min-block-size: 0;
+  margin: 0;
+  padding-inline-start: var(--meridian-space-5);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.meridian-worktree-steps pre {
+  max-height: 9lh;
+  overflow: auto;
+  white-space: pre-wrap;
+  font-family: var(--meridian-font-mono);
+  color: var(--meridian-text);
+  background: var(--meridian-surface-sunken);
+  padding: var(--meridian-space-2);
+}

@@ -354,6 +354,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 }
             }
         };
+        let attempt = self.deps.setup.creating(worktree_id);
         if let Err(failure) = self
             .mark_ready(&input, &mount, &tree, carried.as_ref())
             .await
@@ -361,11 +362,13 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             // The tree that took the work is undone, so the stash is the only copy left.
             let failure = keep_stash_named(carried.as_ref(), failure);
             // A recorded tree's failure stands on its card.
-            if let Err(card_failure) = self
-                .deps
-                .setup
-                .tree_failed(worktree_id, &describe_error(&failure))
-            {
+            if let Err(card_failure) = attempt.and_then(|attempt| {
+                self.deps.setup.finish_creation(
+                    worktree_id,
+                    attempt,
+                    Some(&describe_error(&failure)),
+                )
+            }) {
                 tracing::warn!(
                     error = &card_failure as &(dyn Error + 'static),
                     "A failed worktree's setup card could not show its failure"
@@ -502,19 +505,32 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         mount: &AttachedMountRow,
         tree: &MadeTree,
     ) -> Result<(), WorktreeCreationError> {
-        tree.require_current(&self.deps.git, mount).await?;
-        self.deps
-            .setup
-            .tree_made(MadeWorktree {
-                worktree_id: input.worktree_id,
-                tree_path: tree.name.folder_path.clone(),
-                repository_root: PathBuf::from(mount.canonical_root.as_str()),
-                repo_mount_id: input.repo_mount_id,
-                place: mount.place.clone(),
-                hook_output: tree.hook_output.clone(),
-            })
-            .await?;
-        tree.require_current(&self.deps.git, mount).await
+        let setup = &self.deps.setup;
+        let attempt = setup.creating(input.worktree_id)?;
+        let result = async {
+            tree.require_current(&self.deps.git, mount).await?;
+            setup
+                .tree_made(
+                    attempt,
+                    MadeWorktree {
+                        worktree_id: input.worktree_id,
+                        registration: tree.claim.registration.clone(),
+                        tree_path: tree.name.folder_path.clone(),
+                        repository_root: PathBuf::from(mount.canonical_root.as_str()),
+                        repo_mount_id: input.repo_mount_id,
+                        place: mount.place.clone(),
+                        hook_output: tree.hook_output.clone(),
+                    },
+                )
+                .await?;
+            tree.require_current(&self.deps.git, mount).await
+        }
+        .await;
+        let failure = result.as_ref().err().map(|error| describe_error(error));
+        let published = setup.finish_creation(input.worktree_id, attempt, failure.as_deref());
+        result?;
+        published?;
+        Ok(())
     }
 
     async fn make_tree(

@@ -39,7 +39,7 @@ use crate::worktree::removed::{
     RemovedWorktreeRequest, WorktreeRemovedListRequest, WorktreeRemovedListResponse,
     WorktreeRestoreResponse,
 };
-use crate::worktree::setup::{WorktreeSetupRequest, WorktreeSetupStatus};
+use crate::worktree::setup::{WorktreeSetupControl, WorktreeSetupRequest, WorktreeSetupStatus};
 
 methods! {
     /// Every repo mount, machine folder, workspace, project, clone, git read and worktree method.
@@ -337,7 +337,7 @@ methods! {
             result: WorktreeStatusReadResponse,
             refusals: [ProjectNotFound, SessionNotFound],
         },
-        /// Follows a tree's setup card.
+        /// Follows a tree's setup.
         WorktreeSetupSubscribe = subscription "worktree.setup.subscribe" {
             mutating: false,
             params: WorktreeSetupRequest,
@@ -345,10 +345,17 @@ methods! {
             emission: WorktreeSetupStatus,
             refusals: [WorktreeNotFound],
         },
-        /// Runs a tree's failed setup step and the ones after it.
+        /// Stops the current setup command and skips all remaining steps.
+        WorktreeSetupCancel = mutation "worktree.setup.cancel" {
+            mutating: true,
+            params: WorktreeSetupControl,
+            result: EmptyPayload,
+            refusals: [WorktreeNotFound],
+        },
+        /// Runs a tree's failed or canceled setup step and the ones after it.
         WorktreeSetupRetry = mutation "worktree.setup.retry" {
             mutating: true,
-            params: WorktreeSetupRequest,
+            params: WorktreeSetupControl,
             result: EmptyPayload,
             refusals: [WorktreeNotFound],
         },
