@@ -2,7 +2,7 @@
 //! page by page, then each session that changed since, one emission per session however often it
 //! changed, read from the shared list at send time so a slow reader ends on the newest entry.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::future::BoxFuture;
@@ -10,6 +10,7 @@ use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
 use sidekicks_contracts::session::directory::{SessionListChange, SessionListEntry};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
@@ -40,15 +41,21 @@ pub(super) struct SubscriberChanges {
 #[derive(Default)]
 struct WaitingChanges {
     order: VecDeque<SessionId>,
-    members: HashSet<SessionId>,
+    // An ordinary renewal must not clear an outstanding webhook notification.
+    webhooks_changed: HashMap<SessionId, bool>,
     end: Option<ListEnd>,
 }
 
 impl SubscriberChanges {
     /// Holds `session_id` for the subscriber's next emission; one already waiting keeps its place.
-    pub(super) fn add(&self, session_id: SessionId) {
+    pub(super) fn add(&self, session_id: SessionId, webhooks_changed: bool) {
         let mut waiting = self.lock();
-        if waiting.members.insert(session_id) {
+        if let Some(pending) = waiting.webhooks_changed.get_mut(&session_id) {
+            *pending |= webhooks_changed;
+        } else {
+            waiting
+                .webhooks_changed
+                .insert(session_id, webhooks_changed);
             waiting.order.push_back(session_id);
         }
         drop(waiting);
@@ -65,17 +72,24 @@ impl SubscriberChanges {
     fn forget(&self, session_ids: impl IntoIterator<Item = SessionId>) {
         let mut waiting = self.lock();
         for session_id in session_ids {
-            waiting.members.remove(&session_id);
+            // A page carries rows only. Follow it with any pending webhook change.
+            if waiting.webhooks_changed.get(&session_id) == Some(&false) {
+                waiting.webhooks_changed.remove(&session_id);
+            }
         }
-        let WaitingChanges { order, members, .. } = &mut *waiting;
-        order.retain(|session_id| members.contains(session_id));
+        let WaitingChanges {
+            order,
+            webhooks_changed,
+            ..
+        } = &mut *waiting;
+        order.retain(|session_id| webhooks_changed.contains_key(session_id));
     }
 
-    fn take_next(&self) -> Option<SessionId> {
+    fn take_next(&self) -> Option<(SessionId, bool)> {
         let mut waiting = self.lock();
         let session_id = waiting.order.pop_front()?;
-        waiting.members.remove(&session_id);
-        Some(session_id)
+        let webhooks_changed = waiting.webhooks_changed.remove(&session_id)?;
+        Some((session_id, webhooks_changed))
     }
 
     fn end_reached(&self) -> Option<ListEnd> {
@@ -199,13 +213,14 @@ impl Feed for SessionListSubscriber {
                         is_complete: page.is_complete,
                     }));
                 }
-                let Some(session_id) = self.changes.take_next() else {
+                let Some((session_id, webhooks_changed)) = self.changes.take_next() else {
                     continue;
                 };
                 let (entry, chat_count) = self.list.current_of(&session_id);
                 return Ok(Some(match entry {
                     Some(entry) => SessionListChange::Upsert {
                         entry: Box::new(entry),
+                        webhooks_changed: webhooks_changed.then(True::default),
                         chat_count,
                     },
                     None => SessionListChange::Remove {

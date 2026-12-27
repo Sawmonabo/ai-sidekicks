@@ -197,6 +197,7 @@ impl SessionMessageService {
             .write(dest.guards)
             .await
             .map_err(SessionMessagingError::from)?;
+        self.list_feed.webhooks_changed(session_id);
         let current = grant.target.clone();
         Ok(SessionWebhookCreateResponse {
             session_id,
@@ -232,6 +233,7 @@ impl SessionMessageService {
                 return Err(SessionSendError::Denied);
             }
             self.withdraw_webhook(session_id, subscription_id).await?;
+            self.list_feed.webhooks_changed(session_id);
             self.schedule_delivery(session_id);
         }
         Ok(SessionAcknowledgment { session_id })

@@ -1,4 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
+import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
 import type {
   SessionWebhook,
   SessionWebhookCreateResponse,
@@ -48,10 +52,11 @@ export function SessionWebhooks(props: WebhookProps): React.JSX.Element {
 
 interface WebhookProps {
   readonly session: SessionStore;
+  readonly authorityKey: string;
   readonly sessionId: SessionId;
 }
 
-function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element {
+function Subscriptions({ session, sessionId, authorityKey }: WebhookProps): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const locked = useConversationLock() !== undefined;
@@ -63,43 +68,77 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
   const [removing, setRemoving] = useState<SessionWebhook["subscriptionId"]>();
   const [revision, refreshListener] = useState(0);
   const { listener, refusal, retry } = useWorkflowListener(revision);
+  // A create reply or a directory change can overtake a list already in flight.
+  // Only a read begun after that change can show or retire the one-time token.
+  const epoch = useRef(0);
+  const [expected, setExpected] = useState(0);
+  function invalidate(): void {
+    epoch.current += 1;
+    setExpected(epoch.current);
+  }
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     session,
-    "session-webhooks",
+    authorityKey,
     () =>
-      new PushDrivenRead<SessionWebhookListResponse>({
+      new PushDrivenRead<SessionWebhookListResponse & { epoch: number }>({
         origin: "session-webhooks",
         clock,
         shouldRetryFailedReads: true,
-        read: async (signal) =>
-          unwrapDaemonReply(
+        read: async (signal) => {
+          const started = epoch.current;
+          const result = unwrapDaemonReply(
             await callDaemon(bridge, "session.webhooks.list", { sessionId }, { signal }),
-          ),
-        subscribe: (refresh) =>
-          subscribeToSessionEventKinds(
+          );
+          return { ...result, epoch: started };
+        },
+        subscribe: (refresh) => {
+          function changed(): void {
+            invalidate();
+            refresh();
+          }
+          const stopDirectory = sessionDirectoryFeeds.watchWebhooks(
+            sessionDirectoryFeedFor(bridge),
+            sessionId,
+            changed,
+          );
+          const stopEvents = subscribeToSessionEventKinds(
             session,
             [
               "agent.providerBinding.changed",
               "agent.run.providerInitialized",
               "session.restore.completed",
             ],
-            refresh,
-          ),
+            changed,
+          );
+          return () => {
+            stopEvents();
+            stopDirectory();
+          };
+        },
       }),
   );
+  const latestRead = useLatestRef(read);
   const list =
-    state.kind === "loaded" && state.value.sessionId === sessionId
+    state.kind === "loaded" && state.value.sessionId === sessionId && state.value.epoch === expected
       ? state.value.subscriptions
       : undefined;
+  const current =
+    issued && list?.some((row) => row.available && deepEqual(row, issued.subscription));
+  useEffect(() => {
+    if (list === undefined || expected !== epoch.current) return;
+    if (issued && !current) setIssued(undefined);
+    if (removing && !list.some((row) => row.subscriptionId === removing)) setRemoving(undefined);
+  }, [list, expected, issued, removing, current]);
   const events = names.split(",").map((name) => name.trim());
   const ready = !busy && !locked && list && source.trim() && events.every(Boolean);
   function refresh(): void {
-    read.refresh("user-request");
+    invalidate();
+    latestRead.current.refresh("user-request");
     refreshListener((current) => current + 1);
   }
   async function create(): Promise<void> {
-    if (!ready) return;
+    if (!ready || epoch.current !== expected) return;
     setBusy(true);
     setFailure(undefined);
     const reply = await callDaemon(bridge, "session.webhooks.create", {
@@ -118,7 +157,12 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
     }
   }
   async function revoke(subscriptionId: SessionWebhook["subscriptionId"]): Promise<void> {
-    if (busy) return;
+    if (
+      busy ||
+      epoch.current !== expected ||
+      !list?.some((row) => row.subscriptionId === subscriptionId)
+    )
+      return;
     setBusy(true);
     setFailure(undefined);
     const reply = await callDaemon(bridge, "session.webhooks.revoke", {
@@ -136,10 +180,7 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
   }
   return (
     <>
-      <span>
-        Only the event names you choose can start a turn in this conversation. A busy or paused
-        session waits.
-      </span>
+      <span>Only selected events can start a turn here</span>
       {refusal ? (
         <InlineRefusal
           code={refusal.code}
@@ -148,7 +189,7 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
           onTryAgain={retry}
         />
       ) : listener && listener.state !== "listening" ? (
-        <span>Port {listener.port} is unavailable. Change the port in Settings.</span>
+        <span>Port {listener.port} unavailable · Change it in Settings</span>
       ) : null}
       {state.kind === "failed" ? (
         <InlineRefusal
@@ -165,10 +206,7 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
               <strong>{label}</strong>
               <span>{chosen.join(", ")}</span>
               {!available ? (
-                <span>
-                  The original account or conversation is unavailable. Add a new webhook to use the
-                  current one.
-                </span>
+                <span>Original account or conversation unavailable · Add a new webhook</span>
               ) : listener?.state === "listening" ? (
                 <CopyValue
                   text={"http://127.0.0.1:" + listener.port + "/session-hooks/" + subscriptionId}
@@ -177,7 +215,7 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
               ) : null}
               {removing === subscriptionId ? (
                 <>
-                  <span>Removing this webhook also cancels its waiting events.</span>
+                  <span>Remove webhook and cancel its waiting events?</span>
                   <div className="meridian-inspector__row">
                     <button
                       type="button"
@@ -214,10 +252,10 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
       ) : (
         <LoadingNotice clock={clock} title="Loading…" placement="block" />
       )}
-      {issued ? (
+      {issued && !current ? null : issued ? (
         <div className="meridian-session-webhooks__group">
           <strong>Bearer token for {issued.subscription.source}</strong>
-          <span>Copy it now. You’ll only see it once.</span>
+          <span>Copy now · Shown only once</span>
           <CopyValue text={issued.token} label="Copy token" />
           <button
             type="button"
@@ -253,7 +291,7 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
               onChange={(event) => setNames(event.currentTarget.value)}
             />
           </label>
-          <span>Separate names with commas. Match the sender’s capitalization.</span>
+          <span>Comma-separated · Case-sensitive</span>
           <button type="submit" disabled={!ready} className="meridian-clickable-word">
             Add webhook
           </button>
@@ -263,21 +301,21 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
       <details>
         <summary>How to send events</summary>
         <div className="meridian-session-webhooks__group">
+          <span>Busy or paused sessions wait before starting a turn</span>
+          <span>Send a JSON POST from this computer or through a secure local relay</span>
           <span>
-            Use a local sender or a secure relay on this computer. Send a POST request with a JSON
-            body.
+            Set <code>Authorization</code> to <code>Bearer</code>, a space and the token
+          </span>
+          <span>Keep the token out of the address and body</span>
+          <span>
+            Give each event a unique <code>Idempotency-Key</code> · Reuse the key and body for
+            retries
           </span>
           <span>
-            Set <code>Authorization</code> to <code>Bearer</code> followed by a space and your
-            token. Keep it out of the address and body.
+            Include <code>event</code> and <code>body</code> as text · Match the event name exactly
           </span>
           <span>
-            Set <code>Idempotency-Key</code> to a unique ID for each event. Use the same ID and body
-            to retry.
-          </span>
-          <span>
-            Include <code>event</code> and <code>body</code> as text. An optional <code>link</code>{" "}
-            can point to a public HTTPS address.
+            Optional <code>link</code> · Public HTTPS address
           </span>
         </div>
       </details>

@@ -28,6 +28,27 @@ export class SessionDirectoryFeeds extends SharedFeeds<
     super(SESSION_DIRECTORY_FOLD);
   }
 
+  /** Signal a matching grant change or a gap in the directory, never routine renewals. */
+  public watchWebhooks(
+    feed: SessionDirectoryFeed,
+    sessionId: string,
+    changed: () => void,
+  ): () => void {
+    let previous = this.stateOf(feed);
+    return this.watch(feed, () => {
+      const state = this.stateOf(feed);
+      const prior = previous;
+      previous = state;
+      if (state.status !== "served" || prior.status !== "served") {
+        if (state.status !== prior.status) changed();
+        return;
+      }
+      const marker = state.webhookChange;
+      if (marker !== prior.webhookChange && (!marker?.sessionId || marker.sessionId === sessionId))
+        changed();
+    });
+  }
+
   /** Recheck at the press, since a stream may have ended since the control was drawn. */
   public isCurrent(feed: SessionDirectoryFeed, directory: SessionDirectoryState): boolean {
     return (
@@ -68,7 +89,7 @@ function openSessionDirectoryFold(): (
       return replacing ? { ...state, isCurrent: () => false } : state;
     }
     incoming = undefined;
-    return { status: "served", ...list };
+    return { status: "served", ...list, webhookChange: {} };
   };
   return (state, frame) => {
     switch (frame.kind) {
@@ -131,6 +152,9 @@ function changedState(
   }
   return {
     ...state,
+    ...(change.kind === "remove"
+      ? { webhookChange: { sessionId: change.sessionId } }
+      : change.webhooksChanged && { webhookChange: { sessionId: change.entry.sessionId } }),
     sessions:
       change.kind === "upsert"
         ? upsertInPlace(state.sessions, change.entry)

@@ -280,6 +280,17 @@ impl SessionListFeed {
         previous.status.map(|value| value.writer) != status.map(|value| value.writer)
     }
 
+    /// A committed webhook change can leave the directory row identical. Mark that
+    /// session for each current reader. New readers start with a fresh grant read.
+    pub fn webhooks_changed(&self, session_id: SessionId) {
+        if let Some(open) = self.lock_open_list().as_ref() {
+            let mut state = open.list.lock();
+            if state.entries.contains_key(&session_id) {
+                state.tell(&[session_id], true);
+            }
+        }
+    }
+
     /// Wakes a projection reader when a list write committed without a session event.
     pub fn refreshes(&self) -> tokio::sync::watch::Receiver<()> {
         self.refreshes.subscribe()
@@ -488,7 +499,7 @@ impl SharedList {
                 }
             }
         }
-        state.tell(&changed);
+        state.tell(&changed, false);
         if !had_renewed && !state.renewed.is_empty() {
             self.renewed_joined.notify_one();
         }
@@ -498,7 +509,7 @@ impl SharedList {
     fn renew(&self) {
         let mut state = self.lock();
         let renewed: Vec<SessionId> = state.renewed.iter().copied().collect();
-        state.tell(&renewed);
+        state.tell(&renewed, false);
     }
 
     // Waits until a session to renew is held.
@@ -564,7 +575,7 @@ impl ListState {
         self.entries.remove(&session_id);
     }
 
-    fn tell(&mut self, session_ids: &[SessionId]) {
+    fn tell(&mut self, session_ids: &[SessionId], webhooks_changed: bool) {
         if session_ids.is_empty() {
             return;
         }
@@ -572,7 +583,7 @@ impl ListState {
             .retain(|subscriber| match subscriber.upgrade() {
                 Some(changes) => {
                     for session_id in session_ids {
-                        changes.add(*session_id);
+                        changes.add(*session_id, webhooks_changed);
                     }
                     true
                 }

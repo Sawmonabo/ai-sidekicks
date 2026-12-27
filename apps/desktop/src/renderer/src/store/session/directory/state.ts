@@ -22,6 +22,8 @@ export type SessionDirectoryState =
   | { readonly status: "reading" }
   | (SessionListing & {
       readonly status: "served";
+      /** A new list invalidates all open webhook views. A change names only its session. */
+      readonly webhookChange?: { readonly sessionId?: string };
       /** Whether the connection that supplied the whole list still holds. */
       readonly isCurrent?: () => boolean;
     })

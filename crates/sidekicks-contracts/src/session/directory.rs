@@ -391,6 +391,14 @@ pub enum SessionListChange {
         /// The entry.
         #[garde(dive)]
         entry: Box<SessionListEntry>,
+        /// Refresh the public webhook list for this session. No grant or credential is carried.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "True")]
+        webhooks_changed: Option<True>,
         /// The chats in the live list.
         chat_count: SafeInt<0>,
     },

@@ -111,6 +111,7 @@ function SessionDetails({
   const accountId =
     binding?.providerAccountId ??
     accounts?.readiness.find((entry) => entry.provider === provider)?.resolvedAccountId;
+  const account = accounts?.accounts.find((row) => row.accountId === accountId);
   const accountName =
     accountId === undefined
       ? undefined
@@ -170,7 +171,20 @@ function SessionDetails({
       ) : null}
       {registry.failure && <InlineRefusal {...registry.failure} />}
       <RelatedSection sessionId={sessionId} />
-      <SessionWebhooks key={sessionId} session={session} sessionId={sessionId} />
+      <SessionWebhooks
+        key={sessionId}
+        session={session}
+        sessionId={sessionId}
+        authorityKey={structuralKey([
+          lead?.agentId ?? "",
+          provider ?? "",
+          accountId ?? "",
+          String(account?.credentialGeneration ?? ""),
+          account?.healthState ?? "",
+          listing?.state ?? "",
+          listing?.historyDamage?.state ?? "",
+        ])}
+      />
       <ProviderInspection
         session={session}
         providerName={section?.name}
