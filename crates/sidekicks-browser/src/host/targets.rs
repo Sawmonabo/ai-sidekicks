@@ -18,7 +18,7 @@ use crate::tools::{Admission, Expired};
 pub(super) struct Prepared {
     /// Also used by navigation while this target is still private.
     pub(super) view: LivePage,
-    changes: tokio::sync::watch::Receiver<()>,
+    changes: tokio::sync::watch::Receiver<u64>,
     rejoined: bool,
 }
 
@@ -113,7 +113,9 @@ impl<L: PageLink + 'static> Browser<L> {
                 )
                 .await?;
             let target = field(&reply, "targetId")?.to_owned();
-            (connection.attach(target).await?, false)
+            let mut page = connection.attach(target).await?;
+            page.headless = Some(super::viewport::Headless::default());
+            (page, false)
         };
         let prepared = Prepared {
             changes: page.changes(),
@@ -128,6 +130,9 @@ impl<L: PageLink + 'static> Browser<L> {
         let ready = async {
             let page = &prepared.view.page;
             page.own_downloads(session);
+            page.commands(admission)
+                .prepare_display(tab.zoom_factor)
+                .await?;
             self.tool_events(session, page, lifetime).await?;
             if let Some(destination) = restoring.as_ref()
                 && (!rejoined || destination.url.as_str() != tab.address.as_str())

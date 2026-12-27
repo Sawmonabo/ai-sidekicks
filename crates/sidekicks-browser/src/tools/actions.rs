@@ -444,21 +444,6 @@ pub(super) async fn perform(
     admission: &Admission<'_>,
 ) -> Result<String> {
     match name {
-        "browser_resize" => {
-            let (width, height) = (
-                args["width"].as_u64().ok_or("Width must be positive.")?,
-                args["height"].as_u64().ok_or("Height must be positive.")?,
-            );
-            page.commands(Some(admission))
-                .send(
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({"width":width,"height":height,"mobile":false,"deviceScaleFactor":1}),
-                )
-                .await?;
-            return Ok(format!(
-                "await page.setViewportSize({{ width: {width}, height: {height} }});"
-            ));
-        }
         "browser_emulate_media" => {
             let features = [
                 ("colorScheme", "prefers-color-scheme"),

@@ -700,6 +700,22 @@ impl<L: PageLink + 'static> Browser<L> {
                     .text_or_file(&args, events.request(page, &args, admission).await?)
                     .await?;
             }
+            "browser_resize" => {
+                let size = |value: &Value| {
+                    value
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .filter(|v| *v > 0)
+                };
+                let width = size(&args["width"]).ok_or("Width must be positive.")?;
+                let height = size(&args["height"]).ok_or("Height must be positive.")?;
+                page.commands(Some(admission))
+                    .resize(width, height, tab.zoom_factor)
+                    .await?;
+                output.code(format_args!(
+                    "await page.setViewportSize({{ width: {width}, height: {height} }});"
+                ));
+            }
             "browser_take_screenshot" => output.screenshot(page, &args, admission).await?,
             "browser_wait_for" => actions::wait(page, &args, admission, &mut output).await?,
             "browser_evaluate" => {
@@ -728,7 +744,7 @@ impl<L: PageLink + 'static> Browser<L> {
                         .answer(page, &args, &paths, admission, &mut output)
                         .await?;
                 } else {
-                    let intercept = if name == "browser_click" {
+                    let intercept = if page.headless.is_none() && name == "browser_click" {
                         Some(
                             Cleanup::with_release(
                                 page,

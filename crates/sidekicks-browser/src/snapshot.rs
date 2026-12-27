@@ -354,6 +354,20 @@ impl Commands<'_> {
             .await
     }
 
+    /// Read the original, unzoomed page in the service's isolated world.
+    pub(crate) async fn viewport_metrics(&self) -> Result<crate::host::viewport::Metrics> {
+        let script = self.main_script().await?;
+        let mut result = self
+            .function(
+                &script,
+                "function(){return {width:innerWidth,height:innerHeight,scale:devicePixelRatio}}",
+                Value::Null,
+                true,
+            )
+            .await?;
+        Ok(serde_json::from_value(result["value"].take())?)
+    }
+
     async fn main_script(&self) -> Result<Script> {
         let frames = self.send("Page.getFrameTree", json!({})).await?;
         self.injected(field(&frames["frameTree"]["frame"], "id")?)

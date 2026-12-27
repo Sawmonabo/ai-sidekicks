@@ -36,6 +36,7 @@ use crate::relay::Relay;
 use crate::tools::Admission;
 
 mod targets;
+pub(crate) mod viewport;
 
 /// A machine's Preview pages and their native and headless hosts.
 pub struct Browser<L> {
@@ -608,11 +609,25 @@ impl<L: PageLink + 'static> Browser<L> {
         request: PreviewPageZoomUpdateRequest,
     ) -> Result<PreviewPageZoomUpdateResponse> {
         let session = self.inner.pages.session(request.session_id).await?;
-        let _held = session.live.lock().await;
+        let live = session.live.lock().await;
         let mut frame = session.list();
         let at = pages::index(&frame, &request.page_id)?;
+        let previous = frame.pages[at].zoom_factor;
+        let page = live
+            .get(&request.page_id)
+            .filter(|view| !view.page.connection.closed());
+        if let Some(view) = page {
+            view.page.commands(None).zoom(request.zoom_factor).await?;
+        }
         frame.pages[at].zoom_factor = request.zoom_factor;
-        self.inner.pages.save(&session, frame).await?;
+        if let Err(error) = self.inner.pages.save(&session, frame).await {
+            if let Some(view) = page
+                && let Err(restore) = view.page.commands(None).zoom(previous).await
+            {
+                tracing::warn!(error = restore.as_ref(), "Couldn't restore the page zoom");
+            }
+            return Err(error);
+        }
         Ok(PreviewPageZoomUpdateResponse {
             page_id: request.page_id,
             zoom_factor: request.zoom_factor,
@@ -624,13 +639,14 @@ impl<L: PageLink + 'static> Browser<L> {
         session: &Arc<Session>,
         id: &PreviewPageId,
         page: &Page,
-        mut changes: watch::Receiver<()>,
+        mut changes: watch::Receiver<u64>,
     ) {
         let runtime = Arc::downgrade(&self.inner);
         let session = Arc::downgrade(session);
         let id = id.clone();
         let events = Arc::downgrade(page.events());
         tokio::spawn(async move {
+            let mut detached = 0;
             while changes.changed().await.is_ok() {
                 let (Some(runtime), Some(session)) = (runtime.upgrade(), session.upgrade()) else {
                     break;
@@ -642,11 +658,25 @@ impl<L: PageLink + 'static> Browser<L> {
                 else {
                     break;
                 };
-                changes.borrow_and_update();
+                let generation = *changes.borrow_and_update();
                 let mut frame = session.list();
                 let Ok(at) = pages::index(&frame, &id) else {
                     break;
                 };
+                if generation != detached {
+                    detached = generation;
+                    if let Err(error) = view
+                        .page
+                        .commands(None)
+                        .prepare_display(frame.pages[at].zoom_factor)
+                        .await
+                    {
+                        tracing::warn!(
+                            error = error.as_ref(),
+                            "Couldn't restore page settings after a debugger disconnected"
+                        );
+                    }
+                }
                 if matches!(frame.pages[at].load_state, PreviewPageLoadState::Failed {}) {
                     continue;
                 }

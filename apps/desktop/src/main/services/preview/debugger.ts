@@ -35,6 +35,9 @@ interface Attachment {
   readonly automatic: boolean;
   readonly child: Params | undefined;
   waiting: boolean;
+  readonly emulation: Set<
+    "Emulation.setFocusEmulationEnabled" | "Page.setInterceptFileChooserDialog"
+  >;
 }
 
 function browserSession(): BrowserSession {
@@ -116,6 +119,7 @@ export class PageDebugger {
           child: info,
           automatic: true,
           waiting: params["waitingForDebugger"] === true,
+          emulation: new Set(),
         });
       } else if (method.startsWith("Target.") || method.startsWith("Browser.")) return;
       parent.client.#report({ method, params, sessionId });
@@ -132,6 +136,20 @@ export class PageDebugger {
       if (item.parent === id && item.child) this.#retire(child, item);
     if (this.#offline.delete(id)) this.#options.onConditions();
     if (this.#held?.session === id) this.#setHeld(undefined);
+    if (!attachment.child && this.#target !== undefined) {
+      // A sibling page client cannot see this client's root detach event.
+      for (const [session, current] of this.#sessions) {
+        if (current.child || current.epoch !== current.client.#epoch) continue;
+        for (const method of current.emulation) {
+          void this.#options.contents.debugger
+            .sendCommand(method, { enabled: true }, session)
+            .catch(() => {
+              if (this.#sessions.get(session) === current && current.emulation.has(method))
+                this.#options.onFailure("Couldn’t restore the Preview page settings.");
+            });
+        }
+      }
+    }
     if (attachment.epoch !== attachment.client.#epoch) return;
     attachment.client.#report({
       method: "Target.detachedFromTarget",
@@ -285,6 +303,7 @@ export class PageDebugger {
       automatic,
       child: undefined,
       waiting: false,
+      emulation: new Set(),
     });
     client.#report({
       method: "Target.attachedToTarget",
@@ -578,6 +597,17 @@ export class PageDebugger {
       if (!item.child) return {};
       const result = await channel.sendCommand(method, {}, sessionId);
       item.waiting = false;
+      return result;
+    }
+    if (
+      !item.child &&
+      (method === "Emulation.setFocusEmulationEnabled" ||
+        method === "Page.setInterceptFileChooserDialog")
+    ) {
+      // A detach during release must not re-enable interception after the release.
+      if (params["enabled"] === false) item.emulation.delete(method);
+      const result = await channel.sendCommand(method, params, sessionId);
+      if (params["enabled"] === true) item.emulation.add(method);
       return result;
     }
     if (method === "Emulation.setDeviceMetricsOverride") {

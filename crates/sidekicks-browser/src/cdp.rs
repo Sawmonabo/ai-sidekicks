@@ -109,7 +109,7 @@ struct Signals {
     snapshots: crate::snapshot::Snapshots,
     events: Arc<crate::tools::events::Events>,
     loads: watch::Sender<VecDeque<Load>>,
-    changed: watch::Sender<()>,
+    changed: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -173,7 +173,7 @@ impl Routing {
                     | "Page.loadEventFired"
                     | "Page.frameStoppedLoading"
             ) {
-                load.changed.send_replace(());
+                load.changed.send_modify(|_| {});
             }
             let params: Value = serde_json::from_str(params.get())?;
             if method == "Target.attachedToTarget" && params["targetInfo"]["type"] == "iframe" {
@@ -183,6 +183,8 @@ impl Routing {
                 && let Some(child) = params["sessionId"].as_str()
             {
                 lock(&self.loads).remove(child);
+                load.changed
+                    .send_modify(|detached| *detached = detached.wrapping_add(1));
             }
             if matches!(
                 method,
@@ -431,10 +433,11 @@ impl Connection {
             snapshots: crate::snapshot::Snapshots::default(),
             events: Arc::new(crate::tools::events::Events::new(self, session.clone())),
             loads: watch::channel(VecDeque::new()).0,
-            changed: watch::channel(()).0,
+            changed: watch::channel(0).0,
         });
         lock(&self.routing.loads).insert(session.clone(), Arc::downgrade(&load));
         let page = Page {
+            headless: None,
             server_ports: Mutex::default(),
             connection: Arc::clone(self),
             session,
@@ -489,6 +492,8 @@ async fn read_pipe(reader: PipeChildReader, routing: &Routing) -> Result<()> {
 
 /// A single attached target. Only typed page operations get access to the command channel.
 pub(crate) struct Page {
+    /// Only session pages served by the background browser emulate their own zoom.
+    pub(crate) headless: Option<crate::host::viewport::Headless>,
     /// Guest ports keyed only by entries still present in Chromium's history.
     pub(crate) server_ports: Mutex<HashMap<i64, sidekicks_contracts::wire::integer::Port>>,
     /// Underlying debugger used for commands targeting a child frame.
@@ -528,8 +533,8 @@ impl Page {
         &self.load.events
     }
 
-    /// Coalesced top-level and subframe changes requiring a fresh history reading.
-    pub(crate) fn changes(&self) -> watch::Receiver<()> {
+    /// Page changes, with a generation for detachments that invalidate emulation.
+    pub(crate) fn changes(&self) -> watch::Receiver<u64> {
         self.load.changed.subscribe()
     }
 
