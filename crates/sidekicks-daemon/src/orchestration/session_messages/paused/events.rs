@@ -11,7 +11,7 @@ use sidekicks_contracts::session::tool::SessionToolUpdate;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageArrival;
 use sidekicks_session::directory::lookups::session_exists_statement;
-use sidekicks_session::messaging::paused_queue::read_message_receipt;
+use sidekicks_session::messaging::paused_queue::has_message_key;
 use sidekicks_session::queue_store::session_takes_messages_statement;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::appender::{
@@ -34,7 +34,7 @@ impl SessionMessageService {
             .directory
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, SessionSendError>(read_message_receipt(reader, target, &id)?.is_some())
+                has_message_key(reader, target, &id).map_err(SessionSendError::from)
             })
             .await?
         {

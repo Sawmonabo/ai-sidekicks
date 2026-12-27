@@ -22,9 +22,10 @@ use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::read::readable_event_sql;
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 /// Reads for admission, a send, queue recovery and the receiver's original words.
-pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 13;
+pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 14;
 
 /// Purges both ends of a session's queue after its outstanding sends have been settled.
 pub const DELETE_SESSION_PAUSED_MESSAGES_SQL: &str = "DELETE FROM session_paused_message_queue
@@ -160,11 +161,13 @@ pub fn attempt_statement(held: &HeldMessage, reserve: bool) -> WriteStatement {
         (attempts + 1, attempts)
     };
     WriteStatement {
-        sql: Cow::Borrowed(
+        sql: Cow::Owned(format!(
             "UPDATE session_paused_message_queue SET attempts = @next
              WHERE target_session_id = @target AND source_session_id = @source
-               AND source_event_id = @event AND attempts = @previous",
-        ),
+               AND source_event_id = @event AND attempts = @previous
+               AND EXISTS (SELECT 1 FROM session_events AS event WHERE event.id = @event AND {})",
+            outside_skipped_ranges_sql("event")
+        )),
         bindings: StatementBindings::Named(vec![
             text_binding("@target", held.send.target_session_id.text().as_str()),
             text_binding("@source", &held.source.address()),
@@ -201,6 +204,46 @@ pub fn delivered_statement(message: &HeldMessage) -> WriteStatement {
     }
 }
 
+// Skipping a damaged interval removes its events from every delivery path.
+// An index can reserve its key but cannot authorize reading either skipped row.
+static HELD: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "FROM session_paused_message_queue q JOIN session_events e ON e.id = q.source_event_id
+     WHERE {}",
+        outside_skipped_ranges_sql("e")
+    )
+});
+
+static OPEN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "FROM session_open_sends q
+     LEFT JOIN session_events original ON original.id = q.source_event_id
+     LEFT JOIN session_events latest ON latest.id = q.latest_event_id
+     WHERE (q.terminal_route IS NOT NULL OR (
+         original.id IS NOT NULL AND latest.id IS NOT NULL AND {} AND {}))",
+        outside_skipped_ranges_sql("original"),
+        outside_skipped_ranges_sql("latest")
+    )
+});
+
+/// Even when a skipped range hid an earlier arrival, its key stays reserved.
+pub fn has_message_key(
+    reader: &Connection,
+    session: SessionId,
+    id: &str,
+) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(
+            "SELECT 1 FROM session_events
+        WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3 LIMIT 1",
+        )?
+        .exists(params![
+            id,
+            session.text().as_str(),
+            SessionEventType::SessionToolUpdated.as_str()
+        ])
+}
+
 /// Replay the original parties, contents and timestamp with the last recorded outcome.
 /// A terminal caller has only the receiving session's log.
 pub fn read_message_receipt(
@@ -208,19 +251,28 @@ pub fn read_message_receipt(
     log_session_id: SessionId,
     message_id: &str,
 ) -> rusqlite::Result<Option<(WireInstant, SessionMessageUpdatedPayload)>> {
-    reader
-        .prepare_cached(
-            "SELECT occurred_at, payload, (
-            SELECT payload FROM session_events
-            WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
-              AND json_extract(payload, '$.messageId') = ?1
-              AND sequence > original.sequence
-            ORDER BY sequence DESC LIMIT 1
+    // Select the physical first event by its indexed linkage alone. Filtering
+    // before LIMIT could promote a later state change into a new original.
+    static RECEIPT: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT original.occurred_at, original.payload, (
+            SELECT later.payload FROM session_events AS later
+            WHERE later.correlation_id = ?1 AND later.session_id = ?2 AND later.type = ?3
+              AND later.sequence > original.sequence AND {}
+              AND json_extract(later.payload, '$.messageId') = ?1
+            ORDER BY later.sequence DESC LIMIT 1
         ) FROM session_events AS original
-        WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
-              AND json_extract(payload, '$.messageId') = ?1
-        ORDER BY sequence LIMIT 1",
-        )?
+        WHERE original.id = (
+            SELECT id FROM session_events
+            WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
+            ORDER BY sequence LIMIT 1)
+          AND {} AND json_extract(original.payload, '$.messageId') = ?1",
+            outside_skipped_ranges_sql("later"),
+            outside_skipped_ranges_sql("original")
+        )
+    });
+    reader
+        .prepare_cached(&RECEIPT)?
         .query_row(
             params![
                 message_id,
@@ -279,22 +331,22 @@ pub fn has_message_body(
     session: SessionId,
     id: &str,
 ) -> rusqlite::Result<bool> {
-    reader
-        .prepare_cached(
-            "SELECT EXISTS (
-        SELECT 1 FROM session_events WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
-             AND json_extract(payload, '$.messageId') = ?1
+    static BODY: LazyLock<String> = LazyLock::new(|| {
+        format!(
+        "SELECT EXISTS (
+        SELECT 1 FROM session_events AS event WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
+             AND {} AND json_extract(payload, '$.messageId') = ?1
              AND json_type(payload, '$.content') IS NOT NULL
-    )",
-        )?
-        .query_row(
-            params![
-                id,
-                session.text().as_str(),
-                SessionEventType::SessionToolUpdated.as_str()
-            ],
-            |row| row.get(0),
-        )
+    )", outside_skipped_ranges_sql("event"))
+    });
+    reader.prepare_cached(&BODY)?.query_row(
+        params![
+            id,
+            session.text().as_str(),
+            SessionEventType::SessionToolUpdated.as_str()
+        ],
+        |row| row.get(0),
+    )
 }
 
 /// Check the receiver's local copy before asking the provider. A turn-start
@@ -321,24 +373,28 @@ pub fn had_receiver_opening(
     session: SessionId,
     message: &str,
 ) -> rusqlite::Result<bool> {
-    reader
-        .prepare_cached(
+    static HAD_OPENING: LazyLock<String> = LazyLock::new(|| {
+        format!(
             "SELECT EXISTS (SELECT 1 FROM session_checkpoints
                           WHERE session_id = ?1 AND turn_opening_id = ?2)
-             OR EXISTS (SELECT 1 FROM session_events
+             OR EXISTS (SELECT 1 FROM session_events AS event
                           WHERE session_id = ?1 AND correlation_id = ?2 AND type = ?3
-                            AND json_extract(payload, '$.messageId') = ?2
-                            AND json_extract(payload, '$.targetSessionId') = ?1
-                            AND json_extract(payload, '$.startsTurn') = 1)",
-        )?
-        .query_row(
-            params![
-                session.text().as_str(),
-                message,
-                SessionEventType::SessionToolUpdated.as_str()
-            ],
-            |row| row.get(0),
+                            AND CASE WHEN {} THEN
+                                json_extract(payload, '$.messageId') = ?2
+                                AND json_extract(payload, '$.targetSessionId') = ?1
+                                AND json_extract(payload, '$.startsTurn') = 1
+                            ELSE 1 END)",
+            outside_skipped_ranges_sql("event")
         )
+    });
+    reader.prepare_cached(&HAD_OPENING)?.query_row(
+        params![
+            session.text().as_str(),
+            message,
+            SessionEventType::SessionToolUpdated.as_str()
+        ],
+        |row| row.get(0),
+    )
 }
 
 /// Only the provider's exact opening or the checkpoint for this message can select a reply.
@@ -387,12 +443,14 @@ pub fn read_open_send(
     reader: &Connection,
     message_id: &str,
 ) -> rusqlite::Result<Option<(String, SessionMessageUpdatedPayload)>> {
+    static READ: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT q.source_event_id, COALESCE(q.terminal_route, original.payload) {} AND q.message_id = ?1",
+            *OPEN
+        )
+    });
     reader
-        .prepare_cached(
-            "SELECT q.source_event_id, COALESCE(q.terminal_route, e.payload)
-        FROM session_open_sends q LEFT JOIN session_events e ON e.id = q.source_event_id
-        WHERE q.message_id = ?1",
-        )?
+        .prepare_cached(&READ)?
         .query_row([message_id], |row| {
             Ok((
                 row.get(0)?,
@@ -417,11 +475,14 @@ pub fn next_held<E: From<rusqlite::Error>>(
     target: SessionId,
     current: impl FnOnce() -> Result<Option<SessionId>, E>,
 ) -> Result<QueueHead, E> {
-    let mut statement = reader.prepare_cached(
-        "SELECT q.source_event_id, q.source_session_id, e.payload, 0, q.attempts
-        FROM session_paused_message_queue q LEFT JOIN session_events e ON e.id = q.source_event_id
-        WHERE q.target_session_id = ?1 ORDER BY q.arrival_sequence",
-    )?;
+    static HEAD: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT q.source_event_id, q.source_session_id, e.payload, 0, q.attempts
+        {} AND q.target_session_id = ?1 ORDER BY q.arrival_sequence",
+            *HELD
+        )
+    });
+    let mut statement = reader.prepare_cached(&HEAD)?;
     let mut head = QueueHead {
         next: None,
         withheld: false,
@@ -456,29 +517,31 @@ pub fn held_for(
     source: Option<MessageSource>,
 ) -> rusqlite::Result<Vec<HeldMessage>> {
     let peer = source.map(MessageSource::address);
-    reader
-        .prepare_cached(
+    static BOTH: LazyLock<String> = LazyLock::new(|| {
+        let pair = "((q.target_session_id = ?1 AND (?2 IS NULL OR q.source_session_id = ?2))
+           OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2)))";
+        format!(
             "SELECT q.source_event_id, q.source_session_id,
           json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()), 0, q.attempts
-        FROM session_paused_message_queue q LEFT JOIN session_events e ON e.id = q.source_event_id
-        WHERE (q.target_session_id = ?1 AND (?2 IS NULL OR q.source_session_id = ?2))
-           OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2))
+        {} AND {pair}
         UNION ALL
         SELECT q.source_event_id, q.source_session_id,
-          json_set(json_remove(COALESCE(q.terminal_route, e.payload), '$.content'),
+          json_set(json_remove(COALESCE(q.terminal_route, latest.payload), '$.content'),
                    '$.attachments', json_array()), 1, q.attempts
-        FROM session_open_sends q LEFT JOIN session_events e ON e.id = q.latest_event_id
-        WHERE (q.target_session_id = ?1 AND (?2 IS NULL OR q.source_session_id = ?2))
-           OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2))",
-        )?
+        {} AND {pair}", *HELD, *OPEN)
+    });
+    reader
+        .prepare_cached(&BOTH)?
         .query_map(params![session_id.text().as_str(), peer], held_message)?
         .collect()
 }
 
 /// All sessions with a pending delivery at startup.
 pub fn queued_targets(reader: &Connection) -> rusqlite::Result<Vec<SessionId>> {
+    static TARGETS: LazyLock<String> =
+        LazyLock::new(|| format!("SELECT DISTINCT q.target_session_id {}", *HELD));
     reader
-        .prepare_cached("SELECT DISTINCT target_session_id FROM session_paused_message_queue")?
+        .prepare_cached(&TARGETS)?
         .query_map([], |row| text_column(row, 0, |text| SessionId::new(&text)))?
         .collect()
 }
@@ -557,15 +620,16 @@ pub fn open_send_statement(
 
 /// Read only in-flight sends, combining the latest provider state with the original contents.
 pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<SessionMessageUpdatedPayload>> {
+    static SENDS: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT COALESCE(q.terminal_route, original.payload),
+                COALESCE(q.terminal_route, latest.payload)
+            {} ORDER BY q.rowid",
+            *OPEN
+        )
+    });
     reader
-        .prepare_cached(
-            "SELECT COALESCE(pending.terminal_route, original.payload),
-                COALESCE(pending.terminal_route, latest.payload)
-            FROM session_open_sends pending
-            LEFT JOIN session_events original ON original.id = pending.source_event_id
-            LEFT JOIN session_events latest ON latest.id = pending.latest_event_id
-            ORDER BY pending.rowid",
-        )?
+        .prepare_cached(&SENDS)?
         .query_map([], |row| {
             let original: SessionMessageUpdatedPayload =
                 text_column(row, 0, |text| serde_json::from_str(&text))?;
