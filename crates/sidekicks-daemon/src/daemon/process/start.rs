@@ -633,7 +633,7 @@ impl DaemonProcess {
         let offered = offered_session_tools
             .get()
             .expect("the tool server registers session tools");
-        register_callback_tool_list(&mut builder, offered.tools)?;
+        register_callback_tool_list(&mut builder, offered.tools, Arc::clone(&providers.registry))?;
         let queue = Arc::clone(&session.queue);
         let bridge = Bridge::register(
             &mut builder,

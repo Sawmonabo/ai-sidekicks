@@ -13,11 +13,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{
-    NativeAgentOptions, NativeHelpers, PeerToolCheck, compose_helper_followup,
+    HelperRewind, HelperRewindResult, NativeAgentOptions, NativeCallbackSelector, NativeHelpers,
+    NativeServerSelector, PeerToolCheck, compose_helper_followup,
 };
 use sidekicks_provider::driver::run_control::{
     HelperStopOutcome, HelperStopParams, HelperStopReason,
 };
+use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::ClaudeDriver;
@@ -27,6 +30,7 @@ use crate::run::routes::ClaudeRunRoute;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
 use crate::session::establishment::resume::ask_helper_again;
+use crate::session::rules::{compose_claude_tool_server_name, is_claude_tool_server_rule};
 use crate::session::transport::control::ClaudeControlRequest;
 
 /// One owner stops the agent. A narrower application cap needs the existing
@@ -56,7 +60,26 @@ impl TurnLimit {
     }
 }
 
+// The file and live checks must agree on plugin prefixes, normalization and the daemon namespace.
+fn native_server_names(binding: &McpServerBindingRef) -> Option<(String, String)> {
+    let reported = crate::mcp::precedence::claude_reported_server_name(binding);
+    let server = compose_claude_tool_server_name(&reported);
+    (server != DAEMON_TOOL_SERVER_NAME).then_some((reported, server))
+}
+
 impl NativeHelpers for ClaudeDriver {
+    fn rewind_helper(
+        &self,
+        _target: HelperRewind,
+        _apply: bool,
+    ) -> futures::future::BoxFuture<'_, Result<HelperRewindResult, DriverError>> {
+        Box::pin(async {
+            Ok(HelperRewindResult::Unavailable(
+                "Claude Code can’t undo a Sidekick’s conversation. Its changes stay in place.",
+            ))
+        })
+    }
+
     fn native_role(
         &self,
         name: String,
@@ -97,10 +120,42 @@ impl NativeHelpers for ClaudeDriver {
         }))
     }
 
-    fn native_callback_selector(
+    fn built_in_tool_label(&self, name: &'static str, effect: &'static str) -> &'static str {
+        match name {
+            "MultiEdit" => "Edit multiple sections",
+            "NotebookEdit" => "Edit a notebook",
+            "PowerShell" => "PowerShell",
+            "Bash" => "Bash",
+            crate::hooks::command_capture::CLAUDE_MONITOR_TOOL_NAME => "Monitor a command",
+            "Glob" => "List files",
+            "WebFetch" => "Fetch a web page",
+            "WebSearch" => "Web search",
+            crate::hooks::registration::CLAUDE_HELPER_TOOL_NAME => "Run a sidekick",
+            _ => effect,
+        }
+    }
+
+    fn native_server_selector(
         &self,
-    ) -> Option<sidekicks_provider::driver::native_helpers::NativeCallbackSelector> {
-        Some(crate::tools::native_callback)
+        binding: &McpServerBindingRef,
+    ) -> Option<NativeServerSelector> {
+        let (_, server) = native_server_names(binding)?;
+        let selector = compose_tool_server_tool_name(&server, "*");
+        let alternate = selector
+            .strip_suffix("__*")
+            .filter(|rule| is_claude_tool_server_rule(rule, &server))
+            .map(str::to_owned);
+        Some(NativeServerSelector {
+            selector,
+            alternate,
+        })
+    }
+
+    fn native_callback_selector(&self) -> Option<NativeCallbackSelector> {
+        Some(NativeCallbackSelector {
+            qualify: crate::tools::callback_name,
+            allows: crate::tools::native_allows,
+        })
     }
 
     fn peer_tool_check(&self, session: SessionId, agent: AgentId) -> Option<PeerToolCheck> {
@@ -130,17 +185,14 @@ impl NativeHelpers for ClaudeDriver {
         role: Option<&AgentNativeRole>,
         rule: Option<&str>,
     ) -> Option<String> {
-        let reported = crate::mcp::precedence::claude_reported_server_name(binding);
-        let name = crate::session::rules::compose_claude_tool_server_name(&reported);
-        if name == sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME {
-            return None;
-        }
+        let (reported, server) = native_server_names(binding)?;
         match rule {
-            Some(rule) => crate::session::rules::is_claude_tool_server_rule(rule, &name)
-                .then(|| rule.to_owned()),
-            None => role?.servers.as_ref()?.contains(&reported).then(|| {
-                sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name(&name, "*")
-            }),
+            Some(rule) => is_claude_tool_server_rule(rule, &server).then(|| rule.to_owned()),
+            None => role?
+                .servers
+                .as_ref()?
+                .contains(&reported)
+                .then(|| compose_tool_server_tool_name(&server, "*")),
         }
     }
 

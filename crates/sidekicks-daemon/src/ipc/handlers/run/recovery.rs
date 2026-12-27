@@ -18,6 +18,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_queue::admission::QueueAdmission;
 use sidekicks_queue::provider_session::hand_over::RecoveryHandOver;
+use sidekicks_queue::service::undo::order::helper::HelperRestore;
 use sidekicks_queue::service::undo::order::{RecoveryUndo, UndoError, UndoService};
 use sidekicks_recovery::divergence::resolve::RunRecoveryAnswer;
 use sidekicks_recovery::divergence::{RecoveryDecisionError, RecoveryDecisions};
@@ -120,7 +121,7 @@ impl RunRecovery {
             )
             .await
             .map_err(refusal)?;
-        self.review(&answer).await
+        Ok(self.review(&answer).await?.0)
     }
 
     /// Only a recorded cut can resume after its answer closed the original question.
@@ -162,6 +163,7 @@ impl RunRecovery {
                             run_id: request.run_id,
                             consent,
                             settlement: None,
+                            helper: None,
                         }),
                     )
                     .await
@@ -250,7 +252,7 @@ impl RunRecovery {
     async fn review(
         &self,
         answer: &RunRecoveryAnswer<'_>,
-    ) -> Result<AgentRunRecoveryPreviewResponse, DomainError> {
+    ) -> Result<(AgentRunRecoveryPreviewResponse, Option<Box<HelperRestore>>), DomainError> {
         let session_id = answer.question().session_id;
         let RunRecoveryQuestion::ProviderAhead {
             anchor_cursor,
@@ -259,34 +261,61 @@ impl RunRecovery {
         else {
             return Err(refusal(RecoveryDecisionError::Stale));
         };
-        let target = match cut_before_cursor {
-            Some(cursor) => SessionRestoreTarget::Message {
-                anchor_cursor: cursor.clone(),
-            },
-            None => SessionRestoreTarget::AfterTurn {
-                anchor_cursor: anchor_cursor.clone(),
-            },
-        };
-        let scope = SessionRestoreScope::ConversationAndFiles;
-        let preview = self
-            .undo
-            .preview(
-                SessionRestorePreviewRequest {
-                    session_id,
-                    scope,
-                    target: target.clone(),
-                },
-                &self.files,
-            )
+        let helper = answer
+            .helper_restore(&self.switches.providers)
             .await
-            .map_err(failed)?;
-        let reviewed =
-            serde_json::to_value((answer.request().id, &target, &preview)).map_err(failed)?;
-        Ok(AgentRunRecoveryPreviewResponse {
-            target,
-            preview,
-            preview_digest: digest_canonical_json(&reviewed).map_err(failed)?,
-        })
+            .map_err(refusal)?;
+        let (target, preview) = if let Some(plan) = &helper {
+            let target = SessionRestoreTarget::Snapshot {
+                snapshot_id: plan.point.checkpoint_id.clone(),
+            };
+            let preview = self
+                .undo
+                .preview_helper(plan, &self.files)
+                .await
+                .map_err(undo_failure)?;
+            (target, preview)
+        } else {
+            let target = match cut_before_cursor {
+                Some(cursor) => SessionRestoreTarget::Message {
+                    anchor_cursor: cursor.clone(),
+                },
+                None => SessionRestoreTarget::AfterTurn {
+                    anchor_cursor: anchor_cursor.clone(),
+                },
+            };
+            let scope = SessionRestoreScope::ConversationAndFiles;
+            let preview = self
+                .undo
+                .preview(
+                    SessionRestorePreviewRequest {
+                        session_id,
+                        scope,
+                        target: target.clone(),
+                    },
+                    &self.files,
+                )
+                .await
+                .map_err(failed)?;
+            (target, preview)
+        };
+        let reviewed = serde_json::to_value((
+            answer.request(),
+            &target,
+            &preview,
+            helper
+                .as_ref()
+                .map(|plan| (&plan.proof, &plan.point, &plan.target.turns)),
+        ))
+        .map_err(failed)?;
+        Ok((
+            AgentRunRecoveryPreviewResponse {
+                target,
+                preview,
+                preview_digest: digest_canonical_json(&reviewed).map_err(failed)?,
+            },
+            helper,
+        ))
     }
 
     async fn undo_to_agreed(
@@ -295,7 +324,7 @@ impl RunRecovery {
         device: DeviceId,
         consent: RunRecoveryUndo,
     ) -> Result<AgentRunRecoveryResolveResponse, DomainError> {
-        let review = self.review(&answer).await?;
+        let (review, helper) = self.review(&answer).await?;
         if review.preview_digest != consent.preview_digest {
             return Ok(AgentRunRecoveryResolveResponse::PreviewChanged {
                 review: Box::new(review),
@@ -328,7 +357,12 @@ impl RunRecovery {
                 Some(RecoveryUndo {
                     run_id: answer.question().run_id,
                     consent,
-                    settlement: Some(answer.rollback().map_err(refusal)?),
+                    settlement: if helper.is_none() {
+                        Some(answer.rollback().map_err(refusal)?)
+                    } else {
+                        None
+                    },
+                    helper,
                 }),
             )
             .await
@@ -342,7 +376,7 @@ impl RunRecovery {
             // A stop appeared after our review. Show the whole current preview again,
             // so the next answer agrees to the same stops that it displays.
             return Ok(AgentRunRecoveryResolveResponse::PreviewChanged {
-                review: Box::new(self.review(&answer).await?),
+                review: Box::new(self.review(&answer).await?.0),
             });
         }
         if let SessionRestoreOutcome::RestoreFinished { restored, .. } = &result
@@ -361,7 +395,9 @@ fn refusal(error: RecoveryDecisionError) -> DomainError {
     let code = match error {
         RecoveryDecisionError::NotFound => RefusalCode::AgentRunNotFound,
         RecoveryDecisionError::Stale => RefusalCode::AgentRunInvalidTransition,
-        RecoveryDecisionError::Pool(_)
+        RecoveryDecisionError::HelperUnavailable(_) => RefusalCode::AgentRunRecoveryFailed,
+        RecoveryDecisionError::Tree(_)
+        | RecoveryDecisionError::Pool(_)
         | RecoveryDecisionError::Database(_)
         | RecoveryDecisionError::Anchors(_)
         | RecoveryDecisionError::Log(_)
@@ -378,7 +414,10 @@ fn refusal(error: RecoveryDecisionError) -> DomainError {
 }
 
 fn undo_failure(error: UndoError) -> DomainError {
-    if matches!(error, UndoError::Unfinished(_)) {
+    if matches!(
+        error,
+        UndoError::Unfinished(_) | UndoError::HelperUnavailable(_)
+    ) {
         DomainError::new(error.to_string(), RefusalCode::AgentRunRecoveryFailed).with_source(error)
     } else {
         failed(error)

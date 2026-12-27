@@ -11,6 +11,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 
 use crate::run::delivery::LateAppendableRow;
@@ -118,6 +119,8 @@ impl std::fmt::Debug for StepEffect {
 /// A step the provider's record holds past the agreed anchor.
 #[derive(Debug)]
 pub struct ProviderStep {
+    /// A native cut immediately before this step, absent inside a partly retained turn.
+    pub cut_before_turn: Option<ProviderTurnId>,
     /// The provider's own id of the step: a tool call's id or a message's.
     pub provider_id: String,
     /// What the step did.

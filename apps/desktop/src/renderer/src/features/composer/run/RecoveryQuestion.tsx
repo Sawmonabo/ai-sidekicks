@@ -52,7 +52,8 @@ function RecoveryChoice({
   const [failure, setFailure] = useState<string>();
   const { questionId, interrupted, recovery } = prompt;
   const provider = providerNameOf(useProviderSections(), recovery.provider);
-  const { question, runId } = recovery;
+  const { question, runId, subagentId, undoUnavailable } = recovery;
+  const helper = subagentId !== undefined;
   const location = `recovery:${questionId}`;
   const {
     restore: sessionUndo,
@@ -69,8 +70,12 @@ function RecoveryChoice({
     question.kind === "terminalChanged"
       ? `The desktop and terminal histories differ. ${question.terminalTurns === 0 ? "The terminal is missing saved messages." : `The terminal has ${quantity(question.terminalTurns, "turn")} to add.`} Continue from the terminal or send a summary of this session to a new conversation. Both histories stay saved.`
       : question.kind === "providerAhead"
-        ? `${provider} did more than this session recorded before the restart.`
-        : `${provider}'s record is missing the last ${quantity(question.missingTurns, "turn")}.`;
+        ? helper
+          ? `A Sidekick did more in ${provider} than this session recorded before the restart. ${undoUnavailable ?? "Undo only removes this Sidekick’s extra work and verified file changes. Other changes stay in place."}`
+          : `${provider} did more than this session recorded before the restart.`
+        : helper
+          ? `${provider} is missing the last ${quantity(question.missingTurns, "turn")} from this Sidekick’s conversation. Continue from the record it has.`
+          : `${provider}'s record is missing the last ${quantity(question.missingTurns, "turn")}.`;
   async function resolve(choice: RunRecoveryChoice): Promise<void> {
     if (busy || blocked) {
       return;
@@ -145,7 +150,9 @@ function RecoveryChoice({
         {question.kind === "providerAhead" ? (
           <>
             {interrupted ? null : action("keepProvider", "Keep what it did")}
-            {action("undoToAgreed", "Undo to before it")}
+            {undoUnavailable === undefined
+              ? action("undoToAgreed", helper ? "Review Sidekick undo" : "Undo to before it")
+              : null}
           </>
         ) : (
           <>
@@ -157,12 +164,14 @@ function RecoveryChoice({
                     ? "Continue from terminal"
                     : `Continue from ${provider}'s record`,
                 )}
-            {action(
-              "handOver",
-              question.kind === "terminalChanged"
-                ? "Send summary to a new conversation"
-                : "Continue with a hand-over",
-            )}
+            {helper
+              ? null
+              : action(
+                  "handOver",
+                  question.kind === "terminalChanged"
+                    ? "Send summary to a new conversation"
+                    : "Continue with a hand-over",
+                )}
           </>
         )}
       </div>

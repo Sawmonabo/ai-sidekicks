@@ -355,7 +355,7 @@ pub struct AgentToolSelection<'a> {
 impl AgentToolSelection<'_> {
     fn allows(&self, name: &str) -> bool {
         match self.native {
-            Some((access, select)) => select(access, self.tools, name).is_some(),
+            Some((access, selector)) => selector.select(access, self.tools, name).is_some(),
             None => self
                 .tools
                 .is_none_or(|tools| tools.iter().any(|tool| tool.as_str() == name)),
@@ -369,7 +369,7 @@ impl AgentToolSelection<'_> {
             return None;
         }
         match self.native {
-            Some((access, select)) => select(access, None, name),
+            Some((access, selector)) => selector.select(access, None, name),
             None => Some(name.to_owned()),
         }
     }

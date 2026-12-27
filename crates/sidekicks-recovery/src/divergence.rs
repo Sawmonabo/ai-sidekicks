@@ -19,12 +19,14 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::control::{AgentRunRecoveryRequestedPayload, RunRecoveryQuestion};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
 use sidekicks_provider::driver::record_reading::{
     ReadRecordParams, RecordAnchor, RecordReading, ReorderItemId, StepEffect, WrittenItems,
 };
@@ -33,6 +35,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
+use sidekicks_session::agent_tree::reattach::read_helpers_to_reattach;
 use sidekicks_session::checkpoints::command_windows::CommandWindows;
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
 use sidekicks_session::run::conversation_anchors::{
@@ -88,6 +91,12 @@ pub enum RecoveryDecisionError {
     /// The stored question could not be read.
     #[error(transparent)]
     Event(#[from] SessionEventReadError),
+    /// The provider cannot undo just this helper's work.
+    #[error("{0}")]
+    HelperUnavailable(&'static str),
+    /// The current owner of a stored helper could not be established.
+    #[error(transparent)]
+    Tree(#[from] sidekicks_session::agent_tree::read::AgentTreeReadError),
     /// A provider record could not be read or its running turn could not be stopped.
     #[error(transparent)]
     Driver(#[from] DriverError),
@@ -123,6 +132,7 @@ struct LocalRecord {
     provider: ProviderId,
     params: ReadRecordParams,
     prefix: RecoveryPrefix,
+    helper: Option<HelperRewind>,
     guard: WriteStatement,
 }
 
@@ -142,6 +152,91 @@ fn record_guard(session: SessionId, leg: &RuntimeBinding, head: i64) -> WriteSta
             head.into(),
         ]),
         expected_row_count: Some(1),
+    }
+}
+
+// Only the newest run of one node may reach that helper's native history.
+// The recorded lineage also makes a nested helper distinct from a sibling.
+fn helper_owner(
+    reader: &rusqlite::Connection,
+    session_id: SessionId,
+    run_id: RunId,
+    id: &SubagentId,
+    leg: &RuntimeBinding,
+) -> Result<HelperRewind, RecoveryDecisionError> {
+    let mut tree = read_helpers_to_reattach(reader, session_id, &[run_id])?;
+    let own = tree
+        .pop()
+        .filter(|node| node.was_live && node.run_id == run_id && &node.subagent_id == id)
+        .ok_or(RecoveryDecisionError::Stale)?;
+    let mut parent = own.parent_subagent_id;
+    let mut ancestors = Vec::with_capacity(tree.len());
+    for node in tree.into_iter().rev() {
+        if parent.as_ref() != Some(&node.subagent_id) {
+            return Err(RecoveryDecisionError::Stale);
+        }
+        ancestors.push(node.subagent_id);
+        parent = node.parent_subagent_id;
+    }
+    let root = leg
+        .resume_handle
+        .clone()
+        .ok_or(RecoveryDecisionError::Stale)?;
+    if parent.is_some()
+        || id.as_str() == root
+        || ancestors
+            .iter()
+            .any(|ancestor| ancestor == id || ancestor.as_str() == root)
+    {
+        return Err(RecoveryDecisionError::Stale);
+    }
+    Ok(HelperRewind {
+        session_id,
+        run_id,
+        account: leg.spawn_config.provider_account_id.clone(),
+        root,
+        helper: id.clone(),
+        ancestors,
+        binding_id: leg.id.clone(),
+        turns: Vec::new(),
+    })
+}
+
+// A lead or sibling can advance independently. A new run on this node or
+// new evidence on this run invalidates both the comparison and any cut.
+fn helper_guard(leg: &RuntimeBinding, target: &HelperRewind, head: i64) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "SELECT 1 FROM runtime_bindings AS binding JOIN agent_tree_nodes AS node
+                ON node.provider_name = binding.provider_name
+             WHERE binding.id = ?1 AND binding.updated_at = ?2 AND binding.resume_handle = ?3
+               AND node.session_id = ?4 AND node.own_run_id = ?5 AND node.subagent_id = ?6
+               AND NOT EXISTS (SELECT 1 FROM session_events WHERE run_id = ?5 AND sequence > ?7)",
+        ),
+        bindings: StatementBindings::Positional(vec![
+            leg.id.as_str().to_owned().into(),
+            leg.updated_at.clone().into(),
+            target.root.clone().into(),
+            target.session_id.text().as_str().to_owned().into(),
+            target.run_id.text().as_str().to_owned().into(),
+            target.helper.as_str().to_owned().into(),
+            head.into(),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+fn bind_turns(target: &mut HelperRewind, outcome: &Outcome) {
+    if outcome
+        .surplus
+        .first()
+        .is_some_and(|step| step.cut_before_turn.is_some())
+    {
+        target.turns = outcome
+            .surplus
+            .iter()
+            .filter_map(|step| step.cut_before_turn.clone())
+            .collect();
     }
 }
 
@@ -244,7 +339,12 @@ impl RecoveryDecisions {
             ),
         };
         let comparison = open.and_then(|open| open.comparison.clone());
-        let expected = open.map(|open| open.payload.provider.clone());
+        let expected = open.map(|open| {
+            (
+                open.payload.provider.clone(),
+                open.payload.subagent_id.clone(),
+            )
+        });
         let status = Arc::clone(&self.status);
         self.reads
             .read(ReadLength::Long, move |reader| {
@@ -253,7 +353,7 @@ impl RecoveryDecisions {
                 let Some(bound) = read_run_provider(reader, &run_id)? else {
                     return Ok(None);
                 };
-                if expected.is_some_and(|provider| provider != bound.provider) {
+                if bound.independent_owner.is_some() {
                     return Err(RecoveryDecisionError::Stale);
                 }
                 let runs = RunStateReader::new(reader);
@@ -274,10 +374,25 @@ impl RecoveryDecisions {
                     else {
                         return Ok(None);
                     };
+                    if resumed.independent_owner.is_some()
+                        || resumed.parent_run_id.is_none() != is_lead
+                        || resumed.subagent_id.is_none() != is_lead
+                    {
+                        return Err(RecoveryDecisionError::Stale);
+                    }
                     resumed.subagent_id
                 };
                 let leg =
                     read_binding(reader, &bound.binding_id)?.ok_or(RecoveryDecisionError::Stale)?;
+                if expected.is_some_and(|(provider, helper)| {
+                    provider != bound.provider || helper != subagent_id
+                }) {
+                    return Err(RecoveryDecisionError::Stale);
+                }
+                let helper = subagent_id
+                    .as_ref()
+                    .map(|id| helper_owner(reader, session_id, run_id, id, &leg))
+                    .transpose()?;
                 let head =
                     SessionEventReads::new(reader, |id| status.read_damaged_from_sequence(id))
                         .read_head(&session_id)?
@@ -313,7 +428,11 @@ impl RecoveryDecisions {
                         anchors: anchors.into(),
                     },
                     prefix,
-                    guard: record_guard(session_id, &leg, head),
+                    guard: match &helper {
+                        Some(target) => helper_guard(&leg, target, head),
+                        None => record_guard(session_id, &leg, head),
+                    },
+                    helper,
                 }))
             })
             .await
@@ -326,7 +445,17 @@ impl RecoveryDecisions {
         open: Option<&OpenQuestion>,
         prefix: RecoveryPrefix,
     ) -> Result<Outcome, RecoveryDecisionError> {
-        let mut reading = driver.read_record_after(params.clone()).await?;
+        let reading = driver.read_record_after(params.clone()).await?;
+        self.compare_reading(reading, params, open, prefix).await
+    }
+
+    async fn compare_reading(
+        &self,
+        mut reading: RecordReading,
+        params: &ReadRecordParams,
+        open: Option<&OpenQuestion>,
+        prefix: RecoveryPrefix,
+    ) -> Result<Outcome, RecoveryDecisionError> {
         // The read starts at the original agreement, even after a restart. A changed
         // prefix cannot be reconciled by deleting matching ids elsewhere in the record.
         if !prefix.take_imported(&mut reading.provider_steps) {
@@ -409,6 +538,7 @@ impl RecoveryDecisions {
             provider,
             params,
             prefix,
+            mut helper,
             guard,
         }) = self
             .record_params(ComparedRun::Live(live), open.as_ref())
@@ -417,11 +547,27 @@ impl RecoveryDecisions {
             return Ok(false);
         };
         let mut outcome = self.compare(driver, &params, open.as_ref(), prefix).await?;
+        let undo_unavailable = if let Some(target) = &mut helper
+            && !outcome.surplus.is_empty()
+        {
+            bind_turns(target, &outcome);
+            match driver.rewind_helper(target.clone(), false).await {
+                Ok(HelperRewindResult::Unavailable(reason)) => NonEmptyText::new(reason.to_owned()),
+                Ok(HelperRewindResult::Available) => None,
+                Ok(HelperRewindResult::Applied) => return Err(RecoveryDecisionError::Stale),
+                Err(error) => {
+                    tracing::warn!(%run_id, %error, "could not check helper revert support during recovery");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let same_question = open.as_ref().is_some_and(|open| {
-            outcome
-                .question
-                .as_ref()
-                .is_none_or(|question| *question == open.payload.question)
+            outcome.question.as_ref().is_none_or(|question| {
+                *question == open.payload.question
+                    && undo_unavailable == open.payload.undo_unavailable
+            })
         });
         let halt = same_question || outcome.question.is_some();
         let mut canceled = Vec::new();
@@ -499,6 +645,8 @@ impl RecoveryDecisions {
                         session_id,
                         run_id,
                         provider,
+                        subagent_id: params.subagent_id.clone(),
+                        undo_unavailable,
                         question,
                     }),
                 )?);

@@ -215,6 +215,8 @@ impl RecoveryDecisions {
                 session_id,
                 run_id: desktop.leg.run_id,
                 provider: desktop.leg.provider_name.clone(),
+                subagent_id: None,
+                undo_unavailable: None,
                 question,
             }),
         )?;

@@ -1,8 +1,11 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import type { AgentToolChoice, AgentToolContext } from "@ai-sidekicks/contracts/callback-tool";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { savedToolLabel } from "#renderer/lib/tool-labels.js";
-import { quantity } from "#renderer/lib/wire/figures.js";
+import { bindingOf } from "#renderer/lib/mcp/binding.js";
+import { useCallbackTools } from "#renderer/services/daemon/hooks/useCallbackTools.js";
+import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { inventoryCallsOver } from "#renderer/services/daemon/mcp/methods.js";
 import {
@@ -17,23 +20,28 @@ import {
   useProviderSections,
 } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { CallbackTools } from "../../definitions/callback-tools/components/CallbackTools.js";
+import type { DefinitionDraft } from "../draft.js";
 
 /** The provider's defaults and an explicit empty allowlist have different meanings at spawn. */
-export function ToolAllowlist(props: {
-  readonly hasServiceAnswered: boolean;
-  readonly value: string[] | null;
-  readonly onChange: ((names: string[] | null) => void) | undefined;
-}): React.JSX.Element {
+export function ToolAllowlist(
+  props: ToolSource & {
+    readonly hasServiceAnswered: boolean;
+    readonly value: string[] | null;
+    readonly onChange: ((names: string[] | null) => void) | undefined;
+  },
+): React.JSX.Element {
   const { value } = props;
   const onChange = useDraftProviderFailure() ? undefined : props.onChange;
   const [choosing, setChoosing] = useState(false);
   const exact = value !== null && (choosing || value.length > 0);
   const selected = value ?? [];
-  function toggle(name: string): void {
+  function toggle({ selector, alternate }: AgentToolChoice): void {
     setChoosing(true);
-    onChange?.(
-      selected.includes(name) ? selected.filter((item) => item !== name) : [...selected, name],
+    const remaining = selected.filter((item) => item !== selector && item !== alternate);
+    const saved = props.saved?.toolAllowlist?.find(
+      (item) => item === selector || item === alternate,
     );
+    onChange?.(remaining.length === selected.length ? [...selected, saved ?? selector] : remaining);
   }
   return (
     <section className="meridian-agent-stack">
@@ -79,7 +87,12 @@ export function ToolAllowlist(props: {
         </div>
       )}
       {props.hasServiceAnswered && exact && (
-        <ToolChoices selected={selected} onToggle={onChange === undefined ? undefined : toggle} />
+        <ToolChoices
+          bindings={props.bindings}
+          saved={props.saved}
+          selected={selected}
+          onToggle={onChange === undefined ? undefined : toggle}
+        />
       )}
       {exact && selected.length === 0 && (
         <span className="meridian-agent-note">No tools selected</span>
@@ -88,39 +101,72 @@ export function ToolAllowlist(props: {
   );
 }
 
-function ToolChoices(props: {
-  readonly selected: readonly string[];
-  readonly onToggle: ((name: string) => void) | undefined;
-}): React.JSX.Element {
+interface ToolSource {
+  readonly bindings: DefinitionDraft["bindings"];
+  readonly saved: AgentDefinitionListEntry | undefined;
+}
+
+function ToolChoices(
+  props: ToolSource & {
+    readonly selected: readonly string[];
+    readonly onToggle: ((choice: AgentToolChoice) => void) | undefined;
+  },
+): React.JSX.Element {
   const { selected, onToggle } = props;
   const bridge = usePlatformBridge();
   const clock = useClock();
   const providers = useProviderSections();
-  const [callbacks, setCallbacks] = useState<readonly string[]>();
   const { state, read } = useWindowTriggeredRead(bridge.transportReconnect, bridge, undefined, () =>
     createMcpInventoryRead({ ...inventoryCallsOver(bridge), clock }),
   );
   const catalog = state.kind === "loaded" ? state.value : undefined;
   const missing = catalog === undefined ? 0 : missingSourceCount(catalog);
-  const incomplete = catalog === undefined || missing > 0;
+  const unavailable = catalog?.servers.some((entry) => entry.bindingStoreUnavailable) === true;
+  const incomplete = catalog === undefined || missing > 0 || unavailable;
   const retry = () => read.refresh("user-request");
   const failed = state.kind !== "not-loaded" && state.retryStanding === "spent";
   const cause = catalog?.failedRoots.some((root) => root.cause === "noAccess")
     ? " · No access"
     : "";
-  const servers = Array.from(new Set(catalog?.servers.map((entry) => entry.serverName)));
-  const known = new Set([
-    ...servers,
-    ...(callbacks ?? []),
-    ...providers.flatMap((provider) => provider.builtInTools.map((tool) => tool.name)),
-  ]);
-  const unlisted = selected.filter((name) => !known.has(name));
-  function choice(name: string, label: string): React.ReactNode {
-    if (onToggle === undefined)
-      return selected.includes(name) ? <span key={name}>{label}</span> : null;
+  const nativeProvider = props.saved?.nativeToolProvider ?? props.saved?.originProvider;
+  const context = useMemo<AgentToolContext>(
+    () => ({
+      providers: props.bindings.flatMap((binding) =>
+        binding?.providerName === undefined ? [] : [binding.providerName],
+      ),
+      ...(nativeProvider === undefined ? {} : { nativeProvider }),
+      servers: catalog?.servers.map(bindingOf) ?? [],
+      serversComplete: !incomplete,
+      saved: props.saved?.toolAllowlist ?? [],
+    }),
+    [props.bindings, props.saved, nativeProvider, catalog, incomplete],
+  );
+  const callbacks = useCallbackTools(bridge, clock, state.kind !== "not-loaded", context);
+  const choices = callbacks.choices?.filter((entry) => entry.standing !== "saved") ?? [];
+  const savedLabels = new Map(
+    callbacks.choices
+      ?.filter((entry) => entry.standing === "saved")
+      .map((entry) => [entry.selector, entry.label]),
+  );
+  const checked = new Set(selected);
+  const known = new Set(
+    choices.flatMap(({ selector, alternate }) =>
+      alternate === undefined ? [selector] : [selector, alternate],
+    ),
+  );
+  const unlisted = [...checked].filter((name) => !known.has(name));
+  function choice(entry: AgentToolChoice): React.ReactNode {
+    const { selector, alternate, label } = entry;
+    const active = checked.has(selector) || (alternate !== undefined && checked.has(alternate));
+    if (onToggle === undefined) return active ? <span key={selector}>{label}</span> : null;
     return (
-      <label className="meridian-agent-inline" key={name}>
-        <input type="checkbox" checked={selected.includes(name)} onChange={() => onToggle(name)} />
+      <label className="meridian-agent-inline" key={selector}>
+        <input
+          type="checkbox"
+          checked={active}
+          disabled={!active && entry.standing === "incomplete"}
+          onChange={() => onToggle(entry)}
+        />
         {label}
       </label>
     );
@@ -129,27 +175,35 @@ function ToolChoices(props: {
     <div className="meridian-agent-stack">
       <strong>Tool servers and callback tools</strong>
       {incomplete && !failed && <LoadingNotice title="Loading…" clock={clock} />}
-      <div className="meridian-agent-tool-options">{servers.map((name) => choice(name, name))}</div>
+      <div className="meridian-agent-tool-options">
+        {choices
+          .filter((item) => item.provider === undefined && item.callback === undefined)
+          .map(choice)}
+      </div>
       {failed && (
         <CatalogFailure
           words={
             state.kind === "failed"
               ? refusedActWords("load tool servers", state.refusal)
-              : `Couldn't load ${quantity(missing, "tool server source")}${cause}`
+              : missing > 0
+                ? `Couldn't load ${quantity(missing, "tool server source")}${cause}`
+                : "Couldn't load tool server bindings"
           }
           retry={retry}
         />
       )}
-      <CallbackTools selected={selected} onToggle={onToggle} onListed={setCallbacks} />
+      {state.kind !== "not-loaded" && <CallbackTools reading={callbacks} renderChoice={choice} />}
       {providers.map((provider) => {
-        const tools = provider.builtInTools.filter(
-          (tool) => onToggle !== undefined || selected.includes(tool.name),
+        const tools = choices.filter(
+          (tool) =>
+            tool.provider === provider.provider &&
+            (onToggle !== undefined || checked.has(tool.selector)),
         );
         return tools.length === 0 ? null : (
           <div className="meridian-agent-stack" key={provider.provider}>
             <strong>{provider.name}</strong>
-            <div className="meridian-agent-tool-options">
-              {tools.map((tool) => choice(tool.name, tool.label))}
+            <div className="meridian-agent-tool-options" role="group" aria-label={provider.name}>
+              {tools.map(choice)}
             </div>
           </div>
         );
@@ -157,12 +211,21 @@ function ToolChoices(props: {
       {unlisted.length > 0 && (
         <div className="meridian-agent-stack">
           <span className="meridian-agent-warning">
-            {callbacks === undefined || incomplete
+            {callbacks.choices === undefined || incomplete
               ? "Saved tools not checked yet"
-              : "No longer listed · still saved"}
+              : props.saved?.nativeToolProvider !== undefined
+                ? "Other saved rules"
+                : "No longer listed · still saved"}
           </span>
           <div className="meridian-agent-tool-options">
-            {unlisted.map((name) => choice(name, savedToolLabel(name)))}
+            {callbacks.choices !== undefined &&
+              unlisted.map((selector, index) =>
+                choice({
+                  selector,
+                  standing: "saved",
+                  label: `${savedLabels.get(selector) ?? "Tool"} · ${formatCount(index + 1)}`,
+                }),
+              )}
           </div>
         </div>
       )}

@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_agent::tools::group::{AgentTool, AgentToolGroup};
+use sidekicks_agent::tools::group::AgentTool;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -44,7 +44,7 @@ use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use sidekicks_workspace::project::folder_health::ProjectFolderHealth;
 use sidekicks_workspace::project::records::ProjectRecords;
 
-use crate::agent_tools::executor::OfferedSessionTools;
+use crate::agent_tools::executor::{OfferedSessionTools, provider_callbacks};
 
 /// What the session directory's port is built from.
 pub(crate) struct ProviderPortStart<'start> {
@@ -178,17 +178,12 @@ pub(crate) fn build_provider_port(
                     let offered = offered
                         .get()
                         .expect("the tool server is registered before the first spawn");
-                    // The filter the listing applies, so a spawn offers what its server lists.
-                    AgentToolGroup::session(offered.tools, descriptor)
-                        .tools
-                        .iter()
-                        .map(AgentTool::callback_tool)
-                        .chain(descriptor.into_iter().flat_map(|driver| {
-                            crate::agent_tools::browser::offered_browser_tools(
-                                driver.agent_tool_changes,
-                            )
-                        }))
-                        .collect()
+                    provider_callbacks(
+                        offered.tools,
+                        descriptor,
+                        AgentTool::callback_tool,
+                        std::convert::identity,
+                    )
                 })
             },
         },

@@ -331,6 +331,7 @@ pub(crate) async fn read_claude_record_after(
                     continue;
                 }
                 steps.push(ProviderStep {
+                    cut_before_turn: None,
                     provider_id: id.to_owned(),
                     effect,
                     is_opened_by_daemon_message: opened,

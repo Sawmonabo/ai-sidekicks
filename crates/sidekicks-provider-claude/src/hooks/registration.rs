@@ -8,7 +8,7 @@ use std::time::Duration;
 use sidekicks_contracts::agent::definition::{AgentNativeAccess, AgentNativeRole};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_provider::driver::agent_run::AgentSettings;
-use sidekicks_provider::driver::native_helpers::{HelperBehavior, HelperServer};
+use sidekicks_provider::driver::native_helpers::{HelperBehavior, HelperServer, PortableTool};
 use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
 use sidekicks_provider::mcp::tool_name::{TOOL_SERVER_TOOL_PREFIX, compose_tool_server_tool_name};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
@@ -21,7 +21,7 @@ use crate::session::transport::control::{
     ClaudeSdkMcpServerConfig,
 };
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
-use crate::tools::{ClaudeAgentTools, PortableTool, portable_tool, server_name};
+use crate::tools::{ClaudeAgentTools, server_name};
 
 /// Claude Code's own cap on a wait it times, in milliseconds: about 24.8 days.
 const CLAUDE_CODE_TIMEOUT_CAP_MILLISECONDS: u64 = 2_147_483_647;
@@ -449,12 +449,13 @@ fn compose_claude_agents(
                         names
                             .iter()
                             .filter_map(|name| {
-                                match portable_tool(name, callbacks.iter().map(String::as_str)) {
+                                match crate::DESCRIPTOR
+                                    .portable_tool(name, callbacks.contains(name))
+                                {
                                     PortableTool::Builtin => Some(name.clone()),
-                                    PortableTool::Callback => Some(compose_tool_server_tool_name(
-                                        DAEMON_TOOL_SERVER_NAME,
-                                        name,
-                                    )),
+                                    PortableTool::Callback => {
+                                        Some(crate::tools::callback_name(name))
+                                    }
                                     PortableTool::Server => {
                                         servers?.selected_rule(name, tools.as_ref())
                                     }

@@ -81,7 +81,9 @@ const WINDOWS: &str = concat!(
      FROM checkpoint_commands AS commands
      JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
      WHERE ",
-    available_checkpoints!()
+    available_checkpoints!(),
+    " AND ",
+    selected_commands!()
 );
 
 // A branch change wins even where another window or edit recorded the earliest version.
@@ -93,7 +95,9 @@ const BRANCH_MOVED: &str = concat!(
         AND versions.checkpoint_id = commands.checkpoint_id
      WHERE commands.tree_after IS NOT NULL AND commands.head_before IS NOT commands.head_after
         AND ",
-    available_checkpoints!()
+    available_checkpoints!(),
+    " AND ",
+    selected_commands!()
 );
 
 const HEAD_MOVES: &str = concat!(
@@ -102,7 +106,9 @@ const HEAD_MOVES: &str = concat!(
      JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
      WHERE commands.tree_after IS NOT NULL AND commands.head_before IS NOT commands.head_after
         AND ",
-    available_checkpoints!()
+    available_checkpoints!(),
+    " AND ",
+    selected_commands!()
 );
 
 /// Protect both locations of an unsettled move and any patch that may have
@@ -140,36 +146,58 @@ pub(in crate::checkpoints) static ACTIVE_WRITE: LazyLock<String> = LazyLock::new
 
 // Combine the checkpoint's own writes with later changes in the same place. Keep the
 // original image from versions_after, but protect the last result of each path.
+// A command captures a whole checkout. If another command ran there at the same
+// time, even an apparent after-image cannot prove which run changed the path.
+// Feed later writes by this helper's siblings or lead into the chain without an
+// after-image, so no shared-file opt-in can authorize undoing their work.
 static WRITES: LazyLock<String> = LazyLock::new(|| {
-    let available = available_checkpoints!();
+    let available = selected_versions!();
     let pending = PENDING_PATHS.as_str();
     let active = ACTIVE_WRITE.as_str();
     format!(
     "WITH pending AS ({pending}), own AS (
-        SELECT versions.path, CASE WHEN pending.path IS NULL THEN versions.after_image END AS after_image,
-               versions.rowid AS written,
+        SELECT versions.path,
+               CASE WHEN pending.path IS NULL AND (@helperCalls IS NULL
+                    OR capture.window_id IS NULL
+                    OR (capture.covered IS 1 AND NOT EXISTS (
+                         SELECT 1 FROM checkpoint_commands AS concurrent
+                           JOIN session_checkpoints AS owner ON owner.checkpoint_id = concurrent.checkpoint_id
+                          WHERE owner.session_id = @sessionId
+                            AND concurrent.window_id <> capture.window_id
+                            AND concurrent.apart_run_id IS capture.apart_run_id
+                            AND concurrent.started_at <= capture.ended_at
+                            AND (concurrent.ended_at IS NULL OR concurrent.ended_at >= capture.started_at))))
+                    THEN versions.after_image END AS after_image,
+               versions.rowid AS written, COALESCE(capture.started_at, versions.recorded_at) AS started,
                versions.kind, versions.copy_hash, versions.permissions, versions.shadow_id,
                versions.leg
         FROM session_checkpoints AS checkpoints
         JOIN checkpoint_versions AS versions ON versions.checkpoint_id = checkpoints.checkpoint_id
+        LEFT JOIN checkpoint_commands AS capture ON capture.window_id = versions.window_id
         LEFT JOIN pending ON pending.path = versions.path
         WHERE {available})
     SELECT NULL AS session_id, path, after_image, written, kind, copy_hash, permissions,
            shadow_id, leg
     FROM own
     UNION ALL
-    SELECT other.session_id, changes.path, changes.after_image, changes.rowid,
+    SELECT CASE WHEN other.session_id <> @sessionId THEN other.session_id END,
+           changes.path, CASE WHEN other.session_id <> @sessionId THEN changes.after_image END,
+           changes.rowid AS written,
            changes.kind, changes.copy_hash, changes.permissions, changes.shadow_id, changes.leg
      FROM (SELECT DISTINCT path FROM own) AS paths
      JOIN checkpoint_versions AS changes ON changes.path = paths.path
      JOIN session_checkpoints AS other ON other.checkpoint_id = changes.checkpoint_id
      JOIN sessions AS other_session ON other_session.id = other.session_id
-     WHERE @onlyTurn IS NULL AND other.session_id <> @sessionId
+     WHERE @onlyTurn IS NULL
+       AND (other.session_id <> @sessionId OR (@helperCalls IS NOT NULL AND NOT EXISTS
+           (SELECT 1 FROM own WHERE written = changes.rowid)))
        AND {active}
        AND other_session.place IS (SELECT place FROM sessions WHERE id = @sessionId)
-       AND changes.recorded_at >= (SELECT created_at FROM session_checkpoints
+       AND changes.recorded_at >= CASE WHEN @helperCalls IS NOT NULL THEN
+          (SELECT min(started) FROM own WHERE path = changes.path)
+          ELSE (SELECT created_at FROM session_checkpoints
                                   WHERE session_id = @sessionId AND run_id = @runId
-                                    AND epoch = @epoch AND position = @position LIMIT 1)
+                                    AND epoch = @epoch AND position = @position LIMIT 1) END
     ORDER BY written"
 )
 });
@@ -305,7 +333,7 @@ impl FilePlan {
         &'plan self,
         point: &'plan Checkpoint,
     ) -> impl Iterator<Item = (&'plan FilesystemPath, Sha256Hex)> {
-        let recovery = point.compares_live_files();
+        let recovery = point.compares_live_files() || point.is_helper();
         let shared = self.excluded_paths();
         self.versions.iter().filter_map(move |stored| {
             let path = &stored.version.path;
@@ -402,7 +430,7 @@ pub(in crate::checkpoints) fn capture_status(
         "SELECT commands.window_id FROM checkpoint_commands AS commands
          JOIN session_checkpoints AS checkpoints ON checkpoints.checkpoint_id = commands.checkpoint_id
          WHERE commands.ended_at IS NULL AND ",
-        reached_checkpoints!(),
+        reached_checkpoints!(), " AND ", selected_commands!(),
         " ORDER BY commands.rowid LIMIT 1"
     ))?;
     let open = statement
@@ -418,6 +446,8 @@ pub(in crate::checkpoints) fn capture_status(
                ON checkpoints.checkpoint_id = commands.checkpoint_id
              WHERE commands.covered IS NOT 1 AND ",
                 reached_checkpoints!(),
+                " AND ",
+                selected_commands!(),
             ))?
             .exists(bindings.params().as_slice())?
         && !reader
@@ -478,6 +508,8 @@ pub(in crate::checkpoints) fn read_file_plan(
          JOIN checkpoint_versions AS versions ON versions.checkpoint_id = checkpoints.checkpoint_id
          WHERE versions.move_origin IS NOT NULL AND ",
             reached_checkpoints!(),
+            " AND ",
+            helper_versions!(),
             " LIMIT 1"
         ))?
         .exists(bindings.params().as_slice())?

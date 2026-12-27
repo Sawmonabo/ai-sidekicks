@@ -76,12 +76,12 @@ static INSERT_TURN_START_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
 // The version takes the checkpoint's next sequence, so the order recorded is the order kept.
 const INSERT_VERSION_SQL: &str = "INSERT INTO checkpoint_versions
   (checkpoint_id, sequence, path, leg, kind, copy_hash, permissions,
-   not_kept_reason, parent_real_path, window_id, shadow_id, tool_call_id, line_count, after_image)
+   not_kept_reason, parent_real_path, window_id, shadow_id, tool_call_id, line_count, after_image, executing_run_id)
   VALUES (@checkpointId,
           (SELECT COALESCE(MAX(sequence) + 1, 0) FROM checkpoint_versions
             WHERE checkpoint_id = @checkpointId),
           @path, @leg, @kind, @copyHash, @permissions, @notKeptReason,
-          @parentRealPath, @windowId, @shadowId, @toolCallId, @lineCount, @image)";
+          @parentRealPath, @windowId, @shadowId, @toolCallId, @lineCount, @image, @executingRun)";
 
 static OPEN_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -127,44 +127,8 @@ const NEWEST_CHECKPOINT_SQL: &str = select_checkpoints!(
      ORDER BY run_id DESC, epoch DESC, position DESC LIMIT 1"
 );
 
-// The checkpoints, as `checkpoints`, an undo to the point at run `@runId`'s `@epoch` and
-// `@position` takes, as its rollback cuts them: the point's run from that run position on, and the
-// later lead runs `@laterRunIds`, a JSON array, each whole. Read on the checkpoints' run position
-// index from the point on.
-macro_rules! reached_checkpoints {
-    () => {
-        "checkpoints.session_id = @sessionId
-   AND (checkpoints.run_id, checkpoints.epoch, checkpoints.position) >= (@runId, @epoch, @position)
-   AND (checkpoints.run_id = @runId
-        OR checkpoints.run_id IN (SELECT value FROM json_each(@laterRunIds)))
-   AND (@onlyTurn IS NULL OR (checkpoints.run_id = @runId AND checkpoints.epoch = @epoch
-        AND checkpoints.turn_number = @onlyTurn))"
-    };
-}
-
-// Filter before choosing a path's earliest version, so an unavailable copy can never hide
-// the first usable version of the same path taken after the move.
-macro_rules! available_checkpoints {
-    () => {
-        concat!(
-            reached_checkpoints!(),
-            " AND NOT EXISTS (SELECT 1 FROM checkpoint_versions AS moving
-              WHERE moving.checkpoint_id = checkpoints.checkpoint_id
-                AND moving.move_origin IS NOT NULL)
-              AND NOT EXISTS (SELECT 1 FROM checkpoint_uncaptured_turns AS missing
-              WHERE missing.run_id = checkpoints.run_id
-                AND missing.turn_number = checkpoints.turn_number AND missing.left_in IS NOT NULL)"
-        )
-    };
-}
-
-// The order `reached_checkpoints!` reads its checkpoints in, the order they ran, a tie kept in the
-// order written.
-macro_rules! reached_order {
-    () => {
-        "checkpoints.run_id, checkpoints.epoch, checkpoints.position, checkpoints.rowid"
-    };
-}
+#[macro_use]
+mod selection;
 
 // Per path, the earliest version of the checkpoints after the point: the earliest checkpoint, then
 // the earliest sequence in it. Every kind is kept, so a path with no copy is still named.
@@ -182,7 +146,7 @@ const VERSIONS_AFTER_SQL: &str = concat!(
           JOIN session_checkpoints AS checkpoints
             ON checkpoints.checkpoint_id = versions.checkpoint_id
          WHERE ",
-    available_checkpoints!(),
+    selected_versions!(),
     ")
  WHERE earliest = 1
  ORDER BY path"
@@ -211,7 +175,7 @@ static FAILED_EDITS_SQL: LazyLock<String> = LazyLock::new(|| {
    AND versions.leg = '{edit}' AND versions.kind = '{not_kept}'
    AND versions.not_kept_reason = '{failed}'
  ORDER BY {}, versions.sequence",
-        available_checkpoints!(),
+        selected_versions!(),
         reached_order!(),
     )
 });
@@ -251,8 +215,14 @@ impl CommandWindowId {
 }
 
 /// The part of the session a restore keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CheckpointBoundary {
+    /// Only named calls on this helper run, including when they were captured
+    /// under another run's prompt. This never selects a session turn.
+    Helper {
+        /// The provider's unambiguous tool calls after agreement.
+        calls: Vec<ToolCallId>,
+    },
     /// Before a local turn or steer.
     BeforeMessage,
     /// At a turn end for which the daemon has no next turn's opening.
@@ -289,6 +259,11 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// A native helper owns calls rather than the surrounding lead turn.
+    pub fn is_helper(&self) -> bool {
+        matches!(self.boundary, CheckpointBoundary::Helper { .. })
+    }
+
     /// A cloud application uses its own snapshot id in place of a local run. Undoing it
     /// reaches only those paths, even after another local turn ran.
     pub fn is_bring_back(&self) -> bool {
@@ -300,15 +275,15 @@ impl Checkpoint {
         match self.boundary {
             CheckpointBoundary::AfterTurn { end, .. } => i64::from(end),
             CheckpointBoundary::Start => 0,
-            CheckpointBoundary::BeforeMessage | CheckpointBoundary::BringBack => {
-                i64::from(self.message_sequence)
-            }
+            CheckpointBoundary::BeforeMessage
+            | CheckpointBoundary::BringBack
+            | CheckpointBoundary::Helper { .. } => i64::from(self.message_sequence),
         }
     }
 
     /// A local turn's later lead runs, or no other run for a cloud task.
     pub fn later_runs(&self, reader: &Connection) -> rusqlite::Result<Vec<RunId>> {
-        if self.is_bring_back() {
+        if self.is_bring_back() || self.is_helper() {
             return Ok(Vec::new());
         }
         kept::read_later_run_ids(reader, self.session_id, self.run_id)
@@ -510,7 +485,7 @@ pub fn insert_version_statement(
     checkpoint_id: &SnapshotId,
     version: &CheckpointVersion,
 ) -> WriteStatement {
-    insert_version_with_image(checkpoint_id, version, None)
+    insert_version_with_image(checkpoint_id, version, None, None)
 }
 
 /// A historical version carries its result at birth. New writes record it at completion.
@@ -518,6 +493,7 @@ pub(super) fn insert_version_with_image(
     checkpoint_id: &SnapshotId,
     version: &CheckpointVersion,
     image: Option<&str>,
+    caller: Option<RunId>,
 ) -> WriteStatement {
     let (copy, not_kept_reason, shadow_id, line_count) = match &version.content {
         CheckpointVersionContent::Copy {
@@ -544,6 +520,14 @@ pub(super) fn insert_version_with_image(
             text_binding("@path", version.path.as_str()),
             text_binding("@leg", version.leg.into()),
             nullable_text_binding("@image", image),
+            nullable_text_binding(
+                "@executingRun",
+                caller
+                    .as_ref()
+                    .map(RunId::text)
+                    .as_ref()
+                    .map(UuidText::as_str),
+            ),
             text_binding("@kind", kind.into()),
             nullable_text_binding("@copyHash", copy.map(|(hash, _)| hash)),
             (
@@ -661,6 +645,7 @@ struct ReachedBindings {
     // The later lead runs' ids, as one JSON array.
     later_run_ids: String,
     only_turn: Option<i64>,
+    helper_calls: Option<String>,
 }
 
 impl ReachedBindings {
@@ -675,12 +660,18 @@ impl ReachedBindings {
             epoch: i64::from(point.turn.epoch.0),
             position: i64::from(point.turn.position.0),
             only_turn: None,
+            helper_calls: match &point.boundary {
+                CheckpointBoundary::Helper { calls } => {
+                    Some(serde_json::to_string(calls).expect("call ids serialize"))
+                }
+                _ => None,
+            },
             later_run_ids: serde_json::to_string(&later_run_ids)
                 .expect("a list of run ids writes as JSON"),
         }
     }
 
-    fn params(&self) -> [(&'static str, &dyn ToSql); 6] {
+    fn params(&self) -> [(&'static str, &dyn ToSql); 7] {
         [
             ("@sessionId", &self.session_id),
             ("@runId", &self.run_id),
@@ -688,6 +679,7 @@ impl ReachedBindings {
             ("@position", &self.position),
             ("@laterRunIds", &self.later_run_ids),
             ("@onlyTurn", &self.only_turn),
+            ("@helperCalls", &self.helper_calls),
         ]
     }
 }

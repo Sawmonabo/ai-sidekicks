@@ -39,10 +39,7 @@ pub(crate) const CODEX_PATCH_TOOL: &str = "apply_patch";
 /// The hosted search tool and its config key.
 pub(crate) const CODEX_WEB_SEARCH_TOOL: &str = "web_search";
 
-/// Codex's own model-facing tools, in the names a person picks for an agent's allowlist, each with
-/// the shared word for the tool that the picker draws: the command tool the model calls as
-/// `exec_command`, the patch tool, which reads as an edit whatever kinds of change it mixes, and
-/// the hosted web search.
+/// Codex's model-facing tools and their shared execution effects.
 pub(super) const CODEX_BUILT_IN_TOOLS: [(&str, &str); 3] = [
     (CODEX_COMMAND_TOOL, "Command"),
     (CODEX_PATCH_TOOL, "Edit"),

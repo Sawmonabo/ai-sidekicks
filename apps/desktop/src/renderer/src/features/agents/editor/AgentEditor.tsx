@@ -318,7 +318,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
                 draft={draft}
                 frameStore={frameStore}
                 isNew={definitionId === undefined}
-                fromProvider={saved?.origin === "provider"}
+                saved={saved}
                 change={readOnly ? undefined : change}
               />
               <ProviderBindings

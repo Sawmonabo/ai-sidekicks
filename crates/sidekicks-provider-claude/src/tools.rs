@@ -21,6 +21,7 @@ use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
     bound_mcp_server_status_emission,
 };
+use sidekicks_provider::driver::native_helpers::PortableTool;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_provider::mcp::tool_name::{TOOL_SERVER_TOOL_PREFIX, compose_tool_server_tool_name};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
@@ -34,8 +35,7 @@ use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 /// The tools Claude Code adds to a helper whenever native memory is enabled.
 pub(super) const MEMORY_TOOLS: [&str; 3] = ["Read", "Edit", "Write"];
 
-/// The tools Claude Code carries itself, in its own names, each with the shared word for the tool
-/// that the allowlist picker draws. Apart from the catalog, which names what a transcript reports.
+/// Claude Code's built-ins and their shared execution effects. Picker captions are independent.
 pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 13] = [
     ("MultiEdit", "Edit"),
     ("NotebookEdit", "Edit"),
@@ -54,31 +54,6 @@ pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 13] = [
     ("WebSearch", "WebSearch"),
     (CLAUDE_HELPER_TOOL_NAME, "Agent"),
 ];
-
-/// A bare picker name has exactly one meaning at registration and at dispatch.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PortableTool {
-    /// A tool Claude Code provides itself.
-    Builtin,
-    /// A callback on the in-process daemon server.
-    Callback,
-    /// A configured external server.
-    Server,
-}
-
-/// Use Claude Code's own tools first, then the callbacks offered on this process.
-pub(crate) fn portable_tool<'a>(
-    name: &str,
-    mut callbacks: impl Iterator<Item = &'a str>,
-) -> PortableTool {
-    if CLAUDE_BUILT_IN_TOOLS.iter().any(|&(own, _)| own == name) {
-        PortableTool::Builtin
-    } else if callbacks.any(|own| own == name) {
-        PortableTool::Callback
-    } else {
-        PortableTool::Server
-    }
-}
 
 /// Resolve the provider's actual registration. A portable name also needs a
 /// unique bare label, even if plugin names have distinct provider prefixes.
@@ -143,16 +118,19 @@ fn excluded(access: &AgentNativeAccess, name: &str) -> bool {
         .any(|rule| selects(rule.as_str(), name))
 }
 
-/// Match a real callback's qualified name. A bare native tool cannot grant an application tool.
-pub(crate) fn native_callback(
+/// A bare native tool cannot grant an application callback.
+pub(crate) fn callback_name(name: &str) -> String {
+    compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, name)
+}
+
+/// Apply the allowlist and exclusions to the same qualified name the provider sees.
+pub(crate) fn native_allows(
     access: &AgentNativeAccess,
     tools: Option<&[ToolName]>,
     name: &str,
-) -> Option<String> {
-    let wire = compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, name);
-    (!excluded(access, &wire)
-        && tools.is_none_or(|list| list.iter().any(|rule| selects(rule.as_str(), &wire))))
-    .then_some(wire)
+) -> bool {
+    !excluded(access, name)
+        && tools.is_none_or(|list| list.iter().any(|rule| selects(rule.as_str(), name)))
 }
 
 /// The explicit list one agent runs under, with the callback tools admitted for this process.
@@ -175,7 +153,7 @@ impl<'a> ClaudeAgentTools<'a> {
     }
 
     fn selection(&self, name: &str) -> PortableTool {
-        portable_tool(name, self.callbacks.iter().map(|tool| tool.name.as_str()))
+        crate::DESCRIPTOR.portable_tool(name, self.callbacks.iter().any(|tool| tool.name == name))
     }
 
     fn selected_servers(&self) -> impl Iterator<Item = &str> {
@@ -236,20 +214,13 @@ impl<'a> ClaudeAgentTools<'a> {
     /// Managed servers and connectors can load independently of the process's command line.
     pub(crate) fn allows(&self, name: &str) -> bool {
         if let Some(access) = native_access(self.agent) {
-            if excluded(access, name) {
-                return false;
-            }
-            return self
-                .agent
-                .tool_allowlist
-                .as_ref()
-                .is_none_or(|tools| tools.iter().any(|rule| selects(rule.as_str(), name)));
+            return native_allows(access, self.agent.tool_allowlist.as_deref(), name);
         }
         if !name.starts_with(TOOL_SERVER_TOOL_PREFIX) {
             return self.agent.allows_tool(name);
         }
         self.callbacks.iter().any(|tool| {
-            compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, &tool.name) == name
+            callback_name(&tool.name) == name
                 && self.selection(&tool.name) == PortableTool::Callback
                 && self.agent.allows_callback(&tool.name)
         })
@@ -298,7 +269,9 @@ impl<'a> BridgeTools<'a> {
                         .is_none_or(|rules| rules.iter().any(|rule| selects(rule, wire)))
             }
             None => role.tools.as_ref().is_none_or(|tools| {
-                portable_tool(shared, self.callbacks.iter().map(String::as_str)) == kind
+                crate::DESCRIPTOR
+                    .portable_tool(shared, self.callbacks.iter().any(|name| name == shared))
+                    == kind
                     && tools.iter().any(|tool| tool == shared)
             }),
         })
@@ -306,7 +279,7 @@ impl<'a> BridgeTools<'a> {
 
     /// The daemon's own registration, distinct from a similarly named external tool.
     pub(crate) fn allows_callback(&self, name: &str) -> bool {
-        let wire = compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, name);
+        let wire = callback_name(name);
         self.callbacks.iter().any(|callback| callback == name)
             && self.helper_allows(PortableTool::Callback, name, &wire)
             && self

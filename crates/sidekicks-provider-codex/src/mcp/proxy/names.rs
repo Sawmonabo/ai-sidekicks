@@ -7,6 +7,7 @@ use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::not_a_session_server;
+use sidekicks_provider::driver::native_helpers::PortableTool;
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
@@ -20,10 +21,8 @@ use crate::transport::connection::CodexAppServerConnection;
 impl CodexProxy {
     /// An explicit tool list names a server only outside the built-in and callback catalog.
     pub(crate) fn is_server_name(&self, name: &str) -> bool {
-        !self.callback_names.contains(name)
-            && !crate::tools::CODEX_BUILT_IN_TOOLS
-                .iter()
-                .any(|&(tool, _)| tool == name)
+        crate::DESCRIPTOR.portable_tool(name, self.callback_names.contains(name))
+            == PortableTool::Server
     }
 
     /// Resource requests carry a server name and no caller metadata at the MCP connection.

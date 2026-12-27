@@ -277,9 +277,10 @@ impl CommandWindows {
                 })
                 .await?;
             let Some(id) = pending else {
-                return Ok(
-                    complete && (point.is_bring_back() || !self.has_failed_capture(session_id))
-                );
+                return Ok(complete
+                    && (point.is_bring_back()
+                        || point.is_helper()
+                        || !self.has_failed_capture(session_id)));
             };
             if self.owns_window(&id) {
                 unowned = None;

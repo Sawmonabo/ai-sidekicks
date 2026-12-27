@@ -222,6 +222,7 @@ impl Originals {
                 &version.checkpoint_id,
                 &version.version,
                 image.as_deref(),
+                None,
             ));
         }
         Ok(())

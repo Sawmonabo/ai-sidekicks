@@ -683,6 +683,7 @@ impl RunQueue {
                     }
                 }
                 let cut = match checkpoint.boundary {
+                    CheckpointBoundary::Helper {..} => return Err(ConversationCutError::NoCheckpoint { source: None }),
                     CheckpointBoundary::Start => RunCut {
                         run_id: checkpoint.run_id,
                         target_position: RUN_START_POSITION.position,

@@ -13,8 +13,8 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::hook_pauses::PausedRole;
 use sidekicks_provider::driver::native_helpers::{
-    HelperMessage, IdleHelperSend, IdleHelperTarget, NativeHelpers, PeerToolCheck,
-    compose_helper_followup,
+    HelperMessage, HelperRewind, HelperRewindResult, IdleHelperSend, IdleHelperTarget,
+    NativeHelpers, PeerToolCheck, compose_helper_followup,
 };
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::run_control::{
@@ -51,6 +51,33 @@ struct HelperCleanup {
 }
 
 impl NativeHelpers for CodexDriver {
+    fn rewind_helper(
+        &self,
+        target: HelperRewind,
+        apply: bool,
+    ) -> BoxFuture<'_, Result<HelperRewindResult, DriverError>> {
+        Box::pin(async move {
+            let inbound = self.parts()?.slots.require_live(target.session_id)?;
+            Ok(
+                call_codex_session(&inbound, |reply| CodexSessionCall::RevertHelper {
+                    target: Box::new(target),
+                    apply,
+                    reply,
+                })
+                .await??,
+            )
+        })
+    }
+
+    fn built_in_tool_label(&self, name: &'static str, effect: &'static str) -> &'static str {
+        match name {
+            crate::tools::CODEX_COMMAND_TOOL => "Run a command",
+            crate::tools::CODEX_PATCH_TOOL => "Apply a patch",
+            crate::tools::CODEX_WEB_SEARCH_TOOL => "Web search",
+            _ => effect,
+        }
+    }
+
     fn peer_tool_check(&self, session: SessionId, agent: AgentId) -> Option<PeerToolCheck> {
         let independent = self.agents.live(agent);
         let views = match &independent {

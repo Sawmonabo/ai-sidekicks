@@ -23,6 +23,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_provider::command::helper_background::HelperBackgroundParams;
 use sidekicks_provider::driver::contract::account::FirstRequestAfterMove;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
 use sidekicks_provider::driver::record_reading::WrittenItems;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::driver::session_control::{
@@ -415,6 +416,15 @@ pub(crate) enum CodexSessionCall {
         thread_id: String,
         /// The service the session ran on when the move began the wait.
         service_id: CodexServiceId,
+    },
+    /// Check or undo only a named native helper's unmatched suffix.
+    RevertHelper {
+        /// The reviewed account, ancestry and turn.
+        target: Box<HelperRewind>,
+        /// Whether to send the native revert.
+        apply: bool,
+        /// The native capability or result.
+        reply: oneshot::Sender<Result<HelperRewindResult, CodexError>>,
     },
     /// Cuts the conversation back to before `turn_id` with `thread/revert`, once the caller
     /// claimed the slot.

@@ -537,6 +537,15 @@ pub(crate) async fn run_codex_session_call(
             ))
             .await;
         }
+        CodexSessionCall::RevertHelper {
+            target,
+            apply,
+            reply,
+        } => {
+            let result =
+                crate::session::rewind::revert_helper(task, dependencies, &target, apply).await;
+            let _unheard = reply.send(result);
+        }
         CodexSessionCall::RevertBefore {
             thread_id,
             turn_id,

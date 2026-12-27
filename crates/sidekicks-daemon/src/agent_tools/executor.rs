@@ -8,10 +8,12 @@ use futures::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use sidekicks_agent::tools::bridge;
-use sidekicks_agent::tools::group::AgentTool;
+use sidekicks_agent::tools::group::{AgentTool, AgentToolGroup};
 use sidekicks_agent::tools::session::{self, list, options, read, search};
 use sidekicks_agent::tools::shell;
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_provider::callback_tools::host::{CallbackToolExecutor, CallbackToolPortError};
+use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::callback_tool::CallbackToolSessionLink;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -60,6 +62,24 @@ pub(crate) struct SessionToolOffer {
     pub(crate) tools: &'static [AgentTool],
     /// A cause safe to show in Runtime, without paths or credential store details.
     pub(crate) failure: Option<String>,
+}
+
+/// The same provider-filtered registrations supply the editor and a session opening.
+pub(crate) fn provider_callbacks<T>(
+    offered: &[AgentTool],
+    descriptor: Option<&ProviderDescriptor>,
+    agent: fn(&AgentTool) -> T,
+    browser: fn(SessionCallbackTool) -> T,
+) -> Vec<T> {
+    AgentToolGroup::session(offered, descriptor)
+        .tools
+        .iter()
+        .map(agent)
+        .chain(descriptor.into_iter().flat_map(|driver| {
+            crate::agent_tools::browser::offered_browser_tools(driver.agent_tool_changes)
+                .map(browser)
+        }))
+        .collect()
 }
 
 /// The machine's callback tool names and descriptions before provider and session filters.

@@ -34,6 +34,7 @@ use crate::provider_session::errors::ProviderSessionError;
 use crate::service::RunQueue;
 use crate::undo::{SESSION_START, UndoStopError, UndoStopSet, UndoStops};
 
+pub mod helper;
 mod outcome;
 mod recovery;
 mod restore;
@@ -56,6 +57,8 @@ pub struct RecoveryUndo {
     pub consent: RunRecoveryUndo,
     /// Absent on replay of an already settled question.
     pub settlement: Option<RollbackCompanions>,
+    /// Only a freshly reviewed helper can authorize a native thread cut.
+    pub helper: Option<Box<helper::HelperRestore>>,
 }
 
 /// What an undo puts back, with the files leg wherever the files are in it.
@@ -92,6 +95,9 @@ impl<'files> UndoScope<'files> {
 /// The session's hold is let go before this answers.
 #[derive(Debug, thiserror::Error)]
 pub enum UndoError {
+    /// The native provider refused this helper's exact boundary.
+    #[error("{0}")]
+    HelperUnavailable(&'static str),
     /// A cloud checkpoint has no conversation or message to resend.
     #[error("Undoing a bring-back can only restore files")]
     BringBackScope,
@@ -148,7 +154,8 @@ impl UndoError {
             Self::Lead(error) | Self::RecordedCut(error) => outcome::queue_refusal(error),
             Self::Point(error) | Self::ProviderRead(error) => outcome::cut_refusal(error),
             Self::Superseded => RefusalCode::SessionCheckpointSuperseded,
-            Self::BringBackScope
+            Self::HelperUnavailable(_)
+            | Self::BringBackScope
             | Self::PendingCut
             | Self::Unfinished(_)
             | Self::Files(_)
@@ -310,13 +317,7 @@ async fn run_undo<Steps: UndoSteps>(
     // Reconcile an unconfirmed publication once, from the last durable progress.
     // No new stops, cut, selection, or retry of a settled file failure.
     if progress.committed
-        && let Err(UndoError::Record(QueueError::Refused(refused))) = &held
-        && refused.source.as_deref().is_some_and(|error| {
-            matches!(
-                error.downcast_ref::<PutBackError>(),
-                Some(PutBackError::Unconfirmed(_))
-            )
-        })
+        && matches!(&held, Err(UndoError::Record(error)) if publication_unconfirmed(error))
     {
         sleep(RETRY_WAITS[0]).await;
         held = run_held(steps, &mut hold, request, scope, None, &mut progress).await;
@@ -349,7 +350,7 @@ async fn run_undo<Steps: UndoSteps>(
         }
     }
     let selected = progress.selected;
-    let mut outcome = match held {
+    let outcome = match held {
         Ok(held) => held.outcome,
         Err(UndoError::Record(error)) if progress.committed => {
             return Err(UndoError::Unfinished(Box::new(error)));
@@ -371,31 +372,59 @@ async fn run_undo<Steps: UndoSteps>(
             return Ok(outcome);
         }
         let sequence = selected.expect("a completed restore read its point");
-        let mut waits = RETRY_WAITS.into_iter().take(3);
-        loop {
-            let attempt = steps
-                .finish(
-                    identity.clone(),
-                    request.target.clone(),
-                    sequence,
-                    &mut outcome,
-                    resend_failure.clone(),
-                )
-                .await;
-            let Err(error) = attempt else { break };
-            if let Ok(Some(saved)) = steps.read_outcome(identity.clone()).await {
-                return Ok(saved);
-            }
-            if let Some(delay) = waits.next().filter(|_| recovery::database_busy(&error)) {
-                sleep(delay).await;
-                continue;
-            }
-            return Err(if progress.committed || progress.staged {
-                UndoError::Unfinished(Box::new(error))
-            } else {
-                error.into()
-            });
+        return finish_restore(
+            steps,
+            identity.clone(),
+            request.target.clone(),
+            sequence,
+            outcome,
+            resend_failure,
+            progress.committed || progress.staged,
+        )
+        .await;
+    }
+    Ok(outcome)
+}
+
+fn publication_unconfirmed(error: &QueueError) -> bool {
+    matches!(error, QueueError::Refused(refused) if refused.source.as_deref().is_some_and(|error| {
+        matches!(error.downcast_ref::<PutBackError>(), Some(PutBackError::Unconfirmed(_)))
+    }))
+}
+
+async fn finish_restore(
+    steps: &impl UndoSteps,
+    identity: RestoreIdentity,
+    target: SessionRestoreTarget,
+    sequence: i64,
+    mut outcome: SessionRestoreOutcome,
+    resend_failure: Option<SessionRestoreFailure>,
+    committed: bool,
+) -> Result<SessionRestoreOutcome, UndoError> {
+    let mut waits = RETRY_WAITS.into_iter().take(3);
+    loop {
+        let attempt = steps
+            .finish(
+                identity.clone(),
+                target.clone(),
+                sequence,
+                &mut outcome,
+                resend_failure.clone(),
+            )
+            .await;
+        let Err(error) = attempt else { break };
+        if let Ok(Some(saved)) = steps.read_outcome(identity.clone()).await {
+            return Ok(saved);
         }
+        if let Some(delay) = waits.next().filter(|_| recovery::database_busy(&error)) {
+            sleep(delay).await;
+            continue;
+        }
+        return Err(if committed {
+            UndoError::Unfinished(Box::new(error))
+        } else {
+            error.into()
+        });
     }
     Ok(outcome)
 }

@@ -875,6 +875,12 @@ pub(crate) fn read_cut_source(
     run: RunId,
     current: Option<&RuntimeBindingId>,
 ) -> rusqlite::Result<Option<(SessionLead, RuntimeBinding, ConversationRuns)>> {
+    if RunStateReader::new(reader)
+        .read_run_parentage(&run)?
+        .is_none_or(|row| row.session_id != session_id || row.parent_run_id.is_some())
+    {
+        return Ok(None);
+    }
     let Some(source) = read_lead_binding_on(reader, &session_id, bound, None, true)? else {
         return Ok(None);
     };

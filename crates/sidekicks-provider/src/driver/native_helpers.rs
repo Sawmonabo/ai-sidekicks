@@ -14,6 +14,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_DESCRIPTION_MAX_LEN;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::StopTrigger;
@@ -22,6 +23,7 @@ use sidekicks_contracts::run::queue::{MessageContent, QueueItemId, QueuedAgentPi
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::text_cut::cut_to_code_points;
@@ -276,9 +278,60 @@ impl PackAgent {
     }
 }
 
-/// The admitted callback's name in this provider's native tool list.
-pub type NativeCallbackSelector =
-    fn(&AgentNativeAccess, Option<&[ToolName]>, &str) -> Option<String>;
+/// The effective meaning of a bare name in an application tool list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortableTool {
+    /// A tool the provider supplies itself.
+    Builtin,
+    /// One of the callbacks offered on this provider.
+    Callback,
+    /// A configured external server.
+    Server,
+}
+
+impl super::ProviderDescriptor {
+    /// Resolve a name against this binding's actual callbacks. A server cannot shadow either
+    /// a built-in or a callback, even if its declaration has the same name.
+    pub fn portable_tool(&self, name: &str, is_callback: bool) -> PortableTool {
+        if self.built_in_tools.iter().any(|&(own, _)| own == name) {
+            PortableTool::Builtin
+        } else if is_callback {
+            PortableTool::Callback
+        } else {
+            PortableTool::Server
+        }
+    }
+}
+
+/// The provider's whole-server selector and any equivalent spelling found in native files.
+pub struct NativeServerSelector {
+    /// Selector to write for a new choice.
+    pub selector: String,
+    /// An existing spelling to preserve until the choice is removed.
+    pub alternate: Option<String>,
+}
+
+/// The provider's file spelling and the permission check for that exact spelling.
+#[derive(Clone, Copy)]
+pub struct NativeCallbackSelector {
+    /// The name to store when the callback is selected in a native file.
+    pub qualify: fn(&str) -> String,
+    /// Whether the native rules grant this qualified name at dispatch.
+    pub allows: fn(&AgentNativeAccess, Option<&[ToolName]>, &str) -> bool,
+}
+
+impl NativeCallbackSelector {
+    /// Resolve the name only when the native list and exclusions admit the callback.
+    pub fn select(
+        self,
+        access: &AgentNativeAccess,
+        rules: Option<&[ToolName]>,
+        name: &str,
+    ) -> Option<String> {
+        let qualified = (self.qualify)(name);
+        (self.allows)(access, rules, &qualified).then_some(qualified)
+    }
+}
 
 /// Checks a target against the same live conversation and registration until admission.
 pub type PeerToolCheck = Arc<dyn Fn(&AgentToolTarget) -> bool + Send + Sync>;
@@ -320,8 +373,47 @@ pub struct IdleHelperMessage {
         Box<dyn FnOnce(RunId) -> BoxFuture<'static, Result<IdleHelperReceipt, DriverError>> + Send>,
 }
 
+/// The owning conversation and the first whole turn outside its agreement.
+#[derive(Clone, Debug)]
+pub struct HelperRewind {
+    /// The session that resumed the helper.
+    pub session_id: SessionId,
+    /// Its newest run.
+    pub run_id: RunId,
+    /// The account the conversation was opened on.
+    pub account: ProviderAccountId,
+    /// The root conversation, never a fallback destination.
+    pub root: String,
+    /// The provider's helper id.
+    pub helper: SubagentId,
+    /// Ancestors from immediate parent up to, but excluding, the root.
+    pub ancestors: Vec<SubagentId>,
+    /// The binding that must still own the conversation at dispatch.
+    pub binding_id: RuntimeBindingId,
+    /// Exact suffix in order. Empty if the first difference shares a turn
+    /// with agreed work or the provider has no native cut.
+    pub turns: Vec<ProviderTurnId>,
+}
+
+/// A preview or a confirmed native cut. Only the latter can authorize file restoration.
+pub enum HelperRewindResult {
+    /// The provider accepts this kind of boundary.
+    Available,
+    /// The native cut succeeded.
+    Applied,
+    /// The reason the person cannot undo this helper's work.
+    Unavailable(&'static str),
+}
+
 /// How a provider reaches a helper after an interruption or the end of its turn.
 pub trait NativeHelpers {
+    /// Verify the exact helper and turn. Apply only on the person's accepted preview.
+    fn rewind_helper(
+        &self,
+        target: HelperRewind,
+        apply: bool,
+    ) -> BoxFuture<'_, Result<HelperRewindResult, DriverError>>;
+
     /// Select locally without waking a conversation or asking the provider.
     /// The returned operation must check the target again before starting.
     fn idle_helper(&self, _target: IdleHelperTarget) -> BoxFuture<'_, Option<IdleHelperSend>> {
@@ -338,6 +430,19 @@ pub trait NativeHelpers {
         _revision: Option<&str>,
     ) -> Result<Option<AgentNativeRole>, DriverError> {
         Ok(None)
+    }
+
+    /// Distinguish picker choices even where the provider classifies their effects alike.
+    fn built_in_tool_label(&self, _name: &'static str, effect: &'static str) -> &'static str {
+        effect
+    }
+
+    /// Describe the provider's file spelling without implying any live permission.
+    fn native_server_selector(
+        &self,
+        _binding: &McpServerBindingRef,
+    ) -> Option<NativeServerSelector> {
+        None
     }
 
     /// A driver that reads its own file's selectors takes responsibility for interpreting
@@ -387,6 +492,14 @@ pub trait NativeHelpers {
 
 #[cfg(any(test, feature = "test-support"))]
 impl NativeHelpers for super::contract::MockProviderDriver {
+    fn rewind_helper(
+        &self,
+        _target: HelperRewind,
+        _apply: bool,
+    ) -> BoxFuture<'_, Result<HelperRewindResult, DriverError>> {
+        unreachable!("the mock driver has no native helper history")
+    }
+
     fn has_held_helper(&self, _run_id: RunId) -> bool {
         false
     }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::turn::ProviderTurnId;
+use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
 use sidekicks_provider::driver::rewind::{
     RewindBoundary, RewindConversationParams, RewindConversationResult, RewindTargetPresence,
 };
@@ -16,8 +17,12 @@ use crate::notification_routing::CodexRoutedFrames;
 use crate::run::control::interrupt_codex_run;
 use crate::run::start::CodexRunStart;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
-use crate::session::calls::{CodexSessionTask, call_codex_session, wait_for_codex_turns};
+use crate::session::calls::{
+    CodexSessionCallDependencies, CodexSessionTask, call_codex_session, wait_for_codex_turns,
+};
 use crate::session::errors::CodexError;
+use crate::session::establishment::mcp_read::CodexCall;
+use crate::session::establishment::resumed_thread::ReopenTarget;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::fork::{CodexForkDependencies, establish_codex_fork};
 use crate::session::history::{
@@ -26,7 +31,8 @@ use crate::session::history::{
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
 use crate::session::state::CodexSessionRecord;
-use crate::transport::connection::CodexAppServerConnection;
+use crate::thread::view::{CodexThreadStatus, request_thread_reading};
+use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
 /// The fallback a rewind takes for a message the conversation does not hold.
 const REWIND_TARGET_UNKNOWN: &str = "rewind-target-not-a-recorded-boundary";
@@ -380,6 +386,186 @@ pub(crate) fn adopt_codex_cut(
     record.cut_client_message_ids.insert(message_id);
 }
 
+async fn request_revert(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    turn_id: &str,
+) -> Result<(), CodexError> {
+    connection
+        .request(
+            THREAD_REVERT_METHOD,
+            &ThreadRevertParams {
+                thread_id: thread_id.to_owned(),
+                before_turn_id: turn_id.to_owned(),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// A helper has its own thread. Neither the session's stop and fork fallback nor
+/// the lead's message and context indexes apply to a cut on that thread.
+pub(crate) async fn revert_helper(
+    task: &mut CodexSessionTask<'_>,
+    dependencies: &CodexSessionCallDependencies,
+    target: &HelperRewind,
+    apply: bool,
+) -> Result<HelperRewindResult, CodexError> {
+    use HelperRewindResult::{Applied, Available, Unavailable};
+    const CHANGED: &str =
+        "Codex couldn’t verify this Sidekick’s conversation. Its changes stay in place.";
+    let record = &mut *task.record;
+    let id = target.helper.as_str();
+    if record.session_id != target.session_id
+        || record.provider_account_id != target.account
+        || record.thread_id != target.root
+        || (apply && record.binding_id.as_ref() != Some(&target.binding_id))
+        || id == target.root
+        || record.delivery.waiting_helper_thread_ids.contains(id)
+        || record
+            .delivery
+            .child_run_by_thread_id
+            .get(id)
+            .into_iter()
+            .chain(record.delivery.resting_helper_by_thread_id.get(id))
+            .any(|child| {
+                child
+                    .bound
+                    .as_ref()
+                    .is_some_and(|run| run.child_run_id != target.run_id)
+            })
+    {
+        return Ok(Unavailable(CHANGED));
+    }
+    let connection = record.service.connection()?;
+    let service = Arc::clone(&record.service);
+    let account = record.provider_account_id.clone();
+    let call = CodexCall::new(&service, &account, &connection)?;
+    let _payer = call.hold()?;
+    let mut current = id;
+    let mut cold = false;
+    for parent in target
+        .ancestors
+        .iter()
+        .map(|parent| parent.as_str())
+        .chain(std::iter::once(target.root.as_str()))
+    {
+        let Some(thread) =
+            request_thread_reading(&connection, current, CODEX_REQUEST_TIMEOUT).await?
+        else {
+            return Ok(Unavailable(CHANGED));
+        };
+        if current == target.root
+            || thread.id.as_deref() != Some(current)
+            || thread.spawned_by.as_deref() != Some(parent)
+        {
+            return Ok(Unavailable(CHANGED));
+        }
+        if current == id {
+            if !thread.can_accept_direct_input
+                || thread.multi_agent_version
+                    != crate::service::supervisor::routing::CodexMultiAgentVersion::V1
+            {
+                return Ok(Unavailable(
+                    "Codex doesn’t allow direct changes to this Sidekick’s conversation. Its changes stay in place.",
+                ));
+            }
+            cold = thread.status == Some(CodexThreadStatus::NotLoaded);
+            if apply && !cold && thread.status != Some(CodexThreadStatus::Idle) {
+                return Ok(Unavailable(
+                    "Codex can only undo this Sidekick’s work when it’s idle.",
+                ));
+            }
+        }
+        current = parent;
+    }
+    let Some(before) = target.turns.first() else {
+        return Ok(Unavailable(
+            "Codex can only undo a whole turn. It couldn’t verify a separate turn for the extra work.",
+        ));
+    };
+    if apply && cold {
+        Box::pin(record.reopen_thread(
+            &dependencies.forks.services,
+            &connection,
+            id,
+            crate::app_server_protocol::TurnItemsView::NotLoaded,
+            ReopenTarget::ApprovedHelper(dependencies.runs.run_routes.helper_tree()),
+        ))
+        .await?;
+        if !request_thread_reading(&connection, id, CODEX_REQUEST_TIMEOUT)
+            .await?
+            .is_some_and(|thread| {
+                thread.id.as_deref() == Some(id)
+                    && thread.status == Some(CodexThreadStatus::Idle)
+                    && thread.can_accept_direct_input
+            })
+        {
+            return Ok(Unavailable(CHANGED));
+        }
+    }
+    let turns = read_codex_turns(&connection, id).await?;
+    let Some(cut) = turns.iter().position(|turn| turn.id == before.as_str()) else {
+        return Ok(Unavailable(CHANGED));
+    };
+    if !turns[cut..]
+        .iter()
+        .map(|turn| turn.id.as_str())
+        .eq(target.turns.iter().map(ProviderTurnId::as_str))
+    {
+        return Ok(Unavailable(
+            "Codex found other turns after this Sidekick’s last agreed turn. Its changes stay in place.",
+        ));
+    }
+    if !apply {
+        return Ok(Available);
+    }
+    call.check()?;
+    if !service.registered_on(&record.inbound, &target.root)
+        || !service.registered_on(&record.inbound, id)
+    {
+        return Ok(Unavailable(CHANGED));
+    }
+    match request_revert(&connection, id, before.as_str()).await {
+        Err(error) if error.needs_fork_for_revert() => {
+            return Ok(Unavailable(
+                "Codex can’t undo this Sidekick’s history without replacing its conversation.",
+            ));
+        }
+        Err(error)
+            if error.provider_refusal_words()
+                == Some("ephemeral threads do not support thread/revert") =>
+        {
+            return Ok(Unavailable(
+                "Codex can’t undo a temporary Sidekick conversation.",
+            ));
+        }
+        Err(error) if error.is_standing_refusal() => {
+            return Ok(Unavailable(
+                "Codex declined to undo this Sidekick’s conversation. Its changes stay in place.",
+            ));
+        }
+        other => other?,
+    }
+    // A later helper message must not reuse an approval or hook for a removed turn.
+    for child in record
+        .delivery
+        .child_run_by_thread_id
+        .get_mut(id)
+        .into_iter()
+        .chain(record.delivery.resting_helper_by_thread_id.get_mut(id))
+    {
+        if child
+            .hook_turn_id
+            .as_ref()
+            .is_some_and(|turn_id| turns[cut..].iter().any(|turn| turn.id == *turn_id))
+        {
+            child.hook_turn_id = None;
+        }
+    }
+    Ok(Applied)
+}
+
 /// Cuts before a turn, using a copied fork when Codex refuses an in-place revert on that
 /// history. Returns false if the record moved in the meantime. Fails on a refusal or lost reply.
 pub(crate) async fn revert_codex_turns(
@@ -391,18 +577,8 @@ pub(crate) async fn revert_codex_turns(
     if task.record.thread_id != thread_id {
         return Ok((false, CodexRoutedFrames::default()));
     }
-    let reverted = task
-        .record
-        .service
-        .connection()?
-        .request(
-            THREAD_REVERT_METHOD,
-            &ThreadRevertParams {
-                thread_id: thread_id.to_owned(),
-                before_turn_id: turn_id.to_owned(),
-            },
-        )
-        .await;
+    let connection = task.record.service.connection()?;
+    let reverted = request_revert(&connection, thread_id, turn_id).await;
     if let Err(error) = reverted {
         if !error.needs_fork_for_revert() {
             return Err(error);

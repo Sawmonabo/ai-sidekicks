@@ -19,6 +19,7 @@ use sidekicks_contracts::session::restore::{
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
 use sidekicks_session::checkpoints::restore_cuts::{FilesPutBack, RecordedCut};
 use sidekicks_session::checkpoints::store::Checkpoint;
@@ -34,7 +35,7 @@ use tokio::time::timeout;
 use super::UndoSource;
 use super::outcome::{queue_refusal, reason_of};
 use super::recovery::ResumedFiles;
-use super::{RecoveryUndo, UndoError, UndoService, UndoSteps, live_turn, run_undo};
+use super::{RecoveryUndo, UndoError, UndoService, UndoSteps, live_turn};
 use crate::error::QueueError;
 use crate::service::undo::reach::{QueuedOpeningKind, ReachRead, TurnOpening};
 use crate::undo::UNDO_STOP_END_BOUND;
@@ -95,14 +96,24 @@ impl UndoFiles for RestoreFiles<'_> {
                 .map_err(|error| failed(&error))?
                 .map_err(|error| failed(&error))?;
             let queue = &self.service.queue;
-            queue
-                .admission
-                .require_writer(point.session_id)
-                .await
-                .map_err(|error| SessionRestoreFailure {
-                    code: queue_refusal(&error),
-                    reason: reason_of(&error),
-                })?;
+            // Preparing an idle writer can import the lead's terminal history.
+            // A helper must only observe ownership, even if the lead just closed.
+            let admission = if point.is_helper() {
+                queue
+                    .provider_sessions
+                    .conversation_writer(point.session_id, WriterRead::Current)
+                    .await
+                    .map_err(QueueError::from)
+                    .and_then(|writer| {
+                        require_desktop_writer(point.session_id, writer).map_err(QueueError::from)
+                    })
+            } else {
+                queue.admission.require_writer(point.session_id).await
+            };
+            admission.map_err(|error| SessionRestoreFailure {
+                code: queue_refusal(&error),
+                reason: reason_of(&error),
+            })?;
             let mut plan = self
                 .files
                 .prepare_files(
@@ -249,18 +260,17 @@ impl UndoService {
                     request: &request,
                     deferred: false,
                 };
-                run_undo(
-                    &*service,
-                    &service.queue.undos,
-                    &request,
-                    device_id,
-                    &files,
-                    UndoSource::Control(recovery.as_mut()),
-                )
-                .await
-                .inspect_err(|error| {
-                    service.defer_interrupted(error);
-                })
+                service
+                    .run_restore(
+                        &request,
+                        device_id,
+                        &files,
+                        UndoSource::Control(recovery.as_mut()),
+                    )
+                    .await
+                    .inspect_err(|error| {
+                        service.defer_interrupted(error);
+                    })
             })
             .await?
     }
@@ -279,9 +289,7 @@ impl UndoService {
             deferred,
             files,
         };
-        run_undo(
-            self,
-            &self.queue.undos,
+        self.run_restore(
             &grant.request,
             grant.device.clone(),
             &work,

@@ -4,6 +4,7 @@ use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::release_manifest::Sha256Hex;
 use crate::run::id::RunId;
+use crate::run::subagent::SubagentId;
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
 use crate::session::restore::{
@@ -11,7 +12,7 @@ use crate::session::restore::{
 };
 use crate::wire::id::ClientUuid;
 use crate::wire::integer::SafeInt;
-use crate::wire::text::FreeFormText;
+use crate::wire::text::{FreeFormText, NonEmptyText};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -63,6 +64,22 @@ pub struct AgentRunRecoveryRequestedPayload {
     pub run_id: RunId,
     /// The provider whose record differs.
     pub provider: ProviderId,
+    /// The affected native conversation, absent on the lead.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SubagentId")]
+    pub subagent_id: Option<SubagentId>,
+    /// Why the provider cannot remove just the extra work.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NonEmptyText")]
+    pub undo_unavailable: Option<NonEmptyText>,
     /// Which record is ahead and where.
     pub question: RunRecoveryQuestion,
 }

@@ -1,5 +1,9 @@
 import { Activity } from "react";
-import { AGENT_ACCENT_HUES, type AgentMemoryScope } from "@ai-sidekicks/contracts/agent/definition";
+import {
+  AGENT_ACCENT_HUES,
+  type AgentDefinitionListEntry,
+  type AgentMemoryScope,
+} from "@ai-sidekicks/contracts/agent/definition";
 import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { MarkdownField } from "#renderer/components/Markdown/MarkdownField.js";
@@ -28,7 +32,7 @@ export function DefinitionFields(props: {
   readonly draft: DefinitionDraft;
   readonly change: ((patch: Partial<DefinitionDraft>) => void) | undefined;
   readonly isNew: boolean;
-  readonly fromProvider: boolean;
+  readonly saved: AgentDefinitionListEntry | undefined;
   readonly frameStore: WindowStore;
 }): React.JSX.Element {
   const { draft, change, frameStore } = props;
@@ -138,7 +142,7 @@ export function DefinitionFields(props: {
             </>
           )}
         </div>
-        {props.fromProvider && (
+        {props.saved?.origin === "provider" && (
           <span className="meridian-agent-note">
             Icon and accent saved on this computer · Provider file unchanged
           </span>
@@ -176,6 +180,8 @@ export function DefinitionFields(props: {
       <ToolAllowlist
         hasServiceAnswered={props.hasServiceAnswered}
         value={draft.toolAllowlist}
+        bindings={draft.bindings}
+        saved={props.saved}
         onChange={change === undefined ? undefined : (toolAllowlist) => change({ toolAllowlist })}
       />
       <HandlerList

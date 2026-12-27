@@ -1,10 +1,18 @@
 //! One answer, serialized against another resume or answer and guarded in the write itself.
 
+use sidekicks_contracts::session::restore::SnapshotId;
+use sidekicks_contracts::transcript::turn_attribution::RUN_START_POSITION;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::native_helpers::HelperRewindResult;
+use sidekicks_provider::driver::record_reading::RecordAnchor;
+use sidekicks_queue::service::undo::order::helper::{HelperRestore, record_proof};
+use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
 use std::sync::Arc;
 
 use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::control::{
     AgentRunControlResponse, AgentRunRecoveryRequestedPayload, RunRecoveryChoice,
     RunRecoveryQuestion,
@@ -54,6 +62,20 @@ impl RecoveryDecisions {
                 let run = RunStateReader::new(reader)
                     .read_run(&run_id)?
                     .ok_or(RecoveryDecisionError::NotFound)?;
+                let belongs = reader
+                    .prepare_cached(
+                        "SELECT 1 FROM session_events
+                          WHERE session_id = ? AND run_id = ? AND id = ? AND type = ?",
+                    )?
+                    .exists([
+                        run.session_id.text().as_str(),
+                        run_id.text().as_str(),
+                        question_id.as_str(),
+                        SessionEventType::AgentRunRecoveryRequested.as_str(),
+                    ])?;
+                if !belongs {
+                    return Err(RecoveryDecisionError::Stale);
+                }
                 RestoreIdentity::recovery_request(reader, run.session_id, &question_id)?
                     .ok_or(RecoveryDecisionError::Stale)
             })
@@ -71,13 +93,21 @@ impl RecoveryDecisions {
     ) -> Result<RunRecoveryAnswer<'_>, RecoveryDecisionError> {
         let hold = self.runs.acquire(run_id).await;
         let returning = revision.is_some();
-        let (session_id, live, was_paused) = self
+        let (session_id, live, was_paused, child) = self
             .reads
             .read(ReadLength::Short, move |reader| {
                 let runs = RunStateReader::new(reader);
                 let run = runs
-                    .read_run(&run_id)?
+                    .read_run_parentage(&run_id)?
                     .ok_or(RecoveryDecisionError::NotFound)?;
+                let child = run.parent_run_id.is_some();
+                if child
+                    && (returning
+                        || choice == RunRecoveryChoice::HandOver
+                        || run.state != RunState::WaitingForInput)
+                {
+                    return Err(RecoveryDecisionError::Stale);
+                }
                 // Undo and hand-over stop the old run first. A refusal before the durable cut
                 // or first send leaves the same question available to retry after that stop.
                 let live = match run.state {
@@ -125,13 +155,17 @@ impl RecoveryDecisions {
                     run.session_id,
                     live,
                     matches!(previous, Some(RunState::Paused | RunState::Pausing)),
+                    child,
                 ))
             })
             .await?;
         let question = self
             .open_question(session_id, run_id)
             .await?
-            .filter(|question| question.id == question_id.as_str())
+            .filter(|question| {
+                question.id == question_id.as_str()
+                    && question.payload.subagent_id.is_some() == child
+            })
             .ok_or(RecoveryDecisionError::Stale)?;
         if let RunRecoveryQuestion::TerminalChanged {
             revision: expected, ..
@@ -196,8 +230,112 @@ impl RunRecoveryAnswer<'_> {
         Ok(write)
     }
 
+    /// A native child never owns a lead prompt. Repeat the comparison and bind the
+    /// reviewed tool calls to the exact native turn, even with no queued opener.
+    pub async fn helper_restore(
+        &self,
+        providers: &ProviderRegistry,
+    ) -> Result<Option<Box<HelperRestore>>, RecoveryDecisionError> {
+        if self.question.payload.subagent_id.is_none() {
+            return Ok(None);
+        }
+        let live = self
+            .live
+            .as_ref()
+            .filter(|live| !live.is_lead())
+            .ok_or(RecoveryDecisionError::Stale)?;
+        if self.choice != RunRecoveryChoice::UndoToAgreed
+            || self.question.payload.undo_unavailable.is_some()
+        {
+            return Err(RecoveryDecisionError::Stale);
+        }
+        let LocalRecord {
+            provider,
+            params,
+            helper,
+            prefix,
+            guard,
+        } = self
+            .service
+            .record_params(ComparedRun::Live(live), Some(&self.question))
+            .await?
+            .ok_or(RecoveryDecisionError::Stale)?;
+        let mut target = helper.ok_or(RecoveryDecisionError::Stale)?;
+        let driver = providers
+            .lookup(&provider)
+            .map_err(|error| RecoveryDecisionError::Provider(Box::new(error)))?;
+        let reading = driver.read_record_after(params.clone()).await?;
+        let proof = record_proof(&params, &target, &reading).ok_or(RecoveryDecisionError::Stale)?;
+        let outcome = self
+            .service
+            .compare_reading(reading, &params, Some(&self.question), prefix)
+            .await?;
+        if outcome.question.as_ref() != Some(&self.question.payload.question)
+            || !outcome.read_only.is_empty()
+        {
+            return Err(RecoveryDecisionError::Stale);
+        }
+        super::bind_turns(&mut target, &outcome);
+        match driver.rewind_helper(target.clone(), false).await? {
+            HelperRewindResult::Available => {}
+            HelperRewindResult::Unavailable(reason) => {
+                return Err(RecoveryDecisionError::HelperUnavailable(reason));
+            }
+            HelperRewindResult::Applied => return Err(RecoveryDecisionError::Stale),
+        }
+        let mut seen = std::collections::HashSet::new();
+        for anchor in params.anchors.iter() {
+            if let RecordAnchor::Step { id, .. } = &anchor.anchor {
+                seen.insert(id.as_str());
+            }
+        }
+        let mut repeated = std::collections::HashSet::new();
+        let mut calls = Vec::new();
+        for step in &outcome.surplus {
+            if !seen.insert(step.provider_id.as_str()) {
+                repeated.insert(step.provider_id.as_str());
+            }
+            if step
+                .rows
+                .iter()
+                .any(|row| row.event_type() == SessionEventType::AgentToolCallInvoked)
+                && let Ok(id) = ToolCallId::new(step.provider_id.clone())
+            {
+                calls.push(id);
+            }
+        }
+        calls.retain(|id| !repeated.contains(id.as_str()));
+        let request = self.request();
+        let point = Checkpoint {
+            boundary: CheckpointBoundary::Helper { calls },
+            checkpoint_id: SnapshotId::new(request.id.as_str().to_owned())
+                .expect("the question id names the snapshot"),
+            session_id: request.session_id,
+            run_id: request.run_id,
+            message_sequence: SafeInt::new(request.sequence as u64)
+                .expect("a stored event position"),
+            turn_number: SafeInt::new(1).expect("the first position"),
+            turn: RUN_START_POSITION,
+        };
+        let mut write = self.settlement()?;
+        write.statements.push(guard);
+        super::outcome::append_unseen(params.session_id, &provider, &outcome.unseen, &mut write)?;
+        Ok(Some(Box::new(HelperRestore {
+            live: live.clone(),
+            provider,
+            params,
+            point,
+            proof,
+            target,
+            write,
+        })))
+    }
+
     /// The settlement and its preflight check for the provider's own cut.
     pub fn rollback(&self) -> Result<RollbackCompanions, RecoveryDecisionError> {
+        if self.question.payload.subagent_id.is_some() {
+            return Err(RecoveryDecisionError::Stale);
+        }
         let mut write = self.settlement()?;
         if self.live.is_none() {
             write
@@ -239,7 +377,10 @@ impl RunRecoveryAnswer<'_> {
             write.preceding_events.clear();
         }
         let session_id = self.question.payload.session_id;
-        let comparison = if hand_over || self.choice == RunRecoveryChoice::KeepProvider {
+        let comparison = if hand_over
+            || self.choice == RunRecoveryChoice::KeepProvider
+            || self.question.payload.subagent_id.is_some()
+        {
             let run = match &self.live {
                 Some(live) => ComparedRun::Live(live),
                 None if hand_over => ComparedRun::InterruptedLead(&self.question),
@@ -250,6 +391,7 @@ impl RunRecoveryAnswer<'_> {
                 params,
                 prefix,
                 guard,
+                ..
             } = self
                 .service
                 .record_params(run, Some(&self.question))
@@ -274,7 +416,7 @@ impl RunRecoveryAnswer<'_> {
             return Ok(());
         };
         if let Some((provider, params, outcome)) = comparison
-            && !hand_over
+            && self.choice == RunRecoveryChoice::KeepProvider
         {
             let resolved = write
                 .preceding_events
@@ -299,6 +441,7 @@ impl RunRecoveryAnswer<'_> {
             super::link_import(&mut write.preceding_events, Some(&self.question));
             if let Some(missing_turns) = outcome.missing_turns {
                 let mut payload = self.question.payload.clone();
+                payload.undo_unavailable = None;
                 payload.question = RunRecoveryQuestion::DaemonAhead { missing_turns };
                 self.service
                     .appender

@@ -78,15 +78,17 @@ const UNCOVERED_WORK_SQL: &str = concat!(
   JOIN (SELECT checkpoint_id, window_id, command, tool_call_id, NULL AS run_id,
                NULL AS turn_number, NULL AS cause, NULL AS failed_step, started_at AS at,
                rowid AS written, NULL AS left_in, ended_at IS NULL AS unfinished
-          FROM checkpoint_commands
-         WHERE covered IS NOT 1 AND checkpoint_id IN ",
+          FROM checkpoint_commands AS commands
+         WHERE covered IS NOT 1 AND ",
+    selected_commands!(),
+    " AND checkpoint_id IN ",
     reached_checkpoint_ids!(),
     "
         UNION ALL
         SELECT checkpoint_id, NULL, NULL, NULL, run_id, turn_number, cause, failed_step,
                ended_at, rowid, left_in, 0
           FROM checkpoint_uncaptured_turns
-         WHERE checkpoint_id IN ",
+         WHERE @helperCalls IS NULL AND checkpoint_id IN ",
     reached_checkpoint_ids!(),
     ") AS work
     ON work.checkpoint_id = checkpoints.checkpoint_id

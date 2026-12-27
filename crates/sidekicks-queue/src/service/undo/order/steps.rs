@@ -263,6 +263,19 @@ impl UndoSteps for UndoService {
                             }
                             NonEmptyText::new("Before bring back".to_owned())
                                 .expect("a named cloud task")
+                        } else if let SessionEvent::AgentRunRecoveryRequested(question) = event {
+                            let SessionRestoreTarget::Snapshot { snapshot_id } = &target else {
+                                return Err(QueueError::from(unreadable()));
+                            };
+                            if question.subagent_id.is_none()
+                                || question.session_id != session_id
+                                || envelope.id.as_str() != key.as_str()
+                                || snapshot_id.as_str() != key.as_str()
+                            {
+                                return Err(QueueError::from(unreadable()));
+                            }
+                            NonEmptyText::new("Before the Sidekick’s extra work".to_owned())
+                                .expect("a named recovery question")
                         } else if let SessionEvent::UserMessageSent(prompt) = event {
                             snapshot_name(&prompt)
                         } else if matches!(target, SessionRestoreTarget::AfterTurn { .. }) {

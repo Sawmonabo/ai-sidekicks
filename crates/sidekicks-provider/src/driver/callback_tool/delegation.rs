@@ -19,7 +19,7 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 use crate::driver::ProviderDescriptor;
 use crate::driver::agent_tools::AgentToolTarget;
 use crate::driver::contract::ProviderDriver;
-use crate::driver::native_helpers::PeerToolCheck;
+use crate::driver::native_helpers::{PeerToolCheck, PortableTool};
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::session_control::CreateSessionParams;
 
@@ -355,18 +355,16 @@ impl BridgeScope {
                     if let Some(rule) = driver.native_server_rule(binding, role, None) {
                         selected.add(&rule);
                     }
-                } else if !registered.iter().any(|tool| tool.name == name)
-                    && !descriptor
-                        .built_in_tools
-                        .iter()
-                        .any(|&(tool, _)| tool == name)
+                } else if descriptor
+                    .portable_tool(name, registered.iter().any(|tool| tool.name == name))
+                    == PortableTool::Server
                 {
                     selected.add(name);
                 }
             }
         }
         let callback = |name: &str| match native {
-            Some((access, select)) => select(access, rules, name),
+            Some((access, selector)) => selector.select(access, rules, name),
             None => rules
                 .is_none_or(|tools| tools.iter().any(|tool| tool.as_str() == name))
                 .then(|| name.to_owned()),

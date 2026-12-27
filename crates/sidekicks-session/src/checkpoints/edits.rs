@@ -27,7 +27,7 @@ use self::admission::Selection;
 use crate::checkpoints::copies::{CopyStore, FileCopyError, FileCopyOutcome, PendingCopy};
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
 use crate::checkpoints::shadows::recorded_path;
-use crate::checkpoints::store::{CheckpointVersion, insert_version_statement};
+use crate::checkpoints::store::{CheckpointVersion, insert_version_with_image};
 use crate::run::checkout::RunCheckout;
 
 mod admission;
@@ -202,7 +202,7 @@ impl EditCheckpoints {
             window_id: None,
             tool_call_id: tool_call_id.clone(),
         };
-        let mut insert = insert_version_statement(checkpoint_id, &version);
+        let mut insert = insert_version_with_image(checkpoint_id, &version, None, selected.caller);
         insert.sql.to_mut().push_str(" RETURNING sequence");
         // The writer enqueues the statement on its first poll. Canceling
         // this wait cannot withdraw it, and only a receipt can verify it.

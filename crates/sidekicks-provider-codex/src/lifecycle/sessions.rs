@@ -661,6 +661,9 @@ impl CodexDriver {
                 reply,
             })
             .await?;
+            if helper.as_ref() == Some(&reading.thread_id) {
+                return Err(no_live_session_refusal(session_id).into());
+            }
             (reading.connection?, helper.unwrap_or(reading.thread_id))
         };
         read_codex_record_after(

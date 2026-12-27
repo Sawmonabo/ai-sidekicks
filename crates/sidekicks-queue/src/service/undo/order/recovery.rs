@@ -325,15 +325,21 @@ impl UndoService {
             return Err(UndoError::PendingCut);
         }
         let sequence = point.stop_sequence();
-        let lead = self.read_lead(session).await?;
-        let stops = self
-            .read_stops(session, sequence)
-            .await
-            .map_err(|error| UndoError::Stops(Box::new(error)))?;
-        let changed = pending.superseded
-            || live_turn(lead.as_ref()).is_some()
-            || stops != UndoStopSet::default()
-            || cut.is_some_and(|saved| saved.is_lead_turn_started_since);
+        let changed = if point.is_helper() {
+            // Only the recorded grant and the fresh per-file checks matter. No
+            // stop or control of another conversation belongs to this request.
+            pending.superseded
+        } else {
+            let lead = self.read_lead(session).await?;
+            let stops = self
+                .read_stops(session, sequence)
+                .await
+                .map_err(|error| UndoError::Stops(Box::new(error)))?;
+            pending.superseded
+                || live_turn(lead.as_ref()).is_some()
+                || stops != UndoStopSet::default()
+                || cut.is_some_and(|saved| saved.is_lead_turn_started_since)
+        };
         // Already verified paths are never revisited. A user could have changed
         // one during the interruption, so do not start an edit against them.
         let had_completed = pending.plan.has_completed();

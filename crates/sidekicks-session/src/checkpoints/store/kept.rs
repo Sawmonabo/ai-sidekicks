@@ -745,6 +745,9 @@ pub fn checkpoints_reached_from(
     reach: &Checkpoint,
     later_run_ids: &[RunId],
 ) -> Result<Vec<StoredCheckpoint>, SupersededTurnsReadError> {
+    if reach.is_helper() {
+        return Ok(Vec::new());
+    }
     let bindings = ReachedBindings::new(session_id, reach, later_run_ids);
     let checkpoints = connection
         .prepare_cached(CHECKPOINTS_REACHED_FROM_SQL)?

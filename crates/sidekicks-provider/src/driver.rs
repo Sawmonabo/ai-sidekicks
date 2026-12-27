@@ -151,7 +151,7 @@ pub struct ProviderDescriptor {
     pub release_notes_address: fn(&str) -> String,
     /// Each plan id the provider sends and the word a person reads it as.
     pub plan_words: &'static [(&'static str, &'static str)],
-    /// The provider's built-in tools in its own spelling, each with the words the picker draws.
+    /// The provider's built-in tools in its own spelling, each with its shared execution effect.
     pub built_in_tools: &'static [(&'static str, &'static str)],
     /// How the provider's command is found, installed and updated on each kind of operating
     /// system.

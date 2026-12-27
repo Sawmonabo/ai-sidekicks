@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::declared_variants::AgentOutputPayload;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_policy::read_only_command::is_read_only_command;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
@@ -107,6 +108,9 @@ pub(crate) async fn read_codex_record_after(
                 head = Some(record_head(connection, thread_id).await?);
             }
             turn.load_items(connection, thread_id).await?;
+            // A helper may have no queued opener. Only its first unmatched item can
+            // authorize removing this turn, and never after a shared item in it.
+            let mut cut_before_turn = ProviderTurnId::new(turn.id.clone()).ok();
             last = Some(turn.id);
             let mut opened = false;
             for item in turn.items {
@@ -135,6 +139,7 @@ pub(crate) async fn read_codex_record_after(
                     let prompt = read_non_empty_string(&item, "clientId").unwrap_or_default();
                     opened = comparison.opening(prompt).is_some();
                     if opened {
+                        cut_before_turn = None;
                         steps.clear();
                     }
                     continue;
@@ -149,6 +154,7 @@ pub(crate) async fn read_codex_record_after(
                     })
                     .collect();
                 if comparison.step(id, rows.first().map(SessionEventDraft::event_type)) {
+                    cut_before_turn = None;
                     steps.clear();
                     continue;
                 }
@@ -160,6 +166,7 @@ pub(crate) async fn read_codex_record_after(
                     step_effect(&item, shell_lines, shells).await?
                 };
                 steps.push(ProviderStep {
+                    cut_before_turn: cut_before_turn.take(),
                     provider_id: id.to_owned(),
                     effect,
                     is_opened_by_daemon_message: opened,

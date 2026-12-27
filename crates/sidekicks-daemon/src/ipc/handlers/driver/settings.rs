@@ -249,9 +249,9 @@ async fn read_section(
     let built_in_tools = descriptor
         .built_in_tools
         .iter()
-        .map(|&(name, label)| ProviderBuiltInTool {
+        .map(|&(name, effect)| ProviderBuiltInTool {
             name: FreeFormText::new(name.to_owned()).expect("a declared tool name fits"),
-            label: declaration_text(label),
+            label: declaration_text(driver.built_in_tool_label(name, effect)),
         })
         .collect();
     let names = descriptor
