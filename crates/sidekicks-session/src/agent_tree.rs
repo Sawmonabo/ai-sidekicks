@@ -23,6 +23,7 @@ use crate::run::agent::queued_run_agent_sql;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
 pub mod controls;
+pub mod discussion;
 pub mod lookup;
 pub mod projection;
 pub mod read;

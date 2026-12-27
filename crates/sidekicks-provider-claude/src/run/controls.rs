@@ -476,7 +476,7 @@ impl ClaudeRunControls {
             let mut frame = compose_claude_user_frame(
                 &OutboundText {
                     text: message.content.into_string(),
-                    origin: OutboundTextOrigin::HumanText,
+                    origin: message.origin,
                 },
                 dispatch.provider_id.to_string(),
                 attachment_blocks,

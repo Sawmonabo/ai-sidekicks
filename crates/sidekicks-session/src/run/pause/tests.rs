@@ -458,6 +458,7 @@ fn safe(version: u64) -> SafeInt<0> {
 /// A message waiting for the run.
 fn waiting_message() -> WaitingMessage {
     WaitingMessage {
+        origin: sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
         id: QueueItemId::new(&mint_uuid_v7().to_string()).expect("a minted UUID is an item id"),
         content: MessageText::new("carry on".to_owned()).expect("the words are a message"),
         attachments: Vec::new(),

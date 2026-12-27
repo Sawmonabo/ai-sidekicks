@@ -25,7 +25,7 @@ use sidekicks_provider::driver::run_control::{
     ApplyInterventionResponse, ResumeRunOutcome, SteerPayload, SteerRank, SteerTurnEndedError,
     WaitingMessage,
 };
-use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
+use sidekicks_provider::outbound_text::OutboundText;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{oneshot, watch};
 
@@ -67,6 +67,7 @@ impl ClaudeInterventions {
                 return Err(no_live_run(run_id).into());
             };
             let message = WaitingMessage {
+                origin: payload.origin,
                 id: message_id,
                 content,
                 attachments,
@@ -123,6 +124,7 @@ impl ClaudeInterventions {
         // its id here so even a failed release can settle that exact hand.
         let steer = ClaudeSteer {
             run_id,
+            origin: payload.origin,
             dispatch: start.prepare_message(session_id, message_id).await?,
             content,
             attachment_blocks,
@@ -465,7 +467,7 @@ impl ClaudeSteerWriter {
         let mut frame = compose_claude_user_frame(
             &OutboundText {
                 text: steer.content,
-                origin: OutboundTextOrigin::HumanText,
+                origin: steer.origin,
             },
             message_uuid.clone(),
             steer.attachment_blocks,
@@ -549,7 +551,7 @@ impl ClaudeSteerWriter {
             .retry_after_turn_change(session_id, move || async move {
                 let text = OutboundText {
                     text: sending.content.clone(),
-                    origin: OutboundTextOrigin::HumanText,
+                    origin: sending.origin,
                 };
                 let message_id = sending.dispatch.provider_id.to_string();
                 let opening = if sending.review.is_some() {

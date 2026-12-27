@@ -17,6 +17,8 @@ use crate::session::transport::user_message::ClaudeUserContentBlock;
 /// for its run.
 #[derive(Clone)]
 pub(crate) struct ClaudeSteer {
+    /// Who composed this delivery, including across a hold.
+    pub(crate) origin: sidekicks_provider::outbound_text::OutboundTextOrigin,
     /// The run the steer goes to.
     pub(crate) run_id: RunId,
     /// The hand accepted by the driver, including the id reserved for its user frame.

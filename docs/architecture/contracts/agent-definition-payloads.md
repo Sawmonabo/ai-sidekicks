@@ -552,50 +552,19 @@ interface PluginAppListResponse {
 }
 
 // ---- The peer-invocation bridge: one tool server, six verbs (Plan-024 T4.1) ----
-// The daemon serves a session exactly ONE tool server, carrying six verbs — agent_run, agent_message,
-// agent_wait, agent_stop, agent_close and agent_list, their fields snake_case because a model reads
-// them — registered as ordinary SessionCallbackTool entries through the existing callback-tool
-// dispatch seam (Spec-004 §Required Behavior). Every word a model reads from them — descriptions,
-// fields, results and errors — is Spec-026 §Bridge Tool Texts; the shapes below are the arguments
-// each verb's schema accepts and what its result carries. The host is the daemon's own, sits OUTSIDE
-// the Spec-024 MCP governance model (Spec-024 §Non-Goals), and is never override-governed. Both legs
-// reach the verbs on the daemon's one shared `sidekicks` tool server, through the one entry each session
-// carries — Claude Code an in-process server named in `initialize`'s `sdkMcpServers`, Codex a `url`
-// entry in the conversation's `mcp_servers` table at `thread/start`, never Codex `dynamicTools`. On a Codex lead the tool server itself is the interface
-// — `agent_run`'s `agent` field lists every cross-provider agent by name and description, the way
-// Codex lists its own roles in `spawn_agent`, because Codex is sent no server instructions — and the
-// lead runs one by name. On a Claude Code lead a cross-provider agent is a session-pack entry whose
-// ONLY tools are these six and whose prompt makes it a stand-in that hands the agent its task word for
-// word and returns its answer word for word: the lead's own tool list never holds them, so the lead
-// reaches the agent through that entry and nothing else.
-// All six are registered at spawn UNCONDITIONALLY and adjudicated per invocation, exactly as every
-// other daemon-registered tool is: the call rides the `toolExecution` approval category through the
-// approval pipeline under the session's own permission level — an asking level raises the same
-// approval card any tool call raises, an approval rule can answer it, and a level that never asks
-// never asks for this either — and a decline answers `denied` rather than hiding the tool.
-// State-gated registration is refused — it would make any change invisible until the
-// next spawn, because `callbackTools` rides only CreateSessionParams / ResumeSessionParams and no
-// live-registry mutation seam exists, so the person who changed what the session permits mid-session
-// would see nothing change until the leg respawned. Per-call adjudication needs no such seam.
-// One withholding is inherited rather than invented: while the daemon's approval service — the
-// in-process create the callback-tool host waits on — is not running, Spec-004's fail-closed
-// availability rule withholds the WHOLE callbackTools registry at spawn, and these go with it.
-// A definition's `toolAllowlist` filters this registry like any other tool source (I-024-10): a run
-// under a definition whose allowlist is `[]` receives NO bridge verbs, and one naming an explicit set
-// receives them only if it names them — an allowlist that did not bind the daemon's own curated tools
-// would report a restriction that is not in force.
+// agent_run, agent_message, agent_wait, agent_stop, agent_close and agent_list share the daemon's
+// registered callback route. Claude Code and Codex invoke these directly on their own conversations.
+// Native messaging inside a provider conversation remains available under that provider's rules.
+// Registration requires the approval service. The caller's current tool selection, server identity,
+// conversation, account and run govern each invocation. An empty allowlist grants no callbacks.
+// A read can discover only the targets within its authority. Sending requires the ordinary acting
+// permission and any required approval. The daemon rechecks the grant before committing work.
 // Outcomes map onto the EXISTING CallbackToolResult arms; no result arm is added and no code is minted.
 // A declined approval or an admission refusal answers `denied` carrying its reason; an unknown target or
 // schema-invalid arguments answers `failed`. No invocation is left unanswered.
-// EVERY VERB THAT NAMES A TARGET NAMES AN AGENT. `agent_run` names an agent by the provider-carrying
-// name the session pack exposes it under, which the daemon resolves to its definition at the call, or
-// by a handle an earlier `agent_run` returned; `agent_message`, `agent_wait`, `agent_stop` and
-// `agent_close` name an agent already running in this session, by the handle `agent_run` returned;
-// `agent_list` names none. `agent_run` may also carry a model and a reasoning effort, as both
-// providers' own spawn calls take them. A request naming a provider, an account or a machine is REFUSED —
-// the agent's binding names them, and the unit an agent addresses is another configured agent, never a
-// vendor — which is why every argument shape below refuses an unknown member and none carries a
-// provider or account.
+// Each control handle belongs to its opening conversation. A message recipient lets a caller
+// discuss work in the same delegation tree when the native channel cannot reach the peer.
+// A reference conveys no right to start a task, inspect output, wait, stop or close.
 // STATE LIVES IN THE DAEMON, NEVER IN THE TOOL-SERVER PROCESS. The handles, the provider-side thread and
 // process identities, and what each agent has produced are the daemon's own, which is why nothing below
 // carries a provider-side identifier even though the daemon holds one. A provider restarts a tool server
@@ -603,10 +572,7 @@ interface PluginAppListResponse {
 // handles, the next wait answered that no such handle existed, and the agent's whole task was re-run
 // from the start — a second billed turn nobody asked for.
 
-// The bridge's address for one running agent, minted by the daemon when `agent_run` admits it and the
-// only address the other verbs take. Opaque and session-scoped, and deliberately NOT a RunId, an
-// AgentId, or any provider-side thread or process id: a caller that could name a provider object could
-// reach past the daemon that owns it.
+// The caller's session-scoped control handle, minted at admission.
 type AgentBridgeHandle = string & { readonly __brand: "AgentBridgeHandle" };
 
 // agent_run — start an agent and ANSWER AT ONCE with its handle, never blocking until the work is
@@ -616,14 +582,13 @@ type AgentBridgeHandle = string & { readonly __brand: "AgentBridgeHandle" };
 // pipeline, and links it to the run that reached it, the link recording `reachedBy: "bridgeRun"`
 // (orchestration-payloads.md §Plan-013's ChildRunProvenance); this surface mints no run kind. The
 // daemon shows a bridged agent under the lead that reached it and hands the lead its result.
-// Admission is evaluated SYNCHRONOUSLY inside the creation call, so the verb can never answer with
-// the handle of a run that then died at admission. No admission check bounds how deep the chain
-// runs: an agent reached through the bridge may reach another, and that one another, to any depth.
-// Because the daemon owns the started process it reads that agent's output word by word in both
-// directions, unlike a provider's own in-session helper seen through its lead.
-// Exactly one of `agent` and `handle` is present.
+// Admission checks the destination, granted tools, account, folder and capacity under the existing
+// session rules. The durable provider call key identifies a retry, including after a missed reply.
+// Supply exactly one of agent, provider and handle. An explicit provider chooses a general-purpose
+// agent without a saved definition. A caller cannot choose a machine, account or arbitrary server.
 interface AgentBridgeRunArguments {
-  agent?: string; // the provider-carrying name, such as `sidekicks:claude-reviewer`; resolved to its definition at the call
+  agent?: string; // a session-pack reference resolved against the current saved definition
+  provider?: ProviderId; // an eligible provider distinct from the caller's
   handle?: AgentBridgeHandle; // gives that agent a new task in its same conversation, with its memory, instead of starting another
   message: string; // the task, self-contained
   model?: string; // this run's model in place of the binding's, resolved as the binding's is
@@ -639,15 +604,21 @@ interface AgentBridgeRunResult {
   handle: AgentBridgeHandle;
 }
 
-// agent_message — send a running agent more words. While it works the message steers what it is doing
-// at its next step; a message not taken within 10 seconds stays queued for that step and the answer
-// says so. A message to one that has ALREADY FINISHED continues the same conversation with its memory
-// intact rather than opening a second one, so a follow-up costs one more turn rather than a whole
-// repeat; the conversation stays open until `agent_close` ends it.
-interface AgentBridgeMessageArguments {
-  handle: AgentBridgeHandle;
+// Supply exactly one address. A recipient identifies a particular conversation across turns.
+// The daemon checks the calling run and its tree. A provider-owned helper must accept direct input.
+// A new turn in an idle direct conversation keeps the original parent and payer. A reply is a
+// separate explicit call. There is no broadcast or automatic response.
+type AgentMessageRecipient = string & { readonly __brand: "AgentMessageRecipient" };
+type AgentBridgeMessageArguments = {
   message: string;
-}
+} & (
+  | { handle: AgentBridgeHandle; recipient?: never }
+  | { recipient: AgentMessageRecipient; handle?: never }
+);
+
+// The existing queue item carries the exact sender run and both addresses. Device and user
+// message fields stay absent. The provider receives an attributed message with the reply
+// reference. An unconfirmed delivery still uses its original queue receipt.
 
 // agent_wait — BOUNDED, and it always settles. It returns within 10 seconds whatever the agent's state
 // is then — still running, with what the agent has produced so far, or the terminal it reached with its
@@ -698,21 +669,10 @@ interface AgentBridgeCloseArguments {
   handle: AgentBridgeHandle;
 }
 
-// agent_list — the agents `agent_run` started in this session that are still open, a finished one
-// included, since it can still take a message until it is closed; the one verb that names no target.
-// Each row carries the handle, the name the agent was run by, the provider running it, and its state,
-// which is what the session's own tree draws its mark of which provider is running an agent from. The
-// verb spellings are plumbing and never reach a screen: a row says what the agent is doing, not which
-// verb carried it.
+// agent_list returns text rows with the name, provider and state. Own open conversations
+// include the control handle. When the caller may send messages, other eligible participants
+// carry only their message recipient. No provider thread id or process id appears in either.
 interface AgentBridgeListArguments {}
-interface AgentBridgeListResult {
-  agents: Array<{
-    handle: AgentBridgeHandle;
-    agent: string; // the provider-carrying name the agent was run by
-    providerName: ProviderId; // the provider actually running this agent, which need not be the lead's
-    state: AgentBridgeWaitResult["state"];
-  }>;
-}
 ```
 
 **Why no receipt growth.** A peer-invoked child's spend lands in the account row of the account the target agent ran on, an ordinary row under the provider it ran on. Causation rides the child run's own `runs` row, its `parent_run_id` and `reached_by` (`parentRunId` + `reachedBy` on the wire), not a receipt roll-up, so the causal fact is recorded where it happened, and every provider's rows keep summing to its subtotal and the subtotals to the session total unchanged.

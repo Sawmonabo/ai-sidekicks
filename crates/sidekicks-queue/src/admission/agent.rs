@@ -36,7 +36,7 @@ use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::driver_resolution::resolve_admitted_account;
 use sidekicks_session::queue_store::{
-    BridgeTask, HelperFollowup, QueueItemReader, QueueItemRecord,
+    BridgeTask, HelperFollowup, QueueItemReader, QueueItemRecord, QueueMessageBody,
 };
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead, read_session_lead};
 use sidekicks_session::run::read::grants::read_agent_opening;
@@ -579,7 +579,10 @@ impl QueueAdmission {
             run_id,
             parent,
             workflow_run_id,
-            origin: OutboundTextOrigin::HumanText,
+            origin: message.body.as_message().map_or(
+                OutboundTextOrigin::HumanText,
+                QueueMessageBody::provider_origin,
+            ),
             message,
             working_folder,
             prepared,

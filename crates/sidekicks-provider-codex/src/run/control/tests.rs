@@ -141,6 +141,7 @@ async fn live_run(session: &mut TestCodexSession) -> (Arc<CodexRunControl>, RunI
 
 fn steer(run_id: RunId, message_id: QueueItemId) -> CodexSteerRunRequest {
     CodexSteerRunRequest {
+        origin: sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
         run_id,
         requires_build: false,
         content: MessageText::new("also check the tests".to_owned()).expect("the words"),

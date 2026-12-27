@@ -26,6 +26,7 @@ async fn a_reset_word_with_files_writes_and_records_nothing() {
             session_id: session.session_id,
             run_id,
             messages: vec![WaitingMessage {
+                origin: sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
                 id: message_id,
                 content: MessageText::new(words.to_owned()).expect("the words are a message"),
                 attachments: vec![file],

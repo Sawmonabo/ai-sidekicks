@@ -5,10 +5,21 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_session::queue_store::{NewQueueItem, QueueItemBody, QueueMessageBody};
 
-use super::QueueSendItem;
+use super::{QueueSendItem, QueueSendMessage};
+
+impl QueueSendItem {
+    /// Keep the originating device on every send or retry by the person.
+    pub(crate) fn person(message: QueueSendMessage, device_id: DeviceId) -> Self {
+        Self::Message {
+            message,
+            device_id: Some(device_id),
+        }
+    }
+}
 
 /// The members only a person's message takes, by their wire names.
 pub(super) fn message_extras(body: &QueueMessageBody) -> Vec<&'static str> {
@@ -62,7 +73,7 @@ pub(super) fn new_item(
         QueueSendItem::Message { message, device_id } => (
             message.item_id,
             QueueItemBody::Message(message.body.clone()),
-            Some(device_id.clone()),
+            device_id.clone(),
             &message.client_idempotency_key,
         ),
         QueueSendItem::Review {

@@ -33,6 +33,7 @@ async fn a_continue_owed_its_continuation_starts_with_it() {
         session_id: session.task.record.session_id,
         run_id,
         messages: vec![WaitingMessage {
+            origin: sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
             id: message_id,
             content: MessageText::new("carry on".to_owned()).expect("the words"),
             attachments: Vec::new(),

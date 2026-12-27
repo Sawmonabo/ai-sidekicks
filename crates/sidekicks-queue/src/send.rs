@@ -85,12 +85,12 @@ pub(crate) struct QueueSendMessage {
 
 /// What a send writes to the lead queue.
 pub(crate) enum QueueSendItem {
-    /// A person's message.
+    /// A message on the lead's queue.
     Message {
         /// The message.
         message: QueueSendMessage,
-        /// The device that sent it.
-        device_id: DeviceId,
+        /// Agent discussion has a signed-in caller and no originating device.
+        device_id: Option<DeviceId>,
     },
     /// A review.
     Review {
@@ -164,6 +164,8 @@ pub(crate) struct QueueSendsDeps {
 
 /// The specific destination or prior delivery a send depends on.
 pub(crate) enum SendTarget {
+    /// The original caller must still have authority when the message is written.
+    Discussion(AppendCancellation),
     /// A hand-off can withdraw its seed until this send starts writing.
     Plan(tokio_util::sync::CancellationToken),
     /// Hold the first message to the draft's choice through the enqueue write.
@@ -217,7 +219,9 @@ impl QueueSends {
         let session_id = *hold.key();
         let (mut retries, mut limit, mut first_send, mut canceled, mut retry_turn) =
             (None, None, None, None, None);
+        let mut discussion = None;
         match target {
+            Some(SendTarget::Discussion(cancel)) => discussion = Some(cancel),
             Some(SendTarget::Plan(cancel)) => canceled = Some(cancel),
             Some(SendTarget::Retry(item)) => retries = Some(*item),
             Some(SendTarget::Limit(release)) => limit = Some(release),
@@ -293,7 +297,7 @@ impl QueueSends {
             let continues = matches!(route, SendRoute::InterruptedRun);
             let reached = self.deps.admission.reached_limit(session_id).await?;
             let send = RecordedSend {
-                cancel_before_queue: None,
+                cancel_before_queue: discussion.clone(),
                 first_send: first_send.clone(),
                 release: limit.clone(),
                 verdict: if let QueueSendItem::PlanMessage { verdict, .. } = &item {
@@ -523,7 +527,7 @@ impl QueueSends {
                     ..replaced.clone()
                 };
                 let message = QueueSendMessage { body, ..message };
-                let item = QueueSendItem::Message { message, device_id };
+                let item = QueueSendItem::person(message, device_id);
                 self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
                     .await
             }
@@ -537,7 +541,7 @@ impl QueueSends {
                     .target_run_id
                     .ok_or_else(|| queue_item_not_found(replaces_queue_item_id))?;
                 let mentions = message.mentions.clone();
-                let item = QueueSendItem::Message { message, device_id };
+                let item = QueueSendItem::person(message, device_id);
                 let attachments = self.read_attachments(session_id, &item).await?;
                 let item = new_item(session_id, &item, run_id, Some(replaces.id), false);
                 let edited = self

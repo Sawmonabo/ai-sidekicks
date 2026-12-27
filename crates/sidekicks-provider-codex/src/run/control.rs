@@ -146,6 +146,7 @@ impl CodexRunControl {
         let input = self.compose_steer_input(
             session_id,
             WaitingMessage {
+                origin: request.origin,
                 id: request.client_idempotency_key,
                 content: request.content,
                 attachments: request.attachments,

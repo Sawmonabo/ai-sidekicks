@@ -612,6 +612,7 @@ impl CodexPeerDelivery {
         self.dependencies
             .run_control
             .steer_run(CodexSteerRunRequest {
+                origin: OutboundTextOrigin::SystemNarration,
                 run_id,
                 requires_build: false,
                 content: compose_codex_message(message, CodexArrivalMoment::MidTurn).into(),

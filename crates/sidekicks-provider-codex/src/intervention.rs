@@ -26,6 +26,8 @@ use sidekicks_provider::driver::run_control::{
 /// One steer, as handed to the runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexSteerRunRequest {
+    /// The message's origin when the steer becomes a queued input.
+    pub(crate) origin: sidekicks_provider::outbound_text::OutboundTextOrigin,
     /// The run the message goes to.
     pub(crate) run_id: RunId,
     /// The instruction to implement a plan is only for a running Build turn.
@@ -89,6 +91,7 @@ impl CodexRunControl {
                         .into());
                     }
                     let message = WaitingMessage {
+                        origin: payload.origin,
                         id: client_idempotency_key,
                         content,
                         attachments,
@@ -100,6 +103,7 @@ impl CodexRunControl {
                 } else {
                     let acknowledgment = self
                         .steer_run(CodexSteerRunRequest {
+                            origin: payload.origin,
                             run_id: target_run_id,
                             requires_build: payload.requires_build,
                             content,

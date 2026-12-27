@@ -182,6 +182,7 @@ async fn a_steer_for_the_run_a_compaction_runs_first_for_follows_the_written_com
                     expected_run_version: SafeInt::new(0).expect("zero is a run version"),
                     client_idempotency_key: message_id,
                     payload: SteerPayload {
+                        origin: sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
                         item: RunOpeningItem::Message {
                             content: MessageText::new("Then look again".to_owned())
                                 .expect("a test message fits"),

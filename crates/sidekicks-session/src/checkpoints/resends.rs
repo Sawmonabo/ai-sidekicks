@@ -150,6 +150,7 @@ pub fn return_staged_resend_statements(
     let body = QueueMessageBody {
         followup: None,
         bridge_task: None,
+        agent_message: None,
         content: resend.content.clone(),
         attachments: resend.attachments.clone(),
         skills: None,

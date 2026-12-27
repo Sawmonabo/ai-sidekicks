@@ -118,10 +118,11 @@ impl QueueDelivery {
                 .filter_map(|item| {
                     let message = item.body.as_message()?;
                     Some(WaitingMessage {
+                        origin: message.provider_origin(),
                         id: item.id,
                         attachments: message.attachment_ids(),
                         skills: message.skills.clone().unwrap_or_default(),
-                        content: message.provider_words().clone(),
+                        content: message.provider_words(),
                     })
                 })
                 .collect(),

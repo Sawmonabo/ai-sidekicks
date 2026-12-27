@@ -205,6 +205,16 @@ impl AgentToolServer {
                 if let Some(scope) = &mut standing.bridge_scope {
                     Arc::make_mut(scope).restrict_callbacks(&route.entry.bridge.callbacks);
                 }
+                standing.can_message_agents = route
+                    .entry
+                    .bridge
+                    .callbacks
+                    .iter()
+                    .any(|name| name == AGENT_MESSAGE)
+                    && standing
+                        .bridge_scope
+                        .as_ref()
+                        .is_none_or(|scope| scope.allows_callback(AGENT_MESSAGE));
                 (None, standing)
             }
             None => {

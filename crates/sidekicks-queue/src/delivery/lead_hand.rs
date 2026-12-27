@@ -45,7 +45,7 @@ impl LeadHand {
                         && message.answers_question_id.is_none()) =>
             {
                 RunOpeningItem::Message {
-                    content: message.provider_words().clone(),
+                    content: message.provider_words(),
                     attachments: message.attachment_ids(),
                     skills: message.skills.clone().unwrap_or_default(),
                 }
@@ -61,6 +61,10 @@ impl LeadHand {
             | QueueItemBody::PlanMessage { .. } => return None,
         };
         let payload = SteerPayload {
+            origin: item.body.as_message().map_or(
+                sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
+                |message| message.provider_origin(),
+            ),
             item: opening,
             expected_turn_id: None,
             requires_build: false,
@@ -130,6 +134,7 @@ pub(super) fn now_and_reviews_behind_turn(
             && handing.hands_plan_at == PlanHandMoment::DuringBuild
         {
             let payload = SteerPayload {
+                origin: sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
                 item: RunOpeningItem::Message {
                     content: text.clone().into(),
                     attachments: Vec::new(),

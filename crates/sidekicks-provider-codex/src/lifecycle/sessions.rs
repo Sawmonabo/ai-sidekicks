@@ -19,7 +19,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::contract::{ServiceWake, SessionLaunch};
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
-use sidekicks_provider::driver::native_helpers::{AGENT_MESSAGE, AGENT_RUN};
+use sidekicks_provider::driver::native_helpers::{AGENT_LIST, AGENT_MESSAGE, AGENT_RUN};
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading, WrittenItems};
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
@@ -480,7 +480,7 @@ impl CodexDriver {
         let proxy = routes.proxy(session_id, &thread_id)?;
         let (retired, disconnected) = proxy.callback_lifetime()?;
         let delegates = matches!(&route.target, AgentToolTarget::Callback(name)
-            if matches!(name.as_str(), AGENT_RUN | AGENT_MESSAGE));
+            if matches!(name.as_str(), AGENT_RUN | AGENT_MESSAGE | AGENT_LIST));
         let changed = routes.hook_ready.clone();
         let routes = Arc::downgrade(routes);
         let identify = move || {

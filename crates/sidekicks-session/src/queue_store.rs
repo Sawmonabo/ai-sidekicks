@@ -64,7 +64,7 @@ pub mod summary;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_items;
 
-pub use self::bridge_task::BridgeTask;
+pub use self::bridge_task::{AgentMessageRoute, BridgeTask};
 pub use self::insert::insert_queue_item_statement;
 pub(crate) use self::lead_run::{
     NO_NEWER_CURRENT_LEAD_RUN_SQL, no_continue_waiting_statement,
@@ -96,11 +96,12 @@ const PUBLIC_ITEM_SQL: &str = "(queue_items.child_handle IS NOT NULL OR NOT EXIS
 static DELIVERY_TARGET_SQL: LazyLock<String> =
     LazyLock::new(|| format!("queue_items.child_handle IS @child_handle AND {PUBLIC_ITEM_SQL}"));
 
-/// A list, stream, edit or cancel addresses only a person's child messages. The lead also
-/// exposes reviews and compactions, which have no device.
+/// Only a person's words belong in the editable queue. The lead also exposes
+/// reviews and compactions, which have no device.
 pub static QUEUE_TARGET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "{} AND (@child_handle IS NULL OR queue_items.device_id IS NOT NULL)",
+        "{} AND (queue_items.device_id IS NOT NULL OR
+         (@child_handle IS NULL AND json_type(queue_items.payload, '$.agentMessage') IS NULL))",
         *DELIVERY_TARGET_SQL
     )
 });
@@ -340,6 +341,9 @@ pub struct QueueMessageBody {
     /// Present on a task another agent opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_task: Option<Box<BridgeTask>>,
+    /// Agent discussion has no device or user event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_message: Option<Box<AgentMessageRoute>>,
     /// The message's files in staging order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<AttachmentReferenceList>,
@@ -362,13 +366,6 @@ pub struct QueueMessageBody {
 }
 
 impl QueueMessageBody {
-    /// The words the provider takes, including a follow-up's routing instruction.
-    pub fn provider_words(&self) -> &MessageText {
-        self.followup
-            .as_ref()
-            .map_or(&self.content, |followup| &followup.instruction)
-    }
-
     /// A text-only opening or steer with no session changes.
     pub fn words(content: MessageContent) -> Self {
         Self {
@@ -377,6 +374,7 @@ impl QueueMessageBody {
             agent_picks: Vec::new(),
             followup: None,
             bridge_task: None,
+            agent_message: None,
             attachments: None,
             skills: None,
             skill_picks: None,

@@ -5,15 +5,17 @@ use std::sync::LazyLock;
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState, QueuedAgentPick};
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId, QueueItemState, QueuedAgentPick};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::native_helpers::PackAgent;
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::text_column;
 
-use super::{QUEUE_ORDER, QueueItemReader};
+use super::{QUEUE_ORDER, QueueItemReader, QueueMessageBody};
 use crate::run::read::read_run_provider;
 
 // Only the first input to this root run can select a destination. Its child's
@@ -66,6 +68,45 @@ pub struct BridgeTask {
     pub output_schema: Option<serde_json::Map<String, serde_json::Value>>,
     /// A previous task on the same conversation which must finish first.
     pub after_run_id: Option<RunId>,
+}
+
+/// The identities checked at admission, independent of the recipient's parent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentMessageRoute {
+    /// The turn making this call.
+    pub sender_run_id: RunId,
+    /// Its conversation, also the address for an explicit reply.
+    pub sender: ChildHandle,
+    /// The selected conversation, including a helper's individual handle.
+    pub recipient: ChildHandle,
+}
+
+impl QueueMessageBody {
+    /// An agent's words arrive in a daemon-composed envelope, never a person's input.
+    pub fn provider_origin(&self) -> OutboundTextOrigin {
+        if self.agent_message.is_some() {
+            OutboundTextOrigin::SystemNarration
+        } else {
+            OutboundTextOrigin::HumanText
+        }
+    }
+
+    /// The words the provider takes, including a follow-up's routing instruction.
+    pub fn provider_words(&self) -> MessageText {
+        if let Some(route) = &self.agent_message {
+            return MessageText::new(format!(
+                "Message from an agent (agent_message recipient for replies: {}).\n\n{}",
+                route.sender.as_str(),
+                self.content.as_str(),
+            ))
+            .expect("a daemon handle and message are NUL-free");
+        }
+        self.followup
+            .as_ref()
+            .map_or(&self.content, |followup| &followup.instruction)
+            .clone()
+    }
 }
 
 impl QueueItemReader<'_> {

@@ -33,6 +33,7 @@ fn steer(
         expected_run_version: SafeInt::new(0).expect("zero is a run version"),
         client_idempotency_key: *message_id,
         payload: SteerPayload {
+            origin: sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
             item: RunOpeningItem::Message {
                 content: MessageText::new(text.to_owned()).expect("a test message fits"),
                 attachments,
@@ -277,6 +278,7 @@ async fn a_review_behind_a_message_opens_and_runs_only_its_own_turn() {
             expected_run_version: SafeInt::new(0).expect("zero is a run version"),
             client_idempotency_key: review,
             payload: SteerPayload {
+                origin: sidekicks_provider::outbound_text::OutboundTextOrigin::HumanText,
                 item: RunOpeningItem::Review {
                     target: SessionReviewTarget::Branch,
                 },

@@ -496,10 +496,7 @@ impl RunQueue {
         self.sends
             .send(
                 &hold,
-                QueueSendItem::Message {
-                    message,
-                    device_id: release.device.clone(),
-                },
+                QueueSendItem::person(message, release.device.clone()),
                 Some(SendTarget::Limit(release)),
             )
             .await?;

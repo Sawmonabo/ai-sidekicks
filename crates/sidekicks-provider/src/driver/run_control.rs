@@ -52,6 +52,8 @@ pub struct PickedSkill {
 /// behind the turn.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SteerPayload {
+    /// Who composed the provider-bound message.
+    pub origin: crate::outbound_text::OutboundTextOrigin,
     /// The item: a message's words, files in staging order and picked skills, where a file the
     /// turn cannot resolve becomes an unresolved marker in its own place and no count of the app's
     /// own bounds the list; or a review, which opens the next turn as its own run.
@@ -215,6 +217,8 @@ pub struct PauseRunParams {
 /// words, files and the skills picked for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaitingMessage {
+    /// Preserve the original message's authorship through a pause.
+    pub origin: crate::outbound_text::OutboundTextOrigin,
     /// The queue item.
     pub id: QueueItemId,
     /// The words; blank on a message of files alone.

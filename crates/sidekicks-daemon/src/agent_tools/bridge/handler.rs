@@ -3,13 +3,10 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use sidekicks_agent::tools::bridge::{
-    AgentHandleArguments, AgentMessageArguments, AgentRunArguments, AgentWaitArguments,
-};
+use sidekicks_agent::tools::bridge::{AgentHandleArguments, AgentRunArguments, AgentWaitArguments};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
@@ -37,6 +34,8 @@ use super::wait::WaitDeadline;
 use super::{AgentBridge, BridgeResult, Peer};
 use crate::agent_tools::{AgentToolError, settle_action};
 
+mod participants;
+
 struct AuthorizedCall {
     session: SessionId,
     caller: RunId,
@@ -45,13 +44,8 @@ struct AuthorizedCall {
     cancel: AppendCancellation,
 }
 
-enum Submission {
-    Task(AgentRunArguments),
-    Message(MessageContent),
-}
-
 enum Operation {
-    Submit(Submission),
+    Submit(AgentRunArguments),
     Stop,
     Close,
 }
@@ -74,11 +68,14 @@ impl AgentBridge {
         let tool = call.tool_name.as_str();
         if tool == AGENT_LIST {
             let mut lines = Vec::new();
+            let mut recipients = Vec::new();
             for handle in list_open_bridge_handles(&self.reads, session).await? {
                 if !standing.is_current() {
                     return Ok(CallbackToolResult::expired());
                 }
+                let agent = handle.bridged_agent_id;
                 let Some(peer) = self.peer(session, caller, handle).await? else {
+                    recipients.push(agent);
                     continue;
                 };
                 lines.push(format!(
@@ -88,11 +85,17 @@ impl AgentBridge {
                     peer.status()
                 ));
             }
+            if standing.can_message_agents {
+                lines.extend(
+                    self.participants(session, caller, recipients, standing)
+                        .await?,
+                );
+            }
             if !standing.is_current() {
                 return Ok(CallbackToolResult::expired());
             }
             return Ok(completed(if lines.is_empty() {
-                "No subagent you started with agent_run is open.".into()
+                "No open subagents or available recipients.".into()
             } else {
                 lines.join("\n")
             }));
@@ -128,7 +131,7 @@ impl AgentBridge {
                 let Some(peer) = peer.filter(|_| standing.is_current()) else {
                     return Ok(CallbackToolResult::expired());
                 };
-                return Ok(run_answer(&peer, true, false));
+                return Ok(run_answer(&peer, true));
             }
             Some(BridgeTarget::New(selected)) => selected.request_digest.clone(),
             None => standing
@@ -167,7 +170,7 @@ impl AgentBridge {
             .await
             else {
                 return Ok(failed(
-                    "Message delivery is unconfirmed. Check agent_wait before sending more."
+                    "Message delivery is unconfirmed. Do not send the same message again."
                         .to_owned(),
                 ));
             };
@@ -202,13 +205,14 @@ impl AgentBridge {
             AGENT_RUN => {
                 let mut request: AgentRunArguments = serde_json::from_value(arguments)?;
                 let Some(handle) = request.handle.take() else {
-                    return self.run(Submission::Task(request), None, grant).await;
+                    return self.run(request, None, grant).await;
                 };
-                (handle, Operation::Submit(Submission::Task(request)))
+                (handle, Operation::Submit(request))
             }
             AGENT_MESSAGE => {
-                let AgentMessageArguments { handle, message } = serde_json::from_value(arguments)?;
-                (handle, Operation::Submit(Submission::Message(message)))
+                return self
+                    .message(serde_json::from_value(arguments)?, grant, deadline)
+                    .await;
             }
             AGENT_STOP | AGENT_CLOSE => {
                 let AgentHandleArguments { handle } = serde_json::from_value(arguments)?;
@@ -227,7 +231,7 @@ impl AgentBridge {
             return Ok(unknown_handle(&handle));
         };
         // The task owns the handle hold until an accepted operation settles.
-        let hold = self.operations.acquire((session, number)).await;
+        let _hold = self.operations.acquire((session, number)).await;
         if cancel.is_canceled() {
             return Ok(CallbackToolResult::expired());
         }
@@ -245,16 +249,6 @@ impl AgentBridge {
                 Operation::Submit(_) | Operation::Stop => closed_handle(&handle),
             });
         }
-        let previous = if matches!(&operation, Operation::Submit(Submission::Message(_)))
-            && let Some(key) = &grant.standing.bridge_request_key
-            && let Some(digest) = &grant.request_digest
-        {
-            self.queue()?
-                .saved_peer_message(session, peer.handle.bridged_agent_id, key, digest)
-                .await?
-        } else {
-            None
-        };
         let text = match operation {
             Operation::Stop | Operation::Close => {
                 match self
@@ -267,57 +261,6 @@ impl AgentBridge {
                     StopOutcome::Canceled => return Ok(CallbackToolResult::expired()),
                 }
             }
-            Operation::Submit(Submission::Message(content))
-                if previous.is_some() || !peer.state.is_terminal() =>
-            {
-                let item = if let Some(item) = previous {
-                    item
-                } else {
-                    let message = BridgeMessage {
-                        content,
-                        key: grant
-                            .standing
-                            .bridge_request_key
-                            .clone()
-                            .unwrap_or_else(mint_client_key),
-                        request_digest: grant.request_digest,
-                    };
-                    match self
-                        .queue()?
-                        .steer_peer(
-                            session,
-                            peer.handle.bridged_agent_id,
-                            peer.run_id,
-                            message,
-                            grant.standing.bridge_scope.clone(),
-                            grant.cancel,
-                        )
-                        .await
-                    {
-                        Ok(item) => item,
-                        Err(error) if error.is_canceled() => {
-                            return Ok(CallbackToolResult::expired());
-                        }
-                        Err(error) if start_refused(&error) => {
-                            return Ok(CallbackToolResult::Denied {
-                                error: Some(error.to_string()),
-                            });
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                };
-                drop(hold);
-                let delivered = tokio::select! {
-                    biased;
-                    () = grant.standing.until_lost() => return Ok(CallbackToolResult::expired()),
-                    result = self.wait_for_delivery(session, item, deadline) => result?,
-                };
-                if delivered {
-                    format!("Delivered to {label}.")
-                } else {
-                    format!("Queued for {label}; it takes the message at its next step.")
-                }
-            }
             Operation::Submit(submission) => {
                 return self.run(submission, Some(peer), grant).await;
             }
@@ -327,7 +270,7 @@ impl AgentBridge {
 
     async fn run(
         &self,
-        submission: Submission,
+        request: AgentRunArguments,
         peer: Option<Peer>,
         grant: AuthorizedCall,
     ) -> BridgeResult<CallbackToolResult> {
@@ -338,22 +281,18 @@ impl AgentBridge {
             request_digest,
             cancel,
         } = grant;
-        let (name, provider, content, task, is_message) = match submission {
-            Submission::Task(request) => (
-                request.agent,
-                request.provider,
-                request.message,
-                BridgeTask {
-                    // A new target's choices are already in the approved binding.
-                    model: request.model.filter(|_| peer.is_some()),
-                    effort: request.effort.filter(|_| peer.is_some()),
-                    output_schema: request.output_schema,
-                    after_run_id: None,
-                },
-                false,
-            ),
-            Submission::Message(message) => (None, None, message, BridgeTask::default(), true),
-        };
+        let (name, provider, content, task) = (
+            request.agent,
+            request.provider,
+            request.message,
+            BridgeTask {
+                // A new target's choices are already in the approved binding.
+                model: request.model.filter(|_| peer.is_some()),
+                effort: request.effort.filter(|_| peer.is_some()),
+                output_schema: request.output_schema,
+                after_run_id: None,
+            },
+        );
         let key = standing.bridge_request_key.unwrap_or_else(mint_client_key);
         let recipient = if let Some(peer) = &peer {
             BridgeRecipient::Open(peer.handle.bridged_agent_id)
@@ -435,7 +374,7 @@ impl AgentBridge {
             .peer(session, caller, stored)
             .await?
             .ok_or("the admitted handle belongs to another conversation")?;
-        Ok(run_answer(&peer, is_new, is_message))
+        Ok(run_answer(&peer, is_new))
     }
 
     async fn resolve(
@@ -451,19 +390,14 @@ impl AgentBridge {
     }
 }
 
-fn run_answer(peer: &Peer, is_new: bool, is_message: bool) -> CallbackToolResult {
+fn run_answer(peer: &Peer, is_new: bool) -> CallbackToolResult {
     let handle = format!("h-{}", peer.handle.number.get());
     // A handle becomes visible to agent_list as soon as its insert commits.
     if peer.handle.close.is_some() {
         return closed_handle(&handle);
     }
     let wait = format!("agent_wait {{\"handle\": \"{handle}\"}} for its answer.");
-    let answer = if is_message {
-        format!(
-            "{} had finished; your message started a new turn in its conversation.",
-            peer.label()
-        )
-    } else if is_new {
+    let answer = if is_new {
         format!("Started {} · handle {handle}. Call {wait}", peer.name)
     } else {
         format!(

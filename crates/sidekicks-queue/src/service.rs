@@ -512,6 +512,7 @@ impl RunQueue {
                 body: QueueMessageBody {
                     followup: None,
                     bridge_task: None,
+                    agent_message: None,
                     content: request.content,
                     file_mentions: request.file_mentions,
                     agent_picks: request.agents,
@@ -526,7 +527,7 @@ impl RunQueue {
             };
             let written = match request.replaces_queue_item_id {
                 None => {
-                    let item = QueueSendItem::Message { message, device_id };
+                    let item = QueueSendItem::person(message, device_id);
                     let target = request
                         .first_send
                         .map(SendTarget::First)

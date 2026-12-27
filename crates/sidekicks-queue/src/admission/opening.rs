@@ -81,6 +81,7 @@ struct OpeningsTable {
 #[derive(Clone)]
 pub(super) struct DriverOpening {
     id: QueueItemId,
+    origin: OutboundTextOrigin,
     /// Only the lead resolves a queued seed, on its actual receiving filesystem.
     pub(super) item: OpeningItem,
     /// The same one-turn selection the driver receives and the engine compares.
@@ -479,6 +480,7 @@ impl QueueAdmission {
     ) -> Result<OpeningAnswer, QueueError> {
         let DriverOpening {
             id: opening_id,
+            origin: opening_origin,
             item,
             output_speed_for_turn,
             ..
@@ -589,7 +591,7 @@ impl QueueAdmission {
             origin: if initial {
                 OutboundTextOrigin::DriverCommand
             } else {
-                OutboundTextOrigin::HumanText
+                opening_origin
             },
             model: selection.map(|binding| binding.model_id.clone()),
             larger_window: selection.and_then(|binding| binding.larger_window),
@@ -631,6 +633,7 @@ impl DriverOpening {
     pub(super) fn for_brief() -> Self {
         Self {
             id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
+            origin: OutboundTextOrigin::HumanText,
             item: OpeningItem::Ready(RunOpeningItem::Message {
                 content: MessageText::new(String::new()).expect("an empty message has no NUL"),
                 attachments: Vec::new(),
@@ -664,6 +667,7 @@ impl DriverOpening {
         };
         Some(Self {
             id: opening.id,
+            origin: OutboundTextOrigin::HumanText,
             item,
             output_speed_for_turn: None,
             workspace_id: None,
@@ -676,10 +680,11 @@ impl DriverOpening {
     pub(super) fn of_message(id: QueueItemId, message: &QueueMessageBody) -> Self {
         Self {
             id,
+            origin: message.provider_origin(),
             item: OpeningItem::Ready(RunOpeningItem::Message {
                 attachments: message.attachment_ids(),
                 skills: message.skills.clone().unwrap_or_default(),
-                content: message.provider_words().clone(),
+                content: message.provider_words(),
             }),
             output_speed_for_turn: message.output_speed_for_turn.clone(),
             workspace_id: message.workspace_id,

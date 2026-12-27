@@ -1,7 +1,5 @@
 //! Messages to one helper, identified by its handle within the session.
 
-use std::sync::Arc;
-
 use sidekicks_agent::definition::run_start_resolution::{
     AgentResolutionError, AgentResolutionTarget, resolve_agent,
 };
@@ -32,10 +30,10 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_ipc::not_found::session::session_not_found;
-use sidekicks_provider::driver::callback_tool::BridgeScope;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
 use sidekicks_session::agent_tree::controls::ChildRunControlError;
+use sidekicks_session::agent_tree::discussion::{Discussion, Participant};
 use sidekicks_session::agent_tree::lookup::read_helper_by_subagent_id;
 use sidekicks_session::agent_tree::read::resolve_child;
 use sidekicks_session::agent_tree::{
@@ -53,7 +51,6 @@ use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::read::session_read_bound;
 
 use super::receipts::SendKey;
@@ -65,6 +62,7 @@ use crate::recorder::{SendRoute, session_agent_queued};
 use crate::refusals::queue_item_not_found;
 use crate::send::{QueueSendItem, QueueSendMessage, SendTarget};
 
+mod message;
 mod start;
 pub use start::{AgentRunStart, BridgeRecipient};
 use start::{BridgeAdmission, check_destination};
@@ -82,6 +80,7 @@ pub struct BridgeMessage {
 // A new turn in an existing child conversation keeps its parent, including a workflow parent.
 struct ChildFollowup {
     previous: RunId,
+    discussion: Option<Box<Discussion>>,
     release: Option<LimitRelease>,
     helper: Option<Box<HelperFollowup>>,
     replaces: Option<QueueItemId>,
@@ -227,7 +226,7 @@ impl RunQueue {
                             self.sends
                                 .send(
                                     &hold,
-                                    QueueSendItem::Message { message, device_id },
+                                    QueueSendItem::person(message, device_id),
                                     release.map(SendTarget::Limit),
                                 )
                                 .await?
@@ -260,6 +259,7 @@ impl RunQueue {
                     AgentRunStart::Device { request, device_id },
                     Some(ChildFollowup {
                         previous: run_id,
+                        discussion: None,
                         release,
                         helper,
                         replaces: replaces_queue_item_id,
@@ -343,83 +343,6 @@ fn child_message(
 }
 
 impl RunQueue {
-    /// A steer can be retried after the run finishes. Check its original
-    /// receipt under the bridge's handle hold before choosing a new turn.
-    pub async fn saved_peer_message(
-        &self,
-        session_id: SessionId,
-        agent_id: AgentId,
-        key: &ClientUuid,
-        digest: &Sha256Hex,
-    ) -> Result<Option<QueueItemId>, QueueError> {
-        let key = SendKey {
-            id: key.clone(),
-            digest: Some(digest.clone()),
-        };
-        let Some(item) = key.read_for(&self.pool, session_id, true).await? else {
-            return Ok(None);
-        };
-        if item.device_id.is_some() || item.child_handle != Some(agent_queue_handle(agent_id)) {
-            return Err(queue_item_not_found(item.id).into());
-        }
-        Ok(Some(item.id))
-    }
-
-    /// Queues a peer's instruction without recording a user message. The bridge watches this
-    /// exact item for the provider's acknowledgement.
-    pub async fn steer_peer(
-        &self,
-        session_id: SessionId,
-        agent_id: AgentId,
-        run_id: RunId,
-        message: BridgeMessage,
-        scope: Option<Arc<BridgeScope>>,
-        cancel: AppendCancellation,
-    ) -> Result<QueueItemId, QueueError> {
-        let hold = self.session_lock.hold_checked(session_id).await?;
-        let cancel = if let Some(scope) = scope {
-            let agent = self
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    let row =
-                        RunAgentReader::new(reader).read_agent_binding(&session_id, &run_id)?;
-                    if row.agent_id != agent_id {
-                        return Err(QueueError::Canceled);
-                    }
-                    Ok(compose_agent_entry(row, ObservedBinding::default()))
-                })
-                .await?;
-            scope.guard(&self.providers, &agent, cancel)?
-        } else {
-            cancel
-        };
-        let item = child_message(
-            session_id,
-            run_id,
-            agent_queue_handle(agent_id),
-            message.content,
-            SendKey {
-                id: message.key,
-                digest: message.request_digest,
-            },
-            None,
-            None,
-        );
-        let attempted = item.id;
-        let saved = self
-            .sends
-            .send_child(&hold, item, None, SendRoute::LiveRun, None, Some(cancel))
-            .await?;
-        if saved.id != attempted {
-            return Ok(saved.id);
-        }
-        let run = read_run_through::<QueueError>(&self.pool, run_id).await?;
-        if run.is_some_and(|run| !matches!(run.state, RunState::Queued | RunState::Starting)) {
-            self.delivery.accept_send(&hold, &saved, run_id).await?;
-        }
-        Ok(saved.id)
-    }
-
     /// Resolves the requested agent and its tools before atomically queueing a run and its first
     /// instruction. A repeated call answers the run kept by the first write.
     pub async fn create_agent_run(
@@ -433,7 +356,7 @@ impl RunQueue {
     async fn dispatch(
         &self,
         request: AgentRunStart,
-        followup: Option<ChildFollowup>,
+        mut followup: Option<ChildFollowup>,
     ) -> Result<(AgentRunCreateResponse, QueueItemRecord), QueueError> {
         let (
             session_id,
@@ -515,7 +438,7 @@ impl RunQueue {
             target,
             definition,
             bridge.as_ref(),
-            followup.as_ref().map(|followup| followup.previous),
+            followup.as_ref(),
         );
         // Stop polling preparation on caller loss, but always settle an admitted queue write.
         let prepared = match &bridge {
@@ -540,6 +463,18 @@ impl RunQueue {
             return Ok(saved);
         }
         QueueError::check_admission(cancel.as_ref())?;
+        let discussion = followup
+            .as_mut()
+            .and_then(|request| request.discussion.take());
+        if let Some(expected) = discussion.as_deref() {
+            self.check_discussion(expected).await?;
+            if let Ok((_, dispatch)) = &prepared
+                && (!matches!(&expected.participant, Participant::Direct(payer) if payer == &dispatch.account)
+                    || expected.agent.binding.provider_name != dispatch.agent.binding.provider_name)
+            {
+                return Err(QueueError::Canceled);
+            }
+        }
         let release = followup
             .as_ref()
             .and_then(|request| request.release.as_ref());
@@ -657,6 +592,7 @@ impl RunQueue {
         let attempted = item.id;
         if let QueueItemBody::Message(message) = &mut item.body {
             message.bridge_task = task.map(Box::new);
+            message.agent_message = discussion.map(|target| Box::new(target.route));
         }
         if let Some(destination) = destination {
             check_destination(&self.pool, session_id, parent, &dispatch, destination).await?;
@@ -748,8 +684,15 @@ impl RunQueue {
         target: Option<AgentId>,
         definition: Option<(AgentDefinitionId, Option<AgentBindingOverrides>)>,
         bridge: Option<&BridgeAdmission>,
-        previous: Option<RunId>,
+        followup: Option<&ChildFollowup>,
     ) -> Result<(RunId, Dispatch), QueueError> {
+        let previous = followup.map(|request| request.previous);
+        let payer = followup
+            .and_then(|request| request.discussion.as_ref())
+            .and_then(|target| match &target.participant {
+                Participant::Direct(account) => Some(account.clone()),
+                _ => None,
+            });
         let (parent, ancestry, agent) = self
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -835,7 +778,7 @@ impl RunQueue {
             .await?;
         let dispatch = self
             .admission
-            .prepare_dispatch(session_id, agent, None, task, cancel, narrow)
+            .prepare_dispatch(session_id, agent, payer, task, cancel, narrow)
             .await?;
         Ok((parent, dispatch))
     }

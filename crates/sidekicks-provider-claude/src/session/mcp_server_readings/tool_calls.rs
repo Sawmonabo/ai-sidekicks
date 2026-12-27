@@ -12,7 +12,9 @@ use sidekicks_provider::driver::callback_tool::{BridgeScope, CallbackToolStandin
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpServerReading, McpToolAnnotations, McpToolOverrides,
 };
-use sidekicks_provider::driver::native_helpers::{AGENT_MESSAGE, AGENT_RUN, BRIDGE_TOOLS};
+use sidekicks_provider::driver::native_helpers::{
+    AGENT_LIST, AGENT_MESSAGE, AGENT_RUN, BRIDGE_TOOLS,
+};
 use sidekicks_provider::port::permission_ask::{
     DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision,
 };
@@ -395,7 +397,9 @@ impl LiveClaudeSession {
             if !limits.allows_callback(name) {
                 return None;
             }
-            if limits.restricted() && matches!(name.as_str(), AGENT_RUN | AGENT_MESSAGE) {
+            if limits.restricted()
+                && matches!(name.as_str(), AGENT_RUN | AGENT_MESSAGE | AGENT_LIST)
+            {
                 let (declarations, lifetimes, servers) = {
                     let readings = lock(&self.mcp_server_readings);
                     let servers = readings

@@ -7,6 +7,7 @@ use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::MessageContent;
@@ -102,15 +103,43 @@ fn require_target(schema: &mut Schema) {
     );
 }
 
-/// More words for a running or resting agent.
+/// A message to one conversation. Only a handle grants the caller any control.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
+#[garde(custom(|arguments: &Self, (): &()| {
+    if arguments.handle.is_some() == arguments.recipient.is_some() {
+        return Err(garde::Error::new("supply exactly one of handle or recipient"));
+    }
+    Ok(())
+}))]
+#[schemars(transform = require_recipient)]
 pub struct AgentMessageArguments {
     /// The handle `agent_run` returned.
-    pub handle: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub handle: Option<String>,
+    /// A message-only reference from `agent_list` or a received message.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    #[schemars(with = "ChildHandle")]
+    pub recipient: Option<ChildHandle>,
     /// Plain text, self-contained.
     pub message: MessageContent,
+}
+
+fn require_recipient(schema: &mut Schema) {
+    schema.insert(
+        "oneOf".to_owned(),
+        json!([{"required":["handle"]},{"required":["recipient"]}]),
+    );
 }
 
 /// Reads one agent's output, waiting at most the server's limit.
@@ -190,12 +219,12 @@ pub const TOOLS: [AgentTool; 6] = [
     AgentTool::of::<AgentMessageArguments>(
         ToolDescription {
             name: AGENT_MESSAGE,
-            summary: "Send a message to a subagent you started with agent_run. While it works, the \
-                      message steers it at its next step. After it has \
-                      finished, the message starts a new turn in the same conversation, with its \
-                      memory intact.",
+            summary: "Send one message to an existing participant. Use your own subagent's handle \
+                      or a recipient from agent_list. Use native messaging within your own provider \
+                      conversation. An idle independent agent can take another turn.",
             body: "{\"handle\": \"h-3\", \"message\": \"Also check the token refresh path.\"}\n\n\
-                   Then call agent_wait for what it does with it.",
+                   Only a handle allows agent_wait. To reply to a peer, supply its recipient \
+                   instead of a handle. A reply is optional.",
         },
         CallbackToolGate::Level,
     ),
@@ -234,8 +263,8 @@ pub const TOOLS: [AgentTool; 6] = [
     AgentTool::of::<EmptyPayload>(
         ToolDescription {
             name: AGENT_LIST,
-            summary: "List your open subagents started with agent_run.",
-            body: "Get each handle, name and status, including finished or interrupted work.",
+            summary: "List your open subagents and participants you can message.",
+            body: "Use a handle for your own subagent. A recipient works only with agent_message.",
         },
         CallbackToolGate::Read,
     ),

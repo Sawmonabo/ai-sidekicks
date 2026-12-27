@@ -105,6 +105,8 @@ pub struct CallbackToolStanding {
     pub bridge_request_key: Option<ClientUuid>,
     /// Only a caller with restricted tools narrows a peer's available effects.
     pub bridge_scope: Option<Arc<BridgeScope>>,
+    /// Whether the calling agent can address participants on this registered route.
+    pub can_message_agents: bool,
     current: Arc<dyn Fn() -> bool + Send + Sync>,
     withdrawal: CancellationToken,
     request_lost: CancellationToken,
@@ -129,6 +131,7 @@ impl CallbackToolStanding {
             bridge_target: None,
             bridge_request_key: None,
             bridge_scope: None,
+            can_message_agents: false,
             current: Arc::new(current),
             withdrawal: CancellationToken::new(),
             request_lost: CancellationToken::new(),

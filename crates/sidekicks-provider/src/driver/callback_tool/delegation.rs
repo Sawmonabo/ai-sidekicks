@@ -59,6 +59,16 @@ impl BridgeScope {
         self.callbacks.retain(|name| admitted.contains(name));
     }
 
+    /// The effective callback selection after registration and caller limits.
+    pub fn allows_callback(&self, name: &str) -> bool {
+        self.callbacks.contains(name)
+    }
+
+    /// Only advertise destinations the caller could steer without expanding its access.
+    pub fn allows_peer(&self, providers: &ProviderRegistry, agent: &AgentSubscribeEntry) -> bool {
+        self.select(providers, agent, None).is_ok()
+    }
+
     /// Only a fresh conversation can change its tools. Its persisted opening
     /// and the provider must receive the same intersection, even when empty.
     pub fn narrow(

@@ -170,7 +170,7 @@ impl QueueRunLifecycle {
             }
             delivery.end_run(session_id, run_id);
             self.deps.admission.settle_opening(run_id).await?;
-            let waiting: Vec<_> = self
+            let mut waiting: Vec<_> = self
                 .read_waiting(run_id)
                 .await?
                 .into_iter()
@@ -242,7 +242,7 @@ impl QueueRunLifecycle {
                             .await?
                             .as_deref()
                             == Some("spendLimit")))
-                && self.forward_waiting(hold, run_id, &waiting).await?
+                && self.forward_waiting(hold, run_id, &mut waiting).await?
             {
                 return Ok(());
             }
@@ -355,8 +355,33 @@ impl QueueRunLifecycle {
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
-        waiting: &[QueueItemRecord],
+        waiting: &mut Vec<QueueItemRecord>,
     ) -> Result<bool, QueueError> {
+        // Only the person's input may ask the parent to wake a helper.
+        // A peer's message must never move to another conversation.
+        for item in waiting.iter().filter(|item| {
+            item.body
+                .as_message()
+                .is_some_and(|body| body.agent_message.is_some())
+        }) {
+            self.deps.delivery.forget(&[item.id]);
+            self.deps
+                .recorder
+                .record_outcome(
+                    item,
+                    failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None),
+                    &WireInstant::now(),
+                )
+                .await?;
+        }
+        waiting.retain(|item| {
+            item.body
+                .as_message()
+                .is_none_or(|body| body.agent_message.is_none())
+        });
+        if waiting.is_empty() {
+            return Ok(true);
+        }
         let session_id = *hold.key();
         let Some(handle) = waiting[0].child_handle.clone() else {
             return Ok(false);
