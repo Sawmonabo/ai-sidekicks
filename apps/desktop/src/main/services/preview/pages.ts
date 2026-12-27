@@ -38,6 +38,8 @@ export class PreviewPages implements BrowserPlacementBridge {
   #partition: Session | undefined;
   #client: MainDaemonClient | undefined;
   #epoch = 0;
+  #rememberSiteData: boolean | undefined;
+  #settingsRevision = 0;
   #folder: string | undefined;
   public constructor(options: PageOptions) {
     this.#options = options;
@@ -117,18 +119,28 @@ export class PreviewPages implements BrowserPlacementBridge {
     if (this.#client === client) page.reportVisibility();
   }
 
-  /** Return any destructive work to the successful quit, since saving can be canceled. */
-  public async carry(): Promise<(() => Promise<void>) | undefined> {
-    const partition = this.#partition;
-    if (!partition) return;
-    if (!partition.isPersistent()) return forgetSavedSites;
+  /** The launch partition stays in use until quit, even if the preference changes. */
+  public setRememberSiteData(enabled: boolean): void {
+    this.#settingsRevision++;
+    this.#rememberSiteData = enabled;
+  }
+
+  /** Saving is reversible. An idle update may still be canceled or the installer may refuse. */
+  public async carry(): Promise<void> {
     const client = this.#client;
-    if (!client) return;
+    if (!client || !this.#partition?.isPersistent()) return;
+    const epoch = this.#epoch;
+    const revision = this.#settingsRevision;
     const { settings } = await client.call("machine.settings.read", {});
-    if (client !== this.#client) throw new Error("Preview disconnected while saving.");
-    if (!settings.rememberSiteData) return forgetSavedSites;
-    await client.call("preview.page.siteData.carry", {});
-    return undefined;
+    if (epoch !== this.#epoch) throw new Error("Preview disconnected while saving.");
+    if (revision === this.#settingsRevision) this.setRememberSiteData(settings.rememberSiteData);
+    if (this.#rememberSiteData) await client.call("preview.page.siteData.carry", {});
+  }
+
+  /** Only after the windows agree to quit or the installer accepts the handoff. */
+  public async close(): Promise<void> {
+    if (this.#partition && (this.#rememberSiteData === false || !this.#partition.isPersistent()))
+      await forgetSavedSites();
   }
 
   public async answer(request: PageHostRequest): Promise<PageHostReply> {

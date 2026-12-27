@@ -482,7 +482,8 @@ function startApplication(
       let automatic = startup.updatesAutomatic;
       if (!isBannerOnly) updates.setAutomatic(automatic);
       const notifications = new NotificationFeed({
-        setUpdateChecks: (enabled) => {
+        setPreferences: (enabled, rememberSiteData) => {
+          previewPages.setRememberSiteData(rememberSiteData);
           automatic = enabled;
           if (!isBannerOnly) updates.setAutomatic(enabled);
         },
@@ -586,26 +587,11 @@ function startApplication(
       // leaves the service, runs and shells running.
       if (fixtureLaunch === undefined) {
         const stopRetention = followLogRetention(daemonLink, log);
-        let handedToInstaller = false;
-        let clearPreview: (() => Promise<void>) | undefined;
-        const saveWindows = async (signal: AbortSignal, forUpdate = true): Promise<() => void> => {
-          let clear: Awaited<ReturnType<typeof previewPages.carry>>;
-          const release = await openWindows.prepareClose(
-            signal,
-            forUpdate,
-            helperProcess.flushWaitMs || 5_000,
-            async () => {
-              clear = await previewPages.carry();
-            },
+        let installerCleanup: Promise<void> | undefined;
+        const saveWindows = (signal: AbortSignal, forUpdate = true): Promise<() => void> =>
+          openWindows.prepareClose(signal, forUpdate, helperProcess.flushWaitMs || 5_000, () =>
+            previewPages.carry(),
           );
-          // Only this completed save can schedule an erase. A timed-out carry may
-          // still be finishing after the windows have resumed editing.
-          clearPreview = clear;
-          return () => {
-            clearPreview = undefined;
-            release();
-          };
-        };
         const stopFollowing = (): void => {
           helperProcess.linkedAttention = undefined;
           notifications.dispose();
@@ -615,11 +601,16 @@ function startApplication(
           supervisor,
           link: daemonLink,
           saveWindows,
-          closePreview: async () => {
-            await clearPreview?.();
-          },
           beforeQuit: () => {
-            handedToInstaller = true;
+            // The updater calls quit immediately after acceptance. Start here and let
+            // before-quit wait for this same work without preparing the windows twice.
+            installerCleanup = previewPages.close().catch((failure: unknown) => {
+              log.write({
+                level: "error",
+                source: "main/preview",
+                message: describeFailure(failure),
+              });
+            });
             stopFollowing();
             openWindows.prepareForQuit();
             void supervisor.dispose();
@@ -629,22 +620,23 @@ function startApplication(
         quitPending = installQuitFlush(
           app,
           async () => {
+            if (installerCleanup) return installerCleanup;
             stopFollowing();
             await supervisor.flushAtQuit();
           },
           {
             prepare: async () => {
+              if (installerCleanup) return;
               updates.cancelRestart();
               const release = await saveWindows(new AbortController().signal, false);
               try {
-                await clearPreview?.();
+                await previewPages.close();
               } catch (error) {
                 release();
                 throw error;
               }
             },
-            handedToInstaller: () => handedToInstaller,
-            flushWaitMs: () => helperProcess.flushWaitMs,
+            flushWaitMs: () => helperProcess.flushWaitMs || 5_000,
             log,
             reportUnwrittenLog: (message) => {
               console.error(message);

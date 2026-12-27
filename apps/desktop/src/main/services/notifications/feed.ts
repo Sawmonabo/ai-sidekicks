@@ -23,8 +23,8 @@ interface Linked extends LinkedPostings {
 interface NotificationOptions extends PosterOptions {
   readonly link: DaemonLink;
   readonly setCount: (count: number) => void;
-  /** Main shares the same machine preferences across the two background services. */
-  readonly setUpdateChecks: (enabled: boolean) => void;
+  /** Keep the last confirmed machine preferences available when the helper disconnects. */
+  readonly setPreferences: (updatesAutomatic: boolean, rememberSiteData: boolean) => void;
   readonly onSettled: () => void;
 }
 
@@ -148,7 +148,7 @@ export class NotificationFeed {
       {},
       ({ settings }) => {
         if (this.#close !== close) return;
-        this.#options.setUpdateChecks(settings.updatesAutomatic);
+        this.#options.setPreferences(settings.updatesAutomatic, settings.rememberSiteData);
         this.#settings = settings.notifications;
         this.#updateCount();
       },
