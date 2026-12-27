@@ -13,32 +13,27 @@ import { AGENT_LIST_STREAM } from "#shared/daemon/streams.js";
 import type { SessionAgentListFeed } from "#renderer/store/agents/list.js";
 import { BridgeFeeds } from "./bridge-feeds.js";
 import type { PlatformBridge } from "../platform/bridge.js";
-import { openReopeningSubscription } from "../transport/reopening-subscription.js";
+import { openLatestFrame } from "./latest-frame.js";
+import { RealClock } from "#renderer/lib/clock.js";
 
 /** All views of a session on this bridge share its list stream. */
 export const agentListFeedFor: typeof agentListFeedOver = new BridgeFeeds(agentListFeedOver)
   .feedFor;
 
 function agentListFeedOver(bridge: PlatformBridge): SessionAgentListFeed {
+  const clock = new RealClock();
   return (sessionId, onFrame) =>
-    openReopeningSubscription({
-      signal: bridge.transportReconnect,
-      subject: AGENT_LIST_STREAM,
-      firstOpenFailure: "refuseAndRetry",
-      open: (deliver, onEnded) =>
-        bridge.daemon.subscribe(AGENT_LIST_STREAM, { sessionId }, deliver, onEnded),
-      onFrame: (payload: unknown) => {
-        const delivery = payload as AgentSubscribeResponse | AgentSubscribeEntry;
-        onFrame(
-          "subscriptionId" in delivery
-            ? { kind: "list", agents: delivery.agents }
-            : { kind: "agent", agent: delivery },
-        );
-      },
-      onReopenRefusal: (refusal) => {
-        if (refusal !== undefined) {
-          onFrame({ kind: "lost", refusal });
-        }
-      },
+    openLatestFrame(bridge, clock, AGENT_LIST_STREAM, { sessionId }, (reply) => {
+      if (reply.status === "refused") {
+        onFrame({ kind: "lost", refusal: reply.refusal, retryStanding: reply.retryStanding });
+        return;
+      }
+      // Only this stream's opening reply is a complete list. Later frames are deltas.
+      const delivery = reply.value as AgentSubscribeResponse | AgentSubscribeEntry;
+      onFrame(
+        "subscriptionId" in delivery
+          ? { kind: "list", agents: delivery.agents }
+          : { kind: "agent", agent: delivery },
+      );
     });
 }

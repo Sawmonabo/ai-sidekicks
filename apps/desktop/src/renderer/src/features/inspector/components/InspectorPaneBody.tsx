@@ -158,9 +158,14 @@ function SessionDetails({
       />
       {agents.status === "failed" ? (
         <InlineRefusal
+          isQuiet
           code={agents.refusal.code}
           detail={refusedActWords("load sidekicks", agents.refusal)}
-          onTryAgain={() => sessionAgentLists.reopen(feed, sessionId)}
+          onTryAgain={
+            agents.retryStanding === "spent"
+              ? () => sessionAgentLists.reopen(feed, sessionId)
+              : undefined
+          }
         />
       ) : null}
       {registry.failure && <InlineRefusal {...registry.failure} />}

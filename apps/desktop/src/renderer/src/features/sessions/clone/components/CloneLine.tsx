@@ -6,6 +6,7 @@ import type {
   ProjectCloneStatus,
 } from "@ai-sidekicks/contracts/repo/clone";
 
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { formatPercent, formatWireString } from "#renderer/lib/wire/figures.js";
@@ -144,14 +145,7 @@ function CloneStatus({
                 isCanceled ? "Getting large files canceled" : `Couldn't get large files · ${cause}`
               }
             />
-            <button
-              type="button"
-              className="meridian-clickable-word"
-              onClick={clone.pull}
-              disabled={clone.isBusy}
-            >
-              Try again
-            </button>
+            <TryAgainButton onPress={clone.pull} disabled={clone.isBusy} />
           </>
         );
       }

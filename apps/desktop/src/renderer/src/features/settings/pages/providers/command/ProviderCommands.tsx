@@ -9,6 +9,7 @@ import type {
 } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderRow } from "@ai-sidekicks/contracts/provider/declaration";
 import type { Place } from "@ai-sidekicks/contracts/place";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
@@ -290,16 +291,12 @@ function DeclaredSetting(props: SettingsActions & { readonly row: ProviderRow })
                 politeness="assertive"
                 words={`${progress.isDoing ? row.words.doFailed : row.words.undoFailed}: ${progress.reason}`}
               />{" "}
-              <button
-                type="button"
-                className="meridian-clickable-word"
+              <TryAgainButton
                 disabled={
                   saving || placeReading(section, place)?.installation?.state !== "installed"
                 }
-                onClick={() => save({ ...request, enabled: progress.isDoing })}
-              >
-                Try again
-              </button>
+                onPress={() => save({ ...request, enabled: progress.isDoing })}
+              />
             </div>
           )}
         </div>

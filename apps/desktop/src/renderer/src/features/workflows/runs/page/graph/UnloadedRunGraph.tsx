@@ -11,14 +11,14 @@ export type UnloadedRunGraphProps =
   | { readonly state: "loading" }
   | {
       readonly state: "failed";
-      readonly onRetry: () => void;
+      readonly onRetry: (() => void) | undefined;
       /** The attempt that failed, so a retry that fails again says so again. */
       readonly attempt: unknown;
     };
 
 /**
  * `Loading run graph…` after the session's short delay, and `Couldn't load run graph` with
- * `Retry` once it failed, never the failure's own text. Both use only styles that load with the
+ * `Retry` once automatic attempts have ended. Both use only styles that load with the
  * page, since one from the graph chunk would be missing exactly when the chunk failed.
  */
 export function UnloadedRunGraph(props: UnloadedRunGraphProps): React.JSX.Element {
@@ -30,7 +30,7 @@ export function UnloadedRunGraph(props: UnloadedRunGraphProps): React.JSX.Elemen
       kind="error"
       placement="block"
       title="Couldn't load run graph"
-      action={<TryAgainButton word="Retry" onPress={props.onRetry} />}
+      action={props.onRetry && <TryAgainButton word="Retry" onPress={props.onRetry} />}
       attempt={props.attempt}
     />
   );

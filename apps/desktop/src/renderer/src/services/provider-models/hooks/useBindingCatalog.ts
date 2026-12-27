@@ -1,5 +1,10 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import type { DriverCatalogReading } from "#renderer/lib/provider-binding/driver-catalog.js";
+import {
+  modelAccountRequirement,
+  type DriverCatalogReading,
+} from "#renderer/lib/provider-binding/driver-catalog.js";
+import type { WindowTriggeredReadHold } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import type { ProviderReadFailure } from "@ai-sidekicks/contracts/provider/driver/methods";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
 import type { ProviderAccountReadHold } from "../../provider-accounts/hooks/useProviderAccountRead.js";
@@ -16,7 +21,8 @@ export interface BindingCatalog {
   readonly accounts: readonly ListedProviderAccount[] | undefined;
   readonly accountError: ProviderAccountReadHold["failure"];
   readonly modelError: string | undefined;
-  readonly retryModels: () => void;
+  /** A manual retry for a failed read or one provider after the automatic attempts. */
+  readonly modelRetryFor: (failure?: ProviderReadFailure) => (() => void) | undefined;
 }
 
 /** Read through the same model and account sources as a new conversation. */
@@ -28,12 +34,28 @@ export function useBindingCatalog(enabled = true): BindingCatalog {
   return {
     sections,
     accounts: registry && listedAccounts(registry.accounts, sections),
-    catalog: listing.state.kind === "loaded" ? listing.state.value : undefined,
-    modelError:
-      listing.state.kind === "failed"
-        ? refusedActWords("load models", listing.state.refusal)
-        : undefined,
     accountError: accounts.failure,
-    retryModels: () => listing.read?.refresh("user-request"),
+    ...bindingModels(listing),
+  };
+}
+
+/** Model failures use the same retry schedule for a default payer and a pinned account. */
+export function bindingModels({
+  state,
+  read,
+}: WindowTriggeredReadHold<DriverCatalogReading>): Pick<
+  BindingCatalog,
+  "catalog" | "modelError" | "modelRetryFor"
+> {
+  const retry =
+    state.kind !== "not-loaded" && state.retryStanding === "spent" && read !== undefined
+      ? () => read.refresh("user-request")
+      : undefined;
+  return {
+    catalog: state.kind === "loaded" ? state.value : undefined,
+    modelError: state.kind === "failed" ? refusedActWords("load models", state.refusal) : undefined,
+    // A login failure follows account changes, even if another provider exhausted its retries.
+    modelRetryFor: (failure) =>
+      failure !== undefined && modelAccountRequirement(failure) !== undefined ? undefined : retry,
   };
 }

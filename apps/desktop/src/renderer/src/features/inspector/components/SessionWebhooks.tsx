@@ -144,6 +144,7 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
         <InlineRefusal
           code={refusal.code}
           detail={refusedActWords("load webhook status", refusal)}
+          isQuiet
           onTryAgain={retry}
         />
       ) : listener && listener.state !== "listening" ? (
@@ -153,7 +154,9 @@ function Subscriptions({ session, sessionId }: WebhookProps): React.JSX.Element 
         <InlineRefusal
           code={state.refusal.code}
           detail={refusedActWords("load webhooks", state.refusal)}
-          onTryAgain={refresh}
+          isQuiet
+          attempt={state.refusal}
+          onTryAgain={state.retryStanding === "spent" ? refresh : undefined}
         />
       ) : list ? (
         <ul className="meridian-inspector__list">

@@ -97,7 +97,11 @@ export function SecretField(props: {
       </select>
       {props.help !== undefined && <small>{props.help}</small>}
       {state.kind === "failed" && (
-        <WorkflowRefusal action="load secrets" refusal={state.refusal} onTryAgain={retry} />
+        <WorkflowRefusal
+          action="load secrets"
+          refusal={state.refusal}
+          onTryAgain={state.retryStanding === "spent" ? retry : undefined}
+        />
       )}
       {projects.status === "failed" && (
         <InlineRefusal

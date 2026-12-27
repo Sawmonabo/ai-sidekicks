@@ -7,6 +7,7 @@ import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/defi
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import {
@@ -97,10 +98,10 @@ export function WorkflowBuilder(
   for (const query of [catalog, initial]) {
     if (query.state.kind === "failed")
       return (
-        <div role="alert">
-          {refusedActWords("open workflow", query.state.refusal)}{" "}
-          <TryAgainButton onPress={query.retry} />
-        </div>
+        <CatalogFailure
+          words={refusedActWords("open workflow", query.state.refusal)}
+          retry={query.retry}
+        />
       );
   }
   if (copy !== undefined && pinned.read.kind === "failed")

@@ -11,7 +11,7 @@ import {
   nearestAvailableLevel,
 } from "#renderer/components/LeadControls/levels.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
@@ -24,7 +24,10 @@ import {
 } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
-import type { BindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
+import {
+  bindingModels,
+  type BindingCatalog,
+} from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
 import { createLeadRead } from "#renderer/services/provider-models/lead.js";
 import { definitionLoadError } from "#renderer/store/agents/definitions.js";
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
@@ -71,7 +74,7 @@ export function AgentField(props: {
   const { bridge, clock } = props.inspection.location.sources;
   const pinned = account.value !== "";
   const selectedPayer = pinned && loadError === undefined ? payer : undefined;
-  const { state, read } = useWindowTriggeredRead(
+  const pinnedModels = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
     JSON.stringify([
@@ -90,13 +93,7 @@ export function AgentField(props: {
             },
           }),
   );
-  const catalog = pinned ? (state.kind === "loaded" ? state.value : undefined) : reading.catalog;
-  const modelError = pinned
-    ? state.kind === "failed"
-      ? refusedActWords("load models", state.refusal)
-      : undefined
-    : reading.modelError;
-  const retryModels = pinned ? () => read?.refresh("user-request") : reading.retryModels;
+  const { catalog, modelError, modelRetryFor } = pinned ? bindingModels(pinnedModels) : reading;
   const report = catalog?.models.providers.find((row) => row.providerName === provider);
   const models = catalog === undefined ? [] : modelsFor(catalog, provider);
   const ids =
@@ -229,10 +226,10 @@ export function AgentField(props: {
         }}
       />
       {registry.state.status === "failed" && (
-        <p role="alert">
-          {refusedActWords("load sidekicks", registry.state.refusal)}
-          <TryAgainButton onPress={registry.readAgain} />
-        </p>
+        <CatalogFailure
+          words={refusedActWords("load sidekicks", registry.state.refusal)}
+          retry={registry.state.retryStanding === "spent" ? registry.readAgain : undefined}
+        />
       )}
       {issue !== undefined && registry.state.status === "served" && <small>{issue}</small>}
       {ready && (
@@ -257,9 +254,7 @@ export function AgentField(props: {
       {ready && provider !== undefined && loadError === undefined && (
         <>
           {report?.failure !== undefined ? (
-            <p role="alert">
-              Couldn’t load models. <TryAgainButton onPress={retryModels} />
-            </p>
+            <CatalogFailure words="Couldn’t load models" retry={modelRetryFor(report.failure)} />
           ) : (
             <div className="meridian-workflow-line">
               <AxisCombobox
@@ -374,12 +369,7 @@ export function AgentField(props: {
         </>
       )}
       {reading.accountError && <InlineRefusal {...reading.accountError} />}
-      {modelError !== undefined && (
-        <p role="alert">
-          {modelError}
-          <TryAgainButton onPress={retryModels} />
-        </p>
-      )}
+      {modelError !== undefined && <CatalogFailure words={modelError} retry={modelRetryFor()} />}
     </fieldset>
   );
 }

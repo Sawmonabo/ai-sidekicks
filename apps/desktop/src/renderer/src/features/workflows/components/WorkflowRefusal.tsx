@@ -9,7 +9,7 @@ export function WorkflowRefusal(props: {
   readonly action: string;
   readonly refusal: ExtendedRefusal;
   readonly nodes?: readonly { readonly id: string; readonly name: string }[];
-  readonly onTryAgain?: () => void;
+  readonly onTryAgain?: (() => void) | undefined;
 }): React.JSX.Element {
   const { refusal } = props;
   const fallback = [CALL_REJECTED_FALLBACK, REOPEN_FAILED_FALLBACK].find(

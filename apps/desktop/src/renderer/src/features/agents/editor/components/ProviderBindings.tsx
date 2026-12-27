@@ -37,7 +37,7 @@ export function ProviderBindings(props: {
       <h2>Provider bindings</h2>
       {reading.accountError && <InlineRefusal {...reading.accountError} />}
       {reading.modelError !== undefined ? (
-        <CatalogFailure words={reading.modelError} retry={reading.retryModels} />
+        <CatalogFailure words={reading.modelError} retry={reading.modelRetryFor()} />
       ) : (
         catalog === undefined && <LoadingNotice clock={clock} title="Loading…" />
       )}
@@ -231,7 +231,7 @@ export function BindingAxes({
       {report?.failure !== undefined ? (
         <CatalogFailure
           words={`Couldn't load models for ${providerNameOf(reading.sections, providerName)}`}
-          retry={reading.retryModels}
+          retry={reading.modelRetryFor(report.failure)}
         />
       ) : models.length === 0 ? (
         <span>

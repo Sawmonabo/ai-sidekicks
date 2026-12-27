@@ -28,6 +28,7 @@ export function useWorkflowSecrets(
     enabled ? "workflow.secret.list" : undefined,
     async (signal) =>
       unwrapDaemonReply(await callDaemon(bridge, "workflow.secret.list", {}, { signal })),
+    { shouldRetryFailedReads: true },
   );
   const owners = useMemo(
     () => projectLabels(projects.status === "served" ? projects.projects : []),

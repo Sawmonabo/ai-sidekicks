@@ -13,6 +13,7 @@ import {
   useBindComposerControls,
   useControlChoices,
 } from "#renderer/hooks/useComposerControls.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { VOICE_ACTIONS } from "#renderer/lib/voice.js";
 import { sessionVoiceRoute } from "#renderer/routing/readers.js";
 import { voices } from "#renderer/services/voice/controller.js";
@@ -518,10 +519,20 @@ function CommandPicker(
         <>
           <EnumerationState enumeration={reading} />
           {skills.state.status === "failed" ? (
-            <InlineRefusal {...skills.state.refusal} onTryAgain={skills.readAgain} />
+            <InlineRefusal
+              code={skills.state.refusal.code}
+              isQuiet
+              detail={refusedActWords("load skills", skills.state.refusal)}
+              onTryAgain={skills.state.retryStanding === "spent" ? skills.readAgain : undefined}
+            />
           ) : null}
           {agents.state.status === "failed" ? (
-            <InlineRefusal {...agents.state.refusal} onTryAgain={agents.readAgain} />
+            <InlineRefusal
+              code={agents.state.refusal.code}
+              isQuiet
+              detail={refusedActWords("load sidekicks", agents.state.refusal)}
+              onTryAgain={agents.state.retryStanding === "spent" ? agents.readAgain : undefined}
+            />
           ) : null}
         </>
       ) : null}

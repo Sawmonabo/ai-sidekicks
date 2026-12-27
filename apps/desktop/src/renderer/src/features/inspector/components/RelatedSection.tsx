@@ -71,6 +71,7 @@ export function RelatedSection({
         <InlineRefusal
           code={refusal.code}
           detail={refusedActWords("load related sessions", refusal)}
+          isQuiet
           onTryAgain={retry}
         />
       ) : related === undefined ? (
@@ -152,7 +153,12 @@ export function RelatedSection({
             <InlineRefusal
               code={directory.refusal.code}
               detail={refusedActWords("load sessions", directory.refusal)}
-              onTryAgain={() => sessionDirectoryFeeds.reread(feed)}
+              isQuiet
+              onTryAgain={
+                directory.retryStanding === "spent"
+                  ? () => sessionDirectoryFeeds.reread(feed)
+                  : undefined
+              }
             />
           ) : matches.length === 0 ? (
             <span>No matching sessions</span>

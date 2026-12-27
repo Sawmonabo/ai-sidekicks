@@ -10,6 +10,7 @@ import type { AgentSubscribeEntry } from "@ai-sidekicks/contracts/agent/methods"
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import type { Unsubscribe } from "#shared/preload-api.js";
+import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 
 import { SharedFeed, type FeedFold } from "../shared-feed.js";
@@ -21,7 +22,7 @@ import { SharedFeed, type FeedFold } from "../shared-feed.js";
 export type SessionAgentListState =
   | { readonly status: "reading" }
   | { readonly status: "served"; readonly agents: readonly AgentSubscribeEntry[] }
-  | { readonly status: "failed"; readonly refusal: Refusal };
+  | { readonly status: "failed"; readonly refusal: Refusal; readonly retryStanding: RetryStanding };
 
 /**
  * One delivery on a session's agent feed: the whole list, one agent as it now stands, or word that
@@ -30,7 +31,7 @@ export type SessionAgentListState =
 export type SessionAgentListFrame =
   | { readonly kind: "list"; readonly agents: readonly AgentSubscribeEntry[] }
   | { readonly kind: "agent"; readonly agent: AgentSubscribeEntry }
-  | { readonly kind: "lost"; readonly refusal: Refusal };
+  | { readonly kind: "lost"; readonly refusal: Refusal; readonly retryStanding: RetryStanding };
 
 /**
  * Open one session's agent feed, handing each frame on, until the handle releases it. The
@@ -124,7 +125,7 @@ function stateAfter(
     case "list":
       return { status: "served", agents: frame.agents };
     case "lost":
-      return { status: "failed", refusal: frame.refusal };
+      return { status: "failed", refusal: frame.refusal, retryStanding: frame.retryStanding };
     case "agent":
       return state.status === "served"
         ? { status: "served", agents: withAgent(state.agents, frame.agent) }

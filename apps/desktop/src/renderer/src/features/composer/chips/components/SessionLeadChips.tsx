@@ -293,7 +293,11 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
           code={agents.refusal.code}
           detail="Couldn't load sidekicks"
           isQuiet
-          onTryAgain={() => sessionAgentLists.reopen(feed, sessionId)}
+          onTryAgain={
+            agents.retryStanding === "spent"
+              ? () => sessionAgentLists.reopen(feed, sessionId)
+              : undefined
+          }
         />
       ) : controls.failure !== undefined ? (
         <InlineRefusal {...controls.failure} />

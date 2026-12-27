@@ -2,7 +2,7 @@ import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
 import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
@@ -32,6 +32,7 @@ export function KeptValues({
       unwrapDaemonReply(
         await callDaemon(bridge, "workflow.keptValue.list", { definitionId }, { signal }),
       ),
+    { shouldRetryFailedReads: true },
   );
   const clear = useWorkflowCall(
     () => callDaemon(bridge, "workflow.keptValue.clear", { definitionId }),
@@ -45,10 +46,10 @@ export function KeptValues({
     return <LoadingNotice title="Loading kept values…" clock={clock} />;
   if (state.kind === "failed")
     return (
-      <div role="alert">
-        {refusedActWords("load kept values", state.refusal)}
-        <TryAgainButton onPress={list.retry} />
-      </div>
+      <CatalogFailure
+        words={refusedActWords("load kept values", state.refusal)}
+        retry={state.retryStanding === "spent" ? list.retry : undefined}
+      />
     );
   const { values } = state.value;
   return (

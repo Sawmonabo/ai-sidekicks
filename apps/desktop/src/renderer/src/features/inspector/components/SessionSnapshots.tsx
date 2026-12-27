@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import type { SessionSnapshotListResponse } from "@ai-sidekicks/contracts/session/restore";
-import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
@@ -84,20 +84,15 @@ function SnapshotList({ session }: { readonly session: SessionStore }): React.JS
   if (state.kind === "failed") {
     const { code, reason, detail } = state.refusal;
     return (
-      <>
-        <AnnouncedLine
-          element="div"
-          politeness="assertive"
-          words={refusalCause(code, reason, detail)}
-        />
-        <button
-          type="button"
-          className="meridian-clickable-word"
-          onClick={() => read.refresh("user-request")}
-        >
-          Try again
-        </button>
-      </>
+      <InlineRefusal
+        code={code}
+        isQuiet
+        attempt={state.refusal}
+        detail={refusalCause(code, reason, detail)}
+        onTryAgain={
+          state.retryStanding === "spent" ? () => read.refresh("user-request") : undefined
+        }
+      />
     );
   }
   if (state.kind === "not-loaded") {
