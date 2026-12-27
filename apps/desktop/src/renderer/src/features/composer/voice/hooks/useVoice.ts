@@ -58,20 +58,21 @@ export function useVoice(
       : undefined;
   const { provider: providerId, accountId, credentialGeneration } = identity ?? {};
   const pinned = typeof lead?.providerAccountId === "string";
+  const needsBinding = offered !== undefined || reason === "notEntitled";
   const binding = useMemo<VoiceBinding | undefined>(
     () =>
-      offered !== undefined &&
+      needsBinding &&
       providerId !== undefined &&
       accountId !== undefined &&
       credentialGeneration !== undefined
         ? { provider: providerId, accountId, credentialGeneration, pinned }
         : undefined,
-    [offered, providerId, accountId, credentialGeneration, pinned],
+    [needsBinding, providerId, accountId, credentialGeneration, pinned],
   );
   return {
     state,
     value,
-    ready: snapshot.reading !== undefined && binding !== undefined,
+    ready: offered !== undefined && snapshot.reading !== undefined && binding !== undefined,
     mode: settings.voice.mode,
     kind: offered,
     resolving: agents.status === "reading" || registry.state.kind === "not-loaded",

@@ -26,6 +26,7 @@ import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { findSessionLead } from "#renderer/store/agents/list.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { useStoppedDistributions } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
@@ -52,7 +53,9 @@ export function ProviderCommands({
   section,
   accounts,
   readiness,
+  retainedSessionStore,
 }: {
+  readonly retainedSessionStore: SessionStore | undefined;
   readonly section: ProviderSection;
   readonly accounts: readonly ProviderAccount[];
   readonly readiness: ProviderReadiness | undefined;
@@ -69,6 +72,7 @@ export function ProviderCommands({
   const voice = voiceSettingsTarget(route && settingsSelection(route), section);
   const scoped = voice?.kind === "call";
   const session = settingsOpen && scoped ? readSessionId(voice.sessionId) : undefined;
+  const store = retainedSessionStore?.sessionId === session ? retainedSessionStore : undefined;
   const agents = useSessionAgentList(agentListFeedFor(bridge), session);
   const lead = findSessionLead(agents);
   const account = accounts.find((row) => row.isDefault)?.accountId;
@@ -219,6 +223,7 @@ export function ProviderCommands({
                 kind === "call"
                   ? JSON.stringify([
                       voice?.id,
+                      store?.sessionId,
                       lead?.binding.providerAccountId,
                       lead?.pendingSwitch,
                       accounts.map(({ accountId, credentialGeneration, isDefault }) => [
@@ -233,6 +238,7 @@ export function ProviderCommands({
               kind={kind}
               destination={voice?.kind === kind ? voice.id : undefined}
               target={target}
+              sessionStore={store}
             />
           ))}
         </ProviderDisclosure>

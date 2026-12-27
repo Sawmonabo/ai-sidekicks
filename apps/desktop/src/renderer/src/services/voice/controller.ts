@@ -7,6 +7,7 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { KeyBoundHolder } from "#renderer/lib/key-bound-holder.js";
+import type { WireVoiceBinding } from "#renderer/lib/refusal/extensions.js";
 import { voiceKindForWord } from "#renderer/lib/voice.js";
 import { callDaemon } from "../daemon/reply.js";
 import { machineSettingsHolder } from "../machine-settings/holder.js";
@@ -49,7 +50,7 @@ export type VoiceNotice = VoiceFailure | { readonly reason: "notice"; readonly w
 export interface VoiceReading {
   readonly selection: VoiceState;
   readonly press: SpeechPress | undefined;
-  readonly listening: VoiceMode | undefined;
+  readonly listening: VoiceMode | "draining" | undefined;
   readonly call: "connecting" | "connected" | undefined;
   readonly committed: string;
   readonly interim: string;
@@ -171,7 +172,7 @@ export class VoiceController {
         if (before === this.#reading.selection) this.#move(answer.value);
         return answer.value;
       }
-      const failure = startFailure(answer.refusal.code, kind);
+      const failure = startFailure(answer.refusal, kind);
       this.report(
         sessionId,
         failure.reason === "notSent"
@@ -296,6 +297,9 @@ export class VoiceController {
     if (this.#reading.press !== press) return;
     this.#dictation?.stop();
     this.#call?.stop();
+    // Mute immediately. Keep the press cancellable until its last frame leaves the worklet.
+    if (press.kind === "call" && this.#reading.listening === "tap")
+      this.#publish({ listening: "draining" });
   }
 
   cancel(press: SpeechPress): void {
@@ -481,7 +485,11 @@ export const voices: KeyBoundHolder<PlatformBridge, VoiceController> = new KeyBo
   (bridge) => bridge.remote?.view,
 );
 
-function sameBinding(left: VoiceBinding | undefined, right: VoiceBinding | undefined): boolean {
+/** A voice result only belongs to its original provider, payer, sign-in and pin. */
+export function sameBinding(
+  left: WireVoiceBinding | undefined,
+  right: VoiceBinding | undefined,
+): boolean {
   return (
     left !== undefined &&
     right !== undefined &&

@@ -62,7 +62,7 @@ export class CallPeer {
           case "closed":
           case "failed":
           case "disconnected":
-            this.#failed();
+            this.#failed(undefined, current.connectionState === "failed");
             break;
         }
       };
@@ -97,7 +97,7 @@ export class CallPeer {
       if (reply.status === "refused") {
         const { code } = reply.refusal;
         this.#failed(
-          startFailure(code, "call"),
+          startFailure(reply.refusal, "call"),
           code === "provider.timeout" || code === "voice.call.startFailed",
         );
         return;
@@ -150,8 +150,7 @@ export class CallPeer {
       case "ended":
         this.#operation = undefined;
         if (frame.cause === "stopped") this.#events.ended();
-        else
-          this.#failed(undefined, frame.cause === "closed" && frame.reason === "transport_closed");
+        else this.#failed(undefined, false);
         break;
     }
   }

@@ -25,6 +25,7 @@ import {
   PROVIDER_ACCOUNT_IN_USE_CODE,
   type ProviderSignOutOutcome,
 } from "@ai-sidekicks/contracts/provider/account/methods";
+import type { VoiceBinding } from "@ai-sidekicks/contracts/voice";
 import { PROJECT_BRANCH_PATTERN_REFUSED_CODE } from "@ai-sidekicks/contracts/machine/settings";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import { readGuardedProperty } from "../wire/errors.js";
@@ -73,6 +74,9 @@ export interface RefusalFolder {
   readonly path?: string;
 }
 
+/** A refused selection is only compared to a known binding. It never authorizes a start. */
+export type WireVoiceBinding = Readonly<Record<keyof VoiceBinding, string | number | boolean>>;
+
 /** Every member a producer may carry on a refusal beyond the core three; each is optional. */
 export interface RefusalExtensions {
   /** The outcome of this sign-out when the provider or keychain reported a failure. */
@@ -119,6 +123,8 @@ export interface RefusalExtensions {
   readonly folder?: RefusalFolder;
   /** A refused skill file, used only to locate the matching row of a folder draft. */
   readonly skillPath?: string;
+  /** The sign-in that lacked the requested voice action. */
+  readonly voiceBinding?: WireVoiceBinding;
   /** The provider that ended, even when the start is outside the loaded page. */
   readonly provider?: string;
 }
@@ -153,6 +159,7 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
   const place = readConversionPlace(code, source);
   const folder = readFolder(code, source);
   const provider = readProvider(code, source);
+  const voiceBinding = readVoiceBinding(code, source, "binding");
   const workflowFindings = readWorkflowList<WorkflowDefinitionFinding>(
     source,
     "findings",
@@ -194,6 +201,7 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
     ...(place === undefined ? {} : { place }),
     ...(folder === undefined ? {} : { folder }),
     ...(provider === undefined ? {} : { provider }),
+    ...(voiceBinding === undefined ? {} : { voiceBinding }),
     ...(skillPath === undefined ? {} : { skillPath }),
     ...(workflowFindings === undefined ? {} : { workflowFindings }),
     ...(workflowNodes === undefined ? {} : { workflowNodes }),
@@ -243,6 +251,25 @@ function readRemedy(remedy: unknown): WireRefusalRemedy | undefined {
   const accountId = readGuardedProperty(remedy, "accountId");
   return typeof kind === "string" && typeof accountId === "string"
     ? { kind, accountId }
+    : undefined;
+}
+
+function readVoiceBinding(
+  code: unknown,
+  source: unknown,
+  key: "binding" | "voiceBinding",
+): RefusalExtensions["voiceBinding"] {
+  if (code !== "voice.accountNotEntitled") return undefined;
+  const binding = readGuardedProperty(source, key);
+  const provider = readGuardedProperty(binding, "provider");
+  const accountId = readGuardedProperty(binding, "accountId");
+  const credentialGeneration = readGuardedProperty(binding, "credentialGeneration");
+  const pinned = readGuardedProperty(binding, "pinned");
+  return typeof provider === "string" &&
+    typeof accountId === "string" &&
+    typeof credentialGeneration === "number" &&
+    typeof pinned === "boolean"
+    ? { provider, accountId, credentialGeneration, pinned }
     : undefined;
 }
 
@@ -459,6 +486,7 @@ const REFUSAL_EXTENSION_READERS: {
   holder: carriedHolder,
   folder: (candidate, code) => readFolder(code, readGuardedProperty(candidate, "folder")),
   provider: (candidate, code) => readProvider(code, candidate),
+  voiceBinding: (candidate, code) => readVoiceBinding(code, candidate, "voiceBinding"),
   skillPath: (candidate, code) => readSkillPath(code, candidate, "skillPath"),
 };
 

@@ -70,15 +70,14 @@ pub enum VoiceAccountNotEntitledReason {
     SignInKindNotEntitled,
 }
 
-/// The `voice.accountNotEntitled` refusal's details: why, and the session's provider; the screen
-/// draws one sentence naming the account, the same on every provider.
+/// An entitlement refusal names the sign-in checked, even when preparation leaves voice off.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VoiceAccountNotEntitledDetails {
     /// Why.
     pub reason: VoiceAccountNotEntitledReason,
-    /// The session's provider.
-    pub provider: ProviderId,
+    /// Never show this refusal against a different payer or a subsequent sign-in.
+    pub binding: VoiceBinding,
 }
 
 /// How to change the selection. Neither action opens the microphone.

@@ -1,5 +1,5 @@
 import { isElement } from "@floating-ui/utils/dom";
-import { useEffect, useId } from "react";
+import { useCallback, useEffect, useLayoutEffect, useId } from "react";
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { VOICE_HOLD_HINT, VOICE_TAP_HINT } from "@ai-sidekicks/contracts/transcript/search";
@@ -43,6 +43,13 @@ export function useVoiceControls(
   const clock = useClock();
   const destination = useLatestRef({ sessionId, draftStore, binding, isFocused });
   const key = composerDraftKey(sessionId);
+
+  const cancelPress = useCallback(() => {
+    const press = value?.snapshot().press;
+    if (press?.composer === composer) value?.cancel(press);
+  }, [value, composer]);
+  // Disconnect even a draining worklet before the next session or sign-in can paint.
+  useLayoutEffect(() => cancelPress, [cancelPress, sessionId, binding, isFocused, active, kind]);
 
   useEffect(() => {
     const container = region.current;
@@ -206,8 +213,7 @@ export function useVoiceControls(
       held = undefined;
       first = undefined;
       touch = undefined;
-      const press = value.snapshot().press;
-      if (press?.composer === composer) value.cancel(press);
+      cancelPress();
     };
     const keyUp = (event: KeyboardEvent): void => {
       if (!event.isTrusted) return;
@@ -311,6 +317,7 @@ export function useVoiceControls(
     value,
     kind,
     composer,
+    cancelPress,
     binding,
     resolving,
     isFocused,
@@ -330,11 +337,13 @@ export function useVoiceControls(
   const locked = press?.composer === composer && press.kind === "dictation";
   const insertion = locked ? press.insert : undefined;
   const placeholder =
-    state.listening === "tap"
-      ? "Tap Space to stop"
-      : mode === "tap"
-        ? VOICE_TAP_HINT
-        : VOICE_HOLD_HINT;
+    state.listening === "draining"
+      ? "Press Escape to cancel"
+      : state.listening === "tap"
+        ? "Tap Space to stop"
+        : mode === "tap"
+          ? VOICE_TAP_HINT
+          : VOICE_HOLD_HINT;
   const spoken = insertion ? insertSpeech(insertion, committed, interim) : undefined;
   return {
     placeholder,

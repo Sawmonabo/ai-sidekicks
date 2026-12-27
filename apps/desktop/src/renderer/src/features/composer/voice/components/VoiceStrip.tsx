@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -8,7 +8,11 @@ import { listedAccount } from "#renderer/lib/provider-accounts/listing.js";
 import { VOICE_ACTIONS, voiceHint } from "#renderer/lib/voice.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { signInRequests } from "#renderer/registries/screens/provider-settings.js";
-import type { VoiceController, VoiceNotice } from "#renderer/services/voice/controller.js";
+import {
+  sameBinding,
+  type VoiceController,
+  type VoiceNotice,
+} from "#renderer/services/voice/controller.js";
 import { useVoice } from "../hooks/useVoice.js";
 import "./VoiceStrip.css";
 
@@ -36,19 +40,30 @@ export function VoiceStrip({
     resolving,
   } = useVoice(bridge, sessionId);
   const notice = state?.notice?.sessionId === sessionId ? state.notice : undefined;
-  const issue = notice?.value;
+  const stale =
+    notice?.value.reason === "notEntitled" && !sameBinding(notice.value.binding, binding);
+  useEffect(() => {
+    if (stale && !resolving && value && value.snapshot().notice === notice)
+      value.dismiss(sessionId);
+  }, [stale, resolving, value, notice, sessionId]);
+  const issue = stale ? undefined : notice?.value;
   if (!state || !value || (!active && !issue)) return null;
   const accounts = registry.state.kind === "loaded" ? registry.state.value : undefined;
   const account = accounts?.accounts.find((entry) => entry.accountId === accountId);
   const name = account && provider ? listedAccount(account, provider)?.label : undefined;
   const settings = bridge.app.microphoneSettings;
-  const listening = active && state.listening !== undefined;
+  const draining = active && state.listening === "draining";
+  const listening = active && !draining && state.listening !== undefined;
   const call = active ? state.call : undefined;
-  const mic = listening ? "Mic on" : "Muted";
+  const mic = listening
+    ? "Mic on"
+    : draining && call === "connected"
+      ? "Muted · Sending…"
+      : "Muted";
   const action = kind ? VOICE_ACTIONS[kind].label : "Voice";
   const status =
     call && kind
-      ? `${listening ? action : voiceHint(kind, mode)} · ${call === "connecting" ? "Connecting… · " : ""}${mic}`
+      ? `${listening || draining ? action : voiceHint(kind, mode)} · ${call === "connecting" ? "Connecting… · " : ""}${mic}`
       : listening
         ? `${action} · Listening…`
         : resolving
@@ -78,8 +93,9 @@ export function VoiceStrip({
         <button
           type="button"
           className="meridian-clickable-word"
-          aria-label={`${toggle} · ${status}`}
-          onClick={() => toggleVoice.current?.()}
+          aria-label={draining ? status : `${toggle} · ${status}`}
+          aria-disabled={draining || undefined}
+          onClick={draining ? undefined : () => toggleVoice.current?.()}
         >
           {status}
         </button>

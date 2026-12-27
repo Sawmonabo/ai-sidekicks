@@ -205,15 +205,15 @@ impl VoiceMethods {
             )
             .await?;
         let account = account?.ok_or_else(operation_ended)?;
-        let provider = lead.lead.binding.provider_name;
+        let binding = VoiceBinding {
+            provider: lead.lead.binding.provider_name,
+            account_id: account.account_id.clone(),
+            credential_generation: account.credential_generation,
+            pinned: lead.lead.binding.provider_account_id.is_some(),
+        };
         if moving
-            || account.provider != provider
-            || expected.is_some_and(|original| {
-                original.provider != provider
-                    || original.account_id != account.account_id
-                    || original.credential_generation != account.credential_generation
-                    || original.pinned != lead.lead.binding.provider_account_id.is_some()
-            })
+            || account.provider != binding.provider
+            || expected.is_some_and(|original| original != &binding)
             || lead
                 .binding
                 .as_ref()
@@ -221,11 +221,12 @@ impl VoiceMethods {
         {
             return Err(operation_ended());
         }
-        let driver = self.sources.providers.lookup(&provider)?;
+        let provider = &binding.provider;
+        let driver = self.sources.providers.lookup(provider)?;
         let offered = self
             .sources
             .providers
-            .descriptor(&provider)?
+            .descriptor(provider)?
             .voice_kinds
             .contains(&kind);
         match kind {
@@ -233,7 +234,7 @@ impl VoiceMethods {
                 let leg = driver
                     .dictation()
                     .filter(|_| offered)
-                    .ok_or_else(|| provider_leg_unsupported(&provider, ProviderLeg::Dictation))?;
+                    .ok_or_else(|| provider_leg_unsupported(provider, ProviderLeg::Dictation))?;
                 if !leg.entitled(account.account_id.clone()).await? {
                     return Err(DomainError::new(
                         "This account does not offer dictation.",
@@ -241,14 +242,14 @@ impl VoiceMethods {
                     )
                     .with_detail(VoiceAccountNotEntitledDetails {
                         reason: VoiceAccountNotEntitledReason::SignInKindNotEntitled,
-                        provider,
+                        binding,
                     })
                     .into());
                 }
             }
             VoiceKind::Call => {
                 if !offered || driver.voice_call().is_none() {
-                    return Err(provider_leg_unsupported(&provider, ProviderLeg::VoiceCall).into());
+                    return Err(provider_leg_unsupported(provider, ProviderLeg::VoiceCall).into());
                 }
             }
         }

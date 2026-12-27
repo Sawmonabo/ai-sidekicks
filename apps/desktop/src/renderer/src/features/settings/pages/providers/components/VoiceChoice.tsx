@@ -1,10 +1,12 @@
-import { useId, useMemo } from "react";
+import { useId, useLayoutEffect, useMemo } from "react";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import {
   VOICE_DICTATION_LANGUAGES,
   type VoiceKind,
   type VoiceListTarget,
 } from "@ai-sidekicks/contracts/voice";
+import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
@@ -26,6 +28,7 @@ export function VoiceChoice({
   kind,
   section,
   target,
+  sessionStore,
   destination,
 }: VoiceSettings & {
   readonly kind: VoiceKind;
@@ -34,7 +37,12 @@ export function VoiceChoice({
   const row = voiceControl(section, kind);
   const control = destination === undefined ? row : { ...row, id: destination };
   return kind === "call" ? (
-    <SpeakingVoice section={section} target={target} control={control} />
+    <SpeakingVoice
+      section={section}
+      target={target}
+      sessionStore={sessionStore}
+      control={control}
+    />
   ) : (
     <DictationLanguage section={section} control={control} />
   );
@@ -43,11 +51,13 @@ export function VoiceChoice({
 interface VoiceSettings {
   readonly section: ProviderSection;
   readonly target: VoiceListTarget | undefined;
+  readonly sessionStore: SessionStore | undefined;
 }
 
 function SpeakingVoice({
   section,
   target,
+  sessionStore,
   control,
 }: VoiceSettings & { readonly control: ReturnType<typeof voiceControl> }): React.JSX.Element {
   const bridge = usePlatformBridge();
@@ -60,7 +70,16 @@ function SpeakingVoice({
             callDaemon(bridge, "voice.list", { provider: section.provider, target }, { signal }),
     [target, bridge, section.provider],
   );
-  const { reply } = useDaemonRead(read);
+  const { reply, refresh } = useDaemonRead(read);
+  // The switch can finish or fail after the registry and configured pin have settled.
+  useLayoutEffect(() => {
+    if (!sessionStore) return;
+    return subscribeToSessionEventKinds(
+      sessionStore,
+      ["agent.providerBinding.changed", "agent.providerBinding.changeFailed"],
+      refresh,
+    );
+  }, [sessionStore, refresh]);
   const name = reply?.status === "served" ? reply.value.selectedName : null;
   return (
     <PreferenceRow

@@ -90,7 +90,7 @@ class MicrophoneProcessor extends AudioWorkletProcessor {
     this.#heardSound ||= this.#energy > 0;
     if (this.#target === "tap") {
       // The peer hears the oldest frame first. Skip quiet intervals only while catching up.
-      if (level !== 0 || !this.#ready || this.#waiting.length <= 1) {
+      if (this.#closed || level !== 0 || !this.#ready || this.#waiting.length <= 1) {
         if (this.#waiting.length >= FRAMES_PER_SECOND * RECORDING_SECONDS) {
           this.#post({ kind: "overflow" });
           this.#closed = true;

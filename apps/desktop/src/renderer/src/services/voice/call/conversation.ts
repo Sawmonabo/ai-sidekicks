@@ -22,7 +22,7 @@ export class Conversation {
   #connected = false;
   #playing = false;
   #microphone: Microphone | undefined;
-  #mode: VoiceMode | undefined;
+  #tapIsCurrent: (() => boolean) | undefined;
   #hold: Request | undefined;
   #disposed = false;
 
@@ -71,7 +71,7 @@ export class Conversation {
 
   async begin(mode: VoiceMode, isCurrent: () => boolean): Promise<void> {
     if (this.#microphone || this.#disposed) return;
-    this.#mode = mode;
+    this.#tapIsCurrent = mode === "tap" ? isCurrent : undefined;
     if (mode === "hold") {
       // A stalled peer may retain one playing request and up to one full recording waiting.
       const waiting = this.#queue.reduce(
@@ -116,13 +116,11 @@ export class Conversation {
   }
 
   stop(): void {
-    if (this.#mode === "tap") this.cancel();
-    else this.#microphone?.stop();
+    this.#microphone?.stop();
   }
 
   cancel(): void {
-    // Muting a tap disconnects its worklet immediately, including any backlog before the
-    // peer became ready. An abandoned hold must never join the release queue.
+    // Cancellation can overtake a deliberate stop, even while waiting for the peer.
     if (!this.#peer) this.#finish();
     else this.#clearCapture();
   }
@@ -180,7 +178,10 @@ export class Conversation {
     if (!this.#connected || this.#disposed || this.#playing) return;
     const next = this.#queue[0];
     if (!next) {
-      if (this.#mode === "tap") this.#microphone?.ready();
+      if (this.#tapIsCurrent) {
+        if (this.#tapIsCurrent()) this.#microphone?.ready();
+        else this.cancel();
+      }
       return;
     }
     this.#playing = true;
@@ -199,7 +200,7 @@ export class Conversation {
   #clearCapture(): void {
     this.#microphone?.dispose();
     this.#microphone = undefined;
-    this.#mode = undefined;
+    this.#tapIsCurrent = undefined;
     this.#hold?.playback?.dispose();
     this.#hold = undefined;
     this.#target.onListening(undefined);

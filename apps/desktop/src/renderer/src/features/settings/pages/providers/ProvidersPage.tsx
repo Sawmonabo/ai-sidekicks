@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import type { ProviderWakeHelperState } from "@ai-sidekicks/contracts/provider/account/methods";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { AccountMaintenance } from "./components/AccountMaintenance.js";
 import type { ProviderAccountSignInRequest } from "@ai-sidekicks/contracts/provider/account/sign-in";
@@ -85,6 +86,7 @@ export interface AccountOperations {
  */
 export function ProvidersPage(props: {
   readonly selection?: string | undefined;
+  readonly retainedSessionStore?: SessionStore | undefined;
   readonly registry: AccountListReading;
   /** Asks for a fresh registry read once a sign-in flow has ended. Held stable by the caller. */
   readonly requestRegistryRead: () => void;
@@ -337,7 +339,12 @@ export function ProvidersPage(props: {
             aria-label={name}
             data-provider={provider}
           >
-            <ProviderCommands section={section} accounts={accounts} readiness={readiness} />
+            <ProviderCommands
+              retainedSessionStore={props.retainedSessionStore}
+              section={section}
+              accounts={accounts}
+              readiness={readiness}
+            />
             <div className="meridian-settings-provider__accounts">
               <h4 className="meridian-settings-page__section-head">{ACCOUNT_HEADING}</h4>
               {registry.phase === "reading" ? (

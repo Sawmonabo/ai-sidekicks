@@ -1,6 +1,7 @@
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { VoiceBinding, VoiceDictationFailure, VoiceKind } from "@ai-sidekicks/contracts/voice";
+import type { ExtendedRefusal, WireVoiceBinding } from "#renderer/lib/refusal/extensions.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 
@@ -8,7 +9,8 @@ import type { PlatformBridge } from "../platform/bridge.js";
 export type VoiceFailure =
   | VoiceDictationFailure
   | { reason: "microphone" | "notOn" }
-  | { reason: "notEntitled" | "unavailable"; kind: VoiceKind }
+  | { reason: "notEntitled"; kind: VoiceKind; binding: WireVoiceBinding }
+  | { reason: "unavailable"; kind: VoiceKind }
   | { reason: "callFailed"; wasConnected: boolean };
 
 /** A voice operation is tied to its originating conversation through every asynchronous step. */
@@ -24,10 +26,15 @@ export interface RecordingTarget {
 }
 
 /** How the service declined to start. All other failures have the same retry control. */
-export function startFailure(code: string, kind: VoiceKind): VoiceFailure {
+export function startFailure(
+  { code, voiceBinding }: ExtendedRefusal,
+  kind: VoiceKind,
+): VoiceFailure {
   switch (code) {
     case "voice.accountNotEntitled":
-      return { reason: "notEntitled", kind };
+      return voiceBinding
+        ? { reason: "notEntitled", kind, binding: voiceBinding }
+        : { reason: "unavailable", kind };
     case "voice.notOn":
       return { reason: "notOn" };
     case "provider.capability.unsupported":
