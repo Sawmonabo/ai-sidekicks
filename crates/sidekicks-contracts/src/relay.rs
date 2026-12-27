@@ -19,6 +19,9 @@ use crate::release_manifest::Sha256Hex;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::text::{is_within_length, pattern_text};
 
+pub mod forwarding;
+pub mod negotiation;
+
 /// A host name's labels: letters, digits and inner hyphens, each 1 to 63 characters, joined by
 /// dots, with an optional final dot.
 const HOSTNAME_PATTERN: &str = "^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9]\
@@ -130,8 +133,16 @@ pub struct RelayRepinRequest {
 }
 
 methods! {
-    /// The relay method the service answers.
+    /// Local relay controls on this computer.
     pub const RELAY_METHOD_DESCRIPTORS = [
+        /// Release the hold on this key after the relay displaced this computer.
+        /// Never enables Remote Control or changes the signed-in account.
+        RelayReconnect = mutation "relay.reconnect" {
+            mutating: true,
+            params: EmptyPayload,
+            result: EmptyPayload,
+            refusals: [AccountNotSignedIn, AuthCallerRefused, MachineRemoteControlOff],
+        },
         /// Accepts the relay's new key; refused, changing nothing, when the hash does not match
         /// the key the relay presents.
         RelayRepin = mutation "relay.repin" {
@@ -146,8 +157,7 @@ methods! {
 /// The TypeScript module of the relay pin.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "relay",
-    doc: "The relay pin: what the service records when a pinned relay presents a different key, \
-          and the request that accepts the relay's new key.",
+    doc: "Local relay controls, key pinning and connection failures.",
     definitions: &[
         Definition::read::<Hostname>(),
         Definition::read::<SpkiPrefix>(),

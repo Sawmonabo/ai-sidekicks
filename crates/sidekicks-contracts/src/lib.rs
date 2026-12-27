@@ -108,6 +108,7 @@ const ROOT_TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &question::TYPESCRIPT_MODULE,
     &rate_limiter::TYPESCRIPT_MODULE,
     &relay::TYPESCRIPT_MODULE,
+    &relay::negotiation::TYPESCRIPT_MODULE,
     &release_manifest::TYPESCRIPT_MODULE,
     &review_note::TYPESCRIPT_MODULE,
     &sign_in_attempt::TYPESCRIPT_MODULE,
