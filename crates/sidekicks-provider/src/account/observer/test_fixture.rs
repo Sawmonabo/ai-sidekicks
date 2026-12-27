@@ -49,7 +49,7 @@ use crate::account::token_custody::ProviderTokenCustody;
 use crate::account::wake_helper::{MachineWakeHelper, ScriptedWakeHelper};
 use crate::driver::contract::account::{
     ProviderAccountFigures, ProviderObservation, ProviderObserveLegs, ProviderTokenLimitsLegs,
-    ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnReceipt, WindowTurnSpend,
+    ProviderWindowTurnLegs, WindowScope, WindowTurnAnswer, WindowTurnReceipt, WindowTurnSpend,
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::ports::{
@@ -357,6 +357,14 @@ impl ScriptedTurns {
 }
 
 impl ProviderWindowTurnLegs for ScriptedTurns {
+    fn window_scope(
+        &self,
+        _auth: Option<ProviderAuthMode>,
+        _limit_id: &str,
+    ) -> Option<WindowScope> {
+        Some(WindowScope::Account)
+    }
+
     fn start_window(
         &self,
         _provider_account_id: ProviderAccountId,

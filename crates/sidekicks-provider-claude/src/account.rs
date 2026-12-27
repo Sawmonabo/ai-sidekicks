@@ -114,6 +114,7 @@ impl ClaudeSessionAccount {
 }
 
 /// The payer's original folders and any temporary or retained configuration.
+#[derive(Clone)]
 pub(crate) struct ClaudeProbeFolders {
     folders: Option<Box<ProviderAccountFolders>>,
     temporary: Option<ReadFolderSelection>,

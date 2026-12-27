@@ -97,9 +97,6 @@ CREATE TABLE provider_accounts (
   -- carried none.
   reset_credits_available   INTEGER
                             CHECK(reset_credits_available IS NULL OR reset_credits_available >= 0),
-  -- When the daemon last spent a turn that starts the account's closed windows; NULL before the
-  -- first. A window whose reset came before it was started by it, so a restart sends no second.
-  window_start_sent_at      TEXT,
   created_at                TEXT NOT NULL,
   updated_at                TEXT NOT NULL,
   -- The observation is a pair: a reading without its time, or a time without a reading, is
@@ -217,6 +214,25 @@ CREATE TABLE provider_account_usage_windows (
 
 CREATE UNIQUE INDEX provider_account_usage_windows_key
   ON provider_account_usage_windows(account_id, limit_id, IFNULL(window_mins, label));
+
+-- Keep one attempt for each metered window, even if a sparse read or a rebuild
+-- removes the quota projection. Only a provider reading can confirm a new reset.
+CREATE TABLE provider_account_window_attempts (
+  account_id TEXT NOT NULL REFERENCES provider_accounts(account_id) ON DELETE CASCADE,
+  credential_generation INTEGER NOT NULL CHECK(credential_generation >= 1),
+  limit_id TEXT NOT NULL,
+  -- IFNULL(window_mins, label) preserves the difference between 60 and '60'.
+  window_key ANY NOT NULL CHECK(typeof(window_key) IN ('integer', 'text')),
+  last_sent TEXT NOT NULL,
+  PRIMARY KEY(account_id, limit_id, window_key)
+) STRICT;
+
+CREATE TRIGGER trg_provider_accounts_retire_window_attempts
+  AFTER UPDATE OF credential_generation ON provider_accounts
+  WHEN NEW.credential_generation != OLD.credential_generation
+BEGIN
+  DELETE FROM provider_account_window_attempts WHERE account_id = NEW.account_id;
+END;
 
 -- One row per usage reading. Session readings are keyed by the token event id. The observer
 -- and drivers use a minted id for readings outside sessions. An account's spend survives a

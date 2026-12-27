@@ -15,7 +15,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ProviderAccountFigures, ProviderObservation, ProviderTokenLimitsLegs, ProviderWindowTurnLegs,
-    WindowTurnAnswer, WindowTurnReceipt,
+    WindowScope, WindowTurnAnswer, WindowTurnReceipt,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::lenient_json::read_lenient;
@@ -40,14 +40,17 @@ use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::spawn::arguments::{NO_BUILT_IN_TOOLS, NO_MCP_TOOLS};
 use crate::spawn::launch::ClaudeLaunchError;
-use crate::spawn::launch::control_only::{ClaudeShortProcess, strict_mcp_argument};
+use crate::spawn::launch::control_only::{
+    ClaudeShortProcess, isolated_read_arguments, strict_mcp_argument,
+};
+use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 use crate::spawn::launch::one_turn::ClaudeOneTurnSpend;
 
 /// The smallest turn's command line before its MCP flag and its line: the stream written as frames
 /// so its `rate_limit_event` and `result` can be read, the model's lowest effort, no conversation
 /// kept, and every MCP tool denied, since `--tools` reaches only the built-in ones and an
 /// administrator's MCP file loads its servers whatever the flag.
-pub(super) const CLAUDE_WINDOW_TURN_ARGUMENTS: [&str; 16] = {
+pub(super) const CLAUDE_WINDOW_TURN_ARGUMENTS: [&str; 12] = {
     let [tools, none] = NO_BUILT_IN_TOOLS;
     let [disallowed, all_mcp] = NO_MCP_TOOLS;
     [
@@ -55,10 +58,6 @@ pub(super) const CLAUDE_WINDOW_TURN_ARGUMENTS: [&str; 16] = {
         "--output-format",
         "stream-json",
         "--verbose",
-        "--model",
-        "haiku",
-        "--effort",
-        "low",
         tools,
         none,
         "--system-prompt",
@@ -134,7 +133,30 @@ struct ResultFrame {
     is_error: Option<bool>,
 }
 
+// Only ordinary model aliases are candidates. A new display name alone
+// cannot authorize use of a model with separate usage-credit consent.
+const WINDOW_MODELS: [&str; 3] = ["haiku", "sonnet", "opus"];
+
 impl ProviderWindowTurnLegs for ClaudeAccountLegs {
+    fn window_scope(&self, auth: Option<ProviderAuthMode>, limit_id: &str) -> Option<WindowScope> {
+        if !matches!(
+            auth,
+            Some(ProviderAuthMode::OauthSubscription | ProviderAuthMode::OauthToken)
+        ) {
+            return None;
+        }
+        match limit_id {
+            "session" | "weekly_all" => Some(WindowScope::Account),
+            scoped => {
+                let display = scoped.strip_prefix("weekly_scoped:")?;
+                WINDOW_MODELS
+                    .into_iter()
+                    .find(|model| model.eq_ignore_ascii_case(display))
+                    .map(|model| WindowScope::Model(model.to_owned()))
+            }
+        }
+    }
+
     fn start_window(
         &self,
         provider_account_id: ProviderAccountId,
@@ -185,10 +207,67 @@ async fn run_claude_smallest_turn(
         &CLAUDE_WINDOW_TURN_FOLDER,
         async |executable, selection| {
             let (working_folder, managed) = legs.launcher.prepare_control_read(executable).await?;
+            // Read the available models on the exact credential, before handing
+            // over the prompt. This control request sends no model turn.
+            let read = ClaudeShortProcess::start(
+                &legs.launcher,
+                executable,
+                isolated_read_arguments(managed, None),
+                working_folder.clone(),
+                Some(provider_account_id.clone()),
+                Some(ClaudeLaunchToken::for_probe(
+                    selection.clone(),
+                    token.clone(),
+                )),
+                None,
+            )
+            .await?;
+            let reply = read.initialize().await;
+            read.close().await;
+            let catalog = read_claude_initialize_declaration(reply?.as_deref());
+            let candidates: Vec<_> = WINDOW_MODELS
+                .into_iter()
+                .filter(|alias| match receipt.scope() {
+                    WindowScope::Account => true,
+                    WindowScope::Model(required) => required.as_str() == *alias,
+                })
+                .filter_map(|alias| {
+                    let offered = catalog.offered_model(alias)?;
+                    let resolved = offered.resolved_model.as_deref()?;
+                    if !resolved.starts_with(&format!("claude-{alias}-")) {
+                        return None;
+                    }
+                    Some((
+                        alias,
+                        resolved,
+                        offered.effort_levels.as_ref()?.first()?.as_str(),
+                    ))
+                })
+                .collect();
+            let priced = if let Some(prices) = legs.ports.price_list.port() {
+                let ids: Vec<_> = candidates.iter().map(|(_, id, _)| *id).collect();
+                prices.mark_in_use(&ids).await;
+                prices.table().lowest_price(&candidates, |(_, id, _)| *id)
+            } else {
+                None
+            };
+            let Some(&(_, model, effort)) = priced.or_else(|| {
+                candidates.iter().find(|(alias, _, _)| {
+                    *alias == "haiku" || matches!(receipt.scope(), WindowScope::Model(_))
+                })
+            }) else {
+                if matches!(receipt.scope(), WindowScope::Model(_)) {
+                    receipt.decline_model();
+                }
+                return Err(DriverError::Internal(
+                    "Claude Code did not offer a low-cost model for this window.".into(),
+                ));
+            };
             let mut arguments: Vec<String> = CLAUDE_WINDOW_TURN_ARGUMENTS
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
+            arguments.extend(["--model", model, "--effort", effort].map(str::to_owned));
             if let Some(flag) = strict_mcp_argument(managed) {
                 arguments.push(flag.to_owned());
             }

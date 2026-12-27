@@ -589,8 +589,14 @@ impl CatalogSelection {
             if !self.is_current(service) {
                 return Err(changed_command_home());
             }
-            read_home_model_catalog(dependencies, &executable, &home, Some(&self.login.payment))
-                .await
+            read_home_model_catalog(
+                dependencies,
+                &executable,
+                &home,
+                Some(&self.login.payment),
+                None,
+            )
+            .await
         }
         .await;
         if let Some(database) = home.database {

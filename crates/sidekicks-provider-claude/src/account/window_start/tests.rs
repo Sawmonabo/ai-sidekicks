@@ -5,7 +5,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::real_path;
 use sidekicks_provider::driver::contract::account::{
-    ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnReceipt,
+    ProviderWindowTurnLegs, WindowScope, WindowTurnAnswer, WindowTurnReceipt,
 };
 use sidekicks_provider::driver::test_registry::TestProviderAccounts;
 use sidekicks_provider::driver::{
@@ -38,6 +38,15 @@ if [ -n "$CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR" ]; then
 fi
 printf '%s\n%s\n%s\n%s\n' "$CLAUDE_CONFIG_DIR" "$CLAUDE_SECURESTORAGE_CONFIG_DIR" "$PWD" \
   "$handed" > '{record}.homes'
+for argument in "$@"; do
+  if [ "$argument" = '--input-format' ]; then
+    IFS= read -r request
+    request_id=$(printf '%s\n' "$request" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+    printf '%s\n' '{{"type":"control_response","response":{{"subtype":"success","request_id":"'"$request_id"'","response":{{"models":[{{"value":"haiku","resolvedModel":"{RESOLVED_MODEL}","supportsEffort":true,"supportedEffortLevels":["low"]}}]}}}}}}'
+    cat > /dev/null
+    exit
+  fi
+done
 cat > /dev/null
 kept=yes
 for argument in "$@"; do
@@ -100,6 +109,7 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
         .expect("the account's folders are identified");
 
     let receipt = WindowTurnReceipt::until(
+        WindowScope::Account,
         tokio::time::Instant::now() + std::time::Duration::from_mins(1),
         || Some(std::time::SystemTime::now()),
     );
@@ -132,6 +142,7 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
     let expected: String = CLAUDE_WINDOW_TURN_ARGUMENTS
         .iter()
         .copied()
+        .chain(["--model", RESOLVED_MODEL, "--effort", "low"])
         .chain(no_mcp_servers)
         .chain([
             CLAUDE_WINDOW_TURN_LINE,

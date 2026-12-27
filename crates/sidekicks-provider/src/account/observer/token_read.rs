@@ -2,8 +2,8 @@
 //! account's limits, but every answer to it carries them, so on a provider that offers such a
 //! read the observer's read of such an account sends the window-start turn in place of the limits
 //! read, under the same single flight and home lock, and the turn's answer is the reading. The
-//! turn's spend is written as a usage row of its own and, since it also starts the account's closed
-//! windows, as the account's last window-start turn.
+//! turn reserves any expired ordinary meter on the original credential before dispatch.
+//! Only its confirmed requests are written as usage rows.
 
 use std::ops::ControlFlow;
 use std::sync::Arc;

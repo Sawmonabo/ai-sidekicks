@@ -125,6 +125,12 @@ pub(super) fn prepare(
         let keep = admitted && presence == HomePresence::Complete;
         if !removed || admitted {
             refresh(store, &id, keep, admitted)?;
+            if keep
+                && !removed
+                && let Some(reader) = live.reader()
+            {
+                restore_window_attempts(store, reader, id.as_str())?;
+            }
         }
         let Some(descriptor) = descriptor else {
             // A provider without a local driver has no known conversation layout.
@@ -179,7 +185,6 @@ const COLUMNS: &str = "provider, display_label, display_label_folded, credential
     observed_account_plan, observed_account_org_id, observed_account_org_name,
     removal_intent, read_hold_rung, read_held_until, limits_read_at,
     reset_credits_available,
-    window_start_sent_at,
     created_at, updated_at";
 
 fn merge_registration(
@@ -219,6 +224,28 @@ fn merge_registration(
     Ok(())
 }
 
+// Refresh retires every backup marker. Carry only the exact live credential's
+// attempts to its new generation, including when the account was added after backup.
+fn restore_window_attempts(store: &Connection, reader: &Connection, id: &str) -> Result<()> {
+    let mut query = reader.prepare(
+        "SELECT limit_id, window_key, last_sent
+         FROM provider_account_window_attempts JOIN provider_accounts
+         USING (account_id, credential_generation)
+         WHERE account_id = ?1 AND removal_intent = 0",
+    )?;
+    let mut write = store.prepare(
+        "INSERT INTO provider_account_window_attempts
+             (account_id, credential_generation, limit_id, window_key, last_sent)
+         SELECT account_id, credential_generation, ?2, ?3, ?4 FROM provider_accounts
+         WHERE account_id = ?1",
+    )?;
+    let mut rows = query.query([id])?;
+    while let Some(row) = rows.next()? {
+        write.execute((id, row.get_ref(0)?, row.get_ref(1)?, row.get_ref(2)?))?;
+    }
+    Ok(())
+}
+
 // Only a merged local row can authorize its keychain item, guest homes and observer hold.
 // A backup-only account keeps its pasted credential kind for re-supply under the same id.
 fn refresh(store: &Connection, id: &ProviderAccountId, keep: bool, admitted: bool) -> Result<()> {
@@ -241,7 +268,7 @@ fn refresh(store: &Connection, id: &ProviderAccountId, keep: bool, admitted: boo
                 known_health_state = NULL, last_refresh_observed_at = NULL, logged_in_at = NULL,
                 sign_in_needed_at_estimate = NULL, observed_account_email = NULL,
                 observed_account_plan = NULL, observed_account_org_id = NULL,
-                observed_account_org_name = NULL, window_start_sent_at = NULL,
+                observed_account_org_name = NULL,
                 observed_auth_mode = CASE WHEN display_label IS NOT NULL
                    AND observed_auth_mode IN (?2, ?3) THEN observed_auth_mode END
              WHERE account_id = ?1 AND credential_generation = ?4",

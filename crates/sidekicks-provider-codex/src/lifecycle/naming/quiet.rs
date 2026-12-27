@@ -213,7 +213,7 @@ pub(crate) async fn start_quiet_thread(
     pass: Option<&Pass>,
 ) -> Result<(String, Box<serde_json::value::RawValue>, TitleModel), CodexError> {
     let mut config = compose_quiet_thread_config(requests, folder).await?;
-    let choice = if matches!(pass, None | Some(Pass::Title)) {
+    let choice = if matches!(pass, Some(Pass::Title)) {
         choose_title_model(Some(requests), session_model).await
     } else {
         TitleModel {
@@ -235,6 +235,9 @@ pub(crate) async fn start_quiet_thread(
     let claim = service.begin_thread_claim();
     let params = ThreadStartParams {
         model: choice.model.clone(),
+        model_provider: pass
+            .is_none()
+            .then(|| crate::config_read::OPENAI_PROVIDER_ID.to_owned()),
         cwd: Some(folder.to_string_lossy().into_owned()),
         ephemeral: Some(true),
         sandbox: Some(SandboxMode::ReadOnly),

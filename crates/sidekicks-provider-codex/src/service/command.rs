@@ -493,8 +493,15 @@ pub(crate) async fn read_home_model_catalog(
     executable: &ResolvedProviderExecutable,
     home: &CommandHome,
     payment: Option<&CancellationToken>,
+    model_provider: Option<&str>,
 ) -> Result<String, CodexError> {
     let mut arguments = home_exec_switches(&home.target.kind);
+    if let Some(provider) = model_provider {
+        arguments.extend([
+            "-c".to_owned(),
+            crate::service::command_line::write_config_override("model_provider", &provider),
+        ]);
+    }
     arguments.extend(["debug".to_owned(), "models".to_owned()]);
     let mut launch = compose_codex_native_launch(&dependencies.data_folder, executable, arguments)
         .await?

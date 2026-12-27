@@ -34,7 +34,7 @@ const CODEX_HARD_STOP_REACHED_TYPES: [&str; 4] = [
 ];
 
 /// The limit id Codex itself gives a snapshot that names none.
-const CODEX_DEFAULT_LIMIT_ID: &str = "codex";
+pub(crate) const CODEX_DEFAULT_LIMIT_ID: &str = "codex";
 
 /// One limit's windows as last read: the read's own, with each later push's present members laid
 /// over them.

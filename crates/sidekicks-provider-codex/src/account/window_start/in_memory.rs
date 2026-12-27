@@ -16,10 +16,12 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{CODEX_WINDOW_TURN_LINE, exported_spend};
+use super::{CODEX_WINDOW_TURN_LINE, WindowModel, exported_spend, select_model};
 use crate::DESCRIPTOR;
 use crate::account::CodexAccountLegs;
 use crate::app_server_protocol::{TURN_START_METHOD, TURN_STARTED_METHOD};
+use crate::capabilities::read_codex_turn_catalog;
+use crate::config_read::OPENAI_PROVIDER_ID;
 use crate::lifecycle::naming::{QuietPayer, compose_quiet_turn, start_quiet_thread};
 use crate::service::process::LaunchFolders;
 use crate::service::registry::account_home_read::HeldServiceOnHome;
@@ -31,7 +33,7 @@ use crate::session::side_questions::copy_turn::{CopyFrameReading, CopyTurn, Copy
 use crate::session::thread_turns::TurnFrame;
 use crate::telemetry::exports::CODEX_EXPORT_HAND_OFF_DEPTH;
 use crate::telemetry::sighting::sighting_counts;
-use crate::thread::view::read_turn_id;
+use crate::thread::view::{read_started_model, read_thread_reading, read_turn_id};
 use crate::transport::connection::read_codex_object;
 
 /// Keeps the connection and the empty folder alive until a canceled turn has been interrupted.
@@ -103,8 +105,40 @@ async fn run_turn(
     start_guards.extend(overflow);
     let connection = service.open_detached_connection(events).await?;
     let requests = payer.requests(&connection, &start_guards, receipt.deadline());
-    let (thread_id, _reply, choice) =
-        start_quiet_thread(requests, service, folder.path(), None, None).await?;
+    let (catalog, _) = read_codex_turn_catalog(requests, Some(OPENAI_PROVIDER_ID), None).await?;
+    let candidates = catalog
+        .iter()
+        .filter(|model| !model.effort_levels_incomplete)
+        .filter_map(|model| {
+            WindowModel::new(
+                model.id.as_str(),
+                model
+                    .effort_levels
+                    .as_ref()
+                    .and_then(|levels| levels.first())
+                    .map(|level| level.as_str()),
+            )
+        })
+        .collect();
+    let selected_model = select_model(service.dependencies(), candidates).await?;
+    let (thread_id, reply, choice) = start_quiet_thread(
+        requests,
+        service,
+        folder.path(),
+        Some(&selected_model.id),
+        None,
+    )
+    .await?;
+    if read_started_model(&reply)?.as_str() != selected_model.id
+        || read_thread_reading(&reply)
+            .and_then(|thread| thread.model_provider)
+            .as_deref()
+            != Some(OPENAI_PROVIDER_ID)
+    {
+        return Err(DriverError::Internal(
+            "Codex did not confirm the selected window model and provider.".into(),
+        ));
+    }
     frames.check()?;
     if start_guards.iter().any(|guard| guard.is_cancelled()) {
         return Ok(());
@@ -117,7 +151,7 @@ async fn run_turn(
     let turn = compose_quiet_turn(
         thread_id.clone(),
         CODEX_WINDOW_TURN_LINE.to_owned(),
-        choice.effort,
+        selected_model.effort.as_deref(),
         None,
     );
     held.verify().await?;

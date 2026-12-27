@@ -5,6 +5,7 @@ use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use rstest::rstest;
 use serde_json::json;
+use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_platforms::{
@@ -16,7 +17,7 @@ use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
 use sidekicks_provider::driver::contract::account::{
-    ProviderWindowTurnLegs, WindowTurnAnswer, WindowTurnReceipt, WindowTurnSpend,
+    ProviderWindowTurnLegs, WindowScope, WindowTurnAnswer, WindowTurnReceipt, WindowTurnSpend,
 };
 use sidekicks_provider::driver::schema::schema_parts;
 use sidekicks_provider::driver::test_registry::NothingServed;
@@ -187,11 +188,17 @@ async fn one_exec_runs_in_the_account_s_home_and_its_counts_are_the_spend(
         std::fs::write(root.join("record-release"), "").expect("the turn is released");
     };
     let receipt = WindowTurnReceipt::until(
+        WindowScope::Account,
         tokio::time::Instant::now() + std::time::Duration::from_mins(1),
         || Some(std::time::SystemTime::now()),
     );
     let (answer, ()) = tokio::join!(
-        legs.start_window(test_provider_account_id(), folders, None, receipt.clone()),
+        legs.start_window(
+            test_provider_account_id(),
+            folders,
+            Some(ProviderAuthMode::OauthSubscription),
+            receipt.clone()
+        ),
         exported_turn
     );
 
@@ -291,7 +298,7 @@ fn write_stand_in(root: &Path, record: &Path, exit_code: u8) -> std::path::PathB
                 (
                     "debug".to_owned(),
                     StandInAnswer {
-                        standard_output: json!({"models": [{"slug": CODEX_SMALL_MODEL}]})
+                        standard_output: json!({"models": [{"slug": CODEX_SMALL_MODEL, "visibility": "list", "supported_reasoning_levels": [{"effort": "low"}]}]})
                             .to_string(),
                         ..StandInAnswer::default()
                     },

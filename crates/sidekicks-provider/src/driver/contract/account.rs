@@ -626,8 +626,22 @@ pub enum WindowTurnAnswer {
     Refused,
 }
 
+/// Which model a provider can use to start this limit. A scoped choice also
+/// covers the account's ordinary limits on the same credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowScope {
+    /// Any eligible small model.
+    Account,
+    /// A specific provider model or alias. The driver's catalog must still offer it.
+    Model(String),
+}
+
 /// A sessionless turn that starts the closed windows of one account using its own sign-in.
 pub trait ProviderWindowTurnLegs: Send + Sync {
+    /// Identify the payable scope from the provider's meter. Unknown meters,
+    /// including those requiring separate consent, cannot trigger a paid turn.
+    fn window_scope(&self, auth: Option<ProviderAuthMode>, limit_id: &str) -> Option<WindowScope>;
+
     /// Sends one short message to the provider's smallest model on `provider_account_id`'s
     /// account, using `auth_mode` to select its credential in `folders`. Require
     /// [`WindowTurnReceipt::begin_turn`] at the paid handoff. Confirm the answer on

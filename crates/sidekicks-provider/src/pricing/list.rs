@@ -180,6 +180,26 @@ pub fn decode_price_table(
 }
 
 impl PriceTable {
+    /// Pick the lowest standard input price from eligible catalog rows. For
+    /// ties prefer a known output price, then the lower one. Unpriced rows
+    /// cannot establish that a model is cheaper.
+    pub fn lowest_price<'a, Model: 'a>(
+        &self,
+        models: &'a [Model],
+        id: impl Fn(&'a Model) -> &'a str,
+    ) -> Option<&'a Model> {
+        models
+            .iter()
+            .filter_map(|model| {
+                let row = self.row(id(model))?;
+                let input = row.rate(RateBase::Input, None, None, None)?;
+                let output = row.rate(RateBase::Output, None, None, None);
+                Some(((input, output.is_none(), output), model))
+            })
+            .min_by(|(left, _), (right, _)| left.cmp(right))
+            .map(|(_, model)| model)
+    }
+
     /// The row of exactly this model id; a suffix such as a context-size mark is the driver's to
     /// strip first.
     pub fn row(&self, model_id: &str) -> Option<&PriceRow> {

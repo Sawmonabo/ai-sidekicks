@@ -395,6 +395,7 @@ impl CodexDriver {
             reserved_names: Arc::clone(&services.reserved_names),
             agent_hooks: Arc::clone(&services.ports.agent_hooks),
             session_packs: Arc::clone(&services.ports.session_packs),
+            price_list: Arc::clone(&services.ports.price_list),
             model_windows: Arc::clone(&model_windows),
             spawner: services.spawner.clone(),
             provider_services: Arc::clone(&services.provider_services),

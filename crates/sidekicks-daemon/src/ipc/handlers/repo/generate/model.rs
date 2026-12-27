@@ -7,7 +7,7 @@ use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::CommitTextModel;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
+use sidekicks_contracts::provider::driver::capabilities::find_provider_model_row;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -17,7 +17,6 @@ use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::generation::{GenerationLimits, GenerationTarget};
 use sidekicks_provider::driver::contract::params_and_results::ListModelsParams;
-use sidekicks_provider::pricing::list::{PriceTable, RateBase};
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -127,7 +126,9 @@ impl Generate {
         {
             let ids: Vec<_> = models.iter().map(|model| model.id.as_str()).collect();
             prices.mark_in_use(&ids).await;
-            lowest_price(&models, &prices.table())
+            prices
+                .table()
+                .lowest_price(&models, |model| model.id.as_str())
         } else {
             None
         };
@@ -161,17 +162,4 @@ impl Generate {
             driver,
         })
     }
-}
-
-fn lowest_price<'a>(models: &'a [ProviderModel], prices: &PriceTable) -> Option<&'a ProviderModel> {
-    models
-        .iter()
-        .filter_map(|model| {
-            let row = prices.row(model.id.as_str())?;
-            let input = row.rate(RateBase::Input, None, None, None)?;
-            let output = row.rate(RateBase::Output, None, None, None);
-            Some(((input, output.is_none(), output), model))
-        })
-        .min_by(|(left, _), (right, _)| left.cmp(right))
-        .map(|(_, model)| model)
 }

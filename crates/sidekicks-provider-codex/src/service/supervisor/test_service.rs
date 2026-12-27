@@ -366,6 +366,7 @@ pub(crate) fn test_codex_service_dependencies(
         ),
         agent_hooks: Arc::new(PortRegistration::new("saved agent hooks")),
         session_packs,
+        price_list: Arc::new(PortRegistration::new("price list")),
         model_windows: Arc::new(crate::model_windows::CodexModelWindowCache::new(Arc::new(
             limits,
         ))),

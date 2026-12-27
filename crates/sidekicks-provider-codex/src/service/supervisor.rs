@@ -18,6 +18,7 @@ use sidekicks_provider::driver::mcp_server::private::PrivateMcpServers;
 use sidekicks_provider::driver::ports::StartAccount;
 use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
+use sidekicks_provider::pricing::store::HeldPriceList;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
 use sidekicks_provider::service_log::RunningServiceLog;
@@ -127,6 +128,8 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) agent_hooks: sidekicks_provider::port::agent_hook::AgentHookPort,
     /// The shared project packs, including each account's newly installed plugin IDs.
     pub(crate) session_packs: sidekicks_provider::driver::session_pack::SessionPacks,
+    /// Ranks eligible catalog models for account maintenance.
+    pub(crate) price_list: Arc<PortRegistration<Arc<HeldPriceList>>>,
     /// The driver's shared model windows and measured compaction points.
     pub(crate) model_windows: Arc<crate::model_windows::CodexModelWindowCache>,
     /// The daemon's spawner thread.
@@ -188,8 +191,7 @@ pub(crate) struct CodexServiceDependencies {
 pub(crate) struct CodexServiceSocket {
     /// Where the daemon dials it.
     pub(crate) path: PathBuf,
-    /// The home's own control socket, which a terminal joins: the same as `path`, or the link the
-    /// home's terminal service is pointed at when this service listens on a socket of its own.
+    /// The terminal joins here, via a link when the service uses another socket.
     pub(crate) home_socket: PathBuf,
 }
 
@@ -700,8 +702,7 @@ impl CodexService {
             .await
     }
 
-    // On a joined service the daemon holds no session on any more, Codex's managed daemon it
-    // joined may be free to take over, so the service checks; any other is told nothing.
+    // Let Codex's own daemon take over when no session still holds a joined service.
     fn last_conversation_closed(&self) {
         if self.kind() == CodexServiceKind::Joined && self.lock_routing().is_empty() {
             self.send(SupervisorEvent::LastConversationClosed);
@@ -794,9 +795,8 @@ impl CodexService {
         CodexServiceThreads::begin_claim(&self.threads, Some(session_id))
     }
 
-    /// Answers once Codex sends `thread_id`'s `thread/closed`, or once the connection ends, which
-    /// unloads it too. Armed before the step that leads to the close, so the notice cannot come
-    /// first; dropping it stops the wait.
+    /// Arm before closing the thread. Its close notice or a disconnect ends the wait.
+    /// Dropping the receiver cancels it.
     pub(crate) fn wait_for_thread_closed(&self, thread_id: String) -> oneshot::Receiver<()> {
         self.lock_routing().wait_for_closed(thread_id)
     }

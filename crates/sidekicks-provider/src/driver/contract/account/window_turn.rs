@@ -7,18 +7,20 @@ use std::time::SystemTime;
 
 use tokio::time::Instant;
 
-use super::WindowTurnAnswer;
+use super::{WindowScope, WindowTurnAnswer};
 
 /// An output listener can confirm spend before the process exits or a folder check fails.
 #[derive(Clone)]
 pub struct WindowTurnReceipt(Arc<WindowTurnState>);
 
 struct WindowTurnState {
+    scope: WindowScope,
     deadline: Instant,
     admission: Box<dyn Fn() -> Option<SystemTime> + Send + Sync>,
     withdrawn: AtomicBool,
+    unavailable: AtomicBool,
     token_refused: AtomicBool,
-    sent_at: OnceLock<SystemTime>,
+    sent_at: OnceLock<Option<SystemTime>>,
     answer: OnceLock<WindowTurnAnswer>,
 }
 
@@ -26,17 +28,37 @@ impl WindowTurnReceipt {
     /// The read and all preparation share the observer's deadline. Check `admission`
     /// at dispatch, when the account can still withdraw consent by returning no time.
     pub fn until(
+        scope: WindowScope,
         deadline: Instant,
         admission: impl Fn() -> Option<SystemTime> + Send + Sync + 'static,
     ) -> Self {
         Self(Arc::new(WindowTurnState {
+            scope,
             deadline,
             admission: Box::new(admission),
             withdrawn: AtomicBool::new(false),
+            unavailable: AtomicBool::new(false),
             token_refused: AtomicBool::new(false),
             sent_at: OnceLock::new(),
             answer: OnceLock::new(),
         }))
+    }
+
+    /// The meter this turn must reach on the original account.
+    pub fn scope(&self) -> &WindowScope {
+        &self.0.scope
+    }
+
+    /// A catalog can withdraw a particular model without invalidating an
+    /// independent, due account window. No handoff has started.
+    pub fn decline_model(&self) {
+        self.0.unavailable.store(true, Ordering::Release);
+        self.0.withdrawn.store(true, Ordering::Release);
+    }
+
+    /// Whether the driver could not select the scoped model.
+    pub(crate) fn model_unavailable(&self) -> bool {
+        self.0.unavailable.load(Ordering::Acquire)
     }
 
     /// Stop the turn at this instant and collect any usage it already incurred.
@@ -51,6 +73,9 @@ impl WindowTurnReceipt {
     }
 
     fn admitted_time(&self) -> Option<SystemTime> {
+        if self.was_withdrawn() {
+            return None;
+        }
         let Some(now) = (self.0.admission)() else {
             self.0.withdrawn.store(true, Ordering::Release);
             return None;
@@ -64,7 +89,9 @@ impl WindowTurnReceipt {
         let now = self.admitted_time().ok_or(io::ErrorKind::Interrupted)?;
         // Publish the time before the last deadline check. A start that beats the timeout
         // must already be visible to the observer when it decides whether to await usage.
-        self.0.sent_at.get_or_init(|| now);
+        if self.0.sent_at.get_or_init(|| Some(now)).is_none() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if Instant::now() >= self.deadline() {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -78,7 +105,13 @@ impl WindowTurnReceipt {
 
     /// When the paid start was attempted, before any cleanup or settlement.
     pub(crate) fn sent_at(&self) -> Option<SystemTime> {
-        self.0.sent_at.get().copied()
+        self.0.sent_at.get().copied().flatten()
+    }
+
+    /// Seal an unsent receipt before releasing the durable attempt. A detached
+    /// launch that is still waiting on its queue can no longer enter the handoff.
+    pub(crate) fn close_unsent(&self) -> bool {
+        self.0.sent_at.get_or_init(|| None).is_none()
     }
 
     /// Keep a terminal refusal of this pasted token before cleanup. A retry notice

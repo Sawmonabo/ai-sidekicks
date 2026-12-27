@@ -69,7 +69,6 @@ CREATE TABLE provider_accounts (
   limits_read_at        TEXT,  -- RFC 3339 UTC when the last complete limits read was taken. NULL before the first and for sparse readings. Each stored window on the same credential generation reads back as read no earlier than this (`provider.account.list` takes the later of the two), and a read that changed no window writes only this column, never a `usage.rateLimit.updated` event: the read's time is state, not history, so the screen's `read <time>` stays current without the log growing every few minutes. A rebuild of the window readings leaves it, since it lives on the registry's row
   reset_credits_available INTEGER
                         CHECK(reset_credits_available IS NULL OR reset_credits_available >= 0),  -- a Codex account's redeemable limit resets, `rateLimitResetCredits.availableCount` from its last limits read, which carries the count even with the separate reset-credit detail lookup skipped (Spec-025 §Per-limit provider quota). NULL where the read carried none or on a Claude Code account, which the surface reads as `Check availability`, never as none
-  window_start_sent_at  TEXT,  -- RFC 3339 UTC when the daemon last spent a turn that starts the account's closed windows (the window start, or a pasted Claude token's read by a turn); NULL before the first. A window whose reset lies before it was started by that turn, and a window with no reset remains started until a read reports another reset and it passes, so a restart or a second trigger never spends a second turn on one reset
   memory_import_outcome TEXT
                         CHECK(memory_import_outcome IS NULL
                           OR memory_import_outcome IN ('imported', 'nothingToImport')),  -- the account's one memory import: NULL until it runs, then `imported` with its count and time, or `nothingToImport` with neither. The outcome is kept, and a repeat is refused
@@ -178,7 +177,7 @@ BEGIN
 END;
 ```
 
-The newest quota reading per account, limit and window length. A provider's quota standing is **not one window**: one pinned provider publishes **several distinct limits at a time, more than one of them over the same window length**, so a key of `(account, window length)` cannot hold them — the ones sharing a length would overwrite each other and the survivor would depend on arrival order. The limit identifier is therefore the key and the window length is an attribute of the reading, not part of its identity. Holding the newest reading durably is what lets a client that connects after a reading was taken render quota standing without waiting for the next one.
+The newest quota reading belongs to one account, limit identifier and window length. A label takes the length's place when the provider omits it. Different meters can share a length and a single meter can expose multiple windows.
 
 ```sql
 -- Owner: Plan-023
@@ -202,6 +201,27 @@ CREATE TABLE provider_account_usage_windows (
 
 CREATE UNIQUE INDEX provider_account_usage_windows_key
   ON provider_account_usage_windows(account_id, limit_id, IFNULL(window_mins, label));  -- the window's name is its length, or its label where it has none
+```
+
+Before a paid dispatch, reserve the reported resets that the chosen model can cover. Keep each attempt through restart, missing replies and quota projection rebuilds. Restore its previous mark only if the provider handoff never began. Usage rows require actual reported spend and only a later provider reading confirms a new countdown. Replacing a credential retires its attempts. A restore carries forward only the local login's current attempts where it keeps that login.
+
+```sql
+CREATE TABLE provider_account_window_attempts (
+  account_id TEXT NOT NULL REFERENCES provider_accounts(account_id) ON DELETE CASCADE,
+  credential_generation INTEGER NOT NULL CHECK(credential_generation >= 1),
+  limit_id TEXT NOT NULL,
+  -- IFNULL(window_mins, label) preserves the difference between 60 and '60'.
+  window_key ANY NOT NULL CHECK(typeof(window_key) IN ('integer', 'text')),
+  last_sent TEXT NOT NULL,
+  PRIMARY KEY(account_id, limit_id, window_key)
+) STRICT;
+
+CREATE TRIGGER trg_provider_accounts_retire_window_attempts
+  AFTER UPDATE OF credential_generation ON provider_accounts
+  WHEN NEW.credential_generation != OLD.credential_generation
+BEGIN
+  DELETE FROM provider_account_window_attempts WHERE account_id = NEW.account_id;
+END;
 ```
 
 Spend joins to an account through the run wherever a run exists: a provider run carries the server-stamped `admittedProviderAccountId` on its `agent.run.queued` admission record. **Two** usage kinds carry account identity directly, and both for the same reason — a figure that belongs to an account rather than to a run. `usage.rateLimit.updated` does because provider quota is account-scoped and has no run to join through, and `usage.tokenCount.recorded` does because a turn can be spent on an account with no session at all (the window start, Spec-025 §Credential-home health observation) and because the per-turn projection below is keyed on the account rather than on the run. User identity stays off every usage row either way.
