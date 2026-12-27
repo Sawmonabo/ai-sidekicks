@@ -37,7 +37,7 @@ use sidekicks_session::agent_tree::discussion::{Discussion, Participant};
 use sidekicks_session::agent_tree::lookup::read_helper_by_subagent_id;
 use sidekicks_session::agent_tree::read::resolve_child;
 use sidekicks_session::agent_tree::{
-    agent_queue_handle, can_steer_native, child_queue_agent, latest_child_run,
+    agent_queue_handle, can_steer_native, child_queue_agent, latest_child_run, live_bridge_runs,
 };
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::agents::projection::read_agent_row;
@@ -551,9 +551,13 @@ impl RunQueue {
         };
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         let cancel = match (scope, cancel) {
-            (Some(scope), Some(cancel)) => {
-                Some(scope.guard(&self.providers, &dispatch.agent, cancel)?)
-            }
+            (Some(scope), Some(cancel)) => Some(scope.guard(
+                &self.providers,
+                &dispatch.agent,
+                target.map(|_| session_id),
+                Some(&dispatch.prepared.create_params),
+                cancel,
+            )?),
             (_, cancel) => cancel,
         };
         let parent_run_id = Some(parent);
@@ -595,9 +599,9 @@ impl RunQueue {
                 .pool
                 .read(ReadLength::Short, move |reader| {
                     Ok::<_, QueueError>(
-                        latest_child_run(reader, session_id, agent_id, bound)?
-                            .filter(|(_, state, _)| !state.is_terminal())
-                            .map(|(run, _, _)| run),
+                        live_bridge_runs(reader, session_id, agent_id, bound)?
+                            .into_iter()
+                            .next(),
                     )
                 })
                 .await?;

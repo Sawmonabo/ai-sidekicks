@@ -136,7 +136,7 @@ impl RunQueue {
         self.check_discussion(&target).await?;
         let cancel = if let Some(scope) = scope {
             let entry = compose_agent_entry(target.agent.clone(), ObservedBinding::default());
-            scope.guard(&self.providers, &entry, cancel)?
+            scope.guard(&self.providers, &entry, Some(session_id), None, cancel)?
         } else {
             cancel
         };

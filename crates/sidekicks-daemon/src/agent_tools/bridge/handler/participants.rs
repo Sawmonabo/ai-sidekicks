@@ -37,7 +37,6 @@ impl AgentBridge {
             .upgrade()
             .ok_or("the provider registry stopped")?;
         let bound = self.bound(session);
-        let scope = standing.bridge_scope.clone();
         let targets = self
             .reads
             .read(ReadLength::Long, move |reader| {
@@ -57,13 +56,6 @@ impl AgentBridge {
                     else {
                         continue;
                     };
-                    if let Some(scope) = &scope {
-                        let agent =
-                            compose_agent_entry(target.agent.clone(), ObservedBinding::default());
-                        if !scope.allows_peer(&providers, &agent) {
-                            continue;
-                        }
-                    }
                     rows.push(target);
                 }
                 Ok::<_, CallbackToolPortError>(rows)
@@ -72,6 +64,12 @@ impl AgentBridge {
         // Read native ownership only after releasing the tree snapshot.
         let mut rows = Vec::new();
         for target in targets {
+            if let Some(scope) = &standing.bridge_scope {
+                let agent = compose_agent_entry(target.agent.clone(), ObservedBinding::default());
+                if !scope.allows_peer(&providers, session, &agent) {
+                    continue;
+                }
+            }
             if queue.accepts_discussion(&target).await {
                 let state = if target.state.is_terminal() {
                     "idle"

@@ -7,9 +7,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use crate::admission::agent::{HelperParent, helper_followup};
-use crate::delivery::run_end::failed_delivery;
-use crate::read;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, read_message_words};
@@ -21,7 +18,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_session::agent_tree::store::read_node;
 use sidekicks_session::queue_store::{
-    CurrentLeadRun, QueueItemBody, QueueItemReader, QueueItemRecord,
+    CurrentLeadRun, QueueItemBody, QueueItemOutcome, QueueItemReader, QueueItemRecord,
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::pause::RunPauseError;
@@ -30,9 +27,18 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::{MovedLeftovers, QueueRunLifecycle, log_failure};
+use crate::admission::agent::{HelperParent, helper_followup};
 use crate::admission::next_lead_run::NextLeadRun;
+use crate::delivery::run_end::{failed_delivery, outcome_companions};
 use crate::error::QueueError;
-use crate::recorder::{RetargetRun, session_agent_queued};
+use crate::read;
+use crate::recorder::{QueueRecordError, RetargetRun, session_agent_queued};
+
+enum ChildOpening {
+    Continue,
+    ForwardToInterrupted,
+    NewRun,
+}
 
 impl QueueRunLifecycle {
     pub(super) fn defer_end(&self, session_id: SessionId, run_id: RunId) {
@@ -198,16 +204,15 @@ impl QueueRunLifecycle {
             let mut continuation_error = None;
             if run.reached_by == Some(ChildRunProvenance::BridgeRun) {
                 self.deps.admission.close_child(run_id).await?;
-                if token_stop {
+                if !waiting.is_empty() && (token_stop || run.state == RunState::Interrupted) {
+                    let opening = if token_stop {
+                        ChildOpening::NewRun
+                    } else {
+                        ChildOpening::Continue
+                    };
                     return self
-                        .next_child_run(session_id, run_id, parent, &waiting)
+                        .restart_child(hold, run_id, parent, &waiting, opening)
                         .await;
-                }
-                if !waiting.is_empty() && run.state == RunState::Interrupted {
-                    self.deps
-                        .admission
-                        .start_child(session_id, run_id, parent, None);
-                    return Ok(());
                 }
             } else if !waiting.is_empty()
                 && run.state == RunState::Interrupted
@@ -249,13 +254,7 @@ impl QueueRunLifecycle {
                 }
                 None => failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None),
             };
-            for item in waiting {
-                delivery.forget(&[item.id]);
-                self.deps
-                    .recorder
-                    .record_outcome(&item, outcome.clone(), &WireInstant::now())
-                    .await?;
-            }
+            self.finish_child_messages(&waiting, outcome).await?;
             return match continuation_error {
                 Some(error) => Err(error.into()),
                 None => Ok(()),
@@ -316,13 +315,79 @@ impl QueueRunLifecycle {
         self.move_leftovers(hold, run_id, current, waiting).await
     }
 
+    // Settle all messages before waking any successor, including a failed restart
+    // that leaves the run interrupted and has no state change of its own.
+    async fn finish_child_messages(
+        &self,
+        waiting: &[QueueItemRecord],
+        outcome: QueueItemOutcome,
+    ) -> Result<(), QueueError> {
+        let Some(first) = waiting.first() else {
+            return Ok(());
+        };
+        let ends = outcome_companions(
+            waiting.iter().map(|item| (item, &outcome)),
+            &WireInstant::now(),
+        )
+        .map_err(QueueRecordError::from)?;
+        self.deps.recorder.record_ends(ends).await?;
+        for item in waiting {
+            self.deps.delivery.forget(&[item.id]);
+        }
+        self.deps.recorder.raise_committed(waiting, false);
+        self.deps.admission.note_run_change(first.session_id);
+        Ok(())
+    }
+
+    // A sibling may have taken the place since the send, including during recovery.
+    // Keep the hold until either a new queued row or the pending continue owns it.
+    async fn restart_child(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        run_id: RunId,
+        parent: RunId,
+        waiting: &[QueueItemRecord],
+        opening: ChildOpening,
+    ) -> Result<(), QueueError> {
+        let session_id = *hold.key();
+        let admission = &self.deps.admission;
+        if let Err(error) = admission.check_child_restart(hold, run_id).await {
+            if !matches!(error, QueueError::Refused(_)) {
+                return Err(error);
+            }
+            let outcome =
+                failed_delivery(QueueItemDeliveryFailureCause::ContinueFailed, Some(&error));
+            return self.finish_child_messages(waiting, outcome).await;
+        }
+        let next = match opening {
+            ChildOpening::Continue => run_id,
+            ChildOpening::ForwardToInterrupted => {
+                self.deps
+                    .recorder
+                    .record_retarget(
+                        RetargetRun::InterruptedChild(run_id),
+                        waiting,
+                        &WireInstant::now(),
+                    )
+                    .await?;
+                run_id
+            }
+            ChildOpening::NewRun => {
+                self.next_child_run(session_id, run_id, parent, waiting)
+                    .await?
+            }
+        };
+        admission.start_child(session_id, next, parent, None);
+        Ok(())
+    }
+
     async fn next_child_run(
         &self,
         session_id: SessionId,
         run_id: RunId,
         parent: RunId,
         waiting: &[QueueItemRecord],
-    ) -> Result<(), QueueError> {
+    ) -> Result<RunId, QueueError> {
         let (agent, account) = self
             .deps
             .pool
@@ -341,10 +406,7 @@ impl QueueRunLifecycle {
             .recorder
             .record_next_run(queued, waiting, &WireInstant::now())
             .await?;
-        self.deps
-            .admission
-            .start_child(session_id, next, parent, None);
-        Ok(())
+        Ok(next)
     }
 
     // Preserve both queue position and transcript identity when the helper lost its turn.
@@ -433,20 +495,13 @@ impl QueueRunLifecycle {
                     let Some(parent) = parent else {
                         return Ok(false);
                     };
-                    if state == RunState::Interrupted && can_continue {
-                        self.deps
-                            .recorder
-                            .record_retarget(
-                                RetargetRun::InterruptedChild(run_id),
-                                &followups,
-                                &WireInstant::now(),
-                            )
-                            .await?;
-                        admission.start_child(session_id, run_id, parent, None);
+                    let opening = if state == RunState::Interrupted && can_continue {
+                        ChildOpening::ForwardToInterrupted
                     } else {
-                        self.next_child_run(session_id, run_id, parent, &followups)
-                            .await?;
-                    }
+                        ChildOpening::NewRun
+                    };
+                    self.restart_child(hold, run_id, parent, &followups, opening)
+                        .await?;
                 } else {
                     self.deps
                         .recorder

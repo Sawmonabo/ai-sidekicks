@@ -336,15 +336,19 @@ impl CodexProxy {
         .then(|| first.clone())
     }
 
-    /// Check the original registration too. Removing a declaration and adding one with the
-    /// same name can invalidate its lifetime before the next table reaches the conversation.
-    pub(super) fn granted(
+    /// Apply this caller's tool list to the original registration.
+    pub(crate) fn granted(
         &self,
         binding: &McpServerBindingRef,
         access: &crate::tools::CodexToolAccess,
     ) -> bool {
-        !access.denies(binding.server_name().as_str())
-            && self.admits(binding)
+        let name = binding.server_name().as_str();
+        !access.denies(name) && self.is_server_name(name) && self.current_registration(binding)
+    }
+
+    /// A removal can invalidate a declaration before the next table reaches this conversation.
+    pub(crate) fn current_registration(&self, binding: &McpServerBindingRef) -> bool {
+        self.admits(binding)
             && lock(&self.tool_settings)
                 .lifetimes
                 .get(binding.server_name())

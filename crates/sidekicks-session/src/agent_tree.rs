@@ -13,6 +13,7 @@ use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemState;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
@@ -67,13 +68,21 @@ static LATEST_CHILD_RUN: LazyLock<String> = LazyLock::new(|| {
 
 static LIVE_BRIDGE_RUNS: LazyLock<String> = LazyLock::new(|| {
     child_runs_sql(&format!(
-        "r.reached_by = '{}' AND r.state NOT IN ({}) ORDER BY queued.sequence DESC",
+        "r.reached_by = '{}' AND (r.state NOT IN ({}) OR
+           (r.state = '{}' AND EXISTS (
+               SELECT 1 FROM queue_items AS waiting
+                WHERE waiting.session_id = r.session_id AND waiting.target_run_id = r.run_id
+                  AND waiting.state = '{}')))
+         ORDER BY queued.sequence DESC",
         <&'static str>::from(ChildRunProvenance::BridgeRun),
         *RUN_TERMINAL_STATES_SQL,
+        <&'static str>::from(RunState::Interrupted),
+        <&'static str>::from(QueueItemState::Queued),
     ))
 });
 
-/// A handle's unfinished runs, newest first so a stop cancels each task before its predecessor.
+/// A handle's unfinished runs, including interrupted turns with a pending opening.
+/// Newest first so a stop cancels each task before its predecessor.
 /// Fails if SQLite refuses the read or a stored run id cannot be decoded.
 pub fn live_bridge_runs(
     reader: &Connection,

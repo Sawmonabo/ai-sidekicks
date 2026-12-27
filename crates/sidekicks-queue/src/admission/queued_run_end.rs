@@ -11,6 +11,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{
     QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason,
 };
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -22,7 +23,7 @@ use sidekicks_session::draft_store::returned_messages_statement;
 use sidekicks_session::interventions::interrupt_queue::QueuedChildStop;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemOutcome, QueueItemRecord};
 use sidekicks_session::run::engine::errors::RunEngineError;
-use sidekicks_session::run::read::read_turn_taken_through;
+use sidekicks_session::run::read::{RunStateReader, read_turn_taken_through};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::start_request::{DaemonStopRefusal, RunningCompanions};
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions, RunWriteError};
@@ -30,6 +31,7 @@ use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::settle_all::SettleFailures;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
@@ -293,11 +295,11 @@ impl QueueAdmission {
             .await
     }
 
-    /// Stops a queued helper in the same write as its canceled opening. A start that got there
-    /// first must instead be interrupted by its driver.
+    /// Stops a queued helper or an unclaimed bridge restart with its canceled opening.
+    /// A start that got there first must instead be interrupted by its driver.
     pub(crate) async fn stop_queued_child(
         &self,
-        hold: &KeyHold<'_, SessionId>,
+        session_id: SessionId,
         run_id: RunId,
         cancel: Option<AppendCancellation>,
     ) -> Result<QueuedChildStop, QueueError> {
@@ -305,20 +307,53 @@ impl QueueAdmission {
             intended_close: None,
             trigger: Some(StopTrigger::StopAll),
         };
-        let outcomes = self
-            .read_waiting(run_id)
-            .await?
+        let mut end = RunStateChange::new(run_id, stopped);
+        let (hold, run) = loop {
+            let hold = self.deps.session_lock.hold_checked(session_id).await?;
+            let run = self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>(RunStateReader::new(reader).read_run_parentage(&run_id)?)
+                })
+                .await?;
+            // A continue stays interrupted until the driver accepts its opening. After
+            // the claim, settle off the hold and recheck even if the start failed.
+            if run
+                .as_ref()
+                .is_some_and(|run| run.state == RunState::Interrupted)
+                && self.is_starting(run_id)
+                && self.deps.openings.get(run_id).is_some()
+            {
+                drop(hold);
+                self.settled(run_id).await;
+                continue;
+            }
+            break (hold, run);
+        };
+        let waiting = self.read_waiting(run_id).await?;
+        if let Some(run) = run
+            && run.state == RunState::Interrupted
+        {
+            if run.reached_by != Some(ChildRunProvenance::BridgeRun) || waiting.is_empty() {
+                return Ok(QueuedChildStop::Started);
+            }
+            if self.deps.delivery.is_held_for_interrupt(run_id)
+                || self.deps.delivery.has_pending_receipt(run_id)
+                || waiting.iter().any(|item| {
+                    self.deps.delivery.is_reserved(item) || self.deps.delivery.is_handed(&item.id)
+                })
+            {
+                return Err(QueueError::SettlementPending(run_id));
+            }
+            end.expected_state = Some(RunState::Interrupted);
+        }
+        let outcomes = waiting
             .into_iter()
             .map(|item| (item, QueueItemOutcome::Canceled))
             .collect();
         match self
-            .end_queued_run(
-                hold,
-                RunStateChange::new(run_id, stopped),
-                outcomes,
-                Vec::new(),
-                cancel,
-            )
+            .end_queued_run(&hold, end, outcomes, Vec::new(), cancel)
             .await
         {
             Ok(()) => Ok(QueuedChildStop::Stopped),
@@ -464,8 +499,8 @@ impl QueueAdmission {
         Ok(())
     }
 
-    // Writes `end`, expected from `queued`, with each of `outcomes` and then `statements` in the
-    // same write, then releases the run's place and raises the messages' queues.
+    // Writes the end from queued or interrupted with the outcomes and statements, then
+    // releases the run's place and raises the messages' queues.
     async fn end_queued_run(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -492,7 +527,7 @@ impl QueueAdmission {
         companions: RunWriteCompanions,
         items: &[QueueItemRecord],
     ) -> Result<(), QueueError> {
-        end.expected_state = Some(RunState::Queued);
+        end.expected_state.get_or_insert(RunState::Queued);
         let run_id = end.run_id;
         let result = self.deps.engine.transition(end, companions).await;
         if result.is_ok() || result.as_ref().is_err_and(failed_after_end) {

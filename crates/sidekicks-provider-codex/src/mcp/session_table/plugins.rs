@@ -286,13 +286,7 @@ impl CodexLoadedServers {
                 continue;
             };
             let name = server_name.as_str();
-            if !selected.is_enabled
-                || is_kept_by_codex(name)
-                || settings
-                    .agent_settings
-                    .as_ref()
-                    .is_some_and(|agent| !agent.allows_tool(name))
-            {
+            if !selected.is_enabled || is_kept_by_codex(name) {
                 continue;
             }
             let Some(server) = installed

@@ -421,6 +421,7 @@ impl CodexSessionRecord {
                 agent_hooks: Arc::default(),
                 proxy: Arc::new(crate::mcp::proxy::CodexProxy::new(
                     self.on_mcp_server_status.clone(),
+                    Arc::clone(&held.callback_tools.proxy.callback_names),
                 )),
                 ..held.callback_tools.clone()
             })

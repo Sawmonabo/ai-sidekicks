@@ -71,11 +71,15 @@ impl CodexToolAccess {
     }
 
     /// Authorize the destination on the authenticated route, including on a delayed call.
-    pub(crate) fn permits(&self, target: &AgentToolTarget) -> bool {
+    pub(crate) fn permits(
+        &self,
+        target: &AgentToolTarget,
+        proxy: &crate::mcp::proxy::CodexProxy,
+    ) -> bool {
         match target {
             AgentToolTarget::Callback(name) => is_task_control(name) || !self.denies(name),
             AgentToolTarget::Page => false,
-            AgentToolTarget::Server(binding) => !self.denies(binding.server_name().as_str()),
+            AgentToolTarget::Server(binding) => proxy.granted(binding, self),
         }
     }
 
@@ -85,9 +89,7 @@ impl CodexToolAccess {
         let bindings = lock(&proxy.bindings).values().cloned().collect::<Vec<_>>();
         let servers = bindings
             .into_iter()
-            .filter(|binding| {
-                self.permits(&AgentToolTarget::Server(binding.clone())) && proxy.admits(binding)
-            })
+            .filter(|binding| proxy.granted(binding, self))
             .collect();
         let original = Arc::downgrade(proxy);
         BridgeScope::new(
@@ -98,7 +100,7 @@ impl CodexToolAccess {
             move |binding| {
                 original
                     .upgrade()
-                    .is_some_and(|proxy| proxy.admits(binding))
+                    .is_some_and(|proxy| proxy.current_registration(binding))
             },
         )
     }

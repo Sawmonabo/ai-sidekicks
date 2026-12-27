@@ -18,6 +18,45 @@ use crate::thread::settings::tool_servers::changed_route;
 use crate::transport::connection::CodexAppServerConnection;
 
 impl CodexProxy {
+    /// An explicit tool list names a server only outside the built-in and callback catalog.
+    pub(crate) fn is_server_name(&self, name: &str) -> bool {
+        !self.callback_names.contains(name)
+            && !crate::tools::CODEX_BUILT_IN_TOOLS
+                .iter()
+                .any(|&(tool, _)| tool == name)
+    }
+
+    /// Resource requests carry a server name and no caller metadata at the MCP connection.
+    /// Accept the exact active wire name only, never the disabled original of an alias.
+    pub(crate) fn permits_resource(
+        &self,
+        server: Option<&str>,
+        access: &crate::tools::CodexToolAccess,
+    ) -> bool {
+        let bindings = {
+            let bindings = lock(&self.bindings);
+            match server {
+                Some(wire) => {
+                    let names = lock(&self.names);
+                    let declared = names
+                        .get(wire)
+                        .cloned()
+                        .or_else(|| McpServerName::new(wire.to_owned()).ok());
+                    let Some(binding) = declared.as_ref().and_then(|name| bindings.get(name))
+                    else {
+                        return false;
+                    };
+                    if wire_name(&names, binding.server_name()) != wire {
+                        return false;
+                    }
+                    vec![binding.clone()]
+                }
+                None => bindings.values().cloned().collect(),
+            }
+        };
+        !bindings.is_empty() && bindings.iter().all(|binding| self.granted(binding, access))
+    }
+
     /// Use a bound server's exact connection and hold its confirmed payer through every page.
     /// Native servers without a route have no payer registered here.
     pub(in crate::mcp) fn resource_name(

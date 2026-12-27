@@ -274,10 +274,7 @@ pub async fn stop_child_run(
         }
         Err(error) => return StopAnswer::Retryable(describe_error(&error)),
     };
-    if run.state.is_terminal() {
-        return StopAnswer::AlreadyEnded;
-    }
-    if run.state == RunState::Queued {
+    if matches!(run.state, RunState::Queued | RunState::Interrupted) {
         match interventions
             .queue
             .stop_queued_child(run_id, cancel.clone())
@@ -297,6 +294,8 @@ pub async fn stop_child_run(
             }
             Err(error) => return StopAnswer::Retryable(describe_error(error.as_ref())),
         }
+    } else if run.state.is_terminal() {
+        return StopAnswer::AlreadyEnded;
     }
     let interrupt =
         AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {

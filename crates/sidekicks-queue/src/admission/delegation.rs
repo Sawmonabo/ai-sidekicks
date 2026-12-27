@@ -1,6 +1,7 @@
-//! Direct and native starts share the queue's per-session hold. Only a native
-//! call can leave that hold before its child appears in the session tree.
+//! Direct and native starts share the queue's per-session hold. Pending native calls
+//! and interrupted runs being reopened count until the tree records their starts.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
 
@@ -103,6 +104,16 @@ impl QueueAdmission {
         Ok(())
     }
 
+    /// Check a child's original ancestry before accepting or restarting its next opening.
+    pub(crate) async fn check_child_restart(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        run_id: RunId,
+    ) -> Result<(), QueueError> {
+        self.needs_place(hold, ChildStart::Restart(run_id)).await?;
+        Ok(())
+    }
+
     async fn needs_place(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -118,6 +129,7 @@ impl QueueAdmission {
             .filter(|call| call.session_id == session_id)
             .cloned()
             .collect::<Vec<_>>();
+        let starting: HashSet<RunId> = self.lock().starts.keys().copied().collect();
         let capacity = self
             .deps
             .pool
@@ -126,7 +138,7 @@ impl QueueAdmission {
                 move |reader| -> Result<_, Box<dyn Error + Send + Sync>> {
                     let snapshot = reader.unchecked_transaction()?;
                     Ok(child_capacity(
-                        &snapshot, session_id, bound, &limits, &pending, start,
+                        &snapshot, session_id, bound, &limits, &pending, &starting, start,
                     )?)
                 },
             )

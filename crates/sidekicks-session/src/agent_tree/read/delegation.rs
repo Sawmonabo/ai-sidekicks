@@ -2,6 +2,7 @@
 //! caller's provider. A bridge child adds a provider and keeps its ancestors.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 
 use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::AgentId;
@@ -9,6 +10,7 @@ use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::machine::settings::ProviderKnobValues;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::run_control::NativeHelperStart;
 
@@ -16,8 +18,7 @@ use super::{AgentTreeReadError, AncestryWalk, SessionTree};
 use crate::agents::projection::read_agent_row;
 use crate::run::agent::{RunAgentReader, read_session_lead};
 
-/// A start under the queue's session hold. Only a native call needs a place
-/// between permission and registration. Direct starts record their run under the hold.
+/// A start under the queue's session hold. A new direct run is queued before release.
 pub enum ChildStart {
     /// A new conversation or another turn of an existing one.
     Direct {
@@ -26,6 +27,8 @@ pub enum ChildStart {
         /// The existing conversation, if any.
         target: Option<AgentId>,
     },
+    /// Another opening after a child released its place. Keep the original parent.
+    Restart(RunId),
     /// A provider tool call about to be allowed.
     Native(NativeHelperStart),
 }
@@ -42,15 +45,29 @@ pub enum Capacity {
 
 /// Check the caller and each ancestor against the same snapshot as the
 /// currently running children. Fails if a required relationship cannot be read.
-pub fn child_capacity(
+pub fn child_capacity<Hasher: BuildHasher>(
     reader: &Connection,
     session_id: SessionId,
     read_bound: i64,
     limits: &ProviderKnobValues,
     pending: &[NativeHelperStart],
+    starting: &HashSet<RunId, Hasher>,
     start: ChildStart,
 ) -> Result<Capacity, AgentTreeReadError> {
     let tree = SessionTree::read(reader, &session_id, read_bound)?;
+    let (parent, target) = match &start {
+        ChildStart::Direct { parent, target } => (Some(*parent), *target),
+        ChildStart::Restart(run_id) => {
+            let run = tree.run(*run_id)?;
+            // A held native callback continues in its existing provider process.
+            if run.reached_by == Some(ChildRunProvenance::ProviderSubagent) {
+                return Ok(Capacity::Unmetered);
+            }
+            let agent = RunAgentReader::new(reader).read_agent(&session_id, run_id)?;
+            (Some(super::own_run_parent(run.parent_run_id)?), Some(agent))
+        }
+        ChildStart::Native(call) => (call.parent, None),
+    };
     let mut ancestry = AncestryWalk {
         tree: &tree,
         agents: RunAgentReader::new(reader),
@@ -67,10 +84,7 @@ pub fn child_capacity(
             agent_id: lead.agent_id,
         }])
     };
-    let caller = path(match &start {
-        ChildStart::Direct { parent, .. } => Some(*parent),
-        ChildStart::Native(call) => call.parent,
-    })?;
+    let caller = path(parent)?;
     let mut applying_exception =
         matches!(&start, ChildStart::Native(call) if call.exempt_from_parallel_limit);
     let mut remaining = HashMap::new();
@@ -82,7 +96,7 @@ pub fn child_capacity(
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let knobs = limits.knobs_of(&agent.binding.provider_name);
             if let Some(limit) = knobs.helpers_at_once_limit() {
-                if limit.get() == 0 && matches!(&start, ChildStart::Direct { .. }) {
+                if limit.get() == 0 && !matches!(&start, ChildStart::Native(_)) {
                     return Ok(Capacity::Full(
                         "Sidekick delegation is turned off for this provider.",
                     ));
@@ -131,11 +145,15 @@ pub fn child_capacity(
     // Workflow steps have their own trees and do not consume a helper place.
     let mut active = HashSet::new();
     for (&run_id, run) in &tree.runs {
-        if run.state.is_terminal() || run.reached_by != Some(ChildRunProvenance::BridgeRun) {
+        // A restart has no new queued row. Its start owns the place until the run is live.
+        let restarting = run.state == RunState::Interrupted && starting.contains(&run_id);
+        if run.reached_by != Some(ChildRunProvenance::BridgeRun)
+            || (run.state.is_terminal() && !restarting)
+        {
             continue;
         }
         let agent = ancestry.agents.read_agent(&session_id, &run_id)?;
-        if matches!(&start, ChildStart::Direct { target:Some(id), .. } if *id == agent) {
+        if target == Some(agent) {
             return Ok(Capacity::Unmetered);
         }
         if active.insert(agent) {

@@ -99,6 +99,8 @@ impl InterruptQueue for EngineQueue {
         run_id: RunId,
         cancel: Option<AppendCancellation>,
     ) -> BoxFuture<'_, Result<QueuedChildStop, InterruptQueueError>> {
+        use crate::run::engine::errors::RunEngineError;
+        use crate::run::refusals::RunRefusal;
         use crate::run::state_change::{RunStateChange, RunWriteCompanions};
         use sidekicks_contracts::run::control::StopTrigger;
         use sidekicks_contracts::run::state::RunState;
@@ -116,8 +118,13 @@ impl InterruptQueue for EngineQueue {
                 cancel_before_queue: cancel,
                 ..RunWriteCompanions::default()
             };
-            self.engine.transition(change, companions).await?;
-            Ok(QueuedChildStop::Stopped)
+            match self.engine.transition(change, companions).await {
+                Ok(_) => Ok(QueuedChildStop::Stopped),
+                Err(RunEngineError::Refused(
+                    RunRefusal::InvalidTransition { .. } | RunRefusal::AlreadyEnded { .. },
+                )) => Ok(QueuedChildStop::Started),
+                Err(error) => Err(InterruptQueueError::from(error)),
+            }
         }
         .boxed()
     }

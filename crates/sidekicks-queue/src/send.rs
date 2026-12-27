@@ -581,6 +581,13 @@ impl QueueSends {
     ) -> Result<QueueItemRecord, QueueError> {
         let session_id = *hold.key();
         let run_id = item.target_run_id;
+        // Limit releases already own their receipt. Settlement checks them before reopening.
+        if release.is_none() && matches!(route, SendRoute::InterruptedChild) {
+            self.deps
+                .admission
+                .check_child_restart(hold, run_id)
+                .await?;
+        }
         let retries = if let Some(id) = replaces {
             let old = self
                 .replacement_target(session_id, id, item.child_handle.clone())

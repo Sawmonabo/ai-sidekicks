@@ -302,11 +302,14 @@ pub(in crate::session) async fn compose_codex_call_table(
         {
             return false;
         }
-        server.is_enabled &= !DAEMON_TOOL_SERVER_NAMES.contains(&binding.server_name().as_str())
-            && settings
-                .agent_settings
-                .as_ref()
-                .is_none_or(|agent| agent.allows_tool(binding.server_name().as_str()));
+        let name = binding.server_name().as_str();
+        server.is_enabled &= !DAEMON_TOOL_SERVER_NAMES.contains(&name)
+            && settings.agent_settings.as_ref().is_none_or(|agent| {
+                agent.tool_allowlist.is_none()
+                    || (agent.allows_tool(name)
+                        && opened
+                            .is_some_and(|host| host.callback_tools.proxy.is_server_name(name)))
+            });
         true
     });
     let settings = &effective;

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{
-    AgentDefinitionId, AgentDefinitionOrigin, AgentNativeAccess, AgentNativeRole, ToolName,
+    AgentDefinitionId, AgentDefinitionOrigin, AgentId, AgentNativeAccess, AgentNativeRole, ToolName,
 };
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -26,6 +26,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
+use super::agent_tools::AgentToolTarget;
 use super::attachments::{AttachmentResolver, compose_message_text, resolve_message_attachments};
 use super::contract::error::DriverError;
 use super::ports::{MessageReceipt, MessageTakenListener};
@@ -277,6 +278,9 @@ impl PackAgent {
 pub type NativeCallbackSelector =
     fn(&AgentNativeAccess, Option<&[ToolName]>, &str) -> Option<String>;
 
+/// Checks a target against the same live conversation and registration until admission.
+pub type PeerToolCheck = Arc<dyn Fn(&AgentToolTarget) -> bool + Send + Sync>;
+
 /// The original native conversation and its last own run. The sender of a
 /// discussion message need not be the parent paying for this helper's work.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,6 +341,12 @@ pub trait NativeHelpers {
     /// A driver that reads its own file's selectors takes responsibility for interpreting
     /// those names. Application lists still require a catalog entry.
     fn native_callback_selector(&self) -> Option<NativeCallbackSelector> {
+        None
+    }
+
+    /// Capture the addressed conversation's current registrations. Without evidence
+    /// of the destination, a caller cannot delegate access to an external server.
+    fn peer_tool_check(&self, _session: SessionId, _agent: AgentId) -> Option<PeerToolCheck> {
         None
     }
 

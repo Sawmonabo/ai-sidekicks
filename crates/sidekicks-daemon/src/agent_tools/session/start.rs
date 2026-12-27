@@ -29,6 +29,7 @@ use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
+use sidekicks_session::agent_tree::read::invocation::read_child_invocation;
 use sidekicks_session::create::fork::SessionForkSettings;
 use sidekicks_session::create::{SessionModelChoice, session_lead};
 use sidekicks_session::messaging::receipts::{self, Destination};
@@ -260,7 +261,8 @@ impl SessionToolExecutor {
         listing: &SessionDirectoryListing,
         request: &SessionStartArguments,
     ) -> ToolResult<StartSettings> {
-        let caller_provider = listing.provider(call)?;
+        let caller = self.actions.tasks.caller_of(call).await?;
+        let caller_provider = caller.provider;
         let inherited = if request.from_session.is_some() {
             None
         } else if call.terminal.is_some() {
@@ -272,6 +274,25 @@ impl SessionToolExecutor {
                 .transpose()
                 .map_err(AgentToolError::failed)?
                 .map(|id| selected_lead(&caller_provider, id))
+        } else if caller.child {
+            let session = call.session_id;
+            let run = call.run_id;
+            let bound =
+                session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
+            let binding = self
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    let snapshot = reader.unchecked_transaction()?;
+                    read_child_invocation(&snapshot, &session, run, bound)
+                        .map_err(AgentToolError::failed)?
+                        .ok_or_else(|| AgentToolError::Refused("The calling run ended.".into()))
+                })
+                .await?;
+            (binding.provider_name == caller_provider).then(|| {
+                let mut lead = selected_lead(&caller_provider, binding.model_id);
+                lead.effort = binding.effort;
+                lead
+            })
         } else {
             let (lead, pending) = self.hosted_lead(call.session_id).await?;
             (!pending && lead.provider_name == caller_provider).then_some(lead)

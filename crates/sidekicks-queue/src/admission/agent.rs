@@ -31,7 +31,7 @@ use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_session::agent_tree::lookup::helper_owner;
 use sidekicks_session::agent_tree::store::AgentTreeNode;
-use sidekicks_session::agent_tree::{latest_child_run, live_bridge_runs};
+use sidekicks_session::agent_tree::{agent_queue_handle, latest_child_run, live_bridge_runs};
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::driver_resolution::resolve_admitted_account;
@@ -54,6 +54,7 @@ use sidekicks_workspace::working_folder::read_working_folder;
 use super::opening::{DriverOpening, OpeningItem, read_step_bound};
 use super::{Placed, QueueAdmission, opening_words};
 use crate::agent_switch::prepare_delivery;
+use crate::changes::QueueKey;
 use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
@@ -100,7 +101,8 @@ pub(crate) struct Dispatch {
     workflow_run_id: Option<WorkflowRunId>,
     /// The directory used to prepare this exact opening.
     pub(crate) working_folder: PathBuf,
-    prepared: Arc<SessionProviderOpening>,
+    /// The same tool registrations checked at admission and sent to the driver.
+    pub(crate) prepared: Arc<SessionProviderOpening>,
 }
 
 /// A bridge keeps the conversation through its most recent recorded binding.
@@ -397,13 +399,17 @@ impl QueueAdmission {
                         );
                     }
                     super::log_failure(session_id, run_id, &error, "continuing a helper");
-                } else {
-                    admission
-                        .settle_failed_start(session_id, run_id, error)
-                        .await;
+                    // Release the pending start before another send can take the hold.
+                    admission.finish(run_id, &done);
+                    admission.note_run_change(session_id);
+                    return;
                 }
+                admission
+                    .settle_failed_start(session_id, run_id, error)
+                    .await;
             }
             admission.finish(run_id, &done);
+            admission.note_run_change(session_id);
         });
     }
 
@@ -421,46 +427,47 @@ impl QueueAdmission {
                 Ok::<_, QueueError>(QueueItemReader::new(reader).bridge_task(&session_id, &run_id)?)
             })
             .await?;
-        if let Some(mut previous) = task.as_ref().and_then(|task| task.after_run_id) {
+        if task
+            .as_ref()
+            .is_some_and(|task| task.after_run_id.is_some())
+        {
+            let agent = self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>(
+                        RunAgentReader::new(reader).read_agent(&session_id, &run_id)?,
+                    )
+                })
+                .await?;
             let mut changes = self.run_changes.follow(session_id);
+            let mut messages = self.deps.signals.change_count(&QueueKey {
+                session_id,
+                child_handle: Some(agent_queue_handle(agent)),
+            });
             let mut stopping = self.stopping.subscribe();
             loop {
-                if read::run_state(&self.deps.pool, previous)
-                    .await?
-                    .is_none_or(RunState::is_terminal)
-                {
-                    // A canceled task can finish ahead of the run it was waiting on.
-                    let bound = session_read_bound(
-                        &*self.deps.read_damaged_from_sequence,
-                        &session_id,
-                        None,
-                    );
-                    let predecessor = self
-                        .deps
-                        .pool
-                        .read(ReadLength::Short, move |reader| {
-                            let agent =
-                                RunAgentReader::new(reader).read_agent(&session_id, &run_id)?;
-                            let runs = live_bridge_runs(reader, session_id, agent, bound)?;
-                            let older = runs.windows(2).find(|pair| pair[0] == run_id);
-                            Ok::<_, QueueError>(older.map(|pair| pair[1]))
-                        })
-                        .await?;
-                    let Some(earlier) = predecessor else {
-                        break;
-                    };
-                    previous = earlier;
-                    continue;
-                }
-                if read::run_state(&self.deps.pool, run_id)
-                    .await?
-                    .is_none_or(RunState::is_terminal)
-                {
+                // A canceled task can finish ahead of its predecessor. A failed restart
+                // can leave the interrupted state unchanged and settle only its opening.
+                let bound =
+                    session_read_bound(&*self.deps.read_damaged_from_sequence, &session_id, None);
+                let runs = self
+                    .deps
+                    .pool
+                    .read(ReadLength::Short, move |reader| {
+                        Ok::<_, QueueError>(live_bridge_runs(reader, session_id, agent, bound)?)
+                    })
+                    .await?;
+                let Some(place) = runs.iter().position(|id| *id == run_id) else {
                     return Ok(());
+                };
+                if place + 1 == runs.len() {
+                    break;
                 }
                 tokio::select! {
                     _ = stopping.wait_for(|stopping| *stopping) => return Ok(()),
                     changed = changes.changed() => if changed.is_err() { return Ok(()); },
+                    changed = messages.changed() => if changed.is_err() { return Ok(()); },
                 }
             }
         }

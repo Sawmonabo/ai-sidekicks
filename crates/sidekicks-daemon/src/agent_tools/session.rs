@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use sidekicks_agent::tools::session::SessionReference;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::registry::HandlerError;
@@ -100,14 +99,6 @@ impl SessionDirectoryListing {
         self.entries
             .iter()
             .find(|entry| entry.identifies(&call.session_id))
-    }
-
-    fn provider(&self, call: &CallbackToolInvocation) -> ToolResult<ProviderId> {
-        call.terminal
-            .as_ref()
-            .map(|terminal| terminal.provider.clone())
-            .or_else(|| self.caller(call).map(|entry| entry.provider.clone()))
-            .ok_or_else(|| AgentToolError::Refused("The calling session ended.".into()))
     }
 }
 

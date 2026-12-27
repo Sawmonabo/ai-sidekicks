@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::{Value, json};
-use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName};
+use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpServerName};
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
 use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolTarget};
@@ -33,6 +33,7 @@ use crate::mcp::loads::ClaudeMcpRestrictions;
 use crate::run::start::ClaudeRunStart;
 use crate::session::arrivals::ClaudeRoutedFrame;
 use crate::session::permission_level::claude_level_of_mode;
+use crate::session::rules::compose_claude_tool_server_name;
 use crate::session::state::{
     CLAUDE_THREAD_FRAME_ROUTER_CONFIG, ClaudeToolCallThread, LiveClaudeSession,
 };
@@ -401,7 +402,7 @@ impl LiveClaudeSession {
             if limits.restricted()
                 && matches!(name.as_str(), AGENT_RUN | AGENT_MESSAGE | AGENT_LIST)
             {
-                let (declarations, lifetimes, servers) = {
+                let (servers, current) = {
                     let readings = lock(&self.mcp_server_readings);
                     let servers = readings
                         .bindings
@@ -414,13 +415,8 @@ impl LiveClaudeSession {
                         })
                         .map(|(_, binding)| binding.clone())
                         .collect();
-                    (
-                        readings.declarations.clone(),
-                        readings.lifetimes.clone(),
-                        servers,
-                    )
+                    (servers, self.bridge_server_check(&readings))
                 };
-                let live = Arc::downgrade(self);
                 standing.bridge_scope = Some(Arc::new(BridgeScope::new(
                     &crate::DESCRIPTOR,
                     |name| limits.allows_builtin(name),
@@ -430,18 +426,7 @@ impl LiveClaudeSession {
                         .filter(|tool| limits.allows_callback(&tool.name))
                         .map(|tool| tool.name.clone()),
                     servers,
-                    move |binding| {
-                        live.upgrade().is_some_and(|live| {
-                            let readings = lock(&live.mcp_server_readings);
-                            let name = binding.server_name();
-                            readings.is_current(&declarations)
-                                && readings.same_binding(name, Some(binding), lifetimes.get(name))
-                                && lifetimes
-                                    .get(name)
-                                    .is_none_or(McpBindingLifetime::is_current)
-                                && readings.switched_on(name) == Some(true)
-                        })
-                    },
+                    current,
                 )));
             }
         }
@@ -476,6 +461,34 @@ impl LiveClaudeSession {
             tool_call_id: ToolCallId::new(id.to_owned()).ok(),
             opening_tool_name,
         })
+    }
+
+    /// A native selector must identify the same declaration on both sides of a message.
+    /// Distinct names that fold to one selector cannot establish that identity.
+    pub(crate) fn bridge_server_check(
+        self: &Arc<Self>,
+        readings: &ClaudeMcpServerReadings,
+    ) -> impl Fn(&McpServerBindingRef) -> bool + Send + Sync + use<> {
+        let declarations = readings.declarations.clone();
+        let lifetimes = readings.lifetimes.clone();
+        let live = Arc::downgrade(self);
+        move |binding| {
+            live.upgrade().is_some_and(|live| {
+                let readings = lock(&live.mcp_server_readings);
+                let name = binding.server_name();
+                let selector = compose_claude_tool_server_name(name.as_str());
+                declarations.is_some()
+                    && readings.is_current(&declarations)
+                    && readings.same_binding(name, Some(binding), lifetimes.get(name))
+                    && lifetimes
+                        .get(name)
+                        .is_some_and(McpBindingLifetime::is_current)
+                    && readings.switched_on(name) == Some(true)
+                    && !readings.bindings.keys().any(|other| {
+                        other != name && compose_claude_tool_server_name(other.as_str()) == selector
+                    })
+            })
+        }
     }
 
     /// Reads the tool on its original binding. A missing own name leaves all matching

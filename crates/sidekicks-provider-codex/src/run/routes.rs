@@ -15,7 +15,6 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::tasks::BackgroundCalls;
-use sidekicks_provider::driver::agent_tools::AgentToolTarget;
 use sidekicks_provider::driver::mcp_server::status::McpBindingLifetime;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
@@ -559,13 +558,12 @@ impl CodexRunRoutes {
         matches.then_some(proxy)
     }
 
-    /// A callback needs one unambiguous turn and its grant for the selected target.
+    /// Identify one unambiguous turn and its grants for the authenticated listener.
     pub(crate) fn callback_turn(
         &self,
         session_id: SessionId,
         thread_id: &str,
         turn_id: Option<&str>,
-        target: &AgentToolTarget,
     ) -> Option<CodexCallbackTurn> {
         let routes = self.lock();
         let (turn, helper) = match routes.helper_on(session_id, thread_id) {
@@ -590,13 +588,9 @@ impl CodexRunRoutes {
         else {
             return None;
         };
-        let tools = run.tools;
-        if tools.as_ref().is_some_and(|grant| !grant.permits(target)) {
-            return None;
-        }
         Some(CodexCallbackTurn {
             run_id: run.run_id,
-            tools,
+            tools: run.tools,
             turn_id: turn.to_owned(),
             helper,
         })

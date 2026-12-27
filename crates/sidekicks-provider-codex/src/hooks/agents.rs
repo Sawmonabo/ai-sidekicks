@@ -604,6 +604,9 @@ impl CodexAgentHooks {
         }
         let allowed = helper.and_then(|name| self.helpers.get(name)?.tools.as_deref());
         let tools = AgentHookTools::capture(&handlers, allowed, |name| {
+            if allowed.is_some() && !self.proxy.upgrade()?.is_server_name(name) {
+                return None;
+            }
             self.external.upgrade()?.connection(name)
         });
         input.insert("hook_event_name".to_owned(), Value::from(event));
@@ -612,8 +615,7 @@ impl CodexAgentHooks {
             .agent_hooks
             .require_port()
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        // Recovery can keep these handlers while handing the root to a checked
-        // fork. A pending job belongs to the original root and registration only.
+        // A recovery fork can keep the handlers, but a pending job belongs to the original root.
         let hooks = Arc::downgrade(self);
         let conversation = owner.conversation;
         let admission = owner.helper_admission;

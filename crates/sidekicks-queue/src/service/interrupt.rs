@@ -56,10 +56,9 @@ impl InterruptQueue for RunQueue {
     ) -> BoxFuture<'_, Result<QueuedChildStop, InterruptQueueError>> {
         async move {
             let session_id = self.session_of_run(run_id).await?;
-            let hold = self.session_lock.hold_checked(session_id).await?;
             Ok(self
                 .admission
-                .stop_queued_child(&hold, run_id, cancel)
+                .stop_queued_child(session_id, run_id, cancel)
                 .await?)
         }
         .boxed()

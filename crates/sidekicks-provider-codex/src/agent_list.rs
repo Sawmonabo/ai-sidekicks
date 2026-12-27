@@ -42,8 +42,9 @@ impl CodexCallbackTools {
         caller: Option<&AgentSettings>,
         status: Option<sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer>,
     ) -> Self {
-        let tools: Vec<_> = tools
-            .unwrap_or_default()
+        let catalog = tools.unwrap_or_default();
+        let callback_names = catalog.iter().map(|tool| tool.name.clone()).collect();
+        let tools: Vec<_> = catalog
             .iter()
             .filter(|tool| SubagentPolicy::allows_callback(policy, &tool.name))
             .filter(|tool| caller.is_none_or(|agent| agent.allows_callback(&tool.name)))
@@ -58,7 +59,10 @@ impl CodexCallbackTools {
             tools,
             agents,
             agent_hooks: Arc::default(),
-            proxy: Arc::new(crate::mcp::proxy::CodexProxy::new(status)),
+            proxy: Arc::new(crate::mcp::proxy::CodexProxy::new(
+                status,
+                Arc::new(callback_names),
+            )),
         }
     }
 }

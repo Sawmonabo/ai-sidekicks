@@ -492,12 +492,13 @@ impl CodexDriver {
             {
                 return None;
             }
-            if let AgentToolTarget::Server(binding) = &route.target
-                && !proxy.admits(binding)
-            {
-                return None;
-            }
-            routes.callback_turn(session_id, &thread_id, turn_id.as_deref(), &route.target)
+            let turn = routes.callback_turn(session_id, &thread_id, turn_id.as_deref())?;
+            let allowed = match (&turn.tools, &route.target) {
+                (Some(grant), target) => grant.permits(target, &proxy),
+                (None, AgentToolTarget::Server(binding)) => proxy.admits(binding),
+                (None, _) => true,
+            };
+            allowed.then_some(turn)
         };
         let turn = identify()?;
         let run_id = turn.run_id;

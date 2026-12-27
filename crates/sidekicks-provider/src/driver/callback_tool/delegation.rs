@@ -8,10 +8,13 @@ use sidekicks_contracts::agent::definition::{AgentResolvedConfiguration, ToolNam
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use crate::driver::ProviderDescriptor;
+use crate::driver::agent_tools::AgentToolTarget;
+use crate::driver::native_helpers::PeerToolCheck;
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::session_control::CreateSessionParams;
 
@@ -32,7 +35,7 @@ impl BridgeScope {
         provider: &ProviderDescriptor,
         allows_builtin: impl Fn(&str) -> bool,
         callbacks: impl IntoIterator<Item = String>,
-        servers: Vec<McpServerBindingRef>,
+        mut servers: Vec<McpServerBindingRef>,
         current: impl Fn(&McpServerBindingRef) -> bool + Send + Sync + 'static,
     ) -> Self {
         let mut effects = HashSet::new();
@@ -46,6 +49,7 @@ impl BridgeScope {
                 }
             }
         }
+        servers.retain(|binding| binding.provider().as_str() == provider.id);
         Self {
             effects,
             callbacks: callbacks.into_iter().collect(),
@@ -65,8 +69,14 @@ impl BridgeScope {
     }
 
     /// Only advertise destinations the caller could steer without expanding its access.
-    pub fn allows_peer(&self, providers: &ProviderRegistry, agent: &AgentSubscribeEntry) -> bool {
-        self.select(providers, agent, None).is_ok()
+    pub fn allows_peer(
+        &self,
+        providers: &ProviderRegistry,
+        session: SessionId,
+        agent: &AgentSubscribeEntry,
+    ) -> bool {
+        self.select(providers, agent, None, Some(session), false)
+            .is_ok()
     }
 
     /// Only a fresh conversation can change its tools. Its persisted opening
@@ -77,7 +87,7 @@ impl BridgeScope {
         agent: &mut AgentSubscribeEntry,
         opening: &CreateSessionParams,
     ) -> Result<(), DomainError> {
-        let selected = self.select(providers, agent, Some(opening))?;
+        let selected = self.select(providers, agent, Some(opening), None, true)?;
         let configuration =
             agent
                 .resolved_configuration
@@ -99,21 +109,31 @@ impl BridgeScope {
         Ok(())
     }
 
-    /// A live peer cannot trade one set of tools for another on a steer or
-    /// follow-up. Hold only the original registrations actually needed by
-    /// the selected tools, until the queue accepts the operation.
+    /// A steer needs the live peer's registrations, a new launch its prepared
+    /// opening, and a follow-up both. Keep both ends current until enqueue.
     pub fn guard(
         &self,
         providers: &ProviderRegistry,
         agent: &AgentSubscribeEntry,
+        peer: Option<SessionId>,
+        opening: Option<&CreateSessionParams>,
         cancel: AppendCancellation,
     ) -> Result<AppendCancellation, DomainError> {
-        let selected = self.select(providers, agent, None)?;
-        if selected.servers.is_empty() {
+        let selected = self.select(providers, agent, opening, peer, false)?;
+        if selected.targets.is_empty() {
             return Ok(cancel);
         }
         let current = Arc::clone(&self.current);
-        Ok(cancel.requiring(move || selected.servers.iter().all(|binding| current(binding))))
+        Ok(cancel.requiring(move || {
+            selected.targets.iter().all(|target| {
+                if let AgentToolTarget::Server(binding) = target
+                    && !current(binding)
+                {
+                    return false;
+                }
+                selected.peer.as_ref().is_none_or(|check| check(target))
+            })
+        }))
     }
 
     fn select(
@@ -121,6 +141,8 @@ impl BridgeScope {
         providers: &ProviderRegistry,
         agent: &AgentSubscribeEntry,
         opening: Option<&CreateSessionParams>,
+        peer: Option<SessionId>,
+        narrowing: bool,
     ) -> Result<Selection, DomainError> {
         let provider = &agent.binding.provider_name;
         let descriptor = providers.descriptor(provider)?;
@@ -144,47 +166,66 @@ impl BridgeScope {
             .and_then(|params| params.callback_tools.as_deref())
             .unwrap_or_default();
         let mut selected = Selection::default();
+        let live = std::cell::OnceCell::new();
+        let permits_peer = |target: &AgentToolTarget| {
+            peer.is_none_or(|session| {
+                live.get_or_init(|| driver.peer_tool_check(session, agent.agent_id))
+                    .as_ref()
+                    .is_some_and(|check| check(target))
+            })
+        };
+        // A selector names a tool within a registration. Only the destination
+        // can establish which registration the selector will actually reach.
+        let permits_server = |binding: &McpServerBindingRef| {
+            if binding.provider() != provider || !(self.current)(binding) {
+                return false;
+            }
+            if let Some(table) = opening.and_then(|params| params.tool_servers.as_ref()) {
+                let mut matches = table.iter().filter(|server| {
+                    server.is_enabled && server.binding.server_name() == binding.server_name()
+                });
+                if matches.next().map(|server| &server.binding) != Some(binding)
+                    || matches.next().is_some()
+                {
+                    return false;
+                }
+            } else if peer.is_none() {
+                return false;
+            }
+            permits_peer(&AgentToolTarget::Server(binding.clone()))
+        };
         let expands = rules.is_none()
             || (native.is_some()
                 && rules.is_some_and(|tools| tools.iter().any(|tool| tool.as_str() == "*")));
         if expands {
-            let opening = opening.ok_or_else(out_of_scope)?;
+            if !narrowing {
+                return Err(out_of_scope());
+            }
             for &(name, effect) in descriptor.built_in_tools {
                 if permits(effect) {
                     selected.add(name);
                 }
             }
-            if let Some(role) = saved
-                .and_then(|configuration| configuration.native_role.as_ref())
-                .filter(|_| native.is_some())
+            for binding in self
+                .servers
+                .iter()
+                .filter(|binding| permits_server(binding))
             {
-                for name in role.servers.iter().flatten() {
-                    if self.servers.iter().any(|binding| {
-                        binding.server_name().as_str() == name.as_str() && (self.current)(binding)
-                    }) && let Some(rule) = driver.native_server_rule(name, None)
+                let name = binding.server_name().as_str();
+                if native.is_some() {
+                    if let Some(role) = saved.and_then(|saved| saved.native_role.as_ref())
+                        && role.servers.iter().flatten().any(|server| server == name)
+                        && let Some(rule) = driver.native_server_rule(name, None)
                     {
                         selected.add(&rule);
                     }
-                }
-            } else if native.is_none() {
-                for server in opening
-                    .tool_servers
-                    .iter()
-                    .flatten()
-                    .filter(|server| server.is_enabled)
+                } else if !registered.iter().any(|tool| tool.name == name)
+                    && !descriptor
+                        .built_in_tools
+                        .iter()
+                        .any(|&(tool, _)| tool == name)
                 {
-                    let name = server.binding.server_name().as_str();
-                    if !registered.iter().any(|tool| tool.name == name)
-                        && !descriptor
-                            .built_in_tools
-                            .iter()
-                            .any(|&(tool, _)| tool == name)
-                        && self.servers.iter().any(|binding| {
-                            binding.server_name().as_str() == name && (self.current)(binding)
-                        })
-                    {
-                        selected.add(name);
-                    }
+                    selected.add(name);
                 }
             }
         }
@@ -214,34 +255,48 @@ impl BridgeScope {
                     selected.add(name);
                     continue;
                 }
-            } else if self
+            } else if let Some(key) = self
                 .callbacks
                 .iter()
-                .any(|key| callback(key).as_deref() == Some(name))
+                .find(|key| callback(key).as_deref() == Some(name))
             {
-                if opening.is_none() {
+                // A different provider can offer an external server under
+                // a callback name it does not itself register.
+                if !narrowing
+                    && opening.is_none_or(|_| registered.iter().any(|tool| &tool.name == key))
+                {
+                    let target = AgentToolTarget::Callback(key.clone());
+                    if !permits_peer(&target) {
+                        return Err(out_of_scope());
+                    }
+                    if peer.is_some() {
+                        selected.targets.push(target);
+                    }
                     selected.add(name);
                     continue;
                 }
             } else if !registered.iter().any(|registered| registered.name == name)
                 && let Some(binding) = self.servers.iter().find(|binding| {
                     let server = binding.server_name().as_str();
-                    if native.is_some() {
+                    let matches = if native.is_some() {
                         driver.native_server_rule(server, Some(name)).is_some()
                     } else {
                         name == server
-                    }
+                    };
+                    matches && permits_server(binding)
                 })
-                && (self.current)(binding)
             {
-                selected.servers.push(binding.clone());
+                selected
+                    .targets
+                    .push(AgentToolTarget::Server(binding.clone()));
                 selected.add(name);
                 continue;
             }
-            if opening.is_none() {
+            if !narrowing {
                 return Err(out_of_scope());
             }
         }
+        selected.peer = live.into_inner().flatten();
         Ok(selected)
     }
 }
@@ -249,7 +304,8 @@ impl BridgeScope {
 #[derive(Default)]
 struct Selection {
     tools: Vec<ToolName>,
-    servers: Vec<McpServerBindingRef>,
+    targets: Vec<AgentToolTarget>,
+    peer: Option<PeerToolCheck>,
 }
 
 impl Selection {

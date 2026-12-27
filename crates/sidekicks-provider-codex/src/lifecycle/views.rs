@@ -17,11 +17,13 @@ use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedStat
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::ComposedText;
+use sidekicks_provider::driver::agent_tools::AgentToolTarget;
 use sidekicks_provider::driver::contract::params_and_results::{
     ObservedBinding, ProviderReportedLevel,
 };
 use sidekicks_provider::driver::mcp_server::read::{McpLegRequest, McpLiveLeg};
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusSink;
+use sidekicks_provider::driver::native_helpers::PeerToolCheck;
 use sidekicks_provider::driver::ports::BindingReports;
 use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::driver::session_pack::SkillPack;
@@ -379,6 +381,28 @@ impl CodexSessionViews {
                 requested_memory: view.requested_memory,
                 model: view.model.clone(),
             })
+    }
+
+    /// Retain only the addressed conversation's original table and payer.
+    pub(crate) fn peer_tool_check(
+        &self,
+        session: SessionId,
+        agent: AgentId,
+    ) -> Option<PeerToolCheck> {
+        let views = self.lock();
+        let view = views.get(&session).filter(|view| view.agent_id == agent)?;
+        let proxy = view.proxy.clone()?;
+        let registration = view.tools.subscribe();
+        Some(Arc::new(move |target| {
+            matches!(registration.has_changed(), Ok(false))
+                && proxy.upgrade().is_some_and(|proxy| match target {
+                    AgentToolTarget::Server(binding) => proxy.current_registration(binding),
+                    AgentToolTarget::Callback(name) => {
+                        proxy.is_live() && proxy.callback_names.contains(name)
+                    }
+                    AgentToolTarget::Page => false,
+                })
+        }))
     }
 
     /// Check the accepted conversation and grant, including same-agent replacements.

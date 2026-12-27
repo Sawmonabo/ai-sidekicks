@@ -128,6 +128,8 @@ impl RouteSource {
 #[derive(Default)]
 pub(crate) struct CodexProxy {
     names: Mutex<HashMap<String, McpServerName>>,
+    /// Callback names from the opening, including tools hidden by helper policy.
+    pub(crate) callback_names: Arc<HashSet<String>>,
     /// The same spawn's authenticated destinations, without retaining the route.
     pub(super) external: Mutex<Weak<ExternalServers>>,
     status: Mutex<Option<McpServerStatusProducer>>,
@@ -151,8 +153,12 @@ pub(crate) struct CodexProxy {
 
 impl CodexProxy {
     /// Binds reports from the daemon's connection to this spawn's status leg.
-    pub(crate) fn new(status: Option<McpServerStatusProducer>) -> Self {
+    pub(crate) fn new(
+        status: Option<McpServerStatusProducer>,
+        callback_names: Arc<HashSet<String>>,
+    ) -> Self {
         Self {
+            callback_names,
             status: Mutex::new(status),
             ..Self::default()
         }
@@ -216,37 +222,6 @@ impl CodexProxy {
             && self.is_live()
     }
 
-    /// Resource requests carry a server name and no caller metadata at the MCP connection.
-    /// Accept the exact active wire name only, never the disabled original of an alias.
-    pub(crate) fn permits_resource(
-        &self,
-        server: Option<&str>,
-        access: &crate::tools::CodexToolAccess,
-    ) -> bool {
-        let bindings = {
-            let bindings = lock(&self.bindings);
-            match server {
-                Some(wire) => {
-                    let names = lock(&self.names);
-                    let declared = names
-                        .get(wire)
-                        .cloned()
-                        .or_else(|| McpServerName::new(wire.to_owned()).ok());
-                    let Some(binding) = declared.as_ref().and_then(|name| bindings.get(name))
-                    else {
-                        return false;
-                    };
-                    if wire_name(&names, binding.server_name()) != wire {
-                        return false;
-                    }
-                    vec![binding.clone()]
-                }
-                None => bindings.values().cloned().collect(),
-            }
-        };
-        !bindings.is_empty() && bindings.iter().all(|binding| self.granted(binding, access))
-    }
-
     /// Control hooks must reach their original dial through a payer handoff.
     pub(crate) fn is_connected(&self) -> bool {
         self.source
@@ -292,7 +267,9 @@ impl CodexProxy {
         let selected = lock(&other.bindings).clone();
         let names = lock(&other.names).clone();
         let tools = lock(&other.tool_settings).clone();
-        self.origin() == other.origin() && self.keeps_table(&selected, &names, &tools)
+        self.origin() == other.origin()
+            && self.callback_names == other.callback_names
+            && self.keeps_table(&selected, &names, &tools)
     }
 
     fn keeps_table(

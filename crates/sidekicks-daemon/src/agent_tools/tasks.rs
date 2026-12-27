@@ -67,7 +67,8 @@ pub(super) struct Caller {
     /// How that provider waits for a reply.
     pub(super) wait: AgentToolWait,
     terminal: Option<ProviderId>,
-    child: bool,
+    /// Whether this run has a parent and its own invocation settings.
+    pub(super) child: bool,
     conversation: Option<SessionId>,
     handles: bool,
 }

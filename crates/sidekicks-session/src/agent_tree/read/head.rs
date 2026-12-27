@@ -6,8 +6,6 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
-use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::orchestration::{CHILD_RUN_RESULT_MAX_LEN, ChildRunFailureReason};
 use sidekicks_contracts::provider::tool_call::ToolCallAction;
@@ -28,8 +26,6 @@ use sidekicks_store::events::content::codec::{StoredBodyColumns, stored_body_col
 use sidekicks_store::events::session::read::{SessionEventReads, readable_event_sql};
 use sidekicks_store::transcript::rejoin::{RowReads, row_condition_sql};
 
-use crate::queue_store::QueueItemReader;
-use crate::run::read::read_run_provider;
 use crate::transcript::tool::{Display, display_sql};
 
 // Each listed run's tool calls, counted over the same rows as its tokens.
@@ -147,34 +143,8 @@ static SELECT_ADMITTED_ASKS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// A new agent brings its binding with it. A later run of the same agent uses the binding
-// after the last switch preceding that run. Read these in order once for all the heads.
-static SELECT_INVOCATIONS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT CASE WHEN e.type = '{queued}' THEN e.run_id END,
-                COALESCE(json_extract(e.payload, '$.agentId'),
-                         json_extract(e.payload, '$.resolvedAgent.agentId'),
-                         json_extract(e.payload, '$.mainAgent.agentId')),
-                COALESCE(json_extract(e.payload, '$.resolvedAgent.binding'),
-                         json_extract(e.payload, '$.mainAgent.binding'),
-                         json_extract(e.payload, '$.to'))
-           FROM session_events AS e
-          WHERE e.session_id = @session_id
-            AND ((e.type = '{queued}' AND e.run_id IN (SELECT value FROM json_each(@run_ids)))
-                 OR (e.type = '{changed}'
-                     AND json_extract(e.payload, '$.inheritedFromParent') IS NULL)
-                 OR (e.type = '{created}' AND json_extract(e.payload, '$.mainAgent') IS NOT NULL))
-            AND {readable}
-          ORDER BY e.sequence",
-        queued = SessionEventType::AgentRunQueued.as_str(),
-        changed = SessionEventType::AgentProviderBindingChanged.as_str(),
-        created = SessionEventType::SessionCreated.as_str(),
-        readable = readable_event_sql("e"),
-    )
-});
-
-/// The six head reads, a message row's pieces, a piece's body and a run's structured answer.
-pub(super) const HEAD_LOG_STATEMENT_CAPACITY: usize = 9;
+/// The five head reads, a message row's pieces, a piece's body and a run's structured answer.
+pub(super) const HEAD_LOG_STATEMENT_CAPACITY: usize = 8;
 
 // The most UTF-8 bytes a result of `CHILD_RUN_RESULT_MAX_LEN` code points takes.
 const RESULT_MAX_BYTES: usize = CHILD_RUN_RESULT_MAX_LEN * 4;
@@ -197,7 +167,6 @@ pub(super) struct HeadLog {
     ends: HashMap<RunId, RunEnd>,
     results: HashMap<RunId, FreeFormText<CHILD_RUN_RESULT_MAX_LEN>>,
     admitted_asks: HashMap<RunId, MessageContent>,
-    bindings: HashMap<RunId, Option<AgentProviderBinding>>,
 }
 
 impl HeadLog {
@@ -326,28 +295,6 @@ impl HeadLog {
             }
         }
         let admitted_ids = run_ids_json(admitted_runs);
-        let mut bindings = HashMap::with_capacity(admitted_runs.len());
-        if !admitted_runs.is_empty() {
-            let mut agents = HashMap::new();
-            let mut statement = reader.prepare_cached(&SELECT_INVOCATIONS_SQL)?;
-            let mut rows = statement.query(named_params! {
-                "@session_id": session_text,
-                "@run_ids": admitted_ids,
-                "@read_bound": read_bound,
-            })?;
-            while let Some(row) = rows.next()? {
-                let agent = text_column(row, 1, |text| AgentId::new(&text))?;
-                if let Some(binding) = optional_text_column(row, 2, |text| {
-                    serde_json::from_str::<AgentProviderBinding>(&text)
-                        .map_err(StoredJsonFault::from)
-                })? {
-                    agents.insert(agent, binding);
-                }
-                if let Some(run) = optional_text_column(row, 0, |text| RunId::new(&text))? {
-                    bindings.insert(run, agents.get(&agent).cloned());
-                }
-            }
-        }
         let admitted_asks = reader
             .prepare_cached(&SELECT_ADMITTED_ASKS_SQL)?
             .query_map(
@@ -374,31 +321,7 @@ impl HeadLog {
             ends,
             results,
             admitted_asks,
-            bindings,
         })
-    }
-
-    /// Restores one readable run's opening and its overrides. A runtime binding names the
-    /// provider that actually took the run. Fails on an unreadable queue item or runtime row.
-    pub(super) fn apply_invocation(
-        &mut self,
-        reader: &Connection,
-        session_id: &SessionId,
-        run_id: RunId,
-        binding: &mut AgentProviderBinding,
-    ) -> rusqlite::Result<()> {
-        if let Some(admitted) = self.bindings.remove(&run_id) {
-            if let Some(admitted) = admitted {
-                *binding = admitted;
-            }
-            if let Some(task) = QueueItemReader::new(reader).bridge_task(session_id, &run_id)? {
-                task.apply_to(binding);
-            }
-        }
-        if let Some(owner) = read_run_provider(reader, &run_id)? {
-            binding.provider_name = owner.provider;
-        }
-        Ok(())
     }
 
     /// The tool calls `run_id` made, 0 where it made none.
