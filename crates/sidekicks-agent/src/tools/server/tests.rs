@@ -363,6 +363,7 @@ fn driver_answering(run_id: RunId) -> MockProviderDriver {
                 standing: CallbackToolStanding::new(None, || true),
                 run_id,
                 tool_call_id: None,
+                opening_tool_name: None,
             })
         }
         .boxed()

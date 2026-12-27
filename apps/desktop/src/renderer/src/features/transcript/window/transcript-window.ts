@@ -459,9 +459,8 @@ class WindowAccumulation {
       const action = request.resourceDescriptor?.["action"] as ApprovalAction | undefined;
       if (request.toolCallId === undefined || action?.kind === "commandInput") return row;
       const binding = action?.toolServer;
-      const position = this.#sessionTools.positionOf(
+      const position = this.#sessionTools.approvalPosition(
         callKey(row, row.runId, request.toolCallId),
-        undefined,
         binding?.scope === "connector" ? undefined : binding?.serverName,
       );
       if (position !== undefined)
@@ -598,9 +597,9 @@ class WindowAccumulation {
     const command = row.type === "agent.command.ended";
     const result = command ? undefined : (row.payload as unknown as ToolActivityPayload);
     const commandEnd = command ? (row.payload as unknown as AgentCommandEndedPayload) : undefined;
-    const position = command
-      ? this.#sessionTools.commandPosition(commandEnd?.openingSequence)
-      : this.#sessionTools.positionOf(key, result?.taskId, result?.mcpServerLabel ?? null);
+    const position = result
+      ? this.#sessionTools.positionOf(key, result)
+      : this.#sessionTools.commandPosition(commandEnd?.openingSequence);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
     if (

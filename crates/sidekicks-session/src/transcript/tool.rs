@@ -59,14 +59,24 @@ pub(crate) fn changes_sql(alias: &str) -> String {
     )
 }
 
-/// Only a provider-marked MCP opening can learn its server later. An exact
-/// task handle can also identify a result that omitted its server.
+/// A handoff repeats the opening's provider name, including for hidden daemon servers.
+/// A named result can omit that name. Only a provider-marked MCP opening can learn
+/// its server later, and an exact task can supply a missing server on close.
 pub(crate) fn same_call_sql(row: &str, held: &str) -> String {
     format!(
         "{row}.session_id = {held}.session_id
         AND {row}.run_id = {held}.run_id
         AND json_extract({row}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
           = json_extract({held}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
+        AND (json_extract({row}.payload, '$.toolName') = json_extract({held}.payload, '$.toolName')
+          OR {held}.type = '{ENDED}'
+          OR ({held}.type = '{SESSION}' AND (
+              json_extract({row}.payload, '$.action.appToolFamily') = 'session'
+              OR json_extract({row}.payload, '$.action.mcpServerPending') = 1))
+          OR (json_extract({row}.payload, '$.mcpServerLabel') IS NOT NULL
+            AND json_extract({held}.payload, '$.mcpServerLabel') IS NOT NULL
+            AND NOT ({row}.type = '{OPENING}' AND {held}.type = '{MOVED}'))
+          OR json_extract({row}.payload, '$.taskId') = json_extract({held}.payload, '$.taskId'))
         AND (json_extract({row}.payload, '$.mcpServerLabel')
                IS json_extract({held}.payload, '$.mcpServerLabel')
           OR ({row}.type = '{OPENING}' AND {held}.type <> '{OPENING}'

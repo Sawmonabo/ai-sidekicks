@@ -59,6 +59,7 @@ fn status_key(run_id: RunId, tool_use_id: &str, task_id: &str) -> Option<ToolCal
         tool_call_id: ToolCallId::new(tool_use_id.to_owned()).ok()?,
         task_id: FreeFormText::new(task_id.to_owned()).ok()?,
         opening_server: None,
+        opening_tool_name: None,
     })
 }
 

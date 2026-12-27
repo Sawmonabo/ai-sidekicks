@@ -56,12 +56,15 @@ export class SessionToolStatuses {
       return row.toolStatusAmbiguous === "always" ? undefined : task;
     }
     if (row.toolStatusAmbiguous) return undefined;
-    if (!server && !awaitingMcpServer(row)) return undefined;
+    const name = readWireString(row.payload["toolName"]);
+    if (!server && (!name || !awaitingMcpServer(row))) return undefined;
     // A native task line names only its handoff. Keep it until that event arrives.
     // A fresh transcript page may contain only a newer opening with the same id.
     let match: ToolCallStatusUpdate | undefined;
     for (const line of tasks.values()) {
-      if (!line.call.openingServer || (server && server !== line.call.openingServer)) continue;
+      if (!line.call.openingServer) continue;
+      if (server ? server !== line.call.openingServer : name !== line.call.openingToolName)
+        continue;
       if (match) return undefined;
       match = line;
     }

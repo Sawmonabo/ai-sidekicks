@@ -3,9 +3,11 @@
 //! and the run a driver finds behind one call of them.
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::driver::callback_tool::CallbackToolStanding;
@@ -107,4 +109,6 @@ pub struct AgentToolCaller {
     /// The provider's own id for the call, where its `_meta` carries one; the tool server names the
     /// call by its request id otherwise.
     pub tool_call_id: Option<ToolCallId>,
+    /// The invocation's provider name for live progress before its server is known.
+    pub opening_tool_name: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
 }

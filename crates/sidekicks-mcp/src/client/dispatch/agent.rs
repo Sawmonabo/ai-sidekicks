@@ -11,6 +11,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorCode, ProgressNoti
 use rmcp::service::ServiceError;
 use serde_json::Value;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -365,6 +366,8 @@ pub(crate) struct CallStatus {
     pub(crate) run_id: RunId,
     /// The row receiving notices for this call.
     pub(crate) tool_call_id: ToolCallId,
+    /// The exact invocation name on a provider that can name its server later.
+    pub(crate) opening_tool_name: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     /// The session's live status channel.
     pub(crate) publisher: Option<Arc<dyn ToolCallStatusPublisher>>,
     /// Only a still-connected caller has a progress stream.
@@ -655,6 +658,7 @@ impl AgentDispatch {
                     tool_call_id: self.status.tool_call_id.clone(),
                     task_id,
                     opening_server: McpServerName::new(receipt.server_name().to_owned()).ok(),
+                    opening_tool_name: self.status.opening_tool_name.clone(),
                 }),
             route: self.status,
         };

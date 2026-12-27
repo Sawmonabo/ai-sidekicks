@@ -101,6 +101,9 @@ type ToolCallAction = {
 // Shared by an invocation, its completion and its failure. A built-in action already names its
 // subject. A server label may arrive with the result when the hook runs after the invocation.
 // Codex MCP items name their server at invocation. A dynamic tool or sleep has no MCP server.
+// A handoff repeats the opening's toolName even when the daemon server is hidden.
+// Before a Claude server label arrives, live status carries the exact provider name
+// as openingToolName. After handoff, the taskId identifies the line.
 type ToolCallHeading = {
   toolName: string; // the name on the provider wire
   toolWord?: string; // the driver's shared word, or the tool's own name in PascalCase

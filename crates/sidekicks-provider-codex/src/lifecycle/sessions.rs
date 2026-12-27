@@ -529,6 +529,7 @@ impl CodexDriver {
         Some(AgentToolCaller {
             run_id,
             standing,
+            opening_tool_name: None,
             tool_call_id: filter_non_empty(meta.call_id)
                 .and_then(|call_id| ToolCallId::new(call_id).ok()),
         })

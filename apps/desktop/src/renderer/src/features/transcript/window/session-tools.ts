@@ -1,7 +1,11 @@
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import type { SessionMessageUpdatedPayload } from "@ai-sidekicks/contracts/session/messaging";
+import type { ToolCallAction } from "@ai-sidekicks/contracts/provider/tool-call";
 import type { SessionToolUpdate } from "@ai-sidekicks/contracts/session/tool";
-import type { ToolCallBackgroundedPayload } from "@ai-sidekicks/contracts/event/declared-variants";
+import type {
+  ToolActivityPayload,
+  ToolCallBackgroundedPayload,
+} from "@ai-sidekicks/contracts/event/declared-variants";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import type {
@@ -50,29 +54,25 @@ export class SessionToolRows {
     const key = callKey(row, run, id);
     if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
       const calls = this.#openings(key);
-      const server = readWireString(payload["mcpServerLabel"]);
-      const prior = calls.get(server);
-      const unnamed = calls.get(undefined);
-      calls.set(server, this.#rows.length);
+      const identity = openingKey(
+        readWireString(payload["mcpServerLabel"]),
+        readWireString(payload["toolName"]),
+      );
+      const prior = calls.get(identity);
+      calls.set(identity, this.#rows.length);
       this.#invocations.set(row.sequence, this.#rows.length);
-      if (server && unnamed !== undefined) {
-        const other = this.#rows.at(unnamed)!;
-        if (!other.toolResult && !other.toolHandoff && !other.toolStatusAmbiguous)
-          this.#rows.set(unnamed, { ...other, toolStatusAmbiguous: "beforeHandoff" });
-      }
-      if (prior === undefined)
-        return !server && calls.size > 1 ? { ...row, toolStatusAmbiguous: "beforeHandoff" } : row;
+      if (prior === undefined) return row;
       const previous = this.#rows.at(prior)!;
       if (!previous.toolResult && !previous.toolHandoff) {
         // Two unresolved openings with the same id and no distinguishing
-        // server cannot be paired by the order of their handoffs.
+        // server or tool name cannot be paired by the order of their handoffs.
         this.#rows.set(prior, { ...previous, toolStatusAmbiguous: "always" });
         return { ...row, toolStatusAmbiguous: "always" };
       }
       return { ...row, toolStatusAmbiguous: "beforeHandoff" };
     }
     const toolHandoff = payload as unknown as ToolCallBackgroundedPayload;
-    const position = this.positionOf(key, undefined, toolHandoff.mcpServerLabel ?? null);
+    const position = this.positionOf(key, toolHandoff);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
     this.#tasks.set(structuralKey([key, toolHandoff.taskId]), position);
@@ -80,28 +80,45 @@ export class SessionToolRows {
     return { ...row, hasToolOpening: true };
   }
 
-  /** Results and handoffs know when there is no server (null). An approval can lack that fact. */
-  public positionOf(key: string, taskId?: string, server?: string | null): number | undefined {
-    if (taskId !== undefined) return this.#tasks.get(structuralKey([key, taskId]));
+  /** Pair a provider result or handoff with the original call, even when its server is hidden. */
+  public positionOf(
+    key: string,
+    update: ToolCallBackgroundedPayload | ToolActivityPayload,
+  ): number | undefined {
+    const handoff = "survivesRestart" in update;
+    if (!handoff && update.taskId !== undefined)
+      return this.#tasks.get(structuralKey([key, update.taskId]));
     const calls = this.#calls.get(key);
     if (!calls) return undefined;
-    if (server === null) return calls.get(undefined);
+    const { mcpServerLabel: server, toolName: name } = update;
+    const exact = calls.get(openingKey(server, name));
+    if (server === undefined) return exact;
+    if (
+      exact !== undefined &&
+      (!handoff || projectedPayload(this.#rows.at(exact)!)["toolName"] === name)
+    )
+      return exact;
+    const unnamed = calls.get(openingKey(undefined, name));
+    if (unnamed === undefined) return undefined;
+    const opening = this.#rows.at(unnamed)!;
+    return opening.toolResult || opening.toolHandoff || !awaitingMcpServer(opening)
+      ? undefined
+      : unnamed;
+  }
+
+  /** An approval may lack either name. Never choose between live calls by order. */
+  public approvalPosition(key: string, server?: string): number | undefined {
+    const calls = this.#calls.get(key);
+    if (!calls) return undefined;
     if (server !== undefined) {
-      const exact = calls.get(server);
+      const exact = calls.get(openingKey(server));
       if (exact !== undefined) return exact;
-      const unnamed = calls.get(undefined);
-      if (unnamed === undefined) return undefined;
-      const opening = this.#rows.at(unnamed)!;
-      return opening.toolResult || opening.toolHandoff || !awaitingMcpServer(opening)
-        ? undefined
-        : unnamed;
-    }
-    if (calls.size === 1) return calls.values().next().value;
-    // An approval can omit its server. Never choose between live calls by order.
+    } else if (calls.size === 1) return calls.values().next().value;
     let only: number | undefined;
     for (const position of calls.values()) {
       const opening = this.#rows.at(position)!;
-      if (opening.toolResult || opening.toolHandoff) continue;
+      if (opening.toolResult || opening.toolHandoff || (server && !awaitingMcpServer(opening)))
+        continue;
       if (only !== undefined) return undefined;
       only = position;
     }
@@ -118,9 +135,13 @@ export class SessionToolRows {
     const opening = this.#rows.at(position)!;
     this.#invocations.delete(opening.sequence);
     const calls = this.#calls.get(key);
-    const server = readWireString(projectedPayload(opening)["mcpServerLabel"]);
-    if (calls?.get(server) === position) {
-      calls.delete(server);
+    const payload = projectedPayload(opening);
+    const identity = openingKey(
+      readWireString(payload["mcpServerLabel"]),
+      readWireString(payload["toolName"]),
+    );
+    if (calls?.get(identity) === position) {
+      calls.delete(identity);
       if (!calls.size) this.#calls.delete(key);
     }
   }
@@ -129,9 +150,24 @@ export class SessionToolRows {
     if (call.runId === undefined || call.toolCallId === undefined) return this.#rows.length;
     const key = callKey(row, call.runId, call.toolCallId);
     const calls = this.#openings(key);
-    const position = calls.get(undefined) ?? this.#rows.length;
-    calls.set(undefined, position);
-    return position;
+    // Session updates carry no provider name. A command or sleep cannot take one.
+    let candidate: number | undefined;
+    for (const position of calls.values()) {
+      const opening = this.#rows.at(position)!;
+      const payload = projectedPayload(opening);
+      if (payload["mcpServerLabel"]) continue;
+      const action = payload["action"] as ToolCallAction | undefined;
+      if (action?.appToolFamily !== "session" && !awaitingMcpServer(opening)) continue;
+      if (candidate !== undefined) {
+        candidate = undefined;
+        break;
+      }
+      candidate = position;
+    }
+    if (candidate !== undefined) return candidate;
+    const standalone = calls.get(undefined) ?? this.#rows.length;
+    calls.set(undefined, standalone);
+    return standalone;
   }
 
   #openings(key: string): Map<string | undefined, number> {
@@ -205,6 +241,11 @@ export class SessionToolRows {
 /** A call id may repeat in a later turn or a rerun of the same turn. */
 export function callKey(row: Row, run: string, tool: string): string {
   return run + ":" + (row.kind === "run" ? row.epoch : "") + ":" + tool;
+}
+
+// A daemon handoff keeps the provider name even though the server is hidden.
+function openingKey(server?: string, name?: string): string {
+  return structuralKey(server ? [server] : ["", name ?? ""]);
 }
 
 type Row = ProjectedTranscriptRow;

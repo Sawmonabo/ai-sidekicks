@@ -5,9 +5,9 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName};
-use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
-use sidekicks_provider::driver::agent_tools::AgentToolTarget;
+use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolTarget};
 use sidekicks_provider::driver::callback_tool::{BridgeScope, CallbackToolStanding};
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpServerReading, McpToolAnnotations, McpToolOverrides,
@@ -330,8 +330,8 @@ impl LiveClaudeSession {
         id: &str,
         opening: McpBindingLifetime,
         target: &AgentToolTarget,
-    ) -> Option<(RunId, CallbackToolStanding)> {
-        let (thread, registration, callback, answered) = {
+    ) -> Option<AgentToolCaller> {
+        let (thread, registration, callback, answered, delivered) = {
             let mut readings = lock(&self.mcp_server_readings);
             readings.prune_pending_calls();
             readings.calls.iter().find_map(|(thread, calls)| {
@@ -344,16 +344,17 @@ impl LiveClaudeSession {
                     call.registration.clone(),
                     call.callback.clone()?,
                     call.answered.subscribe(),
+                    call.tool.as_ref().map(|tool| tool.delivered.clone()),
                 ))
             })?
         };
         let (mode, permission) = callback.mode;
         let mut evidence = vec![answered, callback.payer, permission];
         let mut role = None;
-        let (run_id, current) = match thread {
+        let (run_id, current) = match &thread {
             ClaudeToolCallThread::Session(Some(run)) => {
                 evidence.push(callback.lead.clone()?);
-                (run, start.lead_control(self, Some(run))?)
+                (*run, start.lead_control(self, Some(*run))?)
             }
             ClaudeToolCallThread::Helper(agent) => {
                 let (run, route) = timeout_at(registration.deadline, async {
@@ -363,7 +364,7 @@ impl LiveClaudeSession {
                     let original = callback.helper.get()?;
                     let (run, route) = start
                         .routes
-                        .bound_child_run_for(self.session_id, &agent)
+                        .bound_child_run_for(self.session_id, agent)
                         .await;
                     Arc::ptr_eq(original, &route.backgrounded).then_some((run, route))
                 })
@@ -455,7 +456,26 @@ impl LiveClaudeSession {
                     let _ = event.changed().await;
                 });
         }
-        standing.is_current().then_some((run_id, standing))
+        // Progress may precede Claude's server hook. Use the name it actually delivered,
+        // even when the metadata has no original server-side name.
+        let opening_tool_name = if matches!(target, AgentToolTarget::Server(_)) {
+            delivered.or_else(|| {
+                start
+                    .streams
+                    .get(self.session_id)?
+                    .with_mcp_call(thread, id, None, |call| {
+                        (call.run().run_id == run_id).then(|| call.tool_name().clone())
+                    })?
+            })
+        } else {
+            None
+        };
+        standing.is_current().then_some(AgentToolCaller {
+            run_id,
+            standing,
+            tool_call_id: ToolCallId::new(id.to_owned()).ok(),
+            opening_tool_name,
+        })
     }
 
     /// Reads the tool on its original binding. A missing own name leaves all matching

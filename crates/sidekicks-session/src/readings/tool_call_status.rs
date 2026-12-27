@@ -400,6 +400,7 @@ mod tests {
             tool_call_id: ToolCallId::new(id.to_owned()).expect("a short id"),
             task_id: FreeFormText::new("task".to_owned()).expect("a short id"),
             opening_server: None,
+            opening_tool_name: None,
         }
     }
 

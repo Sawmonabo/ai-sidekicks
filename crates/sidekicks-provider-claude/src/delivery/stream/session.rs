@@ -26,8 +26,8 @@ use super::compaction::ClaudeCompactionReading;
 use crate::delivery::commands::ClaudeHeldCommand;
 use crate::delivery::file_tool_writes::ClaudeFileToolWrites;
 use crate::delivery::mcp_tasks::restore::ClaudeKeptCallsSource;
+use crate::delivery::messages::ClaudeOpenToolCall;
 use crate::delivery::run_readings::{ClaudeOpenTurn, ClaudeStreamSession, ClaudeTakenMessage};
-use crate::delivery::tool_call_action::ClaudeToolHeading;
 use crate::delivery::turn_end::{
     is_claude_task_notification_result, read_claude_result_message_uuids,
 };
@@ -371,7 +371,7 @@ impl ClaudeSessionStream {
         delivered: Option<&str>,
     ) {
         if let Some((thread, _)) = live.mcp_opening(id, ClaudeMcpCallName::Delivered(delivered)) {
-            self.update_mcp_call(thread, id, delivered, |heading| heading.name_server(name));
+            self.with_mcp_call(thread, id, delivered, |call| call.heading.name_server(name));
         }
     }
 
@@ -407,8 +407,8 @@ impl ClaudeSessionStream {
         if message.server_name.as_deref() == Some(DAEMON_TOOL_SERVER_NAME)
             && let Ok(name) = McpToolName::new(params.name)
         {
-            self.update_mcp_call(thread, id, None, |heading| {
-                heading.name_daemon_call(&name, params.arguments);
+            self.with_mcp_call(thread, id, None, |call| {
+                call.heading.name_daemon_call(&name, params.arguments);
             });
         }
         Some(opening)
@@ -423,27 +423,24 @@ impl ClaudeSessionStream {
             })
     }
 
-    fn update_mcp_call(
+    /// Use the actual lead or helper opening for both hook updates and progress.
+    pub(crate) fn with_mcp_call<T>(
         &self,
         thread: ClaudeToolCallThread,
         id: &str,
         delivered: Option<&str>,
-        update: impl FnOnce(&mut ClaudeToolHeading),
-    ) {
+        read: impl FnOnce(&mut ClaudeOpenToolCall) -> T,
+    ) -> Option<T> {
         let (run, helper_id) = match &thread {
             ClaudeToolCallThread::Session(Some(run_id)) => {
-                let Some(run) = self.routes.lead_run_on(self.session_id) else {
-                    return;
-                };
+                let run = self.routes.lead_run_on(self.session_id)?;
                 if run.run_id != *run_id {
-                    return;
+                    return None;
                 }
                 (run, None)
             }
             ClaudeToolCallThread::Helper(helper) => {
-                let Some((run_id, route)) = self.bound_helper(helper) else {
-                    return;
-                };
+                let (run_id, route) = self.bound_helper(helper)?;
                 let run = ClaudeBoundRun {
                     run_id,
                     binding_id: route.binding_id,
@@ -451,7 +448,7 @@ impl ClaudeSessionStream {
                 (run, Some(helper.as_str()))
             }
             ClaudeToolCallThread::Session(None) | ClaudeToolCallThread::UnresolvedParent(_) => {
-                return;
+                return None;
             }
         };
         let mut guard = self.lock();
@@ -461,14 +458,13 @@ impl ClaudeSessionStream {
             Some(helper) => readings.helper_tool_calls.call_mut(helper, id),
             None => readings.open_tool_calls.get_mut(id),
         };
-        if let Some(call) = opened
+        opened
             .filter(|call| call.run() == &run)
             .or_else(|| held.held_call_mut(id, &run, None))
-            && delivered.is_none_or(|name| name == call.tool_name().as_str())
-            && call.is_mcp()
-        {
-            update(&mut call.heading);
-        }
+            .filter(|call| {
+                delivered.is_none_or(|name| name == call.tool_name().as_str()) && call.is_mcp()
+            })
+            .map(read)
     }
 
     /// Who sent the open turn's messages from other sessions.

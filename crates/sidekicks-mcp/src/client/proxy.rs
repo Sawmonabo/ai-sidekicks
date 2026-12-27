@@ -171,6 +171,7 @@ impl ProxyServices {
             session_id,
             run_id,
             tool_call_id,
+            opening_tool_name: None,
             publisher: self.statuses.port().cloned(),
             progress: None,
         }
@@ -862,6 +863,7 @@ impl FrontedConnection for ConfiguredServer {
             let mut status = self
                 .services
                 .call_status(self.key.0, caller.run_id, tool_call_id);
+            status.opening_tool_name = caller.opening_tool_name;
             status.progress = Some(progress);
             AgentDispatch {
                 dispatch: Arc::clone(&self.services.dispatch),

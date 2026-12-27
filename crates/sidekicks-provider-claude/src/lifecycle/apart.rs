@@ -7,7 +7,6 @@ use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::{
@@ -243,13 +242,7 @@ impl ClaudeDriver {
         } else {
             self.agents.find_map(sender)?
         };
-        let (run_id, standing) = live
-            .mcp_tool_caller(&parts.run_start, tool_use_id, opening, &route.target)
-            .await?;
-        Some(AgentToolCaller {
-            run_id,
-            standing,
-            tool_call_id: ToolCallId::new(tool_use_id.to_owned()).ok(),
-        })
+        live.mcp_tool_caller(&parts.run_start, tool_use_id, opening, &route.target)
+            .await
     }
 }
