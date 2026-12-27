@@ -14,6 +14,7 @@ import { useMemo } from "react";
 import type { ProviderImportOutcome } from "@ai-sidekicks/contracts/provider/import";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { placedPath } from "#renderer/lib/place.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -68,7 +69,8 @@ export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.El
           progress.refusal.reason,
           progress.refusal.detail,
         )}
-        onTryAgain={model.reopen}
+        isQuiet={progress.retrying}
+        onTryAgain={progress.retrying ? undefined : model.reopen}
         attempt={progress.refusal}
       />
     );
@@ -103,6 +105,8 @@ export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.El
   }
   const { settlement } = newest;
   if (settlement.outcome === "refused") {
+    if (model.isStarting || model.startRefusal !== undefined || model.confirmation !== undefined)
+      return null;
     return (
       <InlineRefusal
         code={IMPORT_REFUSED_CODE}
@@ -119,7 +123,7 @@ export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.El
 }
 
 /** What a stopped import's row says. */
-const IMPORT_STOPPED_LINE = "Import stopped";
+const IMPORT_STOPPED_LINE = "Import stopped. The sessions already read are in the sessions list.";
 
 function importingWords(providerLabel: string): string {
   return `Importing from ${providerLabel}…`;
@@ -185,16 +189,22 @@ function SettledLine(props: {
       <Collapsible.Trigger className="meridian-disclosure-trigger">{line}</Collapsible.Trigger>
       <Collapsible.Panel className="meridian-provider-import__unfolded">
         <ul className="meridian-provider-import__unfolded-list">
-          {failures.map((failure) => (
-            <li key={failure.source}>
-              <WireFigure value={failure.source} /> {formatWireString(failure.reason)}
-            </li>
-          ))}
-          {settlement.unreadableFiles.map((unreadable) => (
-            <li key={unreadable.path}>
-              <WireFigure value={unreadable.path} />
-            </li>
-          ))}
+          {failures.map((failure) => {
+            const source = placedPath(failure.source, failure.place);
+            return (
+              <li key={`failure:${source}`}>
+                <WireFigure value={source} /> {formatWireString(failure.reason)}
+              </li>
+            );
+          })}
+          {settlement.unreadableFiles.map((unreadable) => {
+            const path = placedPath(unreadable.path, unreadable.place);
+            return (
+              <li key={`unreadable:${path}`}>
+                <WireFigure value={path} />
+              </li>
+            );
+          })}
         </ul>
       </Collapsible.Panel>
     </Collapsible.Root>

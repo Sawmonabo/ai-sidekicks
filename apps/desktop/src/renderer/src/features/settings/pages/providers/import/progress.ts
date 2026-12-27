@@ -7,11 +7,11 @@
 // are the service's own words.
 
 import type {
-  ProviderImportId,
   ProviderImportProgress,
   SessionImportRequest,
   SessionImportStopRequest,
 } from "@ai-sidekicks/contracts/provider/import";
+import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
 import type { Unsubscribe } from "#shared/preload-api.js";
@@ -20,7 +20,7 @@ import type { Unsubscribe } from "#shared/preload-api.js";
 export type ImportProgressSubscribeCall = (
   request: SessionImportRequest,
   receive: (progress: ProviderImportProgress) => void,
-  onRefusal: (refusal: ExtendedRefusal | undefined) => void,
+  onRefusal: (refusal: ExtendedRefusal | undefined, standing?: RetryStanding) => void,
 ) => Unsubscribe;
 
 /** The call that stops one running import; its stopped outcome arrives on the stream. */
@@ -42,35 +42,6 @@ export type ImportProgressReading =
   | {
       readonly status: "failed";
       readonly refusal: ExtendedRefusal;
+      readonly retrying: boolean;
       readonly newest: ProviderImportProgress | undefined;
     };
-
-/**
- * The import still being read, or `undefined` where none is.
- *
- * `startedImportId` is the id this screen's own start was answered with, if any. A stream's
- * first message may be the last import's outcome, so a settled message for any other import
- * is history; this screen's import is still going until its own settled message arrives. A
- * progress message always names a running import, whoever started it.
- *
- * Before the stream has spoken, including the frame between the start settling and the
- * stream opening, the running import is the one this screen started; a stream opened again
- * after it already delivered that import's settled message knows it ended. A failed
- * stream reads nothing further, so it ends the reading.
- */
-export function runningImportIdOf(
-  startedImportId: ProviderImportId | undefined,
-  progress: ImportProgressReading,
-): ProviderImportId | undefined {
-  if (progress.status !== "open") {
-    return undefined;
-  }
-  const { newest } = progress;
-  if (newest === undefined) {
-    return startedImportId;
-  }
-  if (newest.kind === "progress") {
-    return newest.importId;
-  }
-  return newest.importId === startedImportId ? undefined : startedImportId;
-}

@@ -1,14 +1,12 @@
-import { useState } from "react";
 import {
   ProviderImportCall,
   useProviderImportCall,
   type ProviderImportCallSettlement,
 } from "./useProviderImportCall.js";
-import {
-  runningImportIdOf,
-  type ImportProgressReading,
-  type ImportProgressSubscribeCall,
-  type ImportStopCall,
+import type {
+  ImportProgressReading,
+  ImportProgressSubscribeCall,
+  ImportStopCall,
 } from "../progress.js";
 import { useImportProgress } from "./useImportProgress.js";
 import type {
@@ -72,7 +70,14 @@ export interface ProviderImportModel {
   readonly reopen: () => void;
 }
 
-type StartAnswer = SessionImportPreviewResponse | SessionImportStartResponse;
+interface StartPress {
+  readonly previousId: ProviderImportId | undefined;
+  readonly previewId?: ProviderImportId;
+}
+
+type StartAnswer = (SessionImportPreviewResponse | SessionImportStartResponse) & {
+  readonly previousId: ProviderImportId | undefined;
+};
 
 /** The code a rejected start that carried none of its own is reported under. */
 const START_FAILED_CODE = "import-start-failed";
@@ -97,59 +102,60 @@ export function useProviderImport(
     calls,
     provider,
     () =>
-      new ProviderImportCall<SessionImportRequest | SessionImportStartRequest, StartAnswer>(
-        async (request) => {
-          if ("previewId" in request) {
-            return await calls.begin(request);
-          }
-          const preview = await calls.preview(request);
+      new ProviderImportCall<StartPress, StartAnswer>(async (press) => {
+        const { previousId } = press;
+        let { previewId } = press;
+        if (previewId === undefined) {
+          const preview = await calls.preview({ provider });
           if (preview.projectsToAttach > 0) {
-            return preview;
+            return { ...preview, previousId };
           }
-          return await calls.begin({ provider, previewId: preview.previewId });
-        },
-        START_FAILED_CODE,
-      ),
-  ).value;
-  const stopCall = useSubjectScopedState(
-    calls,
-    provider,
-    () => new ProviderImportCall<SessionImportStopRequest, void>(calls.stop, STOP_FAILED_CODE),
+          previewId = preview.previewId;
+        }
+        const accepted = await calls.begin({ provider, previewId });
+        return { ...accepted, previousId };
+      }, START_FAILED_CODE),
   ).value;
   const started = useProviderImportCall(startCall);
-  const stopped = useProviderImportCall(stopCall);
   const { reading: progress, reopen } = useImportProgress(calls.subscribe, provider);
-  const answer = started.status === "settled" ? started.answer : undefined;
-  const startedId = answer !== undefined && "importId" in answer ? answer.importId : undefined;
-  const [observedId, setObservedId] = useState<ProviderImportId>();
-  // Once the stream has seen this start, a later result from another window supersedes it.
-  if (
-    startedId !== undefined &&
-    startedId !== observedId &&
-    progress.newest?.importId === startedId
-  ) {
-    setObservedId(startedId);
-  }
-  const runningImportId = runningImportIdOf(
-    startedId === observedId ? undefined : startedId,
-    progress,
-  );
+  const previousId = progress.newest?.importId;
+  // An accepted start bridges only the gap until the provider stream names the next import.
+  // A reconnect can skip the entire run and replay a later window's settled outcome.
+  const answer =
+    started.status === "settled" && started.answer.previousId === previousId
+      ? started.answer
+      : undefined;
+  const runningImportId =
+    progress.status === "failed"
+      ? undefined
+      : progress.newest?.kind === "progress"
+        ? progress.newest.importId
+        : answer !== undefined && "importId" in answer
+          ? answer.importId
+          : undefined;
+  const stopCall = useSubjectScopedState(
+    startCall,
+    runningImportId,
+    () => new ProviderImportCall<SessionImportStopRequest, void>(calls.stop, STOP_FAILED_CODE),
+  ).value;
+  const stopped = useProviderImportCall(stopCall);
+  const canStart = progress.status === "open" && runningImportId === undefined;
   return {
     provider,
     progress,
     confirmation:
-      answer !== undefined && "previewId" in answer && runningImportId === undefined
+      answer !== undefined && "previewId" in answer && canStart
         ? {
             count: answer.projectsToAttach,
             accept: () => {
-              void startCall.run({ provider, previewId: answer.previewId });
+              void startCall.run({ previousId, previewId: answer.previewId });
             },
             cancel: () => {
               startCall.dismiss();
             },
           }
         : undefined,
-    startRefusal: refusalOf(started),
+    startRefusal: canStart ? refusalOf(started) : undefined,
     stopRefusal: refusalOf(stopped),
     isReading: runningImportId !== undefined,
     isStarting: started.status === "running",
@@ -157,7 +163,7 @@ export function useProviderImport(
     startPressOrdinal: started.status === "unattempted" ? 0 : started.pressOrdinal,
     isShowingReplay: isShowingReplayOf(progress, started, runningImportId),
     start: () => {
-      void startCall.run({ provider });
+      if (canStart) void startCall.run({ previousId });
     },
     stop: () => {
       if (runningImportId !== undefined) {

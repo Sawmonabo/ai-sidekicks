@@ -45,7 +45,7 @@ export function ProviderImportPanel(props: ProviderImportPanelProps): React.JSX.
             className="meridian-settings-page__action meridian-action-button"
             {...settingsControlAnchor(control)}
             aria-label={actionLabel}
-            disabled={model.isStarting || model.isReading}
+            disabled={model.isStarting || model.isReading || model.progress.status === "failed"}
             onClick={model.start}
           >
             {control.label}

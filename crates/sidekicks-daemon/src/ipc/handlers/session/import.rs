@@ -27,6 +27,7 @@ use sidekicks_provider::driver::import::ConversationSource;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::create::SessionCreation;
 use sidekicks_session::create::import::{ImportLeads, SessionImport};
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -48,6 +49,7 @@ pub(crate) struct SessionImports {
     providers: Arc<ProviderRegistry>,
     reads: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
+    starts: Arc<KeyedLock<ProviderId>>,
     progress: Mutex<HashMap<ProviderId, ProviderProgress>>,
 }
 
@@ -74,6 +76,7 @@ impl SessionImports {
             providers: Arc::clone(providers),
             reads: Arc::clone(reads),
             writer: Arc::clone(writer),
+            starts: Arc::new(KeyedLock::new()),
             progress: Mutex::default(),
         })
     }
@@ -147,7 +150,18 @@ pub(crate) fn register_import_methods(
     registry.register::<SessionImportStart, _>(
         move |request: SessionImportStartRequest, _context: HandlerContext| {
             let imports = Arc::clone(&start);
-            async move { imports.start(request) }.boxed()
+            async move {
+                imports
+                    .starts
+                    .run_held(
+                        request.provider.clone(),
+                        Arc::clone(&imports).start(request),
+                        |_| {},
+                    )
+                    .await
+                    .map_err(internal)?
+            }
+            .boxed()
         },
     )?;
     let stop = Arc::clone(&imports);

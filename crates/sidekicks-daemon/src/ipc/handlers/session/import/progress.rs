@@ -36,15 +36,16 @@ impl ProviderProgress {
 }
 
 impl SessionImports {
-    pub(super) fn start(
+    pub(super) async fn start(
         self: Arc<Self>,
         request: SessionImportStartRequest,
     ) -> Result<SessionImportStartResponse, HandlerError> {
         let provider = request.provider.clone();
         self.providers.lookup(&provider)?;
-        let mut providers = lock(&self.progress);
-        let progress = providers.entry(provider.clone()).or_default();
-        if let Some(ProviderImportProgress::Progress { import_id, .. }) = &progress.latest {
+        if let Some(ProviderImportProgress::Progress { import_id, .. }) = lock(&self.progress)
+            .get(&provider)
+            .and_then(|progress| progress.latest.as_ref())
+        {
             return Ok(SessionImportStartResponse {
                 import_id: import_id.clone(),
             });
@@ -52,22 +53,24 @@ impl SessionImports {
         let stop = CancellationToken::new();
         let import_id =
             ProviderImportId::new(mint_uuid_v7().to_string()).expect("a UUID fits an import id");
-        progress.stop = Some(stop.clone());
         let start = ProviderImportProgress::Progress {
             provider: provider.clone(),
             import_id: import_id.clone(),
             read: SafeInt::ZERO,
         };
-        progress.publish(start.clone());
-        drop(providers);
+        // Acknowledging or emitting the id promises that a fresh connection can recover it.
+        self.save(&provider, &start).await?;
+        {
+            let mut providers = lock(&self.progress);
+            let progress = providers.entry(provider.clone()).or_default();
+            progress.stop = Some(stop.clone());
+            progress.publish(start);
+        }
         let response = SessionImportStartResponse {
             import_id: import_id.clone(),
         };
         tokio::spawn(async move {
-            let outcome = match self.save(&provider, &start).await {
-                Ok(()) => self.run(request, &import_id, &stop).await,
-                Err(error) => refused(&error),
-            };
+            let outcome = self.run(request, &import_id, &stop).await;
             let mut settled = ProviderImportProgress::Settled {
                 provider: provider.clone(),
                 import_id,
@@ -116,8 +119,10 @@ impl SessionImports {
         outlet: LatestValueOutlet<ProviderImportProgress>,
     ) -> Result<impl FnOnce() + Send + 'static, HandlerError> {
         if !lock(&self.progress).contains_key(&provider) {
+            // A saved start may still be entering the live map. Let that admission finish
+            // before interpreting a persisted start as interrupted.
+            let _opening = self.starts.acquire(provider.clone()).await;
             let stored = self.load(provider.clone()).await?;
-            // A start that raced the read always wins.
             lock(&self.progress)
                 .entry(provider.clone())
                 .or_insert_with(|| ProviderProgress {

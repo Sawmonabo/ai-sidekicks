@@ -199,10 +199,13 @@ describe("one provider's import", () => {
     expect(sent.stop).toStrictEqual([{ importId: IMPORT_ID }]);
 
     await emit(stream, settledMessage(CLAUDE, { outcome: "stopped" }));
-    expect(rowText()).toBe("Import stopped");
+    expect(rowText()).toBe("Import stopped. The sessions already read are in the sessions list.");
     expect(screen.queryByRole("progressbar")).toBeNull();
     // The running import is said once, never its counts, and the outcome it reached once.
-    expect(said.spoken()).toStrictEqual(["Importing from Claude Code…", "Import stopped"]);
+    expect(said.spoken()).toStrictEqual([
+      "Importing from Claude Code…",
+      "Import stopped. The sessions already read are in the sessions list.",
+    ]);
     // The import can be started again.
     expect(importAction("Import sessions from Claude Code").disabled).toBe(false);
   });

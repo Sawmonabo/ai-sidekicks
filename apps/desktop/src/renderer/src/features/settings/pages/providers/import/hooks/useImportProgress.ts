@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { ProviderImportProgress } from "@ai-sidekicks/contracts/provider/import";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ImportProgressReading, ImportProgressSubscribeCall } from "../progress.js";
@@ -22,18 +23,26 @@ export function useImportProgress(
   subscribe: ImportProgressSubscribeCall,
   provider: ProviderId,
 ): ImportProgress {
-  const [reading, setReading] = useState<ImportProgressReading>(NOTHING_SAID);
+  const { value: reading, publish: setReading } = useSubjectScopedState<ImportProgressReading>(
+    subscribe,
+    provider,
+    () => NOTHING_SAID,
+  );
   const [openingOrdinal, setOpeningOrdinal] = useState(0);
 
   useEffect(() => {
     let replayed: ProviderImportProgress | undefined;
     const reopen = (): void => {
       replayed = undefined;
-      setReading((previous) => ({
-        status: "open",
-        newest: previous.newest?.provider === provider ? previous.newest : undefined,
-        replayed: undefined,
-      }));
+      setReading((previous) =>
+        previous.status === "open" && previous.replayed === undefined
+          ? previous
+          : {
+              status: "open",
+              newest: previous.newest,
+              replayed: undefined,
+            },
+      );
     };
     reopen();
     return subscribe(
@@ -42,20 +51,25 @@ export function useImportProgress(
         replayed ??= message;
         setReading({ status: "open", newest: message, replayed });
       },
-      (refusal) => {
+      (refusal, standing) => {
         if (refusal === undefined) {
           reopen();
         } else {
-          setReading((previous) => ({ status: "failed", refusal, newest: previous.newest }));
+          setReading((previous) => ({
+            status: "failed",
+            refusal,
+            retrying: standing === "retrying",
+            newest: previous.newest,
+          }));
         }
       },
     );
-  }, [subscribe, provider, openingOrdinal]);
+  }, [subscribe, provider, openingOrdinal, setReading]);
 
   return {
     reading,
     reopen: () => {
-      setOpeningOrdinal((held) => held + 1);
+      if (reading.status === "failed" && !reading.retrying) setOpeningOrdinal((held) => held + 1);
     },
   };
 }
