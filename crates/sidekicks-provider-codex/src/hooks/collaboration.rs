@@ -61,7 +61,7 @@ impl CollaborationTools {
     }
 
     /// A copy forces project trust off even when the parent read a trusted project.
-    /// Walk the remaining layers highest first. A boolean replaces the whole table.
+    /// Walk the remaining layers highest first. A boolean changes only the toggle.
     pub(crate) fn without_project(read: &CodexConfigRead<Value>) -> Self {
         if read
             .origins
@@ -78,9 +78,6 @@ impl CollaborationTools {
             }
             if let Some(prefix) = namespace(&layer.config) {
                 return Self::new(std::iter::once(prefix));
-            }
-            if layer.config["features"]["multi_agent_v2"].is_boolean() {
-                break;
             }
         }
         Self::default()
