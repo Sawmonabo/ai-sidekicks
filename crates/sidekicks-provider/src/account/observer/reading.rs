@@ -32,10 +32,10 @@ const CHECK_NOW_FLOOR: Duration = Duration::from_mins(1);
 type ReadGate = ControlFlow<AccountReadAnswer, Option<AccountReading>>;
 
 impl super::ProviderAccountObserver {
-    /// Resolve an explicit usage-reset action under the caller's account hold.
+    /// Resolve an usage action under the caller's account hold.
     /// Existing backoff applies, but a cached count cannot supply a detailed list.
     /// Fails on a missing account, a missing home or an unavailable registry.
-    pub async fn usage_reset_folders(
+    pub async fn usage_action_folders(
         &self,
         id: &ProviderAccountId,
     ) -> Result<Option<ProviderAccountFolders>, ProviderAccountObserverError> {

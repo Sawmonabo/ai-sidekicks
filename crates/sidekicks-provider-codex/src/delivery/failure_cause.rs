@@ -3,15 +3,14 @@
 //! back to the composer; a spent plan allowance only when Codex failed the turn on its usage limit
 //! and the account's readings show it spent; spent retries when the arm is an upstream rate limit,
 //! which Codex gives up on only after its own retries, or when Codex retried the turn before
-//! giving up; and no flex capacity for a turn sent on the flex speed. A spent allowance is filed
-//! under the account the conversation ran on and its credential generation as the turn's end is
-//! read, in frame order.
+//! giving up. A limit is filed under the account that received the failure. Flex capacity
+//! failures preserve both the unavailable tier and the standard alternative for a retry.
 
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::CredentialGeneration;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::driver::usage_limit::ProviderUsageLimitCause;
 use sidekicks_contracts::run::failure_cause::{
     ProviderFailureOrigin, RunFailureCause, TooLongTurnCutFailure, TooLongTurnCutFailureCause,
 };
@@ -28,7 +27,7 @@ use crate::session::fork::CodexForkDependencies;
 use crate::session::rewind::revert_codex_turns;
 use crate::session::state::CodexSessionRecord;
 use crate::turn_evidence::CodexTurnTerminal;
-use crate::usage_limit_signal::classify_codex_usage_limit_signal;
+use crate::usage_limit_signal::{CodexReportedLimit, CodexUsageAtReceipt};
 
 /// The error arm Codex ends a turn with when the turn is too long for the model's window.
 pub(crate) const CODEX_CONTEXT_WINDOW_EXCEEDED_ERROR: &str = "contextWindowExceeded";
@@ -118,46 +117,56 @@ pub(crate) async fn settle_window_cuts(
 
 /// The cause of the turn `turn_id`'s failure on Codex's error arm `error_kind`, a turn too long
 /// for the model's window aside, whose cause its cut answers; `None` when no cause is known. A
-/// spent allowance names `record`'s account, never the one its service carries, with that
-/// account's credential generation read through `provider_accounts`; when it cannot be read the
-/// failure is logged and the turn ends on the ordinary failure path.
+/// spent allowance names the payer at the failure, even when the service has already switched.
+/// A missing or superseded credential leaves the failure on the ordinary failure path.
 pub(crate) async fn read_codex_turn_failure_cause(
     record: &CodexSessionRecord,
     turn_id: &str,
     error_kind: Option<&str>,
+    usage: Option<&CodexUsageAtReceipt>,
     provider_accounts: &PortRegistration<Arc<dyn ProviderAccountReader>>,
 ) -> Option<RunFailureCause> {
     let origin = ProviderFailureOrigin::Value;
-    match error_kind {
-        Some(CODEX_FLEX_UNAVAILABLE_ERROR) => {
-            return Some(RunFailureCause::FlexCapacityUnavailable { origin });
+    match (error_kind, usage) {
+        (Some(CODEX_FLEX_UNAVAILABLE_ERROR), _) => {
+            return Some(RunFailureCause::FlexCapacityUnavailable {
+                origin,
+                output_speed: ProviderToken::new(crate::output_speed::FLEX.to_owned())
+                    .expect("the Flex tier ID fits the contract"),
+                standard_output_speed: ProviderToken::new(
+                    crate::DESCRIPTOR.standard_output_speed.to_owned(),
+                )
+                .expect("the standard tier ID fits the contract"),
+            });
         }
-        Some(CODEX_USAGE_LIMIT_EXCEEDED_ERROR) => {
-            // The readings of the account the conversation ran on at this frame, taken before the
-            // generation read awaits: a switch that landed on the service since the frame arrived
-            // left them behind, so the limit is still charged to that account.
-            let observation = record
-                .service
-                .rate_limit_observation_of(&record.provider_account_id);
-            match read_conversation_credential_generation(record, provider_accounts).await {
-                Ok(credential_generation) => {
-                    if let Some(signal) = classify_codex_usage_limit_signal(
-                        &observation,
-                        record.provider_account_id.clone(),
-                        credential_generation,
-                    ) {
-                        return Some(match signal.cause {
-                            ProviderUsageLimitCause::PlanAllowanceExhausted => {
-                                RunFailureCause::PlanAllowanceExhausted {
-                                    origin,
-                                    provider_account_id: signal.provider_account_id,
-                                    credential_generation: signal.credential_generation,
-                                    reset_boundary: signal.reset_boundary,
-                                }
+        (Some(CODEX_USAGE_LIMIT_EXCEEDED_ERROR), Some(usage)) => {
+            match read_conversation_credential_generation(usage, provider_accounts).await {
+                Ok(credential_generation)
+                    if usage.login.matches_generation(credential_generation) =>
+                {
+                    let provider_account_id = usage.payer.clone();
+                    return Some(match &usage.limit {
+                        CodexReportedLimit::Plan {
+                            workspace_role,
+                            reset_boundary,
+                        } => RunFailureCause::PlanAllowanceExhausted {
+                            origin,
+                            provider_account_id,
+                            credential_generation,
+                            workspace_role: *workspace_role,
+                            reset_boundary: reset_boundary.clone(),
+                        },
+                        CodexReportedLimit::Credits(workspace_role) => {
+                            RunFailureCause::WorkspaceCreditsDepleted {
+                                origin,
+                                provider_account_id,
+                                credential_generation,
+                                workspace_role: *workspace_role,
                             }
-                        });
-                    }
+                        }
+                    });
                 }
+                Ok(_) => {}
                 Err(error) => {
                     tracing::warn!(
                         error = &*error as &(dyn std::error::Error + 'static),
@@ -173,17 +182,20 @@ pub(crate) async fn read_codex_turn_failure_cause(
     let is_retries_exhausted = error_kind == Some(CODEX_RATE_LIMIT_EXCEEDED_ERROR)
         || (memory.final_error_by_turn_id.contains_key(turn_id)
             && memory.retried_turn_ids.contains(turn_id));
-    is_retries_exhausted.then_some(RunFailureCause::RetriesExhausted { origin })
+    is_retries_exhausted.then_some(RunFailureCause::RetriesExhausted {
+        origin,
+        provider: crate::DESCRIPTOR.provider_id(),
+    })
 }
 
-// The current credential generation of the account `record`'s conversation runs on.
+// Read the original payer's generation. The accompanying login token must survive this await.
 async fn read_conversation_credential_generation(
-    record: &CodexSessionRecord,
+    usage: &CodexUsageAtReceipt,
     provider_accounts: &PortRegistration<Arc<dyn ProviderAccountReader>>,
 ) -> Result<CredentialGeneration, Box<dyn std::error::Error + Send + Sync>> {
     provider_accounts
         .require_port()?
-        .read_credential_generation(record.provider_account_id.clone())
+        .read_credential_generation(usage.payer.clone())
         .await
 }
 
@@ -286,6 +298,7 @@ mod tests {
             origin: ProviderFailureOrigin::Value,
             provider_account_id: account("account-a"),
             credential_generation: generation(2),
+            workspace_role: None,
             reset_boundary: Some(ProviderUsageLimitResetBoundary {
                 resets_at: serde_json::from_value::<WireInstant>(Value::from(resets_at)).unwrap(),
             }),
@@ -308,12 +321,19 @@ mod tests {
                 "primary": {"usedPercent": 100, "resetsAt": 1_700_100_000}
             }}),
         );
-        session.scripted.service.store_rate_limit_read(pushed);
+        let usage = crate::usage_limit_signal::CodexUsageAtReceipt {
+            payer: session.task.record.provider_account_id.clone(),
+            login: Arc::new(crate::service::command::catalog::CatalogCredential::new(
+                Arc::new(tokio_util::sync::CancellationToken::new()),
+            )),
+            limit: pushed.reported_limit().expect("an ordinary limit"),
+        };
 
         let cause = read_codex_turn_failure_cause(
             &session.task.record,
             "turn-1",
             Some(CODEX_USAGE_LIMIT_EXCEEDED_ERROR),
+            Some(&usage),
             &two_accounts(),
         )
         .await;

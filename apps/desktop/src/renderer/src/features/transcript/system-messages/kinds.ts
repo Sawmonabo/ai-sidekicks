@@ -76,7 +76,7 @@ import type { SessionCreatedPayload } from "@ai-sidekicks/contracts/session/even
 import type { SessionRestoreCompletedPayload } from "@ai-sidekicks/contracts/session/restore";
 import { processEndWords, type ProcessEnd } from "#shared/signal-words.js";
 
-import { runningChildrenWords } from "#renderer/lib/child-run-words.js";
+import { runningChildrenWords, runFailureWords } from "#renderer/lib/child-run-words.js";
 import { LEVEL_WORDS } from "#renderer/components/LeadControls/levels.js";
 import {
   formatByteQuantity,
@@ -87,7 +87,11 @@ import {
   quantity,
 } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
-import { providerNameOf, providerSectionOf } from "#renderer/store/providers/name.js";
+import {
+  historicalProviderName,
+  providerNameOf,
+  providerSectionOf,
+} from "#renderer/store/providers/name.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type {
   ProjectedTranscriptRow,
@@ -503,8 +507,25 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     wireType: "agent.run.failed",
     tone: "caution",
     read: (row, context) => {
-      const { processExit, provider, failureCause } =
+      const { processExit, provider, failureCause, runId, runVersion } =
         row.payload as unknown as AgentRunFailedPayload;
+      if (
+        context.childRunId === undefined &&
+        (failureCause?.cause === "retriesExhausted" ||
+          failureCause?.cause === "planAllowanceExhausted" ||
+          failureCause?.cause === "workspaceCreditsDepleted" ||
+          failureCause?.cause === "flexCapacityUnavailable")
+      ) {
+        const label =
+          failureCause.cause === "retriesExhausted"
+            ? `${historicalProviderName(context.providers, failureCause.provider)} did not answer`
+            : runFailureWords(failureCause, context.locale);
+        if (label !== undefined)
+          return {
+            label,
+            retry: { turn: { runId, expectedRunVersion: runVersion }, cause: failureCause },
+          };
+      }
       if (processExit === undefined || provider === undefined) {
         if (
           failureCause?.cause === "setupFailed" &&

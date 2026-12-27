@@ -24,7 +24,8 @@ import { RefreshScheduler, type RefreshReason } from "#renderer/lib/reads/refres
 import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { keepStandingRefusal } from "#renderer/lib/reads/refresh/standing-refusal.js";
 import { QueueOrder } from "./order.js";
-import { drawsWaitingRow, queueMessageExtras, waitingRowWordsOf } from "./item-words.js";
+import { drawsWaitingRow, waitingRowWordsOf } from "./item-words.js";
+import { queueMessageExtras } from "#renderer/services/daemon/session/turn-input.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
@@ -312,7 +313,7 @@ export class SessionQueueReading implements ReadTriggerTarget {
       sessionId: heldIdAsWireId(this.#sessionId),
       clientIdempotencyKey: item.id,
       content: waitingRowWordsOf(item),
-      ...(item.kind === "message" ? queueMessageExtras(item) : {}),
+      ...(item.kind === "message" ? queueMessageExtras([item]) : {}),
       replacesQueueItemId: item.id,
     };
     const queued = await this.#calls.retry(request);

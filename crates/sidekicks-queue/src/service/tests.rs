@@ -744,6 +744,7 @@ impl Fixture {
             .create(
                 AgentQueueItemCreateRequest {
                     session_id: self.session_id,
+                    retry_turn: None,
                     first_send: None,
                     to: None,
                     mentions: Vec::new(),

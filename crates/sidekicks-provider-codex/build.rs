@@ -71,6 +71,7 @@ const CODEX_SENT_TYPES: &[&str] = &[
     "ThreadRevertParams",
     "GetAccountRateLimitsParams",
     "ConsumeAccountRateLimitResetCreditParams",
+    "SendAddCreditsNudgeEmailParams",
     "ThreadSetNameParams",
     "ThreadReadParams",
     "EnvironmentAddParams",

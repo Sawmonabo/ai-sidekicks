@@ -1,4 +1,4 @@
-//! Earned resets belong to one ChatGPT sign-in. A default-account change
+//! Earned resets and workspace requests belong to one ChatGPT sign-in. A default-account change
 //! cannot replace the selected home, including on retry.
 
 use std::sync::Arc;
@@ -9,11 +9,12 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use sidekicks_contracts::provider::account::methods::{
     ProviderUsageResetOutcome, ProviderUsageResetRequest, ProviderUsageResets,
+    ProviderWorkspaceEmailKind, ProviderWorkspaceEmailOutcome,
 };
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::ProviderAccountFolders;
-use sidekicks_provider::driver::contract::account::usage_resets::ProviderUsageResetLegs;
+use sidekicks_provider::driver::contract::account::usage_actions::ProviderUsageActionLegs;
 use sidekicks_provider::driver::contract::error::DriverError;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +22,9 @@ use tokio_util::sync::CancellationToken;
 use super::auth_file::read_codex_auth_file;
 use super::{CodexAccountLegs, switch};
 use crate::app_server_protocol::{
-    ACCOUNT_RATE_LIMIT_RESET_CREDIT_CONSUME_METHOD, ConsumeAccountRateLimitResetCreditParams,
+    ACCOUNT_RATE_LIMIT_RESET_CREDIT_CONSUME_METHOD, ACCOUNT_SEND_ADD_CREDITS_NUDGE_EMAIL_METHOD,
+    AddCreditsNudgeCreditType, ConsumeAccountRateLimitResetCreditParams,
+    SendAddCreditsNudgeEmailParams,
 };
 use crate::auth_status::{
     CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account_state, read_codex_auth_mode,
@@ -47,14 +50,26 @@ enum Outcome {
     NoCredit,
 }
 
-struct ResetHome {
+#[derive(Deserialize)]
+struct Email {
+    status: EmailStatus,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum EmailStatus {
+    Sent,
+    CooldownActive,
+}
+
+struct UsageHome {
     held: HeldServiceOnHome,
     connection: Arc<CodexAppServerConnection>,
     login: CatalogLogin,
     workspace: String,
 }
 
-impl ProviderUsageResetLegs for CodexAccountLegs {
+impl ProviderUsageActionLegs for CodexAccountLegs {
     fn auth_mode(&self) -> ProviderAuthMode {
         ProviderAuthMode::OauthSubscription
     }
@@ -66,11 +81,55 @@ impl ProviderUsageResetLegs for CodexAccountLegs {
         cancellation: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ProviderUsageResets, DriverError>> {
         async move {
-            let selected = ResetHome::select(self, account, folders, cancellation).await?;
+            let selected = UsageHome::select(self, account, folders, cancellation).await?;
             selected
                 .read(self, account, folders, Some(cancellation))
                 .await?
                 .ok_or_else(unavailable)
+        }
+        .boxed()
+    }
+
+    fn notify_workspace<'a>(
+        &'a self,
+        account: &'a RegisteredAccount,
+        folders: &'a ProviderAccountFolders,
+        kind: ProviderWorkspaceEmailKind,
+        cancellation: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ProviderWorkspaceEmailOutcome, DriverError>> {
+        async move {
+            let selected = UsageHome::select(self, account, folders, cancellation).await?;
+            let credit_type = match kind {
+                ProviderWorkspaceEmailKind::NotifyOwner => AddCreditsNudgeCreditType::Credits,
+                ProviderWorkspaceEmailKind::RequestIncrease => {
+                    AddCreditsNudgeCreditType::UsageLimit
+                }
+            };
+            selected
+                .call(
+                    account,
+                    folders,
+                    Some(cancellation),
+                    CODEX_REQUEST_TIMEOUT,
+                    async |requests| {
+                        let reply = requests
+                            .request(
+                                ACCOUNT_SEND_ADD_CREDITS_NUDGE_EMAIL_METHOD,
+                                &SendAddCreditsNudgeEmailParams { credit_type },
+                            )
+                            .await
+                            .map_err(|_| unavailable())?;
+                        let email =
+                            read_codex_object::<Email>(reply.get()).ok_or_else(unavailable)?;
+                        Ok(match email.status {
+                            EmailStatus::Sent => ProviderWorkspaceEmailOutcome::Sent {},
+                            EmailStatus::CooldownActive => {
+                                ProviderWorkspaceEmailOutcome::CooldownActive {}
+                            }
+                        })
+                    },
+                )
+                .await
         }
         .boxed()
     }
@@ -83,7 +142,7 @@ impl ProviderUsageResetLegs for CodexAccountLegs {
         cancellation: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ProviderUsageResetOutcome, DriverError>> {
         async move {
-            let selected = ResetHome::select(self, account, folders, cancellation).await?;
+            let selected = UsageHome::select(self, account, folders, cancellation).await?;
             let registry = self.accounts()?;
             let answer = selected
                 .consume(account, folders, request, cancellation)
@@ -113,7 +172,7 @@ impl ProviderUsageResetLegs for CodexAccountLegs {
     }
 }
 
-impl ResetHome {
+impl UsageHome {
     async fn select(
         legs: &CodexAccountLegs,
         account: &RegisteredAccount,
@@ -271,5 +330,5 @@ async fn workspace(folders: &ProviderAccountFolders) -> Result<String, DriverErr
 }
 
 fn unavailable() -> DriverError {
-    DriverError::Internal("Codex could not confirm the selected usage reset.".into())
+    DriverError::Internal("Codex could not confirm the selected usage action.".into())
 }

@@ -1,0 +1,63 @@
+import type { LeadTurnRetry, QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
+import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
+
+import type { SentDraftExtras } from "#renderer/store/session/composer-requests.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { heldIdAsWireId } from "../wire/identifiers.js";
+import { callDaemon, unwrapDaemonReply } from "../reply.js";
+
+/** A single queue retry and the messages of a whole turn carry the same input. */
+export function queueMessageExtras(messages: readonly Message[]): SessionDraftExtras {
+  const attachments = messages.flatMap(
+    (item) => item.attachments?.map((file) => file.artifactId) ?? [],
+  );
+  const skills = messages.flatMap((item) => item.skills ?? []);
+  const workspaceId = messages.find((item) => item.workspaceId !== undefined)?.workspaceId;
+  const outputSpeedForTurn = messages.find(
+    (item) => item.outputSpeedForTurn !== undefined,
+  )?.outputSpeedForTurn;
+  return {
+    ...(attachments.length === 0 ? {} : { attachments }),
+    ...(skills.length === 0 ? {} : { skills }),
+    ...(workspaceId === undefined ? {} : { workspaceId }),
+    ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
+  };
+}
+
+/** Recover a held or failed turn from its own checkpoints, even outside the log window. */
+export async function readTurnInput(
+  bridge: PlatformBridge,
+  session: SessionStore,
+  retryTurn: LeadTurnRetry,
+): Promise<{ readonly words: string; readonly sent: SentDraftExtras } | undefined> {
+  const { items } = unwrapDaemonReply(
+    await callDaemon(bridge, "agent.queueItem.list", {
+      sessionId: heldIdAsWireId(session.sessionId),
+      retryTurn,
+    }),
+  );
+  if (
+    !items.every(
+      (item): item is Message =>
+        item.kind === "message" && item.state === "admitted" && item.childHandle === undefined,
+    )
+  )
+    return undefined;
+  if (items.length === 0) return undefined;
+  const forms = new Map<string, string>();
+  for (const item of items) {
+    const press = session.sentMessages.pressFor(item);
+    if (press) for (const [pick, form] of press.callFormByPick) forms.set(pick, form);
+  }
+  return {
+    words: items.map((item) => item.content).join("\n"),
+    sent: {
+      extras: queueMessageExtras(items),
+      files: items.flatMap((item) => item.attachments ?? []),
+      callFormByPick: forms,
+    },
+  };
+}
+
+type Message = Extract<QueueItemSummary, { kind: "message" }>;

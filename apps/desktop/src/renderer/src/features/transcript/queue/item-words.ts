@@ -2,7 +2,7 @@
 
 import type { QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
 
-import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
+import { queueMessageExtras } from "#renderer/services/daemon/session/turn-input.js";
 import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { COMPACT_COMMAND_NAME } from "#renderer/lib/compaction.js";
@@ -27,21 +27,6 @@ export function waitingRowNounOf(item: WaitingRowItem): string {
   return WAITING_ROW_NOUNS[item.kind];
 }
 
-/** The exact message extras a retry resends and a hand-back puts into the draft. */
-export function queueMessageExtras(
-  item: Extract<QueueItemSummary, { kind: "message" }>,
-): SessionDraftExtras {
-  const { attachments, skills, workspaceId, outputSpeedForTurn } = item;
-  return {
-    ...(attachments === undefined
-      ? {}
-      : { attachments: attachments.map((file) => file.artifactId) }),
-    ...(skills === undefined ? {} : { skills }),
-    ...(workspaceId === undefined ? {} : { workspaceId }),
-    ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
-  };
-}
-
 /** Even a message of words alone must save the draft it returns to. */
 export function handBackOf(
   item: Extract<QueueItemSummary, { kind: "message" }>,
@@ -51,7 +36,7 @@ export function handBackOf(
     words: item.content,
     ...(press?.caret === undefined ? {} : { caret: press.caret }),
     sent: {
-      extras: queueMessageExtras(item),
+      extras: queueMessageExtras([item]),
       files: item.attachments ?? [],
       callFormByPick: press?.callFormByPick ?? new Map(),
     },

@@ -268,7 +268,7 @@ async fn read_section(
         token_limits_line: descriptor.token_limits_line.map(declaration_text),
         reset_auth_mode: driver
             .account_legs()
-            .usage_reset_legs()
+            .usage_action_legs()
             .map(|legs| legs.auth_mode()),
         plan_words: UniqueList::new(descriptor.plan_words())
             .expect("the driver declares distinct plan ids"),

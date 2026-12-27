@@ -81,6 +81,12 @@ export class WaitingRowsChannel {
   public waitingRowsOf = (rowKey: string): WaitingRows | undefined =>
     this.#waitingRows?.waitingRowByKey.has(rowKey) === true ? this.#waitingRows : undefined;
 
+  /** An ended turn can only send a new turn on the connected, resting lead. */
+  public retryQueue = (): QueueFeed | undefined => {
+    const rows = this.#waitingRows;
+    return rows?.isServiceUnreachable || rows?.hasActiveTurn ? undefined : rows?.queue;
+  };
+
   /** The session that owns a failed send, including a row kept outside the queue. */
   public get sessionStore(): SessionStore | undefined {
     return this.#waitingRows?.sessionStore;

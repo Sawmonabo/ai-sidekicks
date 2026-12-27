@@ -17,7 +17,7 @@ use sidekicks_std::mutex_lock::lock;
 use super::{DEADLOCK_BOUND, live_run};
 use crate::delivery::children::ChildRunLookup;
 use crate::run::helper_move::is_codex_helper_move_note;
-use crate::session::inbound::CodexSessionInbound;
+use crate::session::inbound::{CodexNotification, CodexSessionInbound};
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
 /// A helper's own conversation, which is its id.
@@ -210,10 +210,10 @@ fn wait_started(item_id: &str) -> CodexSessionInbound {
 /// An item frame of `method` carrying `item` on the lead's `turn-1`.
 fn item_frame(method: &str, item: &Value) -> CodexSessionInbound {
     let params = json!({"threadId": TEST_THREAD, "turnId": "turn-1", "item": item});
-    CodexSessionInbound::Frame {
-        method: method.to_owned(),
-        params: RawValue::from_string(params.to_string()).expect("the params are JSON"),
-    }
+    CodexSessionInbound::Frame(CodexNotification::without_limit(
+        method.to_owned(),
+        RawValue::from_string(params.to_string()).expect("the params are JSON"),
+    ))
 }
 
 /// Each helper move row the engine was handed, as its kind, its run and the child run it names.

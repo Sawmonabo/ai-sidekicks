@@ -6,8 +6,7 @@ import {
   RUNNING_CHILDREN_LABEL,
 } from "@ai-sidekicks/contracts/transcript/search";
 import { parseInstant } from "./instant.js";
-import { dateTimeFormatFor } from "./intl-formatter-cache.js";
-import { formatCount } from "./wire/figures.js";
+import { formatClockTime, formatCount } from "./wire/figures.js";
 
 /** The live count on an interruption or the working line. */
 export function runningChildrenWords(count: number): string {
@@ -35,16 +34,25 @@ export function childActivityWords(activity: ChildRunHead["activity"]): string |
 /** The cause on a failed run, with no action or guessed text when no cause is known. */
 export function runFailureWords(
   cause: RunFailureCause | undefined,
-  locale: string,
+  locale: string | undefined,
 ): string | undefined {
   switch (cause?.cause) {
     case "planAllowanceExhausted": {
+      const label =
+        cause.workspaceRole === "member"
+          ? "You hit your spend cap set by the owner of your workspace. Ask an owner to increase your spend cap to continue."
+          : cause.workspaceRole === "owner"
+            ? "You hit your spend cap set in your workspace. Increase your spend cap to continue."
+            : "Limit reached";
       const at = cause.resetBoundary?.resetsAt;
-      const epoch = at === undefined ? undefined : parseInstant(at).epochMilliseconds;
-      return epoch === undefined
-        ? "Limit reached"
-        : "Limit reached · resets at " + dateTimeFormatFor("clockMinute", locale).format(epoch);
+      return locale === undefined || at === undefined || parseInstant(at).kind === "malformed"
+        ? label
+        : `${label} · resets at ${formatClockTime(at, locale, "minute")}`;
     }
+    case "workspaceCreditsDepleted":
+      return cause.workspaceRole === "member"
+        ? "Your workspace is out of credits. Ask your workspace owner to refill in order to continue."
+        : "Your workspace is out of credits. Add credits to continue.";
     case "flexCapacityUnavailable":
       return "Flex capacity unavailable";
     case "contextWindowExceeded":

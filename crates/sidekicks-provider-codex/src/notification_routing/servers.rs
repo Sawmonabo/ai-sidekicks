@@ -20,7 +20,7 @@ pub(super) async fn report_mcp_server_startup(
     record: &mut CodexSessionRecord,
     frame: &CodexRoutableFrame,
 ) {
-    if frame.method != MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD
+    if frame.notification.method != MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD
         || frame.thread_id.as_deref() != Some(record.thread_id.as_str())
     {
         return;
@@ -29,7 +29,8 @@ pub(super) async fn report_mcp_server_startup(
         return;
     };
     // Params that are not JSON read as none, which the reader refuses as not an object.
-    let notification: Value = serde_json::from_str(frame.params.get()).unwrap_or_default();
+    let notification: Value =
+        serde_json::from_str(frame.notification.params.get()).unwrap_or_default();
     let read = normalize_codex_mcp_server_status_notification(&notification);
     let proxy = record.mcp_proxy().cloned();
     let apps = active_apps(record);

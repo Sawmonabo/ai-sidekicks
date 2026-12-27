@@ -21,7 +21,7 @@ use crate::hooks::server::{
 };
 use crate::run::routes::CodexRunBinding;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
-use crate::session::inbound::CodexSessionInbound;
+use crate::session::inbound::{CodexNotification, CodexSessionInbound};
 use crate::session::test_fixture::messages::turn_completed;
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
@@ -332,8 +332,10 @@ async fn helper_usage_deltas(
         .route_notification(
             &delivery,
             &mut session.task.record,
-            "thread/tokenUsage/updated".to_owned(),
-            RawValue::from_string(params.to_string()).expect("the params are JSON"),
+            CodexNotification::without_limit(
+                "thread/tokenUsage/updated".to_owned(),
+                RawValue::from_string(params.to_string()).expect("the params are JSON"),
+            ),
         )
         .await;
     routed
@@ -460,10 +462,10 @@ fn open_live_turn(session: &mut TestCodexSession, turn_id: &str) -> CodexRowRun 
 
 /// A notification of `method` with `params`, as the session's queue carries it.
 fn notification(method: &str, params: &Value) -> CodexSessionInbound {
-    CodexSessionInbound::Frame {
-        method: method.to_owned(),
-        params: RawValue::from_string(params.to_string()).expect("the params are JSON"),
-    }
+    CodexSessionInbound::Frame(CodexNotification::without_limit(
+        method.to_owned(),
+        RawValue::from_string(params.to_string()).expect("the params are JSON"),
+    ))
 }
 
 /// An item frame of `method` carrying `item` on `turn_id` of [`TEST_THREAD`].

@@ -11,6 +11,7 @@ import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
 import { ReviewerDecision } from "../../rows/ReviewerDecision.js";
 import { LimitAction } from "./LimitAction.js";
+import { TurnRetry } from "./TurnRetry.js";
 import { ForkPrompt } from "../../rows/ForkPrompt.js";
 import { ForkedFrom } from "./ForkedFrom.js";
 import { GitCommitReference } from "./GitCommitReference.js";
@@ -43,7 +44,8 @@ export interface SystemMessageProps {
 /** A conversation event with its explanation, file action or expandable summary. */
 export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
   const { systemMessage, onToggleSummary } = props;
-  const sessionStore = useContext(WaitingRowsContext)?.sessionStore;
+  const waiting = useContext(WaitingRowsContext);
+  const sessionStore = waiting?.sessionStore;
   const messages = props.failures ?? sessionStore?.sentMessages;
   const failure =
     systemMessage.kind === "send-failed"
@@ -93,6 +95,14 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
           {systemMessage.limit === undefined ? null : (
             <LimitAction limit={systemMessage.limit} session={sessionStore} />
           )}
+          {systemMessage.retry && sessionStore && waiting ? (
+            <TurnRetry
+              key={systemMessage.rowId}
+              retry={systemMessage.retry}
+              session={sessionStore}
+              waiting={waiting}
+            />
+          ) : null}
           {systemMessage.commit === undefined ? null : (
             <GitCommitReference commit={systemMessage.commit} />
           )}

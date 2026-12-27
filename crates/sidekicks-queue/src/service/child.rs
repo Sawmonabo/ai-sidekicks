@@ -547,7 +547,10 @@ impl RunQueue {
                 &hold,
                 item,
                 replaces,
-                SendRoute::NewRun { queued },
+                SendRoute::NewRun {
+                    queued,
+                    retry_turn: None,
+                },
                 release,
                 cancel,
             )

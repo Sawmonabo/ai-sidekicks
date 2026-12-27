@@ -1,5 +1,7 @@
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
+import type { LeadTurnRetry } from "@ai-sidekicks/contracts/run/queue";
+import type { RunFailureCause } from "@ai-sidekicks/contracts/run/failure-cause";
 import type {
   AgentRunStepLimitReachedPayload,
   SessionSideQuestionAnsweredPayload,
@@ -15,6 +17,19 @@ export const SEND_FAILED_ROW_TYPE = "send-failed";
 
 /** The words and actions of a single system message. */
 export interface SystemMessageContent {
+  readonly retry?: {
+    readonly turn: LeadTurnRetry;
+    readonly cause: Extract<
+      RunFailureCause,
+      {
+        cause:
+          | "retriesExhausted"
+          | "planAllowanceExhausted"
+          | "workspaceCreditsDepleted"
+          | "flexCapacityUnavailable";
+      }
+    >;
+  };
   readonly sweptFrom?: WorktreeId;
   readonly label: string;
   readonly block?: ReviewerBlock;

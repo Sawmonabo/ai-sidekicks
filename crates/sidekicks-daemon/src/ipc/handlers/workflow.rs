@@ -219,6 +219,7 @@ async fn open_fix_session(
                 .create(
                     AgentQueueItemCreateRequest {
                         session_id,
+                        retry_turn: None,
                         first_send: None,
                         to: None,
                         mentions: Vec::new(),

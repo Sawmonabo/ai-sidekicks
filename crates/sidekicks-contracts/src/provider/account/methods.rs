@@ -1,8 +1,8 @@
 //! The `provider.account.*` methods not in the sign-in module (update, delete, current update,
 //! probe, memory import, usage and resets) and the namespace's method table. A credential crosses these
 //! methods on one input, the register request's token, and on no output; a refusal of a supplied
-//! token names the condition that failed and never quotes the value. Each reset request names the registration
-//! generation whose credit the person selected.
+//! token names the condition that failed and never quotes the value. Each usage action names the registration
+//! generation whose allowance the person selected.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -306,16 +306,51 @@ pub struct ProviderAccountMemoryImportRequest {
     pub account_id: ProviderAccountId,
 }
 
-/// The exact sign-in whose usage resets are requested. The registration must
+/// The exact sign-in to use for a usage action. The registration must
 /// still match when the provider receives the request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct ProviderUsageResetAccount {
+pub struct ProviderUsageAccount {
     /// The registered sign-in, including when it is not current.
     pub account_id: ProviderAccountId,
     /// The generation selected on screen.
     pub credential_generation: CredentialGeneration,
+}
+
+/// What a member can ask a workspace owner to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ProviderWorkspaceEmailKind {
+    /// Raise the member's usage limit.
+    RequestIncrease,
+    /// Refill the workspace's credits.
+    NotifyOwner,
+}
+
+/// The person's explicit request to contact the owner on one sign-in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProviderWorkspaceEmailRequest {
+    /// The payer that received the provider's workspace notice.
+    #[garde(dive)]
+    pub account: ProviderUsageAccount,
+    /// The kind of email offered.
+    pub kind: ProviderWorkspaceEmailKind,
+}
+
+/// What the provider confirmed about the workspace email.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(tag = "outcome", rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub enum ProviderWorkspaceEmailOutcome {
+    /// The provider sent the email.
+    Sent {},
+    /// The provider recently sent this kind of email.
+    CooldownActive {},
 }
 
 /// One available usage reset as reported by the provider.
@@ -365,7 +400,7 @@ pub struct ProviderUsageResets {
 pub struct ProviderUsageResetRequest {
     /// The sign-in that offered the reset.
     #[garde(dive)]
-    pub account: ProviderUsageResetAccount,
+    pub account: ProviderUsageAccount,
     /// The provider's exact identifier.
     pub credit_id: ProviderValueText,
     /// A fresh UUID for this confirmation.
@@ -705,7 +740,7 @@ methods! {
         /// Request a fresh list of the selected account's usage resets.
         ProviderAccountUsageResetsList = mutation "provider.account.usageResets.list" {
             mutating: true,
-            params: ProviderUsageResetAccount,
+            params: ProviderUsageAccount,
             result: ProviderUsageResets,
             refusals: [
                 ProviderAccountPermissionDenied,
@@ -723,6 +758,22 @@ methods! {
             mutating: true,
             params: ProviderUsageResetRequest,
             result: ProviderUsageResetOutcome,
+            refusals: [
+                ProviderAccountPermissionDenied,
+                ProviderAccountNotFound,
+                ProviderAccountNotAuthenticated,
+                ProviderAccountSignInInFlight,
+                ProviderAccountCredentialHomeUnavailable,
+                ProviderCommandPathNotRunnable,
+                ProviderTimeout,
+                ProviderUnavailable,
+            ],
+        },
+        /// Ask the provider to contact the owner of the member's workspace.
+        ProviderAccountWorkspaceNotify = mutation "provider.account.workspace.notify" {
+            mutating: true,
+            params: ProviderWorkspaceEmailRequest,
+            result: ProviderWorkspaceEmailOutcome,
             refusals: [
                 ProviderAccountPermissionDenied,
                 ProviderAccountNotFound,
@@ -766,7 +817,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderAccountProbeOutcome>(),
         Definition::read::<ProviderAccountProbeResponse>(),
         Definition::read::<ProviderAccountMemoryImportRequest>(),
-        Definition::read::<ProviderUsageResetAccount>(),
+        Definition::read::<ProviderUsageAccount>(),
+        Definition::read::<ProviderWorkspaceEmailKind>(),
+        Definition::read::<ProviderWorkspaceEmailRequest>(),
+        Definition::read::<ProviderWorkspaceEmailOutcome>(),
         Definition::read::<ProviderUsageReset>(),
         Definition::read::<ProviderUsageResets>(),
         Definition::read::<ProviderUsageResetRequest>(),

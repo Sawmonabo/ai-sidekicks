@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app_server_protocol::{TURN_COMPLETED_METHOD, TURN_STARTED_METHOD};
+use crate::session::inbound::CodexNotification;
 use crate::transport::connection::read_codex_object;
 use crate::turn_evidence::CodexTurnStatus;
 use serde::Deserialize;
-use serde_json::value::RawValue;
 use sidekicks_provider::driver::record_reading::WrittenItems;
 use tokio::time::Instant;
 
@@ -26,9 +26,6 @@ use crate::session::state::{CODEX_THREAD_FRAME_ROUTER_CONFIG, CodexSessionRecord
 /// How long a resumed conversation's notifications wait for the restart compare's write before the
 /// resume fails: the compare reads the conversation once and writes what it lacks.
 const CODEX_RESUMED_DELIVERY_RELEASE_DEADLINE: Duration = Duration::from_secs(30);
-
-/// One notification the hold keeps: its method and its params as Codex sent them.
-type CodexResumedNotification = (String, Box<RawValue>);
 
 /// Why a resumed conversation's hold failed its resume.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -53,7 +50,7 @@ pub(crate) struct CodexResumedDeliveryHold {
     /// When the open hold must be released by, `None` while it is closed.
     deadline: Option<Arc<Instant>>,
     /// The held notifications, in arrival order.
-    held_frames: VecDeque<CodexResumedNotification>,
+    held_frames: VecDeque<CodexNotification>,
     /// The bytes of the held notifications' params.
     held_bytes: usize,
     /// The first bound the open hold passed; it holds nothing more once set.
@@ -106,12 +103,11 @@ impl CodexResumedDeliveryHold {
     /// holds nothing more.
     pub(crate) fn hold_or_pass(
         &mut self,
-        method: String,
-        params: Box<RawValue>,
+        frame: CodexNotification,
         now: Instant,
-    ) -> Option<CodexResumedNotification> {
+    ) -> Option<CodexNotification> {
         let Some(&deadline) = self.deadline.as_deref() else {
-            return Some((method, params));
+            return Some(frame);
         };
         if self.failure.is_some() {
             return None;
@@ -120,8 +116,8 @@ impl CodexResumedDeliveryHold {
             self.fail(CodexResumedDeliveryHoldFailure::DeadlineExpired);
             return None;
         }
-        self.held_bytes += params.get().len();
-        self.held_frames.push_back((method, params));
+        self.held_bytes += frame.params.get().len();
+        self.held_frames.push_back(frame);
         if self.held_frames.len() > self.max_held_frames {
             self.fail(CodexResumedDeliveryHoldFailure::TooManyFrames);
         } else if self.held_bytes > self.max_held_bytes {
@@ -144,7 +140,7 @@ impl CodexResumedDeliveryHold {
             id: String,
             status: Option<String>,
         }
-        for (method, params) in self.held_frames.iter().rev() {
+        for CodexNotification { method, params, .. } in self.held_frames.iter().rev() {
             if !matches!(method.as_str(), TURN_STARTED_METHOD | TURN_COMPLETED_METHOD) {
                 continue;
             }
@@ -172,7 +168,7 @@ impl CodexResumedDeliveryHold {
         written_items: WrittenItems,
         delivery: &mut CodexDeliveryMemory,
         now: Instant,
-    ) -> Result<Vec<CodexResumedNotification>, CodexResumedDeliveryHoldFailure> {
+    ) -> Result<Vec<CodexNotification>, CodexResumedDeliveryHoldFailure> {
         let deadline = self.deadline.take();
         let held_frames = std::mem::take(&mut self.held_frames);
         self.held_bytes = 0;
@@ -210,11 +206,8 @@ impl CodexSessionRouting {
             Instant::now(),
         )?;
         let mut routed = CodexRoutedFrames::default();
-        for (method, params) in released {
-            routed.extend(
-                self.route_notification(delivery, record, method, params)
-                    .await,
-            );
+        for frame in released {
+            routed.extend(self.route_notification(delivery, record, frame).await);
         }
         Ok(routed)
     }

@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app_server_protocol::{
     THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
 };
+use crate::session::inbound::CodexNotification;
 use crate::transport::connection::CodexAppServerConnection;
 
 /// Lifecycle broadcasts every connection sees for every conversation on the service, the person's
@@ -50,10 +51,8 @@ pub(crate) const CODEX_HELD_FRAME_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// A frame the service sent naming a thread no session has registered yet.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexHeldThreadFrame {
-    /// The frame's method.
-    pub(crate) method: String,
-    /// The frame's params, as the service sent them.
-    pub(crate) params: Box<RawValue>,
+    /// The notification, including any payer evidence from its place on the socket.
+    pub(crate) notification: CodexNotification,
     /// The thread the frame names.
     pub(crate) thread_id: String,
 }
@@ -200,7 +199,7 @@ impl CodexServiceThreads {
             self.held_bytes = self
                 .held_frames
                 .iter()
-                .map(|(_, frame)| frame.params.get().len())
+                .map(|(_, frame)| frame.notification.params.get().len())
                 .sum();
             self.rearm_expiry();
         }
@@ -332,7 +331,7 @@ impl CodexServiceThreads {
         let mut released = Vec::new();
         for (arrived_at, frame) in std::mem::take(&mut self.held_frames) {
             if frame.thread_id == thread_id {
-                self.held_bytes -= frame.params.get().len();
+                self.held_bytes -= frame.notification.params.get().len();
                 released.push(frame);
             } else {
                 self.held_frames.push_back((arrived_at, frame));
@@ -433,11 +432,11 @@ impl CodexServiceThreads {
     // out, oldest first, the frame itself among them when its params alone pass the byte bound.
     fn hold(&mut self, frame: CodexHeldThreadFrame, now: Instant) -> Vec<CodexHeldThreadFrame> {
         if self.claims_in_flight == 0
-            && CODEX_UNHELD_THREAD_BROADCASTS.contains(&frame.method.as_str())
+            && CODEX_UNHELD_THREAD_BROADCASTS.contains(&frame.notification.method.as_str())
         {
             return Vec::new();
         }
-        self.held_bytes += frame.params.get().len();
+        self.held_bytes += frame.notification.params.get().len();
         self.held_frames.push_back((now, frame));
         let mut pushed_out = Vec::new();
         while self.held_frames.len() > self.max_held_frames || self.held_bytes > self.max_held_bytes
@@ -445,7 +444,7 @@ impl CodexServiceThreads {
             let Some((_, oldest)) = self.held_frames.pop_front() else {
                 break;
             };
-            self.held_bytes -= oldest.params.get().len();
+            self.held_bytes -= oldest.notification.params.get().len();
             pushed_out.push(oldest);
         }
         self.rearm_expiry();
@@ -478,8 +477,8 @@ impl CodexServiceThreads {
             .held_frames
             .pop_front_if(|(arrived_at, _)| now.saturating_duration_since(*arrived_at) >= timeout)
         {
-            self.held_bytes -= frame.params.get().len();
-            if !CODEX_UNHELD_THREAD_BROADCASTS.contains(&frame.method.as_str()) {
+            self.held_bytes -= frame.notification.params.get().len();
+            if !CODEX_UNHELD_THREAD_BROADCASTS.contains(&frame.notification.method.as_str()) {
                 expired.push(frame);
             }
         }
@@ -490,8 +489,8 @@ impl CodexServiceThreads {
 
 impl PartialEq for CodexHeldThreadFrame {
     fn eq(&self, other: &Self) -> bool {
-        self.method == other.method
-            && self.params.get() == other.params.get()
+        self.notification.method == other.notification.method
+            && self.notification.params.get() == other.notification.params.get()
             && self.thread_id == other.thread_id
     }
 }
@@ -569,7 +568,7 @@ mod tests {
     use sidekicks_provider::driver::test_registry::new_session_id;
     use tokio::time::Instant;
 
-    use super::{CodexHeldThreadFrame, CodexServiceThreads};
+    use super::{CodexHeldThreadFrame, CodexNotification, CodexServiceThreads};
 
     const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -577,9 +576,11 @@ mod tests {
 
     fn frame(method: &str, thread_id: &str) -> CodexHeldThreadFrame {
         CodexHeldThreadFrame {
-            method: method.to_owned(),
-            params: RawValue::from_string(format!(r#"{{"threadId":"{thread_id}"}}"#))
-                .expect("the params are JSON"),
+            notification: CodexNotification::without_limit(
+                method.to_owned(),
+                RawValue::from_string(format!(r#"{{"threadId":"{thread_id}"}}"#))
+                    .expect("the params are JSON"),
+            ),
             thread_id: thread_id.to_owned(),
         }
     }
@@ -607,7 +608,11 @@ mod tests {
     // out the second as well).
     #[tokio::test(start_paused = true)]
     async fn the_hold_keeps_its_frames_within_its_byte_bound() {
-        let one_frame = frame("turn/started", "helper-a").params.get().len();
+        let one_frame = frame("turn/started", "helper-a")
+            .notification
+            .params
+            .get()
+            .len();
         let (threads, _reports) = index_within(8, 2 * one_frame);
         let hold = |method: &str, thread_id: &str| {
             threads
@@ -632,7 +637,7 @@ mod tests {
         assert_eq!(hold("turn/started", "helper-d"), vec![]);
 
         let mut oversized = frame("turn/started", "helper-e");
-        oversized.params = RawValue::from_string(format!(
+        oversized.notification.params = RawValue::from_string(format!(
             r#"{{"threadId":"helper-e","pad":"{}"}}"#,
             "x".repeat(2 * one_frame)
         ))

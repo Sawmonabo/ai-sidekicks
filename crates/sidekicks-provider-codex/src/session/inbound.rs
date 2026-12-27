@@ -63,15 +63,32 @@ use crate::transport::connection::{CodexAppServerConnection, CodexForgottenReque
 /// The depth past which a session's queue is logged, then again at each doubling.
 const CODEX_SESSION_INBOUND_DEPTH_MARK: usize = 512;
 
+/// A notification as it was received, kept intact through resume holds and session queues.
+#[derive(Clone, Debug)]
+pub(crate) struct CodexNotification {
+    /// The notification's method.
+    pub(crate) method: String,
+    /// Its params, `null` when it sent none.
+    pub(crate) params: Box<RawValue>,
+    /// The limit the payer reported by the time a potential error arrived.
+    pub(crate) usage: crate::usage_limit_signal::CodexFailureLimit,
+}
+
+impl CodexNotification {
+    /// A local event, a reconstructed notification or a broadcast carries no turn limit.
+    pub(crate) fn without_limit(method: String, params: Box<RawValue>) -> Self {
+        Self {
+            method,
+            params,
+            usage: None,
+        }
+    }
+}
+
 /// One item routed to a session: by a service's reader, or by the driver's export drain.
 pub(crate) enum CodexSessionInbound {
     /// A notification, with its params as sent.
-    Frame {
-        /// The notification's method.
-        method: String,
-        /// Its params, `null` when it sent none.
-        params: Box<RawValue>,
-    },
+    Frame(CodexNotification),
     /// An ask, whose decision the connection waits for.
     Ask {
         /// The ask.
@@ -461,7 +478,7 @@ struct QueueDepth {
 /// streamed text pieces and frames the reorder buffer holds come due without a new frame.
 pub(crate) trait CodexSessionInboundHandler: Send {
     /// Handles one notification.
-    fn frame(&mut self, method: String, params: Box<RawValue>) -> BoxFuture<'_, ()>;
+    fn frame(&mut self, frame: CodexNotification) -> BoxFuture<'_, ()>;
 
     /// Decides one ask, answering `decision`.
     fn ask(
@@ -543,7 +560,7 @@ pub(crate) async fn drain_codex_session_inbound(
         };
         receiver.depth.items.fetch_sub(1, Ordering::Relaxed);
         match item {
-            CodexSessionInbound::Frame { method, params } => handler.frame(method, params).await,
+            CodexSessionInbound::Frame(frame) => handler.frame(frame).await,
             CodexSessionInbound::Ask { request, decision } => {
                 handler.ask(request, decision).await;
             }
@@ -588,7 +605,7 @@ impl CodexSessionInboundSender {
 
     /// Queues `item`; hands it back when the session's task has ended, so nothing reads it.
     pub(crate) fn push(&self, item: CodexSessionInbound) -> Result<(), Box<CodexSessionInbound>> {
-        if let CodexSessionInbound::Frame { method, params } = &item
+        if let CodexSessionInbound::Frame(CodexNotification { method, params, .. }) = &item
             && method == ITEM_COMPLETED_METHOD
         {
             self.answer_echo.observe(params);

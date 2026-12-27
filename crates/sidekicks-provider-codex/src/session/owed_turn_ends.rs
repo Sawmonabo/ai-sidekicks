@@ -13,6 +13,7 @@ use crate::app_server_protocol::TURN_COMPLETED_METHOD;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::session::history::CodexListedTurn;
+use crate::session::inbound::CodexNotification;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::read_codex_object;
 use crate::turn_evidence::CodexTurnStatus;
@@ -48,7 +49,11 @@ pub(crate) async fn end_owed_codex_turns(
             continue;
         };
         let ended = routing
-            .route_notification(delivery, record, TURN_COMPLETED_METHOD.to_owned(), params)
+            .route_notification(
+                delivery,
+                record,
+                CodexNotification::without_limit(TURN_COMPLETED_METHOD.to_owned(), params),
+            )
             .await;
         routed.extend(ended);
     }
@@ -79,7 +84,11 @@ pub(crate) async fn end_owed_codex_helper_turn(
         return CodexRoutedFrames::default();
     };
     routing
-        .route_notification(delivery, record, TURN_COMPLETED_METHOD.to_owned(), params)
+        .route_notification(
+            delivery,
+            record,
+            CodexNotification::without_limit(TURN_COMPLETED_METHOD.to_owned(), params),
+        )
         .await
 }
 

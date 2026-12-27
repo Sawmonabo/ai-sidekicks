@@ -14,7 +14,7 @@ use sidekicks_provider::port::file_tool_write::{
 };
 use sidekicks_std::mutex_lock::lock;
 
-use crate::session::inbound::CodexSessionInbound;
+use crate::session::inbound::{CodexNotification, CodexSessionInbound};
 use crate::session::test_fixture::messages::{turn_completed, turn_started};
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
@@ -202,10 +202,12 @@ async fn an_interrupted_codex_file_change_settles_unread_and_progress_settles_no
     });
     session
         .task
-        .handle(CodexSessionInbound::Frame {
-            method: "item/fileChange/patchUpdated".to_owned(),
-            params: RawValue::from_string(progress.to_string()).expect("the params are JSON"),
-        })
+        .handle(CodexSessionInbound::Frame(
+            CodexNotification::without_limit(
+                "item/fileChange/patchUpdated".to_owned(),
+                RawValue::from_string(progress.to_string()).expect("the params are JSON"),
+            ),
+        ))
         .await;
     assert!(is_item_open(&session), "a progress diff settles no call");
 

@@ -1,6 +1,6 @@
 import type {
   ProviderUsageReset,
-  ProviderUsageResetAccount,
+  ProviderUsageAccount,
   ProviderUsageResetOutcome,
   ProviderUsageResetRequest,
   ProviderUsageResets,
@@ -21,7 +21,7 @@ import "./UsageResets.css";
 
 /** One sign-in's list and confirmation, usable from either usage or a provider's limit message. */
 export function UsageResets(props: {
-  readonly account: ProviderUsageResetAccount;
+  readonly account: ProviderUsageAccount;
   readonly label: string;
   readonly disabled: boolean;
   readonly className: string;
@@ -193,7 +193,7 @@ type Step =
   | { readonly kind: "list" }
   | {
       readonly kind: "confirm";
-      readonly account: ProviderUsageResetAccount;
+      readonly account: ProviderUsageAccount;
       readonly credit: ProviderUsageReset;
     }
   | { readonly kind: "redeeming" }

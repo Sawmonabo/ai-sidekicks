@@ -52,6 +52,8 @@ const CODEX_USER_PROMPT_SUBMIT_HOOK: &str = "userPromptSubmit";
 
 /// A `turn/completed` frame: its JSON text, its members and the router's route for it.
 pub(super) struct TurnCompletedFrame<'frame> {
+    /// The limit at completion, used when no earlier terminal error carried the refusal.
+    pub(super) usage: Option<&'frame crate::usage_limit_signal::CodexUsageAtReceipt>,
     /// The params' JSON text.
     pub(super) params: &'frame str,
     /// The params' members.
@@ -441,8 +443,9 @@ impl CodexFrameDelivery {
         &self,
         record: &mut CodexSessionRecord,
         members: &Map<String, Value>,
+        usage: crate::usage_limit_signal::CodexFailureLimit,
     ) {
-        if !note_turn_error(record, members) {
+        if !note_turn_error(record, members, usage) {
             return;
         }
         let Some(run) = self.row_run_for(record, members, ERROR_METHOD) else {
@@ -594,6 +597,10 @@ impl CodexFrameDelivery {
                 record,
                 turn_id,
                 error_kind.as_deref(),
+                match &final_error {
+                    Some(error) => error.usage.as_deref(),
+                    None => frame.usage,
+                },
                 &self.dependencies.provider_accounts,
             )
             .await
@@ -770,7 +777,11 @@ pub(crate) fn read_hook_stop_words(run: &Map<String, Value>) -> Option<Vec<Strin
 
 // An error Codex retries marks the turn retried; one it will not retry is the turn's final error,
 // its message kept with any credential it quotes masked. Answers whether Codex retries the request.
-fn note_turn_error(record: &mut CodexSessionRecord, members: &Map<String, Value>) -> bool {
+fn note_turn_error(
+    record: &mut CodexSessionRecord,
+    members: &Map<String, Value>,
+    usage: crate::usage_limit_signal::CodexFailureLimit,
+) -> bool {
     let Some(turn_id) = read_non_empty_string(members, "turnId") else {
         return false;
     };
@@ -783,6 +794,7 @@ fn note_turn_error(record: &mut CodexSessionRecord, members: &Map<String, Value>
     record.delivery.final_error_by_turn_id.insert(
         turn_id.to_owned(),
         CodexTurnErrorReading {
+            usage,
             message: scrub_credentials(message),
             error_kind: read_codex_error_kind(error),
         },

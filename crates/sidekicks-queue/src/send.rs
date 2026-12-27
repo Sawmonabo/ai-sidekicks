@@ -17,6 +17,7 @@ use sidekicks_contracts::orchestration::OrchestrationRunConfig;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::refusals::AgentQueueItemChangeRefusedReason;
+use sidekicks_contracts::run::queue::summary::LeadTurnRetry;
 use sidekicks_contracts::run::queue::{
     FirstSendDestination, MessageContent, PlanMessage, PlanMessageKind, QueueItemId, SessionMention,
 };
@@ -46,7 +47,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
-use self::item::{admitted_with, new_item};
+use self::item::{admitted_with, message_extras, new_item};
 use crate::admission::QueueAdmission;
 use crate::delivery::{QueueDelivery, QueueWithdrawal};
 use crate::error::QueueError;
@@ -167,6 +168,8 @@ pub(crate) enum SendTarget {
     Plan(tokio_util::sync::CancellationToken),
     /// Hold the first message to the draft's choice through the enqueue write.
     First(FirstSendDestination),
+    /// Retry the failed lead without steering a newer turn.
+    Turn(LeadTurnRetry),
     /// Retry a not-delivered message.
     Retry(Box<QueueItemRecord>),
     /// Continue an interruption whose trigger and version have already been checked.
@@ -212,17 +215,23 @@ impl QueueSends {
         target: Option<SendTarget>,
     ) -> Result<WrittenSend, QueueError> {
         let session_id = *hold.key();
-        let (retries, limit, first_send, canceled) = match target {
-            Some(SendTarget::Plan(cancel)) => (None, None, None, Some(cancel)),
-            Some(SendTarget::Retry(item)) => (Some(*item), None, None, None),
-            Some(SendTarget::Limit(release)) => (None, Some(release), None, None),
-            Some(SendTarget::First(destination)) => (None, None, Some(destination), None),
-            None => (None, None, None, None),
-        };
+        let (mut retries, mut limit, mut first_send, mut canceled, mut retry_turn) =
+            (None, None, None, None, None);
+        match target {
+            Some(SendTarget::Plan(cancel)) => canceled = Some(cancel),
+            Some(SendTarget::Retry(item)) => retries = Some(*item),
+            Some(SendTarget::Limit(release)) => limit = Some(release),
+            Some(SendTarget::First(destination)) => first_send = Some(destination),
+            Some(SendTarget::Turn(turn)) => retry_turn = Some(turn),
+            None => {}
+        }
         let attachments = self.read_attachments(session_id, &item).await?;
         let mut attempt = 1;
         loop {
             let (live_run_id, interrupted_run_id) = self.read_lead_runs(session_id).await?;
+            if retry_turn.is_some() && (live_run_id.is_some() || interrupted_run_id.is_some()) {
+                return Err(run_changed(session_id).into());
+            }
             // The route can change while admission is waiting for a provider or skills.
             // A parent's child dispatch has its own target checks.
             let follows_child = matches!(
@@ -278,7 +287,7 @@ impl QueueSends {
                         provider_account_id.clone(),
                         run_config.clone(),
                     );
-                    (run_id, SendRoute::NewRun { queued })
+                    (run_id, SendRoute::NewRun { queued, retry_turn })
                 }
             };
             let continues = matches!(route, SendRoute::InterruptedRun);
@@ -843,20 +852,6 @@ pub(crate) fn lead_runs(
         .filter(|current| current.state == RunState::Interrupted)
         .map(|current| current.run_id);
     Ok((None, interrupted))
-}
-
-// The members of `body` only a person's message takes, by their wire names: its files, skills,
-// answered question and speed.
-fn message_extras(body: &QueueMessageBody) -> Vec<&'static str> {
-    [
-        ("attachments", body.attachments.is_some()),
-        ("skills", body.skills.is_some()),
-        ("answersQuestionId", body.answers_question_id.is_some()),
-        ("outputSpeedForTurn", body.output_speed_for_turn.is_some()),
-    ]
-    .into_iter()
-    .filter_map(|(member, is_carried)| is_carried.then_some(member))
-    .collect()
 }
 
 /// The refusal of a retry of `queue_item_id`, read not delivered, in other words than its own.

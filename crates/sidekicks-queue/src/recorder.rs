@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::moved::UserMessageMovedPayload;
+use sidekicks_contracts::run::queue::summary::LeadTurnRetry;
 use sidekicks_contracts::run::queue::{
     AgentQueueItemAdmittedPayload, AgentQueueItemAdmittedState, AgentQueueItemCanceledPayload,
     AgentQueueItemCanceledState, AgentQueueItemCreatedPayload, AgentQueueItemNotDeliveredPayload,
@@ -81,6 +82,8 @@ const _: () = assert!(DEVICE_ID_MAX_LEN <= EVENT_FIELD_MAX_LEN);
 pub(crate) enum SendRoute {
     /// A run the send starts, queued in the same write.
     NewRun {
+        /// The failure that still owns this retry as the new run is committed.
+        retry_turn: Option<LeadTurnRetry>,
         /// The run's creation record.
         queued: AgentRunQueuedPayload,
     },
@@ -282,9 +285,16 @@ impl QueueRecorder {
         let mut preceding_events = Vec::new();
         let mut is_child = false;
         let edit_replaces = match route {
-            SendRoute::NewRun { queued } => {
+            SendRoute::NewRun { queued, retry_turn } => {
                 is_child = queued.parent_run_id().is_some();
-                if !is_child {
+                if let Some(turn) = retry_turn {
+                    statements.push(
+                        sidekicks_session::queue_store::current_failed_lead_statement(
+                            &item.session_id,
+                            turn,
+                        ),
+                    );
+                } else if !is_child {
                     statements.push(no_live_lead_run_statement(&item.session_id));
                 }
                 statements.push(insert_queued_run_statement(&queued));

@@ -14,6 +14,7 @@ use crate::agent::tree::ChildHandle;
 use crate::artifacts::attachment_reference::MessageAttachmentSummary;
 use crate::jsonrpc::streaming::stream_frame;
 use crate::repo::mount::WorkspaceId;
+use crate::run::id::RunId;
 use crate::session::controls::methods::SessionReviewTarget;
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
@@ -21,6 +22,16 @@ use crate::wire::Never;
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
+
+/// The newest turn of the current lead, guarded against a new turn or a conversation cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LeadTurnRetry {
+    /// The lead that took the person's messages.
+    pub run_id: RunId,
+    /// The version on the failure or the held turn.
+    pub expected_run_version: SafeInt<0>,
+}
 
 /// Reads a queue, the lead's or, with `childHandle`, a child's, in the daemon's order
 /// (`agent.queueItem.list`): the items in `state` when it is given, else every item waiting or not
@@ -31,6 +42,15 @@ use crate::wire::integer::SafeInt;
 pub struct AgentQueueItemListRequest {
     /// The session.
     pub session_id: SessionId,
+    /// Instead of a queue, read the messages of this held or failed turn in prompt order.
+    /// Empty if it is no longer current. Takes neither a child nor a state.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "LeadTurnRetry")]
+    pub retry_turn: Option<LeadTurnRetry>,
     /// The child whose queue to read; absent for the lead's.
     #[serde(
         default,

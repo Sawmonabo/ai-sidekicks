@@ -1,5 +1,5 @@
 import type {
-  ProviderUsageResetAccount,
+  ProviderUsageAccount,
   ProviderUsageResetRequest,
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import { useMemo, useState } from "react";
@@ -10,7 +10,7 @@ import { useClockLocale } from "../../platform/hooks/useClockLocale.js";
 import { usePlatformBridge } from "../../platform/hooks/usePlatformBridge.js";
 
 /** Keep the ordinary account feed count-only. Fetch exact credit IDs only while the list is open. */
-export function useUsageResets({ accountId, credentialGeneration }: ProviderUsageResetAccount) {
+export function useUsageResets({ accountId, credentialGeneration }: ProviderUsageAccount) {
   const bridge = usePlatformBridge();
   const locale = useClockLocale();
   const [open, setOpen] = useState(false);

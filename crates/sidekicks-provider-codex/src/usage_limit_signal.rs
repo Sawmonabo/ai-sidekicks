@@ -3,6 +3,7 @@
 //! met the limit.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use serde_json::{Map, Value};
@@ -12,26 +13,39 @@ use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use sidekicks_contracts::provider::driver::usage_limit::{
     ProviderUsageLimitCause, ProviderUsageLimitResetBoundary, ProviderUsageLimitSignal,
 };
+use sidekicks_contracts::run::failure_cause::UsageWorkspaceRole;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::record_readers::read_present_member;
 
-/// The `rateLimitReachedType` arms meaning a rolling allowance is spent, which clears when its
-/// window turns over. The credits-depleted arms give no signal on purpose: a purchase restores
-/// credits, not a window turning over, so there is no reset instant to park a run against.
-const CODEX_PLAN_ALLOWANCE_REACHED_TYPES: [&str; 3] = [
-    "rate_limit_reached",
-    "workspace_owner_usage_limit_reached",
-    "workspace_member_usage_limit_reached",
-];
+use crate::service::command::catalog::CatalogCredential;
 
-/// The `rateLimitReachedType` arms Codex's own client takes as a hard stop, which no complete read
-/// sent before it may undo.
-const CODEX_HARD_STOP_REACHED_TYPES: [&str; 4] = [
-    "workspace_owner_credits_depleted",
-    "workspace_member_credits_depleted",
-    "workspace_owner_usage_limit_reached",
-    "workspace_member_usage_limit_reached",
-];
+/// The allowance or workspace credits the provider reported spent.
+#[derive(Clone, Debug)]
+pub(crate) enum CodexReportedLimit {
+    /// A window that can reset, including the cap set by a workspace.
+    Plan {
+        /// Who met the cap, absent for an ordinary plan allowance.
+        workspace_role: Option<UsageWorkspaceRole>,
+        /// The last spent window to lift, where Codex supplied its reset.
+        reset_boundary: Option<ProviderUsageLimitResetBoundary>,
+    },
+    /// A balance that requires a purchase, never a scheduled resume.
+    Credits(UsageWorkspaceRole),
+}
+
+/// Only possible failure frames need to carry a reached limit through the routing queues.
+pub(crate) type CodexFailureLimit = Option<Arc<CodexUsageAtReceipt>>;
+
+/// The payer and limit when a possible failure reached the connection reader.
+#[derive(Debug)]
+pub(crate) struct CodexUsageAtReceipt {
+    /// The service's payer at receipt, even if it has changed before delivery.
+    pub(crate) payer: ProviderAccountId,
+    /// Withdrawn when the original credential is superseded.
+    pub(crate) login: Arc<CatalogCredential>,
+    /// Only the decision needed to record the failure, without the account's other readings.
+    pub(crate) limit: CodexReportedLimit,
+}
 
 /// The limit id Codex itself gives a snapshot that names none.
 pub(crate) const CODEX_DEFAULT_LIMIT_ID: &str = "codex";
@@ -263,7 +277,25 @@ pub(crate) fn is_codex_hard_stop(update: &Value) -> bool {
 }
 
 fn is_workspace_stop(reached_type: &str) -> bool {
-    CODEX_HARD_STOP_REACHED_TYPES.contains(&reached_type)
+    workspace_limit(reached_type, None).is_some()
+}
+
+fn workspace_limit(
+    reached_type: &str,
+    reset_boundary: Option<ProviderUsageLimitResetBoundary>,
+) -> Option<CodexReportedLimit> {
+    use UsageWorkspaceRole::{Member, Owner};
+    let role = match reached_type {
+        "workspace_owner_credits_depleted" => return Some(CodexReportedLimit::Credits(Owner)),
+        "workspace_member_credits_depleted" => return Some(CodexReportedLimit::Credits(Member)),
+        "workspace_owner_usage_limit_reached" => Owner,
+        "workspace_member_usage_limit_reached" => Member,
+        _ => return None,
+    };
+    Some(CodexReportedLimit::Plan {
+        workspace_role: Some(role),
+        reset_boundary,
+    })
 }
 
 /// `resetsAt` read as seconds since the epoch, as Codex documents it (read as milliseconds, every
@@ -316,39 +348,46 @@ pub(crate) fn observe_codex_rate_limit_update(
     observation
 }
 
-/// Classifies the account's rate-limit readings as a spent usage allowance, or `None`, which means
-/// "not known to be limited". Only the `rateLimitReachedType` arm recognizes one, never prose,
-/// `usedPercent` alone, or a turn error's own info, which carries no reset boundary; the boundary
-/// is read from the limit the mark names alone. The signal is filed under `provider_account_id`
-/// at `credential_generation`, the conversation's, never the account the service carries now: a
-/// push from one account's last turn can be read after the service moved to another.
+/// Only a reported rolling limit can prevent a call pending a known reset.
 pub(crate) fn classify_codex_usage_limit_signal(
     observation: &CodexRateLimitObservation,
     provider_account_id: ProviderAccountId,
     credential_generation: CredentialGeneration,
 ) -> Option<ProviderUsageLimitSignal> {
-    let reached = observation.reached.as_ref()?;
-    // An arm the person can remedy, an unrecognized arm and an absent one all give nothing rather
-    // than a default signal; `spendControlReached`, an administrative budget state, is not read.
-    let reached_type = reached.reached_type.as_str()?;
-    if !CODEX_PLAN_ALLOWANCE_REACHED_TYPES.contains(&reached_type) {
+    let CodexReportedLimit::Plan { reset_boundary, .. } = observation.reported_limit()? else {
         return None;
-    }
-    let windows = observation.windows_by_limit_id.get(&reached.limit_id);
-    // The latest spent window: the earliest would schedule a resume the other window refuses.
-    let latest_spent_reset = windows
-        .into_iter()
-        .flat_map(|windows| [windows.primary.as_ref(), windows.secondary.as_ref()])
-        .filter_map(read_codex_spent_window_reset_epoch_seconds)
-        .reduce(f64::max);
+    };
     Some(ProviderUsageLimitSignal {
         cause: ProviderUsageLimitCause::PlanAllowanceExhausted,
         provider_account_id,
         credential_generation,
-        reset_boundary: latest_spent_reset
-            .and_then(codex_epoch_seconds_to_wire_instant)
-            .map(|resets_at| ProviderUsageLimitResetBoundary { resets_at }),
+        reset_boundary,
     })
+}
+
+impl CodexRateLimitObservation {
+    /// Read the provider's explicit reached type. A spent percentage or a spend control
+    /// alone never identifies the reason a request failed.
+    pub(crate) fn reported_limit(&self) -> Option<CodexReportedLimit> {
+        let reached = self.reached.as_ref()?;
+        // Only this limit's windows count. The earliest may lift while another still refuses.
+        let reset_boundary = self
+            .windows_by_limit_id
+            .get(&reached.limit_id)
+            .into_iter()
+            .flat_map(|windows| [windows.primary.as_ref(), windows.secondary.as_ref()])
+            .filter_map(read_codex_spent_window_reset_epoch_seconds)
+            .reduce(f64::max)
+            .and_then(codex_epoch_seconds_to_wire_instant)
+            .map(|resets_at| ProviderUsageLimitResetBoundary { resets_at });
+        match reached.reached_type.as_str()? {
+            "rate_limit_reached" => Some(CodexReportedLimit::Plan {
+                workspace_role: None,
+                reset_boundary,
+            }),
+            mark => workspace_limit(mark, reset_boundary),
+        }
+    }
 }
 
 /// A snapshot's `limitId`, or Codex's own `codex` when it names none.

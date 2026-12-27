@@ -26,8 +26,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::{
     ACCOUNT_RATE_LIMITS_UPDATED_METHOD, COLLAB_AGENT_TOOL_CALL_ITEM_TYPE, CONFIG_WARNING_METHOD,
-    ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, SUB_AGENT_ACTIVITY_ITEM_TYPE, THREAD_CLOSED_METHOD,
-    THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
+    ERROR_METHOD, ITEM_COMPLETED_METHOD, ITEM_STARTED_METHOD, SUB_AGENT_ACTIVITY_ITEM_TYPE,
+    THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
+    TURN_COMPLETED_METHOD,
 };
 use crate::delivery::rows::{CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND};
 use crate::event_normalizer::{CODEX_ITEM_METHOD_PREFIX, resolve_codex_frame_emission_route};
@@ -39,7 +40,7 @@ use crate::service::supervisor::rate_limit_readings::CodexRateLimitReadings;
 use crate::service::supervisor::running_turns::CodexRunningTurns;
 use crate::service::threads::{CodexHeldThreadFrame, CodexThreadFrameRoute};
 use crate::session::errors::CodexError;
-use crate::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
+use crate::session::inbound::{CodexNotification, CodexSessionInbound, CodexSessionInboundSender};
 use crate::transport::connection::{CodexAppServerConnection, read_codex_given_text};
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
@@ -310,8 +311,7 @@ impl CodexService {
                 routing,
                 &session_id,
                 Some(&thread_id),
-                CONFIG_WARNING_METHOD.to_owned(),
-                warning,
+                CodexNotification::without_limit(CONFIG_WARNING_METHOD.to_owned(), warning),
             );
         }
         self.register_routed_thread(routing, thread_id, session_id);
@@ -413,6 +413,7 @@ impl CodexService {
             thread_id,
             spawned_helpers,
         } = read_codex_frame_threads(method, &params);
+        let usage;
         let (audience, has_rate_limits_changed) = {
             let mut routing = self.lock_routing();
             // Reading the thread ids can span a redial. Never apply an old frame to
@@ -425,6 +426,10 @@ impl CodexService {
                     .running_turns
                     .observe_key(self, dial, thread, method, &params);
             }
+            usage = match method {
+                ERROR_METHOD | TURN_COMPLETED_METHOD => routing.rate_limits.usage_at_receipt(self),
+                _ => None,
+            };
             routing.running_turns.observe(method, &params);
             // Only reported here, once per connection, when the method is outside the table; the
             // session's frame handler reads the route itself.
@@ -480,8 +485,11 @@ impl CodexService {
             }
         }
         let frame = CodexHeldThreadFrame {
-            method: method.to_owned(),
-            params,
+            notification: CodexNotification {
+                method: method.to_owned(),
+                params,
+                usage,
+            },
             thread_id,
         };
         // Looked up and queued under the routing lock, which a let-go holds while it forgets the
@@ -496,13 +504,7 @@ impl CodexService {
                     &frame.thread_id,
                     spawned_helpers,
                 );
-                self.deliver_thread_frame(
-                    &routing,
-                    &session_id,
-                    &frame.thread_id,
-                    method,
-                    frame.params,
-                );
+                self.deliver_thread_frame(&routing, &session_id, frame);
                 return;
             }
             CodexThreadFrameRoute::Held(pushed_out) => pushed_out,
@@ -510,7 +512,7 @@ impl CodexService {
         drop(routing);
         for frame in pushed_out {
             CodexTransportDiagnostic::PendingThreadFrameDropped {
-                method: frame.method,
+                method: frame.notification.method,
                 thread_id: frame.thread_id,
             }
             .report();
@@ -683,7 +685,8 @@ impl CodexService {
         // frames already held, registering each descendant before delivering its frames.
         let mut pending = VecDeque::from(held);
         while let Some(frame) = pending.pop_front() {
-            let threads = read_codex_frame_threads(&frame.method, &frame.params);
+            let threads =
+                read_codex_frame_threads(&frame.notification.method, &frame.notification.params);
             for helper in threads.spawned_helpers {
                 pending.extend(self.register_helper_frames(
                     routing,
@@ -692,13 +695,7 @@ impl CodexService {
                     session_id,
                 ));
             }
-            self.deliver_thread_frame(
-                routing,
-                &session_id,
-                &frame.thread_id,
-                &frame.method,
-                frame.params,
-            );
+            self.deliver_thread_frame(routing, &session_id, frame);
         }
     }
 
@@ -708,30 +705,24 @@ impl CodexService {
         &self,
         routing: &CodexServiceRouting,
         session_id: &SessionId,
-        thread_id: &str,
-        method: &str,
-        params: Box<RawValue>,
+        frame: CodexHeldThreadFrame,
     ) {
-        if let Some(sender) =
-            self.dependencies()
-                .release
-                .observe_frame(self.id(), thread_id, method, &params)
-        {
-            if method.starts_with(CODEX_ITEM_METHOD_PREFIX) {
-                let _unheard = sender.push(CodexSessionInbound::Frame {
-                    method: method.to_owned(),
-                    params,
-                });
+        let CodexHeldThreadFrame {
+            notification: frame,
+            thread_id,
+        } = frame;
+        if let Some(sender) = self.dependencies().release.observe_frame(
+            self.id(),
+            &thread_id,
+            &frame.method,
+            &frame.params,
+        ) {
+            if frame.method.starts_with(CODEX_ITEM_METHOD_PREFIX) {
+                let _unheard = sender.push(CodexSessionInbound::Frame(frame));
             }
             return;
         }
-        push_frame(
-            routing,
-            session_id,
-            Some(thread_id),
-            method.to_owned(),
-            params,
-        );
+        push_frame(routing, session_id, Some(&thread_id), frame);
     }
 
     // A frame naming no conversation, copied to one session.
@@ -740,8 +731,7 @@ impl CodexService {
             &self.lock_routing(),
             session_id,
             None,
-            method.to_owned(),
-            params.to_owned(),
+            CodexNotification::without_limit(method.to_owned(), params.to_owned()),
         );
     }
 }
@@ -859,16 +849,12 @@ fn push_frame(
     routing: &CodexServiceRouting,
     session_id: &SessionId,
     thread_id: Option<&str>,
-    method: String,
-    params: Box<RawValue>,
+    frame: CodexNotification,
 ) {
     let Some(session) = routing.sender(session_id, thread_id) else {
         return;
     };
-    if session
-        .push(CodexSessionInbound::Frame { method, params })
-        .is_err()
-    {
+    if session.push(CodexSessionInbound::Frame(frame)).is_err() {
         tracing::debug!(
             session_id = %session_id,
             "a Codex frame reached a session whose task has ended"

@@ -12,12 +12,13 @@ use crate::app_server_protocol::{
 };
 use crate::delivery::memory::CodexDeliveryMemory;
 use crate::delivery::rows::{read_codex_item_completed_row, test_row_run};
+use crate::session::inbound::CodexNotification;
 
 const DEADLINE: Duration = Duration::from_secs(30);
 
-fn item_started(item_id: &str) -> (String, Box<RawValue>) {
+fn item_started(item_id: &str) -> CodexNotification {
     let params = format!(r#"{{"threadId":"thread-1","item":{{"id":"{item_id}"}}}}"#);
-    (
+    CodexNotification::without_limit(
         ITEM_STARTED_METHOD.to_owned(),
         RawValue::from_string(params).expect("the params are JSON"),
     )
@@ -34,10 +35,10 @@ fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
     let opened_at = Instant::now();
     hold.open(opened_at);
 
-    let (method, params) = item_started("listed");
-    assert!(hold.hold_or_pass(method, params, opened_at).is_none());
-    let (method, params) = item_started("new");
-    assert!(hold.hold_or_pass(method, params, opened_at).is_none());
+    let frame = item_started("listed");
+    assert!(hold.hold_or_pass(frame, opened_at).is_none());
+    let frame = item_started("new");
+    assert!(hold.hold_or_pass(frame, opened_at).is_none());
 
     let written = ["listed", "listed-later"].map(|id| {
         (
@@ -50,7 +51,8 @@ fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
         .expect("the hold stayed within its bounds");
     let released_params: Vec<&str> = released
         .iter()
-        .filter_map(|(_, params)| {
+        .filter_map(|frame| {
+            let params = &frame.params;
             let frame: serde_json::Value =
                 serde_json::from_str(params.get()).expect("a live start");
             let id = frame["item"]["id"].as_str().expect("an item id");
@@ -58,7 +60,7 @@ fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
                 .then(|| params.get())
         })
         .collect();
-    assert_eq!(released_params, [item_started("new").1.get()]);
+    assert_eq!(released_params, [item_started("new").params.get()]);
 
     let item = serde_json::json!({
         "type": MCP_TOOL_CALL_ITEM_TYPE, "id": "listed", "tool": "read",
@@ -77,15 +79,15 @@ fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
     assert_eq!(paired.len(), 1);
     assert_eq!(paired[0].body.as_deref(), Some("listed completed"));
 
-    let (method, params) = item_started("listed-later");
-    assert!(hold.hold_or_pass(method, params, opened_at).is_some());
+    let frame = item_started("listed-later");
+    assert!(hold.hold_or_pass(frame, opened_at).is_some());
     assert!(delivery.take_written_row(
         run.run_id,
         "listed-later",
         SessionEventType::AgentToolCallInvoked
     ));
-    let (method, params) = item_started("later");
-    assert!(hold.hold_or_pass(method, params, opened_at).is_some());
+    let frame = item_started("later");
+    assert!(hold.hold_or_pass(frame, opened_at).is_some());
     assert!(!delivery.take_written_row(
         run.run_id,
         "later",
@@ -102,8 +104,8 @@ fn a_hold_past_its_count_bound_or_its_deadline_fails_the_resume() {
     let mut over_count = CodexResumedDeliveryHold::within(2, 1024 * 1024, DEADLINE);
     over_count.open(opened_at);
     for item_id in ["one", "two", "three"] {
-        let (method, params) = item_started(item_id);
-        assert!(over_count.hold_or_pass(method, params, opened_at).is_none());
+        let frame = item_started(item_id);
+        assert!(over_count.hold_or_pass(frame, opened_at).is_none());
     }
     assert_eq!(
         over_count
@@ -118,12 +120,8 @@ fn a_hold_past_its_count_bound_or_its_deadline_fails_the_resume() {
 
     let mut over_deadline = CodexResumedDeliveryHold::within(8, 1024 * 1024, DEADLINE);
     over_deadline.open(opened_at);
-    let (method, params) = item_started("one");
-    assert!(
-        over_deadline
-            .hold_or_pass(method, params, opened_at)
-            .is_none()
-    );
+    let frame = item_started("one");
+    assert!(over_deadline.hold_or_pass(frame, opened_at).is_none());
     assert_eq!(
         over_deadline
             .release(

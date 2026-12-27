@@ -16,9 +16,6 @@ use std::sync::{Arc, Weak};
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::summary::{
-    AgentQueueItemListRequest, AgentQueueItemListResponse,
-};
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, PlanMessage, QueueItemId,
     QueueItemState, SessionMention,
@@ -44,7 +41,6 @@ use sidekicks_session::checkpoints::resends::{
 };
 use sidekicks_session::interventions::store::read_sessions_with_unreleased_interrupts;
 use sidekicks_session::queue_store::plan_message::PlanPrompt;
-use sidekicks_session::queue_store::summary::read_queue_item_summaries;
 use sidekicks_session::queue_store::{
     QueueItemReader, QueueItemRecord, QueueMessageBody, RecordedQueueItemState,
 };
@@ -94,6 +90,7 @@ pub mod compaction;
 mod interrupt;
 mod lead_hold;
 mod limits;
+mod list;
 mod reorder;
 pub mod undo;
 pub mod withdrawal;
@@ -475,6 +472,9 @@ impl RunQueue {
             if request.first_send.is_some() && request.replaces_queue_item_id.is_some() {
                 return Err(PermissionCheck::expired().into());
             }
+            if let Some(turn) = request.retry_turn {
+                self.require_failed_turn(&request, &provider, turn).await?;
+            }
             let message = QueueSendMessage {
                 mentions: request.mentions,
                 item_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id"),
@@ -496,7 +496,10 @@ impl RunQueue {
             let written = match request.replaces_queue_item_id {
                 None => {
                     let item = QueueSendItem::Message { message, device_id };
-                    let target = request.first_send.map(SendTarget::First);
+                    let target = request
+                        .first_send
+                        .map(SendTarget::First)
+                        .or_else(|| request.retry_turn.map(SendTarget::Turn));
                     self.sends.send(&hold, item, target).await?
                 }
                 Some(replaces) => {
@@ -623,36 +626,6 @@ impl RunQueue {
             refuse_unchangeable_session(&session_id, state)?;
         }
         Ok(())
-    }
-
-    /// A queue, the lead's or a child's, in its order, only the items in `state` when it is
-    /// given, every message's files read in one call. Refuses a session the daemon does not hold
-    /// (`session.notFound`); fails as the read fails.
-    pub async fn list(
-        &self,
-        request: AgentQueueItemListRequest,
-    ) -> Result<AgentQueueItemListResponse, QueueError> {
-        let AgentQueueItemListRequest {
-            session_id,
-            child_handle,
-            state,
-        } = request;
-        if read_session_state_through::<QueueError>(&self.pool, session_id)
-            .await?
-            .is_none()
-        {
-            return Err(session_not_found(&session_id).into());
-        }
-        let items = self.read_queue(session_id, child_handle, state).await?;
-        Ok(AgentQueueItemListResponse {
-            items: read_queue_item_summaries(
-                self.attachments.as_ref(),
-                &session_id,
-                items,
-                &self.admission.compacting_items(),
-            )
-            .await?,
-        })
     }
 
     /// Reads every session's waiting messages again from the record, once the daemon has started

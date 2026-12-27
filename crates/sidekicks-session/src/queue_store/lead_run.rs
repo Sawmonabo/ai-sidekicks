@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::summary::LeadTurnRetry;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
@@ -15,6 +16,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 
 use super::{CurrentLeadRun, QueueItemReader, session_statement};
+use crate::run::agent::queued_run_agent_sql;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
 // Matches the session's lead runs that have not ended, queued ones among them; a send that starts
@@ -144,6 +146,47 @@ static LIVE_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
 /// Holds only while the session has no lead run that has not ended, queued or live.
 pub fn no_live_lead_run_statement(session_id: &SessionId) -> WriteStatement {
     session_statement(&LIVE_LEAD_RUNS_SQL, session_id, 0)
+}
+
+/// No new lead has taken this failed turn's place or changed the conversation since the press.
+pub fn current_failed_lead_statement(
+    session_id: &SessionId,
+    turn: LeadTurnRetry,
+) -> WriteStatement {
+    static CURRENT: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT 1 FROM runs WHERE session_id = @session_id AND run_id = @run_id
+            AND run_version = @version AND state = '{}' AND {} AND {}
+            AND NOT EXISTS ({}) AND EXISTS (SELECT 1 FROM session_events AS failed
+                WHERE failed.session_id = runs.session_id AND failed.run_id = runs.run_id
+                    AND failed.type = '{}' AND failed.run_version = runs.run_version)
+            AND EXISTS (SELECT 1 FROM session_events AS queued
+                JOIN agents ON agents.id = {}
+                WHERE queued.session_id = runs.session_id AND queued.run_id = runs.run_id
+                    AND queued.type = '{}' AND agents.pending_switch IS NULL
+                    AND agents.provider_name = (SELECT provider_name FROM runtime_bindings
+                        WHERE runtime_bindings.run_id = runs.run_id ORDER BY id DESC LIMIT 1))",
+            <&'static str>::from(RunState::Failed),
+            compose_lead_run_predicate("runs"),
+            *NO_NEWER_CURRENT_LEAD_RUN_SQL,
+            *LIVE_LEAD_RUNS_SQL,
+            SessionEventType::AgentRunFailed.as_str(),
+            queued_run_agent_sql("queued"),
+            SessionEventType::AgentRunQueued.as_str(),
+        )
+    });
+    WriteStatement {
+        sql: Cow::Borrowed(CURRENT.as_str()),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@session_id", session_id.text().as_str()),
+            text_binding("@run_id", turn.run_id.text().as_str()),
+            (
+                Cow::Borrowed("@version"),
+                i64::from(turn.expected_run_version).into(),
+            ),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 /// Holds only while no lead run of the session runs, pauses or rests paused; a queued or starting

@@ -56,7 +56,8 @@ impl CodexCatalogOwner {
 
 /// All catalog work for this sign-in shares a child of the registration's withdrawal
 /// token. A fresh browser sign-in revokes that child even on an unchanged account ID.
-pub(in crate::service) struct CatalogCredential {
+#[derive(Debug)]
+pub(crate) struct CatalogCredential {
     _registration: Arc<CancellationToken>,
     /// Covers queued launches as well as reads from a synchronous session callback.
     pub(in crate::service) active: Arc<CancellationToken>,
@@ -65,7 +66,7 @@ pub(in crate::service) struct CatalogCredential {
 
 impl CatalogCredential {
     /// Retain the registration while a process or an estimate relies on this login.
-    pub(in crate::service) fn new(registration: Arc<CancellationToken>) -> Self {
+    pub(crate) fn new(registration: Arc<CancellationToken>) -> Self {
         Self {
             active: Arc::new(registration.child_token()),
             _registration: registration,
@@ -116,16 +117,22 @@ impl CatalogCredential {
                 .is_some_and(|homes| !homes.is_signing_in(account))
     }
 
+    /// Check the generation read for this payer against the original login. A delayed
+    /// failure can outlive the service that received it, but never a replacement login.
+    pub(crate) fn matches_generation(&self, current: CredentialGeneration) -> bool {
+        if self.generation.get_or_init(|| current) != &current {
+            self.active.cancel();
+        }
+        !self.active.is_cancelled()
+    }
+
     async fn verify(
         &self,
         service: &CodexService,
         account: &ProviderAccountId,
     ) -> Result<CredentialGeneration, CodexError> {
         let current = service.dependencies().switching.generation(account).await?;
-        if self.generation.get_or_init(|| current) != &current {
-            self.active.cancel();
-        }
-        if !self.available(service, account) {
+        if !self.matches_generation(current) || !self.available(service, account) {
             return Err(changed_command_home());
         }
         Ok(current)

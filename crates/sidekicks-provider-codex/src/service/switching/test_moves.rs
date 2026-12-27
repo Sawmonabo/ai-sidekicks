@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -29,8 +28,8 @@ use crate::lifecycle::account_move::CodexBindingMove;
 use crate::server_requests::{CodexInboundServerRequest, CodexServerRequestDecision};
 use crate::service::supervisor::CodexService;
 use crate::session::inbound::{
-    CodexAccountMove, CodexSessionCall, CodexSessionInboundHandler, codex_session_inbound,
-    drain_codex_session_inbound,
+    CodexAccountMove, CodexNotification, CodexSessionCall, CodexSessionInboundHandler,
+    codex_session_inbound, drain_codex_session_inbound,
 };
 use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::telemetry::exported_response::CodexExportedResponse;
@@ -205,8 +204,8 @@ impl SessionQueue {
 }
 
 impl CodexSessionInboundHandler for SessionQueue {
-    fn frame(&mut self, method: String, _params: Box<RawValue>) -> BoxFuture<'_, ()> {
-        lock(&self.seen).push(method);
+    fn frame(&mut self, frame: CodexNotification) -> BoxFuture<'_, ()> {
+        lock(&self.seen).push(frame.method);
         async {}.boxed()
     }
 

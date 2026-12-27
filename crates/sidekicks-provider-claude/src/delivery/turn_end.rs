@@ -244,6 +244,7 @@ pub(crate) fn compose_claude_turn_end(
                 marks
                     .is_retries_spent
                     .then_some(RunFailureCause::RetriesExhausted {
+                        provider: crate::DESCRIPTOR.provider_id(),
                         origin: ProviderFailureOrigin::Value,
                     })
             };

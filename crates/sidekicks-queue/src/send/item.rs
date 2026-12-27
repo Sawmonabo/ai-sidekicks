@@ -6,9 +6,22 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_session::queue_store::{NewQueueItem, QueueItemBody};
+use sidekicks_session::queue_store::{NewQueueItem, QueueItemBody, QueueMessageBody};
 
 use super::QueueSendItem;
+
+/// The members only a person's message takes, by their wire names.
+pub(super) fn message_extras(body: &QueueMessageBody) -> Vec<&'static str> {
+    [
+        ("attachments", body.attachments.is_some()),
+        ("skills", body.skills.is_some()),
+        ("answersQuestionId", body.answers_question_id.is_some()),
+        ("outputSpeedForTurn", body.output_speed_for_turn.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(member, is_carried)| is_carried.then_some(member))
+    .collect()
+}
 
 /// The account and limits used to admit the run this item opens.
 pub(super) fn admitted_with(

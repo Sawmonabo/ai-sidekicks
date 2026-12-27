@@ -212,6 +212,7 @@ async fn a_switch_is_one_login_whose_answer_moves_each_session_in_its_place() {
         .scripted
         .service
         .store_rate_limit_read(reached_on_the_account_left());
+    let readings_left = fixture.scripted.service.rate_limit_reading();
     let generation_before = fixture.credential_generation();
     let recorded = RecordedEvents::default();
     let _recording = recorded.record_until_dropped();
@@ -261,13 +262,10 @@ async fn a_switch_is_one_login_whose_answer_moves_each_session_in_its_place() {
     let after = fixture.unread_requests();
     let carried = fixture.scripted.service.provider_account_id();
     let readings = fixture.scripted.service.rate_limit_reading().observation;
-    let readings_left = fixture
-        .scripted
-        .service
-        .rate_limit_observation_of(&fixture.left);
     let generation_after = fixture.credential_generation();
     let to = fixture.to.clone();
     let token = fixture.tokens[&to].clone();
+    let left = fixture.left.clone();
     let left_token = fixture.tokens[&fixture.left].clone();
     let moves = Arc::clone(&fixture.moves);
     let seen = fixture.seen_by_the_session().await;
@@ -290,8 +288,9 @@ async fn a_switch_is_one_login_whose_answer_moves_each_session_in_its_place() {
     );
     assert_eq!(carried, Some(to));
     assert_eq!(readings, CodexRateLimitObservation::default());
+    assert_eq!(readings_left.provider_account_id, Some(left));
     assert_eq!(
-        readings_left,
+        readings_left.observation,
         reached_on_the_account_left(),
         "a frame queued before the switch still reads the limit of the account it ran on"
     );

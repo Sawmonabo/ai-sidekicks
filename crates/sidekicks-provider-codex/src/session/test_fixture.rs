@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
@@ -104,8 +103,9 @@ use crate::session::establishment::{
 use crate::session::fork::CodexForkDependencies;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{
-    CodexAccountMove, CodexSessionCall, CodexSessionInbound, CodexSessionInboundHandler,
-    CodexSessionInboundSender, codex_session_inbound, drain_codex_session_inbound,
+    CodexAccountMove, CodexNotification, CodexSessionCall, CodexSessionInbound,
+    CodexSessionInboundHandler, CodexSessionInboundSender, codex_session_inbound,
+    drain_codex_session_inbound,
 };
 use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::session::peer_delivery::CodexPeerMessages;
@@ -514,7 +514,7 @@ impl TestCodexTask {
     /// streamed text when it falls due, prices no exported response and shows no view.
     pub(crate) async fn handle(&mut self, item: CodexSessionInbound) {
         match item {
-            CodexSessionInbound::Frame { method, params } => {
+            CodexSessionInbound::Frame(frame) => {
                 open_codex_self_started_turn(
                     &mut CodexSessionTask {
                         record: &mut self.record,
@@ -524,15 +524,15 @@ impl TestCodexTask {
                     },
                     &self.calls.runs,
                     &self.self_started,
-                    &method,
-                    &params,
+                    &frame.method,
+                    &frame.params,
                 )
                 .await;
-                observe_codex_session_frame(&mut self.record, &method, &params);
+                observe_codex_session_frame(&mut self.record, &frame.method, &frame.params);
                 let delivery = Arc::clone(&self.calls.forks.delivery);
                 let routed = self
                     .routing
-                    .route_notification(&delivery, &mut self.record, method, params)
+                    .route_notification(&delivery, &mut self.record, frame)
                     .await;
                 self.apply(routed).await;
             }
@@ -812,8 +812,8 @@ impl ItemsToTest {
 }
 
 impl CodexSessionInboundHandler for ItemsToTest {
-    fn frame(&mut self, method: String, params: Box<RawValue>) -> BoxFuture<'_, ()> {
-        self.hand(CodexSessionInbound::Frame { method, params });
+    fn frame(&mut self, frame: CodexNotification) -> BoxFuture<'_, ()> {
+        self.hand(CodexSessionInbound::Frame(frame));
         async {}.boxed()
     }
 

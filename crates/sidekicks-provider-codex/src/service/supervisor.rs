@@ -55,7 +55,7 @@ use crate::service::switching::CodexSwitchingAccount;
 use crate::service::threads::{CODEX_HELD_FRAME_MAX_BYTES, CodexServiceThreads, ThreadClaim};
 use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CODEX_DRAINING_REASON, CODEX_INVALID_REQUEST_CODE, CodexError};
-use crate::session::inbound::{CodexSessionInbound, CodexSessionInboundSender};
+use crate::session::inbound::{CodexNotification, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::state::CODEX_THREAD_FRAME_ROUTER_CONFIG;
 use crate::shells::CodexShellKind;
 use crate::telemetry::exports::CodexExports;
@@ -322,7 +322,7 @@ impl CodexService {
                 Arc::new(|unclaimed| {
                     for frame in unclaimed {
                         CodexTransportDiagnostic::UnroutedThreadFrame {
-                            method: frame.method,
+                            method: frame.notification.method,
                             thread_id: frame.thread_id,
                         }
                         .report();
@@ -732,10 +732,9 @@ impl CodexService {
         for warning in warnings.into_iter().chain(start_warnings) {
             // A queue whose task ended takes nothing more; its session is closing.
             let _unheard = sender
-                .push(CodexSessionInbound::Frame {
-                    method: CONFIG_WARNING_METHOD.to_owned(),
-                    params: warning,
-                })
+                .push(CodexSessionInbound::Frame(
+                    CodexNotification::without_limit(CONFIG_WARNING_METHOD.to_owned(), warning),
+                ))
                 .is_ok();
         }
         routing.attach(sender);

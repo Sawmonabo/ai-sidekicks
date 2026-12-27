@@ -13,7 +13,7 @@ use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 
 use crate::delivery::rows::test_row_run;
-use crate::session::inbound::CodexSessionInbound;
+use crate::session::inbound::{CodexNotification, CodexSessionInbound};
 use crate::session::recovery::ResumeSource;
 use crate::session::recovery::in_place_resume::{
     CodexInPlaceResumeCall, resume_codex_session_in_place,
@@ -136,10 +136,12 @@ pub(super) async fn start_helper(session: &mut TestCodexSession, thread_id: &str
         assert_eq!(read["method"], "thread/read", "{read}");
         script.answer(&read, &json!({"thread": {"id": thread_id}}));
     };
-    let handled = session.task.handle(CodexSessionInbound::Frame {
-        method: "item/completed".to_owned(),
-        params: RawValue::from_string(spawned.to_string()).expect("the params are JSON"),
-    });
+    let handled = session.task.handle(CodexSessionInbound::Frame(
+        CodexNotification::without_limit(
+            "item/completed".to_owned(),
+            RawValue::from_string(spawned.to_string()).expect("the params are JSON"),
+        ),
+    ));
     tokio::join!(handled, answer_read);
     session.task.record.delivery.child_run_by_thread_id[thread_id]
         .bound

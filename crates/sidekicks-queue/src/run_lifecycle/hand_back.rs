@@ -26,7 +26,7 @@ use crate::error::QueueError;
 use crate::recorder::QueueRecordError;
 use crate::service::undo::ConversationCutError;
 use crate::service::undo::cut_before;
-use crate::service::undo::reach::refused_turn::read_refused_turn;
+use crate::service::undo::reach::refused_turn::read_lead_turn;
 
 pub(crate) mod refused_runs;
 
@@ -123,7 +123,7 @@ impl QueueRunLifecycle {
                 else {
                     return Ok(None);
                 };
-                let Some(turn) = read_refused_turn(reader, &*read_damaged, session_id, run_id)
+                let Some(turn) = read_lead_turn(reader, &*read_damaged, session_id, run_id)
                     .map_err(refused_turn_error)?
                 else {
                     return Ok(None);
@@ -144,7 +144,7 @@ impl QueueRunLifecycle {
 }
 
 // The queue's error for a failed read of a refused turn's messages, a read's own failure as itself.
-fn refused_turn_error(error: ConversationCutError) -> QueueError {
+pub(crate) fn refused_turn_error(error: ConversationCutError) -> QueueError {
     match error {
         ConversationCutError::Queue(error) => error,
         other @ (ConversationCutError::NoCheckpoint { .. }

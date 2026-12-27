@@ -291,7 +291,7 @@ async fn run_a_busy_session(
                 });
             }
             // The move asks the session nothing else.
-            CodexSessionInbound::Frame { .. }
+            CodexSessionInbound::Frame(_)
             | CodexSessionInbound::Ask { .. }
             | CodexSessionInbound::AsksWithdrawn { .. }
             | CodexSessionInbound::HeldThread { .. }

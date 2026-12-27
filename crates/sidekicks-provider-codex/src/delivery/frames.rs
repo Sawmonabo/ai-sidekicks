@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -65,6 +64,7 @@ use crate::delivery::turn_readings::deliver_codex_plan_update;
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::stopped_helpers::CodexStoppedHelpers;
 use crate::server_requests::CodexAskKind;
+use crate::session::inbound::CodexNotification;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 use crate::turn_evidence::CodexTurnStatus;
@@ -286,10 +286,11 @@ impl CodexFrameDelivery {
         &self,
         record: &mut CodexSessionRecord,
         gate: &mut TerminalEmissionGate,
-        method: &str,
-        params: &RawValue,
+        frame: &CodexNotification,
         route: ThreadFrameRoute,
     ) -> CodexFrameDispatch {
+        let method = frame.method.as_str();
+        let params = &frame.params;
         // A frame whose params are no object reads as one with no members, as each reader skips
         // what it lacks.
         let mut members: Map<String, Value> =
@@ -321,6 +322,7 @@ impl CodexFrameDelivery {
             }
             TURN_COMPLETED_METHOD => {
                 let frame = turns::TurnCompletedFrame {
+                    usage: frame.usage.as_deref(),
                     params: params.get(),
                     members: &members,
                     route,
@@ -346,7 +348,10 @@ impl CodexFrameDelivery {
             ITEM_COMMAND_EXECUTION_TERMINAL_INTERACTION_METHOD => {
                 self.deliver_command_check(record, &members);
             }
-            ERROR_METHOD => self.deliver_turn_error(record, &members).await,
+            ERROR_METHOD => {
+                self.deliver_turn_error(record, &members, frame.usage.clone())
+                    .await
+            }
             GUARDIAN_WARNING_METHOD
             | ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD
             | ITEM_AUTO_APPROVAL_REVIEW_COMPLETED_METHOD

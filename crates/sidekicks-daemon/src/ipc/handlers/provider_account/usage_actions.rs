@@ -1,4 +1,4 @@
-//! Explicit usage resets on the sign-in that offered them. A default-account
+//! Explicit usage actions on the sign-in that offered them. A default-account
 //! change must never redirect a confirmation or its retry.
 
 use std::sync::Arc;
@@ -7,8 +7,9 @@ use futures::FutureExt as _;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::provider::account::methods::{
-    ProviderAccountUsageResetsList, ProviderAccountUsageResetsRedeem, ProviderUsageResetAccount,
-    ProviderUsageResetRequest,
+    ProviderAccountUsageResetsList, ProviderAccountUsageResetsRedeem,
+    ProviderAccountWorkspaceNotify, ProviderUsageAccount, ProviderUsageResetRequest,
+    ProviderWorkspaceEmailRequest,
 };
 use sidekicks_contracts::provider::account::record::ProviderAccountHealthState;
 use sidekicks_ipc::domain_error::DomainError;
@@ -17,19 +18,19 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::ProviderAccountFolders;
-use sidekicks_provider::driver::contract::account::usage_resets::ProviderUsageResetLegs;
+use sidekicks_provider::driver::contract::account::usage_actions::ProviderUsageActionLegs;
 use sidekicks_provider::driver::contract::error::DriverError;
 
 use super::ProviderAccountMethodSources;
 
-/// Register the detailed list separately from redemption. Fails on duplicate registration.
-pub(super) fn register_usage_resets(
+/// Register the list, redemption and workspace owner actions. Fails on duplicate registration.
+pub(super) fn register_usage_actions(
     registry: &mut MethodRegistryBuilder,
     sources: &Arc<ProviderAccountMethodSources>,
 ) -> Result<(), RegistrationError> {
     let list = Arc::clone(sources);
     registry.register::<ProviderAccountUsageResetsList, _>(
-        move |target: ProviderUsageResetAccount, context: HandlerContext| {
+        move |target: ProviderUsageAccount, context: HandlerContext| {
             let sources = Arc::clone(&list);
             async move {
                 on_sign_in(
@@ -39,6 +40,26 @@ pub(super) fn register_usage_resets(
                     &target,
                     async |legs, account, folders| {
                         legs.list(account, folders, &context.cancellation).await
+                    },
+                )
+                .await
+            }
+            .boxed()
+        },
+    )?;
+    let notify = Arc::clone(sources);
+    registry.register::<ProviderAccountWorkspaceNotify, _>(
+        move |request: ProviderWorkspaceEmailRequest, context: HandlerContext| {
+            let sources = Arc::clone(&notify);
+            async move {
+                on_sign_in(
+                    &sources,
+                    ProviderAccountWorkspaceNotify::DESCRIPTOR.method,
+                    &context,
+                    &request.account,
+                    async |legs, account, folders| {
+                        legs.notify_workspace(account, folders, request.kind, &context.cancellation)
+                            .await
                     },
                 )
                 .await
@@ -72,9 +93,9 @@ async fn on_sign_in<T>(
     sources: &ProviderAccountMethodSources,
     method: &'static str,
     context: &HandlerContext,
-    target: &ProviderUsageResetAccount,
+    target: &ProviderUsageAccount,
     act: impl AsyncFnOnce(
-        &dyn ProviderUsageResetLegs,
+        &dyn ProviderUsageActionLegs,
         &RegisteredAccount,
         &ProviderAccountFolders,
     ) -> Result<T, DriverError>,
@@ -90,7 +111,7 @@ async fn on_sign_in<T>(
     let legs = sources
         .account_legs
         .get(&account.provider)
-        .and_then(|legs| legs.usage_reset_legs())
+        .and_then(|legs| legs.usage_action_legs())
         .ok_or_else(ineligible)?;
     if account.credential_generation != target.credential_generation
         || account.observed_auth_mode != Some(legs.auth_mode())
@@ -103,7 +124,7 @@ async fn on_sign_in<T>(
     }
     let folders = sources
         .observer
-        .usage_reset_folders(id)
+        .usage_action_folders(id)
         .await?
         .ok_or_else(|| {
             DomainError::new(
@@ -128,7 +149,7 @@ async fn on_sign_in<T>(
 
 fn ineligible() -> HandlerError {
     DomainError::new(
-        "This sign-in can’t redeem usage resets. Check the account and try again.",
+        "This sign-in can’t use that option. Check the account and try again.",
         RefusalCode::ProviderAccountNotAuthenticated,
     )
     .into()

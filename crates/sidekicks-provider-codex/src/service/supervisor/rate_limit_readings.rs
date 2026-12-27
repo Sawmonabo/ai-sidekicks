@@ -1,6 +1,6 @@
 //! The account's rate-limit readings one service keeps, each change taken on the connection's
 //! reader in arrival order and counted, so a filing tells a newer reading from an older one, and a
-//! switch keeps the last readings of the account it left for the frames that arrived before it.
+//! queued failure retains its payer and reached type across any number of switches.
 //! Complete reads keep Codex's own client's order: each is numbered as it is sent, its answer
 //! dropped where a read sent after it was applied first; the pushes that arrive while it is out
 //! are laid back over its answer, field by field per limit; and a hard-stop push or a switch drops
@@ -20,12 +20,11 @@ use crate::service::command::catalog::CatalogCredential;
 use crate::service::supervisor::CodexService;
 use crate::transport::connection::CodexAnswerHook;
 use crate::usage_limit_signal::{
-    CodexRateLimitObservation, is_codex_hard_stop, observe_codex_rate_limit_read,
-    observe_codex_rate_limit_update,
+    CodexRateLimitObservation, CodexUsageAtReceipt, is_codex_hard_stop,
+    observe_codex_rate_limit_read, observe_codex_rate_limit_update,
 };
 
-/// The readings a service holds: the newest, how many changes they took, and the last readings of
-/// the account a switch left. The account outlives a connection, so a reconnect keeps them.
+/// One account's readings across reconnects, until the next account or credential takes over.
 #[derive(Default)]
 pub(super) struct CodexRateLimitReadings {
     observation: CodexRateLimitObservation,
@@ -33,8 +32,6 @@ pub(super) struct CodexRateLimitReadings {
     credential: Option<Arc<CatalogCredential>>,
     // Raised at each change, on the reader, so its order is the frames' order.
     arrival: u64,
-    // The account a switch left and its readings as the switch found them; one switch's worth.
-    left: Option<(ProviderAccountId, CodexRateLimitObservation)>,
     // Each complete read still out, by the number it was sent under, with the pushes merged since
     // it was sent. One unanswered goes once a later read is applied.
     reads_out: BTreeMap<u64, CodexRateLimitObservation>,
@@ -125,12 +122,28 @@ impl CodexRateLimitReadings {
         self.arrival += 1;
     }
 
-    // Starts afresh as a switch lands, keeping `left`'s last readings and dropping every read
-    // still out: each was sent on the account left, so its answer never lands on the new one's.
-    fn restart(&mut self, left: Option<ProviderAccountId>) {
-        let observation = mem::take(&mut self.observation);
+    /// Retain only the current payer's decision, while the connection still identifies the
+    /// sign-in whose limit was read. Delivery can trail a switch or a new credential.
+    pub(super) fn usage_at_receipt(
+        &self,
+        service: &CodexService,
+    ) -> Option<Arc<CodexUsageAtReceipt>> {
+        let limit = self.observation.reported_limit()?;
+        let payer = service.provider_account_id()?;
+        let login = self.credential.as_ref()?;
+        login.available(service, &payer).then(|| {
+            Arc::new(CodexUsageAtReceipt {
+                payer,
+                login: Arc::clone(login),
+                limit,
+            })
+        })
+    }
+
+    // Drop every outstanding read on the old login. Its queued frames hold their own evidence.
+    fn restart(&mut self) {
+        self.observation = CodexRateLimitObservation::default();
         self.credential = None;
-        self.left = left.map(|left| (left, observation));
         self.reads_out.clear();
         self.arrival += 1;
     }
@@ -164,24 +177,6 @@ impl CodexService {
         }
     }
 
-    /// The readings a frame of a conversation on `provider_account_id`'s account reads: the ones
-    /// the last switch left while it left that account, since a frame queued before the switch
-    /// landed belongs to it. After a second switch the older frame has no matching readings.
-    pub(crate) fn rate_limit_observation_of(
-        &self,
-        provider_account_id: &ProviderAccountId,
-    ) -> CodexRateLimitObservation {
-        let routing = self.lock_routing();
-        let readings = &routing.rate_limits;
-        match &readings.left {
-            Some((left, observation)) if left == provider_account_id => observation.clone(),
-            Some(_) if self.provider_account_id().as_ref() != Some(provider_account_id) => {
-                CodexRateLimitObservation::default()
-            }
-            Some(_) | None => readings.observation.clone(),
-        }
-    }
-
     /// Numbers a complete `account/rateLimits/read` about to be sent and answers the hook it is
     /// sent with: at its answer's place among the service's frames the read's set, with every push
     /// since it was sent laid over it, replaces the readings, unless a hard stop or a read sent
@@ -203,13 +198,10 @@ impl CodexService {
         })
     }
 
-    /// Starts the readings afresh as a switch lands, keeping the account left with its last
-    /// readings and dropping every read sent on it, and runs `carry`, which moves the service onto
-    /// its new account, under the same hold, so no reading is ever taken with one account and the
-    /// other's readings.
+    /// Change payer and clear the old readings together, in order with received frames.
     pub(crate) fn restart_rate_limits(&self, carry: impl FnOnce()) {
         let mut routing = self.lock_routing();
-        routing.rate_limits.restart(self.provider_account_id());
+        routing.rate_limits.restart();
         carry();
     }
 
@@ -223,7 +215,6 @@ impl CodexService {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use sidekicks_contracts::provider::account::record::ProviderAccountId;
 
     use super::CodexRateLimitReadings;
 
@@ -242,10 +233,9 @@ mod tests {
     #[test]
     fn a_read_sent_before_a_switch_and_answered_after_it_changes_nothing() {
         let mut readings = CodexRateLimitReadings::default();
-        let left = ProviderAccountId::new("account-left".to_owned()).expect("an account id");
 
         let sent_before = readings.send_read();
-        readings.restart(Some(left));
+        readings.restart();
         let after_the_switch = (readings.observation.clone(), readings.arrival);
         readings.answer_read(sent_before, Some(&whole_set(40)));
 

@@ -33,6 +33,11 @@ impl SessionMessageService {
         queue: &RunQueue,
     ) -> Result<AgentQueueItemCreateResponse, HandlerError> {
         let sender = request.session_id;
+        if request.retry_turn.is_some() {
+            return Err(refused(
+                "Retry the turn in its original session.".to_owned(),
+            ));
+        }
         let queue_item_id = QueueItemId::new(request.client_idempotency_key.as_str())
             .expect("a client UUID is a queue item id");
         let from = SessionMessageSender::Person(sender);

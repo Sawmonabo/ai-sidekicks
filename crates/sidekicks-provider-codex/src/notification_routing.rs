@@ -42,6 +42,7 @@ use crate::run::stopped_helpers::CodexStoppedHelpers;
 use crate::service::supervisor::routing::{
     CodexFrameThreads, CodexSpawnedHelper, read_codex_frame_threads,
 };
+use crate::session::inbound::CodexNotification;
 use crate::session::resumed_delivery_hold::CodexResumedDeliveryHold;
 use crate::session::state::{CODEX_THREAD_FRAME_ROUTER_CONFIG, CodexSessionRecord};
 use crate::telemetry::sighting::compose_codex_sighting;
@@ -68,10 +69,9 @@ pub(crate) struct CodexMcpServerStartups {
 /// its conversation registers.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexRoutableFrame {
-    method: String,
+    notification: CodexNotification,
     family_class: ThreadFrameFamilyClass,
     thread_id: Option<String>,
-    params: Box<RawValue>,
 }
 
 /// What the session's own conversation fills of its context window, read off one usage frame.
@@ -319,20 +319,18 @@ impl CodexSessionRouting {
         &mut self,
         delivery: &CodexFrameDelivery,
         record: &mut CodexSessionRecord,
-        method: String,
-        params: Box<RawValue>,
+        notification: CodexNotification,
     ) -> CodexRoutedFrames {
         let mut routed = CodexRoutedFrames::default();
         let now = Instant::now();
-        let Some((method, params)) = self.resumed_delivery_hold.hold_or_pass(method, params, now)
-        else {
+        let Some(notification) = self.resumed_delivery_hold.hold_or_pass(notification, now) else {
             return routed;
         };
-        let (frame, spawned_helpers) = CodexRoutableFrame::read(method, params);
+        let (frame, spawned_helpers) = CodexRoutableFrame::read(notification);
         // A spawn item rides its parent's turn, so the frame's own conversation is the parent.
         // `item/started` registers nothing: the router holds the helper's frames until the item
         // completes.
-        if frame.method == ITEM_COMPLETED_METHOD
+        if frame.notification.method == ITEM_COMPLETED_METHOD
             && let Some(parent_thread_id) = &frame.thread_id
         {
             let mut registered = Vec::new();
@@ -475,14 +473,19 @@ impl CodexSessionRouting {
                 // Only the session's own conversation fills its meter.
                 if let Some(usage) = usage
                     && route == ThreadFrameRoute::Project
-                    && let Some(reading) = read_context_window(&usage, &frame.params)
+                    && let Some(reading) = read_context_window(&usage, &frame.notification.params)
                 {
                     let unheld = hold_codex_compaction_reading(&mut record.delivery, reading);
                     routed.context_windows.extend(unheld);
                 }
                 if route == ThreadFrameRoute::Project
                     && delivery
-                        .deliver_compaction_item(record, &frame.method, &frame.params, routed)
+                        .deliver_compaction_item(
+                            record,
+                            &frame.notification.method,
+                            &frame.notification.params,
+                            routed,
+                        )
                         .await
                 {
                     return;
@@ -519,10 +522,10 @@ impl CodexSessionRouting {
         route: &ThreadFrameRoute,
         routed: &mut CodexRoutedFrames,
     ) -> Option<CumulativeUsageReading> {
-        if frame.method != THREAD_TOKEN_USAGE_UPDATED_METHOD {
+        if frame.notification.method != THREAD_TOKEN_USAGE_UPDATED_METHOD {
             return None;
         }
-        let Some(mut reading) = read_codex_token_usage(&frame.params) else {
+        let Some(mut reading) = read_codex_token_usage(&frame.notification.params) else {
             report(
                 record,
                 DriverDiagnosticKind::UsageAxisReadingRejected,
@@ -562,7 +565,9 @@ impl CodexSessionRouting {
         is_helper: bool,
         routed: &mut CodexRoutedFrames,
     ) {
-        let Some(search) = CodexWebSearch::read(&frame.method, &frame.params) else {
+        let Some(search) =
+            CodexWebSearch::read(&frame.notification.method, &frame.notification.params)
+        else {
             return;
         };
         let request = Self::request_facts(record, search.thread_id(), search.turn_id(), is_helper);
@@ -623,13 +628,15 @@ impl CodexSessionRouting {
         record: &mut CodexSessionRecord,
         frame: &CodexRoutableFrame,
     ) {
-        if frame.method != TURN_COMPLETED_METHOD {
+        if frame.notification.method != TURN_COMPLETED_METHOD {
             return;
         }
         let Some(thread_id) = &frame.thread_id else {
             return;
         };
-        let Some(turn_members) = read_codex_object::<Map<String, Value>>(frame.params.get()) else {
+        let Some(turn_members) =
+            read_codex_object::<Map<String, Value>>(frame.notification.params.get())
+        else {
             return;
         };
         let Some(turn) = turn_members.get("turn") else {
@@ -673,7 +680,7 @@ impl CodexSessionRouting {
         match self.router.child_attribution_for(thread_id).cloned() {
             Some(ChildSpendAttribution::Subagent { .. }) => {
                 delivery
-                    .complete_child(record, thread_id, &frame.params, &turn_members)
+                    .complete_child(record, thread_id, &frame.notification.params, &turn_members)
                     .await;
             }
             Some(ChildSpendAttribution::ParentRun) => {
@@ -694,7 +701,7 @@ impl CodexSessionRouting {
         routed: &mut CodexRoutedFrames,
     ) {
         let dispatch = delivery
-            .deliver(record, &mut self.gate, &frame.method, &frame.params, route)
+            .deliver(record, &mut self.gate, &frame.notification, route)
             .await;
         routed.dispatches.push(dispatch);
     }
@@ -709,16 +716,15 @@ impl CodexMcpServerStartups {
 
 impl CodexRoutableFrame {
     // The frame, with the helpers its spawn item names, read in one parse.
-    fn read(method: String, params: Box<RawValue>) -> (Self, Vec<CodexSpawnedHelper>) {
+    fn read(notification: CodexNotification) -> (Self, Vec<CodexSpawnedHelper>) {
         let CodexFrameThreads {
             thread_id,
             spawned_helpers,
-        } = read_codex_frame_threads(&method, &params);
+        } = read_codex_frame_threads(&notification.method, &notification.params);
         let frame = Self {
-            family_class: classify_codex_frame_family_for_routing(&method),
+            family_class: classify_codex_frame_family_for_routing(&notification.method),
             thread_id,
-            method,
-            params,
+            notification,
         };
         (frame, spawned_helpers)
     }
@@ -726,7 +732,7 @@ impl CodexRoutableFrame {
 
 impl RoutableProviderFrame for CodexRoutableFrame {
     fn raw_wire_type(&self) -> &str {
-        &self.method
+        &self.notification.method
     }
 
     fn family_class(&self) -> ThreadFrameFamilyClass {

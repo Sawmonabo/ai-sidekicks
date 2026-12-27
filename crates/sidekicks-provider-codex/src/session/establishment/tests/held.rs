@@ -28,7 +28,7 @@ use super::adoption::{
 use crate::run::steer::register_codex_steer;
 use crate::service::supervisor::test_service::start_scripted_joined_service;
 use crate::session::establishment::answer_steer::HeldAnswer;
-use crate::session::inbound::CodexSessionInbound;
+use crate::session::inbound::{CodexNotification, CodexSessionInbound};
 use crate::session::state::CodexSteerContent;
 use crate::session::test_fixture::TestCodexSession;
 use crate::session::test_fixture::messages::turn_completed;
@@ -122,13 +122,13 @@ fn continuation_end(run_id: RunId) -> EngineCall {
 
 // `frame` as the session's queue hands it to the session's task.
 fn queued(frame: &Value) -> CodexSessionInbound {
-    CodexSessionInbound::Frame {
-        method: frame["method"]
+    CodexSessionInbound::Frame(CodexNotification::without_limit(
+        frame["method"]
             .as_str()
             .expect("a frame names its method")
             .to_owned(),
-        params: to_raw_value(&frame["params"]).expect("the params are JSON"),
-    }
+        to_raw_value(&frame["params"]).expect("the params are JSON"),
+    ))
 }
 
 // Adopts the joined conversation for a lead waiting on its approval whose continuation still runs,

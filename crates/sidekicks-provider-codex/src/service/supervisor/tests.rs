@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use sidekicks_contracts::run::control::ProcessExit;
 
 use super::test_service::{ExitsHeard, start_scripted_account_service_reporting_to};
-use crate::session::inbound::CodexSessionInbound;
+use crate::session::inbound::{CodexNotification, CodexSessionInbound};
 use crate::session::state::CODEX_THREAD_FRAME_ROUTER_CONFIG;
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
@@ -85,7 +85,7 @@ async fn reached_until(session: &mut TestCodexSession, status: &str) -> Vec<(Str
         let item = tokio::time::timeout(CHECK_WAIT, session.task.next_item())
             .await
             .expect("the marker reaches the session");
-        let CodexSessionInbound::Frame { method, params } = item else {
+        let CodexSessionInbound::Frame(CodexNotification { method, params, .. }) = item else {
             continue;
         };
         let params: Value = serde_json::from_str(params.get()).expect("the params are JSON");

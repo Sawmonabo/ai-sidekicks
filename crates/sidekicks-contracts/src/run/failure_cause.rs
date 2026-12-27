@@ -5,10 +5,12 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::agent::definition::binding::ProviderToken;
 use crate::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::provider::driver::usage_limit::ProviderUsageLimitResetBoundary;
+use crate::provider::id::ProviderId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::literal;
 use crate::wire::text::FreeFormText;
@@ -29,6 +31,16 @@ pub enum RunRefusedOrigin {
     Provider,
     /// The app's own refusal ended it.
     Daemon,
+}
+
+/// Whose account reached a workspace spending cap or ran out of workspace credits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum UsageWorkspaceRole {
+    /// An owner can change the workspace's limits or buy credits directly.
+    Owner,
+    /// A member can ask the owner to change the limit or buy credits.
+    Member,
 }
 
 /// Why a run failed, on `agent.run.failed`, discriminated on `cause`: the refusal, the provider's
@@ -87,6 +99,14 @@ pub enum RunFailureCause {
         provider_account_id: ProviderAccountId,
         /// The account's credential generation when the limit was met.
         credential_generation: CredentialGeneration,
+        /// An explicit workspace usage limit. Absent for an ordinary plan limit.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "UsageWorkspaceRole")]
+        workspace_role: Option<UsageWorkspaceRole>,
         /// When the spent window resets; absent when no reset instant was known.
         #[serde(
             default,
@@ -97,8 +117,21 @@ pub enum RunFailureCause {
         #[garde(dive)]
         reset_boundary: Option<ProviderUsageLimitResetBoundary>,
     },
+    /// A workspace ran out of credits. A purchase restores them, never a timer.
+    WorkspaceCreditsDepleted {
+        /// Always `provider`.
+        origin: ProviderFailureOrigin,
+        /// The payer on the request that failed.
+        provider_account_id: ProviderAccountId,
+        /// The credential that received the notice.
+        credential_generation: CredentialGeneration,
+        /// The provider's distinction between owners and members.
+        workspace_role: UsageWorkspaceRole,
+    },
     /// The provider's own retries ran out: it did not answer.
     RetriesExhausted {
+        /// The provider that exhausted its retries, preserved even if the session moves.
+        provider: ProviderId,
         /// Always `provider`.
         origin: ProviderFailureOrigin,
     },
@@ -147,6 +180,10 @@ pub enum RunFailureCause {
     /// A turn sent on the flex speed that the provider failed for want of flex capacity, which it
     /// does not retry: the same turn can go again on flex, or once on the standard speed.
     FlexCapacityUnavailable {
+        /// The tier that was unavailable, used to retry the original request.
+        output_speed: ProviderToken,
+        /// The provider's ordinary tier, offered for one turn only.
+        standard_output_speed: ProviderToken,
         /// Always `provider`.
         origin: ProviderFailureOrigin,
     },
@@ -201,6 +238,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RunRefusedOrigin>(),
         Definition::read::<TooLongTurnCutFailureCause>(),
         Definition::read::<TooLongTurnCutFailure>(),
+        Definition::read::<UsageWorkspaceRole>(),
         Definition::read::<RunFailureCause>(),
     ],
     constants: &[],

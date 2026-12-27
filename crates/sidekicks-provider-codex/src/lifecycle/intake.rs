@@ -35,8 +35,8 @@ use crate::session::calls::{CodexSessionTask, run_codex_session_call};
 use crate::session::context_reading::{CodexContextStart, CodexSessionContextReadings};
 use crate::session::controls::observe_codex_reasoning_effort;
 use crate::session::inbound::{
-    CodexAccountMove, CodexSessionCall, CodexSessionInbound, CodexSessionInboundHandler,
-    CodexSessionInboundReceiver, drain_codex_session_inbound,
+    CodexAccountMove, CodexNotification, CodexSessionCall, CodexSessionInbound,
+    CodexSessionInboundHandler, CodexSessionInboundReceiver, drain_codex_session_inbound,
 };
 use crate::session::level_fallback::follow_owed_fallback_level;
 use crate::session::lifecycle_call::CodexLifecycleCall;
@@ -466,10 +466,12 @@ impl CodexSessionIntake {
         }
     }
 
-    async fn handle_frame(&mut self, method: String, params: Box<RawValue>) {
+    async fn handle_frame(&mut self, frame: CodexNotification) {
+        let method = frame.method.as_str();
+        let params = frame.params.as_ref();
         let parts = Arc::clone(&self.parts);
         // Before a side question's divert, so its copy's turns are known too.
-        let settled = self.thread_turns.observe(&method, &params, Instant::now());
+        let settled = self.thread_turns.observe(method, params, Instant::now());
         // The session's own live turn, which an unplaced reviewer request may be given to; a
         // copy's or a helper's start leaves it as it is.
         if method == TURN_STARTED_METHOD
@@ -487,7 +489,7 @@ impl CodexSessionIntake {
             );
         }
         if let Some(owner) = &self.record
-            && let Some(diverted) = parts.side_questions.divert(owner, &method, &params)
+            && let Some(diverted) = parts.side_questions.divert(owner, method, params)
         {
             if let Some(usage) = diverted.usage {
                 // The copy's turn made the request, so its settle below arms an export check.
@@ -515,8 +517,8 @@ impl CodexSessionIntake {
             },
             &parts.calls.runs,
             &parts.self_started,
-            &method,
-            &params,
+            method,
+            params,
         )
         .await;
         if method == SKILLS_CHANGED_METHOD {
@@ -525,7 +527,7 @@ impl CodexSessionIntake {
             }
             parts.provider_commands.refresh(self.session_id);
         }
-        observe_codex_session_frame(record, &method, &params);
+        observe_codex_session_frame(record, method, params);
         if method == THREAD_SETTINGS_UPDATED_METHOD
             && read_codex_object::<TurnFrame>(params.get())
                 .and_then(|frame| frame.thread_id)
@@ -533,15 +535,15 @@ impl CodexSessionIntake {
         {
             record.observe_daybreak().await;
         }
-        for settled in observe_codex_output_speed_frame(record, &method, &params) {
+        for settled in observe_codex_output_speed_frame(record, method, params) {
             parts.run_start.record_settled_output_speed(settled).await;
         }
         let step_turn_id = (method == ITEM_COMPLETED_METHOD)
-            .then(|| read_step_turn_id(&params))
+            .then(|| read_step_turn_id(params))
             .flatten();
         let routed = self
             .routing
-            .route_notification(&parts.delivery, record, method, params)
+            .route_notification(&parts.delivery, record, frame)
             .await;
         self.apply(routed).await;
         // After the frames its completion released apply, so their readings count toward it.
@@ -627,9 +629,9 @@ impl CodexSessionIntake {
 }
 
 impl CodexSessionInboundHandler for CodexSessionIntake {
-    fn frame(&mut self, method: String, params: Box<RawValue>) -> BoxFuture<'_, ()> {
+    fn frame(&mut self, frame: CodexNotification) -> BoxFuture<'_, ()> {
         async move {
-            self.handle_frame(method, params).await;
+            self.handle_frame(frame).await;
             self.settle().await;
         }
         .boxed()

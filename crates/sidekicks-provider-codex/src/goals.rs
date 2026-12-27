@@ -53,7 +53,9 @@ use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{CodexSessionReading, call_codex_session, wait_for_codex_turns};
 use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError, CodexUnansweredCause};
 use crate::session::fork::config_change::CodexConfigForks;
-use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
+use crate::session::inbound::{
+    CodexNotification, CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender,
+};
 use crate::session::slots::{CodexSessionSlots, no_live_session_refusal};
 use crate::transport::connection::{
     CodexAppServerConnection, CodexRequests, read_codex_object, unreadable_reply,
@@ -621,10 +623,9 @@ impl CodexSessionGoals {
             .expect("a goal Codex sent serializes");
         // A session whose task ended draws no row.
         let _is_drawn = inbound
-            .push(CodexSessionInbound::Frame {
-                method: THREAD_GOAL_UPDATED_METHOD.to_owned(),
-                params,
-            })
+            .push(CodexSessionInbound::Frame(
+                CodexNotification::without_limit(THREAD_GOAL_UPDATED_METHOD.to_owned(), params),
+            ))
             .is_ok();
     }
 

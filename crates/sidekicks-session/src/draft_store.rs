@@ -375,6 +375,20 @@ pub fn returned_messages_statement(
     if messages.is_empty() {
         return None;
     }
+    Some(WriteStatement {
+        sql: Cow::Borrowed(JOIN_RETURNED_DRAFT_SQL.as_str()),
+        bindings: StatementBindings::Named(draft_bindings(
+            session_id,
+            draft_of_messages(messages),
+            now,
+        )),
+        expected_row_count: None,
+    })
+}
+
+/// The person's messages as a single input, in prompt order, including every staged file and
+/// pick. A retry and an interrupt returning the same turn must recover the same input.
+pub fn draft_of_messages(messages: &[&QueueMessageBody]) -> SessionDraft {
     let text = messages
         .iter()
         .map(|message| message.content.as_str())
@@ -396,15 +410,7 @@ pub fn returned_messages_statement(
             .find_map(|message| message.output_speed_for_turn.clone()),
         workspace_id: messages.iter().find_map(|message| message.workspace_id),
     };
-    Some(WriteStatement {
-        sql: Cow::Borrowed(JOIN_RETURNED_DRAFT_SQL.as_str()),
-        bindings: StatementBindings::Named(draft_bindings(
-            session_id,
-            SessionDraft { text, extras },
-            now,
-        )),
-        expected_row_count: None,
-    })
+    SessionDraft { text, extras }
 }
 
 // The bindings of `draft` for `session_id` at `updated_at`, its extras `NULL` when none ride with

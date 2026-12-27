@@ -21,7 +21,7 @@ use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::account::home_lock::AccountHomeLock;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::driver::ProviderAccountFolders;
-use sidekicks_provider::driver::contract::account::usage_resets::ProviderUsageResetLegs;
+use sidekicks_provider::driver::contract::account::usage_actions::ProviderUsageActionLegs;
 use sidekicks_provider::driver::contract::account::{
     MemoryImportStore, ProviderAccountLegs, ProviderMemoryImportLegs, ProviderObservation,
     ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
@@ -55,7 +55,7 @@ mod sign_out;
 pub(crate) mod switch;
 pub(crate) mod token_refresh;
 mod token_status;
-mod usage_resets;
+mod usage_actions;
 mod window_start;
 
 /// The switch every Codex process of an account home carries, which keeps its sign-in in the
@@ -196,7 +196,7 @@ impl ProviderAccountLegs for CodexAccountLegs {
         Some(self)
     }
 
-    fn usage_reset_legs(&self) -> Option<&dyn ProviderUsageResetLegs> {
+    fn usage_action_legs(&self) -> Option<&dyn ProviderUsageActionLegs> {
         Some(self)
     }
 

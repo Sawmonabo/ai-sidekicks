@@ -13,7 +13,7 @@ use sidekicks_contracts::session::restore::{SessionRestoreScope, SessionRestoreT
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::checkpoints::store::Checkpoint;
 use sidekicks_session::checkpoints::store::kept::{last_turn_checkpoint, sent_message_checkpoint};
-use sidekicks_session::queue_store::QueueItemRecord;
+use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
 };
@@ -41,9 +41,8 @@ static CUT_TARGET_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// A turn its provider refused as too long for the context window, as [`read_refused_turn`] reads
-/// it.
-pub(crate) struct RefusedTurnReach {
+/// The held or failed turn and the person's input to it.
+pub(crate) struct LeadTurn {
     /// The checkpoint the turn's opening or start wrote.
     pub(crate) checkpoint: Checkpoint,
     /// The queue items of the person's messages the turn took, in prompt order, whatever each
@@ -51,31 +50,47 @@ pub(crate) struct RefusedTurnReach {
     pub(crate) messages: Vec<QueueItemRecord>,
 }
 
-/// The newest turn of `run_id`, which its provider refused as too long for the context window:
+/// The newest unfinished or failed turn of `run_id`:
 /// the checkpoint its opening or start wrote, which the run's rollback goes back to before, and the
 /// queue items of the person's messages it took, its opening, the messages its start carried and
 /// its steers, in prompt order; `None` where the run holds no checkpoint of that turn. Fails with
 /// `MessageNotQueued` for a message no queue item holds, or a read's failure.
-pub(crate) fn read_refused_turn(
+pub(crate) fn read_lead_turn(
     reader: &Connection,
     read_damaged: &DamagedFromSequenceReader,
     session_id: SessionId,
     run_id: RunId,
-) -> Result<Option<RefusedTurnReach>, ConversationCutError> {
+) -> Result<Option<LeadTurn>, ConversationCutError> {
     let Some(start) =
         last_turn_checkpoint(reader, read_damaged, session_id, run_id).map_err(cut_error_of)?
     else {
         return Ok(None);
     };
-    let messages = read_reached_rows(reader, read_damaged, session_id, &start.checkpoint, &[])?
-        .into_iter()
-        .filter_map(|(_, row)| match row {
-            ReachedRow::Item(item) => Some(*item),
-            ReachedRow::TurnStart => None,
-        })
-        .filter(|item| item.child_handle.is_none() && item.person_message().is_some())
-        .collect();
-    Ok(Some(RefusedTurnReach {
+    let mut messages: Vec<_> =
+        read_reached_rows(reader, read_damaged, session_id, &start.checkpoint, &[])?
+            .into_iter()
+            .filter_map(|(_, row)| match row {
+                ReachedRow::Item(item) => Some(*item),
+                ReachedRow::TurnStart => None,
+            })
+            .filter(|item| item.child_handle.is_none() && item.person_message().is_some())
+            .collect();
+    // A fork retry reopens its prompt without a second user.message.sent row.
+    if let Some(opening) = start.turn_opening_id
+        && !messages.iter().any(|item| item.id == opening)
+    {
+        let item = QueueItemReader::new(reader)
+            .get(&opening)
+            .map_err(QueueError::from)?
+            .ok_or(ConversationCutError::MessageNotQueued)?;
+        if item.target_run_id != Some(run_id) || item.session_id != session_id {
+            return Err(ConversationCutError::Damaged);
+        }
+        if item.child_handle.is_none() && item.person_message().is_some() {
+            messages.insert(0, item);
+        }
+    }
+    Ok(Some(LeadTurn {
         checkpoint: start.checkpoint,
         messages,
     }))

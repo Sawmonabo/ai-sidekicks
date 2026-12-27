@@ -251,7 +251,10 @@ impl RunQueue {
                 mentions: Vec::new(),
                 spend_limit: None,
                 item,
-                route: SendRoute::NewRun { queued },
+                route: SendRoute::NewRun {
+                    queued,
+                    retry_turn: None,
+                },
                 retries: None,
                 attachments: Vec::new(),
             };

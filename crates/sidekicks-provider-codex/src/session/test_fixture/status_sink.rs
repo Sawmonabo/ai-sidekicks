@@ -12,7 +12,7 @@ use sidekicks_provider::driver::mcp_server::status::{
 use sidekicks_std::mutex_lock::lock;
 
 use crate::app_server_protocol::MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD;
-use crate::session::inbound::CodexSessionInbound;
+use crate::session::inbound::{CodexNotification, CodexSessionInbound};
 
 /// A status sink that keeps each emission in order and counts each end of its leg.
 #[derive(Default)]
@@ -31,10 +31,10 @@ pub(crate) fn mcp_server_startup(
 ) -> CodexSessionInbound {
     let params =
         json!({"threadId": thread_id, "name": server_name, "status": status, "error": error});
-    CodexSessionInbound::Frame {
-        method: MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD.to_owned(),
-        params: RawValue::from_string(params.to_string()).expect("the params are JSON"),
-    }
+    CodexSessionInbound::Frame(CodexNotification::without_limit(
+        MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD.to_owned(),
+        RawValue::from_string(params.to_string()).expect("the params are JSON"),
+    ))
 }
 
 impl CountingStatusSink {

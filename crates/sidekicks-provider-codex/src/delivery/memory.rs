@@ -50,8 +50,10 @@ const REORDER_PAIRING_TIMEOUT: Duration = Duration::from_secs(5);
 const CODEX_SEEN_REVIEW_MEMORY: usize = 64;
 
 /// A turn's last error that Codex will not retry, which the turn's failure carries.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) struct CodexTurnErrorReading {
+    /// The payer's limit on this error, before a later completion can see a different account.
+    pub(crate) usage: crate::usage_limit_signal::CodexFailureLimit,
     /// Codex's message, empty when it sent none.
     pub(crate) message: String,
     /// Codex's typed reason: a string arm, or the object arm's one key.

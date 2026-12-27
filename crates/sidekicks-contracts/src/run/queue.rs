@@ -15,7 +15,7 @@ use self::refusals::{
 };
 use self::summary::{
     AgentQueueItemListRequest, AgentQueueItemListResponse, AgentQueueItemSubscribeRequest,
-    QueueItemSummary, RunQueueStreamChange, RunQueueStreamFrame,
+    LeadTurnRetry, QueueItemSummary, RunQueueStreamChange, RunQueueStreamFrame,
 };
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::provider_binding::SwitchId;
@@ -273,6 +273,15 @@ pub struct FirstSendDestination {
 pub struct AgentQueueItemCreateRequest {
     /// The session.
     pub session_id: SessionId,
+    /// Retry this failed lead turn. Only the same words, files, skills, repository and speed
+    /// are accepted, except for the standard speed offered after a flex failure.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "LeadTurnRetry")]
+    pub retry_turn: Option<LeadTurnRetry>,
     /// For the draft's own first message, checked in the write that accepts it.
     #[serde(
         default,
@@ -837,6 +846,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionMention>(),
         Definition::read::<QueuedSkillPick>(),
         Definition::read::<FirstSendDestination>(),
+        Definition::read::<LeadTurnRetry>(),
         Definition::read::<AgentQueueItemCreateRequest>(),
         Definition::read::<PlanMessageKind>(),
         Definition::read::<PlanMessage>(),

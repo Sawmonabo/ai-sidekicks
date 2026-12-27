@@ -1,8 +1,9 @@
-//! Explicit account operations on credits a provider awards to reset usage.
+//! Explicit account operations for usage resets and workspace limits.
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::account::methods::{
     ProviderUsageResetOutcome, ProviderUsageResetRequest, ProviderUsageResets,
+    ProviderWorkspaceEmailKind, ProviderWorkspaceEmailOutcome,
 };
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
 use tokio_util::sync::CancellationToken;
@@ -12,7 +13,7 @@ use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::error::DriverError;
 
 /// The account owner holds the selected home and generation through each operation.
-pub trait ProviderUsageResetLegs: Send + Sync {
+pub trait ProviderUsageActionLegs: Send + Sync {
     /// The sign-in kind on which the provider serves earned usage resets.
     fn auth_mode(&self) -> ProviderAuthMode;
 
@@ -24,6 +25,16 @@ pub trait ProviderUsageResetLegs: Send + Sync {
         folders: &'a ProviderAccountFolders,
         cancellation: &'a CancellationToken,
     ) -> BoxFuture<'a, Result<ProviderUsageResets, DriverError>>;
+
+    /// Ask the provider to contact the workspace owner. Fails if the provider does not
+    /// acknowledge the request. The app never retries an email automatically.
+    fn notify_workspace<'a>(
+        &'a self,
+        account: &'a RegisteredAccount,
+        folders: &'a ProviderAccountFolders,
+        kind: ProviderWorkspaceEmailKind,
+        cancellation: &'a CancellationToken,
+    ) -> BoxFuture<'a, Result<ProviderWorkspaceEmailOutcome, DriverError>>;
 
     /// Redeem the selected credit once, preserving the confirmation key on a retry.
     /// Fails on a lost response or a change of sign-in.
