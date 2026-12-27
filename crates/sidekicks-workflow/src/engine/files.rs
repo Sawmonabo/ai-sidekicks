@@ -285,7 +285,7 @@ impl WorkflowEngine {
     /// checkout and only if it could beat the best matching chain.
     pub(crate) async fn file_chain(
         &self,
-        paths: Vec<FileObservation>,
+        paths: &[FileObservation],
     ) -> Result<WorkflowRunChainPlace, PortError> {
         let mut by_writer = HashMap::<String, Vec<(usize, Arc<Command>)>>::new();
         for (index, event) in paths.iter().enumerate() {

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt as _;
 use serde::de::DeserializeOwned;
@@ -34,6 +35,7 @@ use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::machine::registry::MachineRegistry;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use self::store::Definition;
@@ -111,11 +113,29 @@ enum Command {
     Hook(webhook::Call),
 }
 
+// Only failed sources schedule a retry. Keep servicing other triggers and control requests.
+const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Retry {
+    deadline: Option<Instant>,
+    head: bool,
+    chains: bool,
+}
+
+impl Retry {
+    fn schedule(&mut self) {
+        self.deadline
+            .get_or_insert_with(|| Instant::now() + RETRY_AFTER);
+    }
+}
+
 struct Worker {
     services: TriggerServices,
     sessions: Arc<dyn SessionForWorkflow>,
     armed: HashMap<WorkflowDefinitionId, Armed>,
     changes: mpsc::Sender<files::Change>,
+    retry: Retry,
     due: Arc<Notify>,
     events: Arc<Notify>,
     chains: Arc<Notify>,
@@ -132,6 +152,7 @@ struct Armed {
     watch: Option<files::Watch>,
     filter: Option<events::Filter>,
     options: delivery::Options,
+    retry: bool,
 }
 
 fn parameters<T: DeserializeOwned>(params: &JsonRecord) -> Result<T, String> {
@@ -191,6 +212,7 @@ impl WorkflowTriggers {
                 services,
                 sessions,
                 armed: HashMap::new(),
+                retry: Retry::default(),
                 changes,
                 due: Arc::default(),
                 events: Arc::default(),
@@ -317,11 +339,22 @@ impl Worker {
         loop {
             tokio::select! {
                 () = self.stop.cancelled() => break,
-                position = starts.ready_fire() => {
+                position = starts.ready_fire(), if !self.retry.head => {
                     if let Err(error) = self.release_start(position).await {
                         tracing::error!(%error,"a paused trigger could not resume");
-                        starts.set(true);
-                        self.reconcile().await;
+                        self.retry.head = true;
+                        self.retry.schedule();
+                    }
+                }
+                () = files::debounce(self.retry.deadline) => {
+                    let retry = std::mem::take(&mut self.retry);
+                    for armed in self.armed.values_mut() {
+                        armed.retry = false;
+                    }
+                    self.reconcile().await;
+                    self.events.notify_one();
+                    if retry.chains {
+                        self.chains.notify_one();
                     }
                 }
                 command = commands.recv() => match command {
@@ -343,12 +376,12 @@ impl Worker {
                     self.timer=None;
                     self.schedules().await;
                 },
-                () = self.chains.notified()=>self.resume_chains().await,
+                () = self.chains.notified(), if !self.retry.chains => self.resume_chains().await,
                 () = self.events.notified() => self.deliver_events().await,
-                Some(change) = paths.recv() => self.observe(change).await,
+                Some(change) = paths.recv() => self.observe(change),
                 () = files::debounce(self.file_deadline()) => self.compare_paths(&mut comparisons),
                 Some(result) = comparisons.join_next_with_id(), if !comparisons.is_empty() => {
-                    self.deliver_paths(result).await;
+                    self.deliver_paths(result);
                 }
             }
         }
@@ -372,7 +405,7 @@ impl Worker {
             .map_err(HandlerError::Internal)?
             .ok_or_else(|| DomainError::from(WorkflowNotFound::Definition { definition_id }))?;
         if enabled {
-            self.arm(definition).await?;
+            self.arm(definition, false).await?;
         } else {
             self.services
                 .disarm(definition_id)
@@ -381,16 +414,7 @@ impl Worker {
             self.withdraw(definition_id);
         }
         self.reschedule();
-        self.services
-            .engine
-            .restore_starts()
-            .await
-            .map_err(HandlerError::Internal)?;
-        self.services
-            .engine
-            .close_unheld_chain_cards()
-            .await
-            .map_err(HandlerError::Internal)?;
+        self.refresh_starts().await?;
         Ok(WorkflowEnabledUpdateResponse {
             definition_id,
             enabled,
@@ -402,6 +426,7 @@ impl Worker {
         let definitions = match self.services.enabled().await {
             Ok(definitions) => definitions,
             Err(error) => {
+                self.retry.schedule();
                 tracing::error!(%error,"could not recover enabled workflow triggers");
                 return;
             }
@@ -425,23 +450,33 @@ impl Worker {
                 self.disable(id).await;
                 continue;
             }
-            if let Err(error) = self.arm(definition).await {
+            if let Err(error) = self.arm(definition, true).await {
                 tracing::error!(%id,%error,"a workflow could not rearm");
-                self.disable(id).await;
+                if matches!(error, HandlerError::Refused(_)) {
+                    self.disable(id).await;
+                } else {
+                    // Do not run stale settings or discard the saved cursor and pending fires.
+                    self.armed.remove(&id);
+                    self.retry.schedule();
+                }
             }
         }
         self.reschedule();
-        self.refresh_starts().await;
+        if let Err(error) = self.refresh_starts().await {
+            tracing::error!(%error, "could not recover workflow starts and pending questions");
+        }
     }
 
-    async fn refresh_starts(&self) {
-        if let Err(error) = self.services.engine.restore_starts().await {
-            self.services.engine.starts.set(true);
-            tracing::error!(%error,"could not recover the paused workflow starts");
+    async fn refresh_starts(&mut self) -> Result<(), HandlerError> {
+        let result = async {
+            self.services.engine.restore_starts().await?;
+            self.services.engine.close_unheld_chain_cards().await
         }
-        if let Err(error) = self.services.engine.close_unheld_chain_cards().await {
-            tracing::error!(%error, "workflow triggers could not withdraw unused chain questions");
+        .await;
+        if result.is_err() {
+            self.retry.schedule();
         }
+        result.map_err(HandlerError::Internal)
     }
 
     async fn disable(&mut self, id: WorkflowDefinitionId) {
@@ -449,6 +484,7 @@ impl Worker {
             Ok(()) => self.withdraw(id),
             Err(error) => {
                 self.armed.remove(&id);
+                self.retry.schedule();
                 tracing::error!(%id,%error,"a workflow could not disarm");
             }
         }
@@ -471,7 +507,11 @@ impl Worker {
         }
     }
 
-    async fn arm(&mut self, mut definition: Definition) -> Result<(), HandlerError> {
+    async fn arm(
+        &mut self,
+        mut definition: Definition,
+        recovering: bool,
+    ) -> Result<(), HandlerError> {
         let id = definition.id;
         if let Some(armed) = self.armed.get_mut(&id)
             && armed.definition.same_trigger(&definition)
@@ -553,9 +593,9 @@ impl Worker {
                         self.changes.clone(),
                         &self.services,
                         &placement,
+                        recovering,
                     )
-                    .await
-                    .map_err(unarmable)?,
+                    .await?,
                 );
             }
             WorkflowTriggerKind::SessionEvent | WorkflowTriggerKind::Error => {
@@ -599,6 +639,7 @@ impl Worker {
                 watch,
                 filter,
                 options,
+                retry: false,
             },
         );
         self.events.notify_one();
@@ -610,6 +651,7 @@ impl Worker {
         let next = self
             .armed
             .values()
+            .filter(|armed| !armed.retry)
             .filter_map(|armed| armed.definition.next.as_ref()?.timestamp())
             .min();
         if self.timer.as_ref().map(|(at, _)| *at) == next {
@@ -632,7 +674,10 @@ impl Worker {
             },
         ) {
             Ok(timer) => self.timer = Some((next, timer)),
-            Err(error) => tracing::error!(%error,"the next workflow schedule could not be set"),
+            Err(error) => {
+                self.retry.schedule();
+                tracing::error!(%error,"the next workflow schedule could not be set");
+            }
         }
     }
 }

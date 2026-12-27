@@ -1,15 +1,11 @@
 //! Directory watches debounce bursts by path. Glob matching stays off the watcher callback
 //! and the daemon's async executor.
 
-use crate::engine::WorkflowEngine;
-use crate::engine::files::FileObservation;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 
-use crate::globs::{BATCH, Patterns, glob_path, matches};
 use notify::{
     EventKind,
     event::{ModifyKind, RenameMode},
@@ -21,12 +17,19 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowStartedBy;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_workspace::file_watch::wsl::EventWatch;
 use tokio::sync::mpsc;
+use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
-use super::{Definition, Worker, delivery::Occurrence};
+use super::delivery::Occurrence;
+use super::paused::QueuedFire;
+use super::{Armed, Definition, RETRY_AFTER, TriggerServices, Worker, unarmable};
+use crate::engine::WorkflowEngine;
+use crate::engine::files::FileObservation;
 use crate::engine::ports::PortError;
+use crate::globs::{BATCH, Patterns, glob_path, matches};
 
 const QUIET: Duration = Duration::from_millis(250);
 
@@ -54,13 +57,14 @@ pub(super) struct Watch {
     deadline: Option<Instant>,
     pending: BTreeMap<PathBuf, (Kind, FileObservation)>,
     active: Option<AbortHandle>,
+    ready: Option<QueuedFire>,
 }
 
-/// A native notification tagged with the settings that installed the watch.
+/// The actual reader distinguishes even a re-enabled watch with identical settings.
 pub(super) struct Change {
     id: WorkflowDefinitionId,
-    hash: String,
-    event: std::io::Result<notify::Event>,
+    reader: Id,
+    event: notify::Event,
 }
 
 impl Watch {
@@ -68,27 +72,28 @@ impl Watch {
     pub(super) async fn start(
         definition: &Definition,
         changes: mpsc::Sender<Change>,
-        services: &super::TriggerServices,
+        services: &TriggerServices,
         placement: &crate::engine::WorkflowPlacement,
-    ) -> Result<Self, String> {
-        let options: Options = super::parameters(&definition.node.params)?;
+        recovering: bool,
+    ) -> Result<Self, HandlerError> {
+        let options: Options = super::parameters(&definition.node.params).map_err(unarmable)?;
         let id = definition.id;
-        let hash = definition.hash.clone();
         let patterns = Patterns::list(options.globs, "**/*.md");
         let events = options
             .events
             .unwrap_or_else(|| vec![Kind::Add, Kind::Change]);
         if events.is_empty() || patterns.is_empty() {
-            return Err("Choose at least one file pattern and event.".to_owned());
+            return Err(unarmable("Choose at least one file pattern and event."));
         }
         let patterns = tokio::task::spawn_blocking(move || {
             matches(&patterns, &[])?;
             Ok::<_, String>(patterns)
         })
         .await
-        .map_err(|error| error.to_string())??;
+        .map_err(|error| HandlerError::Internal(Box::new(error)))?
+        .map_err(unarmable)?;
         let path = FilesystemPath::new(options.path.to_string_lossy().into_owned())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| unarmable(error.to_string()))?;
         let requested = if sidekicks_workspace::wsl::native_place().is_some()
             && path.as_str().starts_with('/')
             && !path.as_str().starts_with("//")
@@ -100,28 +105,48 @@ impl Watch {
         } else {
             None
         };
-        let (path, place) = sidekicks_workspace::wsl::locate(&services.spawner, &path, requested)
+        // A caller turning the switch on needs the reason immediately. Recovery
+        // leaves the saved switch and accepted starts intact while a host is away.
+        let unavailable = |reason: String| {
+            if recovering {
+                HandlerError::Internal(reason.into())
+            } else {
+                unarmable(reason)
+            }
+        };
+        let spawner = services.spawner.clone();
+        let (path, place) = sidekicks_workspace::wsl::locate(&spawner, &path, requested)
             .await
-            .map_err(|error| error.to_string())?;
-        let mut watch = EventWatch::open(&services.spawner, place.as_ref(), path.as_str().into())
+            .map_err(|error| unavailable(error.to_string()))?;
+        let path = PathBuf::from(path.as_str());
+        let mut watch = EventWatch::open(&spawner, place.as_ref(), path.clone())
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| unavailable(error.to_string()))?;
         let root = watch.root.clone();
         let reader = tokio::spawn(async move {
+            let reader = tokio::task::id();
             loop {
-                let event = watch.next_event().await;
-                let failed = event.is_err();
-                if changes
-                    .send(Change {
-                        id,
-                        hash: hash.clone(),
-                        event,
-                    })
-                    .await
-                    .is_err()
-                    || failed
-                {
-                    break;
+                match watch.next_event().await {
+                    Ok(event) => {
+                        if changes.send(Change { id, reader, event }).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%id, %error, "a workflow file watch lost its connection");
+                        let original = watch.root.clone();
+                        drop(watch);
+                        watch = loop {
+                            tokio::time::sleep(RETRY_AFTER).await;
+                            match EventWatch::open(&spawner, place.as_ref(), path.clone()).await {
+                                Ok(next) if next.root == original => break next,
+                                Ok(_) => tracing::warn!(%id, "the watched directory changed"),
+                                Err(error) => tracing::warn!(
+                                    %id, %error, "the watched directory is unavailable"
+                                ),
+                            }
+                        };
+                    }
                 }
             }
         })
@@ -134,6 +159,7 @@ impl Watch {
             deadline: None,
             pending: BTreeMap::new(),
             active: None,
+            ready: None,
         })
     }
 
@@ -180,7 +206,8 @@ impl Watch {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.deadline.filter(|_| self.active.is_none())
+        self.deadline
+            .filter(|_| self.active.is_none() && self.ready.is_none())
     }
 }
 
@@ -236,7 +263,16 @@ async fn compare(
         })
         .unzip();
     let mut fire = Occurrence::new(at, json!({"files": files}), WorkflowStartedBy::FileEvent {});
-    fire.chain = engine.file_chain(observations).await?;
+    // Keep the original writer candidates even after the short attribution window.
+    fire.chain = loop {
+        match engine.file_chain(&observations).await {
+            Ok(chain) => break chain,
+            Err(error) => {
+                tracing::warn!(%error, "could not identify the workflow that changed a file");
+                tokio::time::sleep(RETRY_AFTER).await;
+            }
+        }
+    };
     Ok(Some(fire))
 }
 
@@ -248,42 +284,44 @@ pub(super) async fn debounce(deadline: Option<Instant>) {
     }
 }
 
+impl Armed {
+    /// Keep the bounded batch until its queue write commits or this watch changes.
+    pub(super) async fn stage_files(
+        &mut self,
+        services: &TriggerServices,
+    ) -> Result<(), PortError> {
+        let Some(queued) = self.watch.as_ref().and_then(|watch| watch.ready.as_ref()) else {
+            return Ok(());
+        };
+        if queued.matches(self) {
+            let fire = queued.fire.clone();
+            self.deliver(services, fire, None).await?;
+        }
+        self.watch
+            .as_mut()
+            .expect("the batch belongs to this watch")
+            .ready = None;
+        Ok(())
+    }
+}
+
 impl Worker {
     /// The earliest end of a watched folder’s quiet period.
     pub(super) fn file_deadline(&self) -> Option<Instant> {
         self.armed
             .values()
+            .filter(|armed| armed.definition.waiting.is_none())
             .filter_map(|armed| armed.watch.as_ref()?.deadline())
             .min()
     }
 
     /// Coalesces notifications from the watch that is still active.
-    pub(super) async fn observe(&mut self, change: Change) {
+    pub(super) fn observe(&mut self, change: Change) {
         if let Some(armed) = self.armed.get_mut(&change.id)
-            && change.hash == armed.definition.hash
             && let Some(watch) = &mut armed.watch
+            && change.reader == watch.reader.id()
         {
-            match change.event {
-                Ok(event) => watch.observe(event, &self.services.engine),
-                Err(error) => {
-                    tracing::warn!(id=%change.id,%error,"a workflow file watch failed, reopening it");
-                    match Watch::start(
-                        &armed.definition,
-                        self.changes.clone(),
-                        &self.services,
-                        &armed.placement,
-                    )
-                    .await
-                    {
-                        Ok(replacement) => *watch = replacement,
-                        Err(error) => {
-                            tracing::error!(id=%change.id,%error,"the workflow file watch could not be reopened");
-                            self.disable(change.id).await;
-                            self.refresh_starts().await;
-                        }
-                    }
-                }
-            }
+            watch.observe(change.event, &self.services.engine);
         }
     }
 
@@ -292,6 +330,7 @@ impl Worker {
         for watch in self
             .armed
             .values_mut()
+            .filter(|armed| armed.definition.waiting.is_none())
             .filter_map(|armed| armed.watch.as_mut())
         {
             if watch
@@ -310,7 +349,7 @@ impl Worker {
     }
 
     /// Pairs a result with its exact watch so a disarm or replacement drops any late result.
-    pub(super) async fn deliver_paths(&mut self, result: Result<(Id, Comparison), JoinError>) {
+    pub(super) fn deliver_paths(&mut self, result: Result<(Id, Comparison), JoinError>) {
         let (task, outcome) = match result {
             Ok(done) => done,
             Err(error) if error.is_cancelled() => return,
@@ -325,18 +364,19 @@ impl Worker {
         }) else {
             return;
         };
-        armed
-            .watch
-            .as_mut()
-            .expect("the completing watch is armed")
-            .active = None;
-        let delivered = match outcome {
-            Ok(Some(fire)) => armed.deliver(&self.services, fire, None).await.map(drop),
-            Ok(None) => Ok(()),
-            Err(error) => Err(error),
+        let ready = match outcome {
+            Ok(Some(fire)) => {
+                self.events.notify_one();
+                Some(armed.queued(fire))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::error!(%id, %error, "a file batch could not be compared");
+                None
+            }
         };
-        if let Err(error) = delivered {
-            tracing::error!(%error,%id,"a file change could not start its workflow");
-        }
+        let watch = armed.watch.as_mut().expect("the completing watch is armed");
+        watch.active = None;
+        watch.ready = ready;
     }
 }

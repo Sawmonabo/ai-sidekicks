@@ -67,7 +67,7 @@ impl Options {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 /// One source occurrence, kept verbatim while a chain waits for approval.
 pub(super) struct Occurrence {
     pub(super) at: WireInstant,
@@ -147,7 +147,10 @@ impl Armed {
         };
         let last = fire.at.clone();
         let event = fire.event;
-        let wait = matches!(self.options.overlap, Overlap::Wait);
+        // A matched file batch has no upstream cursor to replay on restart. Commit
+        // it before attempting a start. The watch retains later changes separately.
+        let batch = self.watch.is_some();
+        let wait = batch || matches!(self.options.overlap, Overlap::Wait);
         let mut statements =
             vec![definition.advance(&last, next.as_ref(), running.as_ref().filter(|_| !wait))];
         if let Some(row) = event {
@@ -175,7 +178,7 @@ impl Armed {
         let delivery = if let Some(pending) = paused {
             self.defer(services, pending, &fire, statements).await?;
             Delivery::Waiting
-        } else if running.is_some() {
+        } else if running.is_some() || batch {
             let pending = if wait {
                 let pending = self.queued(fire);
                 statements.push(definition.state("waiting", &serde_json::to_string(&pending)?));
@@ -197,12 +200,11 @@ impl Armed {
                 }
                 Delivery::Skipped
             }
-        } else {
-            let Some(run) = self.submit(services, &fire, statements, request).await? else {
-                self.hold(services, &fire, None).await?;
-                return Ok(Delivery::Waiting);
-            };
+        } else if let Some(run) = self.submit(services, &fire, statements, request).await? {
             self.options.started(run)
+        } else {
+            self.hold(services, &fire, None).await?;
+            Delivery::Waiting
         };
         if let Some(upcoming) = &next {
             let (event, at) = match delivery {
@@ -304,6 +306,7 @@ impl Worker {
         let mut due: Vec<_> = self
             .armed
             .values_mut()
+            .filter(|armed| !armed.retry)
             .filter_map(|armed| {
                 let at = armed.definition.next.as_ref()?;
                 let instant = at.timestamp()?;
@@ -329,6 +332,11 @@ impl Worker {
                 .await
             {
                 tracing::error!(%error,%id,"a scheduled workflow could not start");
+                if !super::paused::refused(&error) {
+                    armed.retry = true;
+                    self.retry.schedule();
+                    continue;
+                }
                 // A denied start must not spin on the already-due timer.
                 let clock = armed
                     .schedule
@@ -362,7 +370,8 @@ impl Worker {
                     }
                     Err(error) => {
                         tracing::error!(%error,%id,"the next schedule could not be saved");
-                        armed.definition.next = None;
+                        armed.retry = true;
+                        self.retry.schedule();
                     }
                 }
             }

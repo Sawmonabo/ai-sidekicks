@@ -2,6 +2,7 @@
 //! commit together. Only the worker changes this part of the queue.
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::workflow::definition::builder::WorkflowWebhookFireOutcome;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowVersionId,
@@ -12,7 +13,6 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
-use sidekicks_store::database::writer::WriteError;
 
 use super::delivery::Occurrence;
 use super::{Armed, TriggerServices, Worker, webhook};
@@ -52,18 +52,22 @@ pub(super) enum Release {
     HeldOnChain,
 }
 
-// The same cursor guard runs inside the start event or alone with a refusal.
-fn missed_guard(error: &PortError) -> bool {
-    let write = match error.downcast_ref::<HandlerError>() {
-        Some(HandlerError::Internal(fault)) => {
-            match fault.downcast_ref::<WorkflowRunStartError>() {
-                Some(WorkflowRunStartError::Append(error)) => error.write_error(),
-                _ => None,
-            }
-        }
-        _ => error.downcast_ref::<WriteError>(),
-    };
-    matches!(write, Some(WriteError::Refused { row_count: 0, .. }))
+/// Advance past a final refusal only. Storage, shutdown and unavailable workspace
+/// errors leave the occurrence at its durable cursor for another attempt.
+pub(super) fn refused(error: &PortError) -> bool {
+    match error.downcast_ref::<HandlerError>() {
+        Some(HandlerError::Refused(reason)) => !matches!(
+            reason.code,
+            RefusalCode::WorkspaceExecutionRootUnresolved
+                | RefusalCode::WorkspacePreparationFailed
+                | RefusalCode::WorkspaceRootUnavailable
+        ),
+        Some(HandlerError::Internal(fault)) => matches!(
+            fault.downcast_ref::<WorkflowRunStartError>(),
+            Some(WorkflowRunStartError::ChainRootMissing { .. })
+        ),
+        _ => false,
+    }
 }
 
 impl Armed {
@@ -97,19 +101,21 @@ impl Armed {
         &mut self,
         services: &TriggerServices,
     ) -> Result<(), PortError> {
+        if self.definition.waiting.is_none() {
+            self.stage_files(services).await?;
+        }
         let Some(queued) = &self.definition.waiting else {
             return Ok(());
         };
-        if services.running(self.definition.id).await?.is_some() {
+        if self.watch.is_none() && services.running(self.definition.id).await?.is_some() {
             return Ok(());
         }
         let pause = services.engine.starts.pending(None);
         match self.release(services, queued, "waiting", pause).await? {
-            Release::Consumed => self.definition.waiting = None,
-            Release::HeldOnChain => {
-                return Err("an independent trigger needed chain approval".into());
-            }
+            Release::Consumed => {}
+            Release::HeldOnChain => self.hold(services, &queued.fire, Some("waiting")).await?,
         }
+        self.definition.waiting = None;
         Ok(())
     }
 
@@ -166,15 +172,8 @@ impl Armed {
                 }
                 Ok(None) => return Ok(Release::HeldOnChain),
                 Err(error) => {
-                    // Database faults and shutdown leave the occurrence queued for retry.
-                    match error.downcast_ref::<HandlerError>() {
-                        Some(HandlerError::Refused(_)) => {}
-                        Some(HandlerError::Internal(fault))
-                            if matches!(
-                                fault.downcast_ref::<WorkflowRunStartError>(),
-                                Some(WorkflowRunStartError::ChainRootMissing { .. })
-                            ) => {}
-                        _ => return Err(error),
+                    if !refused(&error) {
+                        return Err(error);
                     }
                     tracing::error!(%error,id=%definition.id,"a waiting workflow start was refused");
                 }
@@ -264,32 +263,15 @@ impl Worker {
             return Ok(());
         };
         let key = key(number);
-        match armed.release(services, &waiting.queued, &key, None).await {
-            Ok(Release::Consumed) => services.engine.starts.consumed(waiting.next),
-            Ok(Release::HeldOnChain) => {
+        match armed.release(services, &waiting.queued, &key, None).await? {
+            Release::Consumed => services.engine.starts.consumed(waiting.next),
+            Release::HeldOnChain => {
                 // An approval can put this fire back in the queue before the gate opens.
                 armed
                     .hold(services, &waiting.queued.fire, Some(&key))
                     .await?;
                 services.engine.restore_starts().await?;
             }
-            Err(error)
-                if armed.definition.kind == WorkflowTriggerKind::Webhook
-                    && missed_guard(&error) =>
-            {
-                // A concurrent save can invalidate the start before its commit. Reload the
-                // arm and queue so the next turn refuses that version without pausing everyone.
-                let version = armed.definition.version;
-                self.reconcile().await;
-                if self
-                    .armed
-                    .get(&waiting.id)
-                    .is_some_and(|current| current.definition.version == version)
-                {
-                    return Err(error);
-                }
-            }
-            Err(error) => return Err(error),
         }
         Ok(())
     }

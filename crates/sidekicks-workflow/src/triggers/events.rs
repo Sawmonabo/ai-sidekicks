@@ -272,9 +272,11 @@ impl Armed {
                 continue;
             };
             if let Err(error) = self.deliver(services, fire, None).await {
-                tracing::error!(
-                    id=%self.definition.id,%error,"a session event could not start its workflow"
-                );
+                if !super::paused::refused(&error) {
+                    // No cursor can pass an uncommitted occurrence.
+                    return Err(error);
+                }
+                tracing::error!(id=%self.definition.id,%error,"a session event was refused");
             }
         }
         if cursor != self.definition.cursor {
@@ -295,7 +297,12 @@ impl Worker {
             if self.stop.is_cancelled() {
                 break;
             }
+            if armed.retry {
+                continue;
+            }
             if let Err(error) = armed.release_wait(&self.services).await {
+                armed.retry = true;
+                self.retry.schedule();
                 tracing::error!(id=%armed.definition.id,%error,"a waiting trigger could not start");
             }
             if armed.filter.is_some() {
@@ -303,6 +310,8 @@ impl Worker {
                     Ok(true) => self.events.notify_one(),
                     Ok(false) => {}
                     Err(error) => {
+                        armed.retry = true;
+                        self.retry.schedule();
                         tracing::error!(
                             id=%armed.definition.id,%error,
                             "a workflow could not follow session events"

@@ -26,7 +26,7 @@ struct HeldFire {
 impl Armed {
     /// Saves the fire before opening the question, so a fast answer cannot race past it.
     pub(super) async fn hold(
-        &mut self,
+        &self,
         services: &TriggerServices,
         fire: &Occurrence,
         deferred_key: Option<&str>,
@@ -49,12 +49,6 @@ impl Armed {
             }
         }
         services.writer.write(statements).await?;
-        if deferred_key.is_none() {
-            self.definition.last = Some(fire.at.clone());
-            if let Some(row) = fire.event {
-                self.definition.cursor = row;
-            }
-        }
         // One read handles both a new question and an answer that raced this write.
         // The occurrence is already durable, even if the card cannot open immediately.
         self.chain_changes.notify_one();
@@ -87,13 +81,15 @@ impl Armed {
 
 impl Worker {
     /// Reconciles the held fires against decisions already in the database.
-    pub(super) async fn resume_chains(&self) {
+    pub(super) async fn resume_chains(&mut self) {
         if let Err(error) = self.read_answers().await {
             tracing::error!(%error,"held workflow triggers could not read their answers");
+            self.retry.chains = true;
+            self.retry.schedule();
         }
     }
 
-    async fn read_answers(&self) -> Result<(), PortError> {
+    async fn read_answers(&mut self) -> Result<(), PortError> {
         let mut asked = HashSet::new();
         let mut cursor = String::new();
         loop {
@@ -155,6 +151,8 @@ impl Worker {
                     continue;
                 }
                 if let Err(error) = armed.resolve(&self.services, held).await {
+                    self.retry.chains = true;
+                    self.retry.schedule();
                     tracing::error!(
                         id=%armed.definition.id,%error,"a held workflow fire could not be resolved"
                     );
