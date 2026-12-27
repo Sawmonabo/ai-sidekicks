@@ -10,7 +10,7 @@ use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
 use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_contracts::account::methods::{AccountNameUpdate, AccountNameUpdateRequest};
 use sidekicks_contracts::account::sign_in::{
-    AccountDelete, AccountDeleteRequest, AccountSignInState, AccountSignOut,
+    AccountDelete, AccountSelection, AccountSignInState, AccountSignOut,
 };
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -198,7 +198,7 @@ async fn delete(
     if !confirm(&question, confirmation, prompt, client.cancel).await? {
         return Ok(None);
     }
-    let request = AccountDeleteRequest {
+    let request = AccountSelection {
         expected_user_id: user_id,
         expected_relay_origin: origin,
     };

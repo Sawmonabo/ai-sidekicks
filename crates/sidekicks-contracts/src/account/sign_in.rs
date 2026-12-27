@@ -16,6 +16,7 @@ use crate::session::id::UserId;
 use crate::sign_in_attempt::{
     REDACTED_TEXT_MARKER, SignInAttemptCancelStatus, SignInCodeSubmitStatus,
 };
+use crate::trust_statement::{PlatformDescription, TrustName, TrustStatementHash};
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
 use crate::wire::instant::WireInstant;
@@ -251,11 +252,59 @@ pub enum AccountSignInLastAttempt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct AccountDeleteRequest {
+pub struct AccountSelection {
     /// The issuer where the selected account is registered.
     pub expected_relay_origin: SiteOrigin,
     /// The selected account at that issuer.
     pub expected_user_id: UserId,
+}
+
+/// The facts shown for one active passkey. The credential itself stays in the service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AccountPasskey {
+    /// The exact signed addition, even if a removed credential id is later reused.
+    pub addition: TrustStatementHash,
+    /// The platform recorded when the passkey joined.
+    pub platform: PlatformDescription,
+    /// When the addition was signed.
+    #[garde(dive)]
+    pub added_at: WireInstant,
+    /// The name at revocation of a device that signed this addition.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "TrustName")]
+    pub revoked_device: Option<TrustName>,
+}
+
+/// The signed-in account's active passkeys at one verified chain head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AccountPasskeyListResponse {
+    /// The head against which the person can confirm removal.
+    pub head: TrustStatementHash,
+    /// Active passkeys in addition order.
+    #[garde(dive)]
+    pub passkeys: Vec<AccountPasskey>,
+}
+
+/// Remove the exact addition the person confirmed, with the same last-passkey warning.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AccountPasskeyRemoveRequest {
+    /// The confirmed user at the original issuer.
+    #[garde(dive)]
+    pub account: AccountSelection,
+    /// The head at confirmation.
+    pub head: TrustStatementHash,
+    /// The confirmed addition, never a credential or private key.
+    pub addition: TrustStatementHash,
 }
 
 /// Declares the sign-in state: each arm repeats the relay's origin, then adds its own members.
@@ -374,6 +423,20 @@ methods! {
             emission: AccountSignInState,
             refusals: [],
         },
+        /// Reads active passkeys from the verified chain for the selected sign-in.
+        AccountPasskeyList = query "account.passkey.list" {
+            mutating: false,
+            params: AccountSelection,
+            result: AccountPasskeyListResponse,
+            refusals: [AccountNotSignedIn, RelayConnectionFailed, RelayRateLimited],
+        },
+        /// Signs and sends one removal at the selected head.
+        AccountPasskeyRemove = mutation "account.passkey.remove" {
+            mutating: true,
+            params: AccountPasskeyRemoveRequest,
+            result: EmptyPayload,
+            refusals: [AccountNotSignedIn, RelayConnectionFailed, RelayRateLimited, DeviceStatementRefused],
+        },
         /// Signs this machine out: the key goes first, then the sign-in is revoked at the relay
         /// once it can be reached.
         AccountSignOut = mutation "account.signOut" {
@@ -388,7 +451,7 @@ methods! {
         /// erased only by its own erase.
         AccountDelete = mutation "account.delete" {
             mutating: true,
-            params: AccountDeleteRequest,
+            params: AccountSelection,
             result: EmptyPayload,
             refusals: [AccountNotSignedIn, RelayConnectionFailed, RelayRateLimited],
         },
@@ -426,7 +489,10 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AccountSignInFailureReason>(),
         Definition::read::<AccountSignInLastAttempt>(),
         Definition::read::<AccountSignInState>(),
-        Definition::read::<AccountDeleteRequest>(),
+        Definition::read::<AccountSelection>(),
+        Definition::read::<AccountPasskey>(),
+        Definition::read::<AccountPasskeyListResponse>(),
+        Definition::read::<AccountPasskeyRemoveRequest>(),
     ],
     constants: TS_CONSTANTS,
     method_tables: &[&ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS],

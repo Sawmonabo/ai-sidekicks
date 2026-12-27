@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::credential_provider::SignedCalls;
 use super::oauth_client::RelayOAuthError;
+use super::passkeys::VerifiedPasskeys;
 use super::sign_out::SignOut;
 use super::statements::{TrustError, verify_trust};
 use super::token_trade::AccountError;
@@ -111,6 +112,34 @@ impl HostedSignIn {
         user_id: UserId,
         cancellation: &CancellationToken,
     ) -> Result<(&'session SignedCalls, AccountReadResponse), HandlerError> {
+        let user = self
+            .verify_grant(session, origin, user_id, cancellation)
+            .await?;
+        let pair = session.credentials.as_ref().expect("the grant is current");
+        if pair.trust_due {
+            self.refresh_trust(session, origin, user_id, cancellation)
+                .await?;
+        }
+        if cancellation.is_cancelled() || self.services.stop.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        let calls = &session
+            .credentials
+            .as_ref()
+            .expect("the verified grant is current")
+            .calls;
+        Ok((calls, user))
+    }
+
+    /// Bind this operation to a signed user read under the same account lock.
+    /// Refuse cancellation or a changed user before checking the statement chain.
+    pub(super) async fn verify_grant(
+        self: &Arc<Self>,
+        session: &mut Session,
+        origin: &SiteOrigin,
+        user_id: UserId,
+        cancellation: &CancellationToken,
+    ) -> Result<AccountReadResponse, HandlerError> {
         if cancellation.is_cancelled() || self.services.stop.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
@@ -155,31 +184,20 @@ impl HostedSignIn {
         if user.user_id != user_id {
             return Err(account_changed());
         }
-        if pair.trust_due {
-            self.refresh_trust(session, origin, user_id, cancellation)
-                .await?;
-        }
-        if cancellation.is_cancelled() || self.services.stop.is_cancelled() {
-            return Err(HandlerError::Canceled);
-        }
-        let calls = &session
-            .credentials
-            .as_ref()
-            .expect("the verified grant is current")
-            .calls;
-        Ok((calls, user))
+        Ok(user)
     }
 
-    // After a trade the relay must continue this machine's own verified history.
-    // A failed read leaves this check due. Finish a queued append before releasing the lock.
-    async fn refresh_trust(
+    /// After a trade the relay must continue this machine's own verified history.
+    /// A failed read leaves this check due. Finish a queued append before releasing the lock.
+    pub(super) async fn refresh_trust(
         self: &Arc<Self>,
         session: &mut Session,
         origin: &SiteOrigin,
         user_id: UserId,
         cancellation: &CancellationToken,
-    ) -> Result<(), HandlerError> {
+    ) -> Result<VerifiedPasskeys, HandlerError> {
         let pair = session.credentials.as_mut().expect("the grant is current");
+        pair.trust_due = true;
         let result = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(HandlerError::Canceled),
@@ -187,29 +205,29 @@ impl HostedSignIn {
             result = verify_trust(&self.services, &pair.calls, origin, user_id, None, None) => result,
         };
         let ended = match result {
-            Ok((trust, ended)) => {
+            Ok(trust) => {
                 self.services
                     .machines
-                    .extend_trust(origin, user_id, trust)
+                    .extend_trust(origin, user_id, trust.suffix)
                     .await
                     .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-                ended
+                let Some(cause) = trust.ended else {
+                    pair.trust_due = false;
+                    return Ok(trust.passkeys);
+                };
+                cause
             }
             Err(TrustError::Relay(error)) => return Err(call_failure(error)),
             Err(TrustError::Identity(IdentityKeyError::Lost | IdentityKeyError::Changed)) => {
-                Some(AccountSignOutCause::MachineKeyChanged)
+                AccountSignOutCause::MachineKeyChanged
             }
             Err(error) => return Err(HandlerError::Internal(Box::new(error))),
         };
-        if let Some(cause) = ended {
-            self.clear_sign_in(session, SignOut::Untrusted(cause))
-                .await
-                .map_err(HandlerError::Internal)?;
-            self.revocations.send_pending().await;
-            return Err(not_signed_in());
-        }
-        pair.trust_due = false;
-        Ok(())
+        self.clear_sign_in(session, SignOut::Untrusted(ended))
+            .await
+            .map_err(HandlerError::Internal)?;
+        self.revocations.send_pending().await;
+        Err(not_signed_in())
     }
 
     async fn publish_name(&self, session: &mut Session, user: &AccountReadResponse) {

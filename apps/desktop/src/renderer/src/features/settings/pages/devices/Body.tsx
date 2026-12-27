@@ -6,12 +6,14 @@ import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingCont
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { formatWireString } from "#renderer/lib/wire/figures.js";
 import { useLatestFrame } from "#renderer/services/daemon/hooks/useLatestFrame.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { SettingsPageContext } from "../../types.js";
 import { findSettingsPageBody } from "../body-registry.js";
 import { AccountSignIn } from "./AccountSignIn.js";
+import { Passkeys } from "./Passkeys.js";
 
 const THIS_COMPUTER = {};
 
@@ -50,6 +52,12 @@ function Account({ bridge }: Pick<SettingsPageContext, "bridge">): ReactNode {
               Signed in as <WireFigure value={state.displayName} />
             </AnnouncedLine>
             {Devices !== undefined && <Devices />}
+            {state.relayOrigin !== null && (
+              <Passkeys
+                key={structuralKey([state.relayOrigin, state.userId])}
+                account={{ expectedRelayOrigin: state.relayOrigin, expectedUserId: state.userId }}
+              />
+            )}
           </>
         ) : (
           <AccountSignIn bridge={bridge} state={state} />

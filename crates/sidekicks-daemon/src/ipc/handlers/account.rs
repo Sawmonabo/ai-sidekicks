@@ -5,9 +5,9 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::account::methods::{AccountNameUpdate, AccountRead};
 use sidekicks_contracts::account::sign_in::{
-    AccountDelete, AccountSignIn, AccountSignInAttemptCancel, AccountSignInAttemptCancelResponse,
-    AccountSignInCodeSubmit, AccountSignInCodeSubmitResponse, AccountSignInSubscribe,
-    AccountSignOut,
+    AccountDelete, AccountPasskeyList, AccountPasskeyRemove, AccountSignIn,
+    AccountSignInAttemptCancel, AccountSignInAttemptCancelResponse, AccountSignInCodeSubmit,
+    AccountSignInCodeSubmitResponse, AccountSignInSubscribe, AccountSignOut,
 };
 use sidekicks_contracts::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
@@ -30,6 +30,16 @@ pub(crate) fn register(
     registry.register::<AccountNameUpdate, _>(move |request, context| {
         let account = Arc::clone(&rename);
         async move { account.rename(request, &context.cancellation).await }.boxed()
+    })?;
+    let list = Arc::clone(&account);
+    registry.register::<AccountPasskeyList, _>(move |request, context| {
+        let account = Arc::clone(&list);
+        async move { account.list_passkeys(request, context.cancellation).await }.boxed()
+    })?;
+    let remove = Arc::clone(&account);
+    registry.register::<AccountPasskeyRemove, _>(move |request, context| {
+        let account = Arc::clone(&remove);
+        async move { account.remove_passkey(request, &context.cancellation).await }.boxed()
     })?;
     let sign_in = Arc::clone(&account);
     registry.register::<AccountSignIn, _>(move |request, context| {

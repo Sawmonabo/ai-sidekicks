@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::account::sign_in::{AccountDeleteRequest, AccountSignOutCause};
+use sidekicks_contracts::account::sign_in::{AccountSelection, AccountSignOutCause};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::machine::hosted_account::record_hosted_sign_out;
 use tokio_util::sync::CancellationToken;
@@ -50,7 +50,7 @@ impl HostedSignIn {
     /// Refuse a changed account or relay and keep the selected sign-in locked through deletion.
     pub(crate) async fn delete(
         self: &Arc<Self>,
-        selected: &AccountDeleteRequest,
+        selected: &AccountSelection,
         cancellation: &CancellationToken,
     ) -> Result<(), HandlerError> {
         let mut session = self.session.lock().await;

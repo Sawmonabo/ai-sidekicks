@@ -16,6 +16,7 @@ use sidekicks_contracts::account::sign_in::{
 };
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::device::{DeviceStatementList, DeviceStatementListRequest};
+use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::trust::canonical::{bound_challenge, canonical_bytes, statement_hash};
@@ -27,7 +28,7 @@ use sidekicks_contracts::trust_statement::{
     UnsignedAccountPasskeyAddedStatement, UnsignedMachineAddedStatement,
 };
 use sidekicks_contracts::webauthn::ceremony::{AuthenticationResponse, PublicKeyCredentialType};
-use sidekicks_contracts::wire::base64::Base64Text;
+use sidekicks_contracts::wire::base64::{Base64Array, Base64Text};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_store::machine::identity_key::{IdentityKeyError, MachineIdentity};
@@ -36,6 +37,7 @@ use sidekicks_store::machine::registry::trust::{TrustReadError, TrustedSuffix};
 use super::HostedSignInStart;
 use super::credential_provider::SignedCalls;
 use super::oauth_client::RelayOAuthError;
+use super::passkeys::VerifiedPasskeys;
 use crate::passkey_check::verify_passkey;
 
 /// Verify the signed user before opening the chain. The first machine supplies
@@ -72,10 +74,7 @@ pub(super) async fn verify_sign_in(
         (Some(_), Some(_)) => return Err(Failure::Refused),
         (Some(first), None) => {
             check_first_passkey(first, grant, relying_party, &origins).await?;
-            let issued_at = jiff::Timestamp::try_from(calls.client.issued_at())
-                .ok()
-                .and_then(WireInstant::from_timestamp)
-                .ok_or(Failure::Refused)?;
+            let issued_at = statement_time(calls).ok_or(Failure::Refused)?;
             let machine = UnsignedMachineAddedStatement {
                 kind: MachineAddedKind::Value,
                 previous_hash: None,
@@ -85,7 +84,13 @@ pub(super) async fn verify_sign_in(
                 channel_key,
                 name: request.machine_name.clone(),
             };
-            let signature = sign(identity, request, &machine).await?;
+            let signature = sign(
+                identity,
+                &request.machine_id,
+                &request.identity_key,
+                &machine,
+            )
+            .await?;
             let machine_added = machine.sign(signature);
             let passkey = UnsignedAccountPasskeyAddedStatement {
                 kind: AccountPasskeyAddedKind::Value,
@@ -98,7 +103,13 @@ pub(super) async fn verify_sign_in(
                     .clone()
                     .unwrap_or_else(|| first.browser.clone()),
             };
-            let signature = sign(identity, request, &passkey).await?;
+            let signature = sign(
+                identity,
+                &request.machine_id,
+                &request.identity_key,
+                &passkey,
+            )
+            .await?;
             Some(AccountChainOpenRequest {
                 machine_added,
                 passkey_added: passkey.sign(signature),
@@ -118,7 +129,7 @@ pub(super) async fn verify_sign_in(
             None
         }
     };
-    let (trust, ended) = verify_trust(
+    let VerifiedTrust { suffix, ended, .. } = verify_trust(
         services,
         calls,
         origin,
@@ -138,7 +149,7 @@ pub(super) async fn verify_sign_in(
     if ended.is_some() {
         return Err(Failure::MachineKeyChanged);
     }
-    Ok((user, trust))
+    Ok((user, suffix))
 }
 
 /// Why this machine could not continue its verified account history.
@@ -158,6 +169,16 @@ pub(super) enum TrustError {
     Invalid,
 }
 
+/// One walk supplies the durable changes, this machine's status and active passkeys.
+pub(super) struct VerifiedTrust {
+    /// Only the new statements, for the conditional append.
+    pub(super) suffix: TrustedSuffix,
+    /// Whether the account ended this machine's key.
+    pub(super) ended: Option<AccountSignOutCause>,
+    /// Active passkeys at this same head.
+    pub(super) passkeys: VerifiedPasskeys,
+}
+
 /// Check the entire history against the pinned issuer, current keys and any
 /// addition the sign-in approved. Refuse forks and invalid proof. A verified change
 /// that ends this machine's own key belongs in history even as its sign-in ends.
@@ -168,7 +189,7 @@ pub(super) async fn verify_trust(
     user_id: UserId,
     opening: Option<AccountChainOpenRequest>,
     added: Option<&MachineAddedStatement>,
-) -> Result<(TrustedSuffix, Option<AccountSignOutCause>), TrustError> {
+) -> Result<VerifiedTrust, TrustError> {
     if calls.client.relay.origin().ascii_serialization() != origin.as_str() {
         return Err(TrustError::Invalid);
     }
@@ -234,13 +255,15 @@ pub(super) async fn verify_trust(
         Some(_) => Some(AccountSignOutCause::MachineKeyChanged),
         None => Some(AccountSignOutCause::MachineRemoved),
     };
-    Ok((
-        TrustedSuffix {
+    let passkeys = VerifiedPasskeys::from_chain(trusted, &statements, keys.identity_key);
+    Ok(VerifiedTrust {
+        suffix: TrustedSuffix {
             after,
             statements: statements.split_off(retained),
         },
         ended,
-    ))
+        passkeys,
+    })
 }
 
 async fn check_first_passkey(
@@ -290,20 +313,30 @@ async fn check_assertion(check: &AuthenticationCheck<'_>) -> Result<(), Failure>
     }
 }
 
-async fn sign<S: ChainStatement>(
+/// Use the issuing relay's adjusted clock for every locally signed statement.
+pub(super) fn statement_time(calls: &SignedCalls) -> Option<WireInstant> {
+    jiff::Timestamp::try_from(calls.client.issued_at())
+        .ok()
+        .and_then(WireInstant::from_timestamp)
+}
+
+/// Sign with the same machine key the verified operation selected. Refuse a
+/// replacement or an inaccessible credential before publishing the statement.
+pub(super) async fn sign<S: ChainStatement>(
     identity: &MachineIdentity,
-    request: &OAuthPushedAuthorizationRequest,
+    machine_id: &MachineId,
+    expected_key: &Base64Array<32>,
     statement: &S,
 ) -> Result<TrustStatementSignature, Failure> {
     let (signature, MachineIdentityKey::Ed25519 { public_key }) = identity
         .sign(canonical_bytes(statement).as_bytes())
         .await
         .map_err(|_error| Failure::CredentialStoreUnavailable)?;
-    if public_key != request.identity_key {
+    if &public_key != expected_key {
         return Err(Failure::MachineKeyChanged);
     }
     Ok(TrustStatementSignature::Machine {
-        machine_id: request.machine_id.clone(),
+        machine_id: machine_id.clone(),
         signature: Base64Text::encode(&signature.to_bytes())
             .expect("an Ed25519 signature fits a statement"),
     })

@@ -298,8 +298,11 @@ type PageMethods = Extract<
 const { "attention.banner.settle": _settleBanner, ...WINDOW_ATTENTION_METHOD_DESCRIPTORS } =
   ATTENTION_METHOD_DESCRIPTORS;
 
-// Devices can only start, follow, finish and cancel this computer's sign-in.
-type WindowSignInMethods = Extract<keyof AccountSignInMethodTypes, `account.signIn${string}`>;
+// Devices manages sign-in and passkeys. Sign-out and deletion stay on the command line.
+type WindowSignInMethods = Extract<
+  keyof AccountSignInMethodTypes,
+  `account.signIn${string}` | "account.passkey.list" | "account.passkey.remove"
+>;
 
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
 type WindowMethodTables = DaemonBackupMethodDescriptors &
@@ -487,6 +490,8 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
           method === "preview.devServer.subscribe",
       ),
     ),
+    "account.passkey.list": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.passkey.list"],
+    "account.passkey.remove": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.passkey.remove"],
     "account.signIn": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signIn"],
     "account.signIn.subscribe": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signIn.subscribe"],
     "account.signInCode.submit": ACCOUNT_SIGN_IN_METHOD_DESCRIPTORS["account.signInCode.submit"],

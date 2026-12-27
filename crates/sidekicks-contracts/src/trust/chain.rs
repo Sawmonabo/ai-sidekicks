@@ -14,6 +14,7 @@ use crate::trust_statement::{
     ChannelPublicKey, DeviceId, IdentityPublicKey, MachineIdentityKey, PasskeyId, PasskeyPublicKey,
     PlatformDescription, TrustName, TrustStatement, TrustStatementHash, TrustStatementSignature,
 };
+use crate::wire::instant::WireInstant;
 
 #[cfg(test)]
 mod tests;
@@ -111,6 +112,12 @@ pub struct TrustedDevice<'a> {
 /// A passkey the chain trusts at its head.
 #[derive(Clone, Copy, Debug)]
 pub struct TrustedPasskey<'a> {
+    /// The exact addition still active for this id.
+    pub position: usize,
+    /// When the addition was signed.
+    pub added_at: &'a WireInstant,
+    /// Name of a device that signed the addition and whose key was later revoked.
+    pub revoked_device: Option<&'a TrustName>,
     /// The passkey's credential id.
     pub passkey_id: &'a PasskeyId,
     /// Its COSE public key.
@@ -272,6 +279,9 @@ struct DeviceEntry<'a> {
 
 // A passkey id's entry.
 struct PasskeyEntry<'a> {
+    position: usize,
+    added_at: &'a WireInstant,
+    device_signers: Vec<&'a [u8]>,
     public_key: &'a PasskeyPublicKey,
     platform: &'a PlatformDescription,
     is_trusted: bool,
@@ -283,6 +293,7 @@ struct PasskeyEntry<'a> {
 struct ChainWalk<'a> {
     machines: HashMap<&'a MachineId, MachineEntry<'a>>,
     devices: HashMap<&'a DeviceId, DeviceEntry<'a>>,
+    revoked_devices: HashMap<&'a [u8], &'a TrustName>,
     passkeys: HashMap<&'a PasskeyId, PasskeyEntry<'a>>,
     added_key_bytes: HashSet<&'a [u8]>,
     ended_keys: Vec<EndedKey<'a>>,
@@ -502,11 +513,15 @@ impl<'a> ChainWalk<'a> {
                     .ok_or(ChainBreak::NotTrusted)?;
                 entry.is_trusted = false;
                 self.ended_keys.push(EndedKey::Device(entry.identity_key));
+                self.revoked_devices
+                    .insert(device_key_bytes(entry.identity_key), entry.name);
             }
             TrustStatement::AccountPasskeyAdded {
                 passkey_id,
                 public_key,
                 platform,
+                issued_at,
+                signatures,
                 ..
             } => {
                 let is_live = self
@@ -517,9 +532,26 @@ impl<'a> ChainWalk<'a> {
                     return Err(ChainBreak::KeyReused);
                 }
                 self.add_key_bytes(public_key.cose_key.as_str().as_bytes())?;
+                // Keep the actual signing key. A later link under the same id cannot
+                // remove the warning or give it a different device's name.
+                let device_signers = signatures
+                    .as_slice()
+                    .iter()
+                    .filter_map(|signature| {
+                        let TrustStatementSignature::Device { device_id, .. } = signature else {
+                            return None;
+                        };
+                        self.devices
+                            .get(device_id)
+                            .map(|device| device_key_bytes(device.identity_key))
+                    })
+                    .collect();
                 self.passkeys.insert(
                     passkey_id,
                     PasskeyEntry {
+                        position,
+                        added_at: issued_at,
+                        device_signers,
                         public_key,
                         platform,
                         is_trusted: true,
@@ -580,6 +612,12 @@ impl<'a> ChainWalk<'a> {
             .into_iter()
             .filter(|(_, entry)| entry.is_trusted)
             .map(|(passkey_id, entry)| TrustedPasskey {
+                position: entry.position,
+                added_at: entry.added_at,
+                revoked_device: entry
+                    .device_signers
+                    .iter()
+                    .find_map(|key| self.revoked_devices.get(*key).copied()),
                 passkey_id,
                 public_key: entry.public_key,
                 platform: entry.platform,

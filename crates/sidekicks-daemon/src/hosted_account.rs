@@ -26,6 +26,7 @@ mod callback_owner;
 mod credential_provider;
 mod oauth_client;
 mod owed_revoke;
+mod passkeys;
 mod profile;
 mod renewal;
 mod retry_waits;
