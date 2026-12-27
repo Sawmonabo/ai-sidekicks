@@ -53,7 +53,7 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) working_directory: PathBuf,
     /// The repository's git folder, the common one for a linked worktree; `None` outside one.
     pub(crate) git_common_folder: Option<PathBuf>,
-    /// The daemon's callback tools.
+    /// Complete callback catalog before admission. Even a withheld name shadows a server.
     pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
     /// The session's helper policy.
     pub(crate) subagent_policy: Option<SubagentPolicy>,
@@ -65,11 +65,7 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     pub(crate) tool_servers: Vec<SessionToolServer>,
     /// The JSON Schema the final output must meet.
     pub(crate) output_schema: Option<Map<String, Value>>,
-    /// Answers each callback-tool call.
-    #[expect(
-        dead_code,
-        reason = "the driver answers each callback-tool call from the session's tool server with it"
-    )]
+    /// Present only when the callback registry admitted this spawn.
     pub(crate) on_callback_tool_call: Option<CallbackToolDispatcher>,
     /// Receives each tool server's status.
     pub(crate) on_mcp_server_status: Option<McpServerStatusProducer>,

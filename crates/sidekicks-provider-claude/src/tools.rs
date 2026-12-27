@@ -133,10 +133,32 @@ pub(crate) fn native_allows(
         && tools.is_none_or(|list| list.iter().any(|rule| selects(rule.as_str(), name)))
 }
 
-/// The explicit list one agent runs under, with the callback tools admitted for this process.
+impl ClaudeSpawnBoundLegs {
+    /// Resolve against the full catalog. Filtering a callback from the listing never makes
+    /// a portable selection for it a grant to an external server with the same name.
+    pub(crate) fn portable_tool(&self, name: &str) -> PortableTool {
+        crate::DESCRIPTOR.portable_tool(
+            name,
+            self.callback_tools
+                .iter()
+                .flatten()
+                .any(|tool| tool.name == name),
+        )
+    }
+
+    /// The spawn registry admits the requested catalog together or withholds all of it.
+    pub(crate) fn admitted_callbacks(&self) -> &[SessionCallbackTool] {
+        self.on_callback_tool_call
+            .as_ref()
+            .and(self.callback_tools.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+/// The explicit list one agent runs under, with its original callback catalog.
 pub(crate) struct ClaudeAgentTools<'a> {
     agent: &'a AgentSettings,
-    callbacks: &'a [SessionCallbackTool],
+    legs: &'a ClaudeSpawnBoundLegs,
 }
 
 impl<'a> ClaudeAgentTools<'a> {
@@ -146,14 +168,7 @@ impl<'a> ClaudeAgentTools<'a> {
         if !restricted(agent.tool_allowlist.is_some(), native_access(agent)) {
             return None;
         }
-        Some(Self {
-            agent,
-            callbacks: legs.callback_tools.as_deref().unwrap_or_default(),
-        })
-    }
-
-    fn selection(&self, name: &str) -> PortableTool {
-        crate::DESCRIPTOR.portable_tool(name, self.callbacks.iter().any(|tool| tool.name == name))
+        Some(Self { agent, legs })
     }
 
     fn selected_servers(&self) -> impl Iterator<Item = &str> {
@@ -162,7 +177,7 @@ impl<'a> ClaudeAgentTools<'a> {
             .iter()
             .flatten()
             .map(ToolName::as_str)
-            .filter(|name| self.selection(name) == PortableTool::Server)
+            .filter(|name| self.legs.portable_tool(name) == PortableTool::Server)
     }
 
     /// Whether to consult this process's existing server sources.
@@ -219,9 +234,9 @@ impl<'a> ClaudeAgentTools<'a> {
         if !name.starts_with(TOOL_SERVER_TOOL_PREFIX) {
             return self.agent.allows_tool(name);
         }
-        self.callbacks.iter().any(|tool| {
+        self.legs.admitted_callbacks().iter().any(|tool| {
             callback_name(&tool.name) == name
-                && self.selection(&tool.name) == PortableTool::Callback
+                && self.legs.portable_tool(&tool.name) == PortableTool::Callback
                 && self.agent.allows_callback(&tool.name)
         })
     }
@@ -230,9 +245,10 @@ impl<'a> ClaudeAgentTools<'a> {
 /// A helper can only narrow its conversation's selection. The native role
 /// uses qualified selectors, while the shared picker names each callback.
 pub(crate) struct BridgeTools<'a> {
+    legs: &'a ClaudeSpawnBoundLegs,
     conversation: Option<ClaudeAgentTools<'a>>,
     helper: Option<&'a SubagentDefinition>,
-    callbacks: Vec<String>,
+    admitted_callbacks: Vec<String>,
 }
 
 impl<'a> BridgeTools<'a> {
@@ -242,9 +258,10 @@ impl<'a> BridgeTools<'a> {
         helper: Option<&'a SubagentDefinition>,
     ) -> Self {
         Self {
+            legs,
             conversation: ClaudeAgentTools::of(legs),
             helper,
-            callbacks: crate::agent_list::bridge_listing(legs, None).callbacks,
+            admitted_callbacks: crate::agent_list::bridge_listing(legs, None).callbacks,
         }
     }
 
@@ -269,10 +286,7 @@ impl<'a> BridgeTools<'a> {
                         .is_none_or(|rules| rules.iter().any(|rule| selects(rule, wire)))
             }
             None => role.tools.as_ref().is_none_or(|tools| {
-                crate::DESCRIPTOR
-                    .portable_tool(shared, self.callbacks.iter().any(|name| name == shared))
-                    == kind
-                    && tools.iter().any(|tool| tool == shared)
+                self.legs.portable_tool(shared) == kind && tools.iter().any(|tool| tool == shared)
             }),
         })
     }
@@ -280,12 +294,10 @@ impl<'a> BridgeTools<'a> {
     /// The daemon's own registration, distinct from a similarly named external tool.
     pub(crate) fn allows_callback(&self, name: &str) -> bool {
         let wire = callback_name(name);
-        self.callbacks.iter().any(|callback| callback == name)
+        self.admitted_callbacks
+            .iter()
+            .any(|callback| callback == name)
             && self.helper_allows(PortableTool::Callback, name, &wire)
-            && self
-                .conversation
-                .as_ref()
-                .is_none_or(|tools| tools.allows(&wire))
     }
 
     fn exclusions(&self) -> impl Iterator<Item = &str> {

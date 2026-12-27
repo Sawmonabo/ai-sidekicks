@@ -32,7 +32,7 @@ export function DefinitionFields(props: {
   readonly draft: DefinitionDraft;
   readonly change: ((patch: Partial<DefinitionDraft>) => void) | undefined;
   readonly isNew: boolean;
-  readonly saved: AgentDefinitionListEntry | undefined;
+  readonly source: AgentDefinitionListEntry | undefined;
   readonly frameStore: WindowStore;
 }): React.JSX.Element {
   const { draft, change, frameStore } = props;
@@ -142,7 +142,7 @@ export function DefinitionFields(props: {
             </>
           )}
         </div>
-        {props.saved?.origin === "provider" && (
+        {!props.isNew && props.source?.origin === "provider" && (
           <span className="meridian-agent-note">
             Icon and accent saved on this computer · Provider file unchanged
           </span>
@@ -181,7 +181,7 @@ export function DefinitionFields(props: {
         hasServiceAnswered={props.hasServiceAnswered}
         value={draft.toolAllowlist}
         bindings={draft.bindings}
-        saved={props.saved}
+        saved={props.source}
         onChange={change === undefined ? undefined : (toolAllowlist) => change({ toolAllowlist })}
       />
       <HandlerList

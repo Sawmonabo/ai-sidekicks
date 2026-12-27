@@ -16,6 +16,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_provider::driver::native_helpers::NativeAgentOptions;
 use sidekicks_std::yaml::{
     FrontMatterEdit, edit_front_matter, parse_strict_data, split_front_matter,
 };
@@ -34,7 +35,7 @@ const EMPTY_FRONT_MATTER: &str = "---\n---\n";
 #[serde(rename_all = "camelCase")]
 struct OwnFrontMatter {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    native: Option<sidekicks_provider::driver::native_helpers::NativeAgentOptions>,
+    native: Option<NativeAgentOptions>,
     name: ToolName,
     description: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,12 +125,7 @@ pub fn read_own_agent_file(
     };
     garde::Validate::validate(&bindings).map_err(|error| fail_everywhere(error.to_string()))?;
     AgentFileRecord {
-        // A portable file can supply references, never recover an inline command
-        // from the original agent's private source.
-        native: read.native.map(|mut options| {
-            options.has_inline_servers = false;
-            options
-        }),
+        native: read.native.map(portable_native),
         name: read.name,
         description: read.description,
         icon: read.icon,
@@ -144,6 +140,15 @@ pub fn read_own_agent_file(
     }
     .checked_text()
     .map_err(|failure| fail_everywhere(failure.to_string()))
+}
+
+/// A copy keeps named references and access rules. Only the original provider file
+/// can recover inline commands and credentials at launch.
+pub(in crate::definition) fn portable_native(
+    mut options: NativeAgentOptions,
+) -> NativeAgentOptions {
+    options.has_inline_servers = false;
+    options
 }
 
 /// Renders a complete new file without reading an existing target.
@@ -169,10 +174,7 @@ pub(in crate::definition) fn render_file(
     let bindings = &record.bindings;
     let keeps_account = scope == AgentDefinitionScope::Global;
     let front_matter = OwnFrontMatter {
-        native: record.native.clone().map(|mut options| {
-            options.has_inline_servers = false;
-            options
-        }),
+        native: record.native.clone().map(portable_native),
         name: record.name.clone(),
         description: record.description.clone(),
         icon: record.icon.clone(),

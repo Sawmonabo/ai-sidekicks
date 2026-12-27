@@ -5,19 +5,17 @@ use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionUpdateRefusedReason;
 use sidekicks_contracts::agent::definition::requests::{
-    AgentDefinitionCreateRequest, AgentDefinitionCreateResponse, AgentDefinitionDeleteRequest,
-    AgentDefinitionDeleteResponse, AgentDefinitionUpdateRequest, AgentDefinitionUpdateResponse,
+    AgentDefinitionCreateRequest, AgentDefinitionCreateResponse, AgentDefinitionDeleteResponse,
+    AgentDefinitionSelection, AgentDefinitionUpdateRequest, AgentDefinitionUpdateResponse,
 };
 use sidekicks_contracts::agent::definition::{
     AgentDefinitionId, AgentDefinitionScope, ProviderLoadErrors, ToolName,
 };
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::True;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{MAX_ATOMIC_FILE_NAME_BYTES, PathRules};
@@ -31,7 +29,7 @@ use super::scan::{Root, withheld};
 use super::source::{Edit, Read, Source};
 use super::{DefinitionRegistry, internal, refused, store_error};
 use crate::definition::file::AgentFileRecord;
-use crate::definition::file::ours::new_file;
+use crate::definition::file::ours::{new_file, portable_native};
 use crate::definition::store::{
     AgentDefinitionStore, Commit, DefinitionOrigin, DefinitionPlace, StoredDefinition,
 };
@@ -66,28 +64,29 @@ fn changed(definition_id: AgentDefinitionId) -> HandlerError {
     })
 }
 
+fn require_editable(row: &StoredDefinition) -> Result<(), HandlerError> {
+    if matches!(row.place.origin, DefinitionOrigin::Plugin(_)) {
+        return Err(refused(AgentDefinitionRefusal::UpdateRefused {
+            definition_id: row.definition_id,
+            reason: AgentDefinitionUpdateRefusedReason::PluginReadOnly,
+        }));
+    }
+    Ok(())
+}
+
 impl DefinitionRegistry {
-    async fn editable(
+    async fn selected(
         &self,
-        definition_id: AgentDefinitionId,
-        expected_updated_at: &WireInstant,
-        expected_orphaned: bool,
-        expected_source_path: &FilesystemPath,
+        selection: AgentDefinitionSelection,
     ) -> Result<StoredDefinition, HandlerError> {
-        let row = AgentDefinitionStore::read_existing(&self.store.pool, definition_id)
+        let row = AgentDefinitionStore::read_existing(&self.store.pool, selection.definition_id)
             .await
             .map_err(store_error)?;
-        if row.updated_at.timestamp() != expected_updated_at.timestamp()
-            || row.is_orphaned != expected_orphaned
-            || row.source_path.to_str() != Some(expected_source_path.as_str())
+        if row.updated_at.timestamp() != selection.expected_updated_at.timestamp()
+            || row.is_orphaned != selection.expected_orphaned
+            || row.source_path.to_str() != Some(selection.expected_source_path.as_str())
         {
-            return Err(changed(definition_id));
-        }
-        if matches!(row.place.origin, DefinitionOrigin::Plugin(_)) {
-            return Err(refused(AgentDefinitionRefusal::UpdateRefused {
-                definition_id,
-                reason: AgentDefinitionUpdateRefusedReason::PluginReadOnly,
-            }));
+            return Err(changed(selection.definition_id));
         }
         Ok(row)
     }
@@ -203,8 +202,22 @@ impl DefinitionRegistry {
             origin: DefinitionOrigin::Ours,
             project_id: request.project_id,
         };
+        let (native, tool_allowlist) = if let Some(selection) = request.copy_native_from {
+            let source = self.selected(selection).await?;
+            if source.is_orphaned || source.fields.native.is_none() {
+                return Err(changed(source.definition_id));
+            }
+            (
+                source.fields.native.map(portable_native),
+                request
+                    .tool_allowlist
+                    .unwrap_or(source.fields.tool_allowlist),
+            )
+        } else {
+            (None, request.tool_allowlist.flatten())
+        };
         let fields = AgentFileRecord {
-            native: None,
+            native,
             name: request.name,
             description: request
                 .description
@@ -218,7 +231,7 @@ impl DefinitionRegistry {
                 .map(|text| text.into_string())
                 .unwrap_or_default(),
             goal: request.goal.flatten().map(|goal| goal.into_string()),
-            tool_allowlist: request.tool_allowlist.flatten(),
+            tool_allowlist,
             turn_cap: request.turn_cap.flatten(),
             hooks: request.hooks.flatten(),
             memory_scope: request.memory_scope.flatten(),
@@ -282,13 +295,14 @@ impl DefinitionRegistry {
         check(stop)?;
         let definition_id = request.definition_id;
         let mut row = self
-            .editable(
-                request.definition_id,
-                &request.expected_updated_at,
-                request.expected_orphaned,
-                &request.expected_source_path,
-            )
+            .selected(AgentDefinitionSelection {
+                definition_id,
+                expected_updated_at: request.expected_updated_at,
+                expected_orphaned: request.expected_orphaned,
+                expected_source_path: request.expected_source_path,
+            })
             .await?;
+        require_editable(&row)?;
         let blocked = self.settle(&row.place).await?;
         let picked = request
             .reattach_file_path
@@ -534,19 +548,13 @@ impl DefinitionRegistry {
     /// Removes the file and record by id, or only the orphaned record. Memory stays in place.
     pub async fn delete(
         &self,
-        request: AgentDefinitionDeleteRequest,
+        request: AgentDefinitionSelection,
         stop: &CancellationToken,
     ) -> Result<AgentDefinitionDeleteResponse, HandlerError> {
         let _guard = self.writes.lock().await;
         check(stop)?;
-        let row = self
-            .editable(
-                request.definition_id,
-                &request.expected_updated_at,
-                request.expected_orphaned,
-                &request.expected_source_path,
-            )
-            .await?;
+        let row = self.selected(request).await?;
+        require_editable(&row)?;
         self.settle(&row.place).await?;
         let root = self
             .current_root(

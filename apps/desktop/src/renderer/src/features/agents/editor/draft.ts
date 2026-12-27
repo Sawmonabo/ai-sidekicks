@@ -125,6 +125,7 @@ export function definitionWrite(
   base: DefinitionDraft,
   draft: DefinitionDraft,
   saved: AgentDefinitionListEntry | undefined,
+  source: AgentDefinitionListEntry | undefined,
 ):
   | { readonly error: string }
   | { readonly create: AgentDefinitionCreateRequest }
@@ -161,6 +162,9 @@ export function definitionWrite(
     return {
       create: {
         ...configuration,
+        ...(source?.nativeToolProvider === undefined
+          ? {}
+          : { copyNativeFrom: definitionSelection(source) }),
         ...(projectId === undefined ? { scope: "global" } : { scope: "project", projectId }),
       },
     };

@@ -17,7 +17,6 @@ import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
 import { folderPathInput } from "#renderer/services/daemon/folder.js";
 import { importDefinitions } from "#renderer/services/daemon/definitions.js";
-import { toolLabels } from "#renderer/lib/tool-labels.js";
 import { useCallbackTools } from "#renderer/services/daemon/hooks/useCallbackTools.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -27,7 +26,7 @@ import { useProviderSections } from "#renderer/store/providers/hooks/useProvider
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { AgentCard } from "./components/AgentCard.js";
 import { definitionChanged } from "../definitions/selection.js";
-import { matchesDefinition, toggleSelection } from "./view.js";
+import { callbackSearchLabels, matchesDefinition, toggleSelection } from "./view.js";
 import "./AgentLibrary.css";
 
 /** Live definitions stay in their chosen order. Only export makes selection available. */
@@ -65,7 +64,7 @@ export function AgentLibrary(props: {
     list?.definitions.some((entry) => !!entry.toolAllowlist?.length) === true,
   );
   const labels = useMemo(
-    () => toolLabels(callbacks.kind === "loaded" ? callbacks.value : []),
+    () => callbackSearchLabels(callbacks.kind === "loaded" ? callbacks.value : []),
     [callbacks],
   );
   const filtered = useMemo(() => {

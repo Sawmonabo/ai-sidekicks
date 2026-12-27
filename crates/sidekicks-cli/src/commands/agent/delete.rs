@@ -3,7 +3,7 @@
 
 use std::io::Write;
 
-use sidekicks_contracts::agent::definition::requests::AgentDefinitionDeleteRequest;
+use sidekicks_contracts::agent::definition::requests::AgentDefinitionSelection;
 use sidekicks_contracts::agent::definition::{
     AgentDefinitionId, AgentDefinitionListEntry, AgentDefinitionOrigin, AgentDefinitionScope,
 };
@@ -43,7 +43,7 @@ pub(super) async fn delete(
     {
         return Ok(None);
     }
-    let request = AgentDefinitionDeleteRequest {
+    let request = AgentDefinitionSelection {
         definition_id,
         expected_updated_at: agent.updated_at,
         expected_orphaned: agent.orphaned,

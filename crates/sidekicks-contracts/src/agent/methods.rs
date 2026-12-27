@@ -13,8 +13,8 @@ use crate::agent::definition::pages::{
     AgentDefinitionSubscribeRequest, AgentDefinitionUpdateCall,
 };
 use crate::agent::definition::requests::{
-    AgentDefinitionDeleteRequest, AgentDefinitionDeleteResponse, AgentDefinitionExportRequest,
-    AgentDefinitionExportResponse,
+    AgentDefinitionDeleteResponse, AgentDefinitionExportRequest, AgentDefinitionExportResponse,
+    AgentDefinitionSelection,
 };
 use crate::agent::definition::{AgentId, AgentResolvedConfiguration};
 use crate::agent::provider_binding::{
@@ -310,7 +310,13 @@ methods! {
             mutating: true,
             params: AgentDefinitionCreateCall,
             result: AgentDefinitionReceipt,
-            refusals: [AgentDefinitionNameConflict, AgentDefinitionUnreadable, ProjectNotFound],
+            refusals: [
+                AgentDefinitionNotFound,
+                AgentDefinitionNameConflict,
+                AgentDefinitionUnreadable,
+                AgentDefinitionUpdateRefused,
+                ProjectNotFound,
+            ],
         },
         /// Patches a definition.
         AgentDefinitionUpdate = mutation "agent.definition.update" {
@@ -327,7 +333,7 @@ methods! {
         /// Deletes a definition.
         AgentDefinitionDelete = mutation "agent.definition.delete" {
             mutating: true,
-            params: AgentDefinitionDeleteRequest,
+            params: AgentDefinitionSelection,
             result: AgentDefinitionDeleteResponse,
             refusals: [
                 AgentDefinitionNotFound,

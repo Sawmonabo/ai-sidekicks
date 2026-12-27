@@ -49,7 +49,7 @@ pub struct AgentDefinitionListResponse {
 }
 
 /// Create and update share the optional writable fields. An update also requires
-/// the entire selection used for deletion, with the same flat wire shape.
+/// the entire selection used for duplication and deletion, with the same flat wire shape.
 macro_rules! definition_write {
     (
         $(#[$meta:meta])*
@@ -152,9 +152,8 @@ macro_rules! definition_write {
 }
 
 definition_write! {
-    /// A new definition. An omitted member is stored as its null state, so a definition never
-    /// silently pins today's default; `scope` defaults to `global`, and a project scope names its
-    /// project.
+    /// A new definition. An omitted setting keeps its null state unless copied from a native
+    /// definition. The scope defaults to global and a project scope names its project.
     #[garde(custom(|request: &Self, (): &()| {
         project_matches_scope(request.scope, request.project_id.as_ref())
     }))]
@@ -162,6 +161,16 @@ definition_write! {
     pub struct AgentDefinitionCreateRequest {
         /// The name.
         pub name: ToolName,
+        /// Copy provider-specific options from this revision, retaining its selector grammar
+        /// and exclusions. Omitting the tool list also keeps that revision's selectors.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "AgentDefinitionSelection")]
+        #[garde(dive)]
+        pub copy_native_from: Option<AgentDefinitionSelection>,
         /// The bindings.
         #[garde(dive)]
         pub bindings: AgentDefinitionBindingsDraft,
@@ -228,8 +237,8 @@ definition_write! {
         pub reattach_file_path: Option<FilesystemPath>,
     }
     using
-    /// Delete the selected definition without cascading.
-    pub struct AgentDefinitionDeleteRequest {
+    /// The exact definition revision selected for a copy, edit or deletion.
+    pub struct AgentDefinitionSelection {
         /// The definition.
         pub definition_id: AgentDefinitionId,
         /// The update time on the selected row.

@@ -685,7 +685,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<requests::AgentDefinitionCreateResponse>(),
         Definition::read::<requests::AgentDefinitionUpdateRequest>(),
         Definition::read::<requests::AgentDefinitionUpdateResponse>(),
-        Definition::read::<requests::AgentDefinitionDeleteRequest>(),
+        Definition::read::<requests::AgentDefinitionSelection>(),
         Definition::read::<requests::AgentDefinitionDeleteResponse>(),
         Definition::read::<requests::AgentDefinitionExportRequest>(),
         Definition::read::<requests::AgentDefinitionExportResponse>(),

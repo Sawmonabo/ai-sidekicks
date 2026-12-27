@@ -538,20 +538,18 @@ pub(crate) fn bind_claude_callback_tools(
         CallbackToolSpawnRequest {
             session_id: legs.session_id,
             provider: DESCRIPTOR.provider_id(),
-            requested_tools: requested_tools.unwrap_or_default(),
+            requested_tools: requested_tools.clone().unwrap_or_default(),
             provider_registration_unavailable: (!registry.is_in_process_route_registered)
                 .then(|| CLAUDE_IN_PROCESS_ROUTE_UNAVAILABLE_DETAIL.to_owned()),
         },
     );
-    let offered_tools = match callback_tools.admission() {
-        CallbackToolAdmission::Admitted { tools } if !tools.is_empty() => Some(tools.clone()),
-        CallbackToolAdmission::Admitted { .. } | CallbackToolAdmission::Withheld { .. } => None,
-    };
+    let admitted = matches!(
+        callback_tools.admission(),
+        CallbackToolAdmission::Admitted { tools } if !tools.is_empty()
+    );
     let legs = ClaudeSpawnBoundLegs {
-        on_callback_tool_call: offered_tools
-            .is_some()
-            .then(|| Arc::clone(callback_tools.dispatcher())),
-        callback_tools: offered_tools,
+        on_callback_tool_call: admitted.then(|| Arc::clone(callback_tools.dispatcher())),
+        callback_tools: requested_tools,
         ..legs
     };
     (legs, callback_tools)

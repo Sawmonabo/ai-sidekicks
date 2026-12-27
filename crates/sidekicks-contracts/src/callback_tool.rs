@@ -14,6 +14,7 @@ use crate::provider::driver::length_limits::{
 use crate::provider::id::ProviderId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire;
+use crate::wire::record::Record;
 use crate::wire::text::{BoundedText, FreeFormText};
 
 /// Invokes a page tool named in the request.
@@ -23,10 +24,18 @@ pub const BROWSER_CALL_PAGE_TOOL: &str = "browser_call_page_tool";
 /// one label the picker and the transcript both draw, and a tool without one is drawn as its name
 /// in `PascalCase`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CallbackToolEntry {
     /// The name a provider sees.
     pub name: FreeFormText<PROVIDER_TOOL_NAME_MAX_LEN>,
+    /// Exact spellings by native provider for searching saved definitions in the library.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "wire::present"
+    )]
+    #[schemars(with = "Record<ProviderId, ToolName>")]
+    pub native_selectors: Option<Record<ProviderId, ToolName>>,
     /// The words a person reads.
     #[serde(
         default,

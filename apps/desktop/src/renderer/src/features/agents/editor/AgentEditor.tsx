@@ -153,7 +153,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   }
   async function save(): Promise<void> {
     if (!canSave) return;
-    const request = definitionWrite(base, draft, saved);
+    const request = definitionWrite(base, draft, saved, source);
     if ("error" in request) {
       answer(false);
       setFailure(request.error);
@@ -318,7 +318,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
                 draft={draft}
                 frameStore={frameStore}
                 isNew={definitionId === undefined}
-                saved={saved}
+                source={saved ?? source}
                 change={readOnly ? undefined : change}
               />
               <ProviderBindings

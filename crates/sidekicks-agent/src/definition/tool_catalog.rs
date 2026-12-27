@@ -13,10 +13,13 @@ use sidekicks_contracts::callback_tool::{
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::wire::list::BoundedVec;
+use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::ProviderDescriptor;
-use sidekicks_provider::driver::native_helpers::{NativeServerSelector, PortableTool};
+use sidekicks_provider::driver::native_helpers::{
+    NativeCallbackSelector, NativeServerSelector, PortableTool,
+};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::tool_call_action::tool_word;
 
@@ -80,6 +83,32 @@ pub fn find_unlisted_tools(
     })
 }
 
+fn qualified_callback(
+    selector: NativeCallbackSelector,
+    name: &str,
+) -> Result<ToolName, HandlerError> {
+    ToolName::new((selector.qualify)(name)).map_err(|error| HandlerError::Internal(error.into()))
+}
+
+/// Make the same native spellings searchable without offering them as separate workflow tools.
+pub fn index_callback_selectors(
+    tools: &mut [CallbackToolEntry],
+    providers: &ProviderRegistry,
+) -> Result<(), HandlerError> {
+    for tool in tools {
+        let mut selectors = BTreeMap::new();
+        for (id, driver) in providers.drivers() {
+            if let Some(native) = driver.native_callback_selector() {
+                selectors.insert(id.clone(), qualified_callback(native, tool.name.as_str())?);
+            }
+        }
+        if !selectors.is_empty() {
+            tool.native_selectors = Record::new(selectors);
+        }
+    }
+    Ok(())
+}
+
 /// Project a single checkbox per stored spelling, using only the current bindings' catalogs.
 /// The editor supplies server identities for display. A run still checks its own registrations.
 pub fn definition_tool_choices(
@@ -127,8 +156,7 @@ pub fn definition_tool_choices(
         for tool in &registered {
             let name = tool.name.as_str();
             let selector = if let Some(native) = native {
-                ToolName::new((native.qualify)(name))
-                    .map_err(|error| HandlerError::Internal(error.into()))?
+                qualified_callback(native, name)?
             } else if kind(name) == PortableTool::Callback {
                 tool.name.clone()
             } else {

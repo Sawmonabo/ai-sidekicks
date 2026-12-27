@@ -238,6 +238,7 @@ type AgentResolvedConfiguration = {
 // own field and neither excluding another.
 type AgentDefinitionListEntry = Omit<AgentDefinition, "bindings"> & {
   copyName?: string; // suggested editable name for a live row in a list or watch, absent on mutation receipts
+  nativeToolProvider?: ProviderId; // interprets native rules, including on imported and duplicated files
   bindings: {
     default: AgentListedProviderBinding;
     overrides: AgentListedProviderBinding[];
@@ -293,6 +294,10 @@ interface AgentDefinitionListResponse {
 // The daemon saves the file under the scope's `.ai-sidekicks/agents/` and the row in one operation.
 interface AgentDefinitionCreateRequest {
   name: string;
+  // Duplicate retains this revision's native options, exclusions and named server references.
+  // Inline server configurations stay in the original file. An omitted toolAllowlist keeps
+  // the selected revision's exact rules. An explicit list or null applies the editor's change.
+  copyNativeFrom?: AgentDefinitionSelection;
   description?: string;
   icon?: string | null;
   accentHue?: AgentAccentHue | null;
@@ -316,9 +321,11 @@ interface AgentDefinitionCreateResponse {
   definition: AgentDefinitionListEntry;
 }
 
-// Every edit, reattachment and deletion uses the row originally selected from the list.
+// Every native copy, edit, reattachment and deletion uses the row originally selected from the list.
 // Copy sourcePath exactly, including in WSL. It is a comparison value only.
-// A changed selection is refused with agent.definition.updateRefused (sourceChanged).
+// A changed selection is refused with agent.definition.updateRefused (sourceChanged),
+// a missing definition with agent.definition.notFound. Only live rows with native options
+// can supply copyNativeFrom. A plugin row can supply a copy while remaining read-only.
 interface AgentDefinitionSelection {
   definitionId: AgentDefinitionId;
   expectedUpdatedAt: string; // updatedAt as listed
@@ -365,7 +372,7 @@ interface AgentDefinitionUpdateResponse {
 // orphaned record it discards the record. A changed selection is refused with
 // agent.definition.updateRefused (sourceChanged), a plugin with pluginReadOnly.
 // The path is a comparison against the registry, never permission to delete a file.
-type AgentDefinitionDeleteRequest = AgentDefinitionSelection;
+// agent.definition.delete takes AgentDefinitionSelection directly.
 interface AgentDefinitionDeleteResponse {
   deleted: true;
 }
@@ -410,13 +417,33 @@ type AgentDefinitionSubscribeStream = AsyncIterable<AgentDefinitionReceipt>;
 // provider's own built-in tools (the `builtInTools` list each driver's descriptor carries on
 // `provider.list`, settings-payloads.md). Machine-wide, because the editor has no session: a static
 // catalog of the registrations in code — the bridge's verbs, the session tools and the workflow
-// tools — whose names the daemon curates and never takes from provider output. The request is
-// `EmptyPayload`.
+// tools — whose names the daemon curates and never takes from provider output.
+interface AgentCallbackToolListRequest {
+  // Omitted for the library and workflows. The editor requests the choices for its draft.
+  // Inventory identities affect presentation only. A run checks its actual registrations.
+  definition?: {
+    providers: ProviderId[];
+    nativeProvider?: ProviderId;
+    saved: string[];
+    serversComplete: boolean;
+    servers: McpServerBindingRef[];
+  };
+}
 interface AgentCallbackToolListResponse {
   tools: Array<{
     name: string; // the wire name a provider sees
+    nativeSelectors?: Record<ProviderId, string>; // search aliases in the library
     label?: string; // the words a person reads, the one label the picker and the transcript both draw; absent = the name in sentence case
     description: string;
+  }>;
+  // One choice per selectable grant, grouped by exact spelling across the current bindings.
+  choices?: Array<{
+    standing: "available" | "incomplete" | "saved";
+    selector: string;
+    alternate?: string; // equivalent native spelling retained on existing files
+    label: string;
+    provider?: ProviderId;
+    callback?: string;
   }>;
 }
 

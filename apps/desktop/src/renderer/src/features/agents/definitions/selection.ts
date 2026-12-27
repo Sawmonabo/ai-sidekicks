@@ -1,10 +1,10 @@
 import type {
-  AgentDefinitionDeleteRequest,
+  AgentDefinitionSelection,
   AgentDefinitionListEntry,
 } from "@ai-sidekicks/contracts/agent/definition";
 
-/** Updates and deletions compare the original row. Keep the service's exact path, even in WSL. */
-export function definitionSelection(entry: AgentDefinitionListEntry): AgentDefinitionDeleteRequest {
+/** Copies, updates and deletions compare the original row. Keep the exact path, even in WSL. */
+export function definitionSelection(entry: AgentDefinitionListEntry): AgentDefinitionSelection {
   return {
     definitionId: entry.definitionId,
     expectedUpdatedAt: entry.updatedAt,

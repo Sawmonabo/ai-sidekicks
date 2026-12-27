@@ -6,8 +6,6 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{AGENT_RUN, BridgeListing, PackAgent};
 use sidekicks_provider::driver::session_control::SubagentPolicy;
 use sidekicks_provider::driver::session_pack::NativeAgentRead;
-use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
-use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
@@ -20,15 +18,12 @@ pub(crate) fn bridge_listing(
 ) -> BridgeListing {
     let scope = crate::tools::ClaudeAgentTools::of(legs);
     BridgeListing::for_spawn(
-        legs.callback_tools.as_deref().unwrap_or_default(),
+        legs.admitted_callbacks(),
         |name| {
             SubagentPolicy::allows_callback(legs.subagent_policy.as_ref(), name)
-                && scope.as_ref().is_none_or(|tools| {
-                    tools.allows(&compose_tool_server_tool_name(
-                        DAEMON_TOOL_SERVER_NAME,
-                        name,
-                    ))
-                })
+                && scope
+                    .as_ref()
+                    .is_none_or(|tools| tools.allows(&crate::tools::callback_name(name)))
         },
         legs.agent_settings
             .as_ref()

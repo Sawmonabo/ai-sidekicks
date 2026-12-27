@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use sidekicks_agent::definition::tool_catalog::definition_tool_choices;
+use sidekicks_agent::definition::tool_catalog::{
+    definition_tool_choices, index_callback_selectors,
+};
 use sidekicks_agent::tools::group::AgentTool;
 use sidekicks_contracts::callback_tool::{
     AgentCallbackToolList, AgentCallbackToolListRequest, AgentCallbackToolListResponse,
@@ -43,10 +45,12 @@ pub(crate) fn register_callback_tool_list(
                         .collect()
                     });
                 }
+                let mut tools = callback_tools(offered)
+                    .map(|(name, summary)| callback_entry(name, summary))
+                    .collect::<Result<Vec<_>, _>>()?;
+                index_callback_selectors(&mut tools, &providers)?;
                 Ok(AgentCallbackToolListResponse {
-                    tools: callback_tools(offered)
-                        .map(|(name, summary)| callback_entry(name, summary))
-                        .collect::<Result<_, _>>()?,
+                    tools,
                     choices: None,
                 })
             }
@@ -57,6 +61,7 @@ pub(crate) fn register_callback_tool_list(
 
 fn callback_entry(name: &str, description: &str) -> Result<CallbackToolEntry, HandlerError> {
     Ok(CallbackToolEntry {
+        native_selectors: None,
         name: FreeFormText::new(name.to_owned())
             .map_err(|error| HandlerError::Internal(error.into()))?,
         label: tool_word(name).and_then(|word| bound_provider_words(word.as_str())),

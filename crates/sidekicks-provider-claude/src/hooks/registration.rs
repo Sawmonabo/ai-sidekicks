@@ -264,12 +264,7 @@ pub(crate) fn compose_claude_initialize_request(
             } else {
                 Vec::new()
             };
-            compose_claude_agents(
-                definitions,
-                servers.as_ref(),
-                ClaudeAgentTools::of(legs),
-                &callbacks,
-            )
+            compose_claude_agents(definitions, servers.as_ref(), legs, &callbacks)
         }
         _ => BTreeMap::new(),
     };
@@ -411,9 +406,10 @@ impl ClaudeDialogKind {
 fn compose_claude_agents(
     definitions: &[SubagentDefinition],
     servers: Option<&HelperServers<'_>>,
-    tools: Option<ClaudeAgentTools<'_>>,
-    callbacks: &[String],
+    legs: &ClaudeSpawnBoundLegs,
+    admitted_callbacks: &[String],
 ) -> BTreeMap<String, ClaudeAgentDefinition> {
+    let tools = ClaudeAgentTools::of(legs);
     definitions
         .iter()
         .map(|definition| {
@@ -448,17 +444,13 @@ fn compose_claude_agents(
                         }
                         names
                             .iter()
-                            .filter_map(|name| {
-                                match crate::DESCRIPTOR
-                                    .portable_tool(name, callbacks.contains(name))
-                                {
-                                    PortableTool::Builtin => Some(name.clone()),
-                                    PortableTool::Callback => {
-                                        Some(crate::tools::callback_name(name))
-                                    }
-                                    PortableTool::Server => {
-                                        servers?.selected_rule(name, tools.as_ref())
-                                    }
+                            .filter_map(|name| match legs.portable_tool(name) {
+                                PortableTool::Builtin => Some(name.clone()),
+                                PortableTool::Callback => admitted_callbacks
+                                    .contains(name)
+                                    .then(|| crate::tools::callback_name(name)),
+                                PortableTool::Server => {
+                                    servers?.selected_rule(name, tools.as_ref())
                                 }
                             })
                             .collect()
