@@ -74,8 +74,6 @@ impl WorkflowRuntime {
             WorkflowMethodSources {
                 tools: self.tools(providers),
                 appender: Arc::clone(&session.appender),
-                engine: Arc::clone(&self.engine),
-                triggers: self.triggers.clone(),
                 pool: Arc::clone(&self.pool),
                 creation: Arc::clone(&workspace.creation),
                 queue: Arc::clone(&session.queue),

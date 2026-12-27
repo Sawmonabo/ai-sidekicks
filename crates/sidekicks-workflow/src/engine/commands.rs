@@ -1,4 +1,4 @@
-//! Starts from the socket. A command holds its key through the receipt lookup, the run's
+//! Starts from the socket and agent tools. A command holds its key through the receipt, the run's
 //! transaction and delivery to the tick, even when the connection closes during the transaction.
 
 use std::error::Error;
@@ -42,12 +42,15 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::events::session::appender::SessionEventEmitError;
+use tokio::sync::mpsc;
 
+use super::WorkflowEngine;
+use super::controls::WorkflowRunControlError;
 use super::start::{
-    WorkflowRunRetry, WorkflowRunStart, WorkflowRunStartError, WorkflowStartArrival,
-    WorkflowStartOutcome,
+    StartedRun, WorkflowRunRetry, WorkflowRunStart, WorkflowRunStartError, WorkflowRunStarter,
+    WorkflowStartArrival, WorkflowStartOutcome,
 };
-use super::{WorkflowEngine, submit};
+use super::tick::turns::EngineTickInput;
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
 
 const ROUTE_SQL: &str = "SELECT definition.id, definition.name,
@@ -94,6 +97,12 @@ pub trait SessionForWorkflow: Send + Sync {
     ) -> BoxFuture<'_, Result<WorkflowSession<'_>, HandlerError>>;
 }
 
+/// Holds one place on the tick while the caller completes authorization and starts the run.
+pub(crate) struct StartPermit<'a> {
+    starter: &'a WorkflowRunStarter,
+    pub(super) slot: mpsc::Permit<'a, EngineTickInput>,
+}
+
 struct RunCommands {
     engine: Arc<WorkflowEngine>,
     sessions: Arc<dyn SessionForWorkflow>,
@@ -120,6 +129,19 @@ pub(crate) struct RunReceipt {
 }
 
 impl WorkflowEngine {
+    /// Reserves a place before the run's write. Fails when the engine has closed.
+    pub(crate) async fn reserve(&self) -> Result<StartPermit<'_>, HandlerError> {
+        let slot = self
+            .inbox
+            .reserve()
+            .await
+            .map_err(|_closed| WorkflowRunControlError::EngineGone)?;
+        Ok(StartPermit {
+            starter: &self.starter,
+            slot,
+        })
+    }
+
     /// Registers the scheduler switch and keyed starts. A start outside chat gets the
     /// workflow's own session. Fails when a method is already registered.
     pub fn register_starts(
@@ -141,8 +163,7 @@ impl WorkflowEngine {
             |request| (&request.client_idempotency_key, None),
             |commands, request, device, receipt| async move {
                 let (start, session) = commands.route(request, device, receipt, false).await?;
-                let permit = commands.engine.reserve().await?;
-                submit(permit, commands.engine.starter.start(start, session).await?)
+                commands.engine.reserve().await?.start(start, session).await
             },
         )?;
         commands.register::<WorkflowNodeExecute, _>(
@@ -163,8 +184,7 @@ impl WorkflowEngine {
             |commands, request, device_id, receipt| async move {
                 let permit = commands.engine.reserve().await?;
                 let source_run_id = request.workflow_run_id;
-                let run = commands
-                    .engine
+                let run = permit
                     .starter
                     .retry(WorkflowRunRetry {
                         receipt: Some(receipt),
@@ -173,7 +193,7 @@ impl WorkflowEngine {
                         started_by: WorkflowStartedBy::User { device_id },
                     })
                     .await?;
-                let response = submit(permit, WorkflowStartOutcome::Started(run))?;
+                let response = run.dispatch(permit.slot);
                 Ok(retry_response(response.workflow_run_id, source_run_id))
             },
         )?;
@@ -187,8 +207,7 @@ impl WorkflowEngine {
             },
             |commands, request, device_id, receipt| async move {
                 let permit = commands.engine.reserve().await?;
-                let run = commands
-                    .engine
+                let run = permit
                     .starter
                     .rerun(
                         request.workflow_run_id,
@@ -196,9 +215,63 @@ impl WorkflowEngine {
                         receipt,
                     )
                     .await?;
-                submit(permit, run)
+                permit.submit(run)
             },
         )
+    }
+}
+
+impl StartPermit<'_> {
+    /// Writes a whole run and submits it, or returns its start refusal.
+    pub(crate) async fn start(
+        self,
+        start: WorkflowRunStart,
+        session: Option<WorkflowSession<'_>>,
+    ) -> Result<WorkflowRunStartResponse, HandlerError> {
+        let outcome = self.starter.start(start, session).await?;
+        self.submit(outcome)
+    }
+
+    /// Executes the starter's node plan or returns the same refusal as a whole run.
+    pub(crate) async fn execute(
+        self,
+        start: WorkflowRunStart,
+        node: WorkflowNodeRun,
+        session: Option<WorkflowSession<'_>>,
+    ) -> Result<WorkflowNodeExecuteResponse, HandlerError> {
+        let started = self.starter.start_node_run(start, node, session).await?;
+        let run = self.submit(started.outcome)?;
+        Ok(node_response(
+            run.workflow_run_id,
+            started.executed_node_ids,
+            started.reused_node_ids,
+        ))
+    }
+
+    fn submit(
+        self,
+        outcome: WorkflowStartOutcome,
+    ) -> Result<WorkflowRunStartResponse, HandlerError> {
+        match outcome {
+            WorkflowStartOutcome::Started(run) => Ok(run.dispatch(self.slot)),
+            WorkflowStartOutcome::HeldOnChain { chain_root_run_id } => Err(DomainError::new(
+                format!("The chain starting at {chain_root_run_id} needs approval to keep going."),
+                RefusalCode::WorkflowRunStartDenied,
+            )
+            .into()),
+        }
+    }
+}
+
+impl StartedRun {
+    /// Hands a committed run to the tick without an intervening cancellation point.
+    pub(super) fn dispatch(
+        self,
+        permit: mpsc::Permit<'_, EngineTickInput>,
+    ) -> WorkflowRunStartResponse {
+        let response = start_response(self.scope.run_id, self.scope.session_id);
+        permit.send(EngineTickInput::Started(self));
+        response
     }
 }
 
@@ -302,18 +375,11 @@ impl RunCommands {
             node_id: request.node_id,
             scope: request.scope,
         };
-        let permit = self.engine.reserve().await?;
-        let started = self
-            .engine
-            .starter
-            .start_node_run(start, node_run, session)
-            .await?;
-        let run = submit(permit, started.outcome)?;
-        Ok(WorkflowNodeExecuteResponse {
-            workflow_run_id: run.workflow_run_id,
-            executed_node_ids: started.executed_node_ids,
-            reused_node_ids: started.reused_node_ids,
-        })
+        self.engine
+            .reserve()
+            .await?
+            .execute(start, node_run, session)
+            .await
     }
 
     async fn route(
@@ -509,22 +575,18 @@ impl RunReceipt {
         session_id: SessionId,
     ) -> WriteStatement {
         let response = if let Some((executed_node_ids, reused_node_ids)) = self.node_plan {
-            serde_json::to_string(&WorkflowNodeExecuteResponse {
+            serde_json::to_string(&node_response(
                 workflow_run_id,
                 executed_node_ids,
                 reused_node_ids,
-            })
+            ))
         } else if self.retry {
             serde_json::to_string(&retry_response(
                 workflow_run_id,
                 self.source.expect("a retry names its source"),
             ))
         } else {
-            serde_json::to_string(&WorkflowRunStartResponse {
-                workflow_run_id,
-                session_id,
-                status: WorkflowRunStartStatus::New,
-            })
+            serde_json::to_string(&start_response(workflow_run_id, session_id))
         }
         .expect("the run's answer holds only ids and its status");
         let source = self.source.map(|id| id.text());
@@ -550,6 +612,29 @@ impl RunReceipt {
             ]),
             expected_row_count: Some(1),
         }
+    }
+}
+
+fn start_response(
+    workflow_run_id: WorkflowRunId,
+    session_id: SessionId,
+) -> WorkflowRunStartResponse {
+    WorkflowRunStartResponse {
+        workflow_run_id,
+        session_id,
+        status: WorkflowRunStartStatus::New,
+    }
+}
+
+fn node_response(
+    workflow_run_id: WorkflowRunId,
+    executed_node_ids: Vec<WorkflowNodeId>,
+    reused_node_ids: Vec<WorkflowNodeId>,
+) -> WorkflowNodeExecuteResponse {
+    WorkflowNodeExecuteResponse {
+        workflow_run_id,
+        executed_node_ids,
+        reused_node_ids,
     }
 }
 

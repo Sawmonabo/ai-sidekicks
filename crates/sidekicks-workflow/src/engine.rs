@@ -32,15 +32,12 @@ pub mod waits;
 use std::sync::Arc;
 
 use crate::runs::gate_resolution::{ApprovalCardAnswer, WorkflowGateAnswer};
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::kind::WorkflowKindListResponse;
 use sidekicks_contracts::workflow::run::control::{
     WorkflowRunCancelRequest, WorkflowRunCancelResponse, WorkflowRunResumeRequest,
-    WorkflowRunResumeResponse, WorkflowRunResumeStatus, WorkflowRunStartResponse,
-    WorkflowRunStartStatus,
+    WorkflowRunResumeResponse, WorkflowRunResumeStatus,
 };
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::authorizer::Authorizer;
 use sidekicks_std::scheduler::Scheduler;
@@ -67,7 +64,6 @@ use self::ports::{
 use self::start::reload::RunReloader;
 use self::start::{
     WORKFLOW_RUN_START_STATEMENT_CAPACITY, WorkflowRunStarter, WorkflowRunStarterDependencies,
-    WorkflowStartOutcome,
 };
 use self::tick::dispatch::StepDispatch;
 use self::tick::turns::{
@@ -148,8 +144,7 @@ pub struct WorkflowEngine {
     file_writes: files::WorkflowFileWrites,
     /// The one store for tool and socket edits.
     pub(crate) definitions: Arc<crate::definitions::store::WorkflowDefinitionStore>,
-    /// Shared admission for all run origins.
-    pub(crate) starter: Arc<WorkflowRunStarter>,
+    starter: Arc<WorkflowRunStarter>,
     /// Posts the result of an explicitly selected run.
     pub(crate) poster: results::WorkflowResultsPoster,
     controls: WorkflowRunControls,
@@ -360,15 +355,6 @@ impl WorkflowEngine {
             .map_err(|_closed| WorkflowRunControlError::EngineGone.into())
     }
 
-    /// Reserves a place on the tick before the write, failing if the engine has closed.
-    pub(crate) async fn reserve(&self) -> Result<mpsc::Permit<'_, EngineTickInput>, HandlerError> {
-        Ok(self
-            .inbox
-            .reserve()
-            .await
-            .map_err(|_closed| WorkflowRunControlError::EngineGone)?)
-    }
-
     /// Stops the run and its children and answers once their cancellations commit.
     pub async fn cancel(
         &self,
@@ -408,28 +394,5 @@ impl WorkflowEngine {
             repinned_from_workflow_version_id: previous,
             repinned_to_workflow_version_id: previous.and(target),
         })
-    }
-}
-
-/// Submits a started run to the tick or refuses a start held on its chain.
-pub(crate) fn submit(
-    permit: mpsc::Permit<'_, EngineTickInput>,
-    outcome: WorkflowStartOutcome,
-) -> Result<WorkflowRunStartResponse, HandlerError> {
-    match outcome {
-        WorkflowStartOutcome::Started(run) => {
-            let response = WorkflowRunStartResponse {
-                workflow_run_id: run.scope.run_id,
-                session_id: run.scope.session_id,
-                status: WorkflowRunStartStatus::New,
-            };
-            permit.send(EngineTickInput::Started(run));
-            Ok(response)
-        }
-        WorkflowStartOutcome::HeldOnChain { chain_root_run_id } => Err(DomainError::new(
-            format!("The chain starting at {chain_root_run_id} needs approval to keep going."),
-            RefusalCode::WorkflowRunStartDenied,
-        )
-        .into()),
     }
 }

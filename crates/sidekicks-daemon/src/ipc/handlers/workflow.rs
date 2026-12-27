@@ -1,5 +1,6 @@
 //! The workflow methods served through the daemon's engine, sessions and stored run records.
 
+use std::error::Error;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -32,11 +33,10 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
 use sidekicks_workflow::agent_tools::callback::{WorkflowToolError, WorkflowTools};
-use sidekicks_workflow::engine::{SessionForWorkflow, WorkflowEngine};
+use sidekicks_workflow::engine::SessionForWorkflow;
 use sidekicks_workflow::runs::deletion::WorkflowRunDeletion;
 use sidekicks_workflow::runs::store::WorkflowFixSession;
 use sidekicks_workflow::runs::store::register_run_reads;
-use sidekicks_workflow::triggers::WorkflowTriggers;
 
 /// Shared services the workflow methods use on this daemon.
 pub(crate) struct WorkflowMethodSources {
@@ -44,10 +44,6 @@ pub(crate) struct WorkflowMethodSources {
     pub(crate) tools: WorkflowTools,
     /// Records the result in the invoking session.
     pub(crate) appender: Arc<SessionEventAppender>,
-    /// The running engine.
-    pub(crate) engine: Arc<WorkflowEngine>,
-    /// The daemon's enabled triggers.
-    pub(crate) triggers: WorkflowTriggers,
     /// Readers for run history and waits.
     pub(crate) pool: Arc<DatabaseReadPool>,
     /// Reuses or creates the session of a workflow started outside a chat.
@@ -68,8 +64,6 @@ pub(crate) fn register_workflow_methods(
     let WorkflowMethodSources {
         tools,
         appender,
-        engine,
-        triggers,
         pool,
         creation,
         queue,
@@ -77,7 +71,8 @@ pub(crate) fn register_workflow_methods(
         find_descriptor,
     } = sources;
     let commands = Arc::new(tools);
-    let tabs = Arc::clone(&engine);
+    let engine = &commands.engine;
+    let tabs = Arc::clone(engine);
     builder.register::<WorkflowStepTabArtifactCreate, _>(move |request, _| {
         let engine = Arc::clone(&tabs);
         async move { engine.create_tab_artifact(request).await }.boxed()
@@ -103,7 +98,7 @@ pub(crate) fn register_workflow_methods(
                         move |answer| {
                             if let Err(error) = answer {
                                 tracing::error!(
-                                    %run, %error,
+                                    %run, error = error as &(dyn Error + 'static),
                                     "opening a fix session failed after its caller disconnected"
                                 );
                             }
@@ -116,9 +111,10 @@ pub(crate) fn register_workflow_methods(
         },
     )?;
     let reads = Arc::clone(&pool);
+    let chat = Arc::clone(&commands);
     builder.register::<WorkflowCommandExecute, _>(
         move |request: WorkflowCommandExecuteRequest, context: HandlerContext| {
-            let commands = Arc::clone(&commands);
+            let commands = Arc::clone(&chat);
             let appender = Arc::clone(&appender);
             let reads = Arc::clone(&reads);
             async move {
@@ -172,25 +168,26 @@ pub(crate) fn register_workflow_methods(
         Arc::new(move |provider| {
             find_descriptor(provider).map(|descriptor| (descriptor.name, descriptor.plan_words()))
         }),
-        &engine,
-        &triggers,
-        sidekicks_session::directory::lookups::session_exists,
+        engine,
+        &commands.triggers,
+        session_exists,
     )?;
     let sessions: Arc<dyn SessionForWorkflow> = creation;
-    triggers.register(builder, Arc::clone(&sessions))?;
+    commands.triggers.register(builder, Arc::clone(&sessions))?;
     engine.register_starts(builder, sessions)?;
-    let kinds = Arc::clone(&engine);
+    let kinds = Arc::clone(engine);
     builder.register::<WorkflowKindList, _>(move |_, _| {
         let response = kinds.kinds();
         async move { Ok(response) }.boxed()
     })?;
-    let cancel = Arc::clone(&engine);
+    let cancel = Arc::clone(engine);
     builder.register::<WorkflowRunCancel, _>(move |request, _| {
         let engine = Arc::clone(&cancel);
         async move { engine.cancel(request, None).await }.boxed()
     })?;
+    let resume = Arc::clone(engine);
     builder.register::<WorkflowRunResume, _>(move |request, _| {
-        let engine = Arc::clone(&engine);
+        let engine = Arc::clone(&resume);
         async move { engine.resume(request, None).await }.boxed()
     })
 }

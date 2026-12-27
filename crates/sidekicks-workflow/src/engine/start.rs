@@ -307,8 +307,8 @@ impl super::WorkflowEngine {
             .await?;
         match outcome {
             WorkflowStartOutcome::HeldOnChain { .. } => Ok(None),
-            started @ WorkflowStartOutcome::Started(_) => {
-                Ok(Some(super::submit(permit, started)?.workflow_run_id))
+            WorkflowStartOutcome::Started(run) => {
+                Ok(Some(run.dispatch(permit.slot).workflow_run_id))
             }
         }
     }

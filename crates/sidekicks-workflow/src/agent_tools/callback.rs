@@ -47,7 +47,7 @@ use crate::definitions::library::WorkflowLibrary;
 use crate::definitions::store::WorkflowSaveAuthor;
 use crate::engine::ports::PortError;
 use crate::engine::start::{WorkflowRunStart, WorkflowStartArrival};
-use crate::engine::{DefaultProvider, RunReceipt, WorkflowEngine, submit};
+use crate::engine::{DefaultProvider, RunReceipt, WorkflowEngine};
 use crate::triggers::WorkflowTriggers;
 
 /// The services shared by workflow tools for the life of the daemon.
@@ -395,26 +395,9 @@ impl WorkflowTools {
         };
         // After preparation begins, the starter must finish it or clean up.
         if let Some(node) = node {
-            let started = self
-                .engine
-                .starter
-                .start_node_run(start, node, None)
-                .await
-                .map_err(HandlerError::from)?;
-            let run = submit(permit, started.outcome)?;
-            Ok(node_answer(WorkflowNodeExecuteResponse {
-                workflow_run_id: run.workflow_run_id,
-                executed_node_ids: started.executed_node_ids,
-                reused_node_ids: started.reused_node_ids,
-            }))
+            Ok(node_answer(permit.execute(start, node, None).await?))
         } else {
-            let started = self
-                .engine
-                .starter
-                .start(start, None)
-                .await
-                .map_err(HandlerError::from)?;
-            let run = submit(permit, started)?;
+            let run = permit.start(start, None).await?;
             Ok(run_answer(name, run.workflow_run_id))
         }
     }

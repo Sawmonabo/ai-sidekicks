@@ -120,11 +120,7 @@ impl ChildWorkflows {
                 }
                 match starter.start(*start, None).await? {
                     WorkflowStartOutcome::HeldOnChain { .. } => return Ok(StepOutcome::ChainHeld),
-                    WorkflowStartOutcome::Started(run) => {
-                        let child = run.scope.run_id;
-                        permit.send(EngineTickInput::Started(run));
-                        child
-                    }
+                    WorkflowStartOutcome::Started(run) => run.dispatch(permit).workflow_run_id,
                 }
             }
         };
