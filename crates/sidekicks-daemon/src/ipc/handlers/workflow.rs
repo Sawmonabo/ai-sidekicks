@@ -177,10 +177,7 @@ pub(crate) fn register_workflow_methods(
         &triggers,
         sidekicks_session::directory::lookups::session_exists,
     )?;
-    let sessions: SessionForWorkflow = Arc::new(move |definition_id, name| {
-        let creation = Arc::clone(&creation);
-        async move { Ok(creation.for_workflow(definition_id, name).await?) }.boxed()
-    });
+    let sessions: Arc<dyn SessionForWorkflow> = creation;
     triggers.register(builder, Arc::clone(&sessions))?;
     engine.register_starts(builder, sessions)?;
     let kinds = Arc::clone(&engine);

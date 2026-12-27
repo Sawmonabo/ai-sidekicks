@@ -73,11 +73,14 @@ async fn a_project_sessions_start_binds_its_preparing_workspace() {
     let run = started(
         fixture
             .starter
-            .start(start(
-                WorkflowStartArrival::Person,
-                WorkflowRunChainPlace::Starts {},
-                Vec::new(),
-            ))
+            .start(
+                start(
+                    WorkflowStartArrival::Person,
+                    WorkflowRunChainPlace::Starts {},
+                    Vec::new(),
+                ),
+                None,
+            )
             .await,
     );
 

@@ -206,7 +206,7 @@ async fn a_refused_or_held_start_writes_nothing(#[case] case: NothingWritten) {
     let stored_runs = fixture.count("SELECT COUNT(*) FROM workflow_runs");
     let stored_events = fixture.count("SELECT COUNT(*) FROM session_events");
 
-    let outcome = fixture.starter.start(request).await;
+    let outcome = fixture.starter.start(request, None).await;
 
     match case {
         NothingWritten::HeldOnChain => {

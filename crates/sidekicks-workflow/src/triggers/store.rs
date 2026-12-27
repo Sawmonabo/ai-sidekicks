@@ -43,7 +43,7 @@ const DEFINITION_SQL: &str = "
 const ARM_SQL: &str = "INSERT INTO workflow_triggers
     (definition_id,node_id,kind,config_hash,next_fire_at,last_fire_at,enabled)
     SELECT @id,@node,@kind,@hash,@next,@last,1 FROM workflow_definitions
-    WHERE id=@id AND deleted_at IS NULL AND @version=(
+    WHERE id=@id AND deleted_at IS NULL AND provider IS @provider AND @version=(
         SELECT id FROM workflow_versions WHERE definition_id=@id
         ORDER BY version_number DESC LIMIT 1
     ) ON CONFLICT(definition_id,node_id) DO UPDATE SET
@@ -57,6 +57,8 @@ const ADVANCE_SQL: &str = "UPDATE workflow_triggers SET
     running_since=COALESCE(@running,running_since)
     WHERE definition_id=@id AND node_id=@node AND config_hash=@hash AND enabled=1
       AND next_fire_at IS @due AND last_fire_at IS @previous
+      AND EXISTS (SELECT 1 FROM workflow_definitions WHERE id=@id
+                  AND deleted_at IS NULL AND provider IS @provider)
       AND @version=(SELECT id FROM workflow_versions WHERE definition_id=@id
         ORDER BY version_number DESC LIMIT 1)";
 
@@ -141,6 +143,7 @@ impl Definition {
                 text_binding("@node", self.node.id.as_str()),
                 text_binding("@hash", &self.hash),
                 text_binding("@version", self.version.text().as_str()),
+                nullable_text_binding("@provider", self.provider.as_ref().map(ProviderId::as_str)),
                 nullable_text_binding("@next", next.map(WireInstant::as_str)),
                 nullable_text_binding("@due", self.next.as_ref().map(WireInstant::as_str)),
                 nullable_text_binding("@previous", self.last.as_ref().map(WireInstant::as_str)),
@@ -245,7 +248,7 @@ impl TriggerServices {
     pub(super) async fn save_arm(
         &self,
         definition: &Definition,
-        session_id: SessionId,
+        session_id: Option<SessionId>,
     ) -> Result<(), PortError> {
         let id = definition.id;
         let node = &definition.node;
@@ -275,6 +278,10 @@ impl TriggerServices {
                 text_binding("@kind", node.kind.0.as_str()),
                 text_binding("@hash", &definition.hash),
                 text_binding("@version", definition.version.text().as_str()),
+                nullable_text_binding(
+                    "@provider",
+                    definition.provider.as_ref().map(ProviderId::as_str),
+                ),
                 nullable_text_binding("@next", definition.next.as_ref().map(WireInstant::as_str)),
                 nullable_text_binding("@last", definition.last.as_ref().map(WireInstant::as_str)),
             ]),
@@ -286,25 +293,30 @@ impl TriggerServices {
         ) {
             statements.push(definition.state("event", &definition.cursor.to_string()));
         }
-        let payload = WorkflowTriggerArmedPayload {
-            session_id,
-            definition_id: id,
-            node_id: node.id.clone(),
-        };
-        let event = if definition.kind == WorkflowTriggerKind::Schedule {
-            SessionEvent::WorkflowScheduleArmed(payload)
+        if let Some(session_id) = session_id {
+            let payload = WorkflowTriggerArmedPayload {
+                session_id,
+                definition_id: id,
+                node_id: node.id.clone(),
+            };
+            let event = if definition.kind == WorkflowTriggerKind::Schedule {
+                SessionEvent::WorkflowScheduleArmed(payload)
+            } else {
+                SessionEvent::WorkflowTriggerArmed(payload)
+            };
+            self.appender
+                .append(
+                    SessionEventDraft::of_session(session_id, &event)?,
+                    SessionEventLinkage {
+                        transactional_prelude: statements,
+                        ..SessionEventLinkage::default()
+                    },
+                )
+                .await?;
         } else {
-            SessionEvent::WorkflowTriggerArmed(payload)
-        };
-        self.appender
-            .append(
-                SessionEventDraft::of_session(session_id, &event)?,
-                SessionEventLinkage {
-                    transactional_prelude: statements,
-                    ..SessionEventLinkage::default()
-                },
-            )
-            .await?;
+            // Before the first unattended run there is no session event stream.
+            self.writer.write(statements).await?;
+        }
         if !definition.unchanged && definition.kind == WorkflowTriggerKind::Webhook {
             self.engine
                 .definitions

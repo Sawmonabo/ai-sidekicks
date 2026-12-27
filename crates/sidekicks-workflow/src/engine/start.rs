@@ -43,7 +43,7 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::{
-    SessionEventAppender, SessionEventDraft, SessionEventLinkage,
+    SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_store::machine::registry::MachineRegistry;
@@ -289,13 +289,21 @@ impl super::WorkflowEngine {
         &self,
         start: WorkflowRunStart,
         receipt: crate::triggers::FireReceipt,
+        session: super::WorkflowSession<'_>,
+        armed: &super::WorkflowPlacement,
     ) -> Result<Option<WorkflowRunId>, sidekicks_ipc::registry::HandlerError> {
         let permit = self.reserve().await?;
-        let mut checked = self.starter.check(&start, None, start.mode).await?;
+        if session.version != start.workflow_version_id || &session.placement != armed {
+            return Err(check::placement_changed().into());
+        }
+        let mut checked = self
+            .starter
+            .check(&start, None, start.mode, session.prospective())
+            .await?;
         checked.fire = Some(receipt);
         let outcome = self
             .starter
-            .start_checked(start, checked, None, (None, None))
+            .start_checked(start, checked, None, (None, None), Some(session))
             .await?;
         match outcome {
             WorkflowStartOutcome::HeldOnChain { .. } => Ok(None),
@@ -369,9 +377,33 @@ impl WorkflowRunStarter {
     pub(crate) async fn start(
         &self,
         start: WorkflowRunStart,
+        session: Option<super::WorkflowSession<'_>>,
     ) -> Result<WorkflowStartOutcome, WorkflowRunStartError> {
-        let checked = self.check(&start, None, start.mode).await?;
-        self.start_checked(start, checked, None, (None, None)).await
+        let prospective = session
+            .as_ref()
+            .and_then(super::WorkflowSession::prospective);
+        let checked = self.check(&start, None, start.mode, prospective).await?;
+        self.start_checked(start, checked, None, (None, None), session)
+            .await
+    }
+
+    async fn held_chain(
+        &self,
+        chain: &WorkflowRunChainPlace,
+    ) -> Result<Option<WorkflowRunId>, WorkflowRunStartError> {
+        let WorkflowRunChainPlace::Joins {
+            chain_root_run_id, ..
+        } = *chain
+        else {
+            return Ok(None);
+        };
+        let chain_ask_after = self.run_limits.chain_ask_after_runs();
+        self.pool
+            .read(ReadLength::Short, move |connection| {
+                let full = is_chain_full(connection, &chain_root_run_id, chain_ask_after)?;
+                Ok(full.then_some(chain_root_run_id))
+            })
+            .await
     }
 
     // Starts `start`'s run once its checks passed, as `start` says, retrying `retried` where one
@@ -383,6 +415,7 @@ impl WorkflowRunStarter {
         checked: CheckedStart,
         retried: Option<&RetriedRun>,
         node_run: (Option<WorkflowNodeRun>, Option<StartedNodeRun>),
+        session: Option<super::WorkflowSession<'_>>,
     ) -> Result<WorkflowStartOutcome, WorkflowRunStartError> {
         let workflow_run_id = checked
             .fire
@@ -391,30 +424,27 @@ impl WorkflowRunStarter {
         // Held until the start returns, so a leftover sweep leaves what it stores or binds alone.
         let _under_way = self.runs_under_way.hold(workflow_run_id);
         let is_run_owned = checked.project_root.is_some();
-        // A run of its own workspace binds and prepares it before the write, so a start the chain
-        // would hold is held first.
-        if is_run_owned
-            && let WorkflowRunChainPlace::Joins {
-                chain_root_run_id, ..
-            } = start.chain
+        if let Some(reserved) = &session {
+            reserved.verify(&start, &checked)?;
+        }
+        let create = session.and_then(|reserved| reserved.create);
+        // Check before creating a session or binding a workspace for a held start.
+        if (is_run_owned || create.is_some())
+            && let Some(chain_root_run_id) = self.held_chain(&start.chain).await?
         {
-            let chain_ask_after = self.run_limits.chain_ask_after_runs();
-            let is_full = self
-                .pool
-                .read(ReadLength::Short, move |connection| {
-                    is_chain_full(connection, &chain_root_run_id, chain_ask_after)
-                        .map_err(WorkflowRunStartError::from)
-                })
-                .await?;
-            if is_full {
-                return Ok(WorkflowStartOutcome::HeldOnChain { chain_root_run_id });
-            }
+            return Ok(WorkflowStartOutcome::HeldOnChain { chain_root_run_id });
         }
         let cancel = match &start.arrival {
             WorkflowStartArrival::Agent(cancel) => Some(cancel.clone()),
             WorkflowStartArrival::Person | WorkflowStartArrival::Trigger => None,
         };
         crate::agent_tools::admit(cancel.as_ref())?;
+        if let Some(create) = create {
+            create.await.map_err(|error| match error {
+                SessionEventEmitError::Draft(error) => WorkflowRunStartError::Draft(error),
+                SessionEventEmitError::Append(error) => WorkflowRunStartError::Append(error),
+            })?;
+        }
         // What a start that makes no run cannot clean up, each on the one sequence of its run.
         let mut faults = self.recorder.ended_run_faults();
         let prepared = match self

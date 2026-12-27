@@ -25,7 +25,7 @@ use crate::engine::start::{WorkflowRunStart, WorkflowStartArrival, mint_run_id};
 #[serde(rename_all = "camelCase", default)]
 /// Settings that affect how an occurrence starts its run.
 pub(super) struct Options {
-    project: Option<ProjectId>,
+    pub(super) project: Option<ProjectId>,
     overlap: Overlap,
     respond: Response,
 }
@@ -239,8 +239,12 @@ impl Armed {
         let definition = &self.definition;
         let id = definition.id;
         let webhook = definition.kind == WorkflowTriggerKind::Webhook;
+        let session = self
+            .sessions
+            .for_workflow(id, definition.name.clone(), self.options.project)
+            .await?;
         let payload = WorkflowTriggerFiredPayload {
-            session_id: self.session,
+            session_id: session.id,
             definition_id: id,
             node_id: definition.node.id.clone(),
             scheduled_instant: fire.at.clone(),
@@ -253,7 +257,7 @@ impl Armed {
         let start = WorkflowRunStart {
             receipt: None,
             workflow_version_id: definition.version,
-            session_id: self.session,
+            session_id: session.id,
             project_id: self.options.project,
             mode: if webhook {
                 WorkflowRunMode::Webhook
@@ -283,10 +287,13 @@ impl Armed {
         }
         let receipt = FireReceipt {
             run_id,
-            event: SessionEventDraft::of_session(self.session, &event)?,
+            event: SessionEventDraft::of_session(session.id, &event)?,
             statements,
         };
-        Ok(services.engine.fire(start, receipt).await?)
+        Ok(services
+            .engine
+            .fire(start, receipt, session, &self.placement)
+            .await?)
     }
 }
 

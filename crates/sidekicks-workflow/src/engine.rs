@@ -12,7 +12,7 @@ pub(crate) mod chain;
 pub(crate) mod children;
 mod commands;
 mod preview;
-pub use commands::SessionForWorkflow;
+pub use commands::{SessionForWorkflow, WorkflowPlacement, WorkflowSession};
 pub(crate) mod controls;
 pub(crate) mod deadlines;
 pub(crate) mod event_record;

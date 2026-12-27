@@ -33,7 +33,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_workspace::project::records::read_project_root_on;
 use sidekicks_workspace::repo::errors::RepoRefusal;
-use sidekicks_workspace::working_folder::read_working_folder;
+use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
 
 use super::{
     CheckedStart, WorkflowRunStart, WorkflowRunStartError, WorkflowRunStarter,
@@ -41,6 +41,7 @@ use super::{
 };
 use crate::definitions::stored_document::parse_stored_workflow_body;
 use crate::definitions::versions::history::WorkflowVersions;
+use crate::engine::WorkflowSession;
 use crate::engine::tick::{RunGraph, RunGraphError};
 use crate::kinds::NodeKindTable;
 use crate::kinds::code::Program;
@@ -48,6 +49,40 @@ use crate::kinds::code::Program;
 // Read the definition's choices together so a subsequent edit affects only later runs.
 const DEFINITION_SCOPE_SQL: &str =
     "SELECT pin_data_json, provider, background_browser FROM workflow_definitions WHERE id = ?1";
+
+pub(super) fn placement_changed() -> DomainError {
+    DomainError::new(
+        "The workflow or its working folder changed before the run started.",
+        RefusalCode::WorkflowRunStartDenied,
+    )
+}
+
+impl WorkflowSession<'_> {
+    pub(super) fn prospective(&self) -> Option<SessionWorkingFolder> {
+        self.create.as_ref().map(|_| SessionWorkingFolder {
+            shape: SessionShape::Chat,
+            working_folder: None,
+            place: self.placement.place.clone(),
+            repository: None,
+        })
+    }
+
+    pub(super) fn verify(
+        &self,
+        start: &WorkflowRunStart,
+        checked: &CheckedStart,
+    ) -> Result<(), DomainError> {
+        let root = checked.project_root.as_ref();
+        if self.id != start.session_id
+            || checked.provider != self.placement.provider
+            || root.map(|root| root.repo_mount_id) != self.placement.mount
+            || root.map_or(&checked.session.place, |root| &root.place) != &self.placement.place
+        {
+            return Err(placement_changed());
+        }
+        Ok(())
+    }
+}
 
 impl WorkflowRunStarter {
     // The checks, in order, before anything is made: a trigger's fire under the workflow start
@@ -59,6 +94,7 @@ impl WorkflowRunStarter {
         start: &WorkflowRunStart,
         target: Option<&WorkflowNodeId>,
         pins_mode: WorkflowRunMode,
+        prospective: Option<SessionWorkingFolder>,
     ) -> Result<CheckedStart, WorkflowRunStartError> {
         // Only a trigger's fire is judged here, as this machine's owner.
         let judged_owner = match start.arrival {
@@ -83,7 +119,10 @@ impl WorkflowRunStarter {
                     .transpose();
                 Ok::<_, WorkflowRunStartError>((
                     version,
-                    read_working_folder(connection, &session_id),
+                    match prospective {
+                        Some(folder) => Ok(folder),
+                        None => read_working_folder(connection, &session_id),
+                    },
                     project_root,
                 ))
             })

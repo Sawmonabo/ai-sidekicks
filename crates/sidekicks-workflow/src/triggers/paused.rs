@@ -33,10 +33,21 @@ fn position(key: String) -> Result<u64, std::num::ParseIntError> {
 #[derive(Serialize, Deserialize)]
 pub(super) struct QueuedFire<T = Occurrence> {
     version: WorkflowVersionId,
-    fire: T,
+    placement: crate::engine::WorkflowPlacement,
+    // Chain ownership queries use the occurrence's top-level chain.
+    #[serde(flatten)]
+    pub(super) fire: T,
 }
 
-enum Release {
+impl QueuedFire {
+    /// A token rotation alone leaves the saved workflow and its placement intact.
+    pub(super) fn matches(&self, armed: &Armed) -> bool {
+        self.version == armed.definition.version && self.placement == armed.placement
+    }
+}
+
+/// A durable occurrence was either settled or still needs its chain decision.
+pub(super) enum Release {
     Consumed,
     HeldOnChain,
 }
@@ -60,6 +71,7 @@ impl Armed {
     pub(super) fn queued<T>(&self, fire: T) -> QueuedFire<T> {
         QueuedFire {
             version: self.definition.version,
+            placement: self.placement.clone(),
             fire,
         }
     }
@@ -101,9 +113,8 @@ impl Armed {
         Ok(())
     }
 
-    // Both queues use the normal start checks against current policy. An accepted webhook
-    // may survive a token change, but its input must never run a different saved version.
-    async fn release(
+    /// Resume only the saved version and place, under the current start policy.
+    pub(super) async fn release(
         &self,
         services: &TriggerServices,
         queued: &QueuedFire,
@@ -132,7 +143,7 @@ impl Armed {
             statements
         };
         let changes = &services.engine.definitions.changes_for_clients;
-        if !webhook || queued.version == definition.version {
+        if queued.matches(self) {
             if let Some(start) = pause {
                 self.defer(services, start, fire, consume(None)).await?;
                 return Ok(Release::Consumed);

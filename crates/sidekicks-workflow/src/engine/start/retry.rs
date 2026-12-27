@@ -178,12 +178,12 @@ impl WorkflowRunStarter {
             chain: WorkflowRunChainPlace::Starts {},
             input: Some(input),
         };
-        let checked = self.check(&start, None, start.mode).await?;
+        let checked = self.check(&start, None, start.mode, None).await?;
         let retried = (start.mode == WorkflowRunMode::Retry).then_some(RetriedRun {
             workflow_run_id,
             first_mode: source.first_mode,
         });
-        self.start_checked(start, checked, retried.as_ref(), (None, None))
+        self.start_checked(start, checked, retried.as_ref(), (None, None), None)
             .await
     }
 
@@ -238,7 +238,9 @@ impl WorkflowRunStarter {
         };
         // A retry honors the pins its source run's start event stores, whatever its workflow pins
         // now, as the reload of a run does.
-        let mut checked = self.check(&start, None, WorkflowRunMode::Retry).await?;
+        let mut checked = self
+            .check(&start, None, WorkflowRunMode::Retry, None)
+            .await?;
         let pin_data = read_started_pins(
             &*self.payloads,
             (source.pin_data.take(), source.pin_data_ref.take()),
@@ -285,7 +287,7 @@ impl WorkflowRunStarter {
             first_mode: source.first_mode,
         };
         let outcome = self
-            .start_checked(start, checked, Some(&retried), (None, Some(node_run)))
+            .start_checked(start, checked, Some(&retried), (None, Some(node_run)), None)
             .await?;
         let run = match outcome {
             WorkflowStartOutcome::Started(run) => Some(run),

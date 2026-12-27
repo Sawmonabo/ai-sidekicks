@@ -29,7 +29,7 @@ async fn a_deleted_run_and_a_run_past_the_rebuilds_end_are_left_out() {
             Vec::new(),
         )
     };
-    let deleted = started(fixture.starter.start(first_start()).await)
+    let deleted = started(fixture.starter.start(first_start(), None).await)
         .scope
         .run_id;
     fixture
@@ -55,13 +55,13 @@ async fn a_deleted_run_and_a_run_past_the_rebuilds_end_are_left_out() {
         .delete(deleted)
         .await
         .expect("the ended run is deleted");
-    started(fixture.starter.start(first_start()).await);
+    started(fixture.starter.start(first_start(), None).await);
     let through = u64::try_from(fixture.count(&format!(
         "SELECT MAX(sequence) FROM session_events WHERE session_id = '{TEST_SESSION_ID}'"
     )))
     .expect("a sequence is never negative");
     let at_that_point = session_run_rows(&fixture.rows, TEST_SESSION_ID);
-    let later = started(fixture.starter.start(first_start()).await)
+    let later = started(fixture.starter.start(first_start(), None).await)
         .scope
         .run_id;
     fixture

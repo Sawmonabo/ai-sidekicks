@@ -7,7 +7,6 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use serde::de::DeserializeOwned;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::{Port, SafeInt};
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::builder::{
@@ -39,7 +38,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::store::Definition;
 use crate::definitions::library::WorkflowLibrary;
-use crate::engine::{SessionForWorkflow, WorkflowEngine};
+use crate::engine::{SessionForWorkflow, WorkflowEngine, WorkflowPlacement};
 use crate::not_found::WorkflowNotFound;
 
 mod chains;
@@ -53,7 +52,7 @@ mod webhook;
 pub(crate) use store::{disarm_statements, trigger_config_hash};
 
 /// Cached reads of definitions, runs, events, held fires, pending cards, paused starts and webhooks.
-pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 11;
+pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 10;
 
 /// Services a trigger uses after recovery, shared with the workflow engine.
 pub struct TriggerServices {
@@ -97,7 +96,7 @@ pub struct WorkflowTriggers {
     listener: watch::Receiver<Option<webhook::Binding>>,
     configured_port: Arc<dyn Fn() -> (Port, u64) + Send + Sync>,
     ready: Arc<Notify>,
-    sessions: watch::Sender<Option<SessionForWorkflow>>,
+    sessions: watch::Sender<Option<Arc<dyn SessionForWorkflow>>>,
 }
 
 enum Command {
@@ -114,7 +113,7 @@ enum Command {
 
 struct Worker {
     services: TriggerServices,
-    sessions: SessionForWorkflow,
+    sessions: Arc<dyn SessionForWorkflow>,
     armed: HashMap<WorkflowDefinitionId, Armed>,
     changes: mpsc::Sender<files::Change>,
     due: Arc<Notify>,
@@ -126,7 +125,9 @@ struct Worker {
 
 struct Armed {
     definition: Definition,
-    session: SessionId,
+    sessions: Arc<dyn SessionForWorkflow>,
+    placement: WorkflowPlacement,
+    chain_changes: Arc<Notify>,
     schedule: Option<schedule::Schedule>,
     watch: Option<files::Watch>,
     filter: Option<events::Filter>,
@@ -231,7 +232,7 @@ impl WorkflowTriggers {
     pub fn register(
         &self,
         builder: &mut MethodRegistryBuilder,
-        sessions: SessionForWorkflow,
+        sessions: Arc<dyn SessionForWorkflow>,
     ) -> Result<(), RegistrationError> {
         self.sessions.send_replace(Some(sessions));
         let triggers = self.clone();
@@ -475,8 +476,9 @@ impl Worker {
         if let Some(armed) = self.armed.get_mut(&id)
             && armed.definition.same_trigger(&definition)
         {
-            if definition.waiting.is_some() && definition.version != armed.definition.version {
+            if definition.version != armed.definition.version {
                 self.events.notify_one();
+                self.chains.notify_one();
             }
             armed.definition = definition;
             return Ok(());
@@ -506,7 +508,21 @@ impl Worker {
             return Err(unarmable("This workflow has no trigger that can arm."));
         }
         let options = delivery::Options::read(&node.params).map_err(unarmable)?;
-        let mut session = None;
+        let session = self
+            .sessions
+            .for_workflow(id, definition.name.clone(), options.project)
+            .await?;
+        if session.version != definition.version
+            || session.placement.provider != definition.provider
+        {
+            return Err(HandlerError::Internal(
+                "The workflow changed during arming.".into(),
+            ));
+        }
+        let existing = session.create.is_none().then_some(session.id);
+        let placement = session.placement;
+        // A watcher may outlive many fires. Do not retain a claim while it is armed.
+        drop(session.create);
         let mut schedule = None;
         let mut watch = None;
         let mut filter = None;
@@ -531,12 +547,15 @@ impl Worker {
                 schedule = Some(clock);
             }
             WorkflowTriggerKind::FileWatch => {
-                let target = (self.sessions)(id, definition.name.clone()).await?;
-                session = Some(target);
                 watch = Some(
-                    files::Watch::start(&definition, self.changes.clone(), &self.services, target)
-                        .await
-                        .map_err(unarmable)?,
+                    files::Watch::start(
+                        &definition,
+                        self.changes.clone(),
+                        &self.services,
+                        &placement,
+                    )
+                    .await
+                    .map_err(unarmable)?,
                 );
             }
             WorkflowTriggerKind::SessionEvent | WorkflowTriggerKind::Error => {
@@ -547,12 +566,8 @@ impl Worker {
             | WorkflowTriggerKind::Webhook
             | WorkflowTriggerKind::SubWorkflow => {}
         }
-        let session = match session {
-            Some(session) => session,
-            None => (self.sessions)(id, definition.name.clone()).await?,
-        };
         self.services
-            .save_arm(&definition, session)
+            .save_arm(&definition, existing)
             .await
             .map_err(HandlerError::Internal)?;
         if self.armed.get(&id).is_some_and(|previous| {
@@ -577,7 +592,9 @@ impl Worker {
             id,
             Armed {
                 definition,
-                session,
+                sessions: Arc::clone(&self.sessions),
+                placement,
+                chain_changes: Arc::clone(&self.chains),
                 schedule,
                 watch,
                 filter,
@@ -585,6 +602,7 @@ impl Worker {
             },
         );
         self.events.notify_one();
+        self.chains.notify_one();
         Ok(())
     }
 

@@ -18,13 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowStartedBy;
-use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workspace::file_watch::wsl::EventWatch;
-use sidekicks_workspace::working_folder::read_working_folder;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -72,7 +69,7 @@ impl Watch {
         definition: &Definition,
         changes: mpsc::Sender<Change>,
         services: &super::TriggerServices,
-        session: SessionId,
+        placement: &crate::engine::WorkflowPlacement,
     ) -> Result<Self, String> {
         let options: Options = super::parameters(&definition.node.params)?;
         let id = definition.id;
@@ -96,23 +93,16 @@ impl Watch {
             && path.as_str().starts_with('/')
             && !path.as_str().starts_with("//")
         {
-            services
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    Ok::<_, PortError>(match read_working_folder(reader, &session)?.place {
-                        Some(Place::Wsl(place)) => Some(place),
-                        _ => None,
-                    })
-                })
-                .await
-                .map_err(|error| error.to_string())?
+            match placement.place.as_ref() {
+                Some(Place::Wsl(place)) => Some(place),
+                _ => None,
+            }
         } else {
             None
         };
-        let (path, place) =
-            sidekicks_workspace::wsl::locate(&services.spawner, &path, requested.as_ref())
-                .await
-                .map_err(|error| error.to_string())?;
+        let (path, place) = sidekicks_workspace::wsl::locate(&services.spawner, &path, requested)
+            .await
+            .map_err(|error| error.to_string())?;
         let mut watch = EventWatch::open(&services.spawner, place.as_ref(), path.as_str().into())
             .await
             .map_err(|error| error.to_string())?;
@@ -281,7 +271,7 @@ impl Worker {
                         &armed.definition,
                         self.changes.clone(),
                         &self.services,
-                        armed.session,
+                        &armed.placement,
                     )
                     .await
                     {

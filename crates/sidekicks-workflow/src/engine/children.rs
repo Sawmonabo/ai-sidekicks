@@ -118,7 +118,7 @@ impl ChildWorkflows {
                 if context.cancel.is_cancelled() {
                     return Err("The step was canceled.".into());
                 }
-                match starter.start(*start).await? {
+                match starter.start(*start, None).await? {
                     WorkflowStartOutcome::HeldOnChain { .. } => return Ok(StepOutcome::ChainHeld),
                     WorkflowStartOutcome::Started(run) => {
                         let child = run.scope.run_id;

@@ -25,7 +25,7 @@ async fn a_held_start_naming_a_project_leaves_no_workspace() {
     let mut request = start(WorkflowStartArrival::Person, joins_root(), Vec::new());
     request.project_id = Some(project_id());
 
-    let outcome = fixture.starter.start(request).await;
+    let outcome = fixture.starter.start(request, None).await;
 
     assert!(matches!(
         outcome,

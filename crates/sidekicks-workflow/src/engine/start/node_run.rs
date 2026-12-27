@@ -76,9 +76,13 @@ impl WorkflowRunStarter {
         &self,
         mut start: WorkflowRunStart,
         node_run: WorkflowNodeRun,
+        session: Option<crate::engine::WorkflowSession<'_>>,
     ) -> Result<NodeRunStartOutcome, WorkflowRunStartError> {
+        let prospective = session
+            .as_ref()
+            .and_then(crate::engine::WorkflowSession::prospective);
         let mut checked = self
-            .check(&start, Some(&node_run.node_id), start.mode)
+            .check(&start, Some(&node_run.node_id), start.mode, prospective)
             .await?;
         let trigger_id = checked.trigger_node.node_id.clone();
         let pins = std::mem::take(&mut checked.pins);
@@ -166,7 +170,13 @@ impl WorkflowRunStarter {
             .map_err(WorkflowRunStartError::ReusedOutput)?;
         replayed.sealed = Some(checked.graph.place(&node_run.node_id));
         let outcome = self
-            .start_checked(start, checked, None, (Some(node_run), Some(replayed)))
+            .start_checked(
+                start,
+                checked,
+                None,
+                (Some(node_run), Some(replayed)),
+                session,
+            )
             .await?;
         Ok(NodeRunStartOutcome {
             outcome,

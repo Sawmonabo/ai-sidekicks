@@ -7,8 +7,13 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension as _};
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method;
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
@@ -37,6 +42,7 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::events::session::appender::SessionEventEmitError;
 
 use super::start::{
     WorkflowRunRetry, WorkflowRunStart, WorkflowRunStartError, WorkflowStartArrival,
@@ -55,19 +61,43 @@ const RECEIPT_SQL: &str =
     "SELECT request_hash, workflow_run_id, source_workflow_run_id, response_json
   FROM workflow_run_receipts WHERE client_idempotency_key = ?1";
 
+/// The place chosen for an unattended run, including its exact named mount if any.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowPlacement {
+    /// The provider setting is outside the saved version.
+    pub provider: Option<ProviderId>,
+    /// The project mount at selection, absent for a run in its own folder.
+    pub mount: Option<RepoMountId>,
+    /// The owning installation or attached project location.
+    pub place: Option<Place>,
+}
+
+/// An existing session or a first-run reservation. Dropping it never creates a session.
+pub struct WorkflowSession<'a> {
+    /// The id used in this run's checks and events.
+    pub id: SessionId,
+    /// The newest version when the reservation was read.
+    pub version: WorkflowVersionId,
+    /// Where this run will execute.
+    pub placement: WorkflowPlacement,
+    /// The first run holds the workflow's claim until it is accepted or dropped.
+    pub create: Option<BoxFuture<'a, Result<(), SessionEventEmitError>>>,
+}
+
 /// Resolves the session holding runs a chat did not request.
-pub type SessionForWorkflow = Arc<
-    dyn Fn(
-            WorkflowDefinitionId,
-            WorkflowName,
-        ) -> BoxFuture<'static, Result<SessionId, HandlerError>>
-        + Send
-        + Sync,
->;
+pub trait SessionForWorkflow: Send + Sync {
+    /// Fails if the workflow or its named project cannot be resolved.
+    fn for_workflow(
+        &self,
+        definition_id: WorkflowDefinitionId,
+        name: WorkflowName,
+        project: Option<ProjectId>,
+    ) -> BoxFuture<'_, Result<WorkflowSession<'_>, HandlerError>>;
+}
 
 struct RunCommands {
     engine: Arc<WorkflowEngine>,
-    sessions: SessionForWorkflow,
+    sessions: Arc<dyn SessionForWorkflow>,
     keys: Arc<KeyedLock<ClientUuid>>,
 }
 
@@ -96,7 +126,7 @@ impl WorkflowEngine {
     pub fn register_starts(
         self: &Arc<Self>,
         builder: &mut MethodRegistryBuilder,
-        sessions: SessionForWorkflow,
+        sessions: Arc<dyn SessionForWorkflow>,
     ) -> Result<(), RegistrationError> {
         let queue = Arc::clone(&self.starts);
         builder.register_ordered::<WorkflowNewRunHoldUpdate, _, _, _>(
@@ -112,9 +142,9 @@ impl WorkflowEngine {
             builder,
             |request| (&request.client_idempotency_key, None),
             |commands, request, device, receipt| async move {
-                let start = commands.route(request, device, receipt, false).await?;
+                let (start, session) = commands.route(request, device, receipt, false).await?;
                 let permit = commands.engine.reserve().await?;
-                submit(permit, commands.engine.starter.start(start).await?)
+                submit(permit, commands.engine.starter.start(start, session).await?)
             },
         )?;
         commands.register::<WorkflowNodeExecute, _>(
@@ -281,7 +311,7 @@ impl RunCommands {
         device_id: DeviceId,
         receipt: RunReceipt,
     ) -> Result<WorkflowNodeExecuteResponse, HandlerError> {
-        let start = self
+        let (start, session) = self
             .route(
                 WorkflowRunStartRequest {
                     client_idempotency_key: request.client_idempotency_key,
@@ -301,7 +331,11 @@ impl RunCommands {
             scope: request.scope,
         };
         let permit = self.engine.reserve().await?;
-        let started = self.engine.starter.start_node_run(start, node_run).await?;
+        let started = self
+            .engine
+            .starter
+            .start_node_run(start, node_run, session)
+            .await?;
         let run = submit(permit, started.outcome)?;
         Ok(WorkflowNodeExecuteResponse {
             workflow_run_id: run.workflow_run_id,
@@ -316,7 +350,7 @@ impl RunCommands {
         device_id: DeviceId,
         mut receipt: RunReceipt,
         is_node_run: bool,
-    ) -> Result<WorkflowRunStart, HandlerError> {
+    ) -> Result<(WorkflowRunStart, Option<WorkflowSession<'_>>), HandlerError> {
         let workflow_version_id = request.workflow_version_id;
         let route = self
             .engine
@@ -349,9 +383,15 @@ impl RunCommands {
                 .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         }
         receipt.own_folder = request.session_id.is_none() && project_id.is_none();
-        let session_id = match request.session_id {
-            Some(session) => session,
-            None => (self.sessions)(route.definition_id, route.name).await?,
+        let (session_id, reservation) = match request.session_id {
+            Some(session) => (session, None),
+            None => {
+                let session = self
+                    .sessions
+                    .for_workflow(route.definition_id, route.name, project_id)
+                    .await?;
+                (session.id, Some(session))
+            }
         };
         let mode = request.mode.unwrap_or(WorkflowRequestableRunMode::Manual);
         let started_by = match mode {
@@ -383,19 +423,22 @@ impl RunCommands {
             | WorkflowRequestableRunMode::Webhook
             | WorkflowRequestableRunMode::Agent => WorkflowStartArrival::Trigger,
         };
-        Ok(WorkflowRunStart {
-            receipt: Some(receipt),
-            parent_step: None,
-            workflow_version_id,
-            session_id,
-            project_id,
-            mode: mode.into(),
-            trigger_kind,
-            arrival,
-            started_by,
-            chain: WorkflowRunChainPlace::Starts {},
-            input: request.input,
-        })
+        Ok((
+            WorkflowRunStart {
+                receipt: Some(receipt),
+                parent_step: None,
+                workflow_version_id,
+                session_id,
+                project_id,
+                mode: mode.into(),
+                trigger_kind,
+                arrival,
+                started_by,
+                chain: WorkflowRunChainPlace::Starts {},
+                input: request.input,
+            },
+            reservation,
+        ))
     }
 }
 

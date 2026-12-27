@@ -144,7 +144,10 @@ async fn a_trigger_start_passes_the_rules_and_a_persons_or_agents_does_not(
 
     let outcome = fixture
         .starter
-        .start(start(arrival, WorkflowRunChainPlace::Starts {}, Vec::new()))
+        .start(
+            start(arrival, WorkflowRunChainPlace::Starts {}, Vec::new()),
+            None,
+        )
         .await;
 
     if is_started {
@@ -192,11 +195,10 @@ async fn a_started_run_records_its_trigger_chain_and_input_and_works_in_its_fold
             let run = started(
                 fixture
                     .starter
-                    .start(start(
-                        WorkflowStartArrival::Trigger,
-                        joins_root(),
-                        Vec::new(),
-                    ))
+                    .start(
+                        start(WorkflowStartArrival::Trigger, joins_root(), Vec::new()),
+                        None,
+                    )
                     .await,
             );
 
@@ -237,11 +239,14 @@ async fn a_started_run_records_its_trigger_chain_and_input_and_works_in_its_fold
             let run = started(
                 fixture
                     .starter
-                    .start(start(
-                        WorkflowStartArrival::Person,
-                        WorkflowRunChainPlace::Starts {},
-                        vec![large],
-                    ))
+                    .start(
+                        start(
+                            WorkflowStartArrival::Person,
+                            WorkflowRunChainPlace::Starts {},
+                            vec![large],
+                        ),
+                        None,
+                    )
                     .await,
             );
 

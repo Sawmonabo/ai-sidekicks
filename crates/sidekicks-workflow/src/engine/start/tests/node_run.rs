@@ -40,6 +40,7 @@ async fn a_reused_artifact_output_is_read_back_and_split() {
             .start_node_run(
                 node_start(None),
                 node_run("B", WorkflowNodeExecuteScope::FromHere),
+                None,
             )
             .await,
     );
@@ -80,6 +81,7 @@ async fn a_reused_output_not_stored_again_fails_the_start() {
         .start_node_run(
             node_start(None),
             node_run("B", WorkflowNodeExecuteScope::FromHere),
+            None,
         )
         .await;
 
