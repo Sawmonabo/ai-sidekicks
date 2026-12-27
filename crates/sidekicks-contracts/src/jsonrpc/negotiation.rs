@@ -18,6 +18,10 @@ use crate::wire::text::{BoundedText, pattern_text};
 ts_constants! {
     /// The JSON-RPC method name of the negotiation handshake.
     pub const CONNECTION_INITIALIZE_METHOD: &str = "connection.initialize";
+    /// How long a connecting client waits for the service's handshake reply.
+    pub const HANDSHAKE_DEADLINE_MS: u64 = 10_000;
+    /// The window to reopen a lost link for pending calls.
+    pub const LINK_REOPEN_WINDOW_MS: u64 = 120_000;
     /// The longest a free-form negotiation string (`clientId`, a capability tag) may be.
     pub const NEGOTIATION_FIELD_MAX_LEN: usize = 256;
     /// The most entries any protocol-version or capability list in the handshake may carry.

@@ -25,7 +25,8 @@ use sidekicks_contracts::daemon::lifecycle::{
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::negotiation::{
     CURRENT_PROTOCOL_VERSION, ConnectionInitializeRequest, ConnectionInitializeResponse,
-    NEGOTIATION_FIELD_MAX_LEN, NegotiationText, ProtocolVersion, SUPPORTED_PROTOCOL_VERSIONS,
+    HANDSHAKE_DEADLINE_MS, LINK_REOPEN_WINDOW_MS, NEGOTIATION_FIELD_MAX_LEN, NegotiationText,
+    ProtocolVersion, SUPPORTED_PROTOCOL_VERSIONS,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::{KEYED_CALL_RESEND_WINDOW, Method};
@@ -64,11 +65,11 @@ pub const LINK_REOPEN_BACKOFF_MS: [u64; 5] = [100, 300, 1_000, 3_000, 10_000];
 
 /// How long after a loss, or after a `retry`, the client keeps opening the link again: an attempt
 /// starts only within it, and the connection is down once it has passed with every attempt failed.
-pub const LINK_REOPEN_WINDOW: Duration = Duration::from_secs(120);
+pub const LINK_REOPEN_WINDOW: Duration = Duration::from_millis(LINK_REOPEN_WINDOW_MS);
 
 /// How long a connect waits for the daemon's answer to `connection.initialize`; a daemon that
 /// accepts the stream and never answers fails the attempt as `connection.unavailable`.
-pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+pub const HANDSHAKE_DEADLINE: Duration = Duration::from_millis(HANDSHAKE_DEADLINE_MS);
 
 /// How long the link may carry no frame before the supervisor sends `daemon.ping`.
 const QUIET_AFTER: Duration = Duration::from_secs(5);
