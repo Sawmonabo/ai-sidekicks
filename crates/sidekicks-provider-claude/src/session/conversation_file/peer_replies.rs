@@ -1,8 +1,7 @@
-//! What became of a message the daemon sent a terminal Claude Code session, one the person runs
-//! rather than the daemon, read from the receiver's transcript: delivered as soon as the
-//! transcript holds the message's record, and at the receiver's idle notice the answer of the turn
-//! the message started, nothing more for one that joined a turn under way, or not delivered where
-//! no record of it came. One watch per transcript follows its appends while a message is awaited
+//! The receiver's transcript shows when a terminal Claude Code session takes a message.
+//! A message that starts a turn gets its answer once the transcript and idle notice agree.
+//! A message that joins a turn gets nothing more. An idle notice with no record means the
+//! message was not delivered. One watch per transcript follows its appends while a message is awaited
 //! in it, or waits for it to appear in any project folder of the config folder's `projects` folder,
 //! through the shared file watch over that folder and each project folder in it, rooted at the
 //! config folder where `projects` is yet to be made; where none runs, the transcript is read once
@@ -41,7 +40,7 @@ use crate::session::conversation_file::lines::ConversationLines;
 pub(crate) mod distribution;
 mod fold;
 
-pub(crate) use fold::read_terminal_turn;
+pub(crate) use fold::{TerminalReply, read_terminal_turn};
 
 /// The size of each chunk a read of the transcript at a notice takes, so a long transcript is read
 /// in bounded pieces.
@@ -260,9 +259,9 @@ impl ClaudePeerReplies {
         })
     }
 
-    /// Settles the wait the idle notice of message `orig_msg_id` ends, whichever state the notice
-    /// gives: the transcript is read to its end, the turn's answer or `NotDelivered` published,
-    /// and the message no longer awaited. `false` where no wait awaits the notice.
+    /// Drains the transcript at idle. A delivered opening can precede its answer on disk,
+    /// so its watch continues until the reply arrives or the conversation advances.
+    /// Returns `false` where no wait awaits the notice.
     pub(crate) async fn take_idle_notice(&self, orig_msg_id: &str) -> bool {
         if let Some(sender) = lock(&self.idle).remove(orig_msg_id) {
             let _no_longer_waiting = sender.send(());
@@ -284,6 +283,20 @@ impl ClaudePeerReplies {
             drain_watch(drains).await || self.read_once(&key, &message_id, guest.as_ref()).await;
         let settled = {
             let mut awaited = lock(&self.awaited);
+            if complete
+                && let Some(transcript) = awaited.transcripts.get_mut(&key)
+                && transcript
+                    .drains
+                    .as_ref()
+                    .is_some_and(|drains| !drains.is_closed())
+                && let Some((_, message)) = transcript
+                    .messages
+                    .iter_mut()
+                    .find(|(id, _)| id == &message_id)
+                && message.defer_idle(orig_msg_id)
+            {
+                return true;
+            }
             awaited.notices.remove(orig_msg_id);
             remove_message(&mut awaited, &key, &message_id)
         };
@@ -727,8 +740,8 @@ fn transcript_filter(projects_name: Option<OsString>, file_name: String) -> Walk
     })
 }
 
-// Folds the lines `chunk` completes into each message awaited in the transcript and publishes the
-// `Delivered` they show; `false` once the replies are gone.
+// Publish deliveries and any answers whose idle notices beat the transcript to disk.
+// Return `false` once the replies are gone.
 fn fold_chunk(
     replies: &Weak<ClaudePeerReplies>,
     key: &TranscriptKey,
@@ -742,6 +755,7 @@ fn fold_chunk(
     if read.is_empty() {
         return true;
     }
+    let mut settled = Vec::new();
     let delivered: Vec<SessionMessageReading> = {
         let mut awaited = lock(&replies.awaited);
         let Some(transcript) = awaited.transcripts.get_mut(key) else {
@@ -753,9 +767,27 @@ fn fold_chunk(
                 delivered.extend(message.fold(message_id, line));
             }
         }
+        // Fold the whole append before collecting an answer split over several blocks.
+        if chunk.ends_with(b"\n") {
+            for (message_id, message) in &mut transcript.messages {
+                if let Some(notice) = message.ready_notice() {
+                    settled.push((notice, message_id.clone()));
+                }
+            }
+        }
+        for (notice, id) in &settled {
+            awaited.notices.remove(notice);
+            if let Some(message) = remove_message(&mut awaited, key, id) {
+                delivered.extend(message.settle(id.clone()));
+            }
+        }
         delivered
     };
     replies.publish(key, delivered);
+    for (notice, _) in settled {
+        let kept = lock(&replies.kept).remove(&notice);
+        drop(kept);
+    }
     true
 }
 

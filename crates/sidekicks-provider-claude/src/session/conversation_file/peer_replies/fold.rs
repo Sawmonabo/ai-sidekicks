@@ -2,20 +2,23 @@
 //! bytes complete read for the members a reply wait uses, and folded into what became of each
 //! message, which started a turn, joined one under way, or has no record yet.
 
-use sidekicks_provider::driver::session_messages::SessionWaitEnd;
 use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sidekicks_provider::driver::session_messages::SessionWaitEnd;
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
 use uuid::Uuid;
 
 use crate::session::conversation_file::lines::{ConversationLine, ConversationLines};
-use crate::session::conversation_file::{ContentBlock, ConversationEntry, chain::active_chain};
+use crate::session::conversation_file::{
+    ContentBlock, ConversationEntry, chain::active_chain, find_claude_conversation_file,
+};
 
 /// One transcript line as a reply wait reads it.
 pub(super) struct TranscriptLine {
@@ -76,6 +79,9 @@ pub(super) struct AwaitedMessage {
     pub(super) start_offset: u64,
     // Whether its `Delivered` was published, so a read again publishes it once.
     is_delivered: bool,
+    // The idle notice can beat the transcript's final writes.
+    idle_notice: Option<String>,
+    has_advanced: bool,
     turn: TurnReading,
 }
 
@@ -97,6 +103,7 @@ enum TurnReading {
 // One assistant message's text blocks, joined in order.
 struct Reply {
     is_error: bool,
+    has_tool_call: bool,
     message_id: Option<String>,
     text: String,
 }
@@ -155,6 +162,8 @@ impl AwaitedMessage {
         Self {
             start_offset,
             is_delivered: false,
+            idle_notice: None,
+            has_advanced: false,
             turn: TurnReading::Unseen,
         }
     }
@@ -163,6 +172,29 @@ impl AwaitedMessage {
     /// published stays so.
     pub(super) fn reread(&mut self) {
         self.turn = TurnReading::Unseen;
+        self.has_advanced = false;
+    }
+
+    // A prompt alone proves delivery. A subsequent turn can confirm a textless end.
+    fn awaits_reply(&self) -> bool {
+        !self.has_advanced && matches!(self.turn, TurnReading::Started { reply: None, .. })
+    }
+
+    /// Keep the existing watch when idle arrived before the first assistant record.
+    pub(super) fn defer_idle(&mut self, notice: &str) -> bool {
+        if self.awaits_reply() {
+            self.idle_notice = Some(notice.to_owned());
+            return true;
+        }
+        false
+    }
+
+    /// A parked idle notice can settle once the transcript catches up.
+    pub(super) fn ready_notice(&mut self) -> Option<String> {
+        if matches!(self.turn, TurnReading::Started { .. }) && !self.awaits_reply() {
+            return self.idle_notice.take();
+        }
+        None
     }
 
     /// Folds `line` into what became of the message `message_id`: its own record, or a merged
@@ -175,7 +207,7 @@ impl AwaitedMessage {
         line: &TranscriptLine,
     ) -> Option<SessionMessageReading> {
         let entry = &line.entry;
-        if entry.is_sidechain == Some(true) {
+        if self.has_advanced || entry.is_sidechain == Some(true) {
             return None;
         }
         let is_user = entry.entry_type.as_deref() == Some("user");
@@ -228,7 +260,11 @@ impl AwaitedMessage {
             .as_deref()
             .and_then(read_uuid)
             .is_some_and(|parent| turn_ids.contains(&parent));
-        if !is_in_turn || line.starts_turn() {
+        if !is_in_turn {
+            return None;
+        }
+        if line.starts_turn() {
+            self.has_advanced = true;
             return None;
         }
         // A record already folded, as a read again over lines a watch folded meets it, adds
@@ -241,30 +277,36 @@ impl AwaitedMessage {
         if entry.entry_type.as_deref() == Some("assistant")
             && let Some(message) = &entry.message
         {
-            let texts = message
-                .content
-                .iter()
-                .flat_map(|blocks| &blocks.0)
-                .filter(|block| block.block_type.as_deref() == Some("text"))
-                .filter_map(|block| block.text.as_deref());
-            match reply {
-                Some(last) if last.message_id == message.id => last.text.extend(texts),
-                Some(_) | None => {
-                    *reply = Some(Reply {
-                        is_error: entry.is_error == Some(true),
-                        message_id: message.id.clone(),
-                        text: texts.collect(),
-                    });
+            if reply
+                .as_ref()
+                .is_some_and(|last| last.message_id != message.id)
+            {
+                *reply = None;
+            }
+            let last = reply.get_or_insert_with(|| Reply {
+                is_error: false,
+                has_tool_call: false,
+                message_id: message.id.clone(),
+                text: String::new(),
+            });
+            last.is_error |= entry.is_error == Some(true);
+            for block in message.content.iter().flat_map(|blocks| &blocks.0) {
+                match block.block_type.as_deref() {
+                    Some("tool_use") => last.has_tool_call = true,
+                    Some("text") => last.text.extend(block.text.as_deref()),
+                    _ => {}
                 }
             }
         }
         None
     }
 
-    /// What the message's idle notice publishes: a started turn its root record and answer, no
-    /// answer where its last reply held no text, a message absorbed into a turn nothing more, and
-    /// one with no record `NotDelivered`.
+    /// Idle and the reply can arrive in either order. Once both have arrived, publish
+    /// the last reply, including a textless one. An absorbed message gets nothing more.
     pub(super) fn settle(self, message_id: String) -> Option<SessionMessageReading> {
+        if self.awaits_reply() {
+            return None;
+        }
         match self.turn {
             TurnReading::Started {
                 root_record,
@@ -294,14 +336,44 @@ fn read_uuid(text: &str) -> Option<Uuid> {
     Uuid::parse_str(text).ok()
 }
 
-/// Reads the named turn, following only its own reply chain. The second value
-/// tells a wait whether the session has already gone on to a later turn.
+/// An exact transcript observation, shared by native and distribution reads.
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct TerminalReply {
+    /// Reopen the append watch here so a write during the read is observed.
+    pub(crate) start_length: u64,
+    /// No answer yet when only the opening or a partial record has landed.
+    pub(crate) end: Option<SessionWaitEnd>,
+    /// A later prompt proves this turn has already ended.
+    pub(crate) has_advanced: bool,
+    /// A tool call or thinking block can be intermediate even when it includes text.
+    pub(crate) needs_idle: bool,
+}
+
+/// Follow the original home and active branch. An append can complete a split
+/// record or change the file between the two passes over the active chain.
 pub(crate) async fn read_terminal_turn(
-    file: &Path,
+    folder: &Path,
+    session: &str,
     turn: &str,
-) -> std::io::Result<(SessionWaitEnd, bool)> {
+) -> io::Result<TerminalReply> {
+    let Some(file) = find_claude_conversation_file(folder, session).await? else {
+        return Ok(TerminalReply::default());
+    };
+    let start_length = tokio::fs::metadata(&file).await?.len();
+    if start_length == 0 {
+        return Ok(TerminalReply::default());
+    }
+    match read_reply(&file, turn, start_length).await {
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Ok(TerminalReply {
+            start_length,
+            ..TerminalReply::default()
+        }),
+        result => result,
+    }
+}
+
+async fn read_reply(file: &Path, turn: &str, start_length: u64) -> io::Result<TerminalReply> {
     let mut awaited = AwaitedMessage::new(0);
-    let mut advanced = false;
     active_chain(file, None)
         .await?
         .visit(file, |_, text| {
@@ -317,21 +389,35 @@ pub(crate) async fn read_terminal_turn(
                 return ControlFlow::Continue(());
             }
             if line.starts_turn() && !matches!(awaited.turn, TurnReading::Unseen) {
-                advanced = true;
+                awaited.has_advanced = true;
                 return ControlFlow::Break(());
             }
             let _read = awaited.fold(turn, &line);
             ControlFlow::Continue(())
         })
         .await?;
+    let has_advanced = awaited.has_advanced;
+    let needs_idle = matches!(
+        &awaited.turn,
+        TurnReading::Started { reply: Some(reply), .. }
+            if !reply.is_error && (reply.has_tool_call || reply.text.is_empty())
+    );
     let end = match awaited.settle(turn.to_owned()) {
-        Some(SessionMessageReading::Answered { answer, .. }) => SessionWaitEnd::Finished {
+        Some(SessionMessageReading::Answered { answer, .. }) => Some(SessionWaitEnd::Finished {
             answer: answer.unwrap_or_default(),
-        },
-        Some(SessionMessageReading::Failed { notice, .. }) => SessionWaitEnd::Failed { notice },
-        _ => SessionWaitEnd::Failed {
+        }),
+        Some(SessionMessageReading::Failed { notice, .. }) => {
+            Some(SessionWaitEnd::Failed { notice })
+        }
+        None => None,
+        _ => Some(SessionWaitEnd::Failed {
             notice: "Claude Code has no record of that turn.".to_owned(),
-        },
+        }),
     };
-    Ok((end, advanced))
+    Ok(TerminalReply {
+        start_length,
+        end,
+        has_advanced,
+        needs_idle,
+    })
 }

@@ -16,6 +16,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::MAX_FRAME_BYTES;
+use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     StandaloneTerminalActivity, StandaloneTerminalSession,
@@ -41,7 +42,7 @@ use crate::inbox::guest::TerminalOperation;
 use crate::lifecycle::{ClaudeDriver, internal};
 use crate::live_sessions::{ClaudeRegistryHome, TerminalSession, terminal_session};
 use crate::session::conversation_file::peer_replies::{
-    distribution::measure, next_append, read_terminal_turn,
+    TerminalReply, distribution::measure, next_append, read_terminal_turn,
 };
 use crate::session::conversation_file::{
     ClaudeReceipts, find_claude_conversation_file, terminal_input, terminal_page, terminal_receipt,
@@ -224,25 +225,10 @@ impl TerminalSessionQueries for ClaudeDriver {
                 return Ok(SessionMessageReceipt::Unconfirmed);
             }
             let homes = terminal_homes(&self.sources).await?;
-            let target = self.terminal_owner(&reference.to_string(), conversation, homes, None)?;
+            let mut target =
+                self.terminal_owner(&reference.to_string(), conversation, homes, None)?;
+            let registry = self.watch_activity(reference, &mut target).await;
             let folder = target.home.config_folder().to_owned();
-            let registry = tokio::time::timeout(
-                CLAUDE_REQUEST_DEADLINE,
-                terminal_change(&folder, target.guest.as_ref(), target.native.clone()),
-            )
-            .await
-            .map_err(std::io::Error::from)
-            .and_then(|change| change);
-            // A listing can establish idle, but losing it cannot hide an exact message.
-            let listed = {
-                let _one_read = self.standalone_list.lock().await;
-                self.listed_terminal(
-                    &reference.to_string(),
-                    std::slice::from_ref(&target.home),
-                    ListPurpose::Activity,
-                )
-                .await
-            };
             let id = message.to_string();
             let found: std::io::Result<ClaudeReceipts> = if let Some(guest) = &target.guest {
                 guest
@@ -279,40 +265,16 @@ impl TerminalSessionQueries for ClaudeDriver {
             }
             if found.complete
                 && matches!(
-                    listed
-                        .as_ref()
-                        .ok()
-                        .and_then(Option::as_ref)
-                        .map(|entry| &entry.activity),
+                    target.listed.as_ref().map(|entry| &entry.activity),
                     Some(StandaloneTerminalActivity::Idle)
                 )
             {
                 return Ok(SessionMessageReceipt::Absent);
             }
-            if let Err(error) = listed {
-                tracing::warn!(%error, "could not verify terminal activity for a receipt");
-            }
             Ok(SessionMessageReceipt::Awaiting(Box::pin(async move {
-                let activity = async move {
-                    match registry {
-                        Ok(changed) => changed.await,
-                        Err(error) => {
-                            tracing::warn!(%error, "could not observe the terminal writer");
-                            std::future::pending().await
-                        }
-                    }
-                };
-                let appended = async move {
-                    if let Err(error) =
-                        next_append(folder, target.native, target.guest, found.start_length).await
-                    {
-                        tracing::warn!(%error, "could not observe the terminal transcript");
-                        std::future::pending::<()>().await;
-                    }
-                };
                 tokio::select! {
-                    () = activity => {},
-                    () = appended => {},
+                    () = registry.unwrap_or_else(unavailable_writer) => {},
+                    () = target.appended(found.start_length) => {},
                 }
             })))
         }
@@ -367,47 +329,69 @@ impl TerminalSessionQueries for ClaudeDriver {
             if !turn.belongs_to(reference, &crate::DESCRIPTOR.provider_id()) {
                 return Err(gone());
             }
-            let target = self
-                .terminal_entry(&reference.to_string(), Some(&turn.conversation))
-                .await?
-                .ok_or_else(gone)?;
-            let (end, advanced) = target.turn(&turn.turn).await?;
-            if advanced {
-                return Ok(Some(end));
-            }
-            match target.listed.as_ref().map(|entry| &entry.activity) {
-                Some(StandaloneTerminalActivity::WaitingOnPerson { waiting_for }) => {
-                    return Ok(Some(SessionWaitEnd::NeedsPerson {
-                        what: waiting_for.clone().unwrap_or_default(),
-                    }));
+            let mut idle = IdleNotice::Unrequested;
+            loop {
+                let mut availability = self.when_terminal_sessions_change();
+                let homes = terminal_homes(&self.sources).await?;
+                let mut target = self.terminal_owner(
+                    &reference.to_string(),
+                    turn.conversation.clone(),
+                    homes,
+                    None,
+                )?;
+                let mut registry = self
+                    .watch_activity(reference, &mut target)
+                    .await
+                    .unwrap_or_else(unavailable_writer);
+                let activity = target.listed.as_ref().map(|entry| &entry.activity);
+                // A transcript append does not require another invocation of the CLI.
+                loop {
+                    let reply = target.turn(&turn.turn).await?;
+                    if reply.has_advanced {
+                        return Ok(reply.end);
+                    }
+                    if let Some(StandaloneTerminalActivity::WaitingOnPerson { waiting_for }) =
+                        activity
+                    {
+                        return Ok(Some(SessionWaitEnd::NeedsPerson {
+                            what: waiting_for.clone().unwrap_or_default(),
+                        }));
+                    }
+                    let ended = matches!(idle, IdleNotice::Received)
+                        || matches!(activity, Some(StandaloneTerminalActivity::Idle));
+                    // A saved answer or failure survives process exit. A missing listing
+                    // cannot turn a prompt or an intermediate tool call into a reply.
+                    if (ended || (activity.is_none() && !reply.needs_idle))
+                        && let Some(end) = reply.end
+                    {
+                        return Ok(Some(end));
+                    }
+                    let active = !ended && activity.is_some();
+                    if active && matches!(idle, IdleNotice::Unrequested) {
+                        idle = match self.request_terminal_idle(&target).await {
+                            Ok(notice) => IdleNotice::Waiting(notice),
+                            Err(error) => {
+                                tracing::warn!(%error, "could not subscribe to terminal idle");
+                                IdleNotice::Unavailable
+                            }
+                        };
+                    }
+                    // While the terminal is working, prefer its own idle edge over
+                    // rescanning the full branch on every intermediate append.
+                    let watch_file = !active || !matches!(idle, IdleNotice::Waiting(_));
+                    tokio::select! {
+                        () = &mut registry => break,
+                        () = &mut availability => break,
+                        received = idle.receive() => {
+                            if !received {
+                                return Ok(None);
+                            }
+                            idle = IdleNotice::Received;
+                        }
+                        () = target.appended(reply.start_length), if watch_file => {}
+                    }
                 }
-                Some(StandaloneTerminalActivity::Idle) | None => return Ok(Some(end)),
-                Some(
-                    StandaloneTerminalActivity::Working
-                    | StandaloneTerminalActivity::Reported { .. },
-                ) => {}
             }
-            let inboxes = &self.parts()?.establishment.task_services.inboxes;
-            let daemon_inbox = inboxes
-                .receipt_address(target.home.place())
-                .await
-                .map_err(internal)?;
-            let receiver = target.receiver().await?.ok_or_else(gone)?;
-            let notice = mint_uuid_v7().to_string();
-            let (_guard, idle) = inboxes.peer_replies().listen_for_idle(notice.clone());
-            request_idle_notice(
-                &receiver,
-                daemon_inbox.as_str(),
-                &notice,
-                PermissionLevel::Ask,
-            )
-            .await
-            .map_err(internal)?;
-            if idle.await.is_err() {
-                return Ok(None);
-            }
-            let (end, _) = target.turn(&turn.turn).await?;
-            Ok(Some(end))
         }
         .boxed()
     }
@@ -420,7 +404,87 @@ struct TerminalEntry {
     guest: Option<GuestTerminal>,
 }
 
+// At most one subscription per wait, including across registry changes.
+enum IdleNotice {
+    Unrequested,
+    Waiting(BoxFuture<'static, bool>),
+    Received,
+    Unavailable,
+}
+
+impl IdleNotice {
+    async fn receive(&mut self) -> bool {
+        match self {
+            Self::Waiting(notice) => notice.await,
+            _ => std::future::pending().await,
+        }
+    }
+}
+
+fn unavailable_writer(error: std::io::Error) -> BoxFuture<'static, ()> {
+    tracing::warn!(%error, "could not observe the terminal writer");
+    std::future::pending().boxed()
+}
+
 impl ClaudeDriver {
+    // Arm before listing. An unavailable list cannot hide an exact transcript record.
+    async fn watch_activity(
+        &self,
+        reference: SessionId,
+        target: &mut TerminalEntry,
+    ) -> std::io::Result<BoxFuture<'static, ()>> {
+        let registry = tokio::time::timeout(
+            CLAUDE_REQUEST_DEADLINE,
+            terminal_change(
+                target.home.config_folder(),
+                target.guest.as_ref(),
+                target.native.clone(),
+            ),
+        )
+        .await
+        .map_err(std::io::Error::from)
+        .and_then(|change| change);
+        let _one_read = self.standalone_list.lock().await;
+        target.listed = self
+            .listed_terminal(
+                &reference.to_string(),
+                std::slice::from_ref(&target.home),
+                ListPurpose::Activity,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not verify terminal activity");
+                None
+            });
+        registry
+    }
+
+    async fn request_terminal_idle(
+        &self,
+        target: &TerminalEntry,
+    ) -> Result<BoxFuture<'static, bool>, DriverError> {
+        let inboxes = &self.parts()?.establishment.task_services.inboxes;
+        let daemon_inbox = inboxes
+            .receipt_address(target.home.place())
+            .await
+            .map_err(internal)?;
+        let receiver = target.receiver().await?.ok_or_else(gone)?;
+        let notice = mint_uuid_v7().to_string();
+        let (guard, idle) = inboxes.peer_replies().listen_for_idle(notice.clone());
+        request_idle_notice(
+            &receiver,
+            daemon_inbox.as_str(),
+            &notice,
+            PermissionLevel::Ask,
+        )
+        .await
+        .map_err(internal)?;
+        Ok(Box::pin(async move {
+            let _guard = guard;
+            idle.await.is_ok()
+        }))
+    }
+
     /// Resolve the live terminal again before every page. Never reopen its path from a cursor.
     pub(crate) async fn terminal_history(
         &self,
@@ -580,6 +644,20 @@ impl ClaudeDriver {
 }
 
 impl TerminalEntry {
+    async fn appended(&self, start: u64) {
+        if let Err(error) = next_append(
+            self.home.config_folder().to_owned(),
+            self.native.clone(),
+            self.guest.clone(),
+            start,
+        )
+        .await
+        {
+            tracing::warn!(%error, "could not observe the terminal transcript");
+            std::future::pending::<()>().await;
+        }
+    }
+
     async fn receiver(&self) -> Result<Option<TerminalSession>, DriverError> {
         let entry = self.listed.as_ref().ok_or_else(gone)?;
         let reference = entry.reference.to_string();
@@ -608,7 +686,7 @@ impl TerminalEntry {
         }))
     }
 
-    async fn turn(&self, turn: &str) -> Result<(SessionWaitEnd, bool), DriverError> {
+    async fn turn(&self, turn: &str) -> Result<TerminalReply, DriverError> {
         let folder = self.home.config_folder();
         if let Some(guest) = &self.guest {
             return guest
@@ -620,11 +698,9 @@ impl TerminalEntry {
                 .await
                 .map_err(internal);
         }
-        let file = find_claude_conversation_file(folder, &self.native)
+        read_terminal_turn(folder, &self.native, turn)
             .await
-            .map_err(internal)?
-            .ok_or_else(gone)?;
-        read_terminal_turn(&file, turn).await.map_err(internal)
+            .map_err(internal)
     }
 }
 

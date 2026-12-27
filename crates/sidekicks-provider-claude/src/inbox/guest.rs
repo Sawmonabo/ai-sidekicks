@@ -27,8 +27,7 @@ use super::address::{fresh_process_socket, is_peer_socket, socket_folder, socket
 use super::listener::{bind_inbox, remove_if_socket, remove_left_sockets};
 use crate::live_sessions::{RegistryWatch, conversation_writer, terminal_session};
 use crate::session::conversation_file::{
-    find_claude_conversation_file, peer_replies, send_history, terminal_input, terminal_page,
-    terminal_receipt,
+    peer_replies, send_history, terminal_input, terminal_page, terminal_receipt,
 };
 
 static LISTENERS: LazyLock<Mutex<HashMap<Uuid, Weak<LocalSocketListener>>>> =
@@ -248,10 +247,8 @@ pub(crate) fn serve(spawner: &Spawner, mut stream: WslStream) -> BoxFuture<'_, i
                         session,
                         turn,
                     } => {
-                        let file = find_claude_conversation_file(&folder, &session)
-                            .await?
-                            .ok_or(io::ErrorKind::NotFound)?;
-                        let end = peer_replies::read_terminal_turn(&file, &turn).await?;
+                        let end =
+                            peer_replies::read_terminal_turn(&folder, &session, &turn).await?;
                         stream.reply(&end).await
                     }
                     TerminalOperation::History {
