@@ -90,6 +90,7 @@ async fn a_relaunch_records_its_binding_and_the_conversation_it_left(
         .create(
             session_id,
             resumable_binding_input(destination, second_provider()),
+            None,
         )
         .await
         .expect("the destination opens before the switch commits");
@@ -393,7 +394,7 @@ async fn port_over_a_leg(
     queue_on_test_account(database, session_id, &lead, run_id, 1);
     let leg_id = leg.id.clone();
     binding_cursors
-        .create(session_id, leg)
+        .create(session_id, leg, None)
         .await
         .expect("the leg is recorded");
     // The session is in no project, so its relaunch's leg attributes at no root.

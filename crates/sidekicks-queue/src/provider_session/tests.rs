@@ -263,6 +263,7 @@ impl Opening {
                         spawned_build("1.0.0", "/opt/provider/bin"),
                     )
                 },
+                None,
             )
             .await
             .expect("the earlier daemon's binding is recorded")

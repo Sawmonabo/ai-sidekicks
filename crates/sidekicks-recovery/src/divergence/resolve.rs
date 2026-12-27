@@ -24,7 +24,7 @@ use sidekicks_store::database::statement::run_statement;
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
-use super::{ComparedRun, OpenQuestion, RecoveryDecisionError, RecoveryDecisions};
+use super::{ComparedRun, LocalRecord, OpenQuestion, RecoveryDecisionError, RecoveryDecisions};
 
 /// The open question and its run, held until the provider act and the durable answer finish.
 pub struct RunRecoveryAnswer<'a> {
@@ -203,7 +203,12 @@ impl RunRecoveryAnswer<'_> {
                 None if hand_over => ComparedRun::InterruptedLead(&self.question),
                 None => return Err(RecoveryDecisionError::Stale),
             };
-            let (provider, params, prefix) = self
+            let LocalRecord {
+                provider,
+                params,
+                prefix,
+                guard,
+            } = self
                 .service
                 .record_params(run, Some(&self.question))
                 .await?
@@ -218,6 +223,7 @@ impl RunRecoveryAnswer<'_> {
             if outcome.question.as_ref() != Some(&self.question.payload.question) {
                 return Err(RecoveryDecisionError::Stale);
             }
+            write.statements.push(guard);
             Some((provider, params, outcome))
         } else {
             None

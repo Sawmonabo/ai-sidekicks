@@ -5,7 +5,8 @@ mod outcome;
 pub mod resolve;
 mod terminal;
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use sidekicks_approval::service::ApprovalService;
@@ -30,10 +31,11 @@ use sidekicks_provider::driver::record_reading::{
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_provider::run::state_entry::RunStateEntry;
+use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_binding};
 use sidekicks_session::checkpoints::command_windows::CommandWindows;
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
 use sidekicks_session::run::conversation_anchors::{
-    ConversationAnchorsReadError, RecoveryPrefix, read_conversation_anchors,
+    ConversationAnchorsReadError, ConversationRuns, RecoveryPrefix, read_conversation_anchors,
 };
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
@@ -43,11 +45,12 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
-use sidekicks_store::events::session::read::SessionLogReadError;
+use sidekicks_store::events::session::read::{SessionEventReads, SessionLogReadError};
 
 use crate::status::RecoveryStatusTracker;
 use outcome::Outcome;
@@ -113,6 +116,32 @@ pub enum RecoveryDecisionError {
 enum ComparedRun<'a> {
     Live(&'a LiveRun),
     InterruptedLead(&'a OpenQuestion),
+}
+
+struct LocalRecord {
+    provider: ProviderId,
+    params: ReadRecordParams,
+    prefix: RecoveryPrefix,
+    guard: WriteStatement,
+}
+
+// An import can only extend the same head under the same recorded conversation.
+fn record_guard(session: SessionId, leg: &RuntimeBinding, head: i64) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "SELECT 1 FROM runtime_bindings
+              WHERE id = ? AND updated_at = ? AND resume_handle IS ?
+                AND (SELECT MAX(sequence) FROM session_events WHERE session_id = ?) = ?",
+        ),
+        bindings: StatementBindings::Positional(vec![
+            leg.id.as_str().to_owned().into(),
+            leg.updated_at.clone().into(),
+            leg.resume_handle.clone().into(),
+            session.text().as_str().to_owned().into(),
+            head.into(),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 struct OpenQuestion {
@@ -203,7 +232,7 @@ impl RecoveryDecisions {
         &self,
         run: ComparedRun<'_>,
         open: Option<&OpenQuestion>,
-    ) -> Result<Option<(ProviderId, ReadRecordParams, RecoveryPrefix)>, RecoveryDecisionError> {
+    ) -> Result<Option<LocalRecord>, RecoveryDecisionError> {
         let (session_id, run_id, is_lead, interrupted) = match run {
             ComparedRun::Live(live) => (live.run.session_id, live.run_id, live.is_lead(), false),
             ComparedRun::InterruptedLead(question) => (
@@ -218,6 +247,8 @@ impl RecoveryDecisions {
         let status = Arc::clone(&self.status);
         self.reads
             .read(ReadLength::Long, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let reader = &snapshot;
                 let Some(bound) = read_run_provider(reader, &run_id)? else {
                     return Ok(None);
                 };
@@ -244,28 +275,24 @@ impl RecoveryDecisions {
                     };
                     resumed.subagent_id
                 };
-                let (mut anchors, prefix) = read_conversation_anchors(
+                let leg =
+                    read_binding(reader, &bound.binding_id)?.ok_or(RecoveryDecisionError::Stale)?;
+                let head =
+                    SessionEventReads::new(reader, |id| status.read_damaged_from_sequence(id))
+                        .read_head(&session_id)?
+                        .ok_or(RecoveryDecisionError::Stale)?;
+                let owners = if is_lead {
+                    ConversationRuns::lead(reader, session_id, &leg.id, head)?
+                } else {
+                    ConversationRuns::only(run_id)
+                };
+                let (anchors, prefix) = read_conversation_anchors(
                     reader,
-                    |id| status.read_damaged_from_sequence(id),
                     &session_id,
+                    head,
+                    &owners,
                     comparison.as_ref().map(FreeFormText::as_str),
                 )?;
-                let mut belongs = HashMap::from([(run_id, true)]);
-                for anchor in &anchors {
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        belongs.entry(anchor.run_id)
-                    {
-                        entry.insert(
-                            is_lead
-                                && runs
-                                    .read_run_parentage(&anchor.run_id)?
-                                    .is_some_and(|run| run.parent_run_id.is_none())
-                                && read_run_provider(reader, &anchor.run_id)?
-                                    .is_some_and(|other| other.provider == bound.provider),
-                        );
-                    }
-                }
-                anchors.retain(|anchor| belongs[&anchor.run_id]);
                 let agent_id = match RunAgentReader::new(reader).read_agent(&session_id, &run_id) {
                     Ok(agent) => agent,
                     // A run without a queued agent or any conversation entries holds no record yet.
@@ -274,9 +301,9 @@ impl RecoveryDecisions {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                Ok(Some((
-                    bound.provider,
-                    ReadRecordParams {
+                Ok(Some(LocalRecord {
+                    provider: bound.provider,
+                    params: ReadRecordParams {
                         session_id,
                         run_id,
                         agent_id,
@@ -285,7 +312,8 @@ impl RecoveryDecisions {
                         anchors: anchors.into(),
                     },
                     prefix,
-                )))
+                    guard: record_guard(session_id, &leg, head),
+                }))
             })
             .await
     }
@@ -375,7 +403,12 @@ impl RecoveryDecisions {
         let session_id = live.run.session_id;
         let _hold = self.runs.acquire(run_id).await;
         let open = self.open_question(session_id, run_id).await?;
-        let Some((provider, params, prefix)) = self
+        let Some(LocalRecord {
+            provider,
+            params,
+            prefix,
+            guard,
+        }) = self
             .record_params(ComparedRun::Live(live), open.as_ref())
             .await?
         else {
@@ -417,6 +450,7 @@ impl RecoveryDecisions {
         } else {
             RunWriteCompanions::default()
         };
+        write.statements.push(guard);
         if !same_question {
             for step in &outcome.read_only {
                 written_items

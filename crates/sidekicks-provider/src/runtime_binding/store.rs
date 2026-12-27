@@ -50,6 +50,7 @@ use crate::output_validation::{
 };
 
 mod account;
+mod lineage;
 pub mod metadata;
 pub mod reported_tool_servers;
 mod spawn_config;
@@ -127,12 +128,12 @@ const UPDATE_BINDING_SQL: &str = "
 const INSERT_RELAUNCHED_BINDING_SQL: &str = "
   INSERT INTO runtime_bindings
     (id, run_id, provider_name, contract_version, cli_version_raw, cli_version_semver,
-     resume_handle, spawn_config, runtime_metadata, created_at, updated_at)
+     resume_handle, spawn_config, runtime_metadata, created_at, updated_at, conversation_origin)
   SELECT @id, run_id, provider_name, contract_version, @cli_version_raw, @cli_version_semver,
          @resume_handle,
          json_set(spawn_config, @path_member, @resolved_executable_path),
          json_patch(runtime_metadata, @route_patch),
-         @timestamp, @timestamp
+         @timestamp, @timestamp, coalesce(conversation_origin, id)
     FROM runtime_bindings
    WHERE id = @predecessor_id";
 

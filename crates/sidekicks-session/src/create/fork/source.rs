@@ -50,6 +50,7 @@ use crate::checkpoints::store::kept::{
 use crate::console_state::read_session_auto_memory;
 use crate::permission_level::{SessionPermission, read_session_permission_level};
 use crate::run::agent::{SessionLead, lead_binding_guard, read_lead_revision};
+use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::ids::read_agent_run_ids;
 use crate::run::stored_leg::{read_lead_binding_on, runtime_payer_guard};
 use crate::service::{SessionReadRecord, read_session_record_and_permission};
@@ -79,6 +80,7 @@ pub(super) struct Source {
     pub(super) title: String,
     pub(super) lead: SessionLead,
     pub(super) binding: RuntimeBinding,
+    pub(super) owners: Arc<ConversationRuns>,
     revision: i64,
     generation: Option<CredentialGeneration>,
     pub(super) project: Option<ProjectSource>,
@@ -246,6 +248,7 @@ fn read_source(
     };
     let anchor = encode_event_cursor(sequence).map_err(|error| invalid().with_source(error))?;
     let runs: HashSet<_> = runs.into_iter().collect();
+    let owners = Arc::new(ConversationRuns::lead(reader, id, &binding.id, sequence)?);
     let points = list_checkpoints(reader, damaged, id)?;
     let mut turns = HashSet::new();
     let mut last = pressed.checkpoint;
@@ -256,8 +259,10 @@ fn read_source(
             continue;
         }
         if i64::from(point.message_sequence) <= sequence {
-            turns.insert((point.run_id, point.turn_number));
-            last = point;
+            if owners.contains(point.run_id) {
+                turns.insert((point.run_id, point.turn_number));
+                last = point;
+            }
         } else if let Some(row) = events
             .read_at_sequences(&id, &[i64::from(point.message_sequence)])?
             .pop()
@@ -313,6 +318,7 @@ fn read_source(
         turn_count: SafeInt::from_usize(turns.len()),
         lead,
         binding,
+        owners,
         revision,
         generation,
         anchor,

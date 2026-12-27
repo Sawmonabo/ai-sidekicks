@@ -25,6 +25,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
@@ -35,7 +36,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_provider::run::posture::compose_execution_posture;
 use sidekicks_provider::runtime_binding::store::{
-    CreateRuntimeBindingInput, RuntimeBinding, compose_binding_insert, mint_runtime_binding_id,
+    CreateRuntimeBindingInput, RuntimeBinding, compose_binding_insert,
 };
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -196,7 +197,12 @@ impl SessionForks {
             .await?;
         let session_id = SessionId::try_from(mint_uuid_v7()).expect("a minted session id");
         let history = self
-            .history(request.session_id, source.sequence, session_id)
+            .history(
+                request.session_id,
+                source.sequence,
+                session_id,
+                Arc::clone(&source.owners),
+            )
             .await?;
         let caller_level = if let Some(settings) = settings {
             if settings.provider != source.binding.provider_name {
@@ -522,7 +528,7 @@ impl SessionForks {
         prelude.push(inherit_switch_offs(request.session_id, session_id));
         prelude.append(&mut history.statements);
         let (binding_row, _) = compose_binding_insert(CreateRuntimeBindingInput {
-            id: mint_runtime_binding_id(),
+            id: history.binding_id.clone(),
             run_id: history.lead_run,
             provider_name: source.binding.provider_name.clone(),
             contract_version: source.binding.contract_version.clone(),
@@ -552,6 +558,10 @@ impl SessionForks {
             SessionEventLinkage {
                 transactional_prelude: prelude,
                 occurred_at: Some(created_at),
+                correlation_id: Some(
+                    FreeFormText::new(history.binding_id.as_str().to_owned())
+                        .expect("a minted binding id fits"),
+                ),
                 ..SessionEventLinkage::default()
             },
         )];

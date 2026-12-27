@@ -434,6 +434,8 @@ CREATE TABLE runtime_bindings (
   spawn_config        TEXT NOT NULL DEFAULT '{}', -- JSON: daemon-owned record of the spawn-bound configuration realized at process spawn (executionPosture / callbackTools / outputSchema plus providerAccountId, maxStepsPerTurn and resolvedExecutablePath — each valued by Plan-003 T3.45 / T3.18 / T3.23); written at every spawn — the durable source recovery re-reads to reconstruct ResumeSessionParams' data legs without the original client request (function legs re-injected fresh, never stored). Daemon-constructed, so no provider-string CHECK — same trust class as runtime_metadata below
   runtime_metadata    TEXT NOT NULL DEFAULT '{}', -- JSON: provider-specific recovery data
   reported_tool_servers TEXT,                   -- JSON: the tool servers the binding's process last reported, each name, status and failure reason, which a session with no process lists; written only by a driver whose switch of a tool server is the project's, NULL for every other driver's binding and until the process first reports
+  -- A continuation carries the first binding's id. A fresh conversation starts its own line.
+  conversation_origin TEXT,
   -- The recovery question, original binding, request and conversation digests, and delivery phase.
   -- Cleared with settlement or retirement of the unused destination.
   recovery_hand_over  TEXT CHECK(recovery_hand_over IS NULL OR json_valid(recovery_hand_over)),
@@ -442,6 +444,7 @@ CREATE TABLE runtime_bindings (
 ) STRICT;
 
 CREATE INDEX idx_runtime_bindings_run ON runtime_bindings(run_id);
+CREATE INDEX idx_runtime_bindings_origin ON runtime_bindings(coalesce(conversation_origin, id));
 CREATE INDEX idx_runtime_bindings_pending ON runtime_bindings(run_id)
   WHERE recovery_hand_over IS NOT NULL;
 CREATE INDEX idx_runtime_bindings_conversation ON runtime_bindings(provider_name, resume_handle)

@@ -657,6 +657,7 @@ impl Fixture {
             .create(
                 self.session_id,
                 resumable_binding_input(run_id, first_provider()),
+                None,
             )
             .await
             .expect("the opening's leg is recorded");

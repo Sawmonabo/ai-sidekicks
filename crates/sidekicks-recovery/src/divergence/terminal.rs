@@ -1,8 +1,6 @@
 //! A finished lead can return with more history but has no live turn to
 //! interrupt or finalize. Its original binding owns the comparison and answer.
 
-use std::borrow::Cow;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use sidekicks_contracts::event::session::SessionEvent;
@@ -20,20 +18,24 @@ use sidekicks_provider::driver::import::{ReturnRead, ReturnedConversation};
 use sidekicks_provider::driver::record_reading::ConversationAnchor;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_messages::WriterRead;
-use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_bindings_of_runs};
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_session::create::import::ImportedLead;
 use sidekicks_session::run::agent::SessionLead;
-use sidekicks_session::run::conversation_anchors::{RecoveryPrefix, read_conversation_anchors};
+use sidekicks_session::run::conversation_anchors::{
+    ConversationRuns, RecoveryPrefix, read_conversation_anchors,
+};
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_session::run::stored_leg::{read_lead_binding_on, runtime_payer_guard};
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::SessionEventReads;
 
 use super::outcome::{append_unseen, unseen_ranges};
-use super::{OpenQuestion, RecoveryDecisionError as Error, RecoveryDecisions, link_import};
+use super::{
+    OpenQuestion, RecoveryDecisionError as Error, RecoveryDecisions, link_import, record_guard,
+};
 
 struct Desktop {
     session_id: SessionId,
@@ -54,21 +56,7 @@ impl Desktop {
                 true,
                 Some((&self.leg.id, &self.leg.spawn_config.provider_account_id)),
             ),
-            WriteStatement {
-                sql: Cow::Borrowed(
-                    "SELECT 1 FROM runtime_bindings
-                  WHERE id = ? AND updated_at = ? AND resume_handle = ?
-                  AND (SELECT MAX(sequence) FROM session_events WHERE session_id = ?) = ?",
-                ),
-                bindings: StatementBindings::Positional(vec![
-                    self.leg.id.as_str().to_owned().into(),
-                    self.leg.updated_at.clone().into(),
-                    self.leg.resume_handle.clone().unwrap_or_default().into(),
-                    self.session_id.text().as_str().to_owned().into(),
-                    self.head.into(),
-                ]),
-                expected_row_count: Some(1),
-            },
+            record_guard(self.session_id, &self.leg, self.head),
         ]
     }
 
@@ -82,7 +70,7 @@ impl Desktop {
                 session_id: self.session_id,
                 binding: &self.leg,
                 anchors: &self.anchors,
-                previous: self.prefix.terminal_tip(self.leg.run_id),
+                previous: self.prefix.terminal_tip(),
             })
             .await?;
         if !matches!(
@@ -120,6 +108,8 @@ impl RecoveryDecisions {
                 if status.read_damaged_from_sequence(&session_id).is_some() {
                     return Err(Error::Stale);
                 }
+                let snapshot = reader.unchecked_transaction()?;
+                let reader = &snapshot;
                 let events = SessionEventReads::new(reader, |_| None);
                 let head = events.read_head(&session_id)?.ok_or(Error::Stale)?;
                 let selected = read_lead_binding_on(
@@ -139,31 +129,10 @@ impl RecoveryDecisions {
                     // Live turns have the normal recovery path, including receipts and approvals.
                     return Ok(None);
                 }
-                let (mut anchors, prefix) =
-                    read_conversation_anchors(reader, |_| None, &session_id, None)?;
-                // A rollback may have removed the entire last run. Keep earlier
-                // desktop anchors only on the same provider, home and native id,
-                // within this session's execution place.
-                let home = driver.conversation_home(&leg).ok_or(Error::Stale)?;
-                let prior: HashSet<_> = anchors
-                    .iter()
-                    .map(|anchor| prefix.binding_run(anchor.run_id))
-                    .filter(|run| *run != leg.run_id)
-                    .collect();
-                let ids: Vec<_> = prior.into_iter().collect();
-                let mut matching = HashSet::from([leg.run_id]);
-                for other in read_bindings_of_runs(reader, &ids)? {
-                    if other.provider_name == leg.provider_name
-                        && other.resume_handle == leg.resume_handle
-                        && driver.conversation_home(&other).as_ref() == Some(&home)
-                    {
-                        matching.insert(other.run_id);
-                    }
-                }
-                anchors.retain(|anchor| matching.contains(&prefix.binding_run(anchor.run_id)));
-                if events.read_head(&session_id)? != Some(head) {
-                    return Err(Error::Stale);
-                }
+                driver.conversation_home(&leg).ok_or(Error::Stale)?;
+                let owners = ConversationRuns::lead(reader, session_id, &leg.id, head)?;
+                let (anchors, prefix) =
+                    read_conversation_anchors(reader, &session_id, head, &owners, None)?;
                 let mut lead = selected.lead;
                 lead.binding.provider_name = leg.provider_name.clone();
                 Ok(Some(Desktop {
@@ -217,7 +186,7 @@ impl RecoveryDecisions {
             || !record.kept_previous
             || record.through != desktop.anchors.len()
             || (desktop.anchors.is_empty()
-                && desktop.prefix.terminal_tip(run_id).is_none()
+                && desktop.prefix.terminal_tip().is_none()
                 && !record.turns.is_empty())
         {
             let question = Desktop::question(&record)?;

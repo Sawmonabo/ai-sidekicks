@@ -33,7 +33,7 @@ use crate::divergence::{RecoveryDecisionError, RecoveryDecisions};
 pub(crate) mod receipts;
 
 /// The run, queue and recovery history statements the resumed runs share.
-pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 6;
+pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 9;
 
 /// What the resumed runs' finalize reads, writes and calls through.
 pub struct ResumedRunsFinalizeDeps {

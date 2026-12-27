@@ -469,6 +469,7 @@ impl Fixture {
                         spawned_build("2.0.0", "/opt/provider/bin"),
                     )
                 },
+                None,
             )
             .await
             .expect("the binding is recorded");

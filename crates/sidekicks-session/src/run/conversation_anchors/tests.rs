@@ -1,10 +1,10 @@
 use serde_json::json;
 use sidekicks_contracts::run::queue::QueueItemId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::record_reading::{ConversationAnchor, RecordAnchor};
+use sidekicks_store::events::session::read::SessionEventReads;
 use sidekicks_store::events::test_log::SessionTestLog;
 
-use super::read_conversation_anchors;
+use super::{ConversationRuns, read_conversation_anchors};
 use crate::run::engine::tests::minted_item;
 use crate::run::schema::schema_parts;
 
@@ -98,8 +98,19 @@ fn two_turns_read_oldest_first_and_a_superseded_turn_is_left_out() {
     queue_item_event("agent.queueItem.canceled", canceled_item, "canceled");
 
     let reader = log.reader();
-    let (anchors, _) = read_conversation_anchors(&reader, |_: &SessionId| None, &session_id, None)
-        .expect("the anchors read");
+    let snapshot = reader.unchecked_transaction().expect("a snapshot");
+    let head = SessionEventReads::new(&snapshot, |_| None)
+        .read_head(&session_id)
+        .expect("the log reads")
+        .expect("a head");
+    let (anchors, _) = read_conversation_anchors(
+        &snapshot,
+        &session_id,
+        head,
+        &ConversationRuns::only(run_id),
+        None,
+    )
+    .expect("the anchors read");
 
     let anchor = |anchor: RecordAnchor, sequence: i64| ConversationAnchor {
         anchor,

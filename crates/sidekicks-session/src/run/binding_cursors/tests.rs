@@ -46,7 +46,7 @@ async fn a_session_closed_while_its_opens_read_opens_no_cursor() {
     let run_id = harness.run();
     let leg = harness
         .cursors
-        .create(harness.session_id, binding_of(run_id))
+        .create(harness.session_id, binding_of(run_id), None)
         .await
         .expect("the binding is recorded");
     let (minted, relaunched, opened) = (
@@ -118,7 +118,7 @@ async fn a_relaunch_dropped_before_its_record_ends_the_writes_waiting_on_its_bin
     let run_id = harness.run();
     let leg = harness
         .cursors
-        .create(harness.session_id, binding_of(run_id))
+        .create(harness.session_id, binding_of(run_id), None)
         .await
         .expect("the binding is recorded");
     let minted = binding_of(run_id).id;
@@ -345,6 +345,7 @@ async fn a_run_pinned_to_another_account_stays_on_it_when_its_lead_moves() {
                 },
                 ..binding_of(pinned_here)
             },
+            None,
         )
         .await
         .expect("the binding is recorded")
@@ -521,7 +522,7 @@ impl Harness {
             ..binding_of(run_id)
         };
         self.cursors
-            .create(self.session_id, input)
+            .create(self.session_id, input, None)
             .await
             .expect("the binding is recorded")
             .id

@@ -72,6 +72,8 @@ CREATE TABLE runtime_bindings (
   -- lists. Written only by a driver whose switch of a tool server is the project's; NULL for every
   -- other driver's binding and until the process first reports.
   reported_tool_servers TEXT,
+  -- A continuation carries the first binding's id. A fresh conversation starts its own line.
+  conversation_origin TEXT,
   -- The recovery question, original binding, request and conversation digests, and delivery phase.
   -- Cleared with settlement or retirement of the unused destination.
   recovery_hand_over  TEXT CHECK(recovery_hand_over IS NULL OR json_valid(recovery_hand_over)),
@@ -80,6 +82,7 @@ CREATE TABLE runtime_bindings (
 ) STRICT;
 
 CREATE INDEX idx_runtime_bindings_run ON runtime_bindings(run_id);
+CREATE INDEX idx_runtime_bindings_origin ON runtime_bindings(coalesce(conversation_origin, id));
 CREATE INDEX idx_runtime_bindings_pending ON runtime_bindings(run_id)
   WHERE recovery_hand_over IS NOT NULL;
 CREATE INDEX idx_runtime_bindings_conversation ON runtime_bindings(provider_name, resume_handle)

@@ -14,6 +14,7 @@ use sidekicks_contracts::cloud::CloudTaskLink;
 use sidekicks_contracts::event::envelope::{HydratedSessionEvent, HydratedSessionEventContent};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::events::{
     AgentRunStoppedNewState, AgentRunStoppedPayload, AgentTurnInterruptedPayload, TurnEndOrigin,
 };
@@ -30,6 +31,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -48,6 +50,7 @@ use crate::checkpoints::fork::ForkPoint;
 use crate::checkpoints::store::insert_checkpoint_statement;
 use crate::checkpoints::store::kept::list_checkpoints;
 use crate::queue_store::{QueueItemBody, QueueItemReader};
+use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::projection::{
     RunsProjection, retry_advance_of, state_change_swap_of, swap_run_state_statement,
 };
@@ -56,6 +59,7 @@ use crate::run::projection::{
 pub(super) struct History {
     pub(super) main_agent: AgentSubscribeEntry,
     pub(super) lead_run: RunId,
+    pub(super) binding_id: RuntimeBindingId,
     pub(super) points: Vec<ForkPoint>,
     pub(super) appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
     pub(super) statements: Vec<WriteStatement>,
@@ -68,13 +72,14 @@ impl SessionForks {
         parent: SessionId,
         through: i64,
         fork: SessionId,
+        owners: Arc<ConversationRuns>,
     ) -> Result<History, ForkError> {
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         self.creation
             .reads
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
-                read_history(&snapshot, &*damaged, parent, through, fork)
+                read_history(&snapshot, &*damaged, parent, through, fork, owners)
             })
             .await
     }
@@ -90,6 +95,8 @@ struct Prefix {
     session_id: SessionId,
     agent: Option<AgentSubscribeEntry>,
     lead_run: Option<RunId>,
+    binding_id: RuntimeBindingId,
+    owners: Arc<ConversationRuns>,
     ids: HashMap<String, String>,
     sequences: HashMap<i64, SafeInt<0>>,
     next_sequence: usize,
@@ -106,11 +113,14 @@ fn read_history(
     parent: SessionId,
     through: i64,
     fork: SessionId,
+    owners: Arc<ConversationRuns>,
 ) -> Result<History, ForkError> {
     let mut prefix = Prefix {
         session_id: fork,
         agent: None,
         lead_run: None,
+        binding_id: mint_runtime_binding_id(),
+        owners,
         ids: HashMap::from([(parent.to_string(), fork.to_string())]),
         sequences: HashMap::new(),
         // The fork's own session.created occupies sequence zero.
@@ -174,6 +184,7 @@ fn read_history(
     prefix.settle()?;
     Ok(History {
         points,
+        binding_id: prefix.binding_id,
         main_agent: prefix
             .agent
             .ok_or_else(|| refused("The session has no lead"))?,
@@ -234,6 +245,30 @@ impl Prefix {
             return Ok(());
         }
         let kind = original.event_type();
+        // The operation that creates this copy also creates its inherited runs. Preserve
+        // unrelated correlations, notably imports that point to their own boundary marker.
+        let carried = if let SessionEvent::AgentRunQueued(queued) = &original {
+            let run = queued.run_id();
+            let carried = self.owners.contains(run) && queued.parent_run_id().is_none();
+            if carried && (envelope.correlation_id.is_none() || self.owners.inherited(run)) {
+                envelope.correlation_id = Some(
+                    FreeFormText::new(self.binding_id.as_str().to_owned())
+                        .expect("a minted binding id fits"),
+                );
+            }
+            carried
+        } else {
+            false
+        };
+        if matches!(
+            kind,
+            SessionEventType::AgentRunRecoveryStepsAdded
+                | SessionEventType::AgentRunRecoveryResolved
+        ) {
+            envelope
+                .causation_id
+                .get_or_insert_with(|| envelope.id.clone());
+        }
         let item = if let SessionEvent::UserMessageSent(prompt) = &original {
             prompt.queue_item_id
         } else {
@@ -296,6 +331,9 @@ impl Prefix {
             .apply(&envelope, &event, &mut self.statements)?;
         self.helpers
             .apply(&envelope, &event, &mut self.statements)?;
+        if carried && let SessionEvent::AgentRunQueued(queued) = &event {
+            self.lead_run = Some(queued.run_id());
+        }
         self.observe(&event)?;
         let mut linkage = SessionEventLinkage {
             correlation_id: envelope.correlation_id,
@@ -423,9 +461,6 @@ impl Prefix {
                     turn: None,
                 },
             );
-            if queued.parent_run_id().is_none() {
-                self.lead_run = Some(queued.run_id());
-            }
         }
         let Some(stamp) = event.run() else {
             return Ok(());

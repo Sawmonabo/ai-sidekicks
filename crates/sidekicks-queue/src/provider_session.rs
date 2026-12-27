@@ -632,6 +632,7 @@ impl ProviderSessions {
                     // usage report keeps what the leg's provider stored, its fixed start among it.
                     runtime_metadata: current.runtime_metadata,
                 },
+                Some(&current.id),
             )
             .await?;
         Ok((binding.id, lead))

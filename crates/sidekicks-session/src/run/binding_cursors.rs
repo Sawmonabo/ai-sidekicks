@@ -318,16 +318,21 @@ impl RunBindingCursors {
     /// and with the store's or the read's failure, recording nothing (a row written before the
     /// read failed is removed, or [`RunBindingCursorError::RowNotRemoved`] says it stays), and
     /// with [`RunBindingCursorError::SessionClosed`] for a session that closed meanwhile, its row
-    /// recorded and no cursor opened.
+    /// recorded and no cursor opened. A run continuing an open conversation names the exact
+    /// predecessor that supplied its handle.
     pub async fn create(
         &self,
         session_id: SessionId,
         input: CreateRuntimeBindingInput,
+        predecessor: Option<&RuntimeBindingId>,
     ) -> Result<RuntimeBinding, RunBindingCursorError> {
         let _in_flight = self.begin(session_id);
         let run_id = input.run_id;
         self.read_held_run(run_id).await?;
-        let binding = self.store.create(input).await?;
+        let binding = match predecessor {
+            Some(id) => self.store.continue_run(input, id).await?,
+            None => self.store.create(input).await?,
+        };
         // Read after the write, so a rollback committed while the row was written moves the
         // cursor into the epoch it opened; a failed read removes the row it would have opened on.
         let (run, standing) = match self.read_held_run(run_id).await {

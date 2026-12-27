@@ -3,11 +3,13 @@
 //! accepted rollback superseded left out.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::LazyLock;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction, named_params};
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::{RunRecoveryChoice, RunRecoveryQuestion};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -20,15 +22,15 @@ use sidekicks_contracts::transcript::turn_attribution::{
 use sidekicks_provider::driver::record_reading::{
     ConversationAnchor, ProviderStep, RecordAnchor, StepEffect,
 };
+use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::insert::{
     PROVIDER_MESSAGE_ID_PAYLOAD_KEY, TOOL_CALL_ID_PAYLOAD_KEY,
 };
 use sidekicks_store::events::session::read::{
-    SessionEventFilter, SessionEventReads, SessionLogReadError,
+    SessionEventFilter, SessionEventReads, SessionLogReadError, readable_event_sql,
 };
 
 use crate::checkpoints::store::kept::read_provider_message_id;
-use crate::service::NO_LIMIT;
 use crate::transcript::turn_attribution::{
     RunTurnReads, SessionTurnAttribution, TurnAttributionError,
 };
@@ -47,7 +49,7 @@ const RESOLVED_EVENT_TYPE: &str = SessionEventType::AgentRunRecoveryResolved.as_
 // The events an anchor or a turn's position comes from: the person's messages, the run that took
 // each and the ones canceled before delivery, the turn starts and steers that place them, the
 // rollbacks that cut them, and the steps.
-const ANCHOR_EVENT_TYPES: [&str; 13] = [
+const ANCHOR_EVENT_TYPES: [&str; 9] = [
     USER_MESSAGE_SENT_EVENT_TYPE,
     QUEUE_ITEM_ADMITTED_EVENT_TYPE,
     QUEUE_ITEM_CANCELED_EVENT_TYPE,
@@ -57,32 +59,112 @@ const ANCHOR_EVENT_TYPES: [&str; 13] = [
     TOOL_CALL_OPENING_EVENT_TYPE,
     AGENT_MESSAGE_SENT_EVENT_TYPE,
     THINKING_EVENT_TYPE,
+];
+
+const RECOVERY_EVENT_TYPES: [&str; 4] = [
     UNSEEN_EVENT_TYPE,
     ADDED_EVENT_TYPE,
     REQUESTED_EVENT_TYPE,
     RESOLVED_EVENT_TYPE,
 ];
 
+/// Runs that actually contributed to the selected conversation in this session.
+pub struct ConversationRuns {
+    bound: HashSet<RunId>,
+    copied: HashSet<RunId>,
+}
+
+impl ConversationRuns {
+    /// A helper never inherits the lead's record, even when it shares the process binding.
+    pub fn only(run: RunId) -> Self {
+        Self {
+            bound: HashSet::from([run]),
+            copied: HashSet::new(),
+        }
+    }
+
+    /// Read the continuing lead bindings and any runs carried by this session's own
+    /// fork operation. Fail if the requested binding or its stored runs cannot be read.
+    pub fn lead(
+        reader: &Connection,
+        session: SessionId,
+        binding: &RuntimeBindingId,
+        head: i64,
+    ) -> rusqlite::Result<Self> {
+        let (origin, provider): (String, String) = reader
+            .prepare_cached(
+                "SELECT coalesce(binding.conversation_origin, binding.id), binding.provider_name
+               FROM runtime_bindings binding JOIN runs ON runs.run_id = binding.run_id
+              WHERE binding.id = ? AND runs.session_id = ? AND runs.parent_run_id IS NULL",
+            )?
+            .query_row([binding.as_str(), session.text().as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        let mut statement = reader.prepare_cached(
+            "SELECT DISTINCT binding.run_id FROM runtime_bindings binding
+               JOIN runs ON runs.run_id = binding.run_id
+              WHERE coalesce(binding.conversation_origin, binding.id) = ?
+                AND binding.provider_name = ? AND runs.session_id = ? AND runs.parent_run_id IS NULL",
+        )?;
+        let bound = statement
+            .query_map(
+                [origin.as_str(), provider.as_str(), session.text().as_str()],
+                |row| text_column(row, 0, |id| RunId::new(&id)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        // Only a copied session's birth correlates its inherited runs with a new binding.
+        // A later fresh hand-over in this very session has a different origin.
+        static COPIED: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT queued.run_id FROM session_events queued
+              WHERE queued.session_id = @session AND queued.type = @queued
+                AND queued.correlation_id = @origin AND {}
+                AND EXISTS (SELECT 1 FROM session_events birth
+                             WHERE birth.session_id = @session AND birth.type = @created
+                               AND birth.correlation_id = @origin AND {})",
+                readable_event_sql("queued"),
+                readable_event_sql("birth"),
+            )
+        });
+        let mut statement = reader.prepare_cached(&COPIED)?;
+        let copied = statement
+            .query_map(
+                named_params! {
+                    "@session": session.text().as_str(), "@origin": origin,
+                    "@queued": SessionEventType::AgentRunQueued.as_str(),
+                    "@created": SessionEventType::SessionCreated.as_str(), "@read_bound": head + 1,
+                },
+                |row| text_column(row, 0, |id| RunId::new(&id)),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self { bound, copied })
+    }
+
+    /// The run was recorded directly or carried by a copy of this same branch.
+    pub(crate) fn contains(&self, run: RunId) -> bool {
+        self.bound.contains(&run) || self.copied.contains(&run)
+    }
+
+    /// The queued event already belongs to a copy operation and may be rekeyed again.
+    pub(crate) fn inherited(&self, run: RunId) -> bool {
+        self.copied.contains(&run)
+    }
+}
+
 /// What the pending comparison already wrote. While the person decides, compare from
 /// the original local record and keep newly imported rows out of that agreement.
 #[derive(Default)]
 pub struct RecoveryPrefix {
     added_steps: u64,
-    terminal_tips: HashMap<RunId, String>,
-    terminal_owners: HashMap<RunId, RunId>,
+    terminal_tip: Option<String>,
     imported: Vec<(SessionEventType, String)>,
     unseen: HashMap<RunId, Vec<std::ops::Range<i64>>>,
 }
 
 impl RecoveryPrefix {
     /// The last accepted terminal boundary on a finished desktop leg.
-    pub fn terminal_tip(&self, run: RunId) -> Option<&str> {
-        self.terminal_tips.get(&run).map(String::as_str)
-    }
-
-    /// Imported turns have their own run ids but share the original conversation's binding.
-    pub fn binding_run(&self, run: RunId) -> RunId {
-        self.terminal_owners.get(&run).copied().unwrap_or(run)
+    pub fn terminal_tip(&self) -> Option<&str> {
+        self.terminal_tip.as_deref()
     }
 
     /// Consume exactly the recorded number of steps in provider order. One message
@@ -164,32 +246,48 @@ pub enum ConversationAnchorsReadError {
     },
 }
 
-/// The session's anchors in its log, oldest first, each with its run and sequence: each turn's
-/// opening by the queued message the person sent, at that message, under the run that took it;
-/// each tool call by its id; and each reply or recovered thought by the provider's id. A
-/// turn superseded or outside the provider's context, its steps and a message canceled before delivery
-/// are left out, so a run that advanced past a rollback reads at its advanced position. The read
-/// takes the whole log, from relaunch to relaunch alike, in one snapshot, none past a damaged
-/// session's last good point (`read_damaged_from_sequence`, `None` for a session that reads
-/// whole). Fails with [`ConversationAnchorsReadError`] when a read fails or a stored event does
-/// not match its contract. For a pending provider question, `comparison` identifies
-/// the atomic import whose effects must be kept separate from the original anchors.
-pub fn read_conversation_anchors(
-    reader: &Connection,
-    read_damaged_from_sequence: impl Fn(&SessionId) -> Option<i64>,
+// Keep only a page of envelopes. Neither pass loads transcript bodies. The caller holds
+// one snapshot across selection, both passes and attribution of superseded turns.
+fn visit(
+    reader: &Transaction<'_>,
     session_id: &SessionId,
+    head: i64,
+    event_types: &[&str],
+    mut take: impl FnMut(&EventEnvelope) -> Result<(), ConversationAnchorsReadError>,
+) -> Result<(), ConversationAnchorsReadError> {
+    const PAGE_ROWS: i64 = 64;
+    let reads = SessionEventReads::new(reader, |_| None);
+    let mut last = START_OF_LOG_POSITION;
+    while last < head {
+        let page = reads.read_after(
+            session_id,
+            last,
+            PAGE_ROWS,
+            SessionEventFilter {
+                event_types: Some(event_types),
+                before_sequence: Some(head + 1),
+                is_sparse: event_types == RECOVERY_EVENT_TYPES,
+            },
+        )?;
+        let Some(end) = page.last() else { break };
+        last = i64::from(end.sequence);
+        for event in &page {
+            take(event)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read this conversation's anchors through the snapshot's last readable sequence, retaining
+/// the original run and log position. A pending comparison's own writes remain separate.
+/// Fails on an unreadable event, turn attribution or database error.
+pub fn read_conversation_anchors(
+    reader: &Transaction<'_>,
+    session_id: &SessionId,
+    head: i64,
+    owners: &ConversationRuns,
     comparison: Option<&str>,
 ) -> Result<(Vec<ConversationAnchor>, RecoveryPrefix), ConversationAnchorsReadError> {
-    let snapshot = reader.unchecked_transaction()?;
-    let events = SessionEventReads::new(reader, &read_damaged_from_sequence).read_after(
-        session_id,
-        START_OF_LOG_POSITION,
-        NO_LIMIT,
-        SessionEventFilter {
-            event_types: Some(&ANCHOR_EVENT_TYPES),
-            ..SessionEventFilter::default()
-        },
-    )?;
     let belongs = |event: &EventEnvelope| {
         comparison.is_some_and(|id| {
             event
@@ -199,10 +297,10 @@ pub fn read_conversation_anchors(
         })
     };
     let mut prefix = RecoveryPrefix::default();
-    let mut imports = HashSet::new();
+    let mut imports = HashMap::<RunId, HashSet<String>>::new();
     let mut decisions = HashMap::new();
-    let mut terminal_imports = HashMap::new();
-    for event in &events {
+    let mut terminal_imports = HashSet::new();
+    visit(reader, session_id, head, &RECOVERY_EVENT_TYPES, |event| {
         let sequence = i64::from(event.sequence);
         let operation = event.correlation_id.as_ref().map(|id| id.as_str());
         match event.event_type.as_str() {
@@ -210,6 +308,9 @@ pub fn read_conversation_anchors(
                 if let SessionEvent::AgentRunRecoveryRequested(request) =
                     strict_event_of(event, sequence)?
                 {
+                    if !owners.contains(request.run_id) {
+                        return Ok(());
+                    }
                     decisions.remove(&request.run_id);
                     if let RunRecoveryQuestion::TerminalChanged { terminal_tip, .. } =
                         request.question
@@ -236,17 +337,24 @@ pub fn read_conversation_anchors(
                 else {
                     return Err(ConversationAnchorsReadError::NotOfItsType { sequence });
                 };
+                if !owners.contains(added.run_id) {
+                    return Ok(());
+                }
                 if let Some(terminal) = added.terminal {
                     if let Some(operation) = operation {
-                        terminal_imports.insert(operation, added.run_id);
+                        terminal_imports.insert(operation.to_owned());
                     }
-                    prefix
-                        .terminal_tips
-                        .insert(added.run_id, terminal.tip.as_str().to_owned());
+                    // A copy carries the rows, but not a receipt naming the parent's native file.
+                    if event.causation_id.is_none() {
+                        prefix.terminal_tip = Some(terminal.tip.as_str().to_owned());
+                    }
                 } else if belongs(event) {
                     prefix.added_steps = prefix.added_steps.saturating_add(added.count.get());
                 } else if let Some(operation) = operation {
-                    imports.insert((added.run_id, operation));
+                    imports
+                        .entry(added.run_id)
+                        .or_default()
+                        .insert(operation.to_owned());
                 }
             }
             RESOLVED_EVENT_TYPE => {
@@ -255,31 +363,36 @@ pub fn read_conversation_anchors(
                 else {
                     return Err(ConversationAnchorsReadError::NotOfItsType { sequence });
                 };
+                if !owners.contains(answer.run_id) {
+                    return Ok(());
+                }
                 if let Some(tip) = decisions.remove(&answer.run_id)
                     && answer.choice == RunRecoveryChoice::ContinueProvider
+                    && event.causation_id.is_none()
                 {
-                    prefix.terminal_tips.insert(answer.run_id, tip);
+                    prefix.terminal_tip = Some(tip);
                 }
                 if answer.choice == RunRecoveryChoice::KeepProvider
                     && let Some(operation) = operation
                 {
-                    imports.insert((answer.run_id, operation));
+                    imports
+                        .entry(answer.run_id)
+                        .or_default()
+                        .insert(operation.to_owned());
                 }
             }
             _ => {}
         }
-    }
-    let reads = RunTurnReads::new(reader, &read_damaged_from_sequence);
+        Ok(())
+    })?;
+    let reads = RunTurnReads::new(reader, move |_| Some(head + 1));
     let mut attribution = SessionTurnAttribution::new(*session_id);
     let mut anchors = Vec::new();
     let mut openings = TurnOpenings::default();
     let mut seen_provider_message_ids = HashSet::new();
-    for event in &events {
+    visit(reader, session_id, head, &ANCHOR_EVENT_TYPES, |event| {
         let sequence = i64::from(event.sequence);
         match event.event_type.as_str() {
-            UNSEEN_EVENT_TYPE | ADDED_EVENT_TYPE | REQUESTED_EVENT_TYPE | RESOLVED_EVENT_TYPE => {
-                continue;
-            }
             USER_MESSAGE_SENT_EVENT_TYPE => {
                 let SessionEvent::UserMessageSent(sent) = strict_event_of(event, sequence)? else {
                     return Err(ConversationAnchorsReadError::NotOfItsType { sequence });
@@ -290,7 +403,7 @@ pub fn read_conversation_anchors(
                         .sent_sequence_by_item
                         .insert(queue_item_id, sequence);
                 }
-                continue;
+                return Ok(());
             }
             QUEUE_ITEM_ADMITTED_EVENT_TYPE => {
                 let SessionEvent::AgentQueueItemAdmitted(admitted) =
@@ -298,12 +411,15 @@ pub fn read_conversation_anchors(
                 else {
                     return Err(ConversationAnchorsReadError::NotOfItsType { sequence });
                 };
+                if !owners.contains(admitted.run_id) {
+                    return Ok(());
+                }
                 openings
                     .waiting_by_run_id
                     .entry(admitted.run_id)
                     .or_default()
                     .push_back(admitted.queue_item_id);
-                continue;
+                return Ok(());
             }
             QUEUE_ITEM_CANCELED_EVENT_TYPE => {
                 let SessionEvent::AgentQueueItemCanceled(canceled) =
@@ -312,14 +428,19 @@ pub fn read_conversation_anchors(
                     return Err(ConversationAnchorsReadError::NotOfItsType { sequence });
                 };
                 openings.cancel(canceled.queue_item_id);
-                continue;
+                return Ok(());
             }
             _ => {}
         }
         let Some(attributed) = attribution.attribute(&reads, event)? else {
-            continue;
+            return Ok(());
         };
         let stamp = attributed.stamp;
+        let operation = event.correlation_id.as_ref().map(|id| id.as_str());
+        let terminal = operation.is_some_and(|id| terminal_imports.contains(id));
+        if !terminal && !owners.contains(stamp.run_id) {
+            return Ok(());
+        }
         let outside_record = stamp.superseded.is_some()
             || (stamp.unseen.is_some() && !prefix.marked(stamp.run_id, sequence));
         let event_type = event.event_type.as_str();
@@ -337,51 +458,52 @@ pub fn read_conversation_anchors(
             if let Some(opening) = taken.filter(|_| !outside_record) {
                 anchors.push(opening);
             }
-            continue;
+            return Ok(());
         }
         if outside_record {
-            continue;
+            return Ok(());
         }
         let Some(provider_id) =
             step_id_key(event_type).and_then(|key| event.payload.get(key)?.as_str())
         else {
-            continue;
+            return Ok(());
         };
         if belongs(event) {
             let kind = SessionEventType::from_wire_name(event_type)
                 .ok_or(ConversationAnchorsReadError::NotOfItsType { sequence })?;
             prefix.imported.push((kind, provider_id.to_owned()));
-            continue;
-        }
-        if let Some(operation) = event.correlation_id.as_ref().map(|id| id.as_str())
-            && let Some(owner) = terminal_imports.get(operation)
-        {
-            prefix.terminal_owners.insert(stamp.run_id, *owner);
-            imports.insert((stamp.run_id, operation));
+            return Ok(());
         }
         // Only a committed import can account for a thought on its own. Live fragments
         // do not establish that the reply sharing their id has arrived.
         if event_type == THINKING_EVENT_TYPE
-            && !event
-                .correlation_id
-                .as_ref()
-                .is_some_and(|id| imports.contains(&(stamp.run_id, id.as_str())))
+            && !terminal
+            && !operation.is_some_and(|id| {
+                imports
+                    .get(&stamp.run_id)
+                    .is_some_and(|ids| ids.contains(id))
+            })
         {
-            continue;
+            return Ok(());
         }
         if matches!(
             event_type,
             AGENT_MESSAGE_SENT_EVENT_TYPE | THINKING_EVENT_TYPE
-        ) && !seen_provider_message_ids.insert((stamp.run_id, provider_id.to_owned()))
-        {
-            continue;
+        ) && !seen_provider_message_ids.insert((
+            stamp.run_id,
+            stamp.epoch.0.get(),
+            stamp.position.0.get(),
+            provider_id.to_owned(),
+        )) {
+            return Ok(());
         }
         anchors.push(ConversationAnchor {
             anchor: RecordAnchor::Step(provider_id.to_owned()),
             run_id: stamp.run_id,
             sequence,
         });
-    }
+        Ok(())
+    })?;
     // A message a run took but no turn has started on yet still opens the turn the provider is to
     // run next.
     anchors.extend(openings.into_waiting());
@@ -394,7 +516,6 @@ pub fn read_conversation_anchors(
                 .unwrap_or(*item);
         }
     }
-    snapshot.commit()?;
     // Openings join when their turn starts, so the list is put back in log order.
     anchors.sort_by_key(|anchor| anchor.sequence);
     Ok((anchors, prefix))
