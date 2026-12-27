@@ -138,7 +138,7 @@ export class BrowserSettings {
         // Prepare the last write before the issuer withdraws this sign-in.
         const removal =
           statement.deviceId === this.#keys.deviceId
-            ? await trust.selfRevocation(statement, this.#keys)
+            ? await trust.selfRevocation([statement], this.#keys)
             : statement;
         const result = await this.#access.call(choice.procedure, { statement }, empty);
         await this.#accepted(removal);

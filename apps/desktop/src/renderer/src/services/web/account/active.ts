@@ -18,7 +18,7 @@ import type { Identity } from "#renderer/store/persistence/web-account.js";
 import { Access, forget, remember, watchIdentity } from "./identity.js";
 import type { Link } from "./link.js";
 import { empty, Refused, SignedOut } from "./request.js";
-import { type Revocation, SelfRevoked, Trust, Unverified } from "./trust.js";
+import { ClosingRevocation, type Revocation, SelfRevoked, Trust, Unverified } from "./trust.js";
 
 export interface SessionEvents {
   ready(account: WebAccount): void;
@@ -56,7 +56,7 @@ export function connect(
 
   let asOf = "";
   let updating = Promise.resolve();
-  let revoking: Promise<void> | undefined;
+  let revoking: Promise<SelfRevoked> | undefined;
   let first = true;
 
   const account: WebAccount = {
@@ -189,9 +189,15 @@ export function connect(
   async function end(reason: SignedOut, announce = true) {
     if (ended.signal.aborted) return;
     if (announce && reason instanceof SelfRevoked && !bound.aborted)
-      removals.postMessage({ statements: [reason.statement] });
+      removals.postMessage({ statements: reason.forTabs() });
+    const removal =
+      reason instanceof SelfRevoked
+        ? Promise.resolve(reason)
+        : reason.revoked
+          ? revoking
+          : undefined;
     session.abort();
-    ended.abort(reason);
+    ended.abort(removal ? new ClosingRevocation(removal) : reason);
     publish();
     let failed = false;
     try {
@@ -313,14 +319,10 @@ export function connect(
     }
     publish();
   }
-  const close = watchIdentity(deviceId, (reason) => {
-    // The other tab can forget the identity while Web Crypto checks its signature.
-    if (revoking) void revoking.catch(() => end(reason));
-    else void end(reason);
-  });
+  const close = watchIdentity(deviceId, (reason) => void end(reason));
   removals.onmessage = ({ data }: MessageEvent<unknown>) => {
-    if (!validateDeviceStatementListResponse(data) || data.statements.length !== 1) return;
-    const [statement] = data.statements;
+    if (!validateDeviceStatementListResponse(data)) return;
+    const statement = data.statements.at(-1);
     if (
       !statement ||
       (statement.kind !== "device.revoked" &&
@@ -338,12 +340,17 @@ export function connect(
     if (statement.kind === "device.revoked" && statement.deviceId === deviceId) {
       // Verify locally without waiting behind an issuer read or requesting
       // a missing prefix using revoked credentials.
-      revoking ??= trust.selfRevocation(statement, keys).then((reason) => end(reason, false));
-      void revoking.catch(() => {
-        revoking = undefined;
-      });
+      if (!latest || bound.aborted || state === "unverified" || revoking) return;
+      revoking = trust.selfRevocation(data.statements, keys);
+      void revoking.then(
+        (reason) => end(reason, false),
+        () => {
+          revoking = undefined;
+        },
+      );
       return;
     }
+    if (data.statements.length !== 1) return;
     void accept(statement).catch(() => {
       if (!bound.aborted) retry();
     });

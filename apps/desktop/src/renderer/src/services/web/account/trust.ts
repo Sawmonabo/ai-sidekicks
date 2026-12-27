@@ -1,16 +1,17 @@
 // Walk the issuer's append-only account history from its signed opening. The
 // current installation pins its own enrollment and then the last accepted head.
+import type { ChannelLinks } from "@ai-sidekicks/channel";
 import type { AccountPasskeyListResponse } from "@ai-sidekicks/contracts/account/sign-in";
 import type {
   DeviceLinkRedeemResponse,
   DeviceListSnapshot,
+  DeviceStatementApplyRequest,
   TrustedMachineKey,
 } from "@ai-sidekicks/contracts/device";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type {
   DeviceId,
   DeviceLinkedStatement,
-  DeviceRevokedStatement,
   IdentityPublicKey,
   MachineAddedStatement,
   PasskeyPublicKey,
@@ -37,10 +38,41 @@ export type Revocation = Extract<
 
 export class Unverified extends Error {}
 
-/** The sole statement a live channel may send while this sign-in ends. */
-export class SelfRevoked extends SignedOut {
-  constructor(readonly statement: DeviceRevokedStatement) {
+/** A sign-out can overtake another tab's local signature checks. Only the
+ * closing channel may wait for these, within its existing delivery deadline. */
+export class ClosingRevocation extends SignedOut {
+  constructor(readonly verified: Promise<SelfRevoked>) {
     super(true);
+  }
+}
+
+/** A verified history ending at this installation's own signed removal.
+ * It can supply missing statements but can never become the active account. */
+export class SelfRevoked extends SignedOut {
+  readonly #history: Trust;
+  readonly #enrollment: DeviceLinkedStatement;
+
+  constructor(history: Trust, enrollment: DeviceLinkedStatement) {
+    super(true);
+    this.#history = history;
+    this.#enrollment = enrollment;
+  }
+
+  /** Every active tab has already verified at least this enrollment. */
+  forTabs(): readonly TrustStatement[] {
+    return this.#history.after(this.#enrollment.previousHash)!;
+  }
+
+  forMachine(pin: ChannelLinks, head: string): DeviceStatementApplyRequest | undefined {
+    const machine = this.#history.machines.get(pin.machine.machineId);
+    if (
+      machine?.channelKey.publicKey !== pin.machine.channelKey.publicKey ||
+      pin.device.deviceId !== this.#enrollment.deviceId ||
+      pin.device.channelKey.publicKey !== this.#enrollment.channelKey.publicKey
+    )
+      return;
+    const [first, ...rest] = this.#history.after(head) ?? [];
+    if (first) return { statements: [first, ...rest] };
   }
 }
 
@@ -57,7 +89,7 @@ export class Trust {
   readonly #positions: Map<string, number>;
   readonly #statements: TrustStatement[];
   head: string | null;
-  #linked: boolean;
+  #linked: DeviceLinkedStatement | undefined;
 
   constructor(prior?: Trust) {
     this.machines = new Map(prior?.machines);
@@ -69,7 +101,7 @@ export class Trust {
     this.#positions = new Map(prior ? prior.#positions : []);
     this.#statements = prior ? [...prior.#statements] : [];
     this.head = prior?.head ?? null;
-    this.#linked = prior ? prior.#linked : false;
+    this.#linked = prior ? prior.#linked : undefined;
   }
 
   contains(head: string): boolean {
@@ -79,8 +111,7 @@ export class Trust {
   /** The issuer may have delivered this exact commit before the POST finished. */
   includes(statement: Revocation): boolean {
     const index = this.#positions.get(statement.previousHash);
-    const recorded = index === undefined ? undefined : this.#statements[index];
-    return recorded !== undefined && hex(canonical(recorded)) === hex(canonical(statement));
+    return index !== undefined && this.#matches(index, statement);
   }
 
   after(head: string | null): readonly TrustStatement[] | undefined {
@@ -88,11 +119,19 @@ export class Trust {
     return start === undefined ? undefined : structuredClone(this.#statements.slice(start));
   }
 
-  /** Check the single final statement against this already pinned history.
-   * The live account never adopts the resulting revoked identity. */
-  async selfRevocation(statement: DeviceRevokedStatement, keys: BrowserKeys): Promise<SelfRevoked> {
+  /** Another tab may be ahead. Compare every overlapping signed record,
+   * then verify just the missing continuation against our own pinned head. */
+  async selfRevocation(statements: TrustStatement[], keys: BrowserKeys): Promise<SelfRevoked> {
+    const before = statements[0]?.previousHash;
+    if (!this.#linked || !this.head || !before) throw new Unverified();
+    if (before !== this.#linked.previousHash && before !== this.head) throw new Unverified();
+    const start = this.#positions.get(before);
+    if (start === undefined) throw new Unverified();
+    const overlap = this.#statements.length - start;
+    if (overlap >= statements.length) throw new Unverified();
+    for (let i = 0; i < overlap; i++) requireMatch(this.#matches(start + i, statements[i]!));
     try {
-      await this.extend([statement], keys, statement.previousHash);
+      await this.extend(statements.slice(overlap), keys, this.head);
     } catch (error) {
       if (error instanceof SelfRevoked) return error;
     }
@@ -108,31 +147,32 @@ export class Trust {
     enrollment?: Enrollment,
   ): Promise<Trust> {
     const next = new Trust(this);
+    let removal: SelfRevoked | undefined;
     for (const statement of statements) {
+      const self =
+        statement.kind === "device.revoked" &&
+        statement.deviceId === keys.deviceId &&
+        statement.signatures.length === 1 &&
+        statement.signatures[0].signer === "device" &&
+        statement.signatures[0].deviceId === keys.deviceId &&
+        next.devices.get(keys.deviceId)?.identityKey.publicKey === keys.identityKey.publicKey;
       await next.#append(statement, keys, enrollment);
+      // A feed can include later changes. Never forward them with the removal.
+      if (self && this.#linked)
+        removal = new SelfRevoked(
+          statement === statements.at(-1) ? next : new Trust(next),
+          this.#linked,
+        );
     }
     if (!next.#linked || (pinned && !next.contains(pinned))) throw new Unverified();
+    if (removal) throw removal;
     const own = next.devices.get(keys.deviceId);
     if (
       !own ||
       !sameKey(keys.identityKey, own.identityKey) ||
       keys.channelKey.publicKey !== own.channelKey.publicKey
-    ) {
-      const revoked = next.#revoked.has(keys.identityKey.publicKey);
-      // Only a removal signed by this active installation, directly extending
-      // its verified head. An issuer update can arrive before the POST reply.
-      const [first] = statements;
-      if (
-        revoked &&
-        first?.kind === "device.revoked" &&
-        first.deviceId === keys.deviceId &&
-        first.signatures.length === 1 &&
-        first.signatures[0].signer === "device" &&
-        first.signatures[0].deviceId === keys.deviceId
-      )
-        throw new SelfRevoked(first);
-      throw new SignedOut(revoked);
-    }
+    )
+      throw new SignedOut(next.#revoked.has(keys.identityKey.publicKey));
     return next;
   }
 
@@ -187,6 +227,11 @@ export class Trust {
       else requireMatch(!this.devices.has(row.deviceId));
     }
     requireMatch(devices.size === 0);
+  }
+
+  #matches(index: number, statement: TrustStatement): boolean {
+    const recorded = this.#statements[index];
+    return recorded !== undefined && hex(canonical(recorded)) === hex(canonical(statement));
   }
 
   async #append(
@@ -261,7 +306,7 @@ export class Trust {
                 signature.signature === enrollment.signature,
             );
           }
-          this.#linked = true;
+          this.#linked = statement;
         }
         this.devices.set(statement.deviceId, statement);
         break;

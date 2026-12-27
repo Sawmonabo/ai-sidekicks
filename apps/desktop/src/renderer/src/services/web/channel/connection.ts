@@ -1,8 +1,10 @@
-import { ChannelError, type DeviceConnection, type LaneFrame } from "@ai-sidekicks/channel";
 import {
-  DEVICE_METHOD_DESCRIPTORS,
-  type DeviceStatementApplyRequest,
-} from "@ai-sidekicks/contracts/device";
+  ChannelError,
+  type ChannelLinks,
+  type DeviceConnection,
+  type LaneFrame,
+} from "@ai-sidekicks/channel";
+import { DEVICE_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/device";
 import {
   JSONRPC_VERSION,
   CANCEL_REQUEST_METHOD,
@@ -27,12 +29,13 @@ import {
   validateSubscriptionEndParams,
   type SubscriptionId,
 } from "@ai-sidekicks/contracts/jsonrpc/streaming";
-import type { DeviceId, DeviceRevokedStatement } from "@ai-sidekicks/contracts/trust-statement";
+import type { DeviceId, TrustStatementHash } from "@ai-sidekicks/contracts/trust-statement";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import type { WindowMethodDescriptor } from "#shared/daemon/method-bindings.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import type { SelfRevoked } from "../account/trust.js";
 import { encode, Lanes, type Delivery } from "./lanes.js";
 import { signalDirect } from "./signaling.js";
 
@@ -63,6 +66,8 @@ export class Connection implements DeviceConnection {
   #slots = 0;
   #forwarded = 0;
   #revoking = false;
+  /** A replacement connection starts with its own trusted list. */
+  public acknowledgedHead: TrustStatementHash | undefined;
   public readonly subscribeDirect: DeviceConnection["subscribeDirect"];
   public readonly addCandidate: DeviceConnection["addCandidate"];
 
@@ -136,15 +141,22 @@ export class Connection implements DeviceConnection {
 
   /** Fence the application immediately. Only the final apply and its reply
    * can use this writer until the owner closes the carrier. */
-  public revoke(statement: DeviceRevokedStatement): Promise<ServedDaemonCall<unknown>> | undefined {
-    if (!this.#lanes.discardUnsent()) return;
-    this.#failCalls();
-    const reply = this.call(DEVICE_METHOD_DESCRIPTORS["device.statement.apply"], {
-      statements: [statement],
-    } satisfies DeviceStatementApplyRequest);
+  public revoke(verified: Promise<SelfRevoked>, pin: ChannelLinks): Promise<void> | undefined {
+    const head = this.acknowledgedHead;
+    if (!head || !this.#lanes.discardUnsent()) return;
     this.#revoking = true;
+    this.#failCalls();
     this.#endStreams();
-    return reply;
+    return verified.then(async (removal) => {
+      if (this.#signal.aborted) return;
+      const updates = removal.forMachine(pin, head);
+      if (updates)
+        await this.#issue(
+          DEVICE_METHOD_DESCRIPTORS["device.statement.apply"],
+          updates,
+          FINAL_APPLY,
+        );
+    });
   }
 
   public call<Value>(
@@ -233,12 +245,15 @@ export class Connection implements DeviceConnection {
   #issue(
     descriptor: Pick<WindowMethodDescriptor, "method" | "takesCallSlot">,
     params: unknown,
-    signal?: AbortSignal,
+    lifetime?: AbortSignal | typeof FINAL_APPLY,
     stream?: Listener,
     deadline?: number,
   ): Promise<ServedDaemonCall<unknown>> {
     return new Promise((resolve, reject) => {
-      if (this.#signal.aborted || this.#revoking || !this.#protocol) throw new LostCall(undefined);
+      const final = lifetime === FINAL_APPLY;
+      if (this.#signal.aborted || this.#revoking !== final || !this.#protocol)
+        throw new LostCall(undefined);
+      const signal = final ? undefined : lifetime;
       signal?.throwIfAborted();
       const cancel = (): void => {
         // An opening already sent may be acknowledged while closing. Consume
@@ -409,6 +424,8 @@ export class Connection implements DeviceConnection {
     stream.end(end);
   }
 }
+
+const FINAL_APPLY = Symbol("final apply");
 
 interface Request {
   readonly method: string;

@@ -36,7 +36,7 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import { ReopenBackoff } from "../../transport/reopen-backoff.js";
 import type { WebAccount } from "../account.js";
 import { relayDisplaced } from "../account/identity.js";
-import { SelfRevoked } from "../account/trust.js";
+import { ClosingRevocation } from "../account/trust.js";
 import { digest, hex, utf8 } from "../encoding.js";
 import { Connection, LostCall } from "./connection.js";
 import { subscribeNetworkChange } from "./network.js";
@@ -129,8 +129,11 @@ export class MachineLink {
     const attempt = this.#attempt;
     const reason: unknown = this.#account.signal.reason;
     const reply =
-      attempt && this.#state.remote?.state === "connected" && reason instanceof SelfRevoked
-        ? current?.revoke(reason.statement)
+      attempt &&
+      this.#links &&
+      this.#state.remote?.state === "connected" &&
+      reason instanceof ClosingRevocation
+        ? current?.revoke(reason.verified, this.#links)
         : undefined;
     if (attempt && reply) {
       // Closing the carrier cancels an outstanding apply at the machine.
@@ -477,15 +480,21 @@ export class MachineLink {
       signal,
     );
     if (!validateDeviceTrustedListResponse(value)) throw new ChannelError();
-    let head = value.statementHead;
-    if (!account.statementsAfter(head) && !(await account.refreshStatements(head, signal)))
+    const { statementHead } = value;
+    if (
+      !account.statementsAfter(statementHead) &&
+      !(await account.refreshStatements(statementHead, signal))
+    )
       throw new ChannelError();
+    connection.acknowledgedHead = statementHead;
     let applying = false;
     const advance = async (): Promise<void> => {
       if (applying) return;
       applying = true;
       try {
         while (!signal.aborted && account.current(pin)) {
+          const head = connection.acknowledgedHead;
+          if (!head) throw new ChannelError();
           const updates = account.statementsAfter(head);
           if (!updates) throw new ChannelError();
           const [first, ...rest] = updates;
@@ -498,7 +507,7 @@ export class MachineLink {
             params,
             signal,
           );
-          head = target;
+          connection.acknowledgedHead = target;
         }
       } finally {
         applying = false;
