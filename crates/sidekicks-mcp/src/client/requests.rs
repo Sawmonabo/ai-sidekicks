@@ -271,7 +271,9 @@ impl ServerRequests {
         let request =
             ClientRequest::GetTaskRequest(GetTaskRequest::new(GetTaskParams::new(mcp_task_id)));
         match self.send_request(request, RequestWait::Ordinary).await? {
-            ServerResult::GetTaskResult(result) => Ok(result),
+            ServerResult::GetTaskResult(result) if result.task.task.task_id == mcp_task_id => {
+                Ok(result)
+            }
             _ => Err(ServiceError::UnexpectedResponse),
         }
     }

@@ -10,6 +10,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, ErrorCode, ProgressNoti
 use rmcp::service::ServiceError;
 use serde_json::Value;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -22,9 +23,11 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::McpClient;
+use crate::client::connection::McpServerConnection;
 use crate::client::connection::standing::McpStandingConnection;
 use crate::client::dispatch::{McpDispatchedCall, McpToolDispatch, McpToolDispatchError};
 use crate::client::poll::{CONTACT_LOST_AFTER, PollError as _, PollFailure};
+use crate::client::proxy::ConfiguredServer;
 use crate::client::requests::McpRequestError;
 use crate::client::tasks::recorder::McpTaskHandleRecordOutcome;
 use crate::client::tasks::{
@@ -67,6 +70,8 @@ pub trait AgentCalls: Send + Sync {
 pub(crate) struct ClaimedAgentCall {
     /// The row claimed before the agent call could be handed off.
     pub(super) receipt_id: CommandReceiptId,
+    /// Selected before claiming. Recovery never issues another tool call.
+    pub(in crate::client) registration: Option<RuntimeBindingId>,
     can_resume: Arc<AtomicBool>,
 }
 
@@ -384,7 +389,7 @@ pub(crate) struct AgentDispatch {
     /// The calling run.
     pub(crate) run_id: RunId,
     /// Keeps the original transport open until the call ends, even after a provider fork.
-    pub(crate) server: Option<Arc<crate::client::proxy::ConfiguredServer>>,
+    pub(crate) server: Option<(Arc<ConfiguredServer>, Arc<McpServerConnection>)>,
 }
 
 impl AgentDispatch {
@@ -392,6 +397,7 @@ impl AgentDispatch {
     pub(crate) async fn start(
         self,
         server: String,
+        registration: Option<RuntimeBindingId>,
         request: CallToolRequestParams,
         calls: &dyn AgentCalls,
     ) -> AgentCallResult {
@@ -414,6 +420,7 @@ impl AgentDispatch {
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
         let claimed = ClaimedAgentCall {
             receipt_id,
+            registration,
             can_resume: Arc::new(AtomicBool::new(false)),
         };
         let receipt = AgentCallReceipt(Arc::new(Receipt {
@@ -454,6 +461,7 @@ impl AgentDispatch {
                 .expect("only a background call is resumed here"),
             claimed: ClaimedAgentCall {
                 receipt_id: stored.id,
+                registration: None,
                 can_resume: Arc::new(AtomicBool::new(
                     stored
                         .task
@@ -511,12 +519,15 @@ impl AgentDispatch {
     ) {
         let contact = watch::Sender::new(McpTaskContact::Reached);
         // A replacement during the call owns its own status.
-        let connection = self.standing.current();
+        let connection = self
+            .server
+            .as_ref()
+            .map(|(_, connection)| Arc::clone(connection));
         let response = async {
             match execution {
                 Execution::Call(call) => {
                     self.dispatch
-                        .call(&self.standing, connection.clone(), call, &contact, &cancel)
+                        .call(&self.standing, connection, call, &contact, &cancel)
                         .await
                 }
                 Execution::Resume(stored) => {
@@ -533,7 +544,7 @@ impl AgentDispatch {
                 unreachable!("the dispatch holds the sender")
             }
         };
-        if let (Some(server), Some(connection)) = (&self.server, connection) {
+        if let Some((server, connection)) = &self.server {
             let failure = match &dispatched {
                 Ok(call) => match &call.end {
                     Err(error) => Some(error.poll_failure()),
@@ -544,7 +555,7 @@ impl AgentDispatch {
                 Err(_) => None,
             };
             if let Some(failure) = failure {
-                server.report_call_failure(&connection, failure).await;
+                server.report_call_failure(connection, failure).await;
             }
         }
         self.status.report(None);

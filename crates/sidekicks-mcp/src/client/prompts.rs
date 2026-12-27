@@ -81,7 +81,7 @@ impl McpClient {
             .session_connections(request.session_id)
             .into_iter()
             .find(|connection| {
-                connection.prompt_id == request.origin.connection_id
+                connection.scope.connection_id == request.origin.connection_id
                     && connection.scope.server_name == request.server_name
             })
             .ok_or("The tool server is no longer connected")?;
@@ -155,7 +155,7 @@ impl ServerPromptPort for McpClient {
                 }
                 let server = &connection.scope.server_name;
                 let origin = ProviderPromptOrigin {
-                    connection_id: connection.prompt_id,
+                    connection_id: connection.scope.connection_id,
                     registration_id: registration.id.clone(),
                 };
                 match prompts {

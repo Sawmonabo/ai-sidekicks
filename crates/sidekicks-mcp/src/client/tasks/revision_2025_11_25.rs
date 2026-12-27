@@ -27,14 +27,13 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use rmcp::model::ErrorCode;
-use serde_json::{Value, json};
-use sidekicks_contracts::run::id::RunId;
+use serde_json::{Map, Value, json};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::task::AbortOnDropHandle;
 
-use crate::client::connection::McpServerConnection;
+use crate::client::connection::{McpServerConnection, RELATED_TASK_META_KEY};
 use crate::client::poll::{
     AnsweredClock, PollError as _, PollFailure, PollStep, follow_task as poll_until_end,
 };
@@ -113,35 +112,28 @@ pub(super) async fn call_task_tool(
     let Some(mcp_task_id) = extract_mcp_task_id(&acceptance).map(str::to_owned) else {
         return Err(McpToolCallError::AcceptanceWithoutHandle);
     };
-    observe_mcp_task_acceptance(
+    let watch = observe_mcp_task_acceptance(
         sink,
         connection,
-        call.dispatch.clone(),
+        &call,
         McpTaskGeneration::V1,
         &mcp_task_id,
+        contact,
     )
-    .await;
-    Ok(follow_task(connection, call.run_id, &mcp_task_id, None, contact).await)
+    .await?;
+    Ok(follow_task(connection, &mcp_task_id, None, watch).await)
 }
 
-/// Follows run `run_id`'s task `mcp_task_id` to its end, its questions asked in that run, as its
-/// `resumption`, if any, says; a follow on a server at an address that its connection's close cut
-/// leaves its watch to be re-bound, a re-bound one bounds the wait for the server's next ask, and
-/// one resumed after a restart cancels a task it finds waiting on input.
+/// A reconnected follow waits for the question to be asked again. A restarted
+/// follow cancels a task found waiting for input.
 pub(super) async fn follow_task(
     connection: &McpServerConnection,
-    run_id: RunId,
     mcp_task_id: &str,
     resumption: Option<McpTaskResumption>,
-    contact: &watch::Sender<McpTaskContact>,
+    watch: TaskWatch<'_>,
 ) -> McpToolCallEnd {
-    let watch =
-        connection
-            .scope
-            .task_watches
-            .watch(&connection.scope, run_id, mcp_task_id, contact);
     if resumption == Some(McpTaskResumption::AfterRestart) {
-        watch.mark_restart_cancel_owed();
+        watch.set_restart_cancel_owed(true);
     }
     let held = Mutex::new(None);
     let bound = Mutex::new(ReaskBound::Unstarted);
@@ -167,18 +159,23 @@ pub(super) async fn read_task(
             RequestWait::Ordinary,
         )
         .await?;
-    let status =
-        reply
-            .get("status")
-            .and_then(Value::as_str)
-            .ok_or_else(|| McpRequestError::Malformed {
-                method: "tasks/get".to_owned(),
-            })?;
+    let status = reply
+        .get("status")
+        .filter(|_| matches_task(&reply, mcp_task_id))
+        .and_then(Value::as_str)
+        .ok_or_else(|| McpRequestError::Malformed {
+            method: "tasks/get".to_owned(),
+        })?;
     Ok(V1TaskReading {
         status: status.to_owned(),
         ttl_ms: reply.get("ttl").and_then(Value::as_u64),
         poll_interval_ms: reply.get("pollInterval").and_then(Value::as_u64),
     })
+}
+
+/// A response to a task request may omit the id but cannot name another task.
+pub(super) fn matches_task(reply: &Map<String, Value>, mcp_task_id: &str) -> bool {
+    reply.get("taskId").is_none_or(|id| id == mcp_task_id)
 }
 
 /// The end of task `mcp_task_id` from one `tasks/get`, as its follow reads a terminal status;
@@ -338,16 +335,15 @@ async fn cancel_after_restart(
     if !watch.is_restart_cancel_owed() {
         return None;
     }
-    let watches = &connection.scope.task_watches;
     if reading.status != "input_required" {
         // The task no longer waits on input.
-        watches.settle_restart_cancel(&connection.scope, mcp_task_id);
+        watch.set_restart_cancel_owed(false);
         return None;
     }
     match cancel_waiting_task(connection, mcp_task_id).await {
         WaitingTaskCancel::Ended(end) => Some(PollStep::End(end)),
         WaitingTaskCancel::Refused => {
-            watches.settle_restart_cancel(&connection.scope, mcp_task_id);
+            watch.set_restart_cancel_owed(false);
             // A re-bound follow's bound would cancel the task again.
             *lock(bound) = ReaskBound::Spent;
             watch.contact.write_standing(McpTaskContact::CancelRefused {
@@ -477,6 +473,18 @@ async fn read_result(
         .send_raw("tasks/result", Some(json!({ "taskId": mcp_task_id })), wait)
         .await
     {
+        Ok(result)
+            if result
+                .get("_meta")
+                .and_then(|meta| meta.get(RELATED_TASK_META_KEY))
+                .is_some_and(|related| {
+                    related.get("taskId").and_then(Value::as_str) != Some(mcp_task_id)
+                }) =>
+        {
+            Err(McpRequestError::Malformed {
+                method: "tasks/result".to_owned(),
+            })
+        }
         Ok(result) => Ok(McpToolCallEnd::Answered { result }),
         Err(McpRequestError::Refused { code, error })
             if !has_ended && code == i64::from(ErrorCode::METHOD_NOT_FOUND.0) =>

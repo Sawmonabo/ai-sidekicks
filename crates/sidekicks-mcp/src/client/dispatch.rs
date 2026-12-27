@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::binding::store::McpBindingKey;
 use crate::client::connection::McpServerConnection;
-use crate::client::connection::standing::{McpReplacement, McpStandingConnection};
+use crate::client::connection::standing::McpStandingConnection;
 use crate::client::poll::{PollError as _, PollFailure};
 use crate::client::requests::{McpRequestError, ORDINARY_REQUEST_TIMEOUT};
 use crate::client::tasks::recorder::McpTaskHandleRecorder;
@@ -223,6 +223,14 @@ impl McpToolDispatch {
             return Err(McpToolDispatchError::Canceled);
         }
         let connection = connection.ok_or(McpToolDispatchError::NotConnected)?;
+        if let Some(claim) = &call.claimed
+            && (!connection.is_current_on(standing)
+                || connection
+                    .require_registration(claim.registration.as_ref())
+                    .is_err())
+        {
+            return Err(McpToolDispatchError::NotConnected);
+        }
         let is_task_tool = tokio::select! {
             biased;
             () = standing.closed() => return Err(closed_error(standing)),
@@ -250,7 +258,10 @@ impl McpToolDispatch {
         cancellation: &CancellationToken,
         binding_hold: Option<KeyHold<'_, McpBindingKey>>,
     ) -> Result<McpDispatchedCall, McpToolDispatchError> {
-        let registration = tool.connection.registration();
+        let registration = match &call.claimed {
+            Some(claim) => Ok(claim.registration.clone()),
+            None => tool.connection.registration(),
+        };
         if call.hook.is_some()
             && (registration.is_err() || call.hook_withdrawn().await || !tool.is_current(standing))
         {
@@ -268,7 +279,8 @@ impl McpToolDispatch {
         // The claim orders this call before any waiting edit. No transport waits hold this lock.
         drop(binding_hold);
         // A withdrawal while the claim was queued must never send or replay the call.
-        if call.hook.is_some()
+        if call.claimed.is_some()
+            || call.hook.is_some()
             || tool.approval_revision.is_some()
             || tool.connection.scope.route.is_some()
         {
@@ -327,7 +339,7 @@ impl McpToolDispatch {
             handle: Mutex::new(None),
         };
         // The connection the task is followed on, which a re-bind moves to the replacement.
-        let following = Mutex::new(Arc::clone(&connection));
+        let following = watch::Sender::new(Arc::clone(&connection));
         let ending = async {
             let end = connection
                 .call_tool(standing, call.clone(), is_task_tool, &sink, contact)
@@ -435,7 +447,7 @@ impl McpDispatchedCall {
 async fn race_call(
     standing: &McpStandingConnection,
     sink: &CallHandleSink<'_>,
-    following: &Mutex<Arc<McpServerConnection>>,
+    following: &watch::Sender<Arc<McpServerConnection>>,
     ending: impl Future<Output = CallRace>,
     contact: &watch::Sender<McpTaskContact>,
     cancellation: &CancellationToken,
@@ -448,8 +460,9 @@ async fn race_call(
         let Some((generation, mcp_task_id)) = sink.held_handle() else {
             return CallerCancel::Unaccepted;
         };
-        let mut followed = Arc::clone(&lock(following));
+        let mut owner = following.subscribe();
         loop {
+            let followed = Arc::clone(&owner.borrow_and_update());
             let answer = Box::pin(cancel_followed_task(
                 &followed,
                 generation,
@@ -468,15 +481,11 @@ async fn race_call(
             if sink.stop_receipt.is_none() || !followed.task_endpoint().is_address() {
                 return CallerCancel::Sent { is_refused: false };
             }
-            // Only a fresh connection to this endpoint may receive the pending stop. A refusal
-            // never reaches this wait. Its follow keeps polling for the real end.
-            let replacement = standing
-                .replacement(Some(&followed), followed.task_endpoint(), &|_| {})
-                .await;
-            let McpReplacement::Replaced(next) = replacement else {
+            // Wait for this task's follow to transfer its claim. Publication of some
+            // connection at the same address alone cannot transfer a stop request.
+            if owner.changed().await.is_err() {
                 return CallerCancel::Sent { is_refused: false };
-            };
-            followed = next;
+            }
         }
     });
     let mut is_cancel_sent = false;
@@ -501,7 +510,16 @@ async fn race_call(
                         CommandOutcome::Unknown,
                     ),
                     Some((generation, mcp_task_id)) => {
-                        let followed = Arc::clone(&lock(following));
+                        let followed = Arc::clone(&following.borrow());
+                        if followed.scope.task_watches
+                            .stop_contact(&followed.scope, &mcp_task_id, contact)
+                            .is_none()
+                        {
+                            return CallRace::Settled(
+                                Ok(McpToolCallEnd::ConnectionClosed),
+                                CommandOutcome::Unknown,
+                            );
+                        }
                         let ending =
                             pin!(end_at_session_close(&followed, generation, &mcp_task_id));
                         // The cancel and one read of the task: two requests' bounds at most.
@@ -587,19 +605,15 @@ async fn cancel_followed_task(
     mcp_task_id: &str,
     contact: &watch::Sender<McpTaskContact>,
 ) -> Option<bool> {
-    connection
-        .scope
-        .task_watches
-        .settle_restart_cancel(&connection.scope, mcp_task_id);
+    let owner =
+        connection
+            .scope
+            .task_watches
+            .stop_contact(&connection.scope, mcp_task_id, contact)?;
     match connection.cancel_task(generation, mcp_task_id).await {
         Ok(McpTaskCancelOutcome::Taken) => Some(false),
         Ok(McpTaskCancelOutcome::Refused) => {
-            connection.scope.task_watches.write_standing_arm(
-                &connection.scope,
-                mcp_task_id,
-                contact,
-                McpTaskContact::CancelRefused { is_from_stop: true },
-            );
+            owner.write_standing(McpTaskContact::CancelRefused { is_from_stop: true });
             Some(true)
         }
         Err(error) => {

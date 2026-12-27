@@ -31,13 +31,12 @@ use rmcp::{ClientHandler, RoleClient};
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
-use sidekicks_contracts::provider::driver::commands::PromptConnectionId;
+use sidekicks_contracts::provider::driver::commands::McpConnectionId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::question::QuestionClose;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::mcp_server::resources::McpServerOpening;
 use sidekicks_provider::driver::mcp_server::status::McpToolAnnotations;
 use sidekicks_provider::mcp::elicitation_form::{
@@ -71,7 +70,7 @@ pub(super) mod standing;
 const V1_TASK_STATUS_METHOD: &str = "notifications/tasks/status";
 
 /// The `_meta` key naming the task a 2025-11-25 server's request belongs to.
-const RELATED_TASK_META_KEY: &str = "io.modelcontextprotocol/related-task";
+pub(super) const RELATED_TASK_META_KEY: &str = "io.modelcontextprotocol/related-task";
 
 /// How long a server may take to start when its entry names no start-up timeout.
 const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,6 +118,8 @@ pub(crate) enum McpConnectionError {
 /// shared watches its handler feeds and the release version it declares.
 #[derive(Clone)]
 pub(crate) struct McpConnectionScope {
+    /// The handler and all users of this transport share this identity until it closes.
+    pub(super) connection_id: McpConnectionId,
     /// The session the connection serves.
     pub(crate) session_id: SessionId,
     /// The server's name.
@@ -165,8 +166,6 @@ pub(super) struct McpConnectionStart {
 
 /// One open connection to a tool server.
 pub(crate) struct McpServerConnection {
-    /// A reconnect may reuse both the server name and the runtime binding.
-    pub(super) prompt_id: PromptConnectionId,
     pub(super) scope: McpConnectionScope,
     /// Which server this is, stamped on each task it accepts; `None` for a connection at an
     /// address that makes no task-augmented call.
@@ -388,7 +387,6 @@ impl McpServerConnection {
             None
         };
         let mut connection = Self {
-            prompt_id: PromptConnectionId::try_from(mint_uuid_v7()).expect("a minted UUID"),
             requests: ServerRequests {
                 peer: service.peer().clone(),
                 raw,
@@ -636,14 +634,12 @@ impl ClientHandler for McpClientHandler {
             return compose_elicit_result(&params, &QuestionReply::Close(QuestionClose::Declined));
         }
         // rmcp moves the request's `_meta` out of its params into the context.
-        let related_task = context
-            .meta
-            .get(RELATED_TASK_META_KEY)
-            .and_then(|related| related.get("taskId"))
-            .and_then(Value::as_str);
+        let related_task = context.meta.get(RELATED_TASK_META_KEY);
         let ask = async {
             match related_task {
-                Some(task_id) => {
+                Some(related) => {
+                    // An explicit task association cannot fall back to a plain call.
+                    let task_id = related.get("taskId")?.as_str()?;
                     self.scope
                         .task_watches
                         .ask_v1_task_question(&self.scope, task_id, params.clone(), &self.closing)

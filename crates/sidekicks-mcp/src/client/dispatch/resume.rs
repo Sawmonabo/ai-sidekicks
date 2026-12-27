@@ -23,7 +23,6 @@
 use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -92,6 +91,15 @@ impl McpToolDispatch {
             let race = loop {
                 // A stopped session owes only the cancel and its final read. In particular,
                 // do not open a question or start polling before that cancel has gone out.
+                let Some(owner) = current.scope.task_watches.watch(
+                    &current.scope,
+                    receipt.run_id,
+                    &task.mcp_task_id,
+                    contact,
+                ) else {
+                    break CallRace::Ended(Err(McpToolCallError::UnexpectedResult));
+                };
+                owner.stop_asking();
                 if let Some(end) = super::end_at_session_close(
                     &current,
                     task.mcp_task_generation,
@@ -101,6 +109,7 @@ impl McpToolDispatch {
                 {
                     break CallRace::Ended(Ok(end));
                 }
+                drop(owner);
                 match wait_for_connection(
                     standing,
                     Some(&current),
@@ -126,7 +135,7 @@ impl McpToolDispatch {
             recorder: &self.recorder,
             handle: Mutex::new(Some((generation, task.mcp_task_id.clone()))),
         };
-        let following = Mutex::new(Arc::clone(&connection));
+        let following = watch::Sender::new(Arc::clone(&connection));
         let ending = async {
             // Boxed, so the follow's future is held only once a task is resumed.
             let end = Box::pin(connection.resume_task(
@@ -142,7 +151,7 @@ impl McpToolDispatch {
                 standing,
                 run_id,
                 (generation, task.mcp_task_id.clone()),
-                Ok(end),
+                end,
                 &following,
                 contact,
                 &wait,
@@ -173,12 +182,12 @@ pub(super) async fn follow_across_reconnects(
     run_id: RunId,
     (generation, mcp_task_id): (McpTaskGeneration, String),
     mut end: Result<McpToolCallEnd, McpToolCallError>,
-    following: &Mutex<Arc<McpServerConnection>>,
+    following: &watch::Sender<Arc<McpServerConnection>>,
     contact: &watch::Sender<McpTaskContact>,
     cancellation: &CancellationToken,
 ) -> CallRace {
     loop {
-        let closed = Arc::clone(&lock(following));
+        let closed = Arc::clone(&following.borrow());
         if !matches!(end, Ok(McpToolCallEnd::ConnectionClosed))
             || !closed.task_endpoint().is_address()
         {
@@ -197,9 +206,9 @@ pub(super) async fn follow_across_reconnects(
             Ok(replacement) => replacement,
             Err(race) => return race,
         };
-        *lock(following) = Arc::clone(&replacement);
+        following.send_replace(Arc::clone(&replacement));
         // Boxed, so the resumed follow's future is held only once a task is re-bound.
-        end = Ok(Box::pin(replacement.resume_task(
+        end = Box::pin(replacement.resume_task(
             standing,
             run_id,
             generation,
@@ -207,7 +216,7 @@ pub(super) async fn follow_across_reconnects(
             McpTaskResumption::AfterReconnect,
             contact,
         ))
-        .await);
+        .await;
     }
 }
 
@@ -226,7 +235,8 @@ async fn wait_for_replacement(
     let task_watch = closed
         .scope
         .task_watches
-        .watch(&closed.scope, run_id, mcp_task_id, contact);
+        .watch(&closed.scope, run_id, mcp_task_id, contact)
+        .ok_or(CallRace::Ended(Err(McpToolCallError::UnexpectedResult)))?;
     let replacement = wait_for_connection(
         standing,
         Some(closed),
@@ -236,15 +246,14 @@ async fn wait_for_replacement(
         cancellation,
     )
     .await;
-    if replacement.is_ok() {
-        task_watch.leave();
-    } else {
-        // Dropped rather than finished, so its questions are withdrawn in a task of their own and
-        // the wait's end reaches the race in the same poll as the mark that ended it, before the
-        // race reads that mark itself.
-        drop(task_watch);
+    let replacement = replacement?;
+    if closed.scope.binding != replacement.scope.binding
+        || closed.task_generation != replacement.task_generation
+        || !task_watch.transfer(&replacement.scope)
+    {
+        return Err(CallRace::Ended(Err(McpToolCallError::UnexpectedResult)));
     }
-    replacement
+    Ok(replacement)
 }
 
 /// Waits for a live connection other than `after` that reaches `endpoint`, `contact` reading

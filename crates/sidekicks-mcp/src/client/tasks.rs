@@ -239,24 +239,30 @@ pub(crate) fn extract_mcp_task_id(acceptance_result: &Map<String, Value>) -> Opt
     read_non_empty_string(acceptance_result.get("task")?.as_object()?, "taskId")
 }
 
-/// Hands `sink` the handle `mcp_task_id` a server accepted the dispatch under, with the
-/// generation of the server that sent it and `connection`'s server name and endpoint, and resolves
-/// once the sink has settled it.
-pub(crate) async fn observe_mcp_task_acceptance(
+/// Reserve the handle before publishing or persisting it. A second operation on this
+/// transport with the same handle cannot poll, answer or cancel the first operation.
+async fn observe_mcp_task_acceptance<'connection>(
     sink: &dyn McpTaskHandleSink,
-    connection: &McpServerConnection,
-    dispatch: McpTaskDispatchIdentity,
+    connection: &'connection McpServerConnection,
+    call: &McpToolCall,
     mcp_task_generation: McpTaskGeneration,
     mcp_task_id: &str,
-) {
+    contact: &watch::Sender<McpTaskContact>,
+) -> Result<watches::TaskWatch<'connection>, McpToolCallError> {
+    let watch = connection
+        .scope
+        .task_watches
+        .watch(&connection.scope, call.run_id, mcp_task_id, contact)
+        .ok_or(McpToolCallError::UnexpectedResult)?;
     sink.record(McpTaskHandleObservation {
-        dispatch,
+        dispatch: call.dispatch.clone(),
         mcp_task_id: mcp_task_id.to_owned(),
         mcp_task_generation,
         server_name: connection.scope.server_name.clone(),
         endpoint: connection.task_endpoint().clone(),
     })
     .await;
+    Ok(watch)
 }
 
 impl McpTaskContact {
@@ -339,36 +345,30 @@ impl McpServerConnection {
         }
     }
 
-    /// Follows run `run_id`'s recorded task `mcp_task_id`, accepted under `mcp_task_generation`,
-    /// to its end, as `resumption` says: polled at once, `contact` saying whether its server
-    /// answers, and a 2026-07-28 task's answers going over `standing`'s live connection. The watch
-    /// a follow cut by an earlier connection's close left is adopted with its questions and asked
-    /// keys; else its questions are asked anew in the run's session and run. Never fails: a failed
-    /// poll is polled again or read as the end it says.
-    pub(crate) async fn resume_task(
+    /// Resumes a stored task once on the connection that now owns its watch. An
+    /// unrelated operation already following this id keeps its exclusive claim.
+    pub(in crate::client) async fn resume_task(
         &self,
         standing: &McpStandingConnection,
         run_id: RunId,
-        mcp_task_generation: McpTaskGeneration,
+        generation: McpTaskGeneration,
         mcp_task_id: &str,
         resumption: McpTaskResumption,
         contact: &watch::Sender<McpTaskContact>,
-    ) -> McpToolCallEnd {
-        match mcp_task_generation {
+    ) -> Result<McpToolCallEnd, McpToolCallError> {
+        let watch = self
+            .scope
+            .task_watches
+            .watch(&self.scope, run_id, mcp_task_id, contact)
+            .ok_or(McpToolCallError::UnexpectedResult)?;
+        Ok(match generation {
             McpTaskGeneration::V1 => {
-                revision_2025_11_25::follow_task(
-                    self,
-                    run_id,
-                    mcp_task_id,
-                    Some(resumption),
-                    contact,
-                )
-                .await
+                revision_2025_11_25::follow_task(self, mcp_task_id, Some(resumption), watch).await
             }
             McpTaskGeneration::V2 => {
-                revision_2026_07_28::follow_task(self, standing, run_id, mcp_task_id, contact).await
+                revision_2026_07_28::follow_task(self, standing, mcp_task_id, watch).await
             }
-        }
+        })
     }
 
     /// Asks the server to cancel task `mcp_task_id`, in the protocol of the `mcp_task_generation`
@@ -395,7 +395,15 @@ impl McpServerConnection {
                 )
                 .await
             {
-                Ok(_) => Ok(McpTaskCancelOutcome::Taken),
+                Ok(reply)
+                    if revision_2025_11_25::matches_task(&reply, mcp_task_id)
+                        && reply
+                            .get("status")
+                            .is_none_or(|status| status == "cancelled") =>
+                {
+                    Ok(McpTaskCancelOutcome::Taken)
+                }
+                Ok(_) => Err(McpToolCallError::UnexpectedResult),
                 Err(McpRequestError::Refused { code, .. })
                     if code == i64::from(ErrorCode::METHOD_NOT_FOUND.0) =>
                 {

@@ -26,14 +26,13 @@ use rmcp::model::{
 use rmcp::service::ServiceError;
 use serde_json::{Value, json};
 use sidekicks_contracts::question::QuestionClose;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::mcp::elicitation_form::{
     compose_elicitation_result, is_supported_elicitation,
 };
 use sidekicks_provider::port::question::{
     QuestionReply, ToolServerAnswerDelivery, ToolServerQuestionAnswer,
 };
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use crate::client::calls::TrackedCall;
 use crate::client::connection::McpServerConnection;
@@ -60,6 +59,7 @@ enum TaskInput {
 /// connection of the endpoint that accepted the task.
 struct V2TaskAnswer {
     standing: McpStandingConnection,
+    wake: Arc<Notify>,
     endpoint: McpServerEndpoint,
     mcp_task_id: String,
     key: String,
@@ -80,9 +80,12 @@ pub(super) async fn call_tool(
     let mut params = CallToolRequestParams::new(call.dispatch.tool_name.clone());
     params.arguments.clone_from(&call.arguments);
     let mut state_only_rounds = 0;
-    let registration = connection
-        .registration()
-        .map_err(McpToolCallError::Service)?;
+    let registration = match &call.claimed {
+        Some(claim) => claim.registration.clone(),
+        None => connection
+            .registration()
+            .map_err(McpToolCallError::Service)?,
+    };
     for round in 0..DEFAULT_MRTR_MAX_ROUNDS {
         if round != 0 {
             // Input and backoff can outlive a grant. This is still a tools/call,
@@ -112,17 +115,16 @@ pub(super) async fn call_tool(
                 if mcp_task_id.is_empty() {
                     return Err(McpToolCallError::AcceptanceWithoutHandle);
                 }
-                observe_mcp_task_acceptance(
+                let watch = observe_mcp_task_acceptance(
                     sink,
                     connection,
-                    call.dispatch.clone(),
+                    &call,
                     McpTaskGeneration::V2,
                     &mcp_task_id,
+                    contact,
                 )
-                .await;
-                return Ok(
-                    follow_task(connection, standing, call.run_id, &mcp_task_id, contact).await,
-                );
+                .await?;
+                return Ok(follow_task(connection, standing, &mcp_task_id, watch).await);
             }
             CallToolResponse::Complete(result) => {
                 let Value::Object(result) = serde_json::to_value(result)
@@ -154,21 +156,14 @@ pub(super) async fn call_tool(
     })
 }
 
-/// Follows run `run_id`'s task `mcp_task_id` to its end, its questions asked in that run and
-/// answered over `standing`'s live connection; a follow on a server at an address that its
-/// connection's close cut leaves its watch, with the keys asked, to be re-bound.
+/// Follow the task on the connection that owns its watch. The same watch keeps
+/// the keys of already asked questions when it moves to a replacement.
 pub(super) async fn follow_task(
     connection: &McpServerConnection,
     standing: &McpStandingConnection,
-    run_id: RunId,
     mcp_task_id: &str,
-    contact: &watch::Sender<McpTaskContact>,
+    watch: TaskWatch<'_>,
 ) -> McpToolCallEnd {
-    let watch =
-        connection
-            .scope
-            .task_watches
-            .watch(&connection.scope, run_id, mcp_task_id, contact);
     let end = poll_until_end(&watch.wake, &watch.contact, |_| {
         poll_once(connection, standing, mcp_task_id, &watch)
     })
@@ -229,7 +224,7 @@ async fn poll_once(
         // A request the card refused, as a run already waiting on a question refuses one, is
         // asked again on a later poll.
         if !watch.is_asked(&key)
-            && answer_input_request(connection, standing, mcp_task_id, &key, input).await
+            && answer_input_request(connection, standing, mcp_task_id, &key, input, watch).await
         {
             watch.mark_asked(&key);
         }
@@ -332,6 +327,7 @@ async fn answer_input_request(
     mcp_task_id: &str,
     key: &str,
     input: TaskInput,
+    watch: &TaskWatch<'_>,
 ) -> bool {
     let elicitation = match input {
         TaskInput::Elicitation(elicitation) => elicitation,
@@ -379,6 +375,7 @@ async fn answer_input_request(
     }
     let answer = Arc::new(V2TaskAnswer {
         standing: standing.clone(),
+        wake: Arc::clone(&watch.wake),
         endpoint: connection.task_endpoint().clone(),
         mcp_task_id: mcp_task_id.to_owned(),
         key: key.to_owned(),
@@ -416,6 +413,18 @@ impl ToolServerQuestionAnswer for V2TaskAnswer {
 }
 
 impl V2TaskAnswer {
+    fn owner(&self) -> Result<Arc<McpServerConnection>, Box<dyn Error + Send + Sync>> {
+        let connection = self.standing.live(&self.endpoint)?;
+        if !connection.scope.task_watches.owns_question(
+            &connection.scope,
+            &self.mcp_task_id,
+            &self.wake,
+        ) {
+            return Err("the tool server task no longer owns this question".into());
+        }
+        Ok(connection)
+    }
+
     /// Sends `params` over the live connection of the task's endpoint, and once more over a
     /// connection a Reconnect put in place of one that closed under it; a sent answer is
     /// delivered. Fails at once, sending nothing, when no connection of the endpoint is live, and
@@ -424,10 +433,10 @@ impl V2TaskAnswer {
         &self,
         params: UpdateTaskParams,
     ) -> Result<ToolServerAnswerDelivery, Box<dyn Error + Send + Sync>> {
-        let connection = self.standing.live(&self.endpoint)?;
+        let connection = self.owner()?;
         let sent = connection.requests.update_task(params.clone()).await;
         if matches!(sent, Err(ServiceError::TransportClosed)) {
-            let replacement = self.standing.live(&self.endpoint)?;
+            let replacement = self.owner()?;
             if !Arc::ptr_eq(&replacement, &connection) {
                 replacement.requests.update_task(params).await?;
                 return Ok(ToolServerAnswerDelivery::Delivered);

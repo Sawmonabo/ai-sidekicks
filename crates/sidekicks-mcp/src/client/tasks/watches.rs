@@ -7,6 +7,7 @@ use std::error::Error;
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
+use sidekicks_contracts::provider::driver::commands::McpConnectionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -28,8 +29,9 @@ use crate::client::tasks::{McpServerEndpoint, McpTaskContact, McpToolCallEnd};
 
 pub(in crate::client) mod answers;
 
-/// A followed task's key: its session, its server's name and its id.
-type WatchKey = (SessionId, String, String);
+/// A task id belongs to exactly one transport. Parallel connections can serve the
+/// same declaration, run and server name without sharing a task.
+type WatchKey = (SessionId, McpConnectionId, String);
 
 /// The tasks a client follows, across its connections, each one's early-poll wake and the run its
 /// questions are asked in; and the questions card every tool-server question goes to. It holds one
@@ -80,8 +82,9 @@ struct KeptQuestion {
 pub(in crate::client) struct TaskQuestionDetach {
     /// The closing mark of the connection the request came on.
     closing: CancellationToken,
-    /// The task's key.
+    /// The task's key and the original operation on it.
     key: WatchKey,
+    wake: Arc<Notify>,
     /// The question's answerer, held weakly so a question the card lets go reads as withdrawn.
     answer: Weak<V1TaskAnswer>,
 }
@@ -150,18 +153,21 @@ impl TaskWatches {
 
     /// Follows `mcp_task_id` on `scope`'s server for run `run_id`, `contact` saying whether its
     /// server answers, adopting the entry a follow its connection's close cut left, with its
-    /// questions, asked keys and standing arm, which then waits for the server to ask again.
+    /// questions, asked keys and standing arm. Another operation holding this id yields `None`.
     pub(in crate::client) fn watch(
         &self,
         scope: &McpConnectionScope,
         run_id: RunId,
         mcp_task_id: &str,
         contact: &watch::Sender<McpTaskContact>,
-    ) -> TaskWatch<'_> {
+    ) -> Option<TaskWatch<'_>> {
         let key = watch_key(scope, mcp_task_id);
         let (wake, contact) = match lock(&self.watched).entry(key.clone()) {
             Entry::Occupied(mut left) => {
                 let left = left.get_mut();
+                if left.run_id != run_id || !left.contact.belongs_to(contact) {
+                    return None;
+                }
                 left.is_awaiting_reask = true;
                 (Arc::clone(&left.wake), left.contact.clone())
             }
@@ -183,43 +189,41 @@ impl TaskWatches {
                 (wake, contact)
             }
         };
-        TaskWatch {
+        Some(TaskWatch {
             watches: self,
             key,
             wake,
             contact,
             is_left: false,
-        }
+        })
     }
 
-    /// Takes `arm` as the standing arm of `scope`'s task `mcp_task_id`, as its contact's
-    /// [`TaskContact::write_standing`] does; shown on `contact` at once while the task has no
-    /// watch yet, whose follow then takes it from there.
-    pub(in crate::client) fn write_standing_arm(
+    /// The stop supersedes an automatic cancel on restart. Keep the original
+    /// dispatch's contact across the request in case the follow reconnects.
+    pub(in crate::client) fn stop_contact(
         &self,
         scope: &McpConnectionScope,
         mcp_task_id: &str,
         contact: &watch::Sender<McpTaskContact>,
-        arm: McpTaskContact,
-    ) {
-        // Held across the write, so a watch made meanwhile reads the arm from `contact`.
-        let watched = lock(&self.watched);
-        match watched.get(&watch_key(scope, mcp_task_id)) {
-            Some(task) => task.contact.write_standing(arm),
-            None => contact.send_modify(|state| *state = arm),
-        }
+    ) -> Option<TaskContact> {
+        let mut watched = lock(&self.watched);
+        let task = watched
+            .get_mut(&watch_key(scope, mcp_task_id))
+            .filter(|task| task.contact.belongs_to(contact))?;
+        task.is_restart_cancel_owed = false;
+        Some(task.contact.clone())
     }
 
-    /// Settles the cancel `scope`'s task `mcp_task_id` owed after a restart: its follow sends none
-    /// once a stop's cancel was sent, the cancel was refused, or the task no longer waits on input.
-    pub(in crate::client) fn settle_restart_cancel(
+    /// A pending card answer belongs to its original poller across reconnects.
+    pub(super) fn owns_question(
         &self,
         scope: &McpConnectionScope,
-        mcp_task_id: &str,
-    ) {
-        if let Some(watched) = lock(&self.watched).get_mut(&watch_key(scope, mcp_task_id)) {
-            watched.is_restart_cancel_owed = false;
-        }
+        id: &str,
+        wake: &Arc<Notify>,
+    ) -> bool {
+        lock(&self.watched)
+            .get(&watch_key(scope, id))
+            .is_some_and(|task| Arc::ptr_eq(&task.wake, wake))
     }
 
     /// Wakes the poll of `scope`'s task `mcp_task_id` early, as a status notification asks; the
@@ -245,11 +249,14 @@ impl TaskWatches {
     ) -> Option<QuestionOutcome> {
         let params = strip_meta(params);
         let key = watch_key(scope, mcp_task_id);
-        let kept = {
+        let (kept, wake) = {
             let mut watched = lock(&self.watched);
             let task = watched.get_mut(&key)?;
+            if task.ended.is_cancelled() {
+                return None;
+            }
             task.is_awaiting_reask = false;
-            task.kept_question.take()
+            (task.kept_question.take(), Arc::clone(&task.wake))
         };
         if let Some(kept) = kept {
             let same_form = kept
@@ -260,6 +267,7 @@ impl TaskWatches {
                 if self.withdraw_kept_question(&key, kept).await {
                     let contact = lock(&self.watched)
                         .get(&key)
+                        .filter(|task| Arc::ptr_eq(&task.wake, &wake))
                         .map(|task| task.contact.clone());
                     if let Some(contact) = contact {
                         contact.write_standing(McpTaskContact::DidNotAskAgain {
@@ -268,7 +276,7 @@ impl TaskWatches {
                     }
                 }
                 return self
-                    .ask_v1_task_question_anew(scope, mcp_task_id, params, closing, key)
+                    .ask_v1_task_question_anew(scope, params, closing, key, wake)
                     .await;
             };
             let taken = answer.take_kept_or_wait();
@@ -284,6 +292,7 @@ impl TaskWatches {
                     let detach = TaskQuestionDetach {
                         closing: closing.clone(),
                         key: key.clone(),
+                        wake,
                         answer: kept.answer,
                     };
                     self.await_task_answer(
@@ -297,19 +306,19 @@ impl TaskWatches {
                 }
             });
         }
-        self.ask_v1_task_question_anew(scope, mcp_task_id, params, closing, key)
+        self.ask_v1_task_question_anew(scope, params, closing, key, wake)
             .await
     }
 
-    /// Asks `params` as a new question of `scope`'s task `mcp_task_id`, keyed `key`, as
+    /// Asks `params` as a new question of the task keyed `key`, as
     /// [`Self::ask_v1_task_question`] does when no kept question takes it.
     async fn ask_v1_task_question_anew(
         &self,
         scope: &McpConnectionScope,
-        mcp_task_id: &str,
         params: Value,
         closing: &CancellationToken,
         key: WatchKey,
+        wake: Arc<Notify>,
     ) -> Option<QuestionOutcome> {
         let answer = Arc::new(V1TaskAnswer {
             params: params.clone(),
@@ -319,12 +328,13 @@ impl TaskWatches {
         let detach = TaskQuestionDetach {
             closing: closing.clone(),
             key: key.clone(),
+            wake,
             answer: Arc::downgrade(&answer),
         };
         let asked = self
             .ask(
                 scope,
-                mcp_task_id,
+                &key.2,
                 &params,
                 answer,
                 QuestionTake::InRunTurn,
@@ -413,10 +423,16 @@ impl TaskWatches {
         detach: Option<TaskQuestionDetach>,
     ) -> Option<Option<String>> {
         let key = watch_key(scope, mcp_task_id);
-        let (run_id, ended) = {
+        let (run_id, ended, wake) = {
             let watched = lock(&self.watched);
             let task = watched.get(&key)?;
-            (task.run_id, task.ended.clone())
+            if detach
+                .as_ref()
+                .is_some_and(|owner| !Arc::ptr_eq(&task.wake, &owner.wake))
+            {
+                return None;
+            }
+            (task.run_id, task.ended.clone(), Arc::clone(&task.wake))
         };
         let request_id = mint_tool_server_request_id();
         let question = compose_question(scope, run_id, request_id.clone(), params);
@@ -428,6 +444,7 @@ impl TaskWatches {
         }
         let is_followed = lock(&self.watched)
             .get_mut(&key)
+            .filter(|task| Arc::ptr_eq(&task.wake, &wake))
             .map(|task| task.open_questions.push(request_id.clone()))
             .is_some();
         // A task that ended while its question was taken leaves nothing to answer it.
@@ -702,12 +719,35 @@ fn strip_meta(mut params: Value) -> Value {
 fn watch_key(scope: &McpConnectionScope, mcp_task_id: &str) -> WatchKey {
     (
         scope.session_id,
-        scope.server_name.as_str().to_owned(),
+        scope.connection_id,
         mcp_task_id.to_owned(),
     )
 }
 
 impl TaskWatch<'_> {
+    /// A stopped session reserves the task only to cancel it and read its end.
+    pub(in crate::client) fn stop_asking(&self) {
+        if let Some(task) = lock(&self.watches.watched).get(&self.key) {
+            task.ended.cancel();
+        }
+    }
+
+    /// Transfer the original poll and pending questions together. A task already
+    /// owned on the replacement connection cannot be adopted by another caller.
+    pub(in crate::client) fn transfer(mut self, scope: &McpConnectionScope) -> bool {
+        let replacement = watch_key(scope, &self.key.2);
+        let mut watched = lock(&self.watches.watched);
+        if watched.contains_key(&replacement) {
+            return false;
+        }
+        let Some(task) = watched.remove(&self.key) else {
+            return false;
+        };
+        watched.insert(replacement, task);
+        self.is_left = true;
+        true
+    }
+
     /// Ends the follow at `end` on the server at `endpoint`: a follow on a server at an address
     /// that its connection's close cut leaves its entry, questions and asked keys in place for the
     /// re-bind to adopt, or for the dispatch to end when it re-binds nothing; any other end
@@ -756,11 +796,10 @@ impl TaskWatch<'_> {
         }
     }
 
-    /// Records that the task, resumed after a restart, is to be canceled at the first answered poll
-    /// that reads it waiting on input.
-    pub(super) fn mark_restart_cancel_owed(&self) {
+    /// Record or settle a restarted task's automatic cancellation on input.
+    pub(super) fn set_restart_cancel_owed(&self, owed: bool) {
         if let Some(task) = lock(&self.watches.watched).get_mut(&self.key) {
-            task.is_restart_cancel_owed = true;
+            task.is_restart_cancel_owed = owed;
         }
     }
 
@@ -781,7 +820,9 @@ impl TaskWatch<'_> {
     }
 
     /// Stops following the task, withdrawing each of its questions still open on the card.
-    async fn finish(self) {
+    async fn finish(mut self) {
+        // Drop must not remove a later watch while withdrawal waits.
+        self.is_left = true;
         let removed = lock(&self.watches.watched).remove(&self.key);
         if let Some(task) = removed {
             task.ended.cancel();
@@ -806,7 +847,10 @@ impl TaskQuestionDetach {
             return false;
         }
         let mut watched = lock(&watches.watched);
-        let Some(task) = watched.get_mut(&self.key) else {
+        let Some(task) = watched
+            .get_mut(&self.key)
+            .filter(|task| Arc::ptr_eq(&task.wake, &self.wake))
+        else {
             return false;
         };
         task.kept_question = Some(KeptQuestion {

@@ -152,6 +152,11 @@ impl AnsweredClock {
 }
 
 impl TaskContact {
+    /// Each dispatch owns one sender through all its reconnects, even within the same run.
+    pub(super) fn belongs_to(&self, sender: &watch::Sender<McpTaskContact>) -> bool {
+        self.sender.same_channel(sender)
+    }
+
     /// The contact `sender` carries, a standing arm it shows taken as the task's.
     pub(super) fn new(sender: watch::Sender<McpTaskContact>) -> Self {
         let shown = *sender.borrow();

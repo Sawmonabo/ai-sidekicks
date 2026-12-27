@@ -807,7 +807,9 @@ impl FrontedConnection for ConfiguredServer {
         progress: tokio::sync::watch::Sender<Option<rmcp::model::ProgressNotificationParam>>,
     ) -> BoxFuture<'static, AgentCallResult> {
         async move {
-            self.open_for_tool(&request.name, None).await?;
+            let registration = self.route.registration(&self.server.binding)?;
+            let connection = self.open_for_tool(&request.name, None).await?;
+            self.check_reply(&connection, registration.as_ref())?;
             let mut status = self.services.call_status(self.key.0, tool_call_id);
             status.progress = Some(progress);
             AgentDispatch {
@@ -816,10 +818,11 @@ impl FrontedConnection for ConfiguredServer {
                 standing: self.standing.clone(),
                 status,
                 run_id,
-                server: Some(Arc::clone(&self)),
+                server: Some((Arc::clone(&self), connection)),
             }
             .start(
                 self.server.provider_name.as_str().to_owned(),
+                registration,
                 request,
                 self.services.calls.as_ref(),
             )

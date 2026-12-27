@@ -30,8 +30,8 @@ pub struct ProviderCommandBinding {
 }
 
 branded_uuid_id! {
-    /// The particular connection that published a prompt, even across same-name reconnects.
-    PromptConnectionId
+    /// One tool server connection, distinct across parallel registrations and reconnects.
+    McpConnectionId
 }
 
 /// A connection and the provider registration that owned it when the prompt was listed.
@@ -39,7 +39,7 @@ branded_uuid_id! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderPromptOrigin {
     /// The transport that answered the listing.
-    pub connection_id: PromptConnectionId,
+    pub connection_id: McpConnectionId,
     /// The registration allowed to use it.
     pub registration_id: RuntimeBindingId,
 }
@@ -269,7 +269,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           provider listed, grouped by the binding it was read under.",
     definitions: &[
         Definition::read::<ProviderCommandBinding>(),
-        Definition::read::<PromptConnectionId>(),
+        Definition::read::<McpConnectionId>(),
         Definition::read::<ProviderPromptOrigin>(),
         Definition::read::<ProviderPromptInvocation>(),
         Definition::read::<ProviderPromptArgument>(),
