@@ -136,10 +136,12 @@ pub fn enqueue_statement(
     WriteStatement {
         sql: Cow::Borrowed(
             "INSERT INTO session_paused_message_queue
-            (target_session_id, arrival_sequence, source_session_id, source_event_id, arrived_at, attempts)
+            (target_session_id, arrival_sequence, source_session_id, source_event_id,
+             arrived_at, attempts)
           SELECT @target, COALESCE(MAX(arrival_sequence), 0) + 1, @source, @event, @now,
               COALESCE((SELECT attempts FROM session_open_sends
-                 WHERE @recovering AND source_event_id = @event AND target_session_id = @target AND source_session_id = @source), 0)
+                 WHERE @recovering AND source_event_id = @event
+                   AND target_session_id = @target AND source_session_id = @source), 0)
           FROM session_paused_message_queue WHERE target_session_id = @target
           ON CONFLICT (target_session_id, source_event_id) DO NOTHING",
         ),
@@ -336,11 +338,14 @@ pub fn has_message_body(
 ) -> rusqlite::Result<bool> {
     static BODY: LazyLock<String> = LazyLock::new(|| {
         format!(
-        "SELECT EXISTS (
-        SELECT 1 FROM session_events AS event WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
-             AND {} AND json_extract(payload, '$.messageId') = ?1
-             AND json_type(payload, '$.content') IS NOT NULL
-    )", outside_skipped_ranges_sql("event"))
+            "SELECT EXISTS (
+                SELECT 1 FROM session_events AS event
+                 WHERE correlation_id = ?1 AND session_id = ?2 AND type = ?3
+                   AND {} AND json_extract(payload, '$.messageId') = ?1
+                   AND json_type(payload, '$.content') IS NOT NULL
+             )",
+            outside_skipped_ranges_sql("event")
+        )
     });
     reader.prepare_cached(&BODY)?.query_row(
         params![
@@ -416,7 +421,8 @@ pub fn receiver_opening(
                 AND (event.turn_number = @turn OR (@turn IS NULL AND EXISTS (
                     SELECT 1 FROM session_checkpoints AS point
                      WHERE point.session_id = event.session_id AND point.run_id = event.run_id
-                       AND point.message_sequence = event.sequence AND point.turn_opening_id = @id)))
+                       AND point.message_sequence = event.sequence
+                       AND point.turn_opening_id = @id)))
                 AND NOT EXISTS (SELECT 1 FROM session_events AS later
                   WHERE later.session_id = event.session_id AND later.run_id = event.run_id
                     AND later.sequence > event.sequence AND later.type IN (@start, @rollback))
@@ -428,7 +434,9 @@ pub fn receiver_opening(
     let mut rows = query.query(rusqlite::named_params! {
         "@target": send.target_session_id.text().as_str(), "@id": send.message_id,
         "@run": send.receiver_run_id.map(|id| id.to_string()),
-        "@turn": send.receiver_turn_number.filter(|_| send.receiver_run_id.is_some()).map(i64::from),
+        "@turn": send.receiver_turn_number
+            .filter(|_| send.receiver_run_id.is_some())
+            .map(i64::from),
         "@start": SessionEventType::AgentTurnStarted.as_str(),
         "@rollback": SessionEventType::AgentRunRolledBack.as_str(),
         "@read_bound": read_bound,
@@ -448,7 +456,8 @@ pub fn read_open_send(
 ) -> rusqlite::Result<Option<(String, SessionMessageUpdatedPayload)>> {
     static READ: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "SELECT q.source_event_id, COALESCE(q.terminal_route, original.payload) {} AND q.message_id = ?1",
+            "SELECT q.source_event_id, COALESCE(q.terminal_route, original.payload)
+             {} AND q.message_id = ?1",
             *OPEN
         )
     });
@@ -525,13 +534,16 @@ pub fn held_for(
            OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2)))";
         format!(
             "SELECT q.source_event_id, q.source_session_id,
-          json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()), 0, q.attempts
+          json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()),
+          0, q.attempts
         {} AND {pair}
         UNION ALL
         SELECT q.source_event_id, q.source_session_id,
           json_set(json_remove(COALESCE(q.terminal_route, latest.payload), '$.content'),
                    '$.attachments', json_array()), 1, q.attempts
-        {} AND {pair}", *HELD, *OPEN)
+        {} AND {pair}",
+            *HELD, *OPEN
+        )
     });
     reader
         .prepare_cached(&BOTH)?
@@ -623,7 +635,8 @@ pub fn open_send_statement(
                  terminal_provider, terminal_conversation, attempts)
             VALUES (@messageId, @source, @target, @original, @latest, @provider, @conversation,
                 COALESCE((SELECT attempts FROM session_paused_message_queue
-                  WHERE target_session_id = @target AND source_session_id = @source AND source_event_id = @original), 1))
+                  WHERE target_session_id = @target AND source_session_id = @source
+                    AND source_event_id = @original), 1))
             ON CONFLICT(message_id) DO UPDATE SET latest_event_id = excluded.latest_event_id
             WHERE source_event_id = excluded.source_event_id
               AND source_session_id = excluded.source_session_id
@@ -647,7 +660,8 @@ pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<PendingSend>> {
     static SENDS: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT COALESCE(q.terminal_route, original.payload),
-                COALESCE(q.terminal_route, latest.payload), q.terminal_provider, q.terminal_conversation
+                COALESCE(q.terminal_route, latest.payload),
+                q.terminal_provider, q.terminal_conversation
             {} ORDER BY q.rowid",
             *OPEN
         )

@@ -1,8 +1,11 @@
 //! Reserve the exact provider handoff before it can become visible to either side.
 
+use std::error::Error;
+
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionWaitEnd,
 };
@@ -77,7 +80,11 @@ impl SessionMessageService {
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
-                tracing::error!(%id, %error, "the committed message needs a delivery receipt");
+                tracing::error!(
+                    %id,
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "the committed message needs a delivery receipt"
+                );
                 SessionMessageSent::Queued
             }
         };

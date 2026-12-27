@@ -1,6 +1,7 @@
 //! Read directory pages only from computers in the live signed-in reading.
 //! Keep each client's lease until the corresponding operation has finished.
 
+use std::error::Error;
 use std::sync::Arc;
 
 use futures::{StreamExt as _, stream};
@@ -16,6 +17,7 @@ use sidekicks_contracts::session::peer::{
     ReportedSession, SessionPeerAnswer, SessionPeerList, SessionPeerListRequest, SessionPeerRead,
     SessionPeerReadRequest, SessionPeerReply,
 };
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout_at;
@@ -127,7 +129,9 @@ impl SessionToolExecutor {
         loop {
             let next = tokio::select! {
                 biased;
-                () = &mut lost => return Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into())),
+                () = &mut lost => {
+                    return Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into()));
+                }
                 next = lookups.next() => next,
             };
             let Some((endpoint, rows)) = next else {
@@ -308,7 +312,13 @@ impl Owner {
             .rpc
             .call_current_cancel_on_drop::<M>(params, &self.grant.stop)
             .await
-            .map_err(|_transport| unavailable())?;
+            .map_err(|error| {
+                tracing::warn!(
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "could not complete a session request on another computer"
+                );
+                unavailable()
+            })?;
         if !self.current() {
             return Err(unavailable());
         }

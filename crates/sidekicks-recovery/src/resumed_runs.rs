@@ -11,6 +11,7 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemState;
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::record_reading::WrittenItems;
 use sidekicks_provider::driver::session_control::{ProviderTurnAnswer, ResumedBinding};
@@ -261,10 +262,18 @@ impl ResumedRunsIngress for ResumedRunsFinalize {
         driver: Arc<dyn ProviderDriver>,
     ) -> BoxFuture<'read, sidekicks_contracts::session::ownership::ConversationWriter> {
         Box::pin(async move {
-            self.deps.decisions.return_history(session_id,leg,driver).await.unwrap_or_else(|error|{
-                tracing::warn!(%session_id, %error,"could not return to the saved conversation");
-                sidekicks_contracts::session::ownership::ConversationWriter::HistoryUnavailable
-            })
+            self.deps
+                .decisions
+                .return_history(session_id, leg, driver)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        %session_id,
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "could not return to the saved conversation"
+                    );
+                    sidekicks_contracts::session::ownership::ConversationWriter::HistoryUnavailable
+                })
         })
     }
 

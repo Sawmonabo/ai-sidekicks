@@ -157,8 +157,10 @@ pub fn claim(
     WriteStatement {
         sql: Cow::Borrowed(
             "INSERT INTO session_local_receipts
-          (message_id,source_session_id,target_session_id,request_digest,creation_key,question,admitted)
-          SELECT @id,@source,@target,@digest,@key,@question,@target IS NOT NULL AND @question IS NULL
+          (message_id,source_session_id,target_session_id,request_digest,
+           creation_key,question,admitted)
+          SELECT @id,@source,@target,@digest,@key,@question,
+                 @target IS NOT NULL AND @question IS NULL
           WHERE NOT EXISTS (SELECT 1 FROM queue_items
              WHERE session_id=@source AND client_idempotency_key=@id)
           AND NOT EXISTS (SELECT 1 FROM session_restore_resends
@@ -192,7 +194,8 @@ pub fn finish_question(source: SessionId, id: QueueItemId) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
             "UPDATE session_local_receipts SET admitted=1
-             WHERE message_id=@id AND source_session_id=@source AND question IS NOT NULL AND admitted=0",
+             WHERE message_id=@id AND source_session_id=@source
+               AND question IS NOT NULL AND admitted=0",
         ),
         bindings: StatementBindings::Named(vec![
             text_binding("@id", &id.to_string()),

@@ -1,6 +1,7 @@
 //! A plain Stop already ended the lead. Return its one prompt when a complete
 //! conversation-and-files preview proves there is nothing else to undo.
 
+use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_contracts::artifacts::attachment_reference::MessageAttachmentSummary;
@@ -15,6 +16,7 @@ use sidekicks_contracts::session::restore::{
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
 use sidekicks_session::checkpoints::restore_cuts::FilesPutBack;
 use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
@@ -90,7 +92,11 @@ impl UndoService {
                 *unsent = Some(Box::new(message));
             }
             Ok(None) => {}
-            Err(error) => tracing::warn!(%run, %error, "could not take back the stopped turn"),
+            Err(error) => tracing::warn!(
+                %run,
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "could not take back the stopped turn"
+            ),
         }
     }
 
@@ -146,7 +152,11 @@ impl UndoService {
                 .await;
             let cut = self.take_back(&mut hold, &identity, candidate, files).await;
             if let Err(error) = self.release(hold, None, stop.device).await {
-                tracing::error!(%session, %error, "could not open the next turn after Stop");
+                tracing::error!(
+                    %session,
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "could not open the next turn after Stop"
+                );
             }
             let Some(taken) = cut? else { return Ok(None) };
             taken
@@ -170,7 +180,11 @@ impl UndoService {
             .await
         {
             // The cut already owns its receipt and draft. A retry can finish that receipt.
-            tracing::error!(%session, %error, "could not finish recording the returned message");
+            tracing::error!(
+                %session,
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "could not finish recording the returned message"
+            );
         }
         Ok(message_from(outcome, taken.version))
     }
@@ -194,7 +208,10 @@ impl UndoService {
         if read.reach.checkpoint != candidate.point
             || read.reach.pressed_message_id != Some(candidate.item)
             || !read.later_run_ids.is_empty()
-            || !matches!(read.reach.cut_messages.as_slice(), [one] if one.queue_item_id == candidate.item && one.is_resent)
+            || !matches!(
+                read.reach.cut_messages.as_slice(),
+                [one] if one.queue_item_id == candidate.item && one.is_resent
+            )
         {
             return Ok(None);
         }

@@ -7,6 +7,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{PlanMessageKind, QueueItemId};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::message_handing::PlanHandMoment;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
@@ -134,7 +135,12 @@ impl WaitingMessages {
                                 Ok(true) => {}
                                 Ok(false) => receipts.unreadable.push(id),
                                 Err(error) => {
-                                    tracing::warn!(%session_id, %run_id, %error, "could not reserve a message retry");
+                                    let error = RedactedError::new(&error);
+                                    tracing::warn!(
+                                        %session_id, %run_id,
+                                        error = &error as &(dyn Error + 'static),
+                                        "could not reserve a message retry"
+                                    );
                                     receipts.unreadable.push(id);
                                 }
                             }

@@ -2,6 +2,7 @@
 //! resumes a recorded conversation cut. A fresh undo checks consent before stopping work,
 //! captures files, applies the requested legs, and releases the session on every exit.
 
+use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use sidekicks_contracts::session::restore::{
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_session::checkpoints::put_back::PutBackError;
 use sidekicks_session::checkpoints::restore_cuts::FilesPutBack;
 use sidekicks_session::checkpoints::store::Checkpoint;
@@ -361,7 +363,11 @@ async fn run_undo<Steps: UndoSteps>(
         Ok(()) => None,
         Err(error) if is_resent => Some(resend_failure(&error)),
         Err(error) => {
-            tracing::error!(%session_id, %error, "opening the lead's next turn after an undo failed");
+            tracing::error!(
+                %session_id,
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "opening the lead's next turn after an undo failed"
+            );
             None
         }
     };
@@ -798,7 +804,11 @@ async fn held_after_stops<Steps: UndoSteps>(
                     .await?
                     .filter(|saved| saved.checkpoint == point.checkpoint)
                     .ok_or(UndoError::PendingCut)?;
-                tracing::warn!(%session_id, %error, "the applied undo could not fence its provider cursor");
+                tracing::warn!(
+                    %session_id,
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "the applied undo could not fence its provider cursor"
+                );
                 Ok(saved.draft)
             }
             Err(
@@ -829,7 +839,11 @@ async fn held_after_stops<Steps: UndoSteps>(
         && let Some(files) = &put_back
         && let Err(error) = steps.record_files(identity.clone(), files.clone()).await
     {
-        tracing::warn!(%session_id, %error, "saving the file result with the final receipt");
+        tracing::warn!(
+            %session_id,
+            error = &RedactedError::new(&error) as &(dyn Error + 'static),
+            "saving the file result with the final receipt"
+        );
         resend = None;
     }
     if put_back

@@ -7,6 +7,14 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
 import { callDaemon, unwrapDaemonReply } from "../reply.js";
 
+/** Only nonempty messages contribute lines when the daemon restores a turn. */
+export function turnWords(messages: readonly { readonly content: string }[]): string {
+  return messages
+    .map((message) => message.content)
+    .filter(Boolean)
+    .join("\n");
+}
+
 /** A single queue retry and the messages of a whole turn carry the same input. */
 export function queueMessageExtras(messages: readonly Message[]): SessionDraftExtras {
   const attachments = messages.flatMap(
@@ -55,7 +63,7 @@ export async function readTurnInput(
     if (press) for (const [pick, form] of press.callFormByPick) forms.set(pick, form);
   }
   return {
-    words: items.map((item) => item.content).join("\n"),
+    words: turnWords(items),
     sent: {
       extras: queueMessageExtras(items),
       files: items.flatMap((item) => item.attachments ?? []),

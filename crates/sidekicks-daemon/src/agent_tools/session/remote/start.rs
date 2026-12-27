@@ -1,6 +1,7 @@
 //! A copy stays with its native conversation. For a fresh start, a computer
 //! with no existing sessions can still supply a project and its provider.
 
+use std::error::Error;
 use std::sync::{Arc, Weak};
 
 use sidekicks_agent::tools::session::start::{
@@ -19,6 +20,7 @@ use sidekicks_contracts::session::peer::start::{
 use sidekicks_contracts::session::peer::{PeerTarget, SessionPeerStart};
 use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -59,7 +61,10 @@ pub(super) fn register(
                 .await;
             let result = match result {
                 Err(AgentToolError::Failed(error)) if created.is_some() => {
-                    tracing::warn!(%error, "could not finish preparing the peer session");
+                    tracing::warn!(
+                        error = &RedactedError::new(error.as_ref()) as &(dyn Error + 'static),
+                        "could not finish preparing the peer session"
+                    );
                     Err(AgentToolError::Refused(
                         "Could not prepare the first message.".into(),
                     ))
@@ -160,12 +165,16 @@ impl SessionToolExecutor {
             () = until_lost(call.standing.as_ref()) => {
                 return Err(AgentToolError::Denied(CallbackToolStanding::REFUSAL.into()));
             }
-            answer = owner.query::<SessionPeerStart>(&create) => answer.map_err(|_lost| {
-                AgentToolError::Refused(format!(
-                    "Could not confirm the start on {}. Check session_list before starting \
-                     another session. The first message was not queued.", owner.endpoint.name
-                ))
-            })?,
+            answer = owner.query::<SessionPeerStart>(&create) => match answer {
+                Ok(response) => response,
+                Err(AgentToolError::Refused(_)) => {
+                    return Err(AgentToolError::Refused(format!(
+                        "Could not confirm the start on {}. Check session_list before starting \
+                         another session. The first message was not queued.", owner.endpoint.name
+                    )));
+                }
+                Err(error) => return Err(error),
+            },
         };
         let mut address = |id: &str, name: &str| {
             let label = listing.labels(&super::Reports::default()).label((id, name));

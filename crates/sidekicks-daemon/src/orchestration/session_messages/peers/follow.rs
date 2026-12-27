@@ -2,6 +2,7 @@
 //! submissions per computer, but let previous receipts wait independently.
 
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -13,6 +14,7 @@ use sidekicks_client::error::ClientError;
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::session::peer::send::PeerReceiptRequest;
 use sidekicks_contracts::session::peer::{SessionPeerReceipt, SessionPeerSend};
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_session::messaging::paused_queue::held_for;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
@@ -44,12 +46,11 @@ impl SessionMessageService {
             peers.files.clear().await;
         }
         self.end_machine_waits().await;
-        if self
-            .reconcile(None, &HashMap::new(), &mut Vec::new())
-            .await
-            .is_err()
-        {
-            tracing::warn!("could not retire pending session message routes");
+        if let Err(error) = self.reconcile(None, &HashMap::new(), &mut Vec::new()).await {
+            tracing::warn!(
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "could not retire pending session message routes"
+            );
         }
     }
 
@@ -145,22 +146,35 @@ impl SessionMessageService {
                             reads.push(self.follow_route(grant, endpoint, row, accepted));
                         }
                     }
-                    Err(_) => tracing::warn!("could not read pending session message routes"),
+                    Err(error) => tracing::warn!(
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "could not read pending session message routes"
+                    ),
                 }
                 scan = false;
             }
             tokio::select! {
-                ()=grant.stop.cancelled()=>return,
-                ()=peers.files.expire(grant)=>{},
-                _=changed.changed()=>scan=true,
-                ()=&mut availability=> {
+                () = grant.stop.cancelled() => return,
+                () = peers.files.expire(grant) => {},
+                _ = changed.changed() => scan = true,
+                () = &mut availability => {
                     availability = Box::pin(pending());
                     scan = true;
                 }
-                Some((id,result))=reads.next(),if !reads.is_empty()=>{
+                Some((id, result)) = reads.next(), if !reads.is_empty() => {
                     active.remove(&id);
-                    if result.is_ok() && self.delivery(id).await.is_ok_and(|slot| slot.is_none_or(|entry|entry.finished)){scan=true;}
-                    if result.is_err(){tracing::warn!(message_id=%id,"could not settle a session message receipt");}
+                    let settled = match result {
+                        Ok(()) => self.delivery(id).await,
+                        Err(error) => Err(error),
+                    };
+                    match settled {
+                        Ok(slot) => scan = slot.is_none_or(|entry| entry.finished),
+                        Err(error) => tracing::warn!(
+                            message_id = %id,
+                            error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                            "could not settle a session message receipt"
+                        ),
+                    }
                 }
             }
         }

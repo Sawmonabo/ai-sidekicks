@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::error::Error;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use rusqlite::named_params;
@@ -16,7 +17,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::events::WorkflowResultsPostedPayload;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_ipc::redaction::cap_text;
+use sidekicks_ipc::redaction::{RedactedError, cap_text};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::terminal::READ_PAGE_MAX_BYTES;
 use sidekicks_provider::driver::session_messages::workflow_result_text;
@@ -177,9 +178,7 @@ impl SessionMessageService {
     }
 
     /// Restore only the pending senders. The words stay on disk until a turn needs them.
-    pub(crate) async fn recover_notes(
-        &self,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    pub(crate) async fn recover_notes(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
         let pending = self
             .directory
             .pool
@@ -413,7 +412,11 @@ impl SessionMessageService {
                         .report_unconfirmed(session_id, Some(claim), count)
                         .await;
                 } else if let Err(error) = service.settle_notes(session_id, &claim, receipt).await {
-                    tracing::error!(%session_id, error = &sidekicks_ipc::redaction::RedactedError::new(&error) as &(dyn std::error::Error + 'static), "could not record a delivery note echo");
+                    tracing::error!(
+                        %session_id,
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "could not record a delivery note echo"
+                    );
                 }
             })
         })
@@ -426,7 +429,8 @@ impl SessionMessageService {
         };
         let mark = WriteStatement {
             sql: Cow::Borrowed(
-                "UPDATE session_delivery_notes SET submission = json_set(submission, '$.reported', 1)
+                "UPDATE session_delivery_notes
+                 SET submission = json_set(submission, '$.reported', 1)
                  WHERE session_id = ?1 AND (?2 IS NULL OR submission = ?2)
                    AND NOT json_extract(submission, '$.check')
                    AND json_extract(submission, '$.reported') IS NULL",
@@ -440,16 +444,25 @@ impl SessionMessageService {
         let notice = SessionNotice::ProviderWarning {
             session_id,
             source: ProviderWarningSource::Warning,
-            text: Some(FreeFormText::new(
-                "Couldn’t confirm delivery of session updates. Check the original messages and workflow results before sending them again.".to_owned(),
-            ).expect("a short notice")),
+            text: Some(
+                FreeFormText::new(
+                    "Couldn’t confirm delivery of session updates. Check the original messages \
+                     and workflow results before sending them again."
+                        .to_owned(),
+                )
+                .expect("a short notice"),
+            ),
             details: None,
         };
         if let Err(error) = sessions
             .append_notice(session_id, notice, vec![mark], None)
             .await
         {
-            tracing::error!(%session_id, error = &sidekicks_ipc::redaction::RedactedError::new(&error) as &(dyn std::error::Error + 'static), "could not report unconfirmed delivery notes");
+            tracing::error!(
+                %session_id,
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "could not report unconfirmed delivery notes"
+            );
         }
     }
 
@@ -516,8 +529,7 @@ impl SessionMessageService {
             Ok(results) => results,
             Err(error) => {
                 tracing::warn!(
-                    error = &sidekicks_ipc::redaction::RedactedError::new(&error)
-                        as &(dyn std::error::Error + 'static),
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
                     "could not verify a previous delivery of session notes"
                 );
                 return Ok(());

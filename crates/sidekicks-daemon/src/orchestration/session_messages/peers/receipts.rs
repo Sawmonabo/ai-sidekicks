@@ -1,7 +1,10 @@
 //! Read the original event and the exact turn it opened. An index entry
 //! never supplies message text or authorizes a read of the latest turn.
+use std::error::Error;
+
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::peer::stop::PeerTurn;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, TerminalTurn};
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReadingPublisher;
 use sidekicks_session::agent_tree::read::head::read_run_final_message;
@@ -99,7 +102,11 @@ impl SessionMessageService {
                 Ok(receipt) => receipt,
                 Err(error) => {
                     self.states.close(&id.to_string());
-                    tracing::warn!(%id, %error, "could not confirm a peer terminal receipt");
+                    tracing::warn!(
+                        %id,
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "could not confirm a peer terminal receipt"
+                    );
                     return Ok(true);
                 }
             };

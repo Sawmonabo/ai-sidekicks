@@ -156,7 +156,8 @@ pub fn reserve_start(id: QueueItemId, owner: SessionId, digest: &str) -> WriteSt
     WriteStatement {
         sql: Cow::Borrowed(
             "INSERT INTO session_peer_deliveries
-            (message_id, session_id, start_digest, attempted, finished) VALUES (@message,@session,@digest,1,1)",
+            (message_id, session_id, start_digest, attempted, finished)
+            VALUES (@message,@session,@digest,1,1)",
         ),
         bindings: StatementBindings::Named(vec![
             text_binding("@message", id.text().as_str()),
@@ -207,7 +208,8 @@ impl Delivery {
                 "UPDATE session_peer_deliveries SET binding=@binding, terminal_state=@state,
                     start_digest=NULL, attempted=0, finished=0
                  WHERE message_id=@message AND session_id=@session AND binding IS NULL
-                   AND start_digest=json_extract(@binding,'$.digest') AND creation_result IS NOT NULL"
+                   AND start_digest=json_extract(@binding,'$.digest')
+                   AND creation_result IS NOT NULL"
             } else {
                 "INSERT INTO session_peer_deliveries
                  (message_id, session_id, binding, terminal_state)
@@ -235,7 +237,8 @@ impl Delivery {
 pub fn attempt(id: QueueItemId) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
-            "UPDATE session_peer_deliveries SET attempted=1 WHERE message_id=@message AND finished=0 AND attempted=0",
+            "UPDATE session_peer_deliveries SET attempted=1
+             WHERE message_id=@message AND finished=0 AND attempted=0",
         ),
         bindings: StatementBindings::Named(vec![text_binding("@message", id.text().as_str())]),
         expected_row_count: Some(1),
@@ -274,15 +277,23 @@ pub fn progress(
 
 /// The pending ids belonging to a single session. Fails on unreadable rows.
 pub fn pending_from(reader: &Connection, local: SessionId) -> rusqlite::Result<Vec<QueueItemId>> {
-    reader.prepare_cached("SELECT message_id FROM session_peer_deliveries WHERE session_id=?1 AND finished=0 AND attempted=0 ORDER BY sequence")?
-        .query_map([local.text().as_str()],|row|text_column(row,0,|s|QueueItemId::new(&s)))?.collect()
+    reader
+        .prepare_cached(
+            "SELECT message_id FROM session_peer_deliveries
+             WHERE session_id=?1 AND finished=0 AND attempted=0 ORDER BY sequence",
+        )?
+        .query_map([local.text().as_str()], |row| {
+            text_column(row, 0, |s| QueueItemId::new(&s))
+        })?
+        .collect()
 }
 
 /// Stop before transfer, only while the destination has not acquired custody.
 pub fn withdraw(id: QueueItemId) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
-            "UPDATE session_peer_deliveries SET finished=1 WHERE message_id=@message AND finished=0 AND attempted=0",
+            "UPDATE session_peer_deliveries SET finished=1
+             WHERE message_id=@message AND finished=0 AND attempted=0",
         ),
         bindings: StatementBindings::Named(vec![text_binding("@message", id.text().as_str())]),
         expected_row_count: Some(1),

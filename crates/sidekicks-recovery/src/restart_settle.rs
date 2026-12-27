@@ -25,6 +25,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::run::state_entry::RunStateEntry;
@@ -629,7 +630,11 @@ impl RestartSettle {
         let driver = match self.deps.providers.lookup(&provider) {
             Ok(driver) => driver,
             Err(error) => {
-                tracing::warn!(%run_id, %error, "no driver can check this paused turn");
+                tracing::warn!(
+                    %run_id,
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "no driver can check this paused turn"
+                );
                 return Ok(false);
             }
         };

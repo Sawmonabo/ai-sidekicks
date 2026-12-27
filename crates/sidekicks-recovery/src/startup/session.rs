@@ -12,6 +12,7 @@ use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::error_causes::{
     RecoveryOrigin, RecoveryTarget, read_provider_failure_words,
 };
@@ -261,7 +262,11 @@ impl StartupRecovery {
                     .append_notice(session_id, notice, Vec::new(), None)
                     .await
                 {
-                    tracing::warn!(%session_id, %error, "the resume refusal could not be posted");
+                    tracing::warn!(
+                        %session_id,
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "the resume refusal could not be posted"
+                    );
                 }
                 ResumeRefusal {
                     recovery_condition: RecoveryCondition::RecoveryNeeded,

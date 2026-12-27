@@ -3,6 +3,7 @@
 
 mod admission;
 
+use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_contracts::session::controls::methods::{
@@ -14,6 +15,7 @@ use sidekicks_contracts::session::messaging::SessionWebhookId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::workflow::definition::builder::WorkflowWebhookToken;
 use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::{active_credential_guard, check_sign_in};
 use sidekicks_session::directory::lookups::session_exists;
@@ -149,7 +151,11 @@ impl SessionMessageService {
                 .iter()
                 .any(|name| !valid_event(name.as_str()))
         {
-            return Err(SessionSendError::Refused("Use a single line for the source. Event names can contain letters, numbers, dots, dashes, colons and underscores.".into()));
+            return Err(SessionSendError::Refused(
+                "Use a single line for the source. Event names can contain letters, numbers, \
+                 dots, dashes, colons and underscores."
+                    .into(),
+            ));
         }
         let _hold = self.deliveries.acquire(session_id).await;
         let directory = Arc::clone(&self.directory);
@@ -244,8 +250,14 @@ impl SessionMessageService {
             return;
         };
         tokio::spawn(async move {
-            if !service.stop.is_cancelled() && service.resume(target).await.is_err() {
-                tracing::warn!(session_id = %target, "could not drain queued session events");
+            if !service.stop.is_cancelled()
+                && let Err(error) = service.resume(target).await
+            {
+                tracing::warn!(
+                    session_id = %target,
+                    error = &RedactedError::new(error.as_ref()) as &(dyn Error + 'static),
+                    "could not drain queued session events"
+                );
             }
         });
     }

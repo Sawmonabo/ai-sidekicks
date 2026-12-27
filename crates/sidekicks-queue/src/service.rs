@@ -11,6 +11,7 @@
 //! sends the edited message ahead of every send held meanwhile; a compaction holds it while the
 //! provider compacts, asked at rest or held on the lead's queue behind a running turn.
 
+use std::error::Error;
 use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::agent::tree::ChildHandle;
@@ -26,6 +27,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::ports::{
@@ -552,12 +554,14 @@ impl RunQueue {
                     match self.sends.send(&hold, item, target).await {
                         Ok(written) => written,
                         Err(error) => {
-                            // Following a paused run can fail after the queue insertion.
-                            // The admitted edit still takes its place ahead of held sends.
+                            // Following the run can fail after the edit was admitted.
                             if let Some(undo) = undo
                                 && let Some(saved) = undo.read(&self.pool, session_id).await?
                             {
-                                tracing::error!(%session_id, %error, "the lead could not follow its admitted undo edit");
+                                tracing::error!(%session_id,
+                                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                                    "the lead could not follow its admitted undo edit"
+                                );
                                 return Ok(created_response_of(saved));
                             }
                             return Err(error);

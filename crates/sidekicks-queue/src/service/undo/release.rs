@@ -1,6 +1,8 @@
 //! The release of an undo's hold on a session's lead: the edited message sent under the undo's
 //! key ahead of every send held meanwhile, then the hold let go as every hold on the lead is.
 
+use std::error::Error;
+
 use sidekicks_contracts::run::queue::{
     AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, QueueItemId,
 };
@@ -8,6 +10,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SessionRestoreResend;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_session::checkpoints::resends::{is_resend_returned, refuse_resend_statement};
 use sidekicks_session::queue_store::{QueueItemRecord, RecordedQueueItemState};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -132,7 +135,11 @@ impl RunQueue {
                         .save_restore(refuse_resend_statement(session_id, &undo_key, &failure))
                         .await
                     {
-                        tracing::warn!(%session_id, %write, "saving the resend refusal with the final receipt");
+                        tracing::warn!(
+                            %session_id,
+                            error = &RedactedError::new(&write) as &(dyn Error + 'static),
+                            "saving the resend refusal with the final receipt"
+                        );
                     }
                     first_failure = Some(error);
                 }
@@ -153,7 +160,11 @@ impl RunQueue {
         let released = self.release_lead(queue_hold, hold_id, resent).await;
         let result = first_failure.map_or(released, Err);
         if resolved && let Err(error) = &result {
-            tracing::error!(%session_id, %error, "the lead could not continue after the undo edit was settled");
+            tracing::error!(
+                %session_id,
+                error = &RedactedError::new(error) as &(dyn Error + 'static),
+                "the lead could not continue after the undo edit was settled"
+            );
             return Ok(());
         }
         result

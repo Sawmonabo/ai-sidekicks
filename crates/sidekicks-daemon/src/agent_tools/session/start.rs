@@ -2,6 +2,7 @@
 //! services as the local client.
 
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
 
@@ -28,6 +29,7 @@ use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
 use sidekicks_session::agent_tree::read::invocation::read_child_invocation;
 use sidekicks_session::create::fork::SessionForkSettings;
@@ -287,7 +289,10 @@ impl SessionToolExecutor {
             .read_entries()
             .await
             .map_err(|error| {
-                tracing::warn!(%error, "could not read the new session title");
+                tracing::warn!(
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "could not read the new session title"
+                );
             })
             .ok()?;
         let target = entries
@@ -387,7 +392,10 @@ impl SessionToolExecutor {
         if result.is_err() {
             match self.actions.forks.creation.read_creation(key).await {
                 Ok(record) => *confirmed = record.map(|created| created.session_id),
-                Err(error) => tracing::warn!(%error, "could not verify session creation"),
+                Err(error) => tracing::warn!(
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "could not verify session creation"
+                ),
             }
         }
         result
@@ -758,7 +766,7 @@ pub(super) fn prompt_error(
         AgentToolError::Refused(words) => AgentToolError::Refused(format!("{created}\n{words}")),
         AgentToolError::Failed(error) => {
             tracing::warn!(
-                error = error.as_ref() as &(dyn std::error::Error + 'static),
+                error = &RedactedError::new(error.as_ref()) as &(dyn Error + 'static),
                 "first message admission could not be confirmed"
             );
             AgentToolError::Refused(format!(

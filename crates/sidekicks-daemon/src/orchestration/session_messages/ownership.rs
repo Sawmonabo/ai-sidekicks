@@ -1,8 +1,11 @@
 //! A hosted delivery waits on its own conversation. An independent terminal
 //! recipient keeps its verified provider route. No delivery lock crosses a wait.
 
+use std::error::Error;
+
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::ownership::ConversationWriter;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
 use sidekicks_session::messaging::paused_queue::{
     MessageSource, PausedMessages, QueueHead, next_held,
@@ -121,11 +124,19 @@ impl SessionMessageService {
                     // Resume takes the delivery gate and checks the head, pause,
                     // writer and all outstanding receipts again before sending.
                     if let Err(error) = service.resume(target).await {
-                        tracing::error!(session_id = %target, %error, "could not resume held messages");
+                        tracing::error!(
+                            session_id = %target,
+                            error = &RedactedError::new(error.as_ref()) as &(dyn Error + 'static),
+                            "could not resume held messages"
+                        );
                     }
                 }
                 Some(Err(error)) => {
-                    tracing::error!(session_id = %target, %error, "could not check the receiving conversation");
+                    tracing::error!(
+                        session_id = %target,
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "could not check the receiving conversation"
+                    );
                 }
                 Some(Ok(false)) | None => {}
             }

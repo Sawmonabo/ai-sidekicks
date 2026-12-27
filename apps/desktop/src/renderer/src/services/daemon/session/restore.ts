@@ -23,6 +23,7 @@ import { pendingSaves, UnsavedDraft } from "#renderer/store/persistence/flush.js
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { turnWords } from "./turn-input.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
 import { answerLost, callDaemon, type DaemonReply } from "../reply.js";
 
@@ -545,10 +546,7 @@ export function returnedDraft(
   const outputSpeedForTurn = result.draft.findLast(
     (message) => message.outputSpeedForTurn !== undefined,
   )?.outputSpeedForTurn;
-  const words = result.draft
-    .map((message) => message.content)
-    .filter(Boolean)
-    .join("\n");
+  const words = turnWords(result.draft);
   return {
     words,
     caret: { selectionStart: words.length, selectionEnd: words.length, textLength: words.length },
