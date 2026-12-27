@@ -140,6 +140,7 @@ impl SessionMessageService {
             target_name: session.to_string(),
             selected_conversation: Some(grant.target.conversation),
             is_terminal_target: false,
+            terminal_receiver: None,
             run_id: None,
             tool_call_id: None,
             waiting: false,

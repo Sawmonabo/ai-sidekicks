@@ -499,6 +499,7 @@ impl SessionMessageService {
             target_name: entry.name.clone().unwrap_or_else(|| entry.id.clone()),
             selected_conversation: entry.reference(),
             is_terminal_target: terminal,
+            terminal_receiver: entry.terminal_receiver(),
             source: sender,
             run_id: None,
             tool_call_id: None,
@@ -536,6 +537,7 @@ impl SessionMessageService {
             target_name: target.name.clone().unwrap_or_else(|| target.id.clone()),
             selected_conversation: target.reference(),
             is_terminal_target: false,
+            terminal_receiver: None,
             source,
             run_id: None,
             tool_call_id: Some(key.1.clone()),
@@ -778,6 +780,9 @@ impl SessionMessageService {
             return Err(SessionSendError::Refused(
                 "This message already has a delivery receipt.".into(),
             ));
+        }
+        if context.is_terminal_target && context.terminal_receiver.is_none() {
+            return Err(SessionSendError::Denied);
         }
         if !context.is_terminal_target
             && matches!(delivery.kind, SessionMessageKind::Message { .. })

@@ -28,9 +28,9 @@ use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_l
 use sidekicks_session::messaging::SessionMessagingError;
 use sidekicks_session::messaging::exchanges::{composer_statements, count_message_statement};
 use sidekicks_session::messaging::paused_queue::{
-    HeldMessage, MessageSource, PausedMessages, delivered_statement, enqueue_statement,
-    has_message_body, held_for, is_open_send, open_send_statement, open_sends, queued_targets,
-    read_open_send,
+    HeldMessage, MessageSource, PausedMessages, PendingSend, delivered_statement,
+    enqueue_statement, has_message_body, held_for, is_open_send, open_send_statement, open_sends,
+    queued_targets, read_open_send,
 };
 use sidekicks_session::messaging::receipts::TaskCaller;
 use sidekicks_session::queue_store::{session_takes_messages, session_takes_messages_statement};
@@ -90,9 +90,7 @@ impl SessionMessageService {
     }
 
     /// Provider-owned sends whose outcome may arrive after a restart.
-    pub(super) async fn outstanding(
-        &self,
-    ) -> Result<Vec<SessionMessageUpdatedPayload>, SessionSendError> {
+    pub(super) async fn outstanding(&self) -> Result<Vec<PendingSend>, SessionSendError> {
         let sends = self
             .directory
             .pool
@@ -100,7 +98,7 @@ impl SessionMessageService {
                 open_sends(reader).map_err(SessionSendError::from)
             })
             .await?;
-        for send in &sends {
+        for PendingSend { send, .. } in &sends {
             let source = MessageSource::restore(&send.source_session_id, send.sender_origin)
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
             self.publish_progress(
@@ -238,6 +236,7 @@ impl SessionMessageService {
             target_name: session.to_string(),
             selected_conversation: Some(task.conversation),
             is_terminal_target: false,
+            terminal_receiver: None,
             run_id: Some(task.run),
             tool_call_id: None,
             waiting: false,
@@ -614,7 +613,12 @@ impl SessionMessageService {
             ));
         }
         // Transfer the attempt count before removing the previous receipt.
-        writes.push(open_send_statement(&send, event_id, envelope.id.as_str()));
+        writes.push(open_send_statement(
+            &send,
+            event_id,
+            envelope.id.as_str(),
+            context.terminal_receiver.as_ref(),
+        ));
         if matches!(context.source, MessageSource::Remote(_))
             && !initial
             && matches!(

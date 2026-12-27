@@ -33,16 +33,18 @@ use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use tokio_util::sync::CancellationToken;
 
 use super::distribution::terminal_homes;
+use super::observer::terminal_change;
 use super::{ListPurpose, read_standalone_sessions, registry_environment};
 use crate::inbox::deliver::{ClaudeInboxDeliveryError, request_idle_notice};
 use crate::inbox::distribution::GuestTerminal;
 use crate::inbox::guest::TerminalOperation;
 use crate::lifecycle::{ClaudeDriver, internal};
 use crate::live_sessions::{ClaudeRegistryHome, TerminalSession, terminal_session};
-use crate::session::conversation_file::peer_replies::{distribution::measure, read_terminal_turn};
+use crate::session::conversation_file::peer_replies::{
+    distribution::measure, next_append, read_terminal_turn,
+};
 use crate::session::conversation_file::{
-    ClaudeReceipts, find_claude_conversation_file, find_claude_taken_messages, terminal_input,
-    terminal_page,
+    ClaudeReceipts, find_claude_conversation_file, terminal_input, terminal_page, terminal_receipt,
 };
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::distribution::Request;
@@ -221,31 +223,47 @@ impl TerminalSessionQueries for ClaudeDriver {
             if observed.is_some() {
                 return Ok(SessionMessageReceipt::Unconfirmed);
             }
-            let Some(target) = self
-                .terminal_entry(&reference.to_string(), Some(&conversation))
-                .await?
-            else {
-                return Ok(SessionMessageReceipt::Unconfirmed);
+            let homes = terminal_homes(&self.sources).await?;
+            let target = self.terminal_owner(&reference.to_string(), conversation, homes, None)?;
+            let folder = target.home.config_folder().to_owned();
+            let registry = tokio::time::timeout(
+                CLAUDE_REQUEST_DEADLINE,
+                terminal_change(&folder, target.guest.as_ref(), target.native.clone()),
+            )
+            .await
+            .map_err(std::io::Error::from)
+            .and_then(|change| change);
+            // A listing can establish idle, but losing it cannot hide an exact message.
+            let listed = {
+                let _one_read = self.standalone_list.lock().await;
+                self.listed_terminal(
+                    &reference.to_string(),
+                    std::slice::from_ref(&target.home),
+                    ListPurpose::Activity,
+                )
+                .await
             };
             let id = message.to_string();
-            let folder = target.home.config_folder();
-            let found: ClaudeReceipts = if let Some(guest) = &target.guest {
+            let found: std::io::Result<ClaudeReceipts> = if let Some(guest) = &target.guest {
                 guest
                     .request(TerminalOperation::Receipt {
-                        folder: folder.to_owned(),
+                        folder: folder.clone(),
                         session: target.native.clone(),
                         message: id.clone(),
                     })
                     .await
-                    .map_err(internal)?
             } else {
-                let file = find_claude_conversation_file(folder, &target.native)
-                    .await
-                    .map_err(internal)?
-                    .ok_or_else(gone)?;
-                find_claude_taken_messages(&file, std::slice::from_ref(&id))
-                    .await
-                    .map_err(internal)?
+                terminal_receipt(&folder, &target.native, id.clone()).await
+            };
+            let found = match found {
+                Ok(found) => found,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read a terminal transcript for a receipt");
+                    return Ok(match registry {
+                        Ok(changed) => SessionMessageReceipt::Awaiting(changed),
+                        Err(_) => SessionMessageReceipt::Unconfirmed,
+                    });
+                }
             };
             if found.taken.contains(&id) {
                 return Ok(SessionMessageReceipt::Delivered {
@@ -261,13 +279,42 @@ impl TerminalSessionQueries for ClaudeDriver {
             }
             if found.complete
                 && matches!(
-                    target.listed.as_ref().map(|entry| &entry.activity),
+                    listed
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .map(|entry| &entry.activity),
                     Some(StandaloneTerminalActivity::Idle)
                 )
             {
                 return Ok(SessionMessageReceipt::Absent);
             }
-            Ok(SessionMessageReceipt::Unconfirmed)
+            if let Err(error) = listed {
+                tracing::warn!(%error, "could not verify terminal activity for a receipt");
+            }
+            Ok(SessionMessageReceipt::Awaiting(Box::pin(async move {
+                let activity = async move {
+                    match registry {
+                        Ok(changed) => changed.await,
+                        Err(error) => {
+                            tracing::warn!(%error, "could not observe the terminal writer");
+                            std::future::pending().await
+                        }
+                    }
+                };
+                let appended = async move {
+                    if let Err(error) =
+                        next_append(folder, target.native, target.guest, found.start_length).await
+                    {
+                        tracing::warn!(%error, "could not observe the terminal transcript");
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    () = activity => {},
+                    () = appended => {},
+                }
+            })))
         }
         .boxed()
     }
@@ -456,6 +503,23 @@ impl ClaudeDriver {
         target.receiver().await
     }
 
+    async fn listed_terminal(
+        &self,
+        reference: &str,
+        homes: &[ClaudeRegistryHome],
+        purpose: ListPurpose,
+    ) -> Result<Option<StandaloneTerminalSession>, DriverError> {
+        let mut entries = read_standalone_sessions(&self.sources, homes, &self.launcher, purpose)
+            .await?
+            .into_iter()
+            .filter(|entry| entry.reference.text().as_str() == reference);
+        let listed = entries.next();
+        if entries.next().is_some() {
+            return Err(gone());
+        }
+        Ok(listed)
+    }
+
     async fn terminal_entry(
         &self,
         reference: &str,
@@ -463,19 +527,9 @@ impl ClaudeDriver {
     ) -> Result<Option<TerminalEntry>, DriverError> {
         let _one_read = self.standalone_list.lock().await;
         let homes = terminal_homes(&self.sources).await?;
-        let mut entries = read_standalone_sessions(
-            &self.sources,
-            &homes,
-            &self.launcher,
-            ListPurpose::Directory,
-        )
-        .await?
-        .into_iter()
-        .filter(|entry| entry.reference.text().as_str() == reference);
-        let listed = entries.next();
-        if entries.next().is_some() {
-            return Err(gone());
-        }
+        let listed = self
+            .listed_terminal(reference, &homes, ListPurpose::Directory)
+            .await?;
         let native = if let Some(conversation) = recorded {
             conversation.to_owned()
         } else if let Some(entry) = &listed {
@@ -483,6 +537,17 @@ impl ClaudeDriver {
         } else {
             return Ok(None);
         };
+        self.terminal_owner(reference, native, homes, listed)
+            .map(Some)
+    }
+
+    fn terminal_owner(
+        &self,
+        reference: &str,
+        native: String,
+        homes: Vec<ClaudeRegistryHome>,
+        listed: Option<StandaloneTerminalSession>,
+    ) -> Result<TerminalEntry, DriverError> {
         let mut owners = homes.into_iter().filter(|home| {
             conversation_reference(
                 &crate::DESCRIPTOR.provider_id(),
@@ -505,12 +570,12 @@ impl ClaudeDriver {
             }),
             _ => None,
         };
-        Ok(Some(TerminalEntry {
+        Ok(TerminalEntry {
             home,
             native,
             listed,
             guest,
-        }))
+        })
     }
 }
 

@@ -109,6 +109,7 @@ impl SessionMessageService {
                 target_name,
                 selected_conversation: entry.reference(),
                 is_terminal_target: entry.origin.is_typed_in_terminal(),
+                terminal_receiver: entry.terminal_receiver(),
                 run_id: None,
                 tool_call_id: None,
                 waiting: false,

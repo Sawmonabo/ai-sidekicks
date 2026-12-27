@@ -116,6 +116,15 @@ pub(super) async fn read(
     guest.open(operation(key, Operation::Read(start))).await
 }
 
+/// Follow an existing or future guest transcript from its last measured length.
+pub(super) async fn watch(
+    guest: &GuestTerminal,
+    key: &TranscriptKey,
+    start: u64,
+) -> io::Result<WslStream> {
+    guest.open(operation(key, Operation::Watch(start))).await
+}
+
 /// Fold the guest's bounded appends using the sender's existing message and turn ids.
 pub(super) async fn follow(
     guest: &GuestTerminal,
@@ -124,7 +133,7 @@ pub(super) async fn follow(
     start: u64,
     drains: &mut mpsc::Receiver<oneshot::Sender<()>>,
 ) -> io::Result<()> {
-    let mut stream = guest.open(operation(key, Operation::Watch(start))).await?;
+    let mut stream = watch(guest, key, start).await?;
     let mut lines = ConversationLines::new(&key.config_folder, start);
     let mut chunk = vec![0; NOTICE_READ_LIMIT];
     let mut pending: Option<oneshot::Sender<()>> = None;

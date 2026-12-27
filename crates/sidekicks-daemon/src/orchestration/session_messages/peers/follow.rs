@@ -44,7 +44,11 @@ impl SessionMessageService {
             peers.files.clear().await;
         }
         self.end_machine_waits().await;
-        if self.reconcile(None, &HashMap::new()).await.is_err() {
+        if self
+            .reconcile(None, &HashMap::new(), &mut Vec::new())
+            .await
+            .is_err()
+        {
             tracing::warn!("could not retire pending session message routes");
         }
     }
@@ -53,6 +57,7 @@ impl SessionMessageService {
         &self,
         grant: Option<&RemoteGrant>,
         active: &HashMap<QueueItemId, Arc<AtomicBool>>,
+        changes: &mut Vec<BoxFuture<'static, ()>>,
     ) -> Result<(Vec<(Delivery, Endpoint)>, bool), SessionSendError> {
         let mut next = Vec::new();
         let mut awaiting_terminal = false;
@@ -76,7 +81,7 @@ impl SessionMessageService {
                     self.withdraw_peer(&row).await?;
                 } else if row.binding.terminal {
                     if self.states.context(&id.to_string()).is_none() {
-                        awaiting_terminal |= self.resume_terminal_receipt(&row).await?;
+                        awaiting_terminal |= self.resume_terminal_receipt(&row, changes).await?;
                     }
                 } else if targets.insert(row.local) {
                     self.schedule_delivery(row.local);
@@ -124,11 +129,13 @@ impl SessionMessageService {
         loop {
             if scan {
                 peers.files.reconcile(grant);
-                let changed = self.terminal_changes();
-                match self.reconcile(Some(grant), &active).await {
+                let mut changes = self.terminal_changes();
+                match self.reconcile(Some(grant), &active, &mut changes).await {
                     Ok((rows, awaiting_terminal)) => {
                         availability = if awaiting_terminal {
-                            changed
+                            Box::pin(async move {
+                                drop(futures::future::select_all(changes).await);
+                            })
                         } else {
                             Box::pin(pending())
                         };

@@ -212,6 +212,7 @@ impl SessionToolExecutor {
             target_name: target.label(),
             selected_conversation: target.reference(),
             is_terminal_target: target.origin.is_typed_in_terminal(),
+            terminal_receiver: target.terminal_receiver(),
             run_id: call.terminal.is_none().then_some(call.run_id),
             tool_call_id: Some(call.tool_call_id.clone()),
             waiting: prompt.wait,

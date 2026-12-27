@@ -235,6 +235,9 @@ pub enum SessionMessageReceipt {
     Absent,
     /// The receiver cannot yet prove either result. Check again when it becomes available.
     Unconfirmed,
+    /// One change to the original terminal's evidence can permit another read.
+    /// Dropping the receipt follower also drops this subscription.
+    Awaiting(BoxFuture<'static, ()>),
     /// The provider owns a live observation and will publish further evidence.
     Observing,
 }
@@ -264,7 +267,7 @@ impl SessionMessageReceipt {
                 turn_record: None,
             },
             Self::Absent => SessionMessageReading::NotDelivered { message_id },
-            Self::Unconfirmed | Self::Observing => return None,
+            Self::Unconfirmed | Self::Observing | Self::Awaiting(_) => return None,
         })
     }
 }

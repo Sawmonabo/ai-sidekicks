@@ -20,7 +20,7 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 use sidekicks_store::events::session::read::readable_event_sql;
 
-use super::paused_queue::{is_open_send, open_send_statement};
+use super::paused_queue::{TerminalReceiver, is_open_send, open_send_statement};
 
 /// A hosted caller keeps its receipt even if the target no longer exists.
 pub const PURGE: &str = "DELETE FROM session_local_receipts WHERE source_session_id = @sessionId";
@@ -294,6 +294,7 @@ pub fn terminal_progress(
     mut send: SessionMessageUpdatedPayload,
     time: &WireInstant,
     initial: bool,
+    receiver: Option<&TerminalReceiver>,
 ) -> Result<Vec<WriteStatement>, serde_json::Error> {
     let id = send.message_id.as_str();
     let mut bindings = vec![
@@ -320,7 +321,7 @@ pub fn terminal_progress(
             bindings: StatementBindings::Named(bindings),
             expected_row_count: Some(1),
         },
-        open_send_statement(&send, id, id),
+        open_send_statement(&send, id, id, receiver),
     ];
     if is_open_send(&send) {
         // Terminal display labels can be previews of a private first message.

@@ -1,5 +1,6 @@
 //! Follow the same provider turn after restart without replaying a send.
 
+use futures::future::{BoxFuture, select_all};
 use sidekicks_contracts::event::envelope::DAEMON_SCOPE_SENTINEL_SESSION_ID;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -12,8 +13,7 @@ use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, Termin
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
-use sidekicks_session::messaging::paused_queue::MessageSource;
-use sidekicks_session::messaging::paused_queue::receiver_record;
+use sidekicks_session::messaging::paused_queue::{MessageSource, PendingSend, receiver_record};
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
@@ -86,10 +86,11 @@ impl SessionMessageService {
         let waits = self.reserve_waits().await?;
         let mut tasks = Vec::new();
         let mut pending = Vec::new();
-        for send in self.outstanding().await? {
+        for PendingSend { send, receiver } in self.outstanding().await? {
             let sender = MessageSource::restore(&send.source_session_id, send.sender_origin)
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-            let context = self.restore_sender(sender, &send).await?;
+            let mut context = self.restore_sender(sender, &send).await?;
+            context.terminal_receiver = receiver;
             if !send.is_terminal_target
                 && matches!(&send.content, Some(SessionMessageKind::TaskResult { .. }))
             {
@@ -124,7 +125,7 @@ impl SessionMessageService {
     /// Listen before looking up a terminal. A provider that starts its own
     /// observer takes over immediately. Others can be checked after a registry
     /// change or a new directory ownership reading.
-    pub(super) fn terminal_changes(&self) -> futures::future::BoxFuture<'static, ()> {
+    pub(super) fn terminal_changes(&self) -> Vec<BoxFuture<'static, ()>> {
         let mut changes = self
             .directory
             .providers
@@ -135,9 +136,7 @@ impl SessionMessageService {
         changes.push(Box::pin(async move {
             let _closed = refreshes.changed().await;
         }));
-        Box::pin(async move {
-            drop(futures::future::select_all(changes).await);
-        })
+        changes
     }
 
     /// Resume the startup snapshot only. Calls admitted since then own their own observers.
@@ -172,7 +171,7 @@ impl SessionMessageService {
                     })
                     .collect::<Vec<_>>();
                 while !remaining.is_empty() {
-                    let changed = service.terminal_changes();
+                    let mut changes = service.terminal_changes();
                     let mut delivered = Vec::new();
                     let mut awaiting_terminal = Vec::new();
                     for (mut send, message) in remaining {
@@ -184,7 +183,11 @@ impl SessionMessageService {
                         ) {
                             match service
                                 .stop
-                                .run_until_cancelled(service.recheck(&mut send, message))
+                                .run_until_cancelled(service.recheck(
+                                    &mut send,
+                                    message,
+                                    &mut changes,
+                                ))
                                 .await
                             {
                                 None => return,
@@ -230,7 +233,11 @@ impl SessionMessageService {
                     }
                     remaining = awaiting_terminal;
                     if remaining.is_empty()
-                        || service.stop.run_until_cancelled(changed).await.is_none()
+                        || service
+                            .stop
+                            .run_until_cancelled(select_all(changes))
+                            .await
+                            .is_none()
                     {
                         return;
                     }
@@ -248,6 +255,7 @@ impl SessionMessageService {
         &self,
         send: &mut SessionMessageUpdatedPayload,
         message: bool,
+        changes: &mut Vec<BoxFuture<'static, ()>>,
     ) -> Result<bool, SessionSendError> {
         let message_id = send.message_id.clone();
         let Some(context) = self.states.context(&message_id) else {
@@ -301,33 +309,46 @@ impl SessionMessageService {
                 SessionMessageState::Queued | SessionMessageState::Replied => return Ok(false),
             }
         }
-        if send.is_terminal_target
-            && let Some(record) = &send.turn_record
-        {
-            // A previously observed message can still lack opening evidence.
-            // Use its original provider, home and native thread even after unload.
-            let Ok(turn) = serde_json::from_str::<TerminalTurn>(record) else {
+        if send.is_terminal_target {
+            // Reopen only the provider and home selected before handoff, including
+            // when the process left the directory before the first echo.
+            let (Some(reference), Some(receiver)) =
+                (context.selected_conversation, &context.terminal_receiver)
+            else {
                 return Ok(false);
             };
-            if !message
-                || context.selected_conversation != Some(turn.reference)
-                || (!send.by_person && target != turn.reference)
-                || context
-                    .source
-                    .peer_id()
-                    .is_none_or(|id| id == turn.reference || id == target)
+            if (!send.by_person && target != reference)
+                || (message
+                    && context
+                        .source
+                        .peer_id()
+                        .is_none_or(|id| id == reference || id == target))
             {
                 return Ok(false);
             }
-            let driver = self.directory.providers.lookup(&turn.provider)?;
+            let observed = if let Some(record) = &send.turn_record {
+                let Ok(turn) = serde_json::from_str::<TerminalTurn>(record) else {
+                    return Ok(false);
+                };
+                if !message
+                    || !turn.belongs_to(reference, &receiver.provider)
+                    || turn.conversation != receiver.conversation
+                {
+                    return Ok(false);
+                }
+                Some(turn.turn)
+            } else {
+                None
+            };
+            let driver = self.directory.providers.lookup(&receiver.provider)?;
             receipt = Some(
                 driver
                     .terminal_message_receipt(
-                        turn.reference,
+                        reference,
                         id,
                         message,
-                        turn.conversation,
-                        Some(turn.turn),
+                        receiver.conversation.clone(),
+                        observed,
                     )
                     .await?,
             );
@@ -339,6 +360,10 @@ impl SessionMessageService {
                     .await?
             }
         };
+        if let SessionMessageReceipt::Awaiting(changed) = receipt {
+            changes.push(changed);
+            return Ok(true);
+        }
         if send.is_terminal_target && matches!(receipt, SessionMessageReceipt::Unconfirmed) {
             return Ok(true);
         }
@@ -410,16 +435,6 @@ impl SessionMessageService {
             return Ok(SessionMessageReceipt::Unconfirmed);
         };
         let driver = self.directory.providers.lookup(&entry.provider)?;
-        if context.is_terminal_target {
-            let (Some(reference), Some(conversation)) =
-                (context.selected_conversation, entry.native_id())
-            else {
-                return Ok(SessionMessageReceipt::Unconfirmed);
-            };
-            return Ok(driver
-                .terminal_message_receipt(reference, id, message, conversation.to_owned(), None)
-                .await?);
-        }
         // A first prompt may have had no conversation yet. Its own
         // checkpoint must then identify it before we can trust a match.
         if context.selected_conversation.is_none() && opening.is_none() {
@@ -473,7 +488,14 @@ impl SessionMessageService {
                 if send.is_terminal_target
                     && let Ok(turn) = serde_json::from_str::<TerminalTurn>(&turn_record)
                     && let Some(reference) = send.receiver_conversation
-                    && turn.reference == reference
+                    && service
+                        .states
+                        .context(&message_id)
+                        .and_then(|context| context.terminal_receiver)
+                        .is_some_and(|receiver| {
+                            turn.belongs_to(reference, &receiver.provider)
+                                && turn.conversation == receiver.conversation
+                        })
                     && (send.by_person || reference == target)
                 {
                     let driver = service.directory.providers.lookup(&turn.provider)?;

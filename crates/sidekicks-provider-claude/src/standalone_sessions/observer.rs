@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::directory::{ConversationStatus, SessionActivity};
 use sidekicks_contracts::session::ownership::ConversationWriter;
@@ -32,6 +33,58 @@ type Publish = dyn Fn(WriterSnapshot) + Send + Sync;
 enum Changes {
     Native(RegistryWatch),
     Distribution(WslStream),
+}
+
+impl Changes {
+    async fn open(home: &Path, guest: Option<&GuestTerminal>) -> io::Result<Self> {
+        match guest {
+            Some(guest) => Ok(Self::Distribution(
+                guest
+                    .open(TerminalOperation::WatchWriters(home.to_owned()))
+                    .await?,
+            )),
+            None => Ok(Self::Native(RegistryWatch::open(home.to_owned()).await?)),
+        }
+    }
+
+    async fn next(&mut self) -> io::Result<Vec<RegistryMember>> {
+        match self {
+            Self::Native(watch) => watch.next().await,
+            Self::Distribution(stream) => stream.read_reply().await,
+        }
+    }
+}
+
+/// Arm before asking Claude for activity. A standalone terminal has no app
+/// binding that would otherwise keep its configuration home under observation.
+pub(super) async fn terminal_change(
+    home: &Path,
+    guest: Option<&GuestTerminal>,
+    native: String,
+) -> io::Result<BoxFuture<'static, ()>> {
+    let selected = move |members: &mut Vec<RegistryMember>| {
+        members.retain(|member| member.native.as_ref() == Some(&native))
+    };
+    let mut watch = Changes::open(home, guest).await?;
+    let mut previous = watch.next().await?;
+    selected(&mut previous);
+    Ok(Box::pin(async move {
+        loop {
+            match watch.next().await {
+                Ok(mut current) => {
+                    selected(&mut current);
+                    if current != previous {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not follow terminal activity for a receipt");
+                    std::future::pending::<()>().await;
+                    return;
+                }
+            }
+        }
+    }))
 }
 
 impl ClaudeDriver {
@@ -127,32 +180,16 @@ impl ClaudeDriver {
             .check_conversation_home(home, guest.as_deref())
             .await?;
         let selected = owner.retain(&sources.data_folder, guest.as_mut()).await?;
-        let mut changes = match guest {
-            Some(guest) => {
-                let terminal = GuestTerminal {
-                    home: guest,
-                    spawner: sources.spawner.clone(),
-                };
-                Changes::Distribution(
-                    terminal
-                        .open(TerminalOperation::WatchWriters(home.to_owned()))
-                        .await
-                        .map_err(internal)?,
-                )
-            }
-            None => Changes::Native(
-                RegistryWatch::open(home.to_owned())
-                    .await
-                    .map_err(internal)?,
-            ),
-        };
+        let terminal = guest.map(|home| GuestTerminal {
+            home,
+            spawner: sources.spawner.clone(),
+        });
+        let mut changes = Changes::open(home, terminal.as_ref())
+            .await
+            .map_err(internal)?;
         let mut previous = None;
         loop {
-            let mut members: Vec<RegistryMember> = match &mut changes {
-                Changes::Native(watch) => watch.next().await,
-                Changes::Distribution(stream) => stream.read_reply().await,
-            }
-            .map_err(internal)?;
+            let mut members = changes.next().await.map_err(internal)?;
             if let Some(selected) = &selected {
                 let selected = selected.clone();
                 run_on_blocking_thread(move || selected.verify_entry())

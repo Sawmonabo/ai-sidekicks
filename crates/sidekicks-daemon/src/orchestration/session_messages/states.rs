@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use crate::orchestration::session_directory::SessionDirectoryEntry;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
@@ -19,7 +20,7 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionWaitEnd,
 };
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
-use sidekicks_session::messaging::paused_queue::MessageSource;
+use sidekicks_session::messaging::paused_queue::{MessageSource, TerminalReceiver};
 use sidekicks_session::messaging::peers::Delivery;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
@@ -39,6 +40,8 @@ pub(crate) struct SendContext {
     pub(crate) selected_conversation: Option<SessionId>,
     /// Whether delivery goes to a terminal session outside the hosted queue.
     pub(crate) is_terminal_target: bool,
+    /// A local terminal destination stays readable after it leaves the directory.
+    pub(crate) terminal_receiver: Option<TerminalReceiver>,
     /// The sending run, when a run initiated the message.
     pub(crate) run_id: Option<RunId>,
     /// The original tool call to update as the delivery advances.
@@ -51,6 +54,19 @@ pub(crate) struct SendContext {
     pub(crate) composer_mentions: Option<Vec<SessionId>>,
 }
 
+impl SessionDirectoryEntry {
+    /// Keep a terminal's private provider identity alongside the original qualified reference.
+    pub(crate) fn terminal_receiver(&self) -> Option<TerminalReceiver> {
+        if !self.origin.is_typed_in_terminal() {
+            return None;
+        }
+        Some(TerminalReceiver {
+            provider: self.provider.clone(),
+            conversation: self.native_id()?.to_owned(),
+        })
+    }
+}
+
 impl SendContext {
     /// A terminal's receipt is on the receiver's log. Its run is never the sender's.
     pub(super) fn restored(source: MessageSource, send: &SessionMessageUpdatedPayload) -> Self {
@@ -61,6 +77,7 @@ impl SendContext {
             target_name: send.target_name.clone(),
             selected_conversation: send.receiver_conversation,
             is_terminal_target: send.is_terminal_target,
+            terminal_receiver: None,
             run_id: send
                 .run_id
                 .filter(|_| matches!(source, MessageSource::Hosted(_))),

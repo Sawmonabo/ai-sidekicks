@@ -33,6 +33,7 @@ impl SessionMessageService {
     pub(super) async fn resume_terminal_receipt(
         &self,
         row: &Delivery,
+        changes: &mut Vec<futures::future::BoxFuture<'static, ()>>,
     ) -> Result<bool, SessionSendError> {
         let id = row.binding.route.message_id;
         let _hold = self.deliveries.acquire(row.local).await;
@@ -111,6 +112,10 @@ impl SessionMessageService {
             match result {
                 SessionMessageReceipt::Observing => return Ok(false),
                 SessionMessageReceipt::Unconfirmed => return Ok(true),
+                SessionMessageReceipt::Awaiting(changed) => {
+                    changes.push(changed);
+                    return Ok(true);
+                }
                 SessionMessageReceipt::OpeningUnconfirmed { .. } => {
                     // An immediate observation and later evidence use the same ordered path.
                     if let Some(reading) = result.reading(id.to_string(), true) {

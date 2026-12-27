@@ -139,7 +139,7 @@ impl SessionMessageService {
             ));
         }
         writes.extend(
-            receipts::terminal_progress(send, &time, initial)
+            receipts::terminal_progress(send, &time, initial, context.terminal_receiver.as_ref())
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?,
         );
         self.writer

@@ -151,6 +151,8 @@ CREATE TABLE session_open_sends (
   source_event_id    TEXT NOT NULL,
   latest_event_id    TEXT NOT NULL,
   terminal_route     TEXT CHECK (terminal_route IS NULL OR json_valid(terminal_route)),
+  terminal_provider  TEXT,
+  terminal_conversation TEXT CHECK ((terminal_provider IS NULL) = (terminal_conversation IS NULL)),
   attempts           INTEGER NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 2)
 ) STRICT;
 

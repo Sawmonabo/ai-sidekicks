@@ -495,6 +495,44 @@ async fn drain_watch(drains: Option<mpsc::Sender<oneshot::Sender<()>>>) -> bool 
     drains.send(drained).await.is_ok() && answer.await.is_ok()
 }
 
+/// One restart reading needs only the next append, or the arrival of a missing
+/// transcript. Reopen the exact route through the same local and guest watches.
+pub(crate) async fn next_append(
+    folder: PathBuf,
+    session: String,
+    guest: Option<GuestTerminal>,
+    start: u64,
+) -> io::Result<()> {
+    let key = TranscriptKey {
+        place: guest.as_ref().map(|guest| guest.home.place.clone()),
+        config_folder: folder,
+        session_id: session,
+    };
+    if let Some(guest) = guest {
+        let mut stream = distribution::watch(&guest, &key, start).await?;
+        let _length = stream.read_reply::<usize>().await?;
+        return Ok(());
+    }
+    let path = if let Some(path) =
+        find_claude_conversation_file(&key.config_folder, &key.session_id).await?
+    {
+        path
+    } else {
+        let (_keep, mut drains) = mpsc::channel(1);
+        let Arrival::Arrived { path, .. } =
+            await_transcript(&key, &key.config_folder.join("projects"), &mut drains).await?
+        else {
+            return Err(io::ErrorKind::Interrupted.into());
+        };
+        path
+    };
+    FileAppendWatch::watch_from(&path, start)
+        .await?
+        .next_appended()
+        .await?;
+    Ok(())
+}
+
 // A missing transcript or config folder can be read again at idle. Report other watch failures
 // before falling back to that same read.
 async fn watch_transcript(

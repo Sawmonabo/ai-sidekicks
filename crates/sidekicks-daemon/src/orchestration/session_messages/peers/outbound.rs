@@ -394,6 +394,7 @@ impl SessionMessageService {
                 target_name: name,
                 selected_conversation: route.target.conversation,
                 is_terminal_target: false,
+                terminal_receiver: None,
                 run_id: run,
                 tool_call_id: Some(tool),
                 waiting: row.binding.waiting,

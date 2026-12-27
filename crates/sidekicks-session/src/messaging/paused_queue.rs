@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{
@@ -17,7 +18,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_std::keyed_lock::KeyHold;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, safe_int_column, text_column,
 };
@@ -575,12 +578,30 @@ pub fn is_open_send(send: &SessionMessageUpdatedPayload) -> bool {
     }
 }
 
+/// A standalone terminal can leave the directory before its receipt arrives.
+#[derive(Clone, Debug)]
+pub struct TerminalReceiver {
+    /// Original provider, which must verify the conversation's qualified reference.
+    pub provider: ProviderId,
+    /// Native id in that provider's original home.
+    pub conversation: String,
+}
+
+/// A pending provider read, including the original terminal even before a turn was observed.
+pub struct PendingSend {
+    /// Latest disposition combined with the original event.
+    pub send: SessionMessageUpdatedPayload,
+    /// Private resolution of a terminal destination.
+    pub receiver: Option<TerminalReceiver>,
+}
+
 /// Retain only messages the provider can still answer. A send returned by the provider
 /// goes back into the paused queue and no longer belongs to this index.
 pub fn open_send_statement(
     send: &SessionMessageUpdatedPayload,
     original: &str,
     latest: &str,
+    receiver: Option<&TerminalReceiver>,
 ) -> WriteStatement {
     let open = is_open_send(send)
         && (send.is_terminal_target || send.state != SessionMessageState::Queued);
@@ -598,8 +619,9 @@ pub fn open_send_statement(
     WriteStatement {
         sql: Cow::Borrowed(
             "INSERT INTO session_open_sends
-                (message_id, source_session_id, target_session_id, source_event_id, latest_event_id, attempts)
-            VALUES (@messageId, @source, @target, @original, @latest,
+                (message_id, source_session_id, target_session_id, source_event_id, latest_event_id,
+                 terminal_provider, terminal_conversation, attempts)
+            VALUES (@messageId, @source, @target, @original, @latest, @provider, @conversation,
                 COALESCE((SELECT attempts FROM session_paused_message_queue
                   WHERE target_session_id = @target AND source_session_id = @source AND source_event_id = @original), 1))
             ON CONFLICT(message_id) DO UPDATE SET latest_event_id = excluded.latest_event_id
@@ -613,17 +635,19 @@ pub fn open_send_statement(
             text_binding("@target", send.target_session_id.text().as_str()),
             text_binding("@original", original),
             text_binding("@latest", latest),
+            nullable_text_binding("@provider", receiver.map(|r| r.provider.as_str())),
+            nullable_text_binding("@conversation", receiver.map(|r| r.conversation.as_str())),
         ]),
         expected_row_count: Some(1),
     }
 }
 
 /// Read only in-flight sends, combining the latest provider state with the original contents.
-pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<SessionMessageUpdatedPayload>> {
+pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<PendingSend>> {
     static SENDS: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT COALESCE(q.terminal_route, original.payload),
-                COALESCE(q.terminal_route, latest.payload)
+                COALESCE(q.terminal_route, latest.payload), q.terminal_provider, q.terminal_conversation
             {} ORDER BY q.rowid",
             *OPEN
         )
@@ -638,7 +662,16 @@ pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<SessionMessageUpd
             check_route(&original, &latest)?;
             latest.attachments = original.attachments;
             latest.content = original.content;
-            Ok(latest)
+            let receiver = optional_text_column(row, 2, ProviderId::new)?
+                .zip(row.get(3)?)
+                .map(|(provider, conversation)| TerminalReceiver {
+                    provider,
+                    conversation,
+                });
+            Ok(PendingSend {
+                send: latest,
+                receiver,
+            })
         })?
         .collect()
 }

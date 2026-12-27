@@ -274,6 +274,8 @@ pub(super) async fn read_local_outline(
 /// Confirmed prompts, merged members and commands taken mid-turn.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct ClaudeReceipts {
+    /// A recovery watch starts here, covering any append during the read itself.
+    pub(crate) start_length: u64,
     /// Each peer prompt or merged member maps to the actual root of its turn.
     pub(crate) openings: HashMap<String, String>,
     /// Matching physical UUIDs only.
@@ -296,6 +298,18 @@ struct ReceiptEntry {
     attachment: Option<ConversationAttachment>,
 }
 
+/// An as-yet missing transcript provides no proof. Watch from its first byte.
+pub(crate) async fn terminal_receipt(
+    folder: &Path,
+    session: &str,
+    message: String,
+) -> io::Result<ClaudeReceipts> {
+    let Some(file) = find_claude_conversation_file(folder, session).await? else {
+        return Ok(ClaudeReceipts::default());
+    };
+    find_claude_taken_messages(&file, &[message]).await
+}
+
 /// Fail if the record cannot be opened or read. A partial record can still
 /// confirm an exact match. Only a finished process can establish absence.
 pub(crate) async fn find_claude_taken_messages(
@@ -309,6 +323,7 @@ pub(crate) async fn find_claude_taken_messages(
     let mut unfound: HashSet<&str> = message_uuids.iter().map(String::as_str).collect();
     let opened = tokio::fs::File::open(file).await?;
     let before = opened.metadata().await?;
+    receipts.start_length = before.len();
     let mut valid_bytes = 0_u64;
     let mut complete = true;
     let mut saw_input = false;

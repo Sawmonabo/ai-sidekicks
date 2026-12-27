@@ -33,6 +33,7 @@ impl SendContext {
             target_name,
             selected_conversation: route.target.conversation,
             is_terminal_target: terminal,
+            terminal_receiver: None,
             run_id: None,
             tool_call_id: None,
             waiting: false,
