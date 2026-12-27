@@ -36,7 +36,9 @@ use sidekicks_provider::account::usage_turns::unpriced::{
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
-use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner, UsageSink};
+use sidekicks_provider::port::usage_sink::{
+    MeteredUsage, MeteredUsageOwner, RecordedUsage, UsageSink,
+};
 use sidekicks_provider::pricing::BoxedError;
 use sidekicks_provider::pricing::list::PriceTable;
 use sidekicks_provider::pricing::live::{LivePricing, LiveUsageRow};
@@ -161,12 +163,19 @@ pub(crate) async fn record_for_price(
     metered: MeteredUsage,
 ) -> Result<Option<ClaudeKeptRow>, BoxedError> {
     let session_id = metered.session_id;
-    let priced =
-        (metered.delta.request.model_id.clone()).map(|model_id| (model_id, metered.delta.clone()));
+    let delta = metered.delta.clone();
     let recorded = sink.record_metered(metered).await?;
-    let (Some(recorded), Some((model_id, delta))) = (recorded, priced) else {
-        return Ok(None);
-    };
+    Ok(recorded_for_price(session_id, &delta, recorded))
+}
+
+/// Keep a single reading or one member of an export batch for its model's price.
+pub(crate) fn recorded_for_price(
+    session_id: SessionId,
+    delta: &MeteredUsageDelta,
+    recorded: Option<RecordedUsage>,
+) -> Option<ClaudeKeptRow> {
+    let recorded = recorded?;
+    let model_id = delta.request.model_id.clone()?;
     let axes = &delta.axis_deltas;
     let spent = [
         axes.input,
@@ -175,12 +184,12 @@ pub(crate) async fn record_for_price(
         axes.output,
         delta.request.web_search_requests,
     ];
-    Ok(Some(ClaudeKeptRow {
+    Some(ClaudeKeptRow {
         model_id,
-        row: LiveUsageRow::new(&recorded, session_id, &delta),
+        row: LiveUsageRow::new(&recorded, session_id, delta),
         spent: spent.map(|figure| figure.unwrap_or(0)),
-        region: delta.request.processing_region,
-    }))
+        region: delta.request.processing_region.clone(),
+    })
 }
 
 /// Prices each of `models`, `session_id`'s rows by model, through `pricing`.
@@ -238,7 +247,7 @@ async fn record_one_turn_row(
 ) {
     let metered = MeteredUsage {
         session_id: charge.session_id,
-        binding_id: charge.binding_id.clone(),
+        binding_id: Some(charge.binding_id.clone()),
         owner: charge.owner.clone(),
         delta,
         provider_account_id: Some(charge.provider_account_id.clone()),

@@ -484,7 +484,7 @@ impl ClaudeDriver {
     }
 
     /// Ends every Claude Code process as the daemon stops, every wait ended by `deadline`, records
-    /// each one-turn process's spend, files no exported request once the filings running are done,
+    /// each one-turn process's spend and drains the exports admitted before each process ended,
     /// and leaves each session's runs for the stop's own settle. A session still coming up or
     /// going down at the deadline is left to the process stop, which ends its process too.
     pub(crate) async fn shutdown(&self, intent: DaemonStopIntent, deadline: Instant) {
@@ -493,13 +493,6 @@ impl ClaudeDriver {
             .is_err()
         {
             tracing::warn!("a Claude Code plugin command was still ending at shutdown");
-        }
-        // No exported request is filed from here on, as no stream prices one either.
-        if timeout_at(deadline, self.exports.stop()).await.is_err() {
-            tracing::warn!(
-                "a Claude Code process's exported requests were still being filed at the stop's \
-                 deadline"
-            );
         }
         let agents = self.agents.bound_runs();
         let closes = agents
@@ -510,6 +503,7 @@ impl ClaudeDriver {
         }
         let Some(parts) = self.composed_parts() else {
             self.starts.stop_every_process(deadline).await;
+            self.stop_exports(deadline).await;
             return;
         };
         // No restart starts from here, and every slot reads closing before any process ends.
@@ -573,6 +567,13 @@ impl ClaudeDriver {
                 .map(|close| self.finish_session_close(parts, close, Some(deadline))),
         )
         .await;
+        self.stop_exports(deadline).await;
+    }
+
+    async fn stop_exports(&self, deadline: Instant) {
+        if timeout_at(deadline, self.exports.stop()).await.is_err() {
+            tracing::warn!("Claude Code's usage exports were still being filed at shutdown");
+        }
     }
 
     /// Whether a run started on the session brings a process up: no process is live for it.

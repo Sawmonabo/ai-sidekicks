@@ -104,6 +104,11 @@ impl Register {
             provider_session.to_owned(),
             Arc::clone(&self.routes),
             self.account.clone(),
+            {
+                let drained = tokio_util::sync::CancellationToken::new();
+                drained.cancel();
+                drained
+            },
         )
     }
 
@@ -122,7 +127,11 @@ impl Register {
             .into_iter()
             .map(|metered| {
                 let key = metered.delta.request.request_key.expect("a request key");
-                (key.as_str().to_owned(), metered.binding_id, metered.owner)
+                (
+                    key.as_str().to_owned(),
+                    metered.binding_id.expect("the request's run has a binding"),
+                    metered.owner,
+                )
             })
             .collect()
     }
@@ -313,7 +322,7 @@ async fn a_call_after_the_last_result_is_priced_once_at_the_process_end() {
     register.export(1, logs(Vec::new())).await;
     assert!(register.metered().is_empty(), "no result states R2 or R3");
 
-    register.exports.process_ended(holder, true).await;
+    register.exports.process_ended(holder).await;
     assert_eq!(
         register.metered(),
         [(
@@ -351,7 +360,7 @@ async fn a_priced_request_s_log_line_carries_no_identity_attribute() {
         .await;
     register
         .exports
-        .process_ended(TelemetryHolderId::new(1), true)
+        .process_ended(TelemetryHolderId::new(1))
         .await;
 
     assert_eq!(register.metered().len(), 1);
@@ -420,7 +429,7 @@ async fn a_record_under_one_process_s_bearer_naming_another_s_session_is_dropped
     for holder in [1, 2] {
         register
             .exports
-            .process_ended(TelemetryHolderId::new(holder), true)
+            .process_ended(TelemetryHolderId::new(holder))
             .await;
     }
 

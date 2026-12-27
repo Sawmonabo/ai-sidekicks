@@ -225,7 +225,7 @@ pub(super) fn attribute_codex_usage(
     if let Some(child) = record.delivery.child_run_by_thread_id.get(owner_thread) {
         return Ok(MeteredUsage {
             session_id: record.session_id,
-            binding_id: child.binding_id.clone(),
+            binding_id: Some(child.binding_id.clone()),
             owner: MeteredUsageOwner::Helper(child.subagent_id.clone()),
             delta,
             provider_account_id,
@@ -243,7 +243,7 @@ pub(super) fn attribute_codex_usage(
     };
     Ok(MeteredUsage {
         session_id: record.session_id,
-        binding_id,
+        binding_id: Some(binding_id),
         owner: MeteredUsageOwner::Run,
         delta,
         provider_account_id,

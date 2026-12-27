@@ -269,7 +269,7 @@ impl ClaudeDeliveryStream {
             };
             let metered = MeteredUsage {
                 session_id: session.session_id,
-                binding_id,
+                binding_id: Some(binding_id),
                 owner,
                 delta: reading.delta,
                 provider_account_id: None,

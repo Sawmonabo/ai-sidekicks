@@ -487,7 +487,7 @@ impl Harness {
     ) -> MeteredUsage {
         MeteredUsage {
             session_id: self.session_id,
-            binding_id: self.binding_id.clone(),
+            binding_id: Some(self.binding_id.clone()),
             owner,
             delta: MeteredUsageDelta {
                 provider: test_provider(),

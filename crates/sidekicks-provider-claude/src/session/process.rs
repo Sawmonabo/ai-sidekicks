@@ -326,7 +326,19 @@ impl ClaudeCodeProcess {
             })
             .transpose()
             .map_err(ClaudeLaunchError::TelemetryBearer)?;
-        let is_exporting = telemetry.is_some();
+        let export = turn_holds
+            .as_ref()
+            .zip(telemetry.as_ref())
+            .map(|(holds, (_, bearer))| {
+                holds.exports.register(
+                    bearer.holder(),
+                    holds.session_id,
+                    launch.provider_session_id.clone(),
+                    Arc::clone(&holds.routes),
+                    launch.account.clone(),
+                    ClaudeExports::hold_reads(bearer),
+                )
+            });
         let (settings_document, document_environment) = match launch.settings {
             ClaudeLaunchSettings::Daemon(mut settings) => {
                 settings.set_telemetry_switches(
@@ -547,16 +559,6 @@ impl ClaudeCodeProcess {
             process_id: child.process_id,
             spawn_sequence,
         };
-        // Registered once it runs, so an export of a process that never started is never held.
-        let export = turn_holds.as_ref().filter(|_| is_exporting).map(|holds| {
-            holds.exports.register(
-                TelemetryHolderId::new(spawn_sequence),
-                holds.session_id,
-                launch.provider_session_id.clone(),
-                Arc::clone(&holds.routes),
-                launch.account.clone(),
-            )
-        });
         let input = ClaudeInputWriter::start(child.input);
         let withdrawing_input = input.clone();
         let requests = ClaudeControlRequests::new(Arc::new(move |request_id: &str| {

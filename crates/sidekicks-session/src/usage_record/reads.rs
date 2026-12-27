@@ -201,7 +201,7 @@ pub(super) struct MeteredTarget {
 pub(super) fn read_metered_target(
     reader: &Connection,
     session_id: SessionId,
-    binding_id: &RuntimeBindingId,
+    binding_id: Option<&RuntimeBindingId>,
     owner: &MeteredUsageOwner,
     kept_helper_run: Option<RunId>,
     ran_on: Option<ProviderAccountId>,
@@ -215,6 +215,7 @@ pub(super) fn read_metered_target(
             credential_generation: read_credential_generation(reader, account.clone())?,
         });
     }
+    let binding_id = binding_id.ok_or(UsageRecordError::MissingBinding)?;
     let binding =
         read_binding(reader, binding_id)?.ok_or_else(|| UsageRecordError::BindingNotFound {
             binding_id: binding_id.clone(),

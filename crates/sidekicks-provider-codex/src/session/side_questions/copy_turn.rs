@@ -248,7 +248,7 @@ impl SessionUsageFiling {
         };
         let metered = MeteredUsage {
             session_id: self.session_id,
-            binding_id: self.binding_id.clone(),
+            binding_id: Some(self.binding_id.clone()),
             owner: MeteredUsageOwner::Session,
             delta,
             provider_account_id: Some(self.provider_account_id.clone()),

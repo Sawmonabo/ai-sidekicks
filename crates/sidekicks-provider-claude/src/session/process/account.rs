@@ -49,7 +49,7 @@ impl ClaudeLaunchToken {
 }
 
 // How many of a process's account moves are kept for the requests its export states after them;
-// past it the oldest folds into the account before every kept move.
+// past it no earlier timestamp can identify the payer.
 const MOVES_KEPT: usize = 16;
 
 /// The account a process runs on, made at its launch; each clone shares it. Empty for a short read
@@ -66,7 +66,8 @@ struct ClaudeProcessSignIn {
     admission: Arc<()>,
     moved: tokio::sync::watch::Sender<()>,
     provider_account_id: Option<ProviderAccountId>,
-    account_before_moves: Option<ProviderAccountId>,
+    // A delayed request outside the retained history must not inherit its successor.
+    truncated: bool,
     moves: VecDeque<(u64, ProviderAccountId)>,
 }
 
@@ -77,7 +78,6 @@ impl ClaudeProcessAccount {
             launch_account: provider_account_id.clone(),
             admission: Arc::new(()),
             moved: Default::default(),
-            account_before_moves: provider_account_id.clone(),
             provider_account_id,
             moves: VecDeque::new(),
         })))
@@ -113,26 +113,43 @@ impl ClaudeProcessAccount {
     /// The account the process ran on at `at_ms`, in Unix milliseconds.
     pub(crate) fn read_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
         let sign_in = lock(&self.0);
-        sign_in
-            .moves
-            .iter()
-            .rev()
-            .find(|(moved_at_ms, _)| *moved_at_ms <= at_ms)
-            .map(|(_, moved_to)| moved_to.clone())
-            .or_else(|| sign_in.account_before_moves.clone())
+        if sign_in.moves.is_empty() {
+            return sign_in.launch_account.clone();
+        }
+        if at_ms == 0 || sign_in.moves.iter().any(|(time, _)| *time == at_ms) {
+            return None;
+        }
+        match sign_in.moves.iter().rev().find(|(time, _)| *time < at_ms) {
+            Some((_, account)) => Some(account.clone()),
+            None if sign_in.truncated => None,
+            None => sign_in.launch_account.clone(),
+        }
     }
 
     /// Moves the process onto `provider_account_id`'s account now, for every holder at once.
     pub(crate) fn move_to(&self, provider_account_id: ProviderAccountId) {
         let mut sign_in = lock(&self.0);
-        if sign_in.moves.len() >= MOVES_KEPT
-            && let Some((_, oldest)) = sign_in.moves.pop_front()
-        {
-            sign_in.account_before_moves = Some(oldest);
-        }
-        sign_in
+        let now = read_unix_time_ms();
+        if let Some(through) = sign_in
             .moves
-            .push_back((read_unix_time_ms(), provider_account_id.clone()));
+            .back()
+            .map(|(time, _)| *time)
+            .filter(|time| *time > now)
+        {
+            // After a clock rollback timestamps cannot identify a payer until
+            // the previous high watermark is crossed.
+            sign_in.moves.clear();
+            sign_in
+                .moves
+                .push_back((through, provider_account_id.clone()));
+            sign_in.truncated = true;
+        } else {
+            if sign_in.moves.len() >= MOVES_KEPT {
+                sign_in.moves.pop_front();
+                sign_in.truncated = true;
+            }
+            sign_in.moves.push_back((now, provider_account_id.clone()));
+        }
         sign_in.admission = Arc::new(());
         sign_in.moved.send_replace(());
         sign_in.provider_account_id = Some(provider_account_id);

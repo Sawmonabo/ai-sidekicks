@@ -79,6 +79,9 @@ pub const USAGE_RECORD_STATEMENT_CAPACITY: usize = 16;
 /// Why a usage reading or a quota window was not recorded.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum UsageRecordError {
+    /// The driver omitted a required run binding.
+    #[error("usage without a binding must name its session and account")]
+    MissingBinding,
     /// The reading came on a binding the daemon has no row for.
     #[error("runtime binding {} is not stored", binding_id.as_str())]
     BindingNotFound {
@@ -138,7 +141,7 @@ enum SightingWrite {
 // whether its sighting was passed over as the store was read, and the tally of the live run it
 // counts toward.
 struct PreparedReading {
-    binding_id: RuntimeBindingId,
+    binding_id: Option<RuntimeBindingId>,
     target: MeteredTarget,
     helper: Option<SubagentId>,
     payload: UsageTokenCountRecordedPayload,
@@ -220,9 +223,9 @@ impl UsageRecord {
         let read_owner = owner.clone();
         let read_sighting = delta.sighting.clone();
         let kept_helper_run = match &owner {
-            MeteredUsageOwner::Helper(subagent_id) => {
-                self.engine.helper_run(&binding_id, subagent_id)
-            }
+            MeteredUsageOwner::Helper(subagent_id) => binding_id
+                .as_ref()
+                .and_then(|id| self.engine.helper_run(id, subagent_id)),
             MeteredUsageOwner::Run | MeteredUsageOwner::Session => None,
         };
         let (target, is_passed_over, changed_limit) = self
@@ -231,7 +234,7 @@ impl UsageRecord {
                 let target = read_metered_target(
                     reader,
                     session_id,
-                    &read_binding_id,
+                    read_binding_id.as_ref(),
                     &read_owner,
                     kept_helper_run,
                     provider_account_id,
@@ -253,7 +256,9 @@ impl UsageRecord {
                     && let Some(helper_run_id) = target.run_id
                 {
                     self.engine.keep_helper_run(
-                        binding_id.clone(),
+                        binding_id
+                            .clone()
+                            .expect("a helper target requires a binding"),
                         subagent_id.clone(),
                         helper_run_id,
                     );
@@ -332,7 +337,7 @@ impl UsageRecord {
                 },
                 Some(_) => InboundDelivery::SessionRow {
                     binding: DeliveryBinding {
-                        binding_id: binding_id.clone(),
+                        binding_id: binding_id.clone().expect("a run target requires a binding"),
                         operation: None,
                     },
                     row: LateAppendableRow::UsageTokenCountRecorded(Box::new(payload.clone())),

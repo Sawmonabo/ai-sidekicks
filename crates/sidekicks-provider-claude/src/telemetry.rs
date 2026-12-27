@@ -5,8 +5,9 @@
 //! Every request with an `api_request` record is inside the `costUSD` of the `result` after it,
 //! which the stream prices, so the export prices only a request with its span alone (the
 //! client-side auto-mode check) and a record no `result` states (a call after the process's last
-//! `result`). A record or span naming another session than its process's is refused and counted,
-//! and an export of a process no session holds is passed over, since its own `result` prices it.
+//! `result`). A record or span naming another session than its process's is refused and counted.
+//! The receiver holds the registration through all reads admitted before the bearer expired.
+//! The process's final batch is decided only after both its stream and those reads have ended.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -23,7 +24,7 @@ use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner, UsageSink};
 use sidekicks_provider::pricing::export_status::ExportStatusTracker;
 use sidekicks_provider::pricing::live::LivePricing;
-use sidekicks_provider::pricing::receiver::bearers::TelemetryHolderId;
+use sidekicks_provider::pricing::receiver::bearers::{TelemetryBearer, TelemetryHolderId};
 use sidekicks_provider::pricing::receiver::records::RecordRefusal;
 use sidekicks_provider::pricing::receiver::{TelemetryExport, TelemetryExportReader};
 use sidekicks_provider::usage_delta_accountant::{
@@ -34,14 +35,16 @@ use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
 use sidekicks_std::unix_time::read_unix_time_ms;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use self::records::{
     CLAUDE_EXPORT, ClaudeExportedRequest, read_claude_record_requests, read_claude_span_requests,
 };
 use self::requests::{ClaudeHelperRequest, ClaudeProcessRequests, OPEN_REQUESTS_KEPT};
 use crate::DESCRIPTOR;
-use crate::pricing::{ClaudeResultPricing, price_claude_rows, record_for_price};
+use crate::pricing::{ClaudeResultPricing, price_claude_rows, recorded_for_price};
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::process::account::ClaudeProcessAccount;
@@ -62,8 +65,6 @@ pub(crate) struct ClaudeExports {
     processes: Mutex<HashMap<TelemetryHolderId, Arc<ClaudeProcessExport>>>,
     // Each filing run off a read export or a reaped process, waited out at the daemon's stop.
     filings: TaskTracker,
-    // Whether the daemon stops, held while a filing is spawned so none starts past the stop's wait.
-    is_stopping: Mutex<bool>,
 }
 
 /// One session process's export: the session it runs, the routes its turns are held on, the
@@ -74,6 +75,9 @@ pub(crate) struct ClaudeProcessExport {
     routes: Arc<ClaudeRunRoutes>,
     account: ClaudeProcessAccount,
     tracker: ExportStatusTracker,
+    // Taken once at stream end, or by the registration if setup failed.
+    reads: Mutex<Option<CancellationToken>>,
+    _filing: TaskTrackerToken,
     // Held only to read or change the requests, never across an await.
     requests: Mutex<ClaudeProcessRequests>,
 }
@@ -88,7 +92,7 @@ pub(crate) struct ClaudeExportRegistration {
 impl Drop for ClaudeExportRegistration {
     fn drop(&mut self) {
         if let Some(exports) = self.exports.upgrade() {
-            exports.reap(self.holder);
+            drop(exports.reap(self.holder));
         }
     }
 }
@@ -107,13 +111,20 @@ impl ClaudeExports {
             pricing,
             processes: Mutex::default(),
             filings: TaskTracker::new(),
-            is_stopping: Mutex::new(false),
         }
     }
 
     /// The live pricing every Claude request is priced through.
     pub(crate) fn pricing(&self) -> &Arc<LivePricing> {
         &self.pricing
+    }
+
+    /// The process revokes its token at reap. Already authenticated exports can finish
+    /// reading their bodies without extending admission to any new requests.
+    pub(crate) fn hold_reads(bearer: &TelemetryBearer) -> CancellationToken {
+        let drained = CancellationToken::new();
+        bearer.keep_during_reads(Arc::new(drained.clone().drop_guard()));
+        drained
     }
 
     /// Registers `holder`, the process running `provider_session_id` for `session_id` on
@@ -126,12 +137,15 @@ impl ClaudeExports {
         provider_session_id: String,
         routes: Arc<ClaudeRunRoutes>,
         account: ClaudeProcessAccount,
+        reads: CancellationToken,
     ) -> ClaudeExportRegistration {
         let process = Arc::new(ClaudeProcessExport {
             session_id,
             provider_session_id,
             routes,
             account,
+            reads: Mutex::new(Some(reads)),
+            _filing: self.filings.token(),
             tracker: ExportStatusTracker::new(Arc::clone(&self.scheduler), CLAUDE_EXPORT_INTERVAL),
             requests: Mutex::new(ClaudeProcessRequests::new(
                 CLAUDE_EXPORT_INTERVAL,
@@ -145,15 +159,10 @@ impl ClaudeExports {
         }
     }
 
-    /// Stops filing as the daemon stops, since its stream prices nothing from then on either, and
-    /// waits out the filings already running.
+    /// Called after process shutdown. The driver's deadline bounds this drain, including
+    /// any final batch the receiver already admitted.
     pub(crate) async fn stop(&self) {
-        // The lock is let go in its own block, so the wait holds none.
-        {
-            let mut is_stopping = lock(&self.is_stopping);
-            *is_stopping = true;
-            self.filings.close();
-        }
+        self.filings.close();
         self.filings.wait().await;
     }
 
@@ -198,28 +207,46 @@ impl ClaudeExports {
         }
     }
 
-    /// `holder` ended and its session's task read its last frame: every request it holds is
-    /// decided now and, where `is_filed`, filed, then its session's turn holdings are released; a
-    /// stopping daemon files none, as its stream prices none.
-    pub(crate) async fn process_ended(&self, holder: TelemetryHolderId, is_filed: bool) {
-        let Some(process) = lock(&self.processes).remove(&holder) else {
-            return;
-        };
-        let decided = lock(&process.requests).take_all();
-        if is_filed {
-            file(&self.usage, &self.pricing, &process, decided).await;
+    /// The last stream frame has been processed. Wait for ordinary filing here, but
+    /// never hold up a restart on an in-flight request body.
+    pub(crate) async fn process_ended(self: &Arc<Self>, holder: TelemetryHolderId) {
+        if let Some(filing) = self.reap(holder)
+            && let Err(error) = filing.await
+        {
+            tracing::warn!(%error, "a Claude Code process's usage could not be filed");
         }
-        process.routes.release_turn_holdings(process.session_id);
     }
 
-    // Decides `holder`'s requests where its session's task never ended it: what it holds, by the
-    // exports read so far, is filed and its turn holdings released on a filing of its own.
-    fn reap(&self, holder: TelemetryHolderId) {
-        let Some(process) = lock(&self.processes).remove(&holder) else {
-            return;
+    // A failed adoption can end the registration instead of the session task. Only
+    // the first ending takes the read guard. No lock crosses the wait or the write.
+    fn reap(self: &Arc<Self>, holder: TelemetryHolderId) -> Option<tokio::task::JoinHandle<()>> {
+        let process = self.process(holder)?;
+        let reads = lock(&process.reads).take()?;
+        let ready = reads.is_cancelled();
+        let exports = Arc::clone(self);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            lock(&self.processes).remove(&holder);
+            tracing::warn!("Claude Code usage cannot be filed after the runtime ends");
+            return None;
         };
-        let decided = lock(&process.requests).take_all();
-        self.file_later(process, decided, true);
+        let filing = self.filings.spawn_on(
+            async move {
+                reads.cancelled().await;
+                let decided = lock(&process.requests).take_all();
+                let batch = process.meter_batch(decided);
+                file(&exports.usage, &exports.pricing, process.session_id, batch).await;
+                let mut processes = lock(&exports.processes);
+                processes.remove(&holder);
+                if !processes.values().any(|other| {
+                    other.session_id == process.session_id
+                        && Arc::ptr_eq(&other.routes, &process.routes)
+                }) {
+                    process.routes.release_turn_holdings(process.session_id);
+                }
+            },
+            &runtime,
+        );
+        ready.then_some(filing)
     }
 
     // Reads one export of `holder`'s process: its export status marked arriving, each request it
@@ -271,52 +298,39 @@ impl ClaudeExports {
             decided
         };
         if !decided.is_empty() {
-            self.file_later(process, decided, false);
+            // Resolve bindings before the last process releases its route history.
+            let batch = process.meter_batch(decided);
+            let (usage, pricing) = (Arc::clone(&self.usage), Arc::clone(&self.pricing));
+            self.filings.spawn(async move {
+                file(&usage, &pricing, process.session_id, batch).await;
+            });
         }
-    }
-
-    // Files `decided` on a filing of its own, so neither the receiver's answer nor a drop waits on
-    // a record, then, where `is_ended`, releases the process's session's turn holdings. Nothing is
-    // filed once the daemon stops, nor with no runtime left to file on.
-    fn file_later(
-        &self,
-        process: Arc<ClaudeProcessExport>,
-        decided: Vec<ClaudeHelperRequest>,
-        is_ended: bool,
-    ) {
-        let is_stopping = lock(&self.is_stopping);
-        let runtime = tokio::runtime::Handle::try_current()
-            .ok()
-            .filter(|_| !*is_stopping);
-        let Some(runtime) = runtime else {
-            drop(is_stopping);
-            tracing::debug!(
-                requests = decided.len(),
-                "a claude code process's decided requests are not filed as the daemon stops"
-            );
-            if is_ended {
-                process.routes.release_turn_holdings(process.session_id);
-            }
-            return;
-        };
-        let (usage, pricing) = (Arc::clone(&self.usage), Arc::clone(&self.pricing));
-        self.filings.spawn_on(
-            async move {
-                file(&usage, &pricing, &process, decided).await;
-                if is_ended {
-                    process.routes.release_turn_holdings(process.session_id);
-                }
-            },
-            &runtime,
-        );
     }
 }
 
 impl ClaudeProcessExport {
+    fn meter_batch(&self, decided: Vec<ClaudeHelperRequest>) -> Vec<MeteredUsage> {
+        let mut batch = Vec::with_capacity(decided.len());
+        for helper in decided {
+            helper.request.log_read_for_price();
+            if let Some(sequence) = helper.sequence
+                && sequence != helper.turns_before + 1
+            {
+                tracing::debug!(
+                    request_id = helper.request.request_id.as_str(),
+                    sequence,
+                    turns_before = helper.turns_before,
+                    "a Claude Code request's interaction sequence differs from its starting turn"
+                );
+            }
+            batch.extend(self.meter(helper));
+        }
+        batch
+    }
+
     // `helper` metered as one request on the session's thread and placed: on the helper's own run
     // where its agent has a child run, on the run that held the turn when it began, else as the
-    // session's own on its latest run's binding. `None` for a request that spent nothing, or one
-    // no binding of the session can carry, which is refused and counted.
+    // session's own on its latest run's binding. `None` when no usage or no proven payer.
     fn meter(&self, helper: ClaudeHelperRequest) -> Option<MeteredUsage> {
         let ClaudeHelperRequest {
             request,
@@ -344,22 +358,21 @@ impl ClaudeProcessExport {
                 ),
             },
         };
-        // The account the process ran on as the request ended, whenever it is filed.
-        let provider_account_id = self.account.read_at(request.ended_at_ms);
-        let Some(binding_id) = binding_id else {
+        let Some(account) = self.account.read_at(started_at_ms) else {
             RecordRefusal {
                 field: "request_id",
-                reason: "no binding of its session can carry it",
+                reason: "the process cannot identify the account that started the request",
             }
             .report(
                 DESCRIPTOR.provider_id(),
-                provider_account_id.as_ref(),
+                None,
                 CLAUDE_EXPORT,
                 request.source.wire_type(),
                 Map::new(),
             );
             return None;
         };
+        let provider_account_id = Some(account);
         let facts = UsageRequestFacts {
             model_id: Some(request.model_id),
             request_key: BoundedText::new(request.request_id),
@@ -385,48 +398,36 @@ impl ClaudeProcessExport {
     }
 }
 
-// Records each of `decided` on `process`'s session, on the run that held its turn when the
-// request began, the helper's where a helper sent it, and the session's own where no run held
-// it, then prices them from the price list. Nothing while no usage record is registered; a
-// failed record is reported.
+// Record the batch in one handover. Only rows actually written are priced.
 async fn file(
     usage: &PortRegistration<Arc<dyn UsageSink>>,
     live_pricing: &LivePricing,
-    process: &ClaudeProcessExport,
-    decided: Vec<ClaudeHelperRequest>,
+    session_id: SessionId,
+    batch: Vec<MeteredUsage>,
 ) {
-    let Some(sink) = usage.port() else {
+    let Some(sink) = usage.port().filter(|_| !batch.is_empty()) else {
         return;
     };
     let mut pricing = ClaudeResultPricing::default();
-    for helper in decided {
-        helper.request.log_read_for_price();
-        if let Some(sequence) = helper.sequence
-            && sequence != helper.turns_before + 1
-        {
-            tracing::debug!(
-                request_id = helper.request.request_id.as_str(),
-                sequence,
-                turns_before = helper.turns_before,
-                "a claude code request's interaction sequence names another turn than the time it \
-             began; the time is kept"
-            );
-        }
-        let Some(metered) = process.meter(helper) else {
-            continue;
-        };
-        match record_for_price(&**sink, metered).await {
+    let deltas: Vec<_> = batch.iter().map(|usage| usage.delta.clone()).collect();
+    for (row, delta) in sink
+        .record_metered_together(batch)
+        .await
+        .into_iter()
+        .zip(deltas)
+    {
+        match row.map(|row| recorded_for_price(session_id, &delta, row)) {
             Ok(Some(kept)) => pricing.keep(kept),
             Ok(None) => {}
             Err(error) => record_unheard_claude_failure(
                 DriverDiagnosticKind::ProcessReportFailed,
-                process.session_id,
+                session_id,
                 "an exported request's usage",
                 &*error,
             ),
         }
     }
-    price_claude_rows(live_pricing, process.session_id, pricing.take_all()).await;
+    price_claude_rows(live_pricing, session_id, pricing.take_all()).await;
 }
 
 // Refuses and counts `request`, which names a session its process, on `provider_account_id`'s

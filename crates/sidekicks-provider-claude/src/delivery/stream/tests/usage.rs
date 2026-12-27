@@ -43,7 +43,7 @@ async fn a_helpers_usage_records_on_the_helper_and_the_lead_result_confirms_the_
                     MeteredUsageOwner::Helper(subagent_id) => Some(subagent_id.as_str().to_owned()),
                     MeteredUsageOwner::Run | MeteredUsageOwner::Session => None,
                 },
-                metered.binding_id,
+                metered.binding_id.expect("the request's run has a binding"),
                 metered.delta.axis_deltas.input.unwrap_or(0),
                 metered.delta.axis_deltas.output.unwrap_or(0),
             )
@@ -153,7 +153,7 @@ fn metered_rows(session: &ScriptedSession) -> Vec<(bool, RuntimeBindingId, Strin
                 .map(|model| model.as_str().to_owned());
             (
                 matches!(metered.owner, MeteredUsageOwner::Run),
-                metered.binding_id,
+                metered.binding_id.expect("the request's run has a binding"),
                 model.unwrap_or_default(),
                 metered.delta.axis_deltas.input.unwrap_or(0),
                 metered.delta.axis_deltas.output.unwrap_or(0),

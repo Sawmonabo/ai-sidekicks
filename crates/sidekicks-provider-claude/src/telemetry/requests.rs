@@ -8,7 +8,10 @@
 //! counts, which a message states whole in its first frame and never grows.
 
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroUsize;
 use std::time::Duration;
+
+use lru::LruCache;
 
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
@@ -77,6 +80,8 @@ pub(crate) struct ClaudeProcessRequests {
     export_interval: Duration,
     open_kept: usize,
     open: HashMap<String, OpenRequest>,
+    // A retry of an export already decided cannot open another helper request.
+    decided: LruCache<String, ()>,
     next_order: u64,
     results: VecDeque<StatedResult>,
     results_stated: u64,
@@ -95,6 +100,9 @@ impl ClaudeProcessRequests {
             export_interval,
             open_kept,
             open: HashMap::new(),
+            decided: LruCache::new(
+                NonZeroUsize::new(open_kept).expect("the request hold is nonempty"),
+            ),
             next_order: 0,
             results: VecDeque::new(),
             results_stated: 0,
@@ -177,6 +185,9 @@ impl ClaudeProcessRequests {
         request: ClaudeExportedRequest,
         now: Instant,
     ) -> Vec<ClaudeHelperRequest> {
+        if self.decided.contains(&request.request_id) {
+            return Vec::new();
+        }
         let decided = if self.open.contains_key(&request.request_id) {
             Vec::new()
         } else {
@@ -250,7 +261,11 @@ impl ClaudeProcessRequests {
     fn decide_stated(&mut self, request_ids: &[String]) -> Vec<ClaudeHelperRequest> {
         let mut opens: Vec<OpenRequest> = request_ids
             .iter()
-            .filter_map(|request_id| self.open.remove(request_id))
+            .filter_map(|request_id| {
+                let open = self.open.remove(request_id)?;
+                self.decided.put(request_id.clone(), ());
+                Some(open)
+            })
             .collect();
         opens.sort_by_key(|open| open.order);
         opens
@@ -358,17 +373,15 @@ impl ClaudeProcessRequests {
         true
     }
 
-    // Forgets every `result` older than the one stating the oldest undecided request, and all of
-    // them once none is undecided.
+    // Retain the latest result even after draining the batch. A late API record
+    // covered by that result must never become a new charge at shutdown.
     fn forget_old_results(&mut self) {
-        let Some(oldest_end) = self.open.values().map(OpenRequest::ended_at_ms).min() else {
-            self.results.clear();
-            return;
-        };
-        while self
-            .results
-            .front()
-            .is_some_and(|result| result.at_ms < oldest_end)
+        let oldest = self.open.values().map(OpenRequest::ended_at_ms).min();
+        while self.results.len() > 1
+            && self
+                .results
+                .front()
+                .is_some_and(|result| oldest.is_none_or(|end| result.at_ms < end))
         {
             self.results.pop_front();
         }

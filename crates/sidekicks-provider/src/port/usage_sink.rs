@@ -64,8 +64,9 @@ pub enum MeteredUsageOwner {
 pub struct MeteredUsage {
     /// The session.
     pub session_id: SessionId,
-    /// The binding the reading came on.
-    pub binding_id: RuntimeBindingId,
+    /// The original binding, when known. Only session spend with an explicit payer
+    /// can be filed without a binding after the process or its run has ended.
+    pub binding_id: Option<RuntimeBindingId>,
     /// Whose usage the reading is.
     pub owner: MeteredUsageOwner,
     /// The delta.
