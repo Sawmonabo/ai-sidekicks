@@ -26,7 +26,7 @@ export interface SessionToolReading {
   readonly reply?: { readonly firstLine: string; readonly request: string } | undefined;
 }
 
-/** Answers start open. Lists, reads, sends and a paused queue open on demand. */
+/** Answers start open. Lists, reads, sends and a queue open on demand. */
 export function sessionToolOpen(row: ProjectedTranscriptRow, toggled: boolean): boolean {
   const activity = row.sessionTool;
   const word = sessionCallWord(row);
@@ -112,8 +112,10 @@ function deliveryOf(
       waiting.map(({ sourceName: name, sourceSessionId: sessionId }) => ({ name, sessionId })),
       directory,
     );
+    const paused = waiting.every((item) => item.queuedForResume);
+    const count = `${formatCount(waiting.length)} ${waiting.length === 1 ? "message" : "messages"}`;
     return {
-      word: `${formatCount(waiting.length)} ${waiting.length === 1 ? "message" : "messages"} waiting · paused`,
+      word: paused ? `${count} waiting · paused` : `${count} waiting`,
       subject: "",
       result: "",
       body: waiting
@@ -127,14 +129,14 @@ function deliveryOf(
       files: [],
     };
   }
-  if (message === undefined) {
+  if (message === undefined || (call?.word === "SessionStart" && call.failed)) {
     return {
       word: call!.word,
       subject: call!.subject,
       result: call!.result ?? "",
       body: call!.body,
       failed: call!.failed,
-      files: [],
+      files: message?.attachments ?? [],
     };
   }
   if (message.senderOrigin === "webhook") {
@@ -242,7 +244,7 @@ function sentCallOutcome(row: ProjectedTranscriptRow):
 function stateWords(message: SessionMessageUpdatedPayload, peer: string): string {
   switch (message.state) {
     case "queued":
-      return `Queued · ${peer} is paused`;
+      return message.queuedForResume ? `Queued · ${peer} is paused` : "Queued";
     case "sent":
       return "Sent";
     case "held":

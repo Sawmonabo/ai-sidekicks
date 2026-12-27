@@ -54,6 +54,7 @@ impl SessionMessageService {
             receiver_turn_number: arrival.peer_turn_number,
             turn_record: None,
             waiting: false,
+            queued_for_resume: false,
             state: SessionMessageState::Delivered,
             reason: None,
             content: arrival.body.map(|body| SessionMessageKind::Answer { body }),

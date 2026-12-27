@@ -483,6 +483,11 @@ impl SessionMessageService {
             progress,
             Progress::Initial(_) | Progress::Submission { .. } | Progress::Peer(..)
         );
+        if !initial {
+            send.queued_for_resume = send.state == SessionMessageState::Queued
+                && !context.is_terminal_target
+                && self.paused(target).await?;
+        }
         let arrival = (!initial
             && !context.is_terminal_target
             && matches!(
@@ -777,6 +782,7 @@ pub(super) fn payload_of(
         source_name: context.sender_name.clone(),
         target_name: context.target_name.clone(),
         waiting: context.waiting,
+        queued_for_resume: false,
         sender_origin: context.source.origin(),
         receiver_conversation: context.selected_conversation,
         is_terminal_target: context.is_terminal_target,

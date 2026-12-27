@@ -197,6 +197,9 @@ pub struct SessionMessageUpdatedPayload {
     pub source_name: String,
     /// The receiving session's name at send time.
     pub target_name: String,
+    /// The receiving lead's pause held this submission until resume.
+    /// A queue alone does not establish the reason for a delay.
+    pub queued_for_resume: bool,
     /// The delivery's current state.
     pub state: SessionMessageState,
     /// Files staged in the receiver, in order.

@@ -238,6 +238,7 @@ pub fn read_message_receipt(
                 if let Some(latest) = latest {
                     check_route(&first, &latest)?;
                     first.state = latest.state;
+                    first.queued_for_resume = latest.queued_for_resume;
                     first.reason = latest.reason;
                     first.starts_turn = latest.starts_turn;
                     first.receiver_run_id = latest.receiver_run_id;

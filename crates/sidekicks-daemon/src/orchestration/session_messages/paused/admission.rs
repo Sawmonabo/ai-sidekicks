@@ -50,7 +50,8 @@ impl SessionMessageService {
                 .await?;
         }
         admit_sender(sender).await?;
-        let send = payload_of(delivery.clone(), context, SessionMessageState::Queued, None);
+        let mut send = payload_of(delivery.clone(), context, SessionMessageState::Queued, None);
+        send.queued_for_resume = paused;
         let time = self.write_move(send, context, None, progress).await?;
         // The queued message and wait now belong to the daemon. A later storage
         // failure must not cancel the wait or invite another provider attempt.
