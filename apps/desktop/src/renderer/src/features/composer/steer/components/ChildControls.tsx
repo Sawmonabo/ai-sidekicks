@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, useMemo } from "react";
+import { useContext, useLayoutEffect, useMemo, useRef } from "react";
 
 import type { QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -23,7 +23,8 @@ import { PendingApprovals } from "../../approval/components/PendingApprovals.js"
 import { focusChildBackground } from "../../background-requests.js";
 import { useCanMoveHelpers } from "../../hooks/useMoveToBackground.js";
 import { steerDraftKey } from "../../draft-line/draft-key.js";
-import { ComposerHeldDraft } from "../../held-draft/holder.js";
+import { draftLineCaretIn } from "../../draft-line/hooks/useComposerSendController.js";
+import { useHeldDraft } from "../../hooks/useHeldDraft.js";
 import { useServeComposerRequests } from "../../hooks/useServeComposerRequests.js";
 import type { PaletteRunControl } from "../../run/controls/gating.js";
 import { inFlightKeyFor } from "../../run/controls/keys.js";
@@ -122,9 +123,20 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const input = { run, dispatchState, admitChild, beginFeedback };
   useRunControlCommands(input);
   const draftKey = steerDraftKey(sessionId, child.childHandle);
-  const heldDraft = useMemo(
-    () => new ComposerHeldDraft({ draftKey, draftStore }),
-    [draftKey, draftStore],
+  const region = useRef<HTMLElement | null>(null);
+  const lineCaret = useMemo(
+    () =>
+      draftLineCaretIn(region, clock, (root) =>
+        root.querySelector<HTMLTextAreaElement>(".meridian-run-composer__body textarea"),
+      ),
+    [clock],
+  );
+  const { heldDraft, reading } = useHeldDraft(
+    bridge,
+    sessionStore,
+    draftStore,
+    lineCaret,
+    child.childHandle,
   );
   const editing = useServeComposerRequests(
     sessionStore,
@@ -132,7 +144,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     heldDraft,
     (queueItemId) =>
       settleRunControl(admitChild("interrupt", queueItemId), "interrupt", queueItemId),
-    undefined,
+    lineCaret,
     undefined,
     draftKey,
   );
@@ -156,7 +168,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         : (childActivityWords(child.head.activity) ??
           (child.state === "running" ? "Thinking" : undefined));
   return (
-    <footer className="meridian-run-composer__foot">
+    <footer ref={region} className="meridian-run-composer__foot">
       <WorkingLine
         key={child.childRunId}
         bridge={bridge}
@@ -185,9 +197,20 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         />
       )}
       <PendingApprovals runId={child.childRunId} />
+      {reading.saveRefusal && !reading.saveWasShown ? (
+        <AnnouncedLine
+          element="div"
+          className="meridian-run-composer__failure"
+          politeness="assertive"
+          words="Couldn't save draft"
+        />
+      ) : null}
       {child.kind === "run" ? <GoalEditorDialog bridge={bridge} session={sessionStore} /> : null}
       {!child.head.canSteer ? null : (
         <SteerBox
+          bridge={bridge}
+          heldDraft={heldDraft}
+          lineCaret={lineCaret}
           sessionStore={sessionStore}
           clock={clock}
           childHandle={child.childHandle}

@@ -1,4 +1,4 @@
-//! Each session's unsent composer draft, one `session_drafts` row per session: its words, what
+//! Each session's unsent draft, one `session_drafts` row per lead or child composer: its words, what
 //! rides with them as JSON, and its revision. A save carries the revision it was typed over and is
 //! refused over a newer draft; an empty draft keeps the row, so its revision keeps counting.
 //!
@@ -12,10 +12,12 @@ use std::sync::{Arc, LazyLock};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
+use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::draft::{
     HeldSessionDraft, SessionDraft, SessionDraftExtras, SessionDraftUpdateResponse,
 };
@@ -29,9 +31,11 @@ use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{
-    StoredJsonFault, optional_text_column, safe_int_column,
+    StoredJsonFault, optional_safe_int_column, optional_text_column, safe_int_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
@@ -40,23 +44,25 @@ use crate::directory::lookups::{
     SESSION_CHANGE_STATEMENT_INDEX, SessionWriteError, session_exists, write_while_session_exists,
 };
 use crate::follower_wakes::{FollowerReadFailure, SessionFollowerWakes, send_each_read};
-use crate::queue_store::QueueMessageBody;
+use crate::queue_store::{QueueItemRecord, QueueMessageBody};
 
 /// The statements the store's reads run: the held draft, and whether the session has a row.
 pub const SESSION_DRAFT_STORE_STATEMENT_CAPACITY: usize = 2;
 
 const SELECT_DRAFT_SQL: &str =
-    "SELECT text, extras, revision FROM session_drafts WHERE session_id = @sessionId";
+    "SELECT text, extras, revision, return_base_revision, edited_queue_item_id
+       FROM session_drafts WHERE session_id = @sessionId AND child_handle = @child";
 
 // Writes the draft at `@revision` only while the held revision, 0 for no row, is the one the save
 // was typed over; no row written means the save was stale.
 const SAVE_DRAFT_SQL: &str =
-    "INSERT INTO session_drafts (session_id, text, extras, revision, updated_at)
-  SELECT @sessionId, @text, @extras, @revision, @updatedAt
+    "INSERT INTO session_drafts (session_id, child_handle, text, extras, revision, updated_at)
+  SELECT @sessionId, @child, @text, @extras, @revision, @updatedAt
   WHERE @expectedRevision = COALESCE(
-    (SELECT revision FROM session_drafts WHERE session_id = @sessionId), 0)
-  ON CONFLICT (session_id) DO UPDATE SET
+    (SELECT revision FROM session_drafts WHERE session_id = @sessionId AND child_handle = @child), 0)
+  ON CONFLICT (session_id, child_handle) DO UPDATE SET
     text = excluded.text, extras = excluded.extras, revision = excluded.revision,
+    return_base_revision = NULL, edited_queue_item_id = NULL,
     updated_at = excluded.updated_at";
 
 // Puts the returned words on their own line ahead of the held draft's, and joins the returned
@@ -65,11 +71,14 @@ const SAVE_DRAFT_SQL: &str =
 // never read stale.
 static JOIN_RETURNED_DRAFT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "INSERT INTO session_drafts (session_id, text, extras, revision, updated_at)
-  VALUES (@sessionId, @text,
+        "INSERT INTO session_drafts (session_id, child_handle, text, extras, revision, updated_at,
+                                    return_base_revision, edited_queue_item_id)
+  VALUES (@sessionId, @child, @text,
     CASE WHEN @extras IS NULL THEN NULL ELSE json_patch(@extras, {returned_lists}) END,
-    1, @updatedAt)
-  ON CONFLICT (session_id) DO UPDATE SET
+    1, @updatedAt, 0, @edited)
+  ON CONFLICT (session_id, child_handle) DO UPDATE SET
+    return_base_revision = COALESCE(session_drafts.return_base_revision, session_drafts.revision),
+    edited_queue_item_id = excluded.edited_queue_item_id,
     revision = session_drafts.revision + 1,
     text = CASE WHEN excluded.text = '' THEN session_drafts.text
                 WHEN session_drafts.text = '' THEN excluded.text
@@ -201,10 +210,14 @@ impl SessionDraftStore {
     /// The session's held draft with its revision, or an empty one at revision 0 when none is held.
     /// Fails with [`SessionDraftError::Database`] or [`SessionDraftError::Pool`] when the read
     /// does, including stored extras that don't parse and a revision outside the safe integers.
-    pub async fn read(&self, session_id: SessionId) -> Result<HeldSessionDraft, SessionDraftError> {
+    pub async fn read(
+        &self,
+        session_id: SessionId,
+        child: Option<ChildHandle>,
+    ) -> Result<HeldSessionDraft, SessionDraftError> {
         self.pool
             .read(ReadLength::Short, move |connection| {
-                Ok(read_held_draft(connection, &session_id)?)
+                Ok(read_held_draft(connection, &session_id, child.as_ref())?)
             })
             .await
     }
@@ -218,6 +231,7 @@ impl SessionDraftStore {
     pub async fn write(
         &self,
         session_id: SessionId,
+        child: Option<&ChildHandle>,
         draft: SessionDraft,
         expected_revision: SafeInt<0>,
     ) -> Result<SessionDraftUpdateResponse, SessionDraftError> {
@@ -225,7 +239,7 @@ impl SessionDraftStore {
             return Err(SessionDraftError::RevisionStale);
         };
         let updated_at = WireInstant::now();
-        let mut bindings = draft_bindings(&session_id, draft, &updated_at);
+        let mut bindings = draft_bindings(&session_id, child, draft, &updated_at);
         bindings.extend([
             (
                 Cow::Borrowed("@expectedRevision"),
@@ -269,6 +283,7 @@ impl SessionDraftStore {
     pub async fn follow(
         self: &Arc<Self>,
         session_id: SessionId,
+        child: Option<ChildHandle>,
         outlet: LatestValueOutlet<HeldSessionDraft>,
     ) -> Result<Box<dyn FnOnce() + Send>, SessionDraftError> {
         let is_known = self
@@ -291,7 +306,8 @@ impl SessionDraftStore {
             outlet,
             move || {
                 let store = Arc::clone(&store);
-                async move { store.read(session_id).await }
+                let child = child.clone();
+                async move { store.read(session_id, child).await }
             },
             move |held: &HeldSessionDraft| {
                 let is_sent = sent_revision == Some(held.revision);
@@ -322,7 +338,7 @@ pub fn replace_attachment_statement(
                                               ORDER BY key)
                      FROM json_each(extras, '$.attachments'))),
                 updated_at = @now, revision = revision + 1
-            WHERE session_id = @session
+            WHERE session_id = @session AND child_handle = ''
               AND EXISTS (SELECT 1 FROM json_each(extras, '$.attachments') WHERE value = @previous)"),
         bindings: StatementBindings::Named(vec![
             text_binding("@session", session.text().as_str()),
@@ -338,13 +354,16 @@ pub fn replace_attachment_statement(
 fn read_held_draft(
     connection: &Connection,
     session_id: &SessionId,
+    child: Option<&ChildHandle>,
 ) -> rusqlite::Result<HeldSessionDraft> {
     let held = connection
         .prepare_cached(SELECT_DRAFT_SQL)?
         .query_row(
-            named_params! { "@sessionId": session_id.text().as_str() },
+            named_params! { "@sessionId": session_id.text().as_str(), "@child": child.map_or("", ChildHandle::as_str) },
             |row| {
                 Ok(HeldSessionDraft {
+                    return_base_revision: optional_safe_int_column(row, 3)?,
+                    edited_queue_item_id: optional_text_column(row, 4, |text| QueueItemId::new(&text))?,
                     returned_attachments: Vec::new(),
                     draft: SessionDraft {
                         text: row.get(0)?,
@@ -360,6 +379,8 @@ fn read_held_draft(
         )
         .optional()?;
     Ok(held.unwrap_or_else(|| HeldSessionDraft {
+        return_base_revision: None,
+        edited_queue_item_id: None,
         returned_attachments: Vec::new(),
         draft: SessionDraft::default(),
         revision: SafeInt::from_usize(0),
@@ -380,15 +401,47 @@ pub fn returned_messages_statement(
     if messages.is_empty() {
         return None;
     }
-    Some(WriteStatement {
+    Some(return_statement(
+        session_id,
+        None,
+        draft_of_messages(messages),
+        now,
+    ))
+}
+
+/// An Edit goes back to the item's actual composer even when a parent delivered the steer.
+pub fn edited_message_statement(
+    item: &QueueItemRecord,
+    message: &QueueMessageBody,
+    now: &WireInstant,
+) -> WriteStatement {
+    return_statement(
+        &item.session_id,
+        Some(item),
+        draft_of_messages(&[message]),
+        now,
+    )
+}
+
+fn return_statement(
+    session_id: &SessionId,
+    edit: Option<&QueueItemRecord>,
+    draft: SessionDraft,
+    now: &WireInstant,
+) -> WriteStatement {
+    let mut bindings = draft_bindings(
+        session_id,
+        edit.and_then(|item| item.child_handle.as_ref()),
+        draft,
+        now,
+    );
+    let edited = edit.map(|item| item.id.to_string());
+    bindings.push(nullable_text_binding("@edited", edited.as_deref()));
+    WriteStatement {
         sql: Cow::Borrowed(JOIN_RETURNED_DRAFT_SQL.as_str()),
-        bindings: StatementBindings::Named(draft_bindings(
-            session_id,
-            draft_of_messages(messages),
-            now,
-        )),
+        bindings: StatementBindings::Named(bindings),
         expected_row_count: None,
-    })
+    }
 }
 
 /// Return the same words, files and skill picks on retry and interrupt. Cross-provider
@@ -429,6 +482,7 @@ pub fn draft_of_messages(messages: &[&QueueMessageBody]) -> SessionDraft {
 // the words.
 fn draft_bindings(
     session_id: &SessionId,
+    child: Option<&ChildHandle>,
     draft: SessionDraft,
     updated_at: &WireInstant,
 ) -> Vec<(Cow<'static, str>, Value)> {
@@ -440,6 +494,7 @@ fn draft_bindings(
     };
     vec![
         text_binding("@sessionId", session_id.text().as_str()),
+        text_binding("@child", child.map_or("", ChildHandle::as_str)),
         (Cow::Borrowed("@text"), Value::Text(text)),
         (Cow::Borrowed("@extras"), extras),
         text_binding("@updatedAt", updated_at.as_str()),
@@ -472,7 +527,7 @@ pub mod test_follow {
             let following = Arc::clone(store);
             let feed = LatestValueFeed::open(|outlet| async move {
                 following
-                    .follow(session_id, outlet)
+                    .follow(session_id, None, outlet)
                     .await
                     .map_err(HandlerError::from)
             })

@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::definition::binding::ProviderToken;
+use crate::agent::tree::ChildHandle;
 use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
 use crate::artifacts::id::ArtifactId;
 use crate::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
@@ -23,7 +24,7 @@ use crate::method::methods;
 use crate::provider::driver::commands::McpConnectionOrigin;
 use crate::release_manifest::Sha256Hex;
 use crate::repo::mount::WorkspaceId;
-use crate::run::queue::{QueuedAgentPick, QueuedSkillPick};
+use crate::run::queue::{QueueItemId, QueuedAgentPick, QueuedSkillPick};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
@@ -122,9 +123,24 @@ pub struct SessionDraft {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
+#[garde(custom(|request: &Self, (): &()| {
+    if request.child_handle.is_some() && !request.draft.extras.is_empty() {
+        Err(garde::Error::new("a child steer holds only words"))
+    } else {
+        Ok(())
+    }
+}))]
 pub struct SessionDraftUpdateRequest {
     /// The session.
     pub session_id: SessionId,
+    /// The child's steer box. Omit for the lead composer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ChildHandle")]
+    pub child_handle: Option<ChildHandle>,
     /// The whole draft; an empty one clears it.
     pub draft: SessionDraft,
     /// The draft revision the save was typed over; 0 when no draft was ever held.
@@ -153,6 +169,14 @@ pub struct SessionDraftUpdateResponse {
 pub struct SessionDraftSubscribeRequest {
     /// The session.
     pub session_id: SessionId,
+    /// The child's steer box. Omit for the lead composer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ChildHandle")]
+    pub child_handle: Option<ChildHandle>,
 }
 
 /// A session's draft as the daemon holds it, with its revision: an empty draft at revision 0
@@ -161,6 +185,22 @@ pub struct SessionDraftSubscribeRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct HeldSessionDraft {
+    /// Revision before the uninterrupted run of prepends, cleared on a whole-draft save.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<0>")]
+    pub return_base_revision: Option<SafeInt<0>>,
+    /// A committed undelivered Edit at the front of this revision.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "QueueItemId")]
+    pub edited_queue_item_id: Option<QueueItemId>,
     /// Files of messages handed back to this draft, resolved alongside the staged set on session.read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned_attachments: Vec<MessageAttachmentSummary>,

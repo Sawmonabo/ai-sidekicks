@@ -1,10 +1,9 @@
 // How a newer held draft meets typing this composer has not saved yet. Nothing either side wrote is
-// lost: words one side already holds are kept once, and two different texts are both kept, the held
-// one first. Of what rides with the words, files removed since the last shared draft stay removed, and
+// lost: a queue return prepends to the current local edit, while independent edits keep both texts.
+// Of what rides with the words, files removed since the last shared draft stay removed, and
 // the held draft's speed and repository stand, this composer's filling in only where it named none.
 
 import { pickedFiles } from "#renderer/store/session/mentions.js";
-import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { QueuedAgentPick, QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionDraft, SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
@@ -18,14 +17,6 @@ export function skillPickKey(pick: QueuedSkillPick): string {
 /** Match a whole block of returned notes, including at either edge of the draft. */
 export function hasBlock(text: string, words: string): boolean {
   return `\n${text}\n`.includes(`\n${words}\n`);
-}
-
-/** Each returning press adds its own line unless it carried files alone. */
-export function returnedWords(parts: readonly DraftHandBack[]): string {
-  return parts
-    .map((part) => part.words)
-    .filter(Boolean)
-    .join("\n");
 }
 
 /** Insert a hand-back after earlier returns and before the draft's own picks, each once. */
@@ -49,17 +40,9 @@ export function mergeDrafts(
   held: SessionDraft,
   own: SessionDraft,
   previous: SessionDraft,
-  returned: string,
+  prepended: boolean,
 ): SessionDraft {
-  // A concurrent return from the queue must leave unsaved presses at the front, where
-  // confirmation can still withdraw each one without touching the incoming message.
-  const separate =
-    returned.length > 0 &&
-    !previous.text.startsWith(returned) &&
-    (own.text === returned || own.text.startsWith(`${returned}\n`));
-  const typed = separate ? own.text.slice(returned.length + 1) : own.text;
-  const merged = mergeTexts(held.text, typed, previous.text);
-  const text = separate ? wordsAheadOf(returned, merged) : merged;
+  const text = mergeTexts(held.text, own.text, previous.text, prepended);
   return {
     text,
     extras: withPickedMentions(mergeExtras(held.extras, own.extras, previous.extras), text),
@@ -151,18 +134,51 @@ export function sameDraft(left: SessionDraft, right: SessionDraft): boolean {
   );
 }
 
-/** Both texts, each kept once: one that holds the other stands for both. */
-function mergeTexts(held: string, own: string, previous: string): string {
-  if (own.includes(held)) {
-    return own;
+/** Keep concurrent picks without resurrecting a removed file or a submitted choice. */
+export function mergeExtras(
+  held: SessionDraftExtras,
+  own: SessionDraftExtras,
+  previous: SessionDraftExtras | undefined,
+): SessionDraftExtras {
+  const attachments = retainedPicks(
+    held.attachments,
+    own.attachments,
+    previous?.attachments,
+    (id) => id,
+  );
+  const agents = retainedPicks(held.agents, own.agents, previous?.agents, agentPickKey);
+  const fileMentions = [...(held.fileMentions ?? []), ...(own.fileMentions ?? [])];
+  const skills = retainedPicks(held.skills, own.skills, previous?.skills, skillPickKey);
+  const outputSpeedForTurn =
+    held.outputSpeedForTurn === previous?.outputSpeedForTurn
+      ? own.outputSpeedForTurn
+      : (held.outputSpeedForTurn ?? own.outputSpeedForTurn);
+  const workspaceId =
+    held.workspaceId === previous?.workspaceId
+      ? own.workspaceId
+      : (held.workspaceId ?? own.workspaceId);
+  return {
+    ...(attachments.length === 0 ? {} : { attachments }),
+    ...(agents.length === 0 ? {} : { agents }),
+    ...(fileMentions.length === 0 ? {} : { fileMentions }),
+    ...(skills.length === 0 ? {} : { skills }),
+    ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
+    ...(workspaceId === undefined ? {} : { workspaceId }),
+  };
+}
+
+/** Only the service's return revision establishes that a prefix was added to the shared line.
+ * An edited, sent or cleared suffix stays exactly as the person left it. */
+function mergeTexts(held: string, own: string, previous: string, prepended: boolean): string {
+  if (prepended) {
+    if (!previous) return wordsAheadOf(held, own);
+    if (held === previous) return own;
+    if (held.endsWith(`\n${previous}`)) {
+      return wordsAheadOf(held.slice(0, -previous.length - 1), own);
+    }
   }
-  // A queue return prepends to the saved line. Keep the editor's version of that line once.
-  if (previous && held.endsWith(`\n${previous}`) && own.startsWith(previous)) {
-    return held.slice(0, -previous.length) + own;
-  }
-  if (held.includes(own)) {
-    return held;
-  }
+  if (!held || held === previous || own === held) return own;
+  if (!own || own === previous) return held;
   return `${held}\n\n${own}`;
 }
 
@@ -179,38 +195,6 @@ function retainedPicks<T>(
   return [...new Map([...theirs, ...ours])]
     .filter(([id]) => !before.has(id) || (theirs.has(id) && ours.has(id)))
     .map(([, item]) => item);
-}
-
-/** Keep concurrent picks without resurrecting a removed file or a submitted choice. */
-function mergeExtras(
-  held: SessionDraftExtras,
-  own: SessionDraftExtras,
-  previous: SessionDraftExtras | undefined,
-): SessionDraftExtras {
-  const attachments = retainedPicks(
-    held.attachments,
-    own.attachments,
-    previous?.attachments,
-    (id) => id,
-  );
-  const agents = retainedPicks(held.agents, own.agents, previous?.agents, agentPickKey);
-  const fileMentions = [...(held.fileMentions ?? []), ...(own.fileMentions ?? [])];
-  const skills = [...(held.skills ?? [])];
-  for (const pick of own.skills ?? []) {
-    if (!skills.some((kept) => skillPickKey(kept) === skillPickKey(pick))) {
-      skills.push(pick);
-    }
-  }
-  const outputSpeedForTurn = held.outputSpeedForTurn ?? own.outputSpeedForTurn;
-  const workspaceId = held.workspaceId ?? own.workspaceId;
-  return {
-    ...(attachments.length === 0 ? {} : { attachments }),
-    ...(agents.length === 0 ? {} : { agents }),
-    ...(fileMentions.length === 0 ? {} : { fileMentions }),
-    ...(skills.length === 0 ? {} : { skills }),
-    ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
-    ...(workspaceId === undefined ? {} : { workspaceId }),
-  };
 }
 
 function agentPickKey(pick: QueuedAgentPick): string {

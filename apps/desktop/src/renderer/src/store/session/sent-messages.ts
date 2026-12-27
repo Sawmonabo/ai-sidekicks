@@ -12,6 +12,7 @@
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
 import type { ProjectedSessionEvent } from "./entities/vocabulary.js";
+import type { AgentQueueItemReceiptRequest } from "@ai-sidekicks/contracts/run/control";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import type {
   AgentQueueItemCreateRequest,
@@ -91,7 +92,7 @@ export type SentMessageEntry = SentMessage | FailedSend;
 /** A lost reply follows only the draft revision restored from that press. */
 export interface UnansweredSend {
   readonly rowKey: string;
-  readonly request: AgentQueueItemCreateRequest;
+  readonly request: AgentQueueItemReceiptRequest["request"];
   readonly forget: () => void;
   confirmed: boolean;
   onConfirmation?: () => void;
@@ -119,7 +120,11 @@ export class SentMessages {
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
 
   /** Track a possible acceptance through reconnect, even while its failure line is hidden. */
-  public awaitConfirmation(request: AgentQueueItemCreateRequest, rowKey: string): UnansweredSend {
+  public awaitConfirmation(
+    request: UnansweredSend["request"],
+    rowKey: string,
+    onConfirmed?: () => void,
+  ): UnansweredSend {
     const key = request.clientIdempotencyKey;
     const send: UnansweredSend = {
       rowKey,
@@ -128,6 +133,7 @@ export class SentMessages {
       forget: () => {
         if (this.#unanswered.get(key) === send) {
           this.#unanswered.delete(key);
+          if (send.confirmed) onConfirmed?.();
         }
       },
     };
@@ -154,7 +160,9 @@ export class SentMessages {
       if (keys.has(key)) this.#retire(key);
     }
     for (const [key, send] of this.#unanswered) {
-      if (keys.has(key)) {
+      const queueItemId = keys.get(key);
+      if (queueItemId !== undefined) {
+        this.#identifyPress(key, queueItemId);
         send.confirmed = true;
         send.forget();
         send.onConfirmation?.();
@@ -337,10 +345,8 @@ export class SentMessages {
     const prior = this.#pressFor(item);
     if (!prior) return;
     const [key, press] = prior;
-    if (item.state === "canceled") {
-      this.#presses.delete(key);
-      return;
-    }
+    // Cancellation can reach this stream before the atomic Edit reaches the draft.
+    // Retain the same bounded terminal page until its matching draft consumes the press.
     const waiting = item.state === "queued" || item.state === "notDelivered";
     if (press.queueItemId === item.id && press.waiting === waiting) return;
     this.#presses.delete(key);
@@ -359,6 +365,16 @@ export class SentMessages {
     if (!prior) return undefined;
     this.#presses.delete(prior[0]);
     return prior[1];
+  }
+
+  /** A durable Edit can arrive before or after the canceled row disappears. */
+  public takeEditedPress(queueItemId: string): MessagePress | undefined {
+    for (const [key, press] of this.#presses) {
+      if (press.queueItemId !== queueItemId) continue;
+      this.#presses.delete(key);
+      return press;
+    }
+    return undefined;
   }
 
   /** Admit one draft return across views. Keep the terminal page the live queue can replay. */
@@ -455,22 +471,14 @@ export class SentMessages {
   }
 }
 
-/** An acknowledgment can arrive on either stream, even before the create reply. */
+/** Direct sends can be confirmed by a queue item or logged message. An addressed send's
+ * provisional queued event can still end in refusal. Only its serialized receipt settles it. */
 export function reportedMessages(
   events: readonly ProjectedSessionEvent[],
   items: readonly QueueItemSummary[],
 ): ReadonlyMap<string, string> {
   const byKey = new Map<string, string>();
   for (const event of events) {
-    if (
-      event.kind === "session.tool.updated" &&
-      event.payload?.["sourceSessionId"] === event.sessionId &&
-      event.payload["byPerson"] === true &&
-      event.payload["state"] !== "refused"
-    ) {
-      const id = readWireString(event.payload["messageId"]);
-      if (id !== undefined) byKey.set(id, id);
-    }
     if (event.kind !== USER_MESSAGE_EVENT_TYPE) {
       continue;
     }

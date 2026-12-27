@@ -554,6 +554,24 @@ pub struct AgentRunSubscribeRequest {
     pub after_cursor: Option<EventCursor>,
 }
 
+/// Look up the exact request with its original recipient and method.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum AgentQueueItemReceiptRequest {
+    /// A lead or addressed send.
+    Message {
+        /// The unexpanded send.
+        #[garde(dive)]
+        request: Box<AgentQueueItemCreateRequest>,
+    },
+    /// A message for a child, including a steer delivered through the parent.
+    Steer {
+        /// The original steer.
+        #[garde(dive)]
+        request: AgentChildRunSteerRequest,
+    },
+}
+
 /// The original queue or addressed delivery id, absent only when no send was accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -597,7 +615,7 @@ methods! {
         /// Checks the original send without submitting it or reading the current queue.
         AgentQueueItemReceipt = query "agent.queueItem.receipt" {
             mutating: false,
-            params: AgentQueueItemCreateRequest,
+            params: AgentQueueItemReceiptRequest,
             result: AgentQueueItemReceiptResponse,
             refusals: [AgentQueueItemNotFound, SessionChangeRefused],
         },
@@ -819,6 +837,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<TerminalHistory>(),
         Definition::read::<AgentRunRecoveryStepsAddedPayload>(),
         Definition::read::<AgentRunSubscribeRequest>(),
+        Definition::read::<AgentQueueItemReceiptRequest>(),
         Definition::read::<AgentQueueItemReceiptResponse>(),
     ],
     constants: TS_CONSTANTS,

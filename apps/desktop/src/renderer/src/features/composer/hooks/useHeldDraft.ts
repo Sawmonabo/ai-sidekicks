@@ -3,6 +3,7 @@
 // closing.
 
 import { useEffect, useMemo, useSyncExternalStore } from "react";
+import type { ChildHandle } from "@ai-sidekicks/contracts/agent/tree";
 
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { Clock } from "#renderer/lib/clock.js";
@@ -12,11 +13,12 @@ import { ComposerStaging } from "../attachments/staging.js";
 import { stagingCallsOver } from "../attachments/hooks/useComposerStaging.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { followSessionDraft } from "#renderer/services/daemon/session-draft.js";
-import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
+import { heldIdAsWireId, readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { temporaryInput, type DraftStore } from "#renderer/store/drafts.js";
-import { composerDraftKey } from "../draft-line/draft-key.js";
+import { composerDraftKey, steerDraftKey } from "../draft-line/draft-key.js";
+import type { DraftLineCaret } from "../draft-line/send/controller-contract.js";
 import { readSendReceipts } from "../draft-line/send/dispatch.js";
 import { ComposerHeldDraft, type HeldDraftReading } from "../held-draft/holder.js";
 
@@ -39,18 +41,24 @@ export function sessionComposition(
   sessionStore: SessionStore,
   draftStore: DraftStore,
   clock: Clock,
+  child?: string,
 ): SessionComposition {
   return sessionStore.heldValues.valueOf(COMPOSITION, () => {
     const sessionId = readSessionId(sessionStore.sessionId);
+    const childHandle = child === undefined ? undefined : heldIdAsWireId<ChildHandle>(child);
     const heldDraft: ComposerHeldDraft = new ComposerHeldDraft({
       draftStore,
-      draftKey: composerDraftKey(sessionStore.sessionId),
+      draftKey:
+        child === undefined
+          ? composerDraftKey(sessionStore.sessionId)
+          : steerDraftKey(sessionStore.sessionId, child),
       ...(sessionId === undefined
         ? {}
         : {
             saving: {
               clock,
-              follow: (take) => followSessionDraft(bridge, sessionId, take),
+              follow: (take) => followSessionDraft(bridge, sessionId, childHandle, clock, take),
+              takeEditedPress: (id) => sessionStore.sentMessages.takeEditedPress(id),
               save: async (draft, expectedRevision, unanswered) => {
                 // A reopened draft has no local press history. Never persist a confirmed
                 // message as fresh input while reconnecting or closing the window.
@@ -67,6 +75,7 @@ export function sessionComposition(
                 }
                 return callDaemon(bridge, "session.draft.update", {
                   sessionId,
+                  ...(childHandle === undefined ? {} : { childHandle }),
                   draft,
                   expectedRevision,
                 });
@@ -75,7 +84,7 @@ export function sessionComposition(
           }),
     });
     const staging =
-      sessionId === undefined
+      sessionId === undefined || child !== undefined
         ? undefined
         : new ComposerStaging(stagingCallsOver(bridge, sessionId), heldDraft, () =>
             crypto.randomUUID(),
@@ -105,13 +114,15 @@ export function useHeldDraft(
   bridge: PlatformBridge,
   sessionStore: SessionStore,
   draftStore: DraftStore,
+  lineCaret: DraftLineCaret,
+  child?: string,
 ): HeldDraftBinding {
   const clock = useClock();
   const ownerWindow = useOwnerWindow();
   const { sessionId } = sessionStore;
   const { heldDraft, staging } = useMemo(
-    () => sessionComposition(bridge, sessionStore, draftStore, clock),
-    [bridge, clock, draftStore, sessionStore],
+    () => sessionComposition(bridge, sessionStore, draftStore, clock, child),
+    [bridge, clock, draftStore, sessionStore, child],
   );
   useEffect(() => {
     const wireSessionId = readSessionId(sessionId);
@@ -129,6 +140,15 @@ export function useHeldDraft(
     };
   }, [bridge, sessionId, heldDraft, ownerWindow]);
   const reading = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
+  useEffect(() => {
+    if (heldDraft.hasReturnedCaret) {
+      lineCaret.place(() =>
+        sessionStore.composerRequests.editSnapshot() === undefined
+          ? heldDraft.takeReturnedCaret()
+          : undefined,
+      );
+    }
+  }, [heldDraft, lineCaret, reading, sessionStore]);
   return { heldDraft, staging, reading };
 }
 

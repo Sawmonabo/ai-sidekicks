@@ -78,9 +78,10 @@ export function useComposerSendController(
 export function draftLineCaretIn(
   region: React.RefObject<HTMLElement | null>,
   clock: Clock,
+  findLine: typeof draftLineIn = draftLineIn,
 ): DraftLineCaret {
   const lineOf = (): HTMLTextAreaElement | null =>
-    region.current === null ? null : draftLineIn(region.current);
+    region.current === null ? null : findLine(region.current);
   return {
     read: () => {
       const line = lineOf();

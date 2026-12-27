@@ -43,7 +43,11 @@ export async function readSendReceipts(
 ): Promise<DaemonReply<ReadonlyMap<string, string>>> {
   const confirmed = new Map<string, string>();
   for (const { request } of unanswered) {
-    const reply = await callDaemon(bridge, "agent.queueItem.receipt", request);
+    const reply = await callDaemon(
+      bridge,
+      "agent.queueItem.receipt",
+      "childHandle" in request ? { kind: "steer", request } : { kind: "message", request },
+    );
     if (reply.status === "refused") return reply;
     if (reply.value.queueItemId !== null) {
       confirmed.set(request.clientIdempotencyKey, reply.value.queueItemId);

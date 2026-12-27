@@ -133,8 +133,11 @@ export class RunControlDispatcher {
   }
 
   /** Steer: `agent.childRun.steer` carrying the person's text as typed, under a fresh key. */
-  public async steer(request: SteerRequest): Promise<RunControlOutcome> {
-    const response = await this.#calls.childSteer({
+  public async steer(
+    request: SteerRequest,
+    onDispatch?: (wire: AgentChildRunSteerRequest) => void,
+  ): Promise<RunControlOutcome> {
+    const wire: AgentChildRunSteerRequest = {
       sessionId: heldIdAsWireId(request.sessionId),
       clientIdempotencyKey: request.clientIdempotencyKey ?? this.#mintIdempotencyKey(),
       ...(request.replacesQueueItemId === undefined
@@ -144,7 +147,9 @@ export class RunControlDispatcher {
           }),
       childHandle: heldIdAsWireId(request.childHandle),
       content: request.content,
-    });
+    };
+    onDispatch?.(wire);
+    const response = await this.#calls.childSteer(wire);
     return { kind: "queued", control: "steer", response };
   }
 

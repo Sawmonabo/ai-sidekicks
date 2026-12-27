@@ -77,7 +77,7 @@ async fn read_session(
         standing_events,
     } = sources.sessions.read_session(request).await?;
     sources.list.retry_conversation(session_id);
-    let mut held_draft = sources.drafts.read(session_id).await?;
+    let mut held_draft = sources.drafts.read(session_id, None).await?;
     let named = held_draft
         .draft
         .extras

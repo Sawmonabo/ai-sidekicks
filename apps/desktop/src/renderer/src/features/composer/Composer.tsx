@@ -110,10 +110,10 @@ export function MessageComposer(
   props: ComposerProps & { readonly scratch?: ScratchControlProps },
 ): React.JSX.Element {
   const regionRef = useRef<HTMLElement | null>(null);
-  const regular = useHeldDraft(props.bridge, props.sessionStore, props.draftStore);
   const leadRunControls = useLeadRunControls(props.bridge, props.sessionStore);
   const clock = useClock();
   const lineCaret = useMemo(() => draftLineCaretIn(regionRef, clock), [clock]);
+  const regular = useHeldDraft(props.bridge, props.sessionStore, props.draftStore, lineCaret);
   const editor = useServeComposerRequests(
     props.sessionStore,
     props.draftStore,

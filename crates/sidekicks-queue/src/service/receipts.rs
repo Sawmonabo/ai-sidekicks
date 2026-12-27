@@ -141,6 +141,12 @@ impl SendKey {
     ) -> Result<Option<QueueItemRecord>, QueueError> {
         let key = self.clone();
         pool.read(ReadLength::Short, move |reader| {
+            // A conflict can name only the caller's input, never the other request's item.
+            let mismatch = || {
+                queue_item_not_found(
+                    QueueItemId::new(key.id.as_str()).expect("a client UUID is a queue id"),
+                )
+            };
             let Some((item, digest)) = QueueItemReader::new(reader).receipt(&session, &key.id)?
             else {
                 if sidekicks_session::messaging::receipts::addressed(reader, session, &key.id)?
@@ -151,9 +157,7 @@ impl SendKey {
                         key.digest.as_ref(),
                     )?
                 {
-                    let id =
-                        QueueItemId::new(key.id.as_str()).expect("a client UUID is a queue id");
-                    return Err(queue_item_not_found(id).into());
+                    return Err(mismatch().into());
                 }
                 return Ok(None);
             };
@@ -161,7 +165,7 @@ impl SendKey {
                 || (key.digest.is_some()
                     && child.is_some_and(|child| item.child_handle.is_some() != child))
             {
-                return Err(queue_item_not_found(item.id).into());
+                return Err(mismatch().into());
             }
             Ok(Some(item))
         })
@@ -170,6 +174,22 @@ impl SendKey {
 }
 
 impl super::RunQueue {
+    /// Read the exact steer under its original device and child, regardless of delivery route.
+    pub async fn steer_receipt(
+        &self,
+        request: &AgentChildRunSteerRequest,
+        device: &DeviceId,
+    ) -> Result<Option<QueueItemId>, QueueError> {
+        let key = SendKey::new(
+            request.client_idempotency_key.clone(),
+            SendRequest::Steer(request, device, false),
+        );
+        Ok(key
+            .match_request(&self.pool, request.session_id, None)
+            .await?
+            .map(|item| item.id))
+    }
+
     /// Look up a person's lead send in any state, refusing a different request or device.
     pub async fn message_receipt(
         &self,

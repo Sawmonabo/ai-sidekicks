@@ -11,7 +11,7 @@ use sidekicks_contracts::run::queue::{
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_session::draft_store::returned_messages_statement;
+use sidekicks_session::draft_store::edited_message_statement;
 use sidekicks_session::queue_store::{
     QueueItemOutcome, QueueItemReader, QueueItemRecord, QueueMessageBody, RecordedQueueItemState,
 };
@@ -157,8 +157,7 @@ impl RunQueue {
         returned: Option<&QueueMessageBody>,
     ) -> Result<CancelOutcome, QueueError> {
         let now = WireInstant::now();
-        let draft = returned
-            .and_then(|message| returned_messages_statement(&item.session_id, &[message], &now));
+        let draft = returned.map(|message| edited_message_statement(item, message, &now));
         let write = self.recorder.record_undelivered_cancel(item, &now, draft);
         let Some(result) = self
             .delivery

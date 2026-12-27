@@ -245,9 +245,8 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
           sent.queueItemId !== undefined
             ? sent.queueItemId
             : reportedMessages(transcript, []).get(requestKey);
-        if (reported !== undefined) {
-          if (request.to === undefined) sentMessages.settle(key, reported, requestKey);
-          else sentMessages.release(new Set([key]));
+        if (request.to === undefined && reported !== undefined) {
+          sentMessages.settle(key, reported, requestKey);
           message.accepted?.();
           return;
         }

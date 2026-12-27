@@ -1,7 +1,9 @@
 // Shared scaffolding for the steer form suites: one form mounted for one child over stub
 // calls.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
+import { ComposerHeldDraft } from "../../held-draft/holder.js";
+import { steerDraftKey } from "../../draft-line/draft-key.js";
 import { act, render, within } from "@testing-library/react";
 import type { AgentQueueItemCreateResponse } from "@ai-sidekicks/contracts/run/queue";
 import { type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
@@ -72,11 +74,18 @@ export function SteerBoxHarness(props: {
   );
   const [runControlCalls] = useState(() => steerCalls(props.calls, props.answer));
   const dispatchState = useRunControlDispatch(bridge, runControlCalls);
+  const childHandle = props.childHandle ?? STEERED_CHILD_HANDLE;
+  const heldDraft = useMemo(
+    () => new ComposerHeldDraft({ draftStore, draftKey: steerDraftKey(SESSION_ID, childHandle) }),
+    [childHandle, draftStore],
+  );
   return (
     <SteerBox
+      bridge={bridge}
+      heldDraft={heldDraft}
       sessionStore={sessionStore}
       clock={clock}
-      childHandle={props.childHandle ?? STEERED_CHILD_HANDLE}
+      childHandle={childHandle}
       agentName={STEERED_AGENT_NAME}
       dispatcher={dispatchState.dispatcher}
       draftStore={draftStore}

@@ -440,7 +440,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     // word now names a command. Ask for that receipt before resolving a new press.
     const retry =
       copies.length === 0 && edit === undefined ? heldDraft.unansweredRetry() : undefined;
-    if (retry !== undefined) {
+    if (retry !== undefined && !("childHandle" in retry.request)) {
       await sendMessage(body, retry.request, draftExtras, retry.rowKey);
       return;
     }

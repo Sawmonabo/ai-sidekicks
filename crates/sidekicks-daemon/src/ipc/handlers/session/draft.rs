@@ -33,7 +33,12 @@ pub(crate) fn register_session_draft(
             let drafts = Arc::clone(&saving);
             async move {
                 Ok(drafts
-                    .write(request.session_id, request.draft, request.expected_revision)
+                    .write(
+                        request.session_id,
+                        request.child_handle.as_ref(),
+                        request.draft,
+                        request.expected_revision,
+                    )
                     .await?)
             }
             .boxed()
@@ -47,7 +52,7 @@ pub(crate) fn register_session_draft(
             async move {
                 let feed = LatestValueFeed::open(|outlet| async move {
                     drafts
-                        .follow(request.session_id, outlet)
+                        .follow(request.session_id, request.child_handle, outlet)
                         .await
                         .map_err(HandlerError::from)
                 })

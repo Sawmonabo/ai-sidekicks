@@ -72,16 +72,20 @@ pub(super) fn session_directory_schema_sql() -> String {
 -- ---------------------------------------------------------------------------
 -- The composer's unsent draft and the review notes on a session's diff.
 -- ---------------------------------------------------------------------------
--- One row per session, so a half-typed message survives a restart and reaches
+-- One row per composer, so a half-typed message survives a restart and reaches
 -- the person's other devices. Send clears it to no words and no extras, and the
 -- row stays so its revision keeps counting. A lead message a Stop or an
 -- interrupt returns joins it whole.
 CREATE TABLE session_drafts (
-  session_id  TEXT PRIMARY KEY,
+  session_id  TEXT NOT NULL,
+  child_handle TEXT NOT NULL DEFAULT '',        -- the lead has no child handle
   text        TEXT NOT NULL,
   extras      TEXT,                             -- JSON: files, skill picks, turn speed, repository
   revision    INTEGER NOT NULL CHECK (revision >= 1), -- one more at each save and return
-  updated_at  TEXT NOT NULL                     -- RFC 3339 UTC, ms precision
+  updated_at  TEXT NOT NULL,                    -- RFC 3339 UTC, ms precision
+  return_base_revision INTEGER CHECK (return_base_revision BETWEEN 0 AND revision - 1),
+  edited_queue_item_id TEXT,
+  PRIMARY KEY (session_id, child_handle)
 ) STRICT;
 
 -- One outcome per file or resource content. Until publication the refusal describes

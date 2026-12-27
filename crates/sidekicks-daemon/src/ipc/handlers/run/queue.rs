@@ -16,14 +16,15 @@ use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, S
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::run::control::{
     AgentChildRunSteer, AgentQueueItemCancel, AgentQueueItemCreate, AgentQueueItemList,
-    AgentQueueItemReceipt, AgentQueueItemReceiptResponse, AgentQueueItemReorder,
-    AgentQueueItemSubscribe,
+    AgentQueueItemReceipt, AgentQueueItemReceiptRequest, AgentQueueItemReceiptResponse,
+    AgentQueueItemReorder, AgentQueueItemSubscribe,
 };
 use sidekicks_contracts::run::queue::summary::{
     AgentQueueItemSubscribeRequest, RunQueueStreamFrame,
 };
-use sidekicks_contracts::run::queue::{AgentQueueItemCreateRequest, QueueItemId};
+use sidekicks_contracts::run::queue::{AgentQueueItemCreateResponse, QueueItemId};
 use sidekicks_contracts::session::event_cursor::decode_event_cursor;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
@@ -102,14 +103,19 @@ pub(crate) fn register_run_queue(
     methods: &RunQueueMethods,
 ) -> Result<(), RegistrationError> {
     let queue = Arc::clone(&methods.queue);
-    registry.register::<AgentChildRunSteer, _>(move |request, context: HandlerContext| {
-        let queue = Arc::clone(&queue);
-        async move {
-            let device_id = context.calling_device(AgentChildRunSteer::DESCRIPTOR.method)?;
-            Ok(queue.steer_child(request, device_id).await?)
-        }
-        .boxed()
-    })?;
+    let messages = Arc::clone(&methods.messages);
+    registry.register_ordered::<AgentChildRunSteer, _, _, _>(
+        move |context, request| {
+            let queue = Arc::clone(&queue);
+            let device = context.calling_device(AgentChildRunSteer::DESCRIPTOR.method)?;
+            let request = request.clone();
+            let id = submission_id(&request.client_idempotency_key);
+            Ok(ordered_send(Arc::clone(&messages), id, async move {
+                Ok(queue.steer_child(request, device).await?)
+            }))
+        },
+        std::convert::identity,
+    )?;
     let queue = Arc::clone(&methods.queue);
     let messages = Arc::clone(&methods.messages);
     registry.register_ordered::<AgentQueueItemCreate, _, _, _>(
@@ -118,23 +124,15 @@ pub(crate) fn register_run_queue(
             let messages = Arc::clone(&messages);
             let device_id = context.calling_device(AgentQueueItemCreate::DESCRIPTOR.method)?;
             let request = request.clone();
-            let mut send = async move {
-                let id = submission_id(&request);
-                let _submission = messages.submissions.acquire(id).await;
-                tokio::task::yield_now().await;
+            let id = submission_id(&request.client_idempotency_key);
+            Ok(ordered_send(Arc::clone(&messages), id, async move {
                 if let Some(target) = request.to {
                     return messages
                         .send_composed(request, target, id, device_id, &queue)
                         .await;
                 }
                 Ok(queue.create(request, device_id).await?)
-            }
-            .boxed();
-            // Join the key's FIFO at dispatch, before the gateway can admit a receipt read.
-            // The yield keeps the actual work on the mutation task, which runs to completion
-            // even after disconnection. Polling again there replaces this poll's no-op waker.
-            let started = tokio::task::unconstrained(send.as_mut()).now_or_never();
-            Ok(started.map_or(send, |answer| futures::future::ready(answer).boxed()))
+            }))
         },
         std::convert::identity,
     )?;
@@ -145,19 +143,33 @@ pub(crate) fn register_run_queue(
         let messages = Arc::clone(&messages);
         async move {
             let device = context.calling_device(AgentQueueItemReceipt::DESCRIPTOR.method)?;
-            let id = submission_id(&request);
-            let _submission = messages.submissions.acquire(id).await;
-            let queue_item_id = if let Some(target) = request.to {
-                let digest = RunQueue::addressed_digest(&request, &device);
-                let prior = messages
-                    .composed_receipt(&request, target, id, digest.as_str())
-                    .await?;
-                match prior {
-                    Some((_, SessionMessageSent::Sent | SessionMessageSent::Queued)) => Some(id),
-                    Some((_, SessionMessageSent::Refused { .. })) | None => None,
+            let id = submission_id(match &request {
+                AgentQueueItemReceiptRequest::Message { request } => {
+                    &request.client_idempotency_key
                 }
-            } else {
-                queue.message_receipt(&request, &device).await?
+                AgentQueueItemReceiptRequest::Steer { request } => &request.client_idempotency_key,
+            });
+            let _submission = messages.submissions.acquire(id).await;
+            let queue_item_id = match request {
+                AgentQueueItemReceiptRequest::Steer { request } => {
+                    queue.steer_receipt(&request, &device).await?
+                }
+                AgentQueueItemReceiptRequest::Message { request } => {
+                    if let Some(target) = request.to {
+                        let digest = RunQueue::addressed_digest(&request, &device);
+                        let prior = messages
+                            .composed_receipt(&request, target, id, digest.as_str())
+                            .await?;
+                        match prior {
+                            Some((_, SessionMessageSent::Sent | SessionMessageSent::Queued)) => {
+                                Some(id)
+                            }
+                            Some((_, SessionMessageSent::Refused { .. })) | None => None,
+                        }
+                    } else {
+                        queue.message_receipt(&request, &device).await?
+                    }
+                }
             };
             Ok(AgentQueueItemReceiptResponse { queue_item_id })
         }
@@ -229,9 +241,25 @@ pub(crate) fn register_run_queue(
     )
 }
 
-fn submission_id(request: &AgentQueueItemCreateRequest) -> QueueItemId {
-    QueueItemId::new(request.client_idempotency_key.as_str())
-        .expect("a client UUID is a queue item id")
+fn submission_id(key: &ClientUuid) -> QueueItemId {
+    QueueItemId::new(key.as_str()).expect("a client UUID is a queue item id")
+}
+
+// Join the key's FIFO at dispatch, before the gateway can admit a receipt read. The yield
+// keeps the actual work on the mutation task, which runs to completion after disconnection.
+fn ordered_send(
+    messages: Arc<SessionMessageService>,
+    id: QueueItemId,
+    send: impl Future<Output = Result<AgentQueueItemCreateResponse, HandlerError>> + Send + 'static,
+) -> BoxFuture<'static, Result<AgentQueueItemCreateResponse, HandlerError>> {
+    let mut ordered = async move {
+        let _submission = messages.submissions.acquire(id).await;
+        tokio::task::yield_now().await;
+        send.await
+    }
+    .boxed();
+    let started = tokio::task::unconstrained(ordered.as_mut()).now_or_never();
+    started.map_or(ordered, |answer| futures::future::ready(answer).boxed())
 }
 
 impl QueueRecord {
