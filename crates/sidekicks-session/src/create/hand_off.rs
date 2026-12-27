@@ -459,14 +459,10 @@ impl SessionCreation {
                 generation,
             }
         };
-        if !payer
+        let authenticated = payer
             .health
-            .is_some_and(|health| health.state == ProviderAccountHealthState::Authenticated)
-        {
-            settings
-                .modes
-                .retain(|level| *level != PermissionLevel::Reviewed);
-        }
+            .is_some_and(|health| health.state == ProviderAccountHealthState::Authenticated);
+        StartingLevel::apply_account(&mut settings, authenticated);
         Ok(HandOffDestination {
             lead: selection,
             source: session_id,

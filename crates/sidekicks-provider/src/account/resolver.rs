@@ -190,14 +190,18 @@ impl RegisteredAccount {
         if self.account_id != after.account_id
             || self.credential_generation != after.credential_generation
         {
-            return Err(DomainError::new(
-                "Session settings changed",
-                RefusalCode::SessionChangeRefused,
-            )
-            .into());
+            return Err(settings_changed().into());
         }
         Ok(())
     }
+}
+
+/// Refuse a catalog or lead reading that no longer belongs to the selected settings.
+pub fn settings_changed() -> DomainError {
+    DomainError::new(
+        "Session settings changed",
+        RefusalCode::SessionChangeRefused,
+    )
 }
 
 /// Refuse an operation on a signed-out account. An unknown reading is not a sign-out.

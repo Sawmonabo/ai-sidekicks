@@ -10,7 +10,7 @@ use crate::switch_variable::is_switched_on;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::{AgentMemoryScope, ToolName};
 use sidekicks_contracts::place::WslPlace;
-use sidekicks_platforms::{DistributionPath, PathRules};
+use sidekicks_platforms::{PathRules, wsl};
 use sidekicks_store::data_folder::agent_memory_folder;
 
 /// The environment switch for agent notes shared across providers.
@@ -101,13 +101,9 @@ impl AgentMemory {
                 )
             }
             Some((place, _)) => {
-                let linux_path = PathRules::NATIVE.posix_form(&self.folder);
-                let source = DistributionPath {
-                    distro: place.distro.as_str().to_owned(),
-                    linux_path: linux_path.clone(),
-                }
-                .windows_path();
-                (PathBuf::from(linux_path), source)
+                let folder = PathBuf::from(PathRules::NATIVE.posix_form(&self.folder));
+                let source = wsl::host_path(Some(place), &folder);
+                (folder, source)
             }
             None => (self.folder.clone(), self.folder.clone()),
         }

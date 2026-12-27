@@ -29,8 +29,7 @@ use sidekicks_contracts::provider::hook::{
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::{
-    PermissionLevel, ProviderTerminalSessionList, ProviderTerminalSessionListResponse,
-    TerminalSessionProvider,
+    ProviderTerminalSessionList, ProviderTerminalSessionListResponse, TerminalSessionProvider,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -41,7 +40,7 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_provider::account::resolver::{check_sign_in, read_current_models};
+use sidekicks_provider::account::resolver::{check_sign_in, read_current_models, settings_changed};
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -49,6 +48,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     ListModelsParams, ListModesParams, ListProviderCommandsParams,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_control::StartingLevel;
 use sidekicks_provider::pricing::rule::RequestPricer;
 use sidekicks_provider::pricing::store::HeldPriceList;
 use sidekicks_queue::provider_session::controls::PermissionTarget;
@@ -248,7 +248,7 @@ async fn list_models(
         .await?
             != before
     {
-        return Err(settings_changed());
+        return Err(settings_changed().into());
     }
     if let Some(price_list) = sources.price_list.port() {
         let listed = || {
@@ -272,7 +272,7 @@ async fn list_models(
     if let Some(id) = session_id
         && read_catalog_lead(sources, id).await? != lead
     {
-        return Err(settings_changed());
+        return Err(settings_changed().into());
     }
     let providers = reads
         .into_iter()
@@ -319,17 +319,9 @@ async fn verify_permission_scope(
     before: &PermissionTarget,
 ) -> Result<(), HandlerError> {
     if &permission_scope(sources, id).await? != before {
-        return Err(settings_changed());
+        return Err(settings_changed().into());
     }
     Ok(())
-}
-
-fn settings_changed() -> HandlerError {
-    DomainError::new(
-        "Session settings changed".to_owned(),
-        RefusalCode::SessionChangeRefused,
-    )
-    .into()
 }
 
 // Each installed provider's levels, the session's own provider first and read against its bound
@@ -364,11 +356,10 @@ async fn list_modes(
         .into_iter()
         .filter_map(|(provider_name, mut read)| {
             if provider_name == scope.lead.binding.provider_name
-                && !scope.authenticated()
                 && let Ok(modes) = &mut read
             {
                 modes.retain(|mode| {
-                    mode.id.as_str() != <&'static str>::from(PermissionLevel::Reviewed)
+                    StartingLevel::account_allows(mode.id.as_str(), scope.authenticated())
                 });
             }
             provider_outcome(

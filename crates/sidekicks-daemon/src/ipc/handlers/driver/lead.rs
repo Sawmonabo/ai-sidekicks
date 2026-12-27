@@ -13,7 +13,6 @@ use sidekicks_contracts::provider::driver::methods::{
     ProviderLeadRead, ProviderLeadReadRequest, ProviderLeadReadResponse,
 };
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -21,9 +20,10 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_provider::account::registry::record::query_registered_account;
-use sidekicks_provider::account::resolver::select_current_account;
+use sidekicks_provider::account::resolver::{select_current_account, settings_changed};
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
+use sidekicks_provider::driver::session_control::StartingLevel;
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::create::SessionCreation;
 use sidekicks_session::permission_level::read_session_permission;
@@ -132,11 +132,7 @@ async fn read_lead(
         Some(folder) if session.is_none() => {
             let path = match &place {
                 Some(sidekicks_contracts::place::Place::Wsl(place)) => {
-                    sidekicks_platforms::DistributionPath {
-                        distro: place.distro.as_str().to_owned(),
-                        linux_path: folder.to_string_lossy().into_owned(),
-                    }
-                    .windows_path()
+                    sidekicks_platforms::wsl::host_path(Some(place), &folder)
                 }
                 _ => folder.clone(),
             };
@@ -214,24 +210,12 @@ async fn read_lead(
         .await?
             != before
         {
-            return Err(DomainError::new(
-                "Session settings changed",
-                RefusalCode::SessionChangeRefused,
-            )
-            .into());
+            return Err(settings_changed().into());
         }
-        if before.1 != Some(ProviderAccountHealthState::Authenticated) {
-            lead.modes
-                .retain(|level| *level != PermissionLevel::Reviewed);
-            if lead.permission_level == PermissionLevel::Reviewed {
-                lead.permission_level =
-                    sidekicks_provider::driver::session_control::StartingLevel::nearest_available(
-                        PermissionLevel::Ask,
-                        &lead.modes,
-                        lead.sandbox_unavailable_reason.is_none(),
-                    );
-            }
-        }
+        StartingLevel::apply_account(
+            &mut lead,
+            before.1 == Some(ProviderAccountHealthState::Authenticated),
+        );
     }
     let mut current_reading = None;
     lead.effort_scope = Some(EffortScope {
@@ -261,10 +245,7 @@ async fn read_lead(
                         (uses_provider_model(&snapshot, &id, &agent_id)?, None)
                     };
                 if pending != preview {
-                    return Err(DriverMethodReadError::from(DomainError::new(
-                        "Session settings changed",
-                        RefusalCode::SessionChangeRefused,
-                    )));
+                    return Err(DriverMethodReadError::from(settings_changed()));
                 }
                 let kept = if reads_current_model {
                     context.read_kept_if_unheld(&snapshot, id)?
@@ -275,10 +256,7 @@ async fn read_lead(
             })
             .await?;
         super::verify_permission_scope(sources, id, &scope).await?;
-        if !scope.authenticated() {
-            lead.modes
-                .retain(|level| *level != PermissionLevel::Reviewed);
-        }
+        StartingLevel::apply_account(&mut lead, scope.authenticated());
         let binding = scope.lead.binding;
         lead.session_start = start;
         lead.permission_level = record.permission_level;
@@ -331,10 +309,7 @@ pub(super) async fn draft_credential(
                     )
                 })?;
             if follows_default && !row.is_default {
-                return Err(DriverMethodReadError::from(DomainError::new(
-                    "Session settings changed",
-                    RefusalCode::SessionChangeRefused,
-                )));
+                return Err(DriverMethodReadError::from(settings_changed()));
             }
             Ok((row.credential_generation, row.health.map(|h| h.state)))
         })

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -48,6 +49,25 @@ pub struct StartingLevel {
 }
 
 impl StartingLevel {
+    /// A readable catalog alone cannot authorize automated review on this account.
+    pub fn account_allows(mode: &str, authenticated: bool) -> bool {
+        authenticated || mode != <&'static str>::from(PermissionLevel::Reviewed)
+    }
+
+    /// Limit the choices and the previewed default together. An existing session
+    /// still reports the effective level committed by its permission owner.
+    pub fn apply_account(lead: &mut ProviderLeadReadResponse, authenticated: bool) {
+        lead.modes
+            .retain(|level| Self::account_allows((*level).into(), authenticated));
+        if !Self::account_allows(lead.permission_level.into(), authenticated) {
+            lead.permission_level = Self::nearest_available(
+                PermissionLevel::Ask,
+                &lead.modes,
+                lead.sandbox_unavailable_reason.is_none(),
+            );
+        }
+    }
+
     /// Use the provider's starting controls from this one lead reading. Only
     /// an explicit level can replace the personal choice, subject to policy.
     pub fn from_lead(reading: LeadReading, requested: Option<PermissionLevel>) -> Self {
