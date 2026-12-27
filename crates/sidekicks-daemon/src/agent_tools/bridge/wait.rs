@@ -11,6 +11,7 @@ use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::orchestration::InterruptReason;
 use sidekicks_contracts::run::control::StopTrigger;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionType;
 use sidekicks_contracts::run::queue::{
     QueueItemDeliveryFailureCause, QueueItemId, QueueItemNotDeliveredReason, QueueItemState,
@@ -38,6 +39,9 @@ use tokio::time::Instant;
 
 use super::handler::completed;
 use super::{AgentBridge, BridgeResult, HandleKey, Peer};
+
+const RELEASED_WAIT: &str =
+    " The person released this wait. Continue without waiting for the subagent.";
 
 // A report that reaches its deadline during commit keeps the hold until the writer answers.
 static STEER_REPORTS: LazyLock<KeyedLock<HandleKey>> = LazyLock::new(KeyedLock::new);
@@ -227,6 +231,7 @@ impl AgentBridge {
         peer: &Peer,
         deadline: &WaitDeadline,
         standing: &CallbackToolStanding,
+        release: &str,
     ) -> BridgeResult<Option<CallbackToolResult>> {
         let (session, number) = peer.key();
         let run = peer.run_id;
@@ -331,11 +336,10 @@ impl AgentBridge {
             Some(Err(WriteError::Refused { .. })) => return Ok(None),
             Some(Err(error)) => return Err(error.into()),
             None if settling => {
-                return Ok(Some(completed(
-                    "The person sent it a message from its row. The wait ended before the \
-                     service confirmed the report."
-                        .into(),
-                )));
+                return Ok(Some(completed(format!(
+                    "The person sent it a message from its row. The wait ended before \
+                     the service confirmed the report.{release}"
+                ))));
             }
             None => {
                 return Err("the wait ended before the agent's message could be confirmed".into());
@@ -347,53 +351,79 @@ impl AgentBridge {
             words
         };
         Ok(Some(completed(format!(
-            "The person sent it a message from its row: \"{words}\"."
+            "The person sent it a message from its row: \"{words}\".{release}"
         ))))
     }
 
     /// Answers the current turn, including a question held for the person.
     pub(super) async fn wait(
         &self,
+        caller: RunId,
         peer: &Peer,
         deadline: WaitDeadline,
         standing: &CallbackToolStanding,
     ) -> BridgeResult<CallbackToolResult> {
         let (session, number) = peer.key();
         let run = peer.run_id;
-        let mut changes = self.log.change_count(&session);
         // Subscribe before reading. Each wake catches up from the durable projection,
         // including a result committed before this caller even received its handle.
         let terminal = async {
-            loop {
-                changes.borrow_and_update();
+            let mut changes = self.log.change_count(&session);
+            let mut control =
+                self.running
+                    .prepare_bridge_wait(session, caller, run, deadline.poll_until);
+            let current = || standing.is_current() && !self.stop.is_cancelled();
+            let needs_wait = || async {
                 let state = read_run_through::<CallbackToolPortError>(&self.reads, run)
                     .await?
                     .ok_or("the peer's run is no longer present")?
                     .state;
-                if state.is_terminal()
-                    || matches!(
-                        state,
-                        RunState::WaitingForInput | RunState::WaitingForApproval | RunState::Paused
-                    )
-                {
-                    return Ok::<_, CallbackToolPortError>(());
+                Ok::<_, CallbackToolPortError>(
+                    !state.is_terminal()
+                        && !matches!(
+                            state,
+                            RunState::WaitingForInput
+                                | RunState::WaitingForApproval
+                                | RunState::Paused
+                        )
+                        && current(),
+                )
+            };
+            changes.borrow_and_update();
+            if !needs_wait().await? {
+                return Ok::<_, CallbackToolPortError>(false);
+            }
+            let settled = async {
+                loop {
+                    changes.changed().await?;
+                    if !needs_wait().await? {
+                        return Ok(false);
+                    }
                 }
-                changes.changed().await?;
+            };
+            tokio::select! {
+                biased;
+                released = control.released(current) => Ok(released),
+                result = settled => result,
             }
         };
-        if let Some(duration) = deadline.poll_until.checked_duration_since(Instant::now()) {
+        let mut released = false;
+        if let Some(duration) = deadline.poll_until.checked_duration_since(Instant::now())
+            && !duration.is_zero()
+        {
             let terminal = std::pin::pin!(terminal);
             tokio::select! {
                 biased;
                 () = standing.until_lost() => return Ok(CallbackToolResult::expired()),
                 result = wait_within(terminal, duration, Some(&self.stop)) => {
                     if let Some(answer) = result {
-                        answer?;
+                        released = answer?;
                     }
                 }
             }
         }
-        if let Some(answer) = self.take_steer(peer, &deadline, standing).await? {
+        let release = if released { RELEASED_WAIT } else { "" };
+        if let Some(answer) = self.take_steer(peer, &deadline, standing, release).await? {
             return Ok(answer);
         }
         let bound = self.bound(session);
@@ -446,9 +476,12 @@ impl AgentBridge {
         };
         let output = output.unwrap_or_default();
         Ok(completed(match state {
-            RunState::WaitingForInput => format!(
-                "{label} asked the person a question and is waiting for their answer. Keep waiting."
-            ),
+            RunState::WaitingForInput => {
+                let next = if released { release } else { " Keep waiting." };
+                format!(
+                    "{label} asked the person a question and is waiting for their answer.{next}"
+                )
+            }
             RunState::Completed if structured && output.is_empty() => {
                 format!("{label} finished without the requested structured answer.")
             }
@@ -471,7 +504,7 @@ impl AgentBridge {
             | RunState::WaitingForApproval
             | RunState::Pausing
             | RunState::Paused => format!(
-                "{label} is {}. Output so far:\n{output}",
+                "{label} is {}.{release} Output so far:\n{output}",
                 Peer::status(state)
             ),
         }))

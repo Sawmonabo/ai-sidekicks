@@ -73,7 +73,6 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const canMoveHelpers = useCanMoveHelpers(bridge, sessionId, child.head.providerName);
   const sections = useContext(ProviderSectionsContext)?.state;
   const commands = useContext(RunningCommandsContext);
-  const moveHelper = commands?.moveHelper;
   const { isCommandTarget } = useSessionViews();
   const isWindowFocused = useWindowStore(
     props.context.frameStore,
@@ -81,10 +80,18 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   );
   useLayoutEffect(() => {
     if (!isFocused || !isCommandTarget || !isWindowFocused) return undefined;
-    return focusChildBackground(child, canMoveHelpers && moveHelper !== undefined, (target) => {
-      moveHelper?.(child.childRunId, target);
-    });
-  }, [child, moveHelper, isFocused, isCommandTarget, isWindowFocused, canMoveHelpers]);
+    return focusChildBackground(
+      child,
+      canMoveHelpers && commands !== undefined,
+      (target) => {
+        commands?.moveHelper(
+          target.kind === "bridge" ? target.wait.childRunId : child.childRunId,
+          target,
+        );
+      },
+      commands?.bridgeWaits ?? [],
+    );
+  }, [child, commands, isFocused, isCommandTarget, isWindowFocused, canMoveHelpers]);
   const admitChild = (act: PaletteRunControl, deliverFirst?: string): RunControlAdmission => {
     if (child.kind === "run") return admitRunControl(dispatchState, run, act, deliverFirst);
     const expectedRunVersion = dispatcher.comparandFor(child.runId, child.runVersion);

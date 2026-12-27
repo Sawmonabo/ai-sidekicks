@@ -176,7 +176,12 @@ function ChildRunRow(props: {
     .filter((name) => name !== undefined)
     .join(" ");
   const activityLine = childActivityWords(head.activity);
-  const inBackground = link.kind === "providerChild" && link.isInBackground && !isSettled;
+  const backgroundChildren = useContext(RunningCommandsContext)?.backgroundChildren;
+  const inBackground =
+    !isSettled &&
+    (link.kind === "providerChild"
+      ? link.isInBackground
+      : backgroundChildren?.has(link.childRunId));
   const failure = childFailureWords(head, clockLocale);
   const paused = state === "paused" || state === "pausing";
   const providerName = useProviderName(head.providerName);

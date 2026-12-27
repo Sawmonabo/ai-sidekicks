@@ -2,11 +2,14 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import {
   AGENT_COMMAND_NOT_IN_FOREGROUND_CODE,
   type AgentCommandBackgroundTarget,
+  type BridgeWait,
+  type BridgeWaitId,
   type CommandOutputId,
   type RunningCommand,
 } from "@ai-sidekicks/contracts/command";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { AGENT_CHILD_RUN_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/run/children";
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -34,6 +37,7 @@ import {
 } from "#renderer/store/session/child-run-links.js";
 import {
   RunningCommandsContext,
+  type HelperTarget,
   type RunningCommandsReading,
   type ShowCommand,
 } from "#renderer/store/session/commands.js";
@@ -63,8 +67,6 @@ function CommandAnnouncement({ failure }: { readonly failure: CommandFailure }):
   return null;
 }
 
-type HelperTarget = Extract<AgentCommandBackgroundTarget, { kind: "helper" }>;
-
 interface CommandFailure {
   readonly source: object;
   readonly action: string;
@@ -72,6 +74,7 @@ interface CommandFailure {
 }
 
 interface HelperMove {
+  readonly childRunId: string;
   readonly target: HelperTarget;
   failure?: CommandFailure;
 }
@@ -130,6 +133,8 @@ class SessionCommands {
   readonly #changes = new Emitter<void>("running commands");
   readonly #attempts = new GenerationLatch();
   readonly #helpers = new Map<string, HelperMove>();
+  readonly #bridgeWaits = new Map<BridgeWaitId, BridgeWait>();
+  #backgroundChildren: ReadonlySet<RunId> = new Set();
   #entries = new Map<CommandOutputId, CommandEntry>();
   #views = new WeakMap<object, CommandsInView>();
   #links: SessionChildRunLinksRead | undefined;
@@ -184,11 +189,13 @@ class SessionCommands {
       if (move.failure.source === source) {
         announcements.push({ key: "helper-" + id, failure: move.failure });
       }
-      failures.set(id, move);
+      failures.set(move.childRunId, move);
     }
     const view: CommandsInView = {
       statuses: this.#statuses,
       rows,
+      bridgeWaits: Array.from(this.#bridgeWaits.values()),
+      backgroundChildren: this.#backgroundChildren,
       announcements,
       show: this.#show,
       links: this.#links,
@@ -196,7 +203,7 @@ class SessionCommands {
       hasFailures: failures.size > 0 || rows.some((row) => row.failure !== undefined),
       helperFailure: (child) => {
         const move = failures.get(child.childRunId);
-        return move && isForegroundHelper(child, move.target) ? move.failure?.words : undefined;
+        return move && matchesChild(child, move.target) ? move.failure?.words : undefined;
       },
     };
     this.#views.set(source, view);
@@ -227,6 +234,16 @@ class SessionCommands {
           ?.tail.append(frame.data, frame.endOffset, frame.fullOutputAvailable);
         return;
       }
+      this.#bridgeWaits.clear();
+      if (frame.kind === "commands") {
+        for (const wait of frame.bridgeWaits) this.#bridgeWaits.set(wait.waitId, wait);
+      }
+      this.#backgroundChildren = new Set(frame.kind === "commands" ? frame.backgroundChildren : []);
+      for (const [id, move] of this.#helpers) {
+        if (move.target.kind === "bridge" && !this.#bridgeWaits.has(move.target.wait.waitId)) {
+          this.#helpers.delete(id);
+        }
+      }
       const next = new Map<CommandOutputId, CommandEntry>();
       for (const command of frame.kind === "commands" ? frame.commands : []) {
         const held = this.#entries.get(command.outputId);
@@ -254,6 +271,8 @@ class SessionCommands {
       retireHelpers();
       lease.release();
       this.#links = undefined;
+      this.#bridgeWaits.clear();
+      this.#backgroundChildren = new Set();
       this.#helpers.clear();
       for (const held of this.#entries.values()) held.tail.dispose();
       this.#entries.clear();
@@ -263,20 +282,27 @@ class SessionCommands {
   }
 
   #moveHelper(childRunId: string, target: HelperTarget, source: object): void {
-    const state = this.#links?.state;
-    if (state?.kind !== "loaded") return;
-    const child = state.value.children.find((link) => link.childRunId === childRunId);
-    if (!isForegroundHelper(child, target)) return;
-    const held = this.#helpers.get(childRunId);
+    if (target.kind === "bridge") {
+      if (childRunId !== target.wait.childRunId || !this.#bridgeWaits.has(target.wait.waitId))
+        return;
+    } else {
+      const state = this.#links?.state;
+      if (state?.kind !== "loaded") return;
+      const child = state.value.children.find((link) => link.childRunId === childRunId);
+      if (!matchesChild(child, target)) return;
+    }
+    const id = target.kind === "bridge" ? "wait-" + target.wait.waitId : childRunId;
+    const held = this.#helpers.get(id);
     if (held && held.failure === undefined) return;
-    const move: HelperMove = { target };
-    this.#helpers.set(childRunId, move);
+    const move: HelperMove = { childRunId, target };
+    this.#helpers.set(id, move);
     if (held) this.#publish();
     void this.#move(target).then((reply) => {
-      if (this.#helpers.get(childRunId) !== move) return;
+      if (this.#helpers.get(id) !== move) return;
       if (reply.status === "served" || momentPassed(reply.refusal.code)) {
-        // A helper can start a fresh wait before the tree reports its previous move.
-        this.#helpers.delete(childRunId);
+        // A native helper can start a fresh wait before the tree reports its previous move.
+        // Bridge occurrences retire only with their own subscription entry.
+        if (target.kind === "helper") this.#helpers.delete(id);
         return;
       }
       move.failure = { source, action: MOVE, words: refusedActWords(MOVE, reply.refusal) };
@@ -289,7 +315,7 @@ class SessionCommands {
     const live = new Map<string, ChildRunLink>(children.map((child) => [child.childRunId, child]));
     let changed = false;
     for (const [id, move] of this.#helpers) {
-      if (!isForegroundHelper(live.get(id), move.target)) {
+      if (move.target.kind === "helper" && !matchesChild(live.get(id), move.target)) {
         this.#helpers.delete(id);
         changed ||= move.failure !== undefined;
       }
@@ -367,12 +393,15 @@ function momentPassed(code: string): boolean {
   return code === AGENT_COMMAND_NOT_IN_FOREGROUND_CODE || code === AGENT_CHILD_RUN_NOT_FOUND_CODE;
 }
 
-function isForegroundHelper(child: ChildRunLink | undefined, target: HelperTarget): boolean {
+function matchesChild(child: ChildRunLink | undefined, target: HelperTarget): boolean {
+  if (!child || isRunSettled(child.state)) return false;
+  if (target.kind === "bridge") {
+    return child.kind === "run" && child.childRunId === target.wait.childRunId;
+  }
   return (
-    child?.kind === "providerChild" &&
+    child.kind === "providerChild" &&
     child.childHandle === target.childHandle &&
     child.runId === target.runId &&
-    !child.isInBackground &&
-    !isRunSettled(child.state)
+    !child.isInBackground
   );
 }

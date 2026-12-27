@@ -1,7 +1,12 @@
 import { createContext, type Context } from "react";
-import type { AgentCommandBackgroundTarget, RunningCommand } from "@ai-sidekicks/contracts/command";
+import type {
+  AgentCommandBackgroundTarget,
+  BridgeWait,
+  RunningCommand,
+} from "@ai-sidekicks/contracts/command";
 import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-attribution";
 import type { Emitter } from "#renderer/lib/emitter.js";
@@ -16,17 +21,19 @@ export interface ShowCommand {
   readonly childRunId: string | undefined;
 }
 
+/** A native helper or a specific daemon wait on a delegated child. */
+export type HelperTarget = Exclude<AgentCommandBackgroundTarget, { kind: "command" }>;
+
 /** A session's current rows and the controls shared by the composer and the transcript. */
 export interface RunningCommandsReading {
   readonly statuses: Pick<SessionToolStatuses, "read" | "subscribe">;
   readonly rows: readonly LiveCommand[];
+  readonly bridgeWaits: readonly BridgeWait[];
+  readonly backgroundChildren: ReadonlySet<RunId>;
   readonly show: Emitter<ShowCommand>;
   readonly helperFailure: (child: ChildRunLink) => string | undefined;
   readonly links: SessionChildRunLinksRead | undefined;
-  readonly moveHelper: (
-    childRunId: string,
-    target: Extract<AgentCommandBackgroundTarget, { kind: "helper" }>,
-  ) => void;
+  readonly moveHelper: (childRunId: string, target: HelperTarget) => void;
 }
 
 /** One stream serves the list, Ctrl+B and the matching tool rows. */

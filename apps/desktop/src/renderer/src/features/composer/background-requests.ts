@@ -7,6 +7,7 @@
 import type {
   AgentCommandBackgroundRequest,
   AgentCommandBackgroundTarget,
+  BridgeWait,
   RunningCommand,
 } from "@ai-sidekicks/contracts/command";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
@@ -15,6 +16,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
+import type { HelperTarget } from "#renderer/store/session/commands.js";
 
 /** What the lead's turn may wait on in the foreground, as the composer last read it. */
 export interface LeadForeground {
@@ -22,6 +24,8 @@ export interface LeadForeground {
   readonly leadRunId: string | undefined;
   /** The session's running commands. */
   readonly commands: readonly RunningCommand[];
+  /** The daemon's own waits, independent of native helper capabilities. */
+  readonly bridgeWaits: readonly BridgeWait[];
   /** An empty tree confirms no child runs. A failed or pending read leaves ownership unknown. */
   readonly children: readonly ChildRunLink[] | undefined;
   /** Whether the lead's provider reports that it moves a helper of its own. */
@@ -66,9 +70,8 @@ export function subscribeToCanMoveToBackground(listener: () => void): Unsubscrib
 
 /**
  * Send one background request for each thing the lead's turn waits on in the foreground: every
- * running command of the lead the provider offers to move, then every helper of the lead not in
- * the background, as the provider's own Ctrl+B moves all of them at once. Sends nothing where
- * there is none: the control does not exist then. Each request names the session and one target.
+ * running command the provider offers to move, each blocking bridge call and the lead's
+ * foreground native helpers. Each request names the session and one target.
  */
 export function moveToBackground(
   sessionId: SessionId,
@@ -89,14 +92,13 @@ export function canMoveToBackground(foreground: LeadForeground): boolean {
 type HelperLink = Extract<ChildRunLink, { kind: "providerChild" }>;
 
 /**
- * The lead's movable commands, then its own helpers still live and not in the background. A
- * command or helper inside a child run is that child's, and a helper under another helper is
- * waited on by that helper. A tree can lag a new child, so match commands to the lead's live run.
+ * A tree can lag a new child. Match commands, bridge calls and native helpers to the
+ * lead's live run. A nested native helper belongs to the helper that started it.
  */
 function findForegroundTargets(
   foreground: LeadForeground,
 ): readonly AgentCommandBackgroundTarget[] {
-  const commands = foreground.commands
+  const targets = foreground.commands
     .filter((command) => command.canMoveToBackground && command.runId === foreground.leadRunId)
     .map(
       (command): AgentCommandBackgroundTarget => ({
@@ -105,16 +107,18 @@ function findForegroundTargets(
         outputId: command.outputId,
       }),
     );
-  if (!foreground.canMoveHelpers || foreground.children === undefined) {
-    return commands;
+  for (const wait of foreground.bridgeWaits) {
+    if (wait.callerRunId === foreground.leadRunId) targets.push({ kind: "bridge", wait });
   }
-  const childRunIds = new Set(foreground.children.map((link) => link.childRunId));
+  if (!foreground.canMoveHelpers || foreground.children === undefined) {
+    return targets;
+  }
   const helpers = foreground.children
     .filter(
       (link): link is HelperLink =>
         link.kind === "providerChild" &&
         link.parentChildHandle === undefined &&
-        !childRunIds.has(link.runId) &&
+        link.runId === foreground.leadRunId &&
         !link.isInBackground &&
         !isRunSettled(link.state),
     )
@@ -125,7 +129,7 @@ function findForegroundTargets(
         childHandle: helper.childHandle,
       }),
     );
-  return [...commands, ...helpers];
+  return [...targets, ...helpers];
 }
 
 /** Whether the mounted composer's session waits on anything it can move to the background. */
@@ -165,13 +169,21 @@ const backgroundMoveAvailability = new BackgroundMoveAvailability();
 export function focusChildBackground(
   child: ChildRunLink,
   canMoveHelpers: boolean,
-  move: (target: Extract<AgentCommandBackgroundTarget, { kind: "helper" }>) => void,
+  move: (target: HelperTarget) => void,
+  waits: readonly BridgeWait[],
 ): Unsubscribe {
+  if (isRunSettled(child.state)) return backgroundMoveAvailability.focus(undefined);
+  // A press in the child's view first releases its parent's wait on this exact run.
+  const incoming = waits.filter((wait) => wait.childRunId === child.childRunId);
+  const selected =
+    incoming.length > 0 ? incoming : waits.filter((wait) => wait.callerRunId === child.childRunId);
+  if (selected.length > 0) {
+    return backgroundMoveAvailability.focus(() => {
+      for (const wait of selected) move({ kind: "bridge", wait });
+    });
+  }
   return backgroundMoveAvailability.focus(
-    child.kind === "providerChild" &&
-      canMoveHelpers &&
-      !child.isInBackground &&
-      !isRunSettled(child.state)
+    child.kind === "providerChild" && canMoveHelpers && !child.isInBackground
       ? () => move({ kind: "helper", runId: child.runId, childHandle: child.childHandle })
       : undefined,
   );

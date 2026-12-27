@@ -42,6 +42,7 @@ export function useMoveToBackground(bridge: PlatformBridge, sessionStore: Sessio
       return {
         leadRunId: target.kind === "run" ? target.targetRunId : undefined,
         commands: rows,
+        bridgeWaits: commands.bridgeWaits,
         children: state.kind === "loaded" ? state.value.children : undefined,
         canMoveHelpers,
       };
@@ -53,6 +54,10 @@ export function useMoveToBackground(bridge: PlatformBridge, sessionStore: Sessio
       moveToBackground(wireSessionId, foreground, ({ target }) => {
         if (target.kind === "command") {
           commands.rows.find((row) => row.command.outputId === target.outputId)?.move();
+          return;
+        }
+        if (target.kind === "bridge") {
+          commands.moveHelper(target.wait.childRunId, target);
           return;
         }
         const helper = foreground.children?.find(

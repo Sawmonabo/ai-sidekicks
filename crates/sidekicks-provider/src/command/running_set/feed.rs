@@ -85,6 +85,8 @@ impl RunningCommandFeed {
                 session_id: self.session_id,
                 commands: UniqueList::new(commands.running_commands())
                     .expect("a session's rows name each command once"),
+                bridge_waits: commands.waits.foreground(),
+                background_children: commands.waits.background(),
             });
         }
         let after = self

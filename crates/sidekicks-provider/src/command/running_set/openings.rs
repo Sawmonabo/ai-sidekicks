@@ -61,6 +61,9 @@ impl RunningCommandSets {
             let mut sessions = self.lock();
             if let Some(commands) = sessions.get_mut(&session) {
                 commands.openings.0.retain(|(run, _, _)| *run != run_id);
+                if commands.waits.end_run(run_id) {
+                    commands.publish_commands();
+                }
                 SessionCommands::prune(&mut sessions, session);
             }
             return;

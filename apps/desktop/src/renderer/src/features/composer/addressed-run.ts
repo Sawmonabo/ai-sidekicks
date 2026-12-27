@@ -11,8 +11,8 @@ import type { StoredEntity } from "#renderer/store/session/entities/vocabulary.j
 const NEWER_THAN_NOTHING = -1;
 
 /**
- * The newest live run of `agentId`, or for a stopped lead's working line its newest run only
- * when that run was interrupted. Order is by `touchedAt`.
+ * The newest parentless live run of `agentId`, or its newest parentless run when the lead
+ * was interrupted. Order is by `touchedAt`.
  * Ties keep the first seen; a run without `touchedAt` sorts below one that has it.
  */
 export function resolveAddressedRun(
@@ -28,6 +28,8 @@ export function resolveAddressedRun(
     const state = run.state === undefined ? undefined : readRunState(run.state);
     if (
       boundAgentId !== agentId ||
+      // A native child can inherit the lead's agent id.
+      run.body?.["parentRunId"] !== undefined ||
       state === undefined ||
       (!interrupted && !isLiveRunState(state))
     ) {

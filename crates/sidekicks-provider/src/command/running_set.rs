@@ -54,6 +54,7 @@ pub mod shell;
 mod stop;
 #[cfg(any(test, feature = "test-support"))]
 mod test_support;
+mod waits;
 mod wrappers;
 
 pub(crate) use feed::RunningCommandFeed;
@@ -66,6 +67,7 @@ pub use test_support::{
     TEST_COMMAND_BINDING, TestCommandStart, test_bound_running_command_sets,
     unbound_running_command_sets,
 };
+pub use waits::BridgeWaitRegistration;
 
 /// A session's current binding for usage readings without a known run.
 pub type SessionBindingLookup = Arc<dyn Fn(&SessionId) -> Option<RuntimeBindingId> + Send + Sync>;
@@ -124,6 +126,7 @@ pub struct RunningCommandSets {
 
 struct SessionCommands {
     rows: Vec<CommandRow>,
+    waits: waits::BridgeWaits,
     openings: openings::Openings,
     unpaired: Vec<UnpairedWrapper>,
     /// Counts each change to the set as drawn, so a feed sends the set once per change it saw.
@@ -730,6 +733,7 @@ impl Default for SessionCommands {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
+            waits: waits::BridgeWaits::default(),
             openings: openings::Openings::default(),
             unpaired: Vec::new(),
             commands_version: 0,
@@ -744,6 +748,7 @@ impl SessionCommands {
     fn prune(sessions: &mut HashMap<SessionId, Self>, session: SessionId) {
         if sessions.get(&session).is_some_and(|commands| {
             commands.rows.is_empty()
+                && commands.waits.is_empty()
                 && commands.unpaired.is_empty()
                 && commands.apart_runs.is_empty()
                 && commands.openings.is_empty()

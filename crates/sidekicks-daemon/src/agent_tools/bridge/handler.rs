@@ -119,7 +119,7 @@ impl AgentBridge {
             if peer.handle.close.is_some() {
                 return Ok(closed_handle(&request.handle));
             }
-            return self.wait(&peer, deadline, standing).await;
+            return self.wait(caller, &peer, deadline, standing).await;
         }
         if call.acting_level().is_none() {
             return Ok(CallbackToolResult::expired());

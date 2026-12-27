@@ -1,7 +1,8 @@
 //! The `agent.command.*` methods served here: the running-commands subscription, over the
 //! session's running set once the session is found, and the person's stop, background and write,
 //! each over the set through the driver that started the command; a helper's move to the background
-//! goes to that driver once the session's agent tree names the helper live.
+//! goes to that driver once the session's agent tree names the helper live. The daemon
+//! releases its own bridge waits directly.
 
 use std::sync::Arc;
 
@@ -167,6 +168,20 @@ pub(crate) fn register_command_methods(
                         subagent_id,
                     };
                     move_helper_to_background(driver.as_ref(), params).await?;
+                }
+                AgentCommandBackgroundTarget::Bridge { wait } => {
+                    if !sources
+                        .running
+                        .release_bridge_wait(request.session_id, *wait)
+                        .await
+                    {
+                        require_session(&sources.pool, request.session_id).await?;
+                        return Err(DomainError::new(
+                            "The agent is no longer waiting on this call.",
+                            RefusalCode::AgentCommandNotInForeground,
+                        )
+                        .into());
+                    }
                 }
             }
             Ok(AgentCommandBackgroundResponse {

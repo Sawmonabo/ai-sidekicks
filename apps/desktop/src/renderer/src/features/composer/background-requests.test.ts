@@ -206,6 +206,7 @@ function pressInLine(
 
 /** One command the provider offers to move beside one it does not, and no helper. */
 const COMMANDS_ONLY: LeadForeground = {
+  bridgeWaits: [],
   leadRunId: LEAD_RUN_ID,
   commands: [commandRunning("cmd-tests", true), commandRunning("cmd-build", false)],
   children: [],
@@ -245,6 +246,7 @@ describe("Ctrl+B — move to background", () => {
       {
         leadRunId: LEAD_RUN_ID,
         commands: [commandRunning("cmd-build", false)],
+        bridgeWaits: [],
         children: [helper(LEAD_RUN_ID, "toolu_explore", "running", false), ...LINKS_NOT_WAITED_ON],
         canMoveHelpers: true,
       },
@@ -260,7 +262,7 @@ describe("Ctrl+B — move to background", () => {
 
     send.mockClear();
     const link = helper(LEAD_RUN_ID, "child", "running", false, "parent");
-    stopListening.push(focusChildBackground(link, true, send));
+    stopListening.push(focusChildBackground(link, true, send, []));
     expect(pressInLine(COMMANDS_ONLY, send).defaultPrevented).toBe(true);
     expect(send).toHaveBeenCalledExactlyOnceWith({
       kind: "helper",
@@ -332,6 +334,7 @@ describe("Ctrl+B — move to background", () => {
           commandRunning("cmd-build", false),
           commandRunning("cmd-childs", true, CHILD_RUN_ID),
         ],
+        bridgeWaits: [],
         children: LINKS_NOT_WAITED_ON,
         canMoveHelpers: true,
       },
@@ -342,6 +345,7 @@ describe("Ctrl+B — move to background", () => {
       {
         leadRunId: LEAD_RUN_ID,
         commands: [],
+        bridgeWaits: [],
         children: [helper(LEAD_RUN_ID, "toolu_explore", "running", false)],
         canMoveHelpers: false,
       },

@@ -408,8 +408,7 @@ impl DaemonProcess {
                 "a command channel folder a previous run left was not removed"
             );
         }
-        // A file of tool call arguments a previous run left belonged to a process that ended
-        // with it.
+        // Leftover arguments belong to processes that ended with the previous run.
         if let Err(error) = remove_left_tool_call_arguments(&data_folder).await {
             tracing::warn!(
                 error = &error as &(dyn std::error::Error + 'static),
@@ -587,6 +586,7 @@ impl DaemonProcess {
                 queue: Arc::downgrade(&session.queue),
                 interventions: Arc::downgrade(&session.interventions),
                 providers: Arc::downgrade(&providers.registry),
+                running: Arc::clone(&session.running_commands),
                 reads: Arc::clone(&reads),
                 writer: Arc::clone(&writer),
                 log: event_log,

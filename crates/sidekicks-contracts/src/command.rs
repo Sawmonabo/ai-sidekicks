@@ -1,5 +1,5 @@
 //! The shell commands an agent started: one live list, and the acts stop, background, write and end
-//! input; the background act also moves a provider's own helper the agent waits on. The provider
+//! input. The background act also releases native and bridge waits on agents. The provider
 //! decides how a command runs. Every list frame carries the whole running set, because a
 //! subscriber composing deltas could hold a command the provider has already dropped. Output
 //! arrives on the same subscription as it prints and is never stored; the stored
@@ -46,6 +46,23 @@ branded_uuid_id! {
 branded_uuid_id! {
     /// One command's live output, even if the provider reuses its command id.
     CommandOutputId
+}
+
+branded_uuid_id! {
+    /// One blocking call, independent of any provider's tool call id.
+    BridgeWaitId
+}
+
+/// The run waiting on a particular delegated run, even on a later turn of the caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BridgeWait {
+    /// This occurrence only.
+    pub wait_id: BridgeWaitId,
+    /// The run that invoked the wait.
+    pub caller_run_id: RunId,
+    /// The run selected by the caller's handle.
+    pub child_run_id: RunId,
 }
 
 branded_text! {
@@ -169,6 +186,12 @@ pub enum AgentCommandSubscribeFrame {
         /// The commands, in start order.
         #[garde(dive)]
         commands: UniqueList<RunningCommand, 0, { usize::MAX }>,
+        /// Active bridge calls that the person can release independently.
+        #[garde(skip)]
+        bridge_waits: Vec<BridgeWait>,
+        /// Live delegated runs the person released until the next wait.
+        #[garde(skip)]
+        background_children: Vec<RunId>,
     },
     /// A piece of one command's output.
     Output {
@@ -228,8 +251,7 @@ pub struct AgentCommandStopResponse {
     pub stopped: True,
 }
 
-/// What `agent.command.background` moves: a running command the agent waits on, or a provider's
-/// own helper the agent waits on, named as the session's agent tree names it.
+/// The exact command, provider helper or bridge wait holding the foreground.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "kind",
@@ -253,11 +275,16 @@ pub enum AgentCommandBackgroundTarget {
         /// Its handle.
         child_handle: ChildHandle,
     },
+    /// A daemon wait, independent of the provider's own helper controls.
+    Bridge {
+        /// The occurrence offered on the session's live subscription.
+        wait: BridgeWait,
+    },
 }
 
 /// `agent.command.background`: moves a command or a helper the agent is waiting on to the
 /// background, so the agent's turn continues; a command's output then streams into its row.
-/// Where the session's provider moves neither, the control does not exist.
+/// A bridge wait can be released even on a provider without native background controls.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -496,6 +523,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<CommandId>(),
         Definition::read::<CommandPartyId>(),
         Definition::read::<CommandOutputId>(),
+        Definition::read::<BridgeWaitId>(),
+        Definition::read::<BridgeWait>(),
         Definition::read::<CommandInputEcho>(),
         Definition::read::<CommandPrompt>(),
         Definition::read::<RunningCommand>(),

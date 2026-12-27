@@ -235,7 +235,7 @@ Refusals of the operations on a run's running commands ([Running Command Payload
 
 | Code | Description | Category | HTTP Status |
 | --- | --- | --- | --- |
-| `agent.command.notInForeground` | `agent.command.background` named a command or a helper no turn is waiting on in the foreground, one already in the background or finished; nothing moves | `failedPrecondition` | 409 |
+| `agent.command.notInForeground` | `agent.command.background` named a command, native helper or bridge wait that no longer holds the foreground. Nothing moves. | `failedPrecondition` | 409 |
 | `agent.command.notStopped` | `agent.command.stop` reached the provider, which answered that the command is still running; the command's row stays as it was | `failedPrecondition` | 409 |
 | `agent.command.takesNoInput` | `agent.command.write` named a command that neither takes input nor has a prompt open; nothing is written | `failedPrecondition` | 409 |
 

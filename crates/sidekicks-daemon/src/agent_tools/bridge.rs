@@ -7,6 +7,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
+use sidekicks_provider::command::running_set::RunningCommandSets;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::agent_tree::latest_child_run;
@@ -37,6 +38,8 @@ pub(crate) struct AgentBridge {
     pub(crate) interventions: Weak<InterventionService>,
     /// The providers the session's pack names.
     pub(crate) providers: Weak<ProviderRegistry>,
+    /// Shares the session's foreground controls with the desktop.
+    pub(crate) running: Arc<RunningCommandSets>,
     /// The daemon's read pool.
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// Writes handles with session-local numbers.
