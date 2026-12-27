@@ -401,6 +401,9 @@ impl Connection {
                 result=read_pipe(reader,&routing)=>if let Err(error)=result{tracing::warn!(error=error.as_ref(),"Browser pipe read failed");}
             }
             routing.closed.cancel();
+            if let Some((_, downloads)) = routing.downloads.get() {
+                downloads.disconnect();
+            }
             lock(&routing.replies).clear();
         });
         connection
@@ -416,12 +419,17 @@ impl Connection {
         });
     }
 
-    /// A visible pane keeps the shared pipe process alive even without tool commands.
+    /// A visible pane or download keeps the shared pipe alive even without tool commands.
     pub(crate) fn streaming(&self) -> bool {
         lock(&self.routing.loads)
             .values()
             .filter_map(Weak::upgrade)
             .any(|signals| signals.events.cast.active())
+            || self
+                .routing
+                .downloads
+                .get()
+                .is_some_and(|(_, downloads)| downloads.busy())
     }
 
     /// Wake pending calls and history reads as soon as their debugger disappears.

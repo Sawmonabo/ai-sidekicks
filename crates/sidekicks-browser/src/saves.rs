@@ -8,7 +8,6 @@ mod staging;
 
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::{Value, json};
@@ -21,6 +20,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::volume_free_bytes;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::session_storage_folder;
+use tokio::sync::watch;
 
 use crate::cdp::{Connection, Result, field};
 use crate::host::Browser;
@@ -43,7 +43,6 @@ struct Download {
     area: Area,
     device: Option<DeviceInput>,
     receipt: Option<Receipt>,
-    low_disk: Arc<AtomicBool>,
 }
 
 impl Download {
@@ -72,7 +71,6 @@ impl Download {
             area,
             device,
             receipt,
-            low_disk: Arc::default(),
         })
     }
 
@@ -84,10 +82,6 @@ impl Download {
 
     async fn finish(self, id: &str) -> Result<()> {
         let staging = &self.area.staging;
-        if self.low_disk.load(Ordering::Acquire) {
-            self.canceled();
-            return staging.discard(id).await;
-        }
         let result = if let Some(device) = &self.device {
             self.area
                 .publish(
@@ -126,7 +120,14 @@ impl Download {
 /// The headless browser routes the beginning by frame, all later events by download id.
 pub(crate) struct Downloads {
     staging: Staging,
-    active: Mutex<HashMap<String, Download>>,
+    active: Mutex<HashMap<String, watch::Sender<Progress>>>,
+}
+
+#[derive(Clone, Copy)]
+enum Progress {
+    Receiving(u64),
+    Completed,
+    Canceled,
 }
 
 impl Downloads {
@@ -138,9 +139,20 @@ impl Downloads {
         }
     }
 
-    /// Routes progress without blocking the debugger reader on a disk access.
+    /// Include the final capacity check and publication in the browser's idle decision.
+    pub(crate) fn busy(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) > 1
+    }
+
+    /// Dropping the senders discards unfinished downloads on pipe loss.
+    pub(crate) fn disconnect(&self) {
+        lock(&self.active).clear();
+    }
+
+    /// One worker per transfer owns cancellation, disk checks and the final receipt.
+    /// Progress can replace an older estimate but never overtake a pending check.
     pub(crate) fn observe(
-        &self,
+        self: &Arc<Self>,
         connection: &Weak<Connection>,
         method: &str,
         params: &Value,
@@ -148,66 +160,98 @@ impl Downloads {
     ) -> Result<()> {
         let guid = field(params, "guid")?;
         check_id(guid)?;
-        if method == "Browser.downloadWillBegin"
+        let mut active = lock(&self.active);
+        let state = match params["state"].as_str().unwrap_or("inProgress") {
+            "inProgress" => Progress::Receiving(remaining_bytes(params)),
+            "completed" => Progress::Completed,
+            _ => Progress::Canceled,
+        };
+        let entry = match active.entry(guid.to_owned()) {
+            Entry::Occupied(entry) => {
+                entry.get().send_replace(state);
+                if !matches!(state, Progress::Receiving(_)) {
+                    entry.remove();
+                }
+                return Ok(());
+            }
+            Entry::Vacant(entry) => entry,
+        };
+        // A late first report has no verified initiator. Cancel it once and
+        // retain its worker for cleanup, but never publish its bytes.
+        let download = if method == "Browser.downloadWillBegin"
             && let Some(owner) = owner
-            && let Entry::Vacant(entry) = lock(&self.active).entry(guid.to_owned())
-            && let Some(download) = Download::begin(
+        {
+            Download::begin(
                 owner,
                 field(params, "suggestedFilename")?.to_owned(),
                 None,
                 false,
             )
-        {
-            entry.insert(download);
+        } else {
+            None
+        };
+        let (send, progress) = watch::channel(state);
+        if matches!(state, Progress::Receiving(_)) {
+            entry.insert(send);
         }
-        let state = params["state"].as_str().unwrap_or("inProgress");
-        if state == "inProgress" {
-            let Some(connection) = connection.upgrade() else {
-                return Ok(());
+        let downloads = Arc::clone(self);
+        let connection = connection.clone();
+        let id = guid.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = downloads
+                .transfer(&connection, &id, download, progress)
+                .await
+            {
+                tracing::warn!(error = error.as_ref(), "Couldn't finish a browser download");
+            }
+        });
+        Ok(())
+    }
+
+    async fn transfer(
+        &self,
+        connection: &Weak<Connection>,
+        id: &str,
+        mut download: Option<Download>,
+        mut progress: watch::Receiver<Progress>,
+    ) -> Result<()> {
+        let mut stopped = false;
+        loop {
+            let state = *progress.borrow_and_update();
+            let remaining = match state {
+                Progress::Canceled => break,
+                Progress::Receiving(bytes) => bytes,
+                Progress::Completed => 0,
             };
-            let folder = self.staging.folder().to_owned();
-            let id = guid.to_owned();
-            let low_disk = lock(&self.active)
-                .get(guid)
-                .map(|d| Arc::clone(&d.low_disk));
-            let remaining = remaining_bytes(params);
-            tokio::spawn(async move {
+            if download.is_some() {
+                let folder = self.staging.folder().to_owned();
                 let check = tokio::task::spawn_blocking(move || volume_free_bytes(&folder)).await;
-                let enough = matches!(check,Ok(Ok(free)) if free.saturating_sub(remaining)>=PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES);
-                if !enough && let Some(flag) = &low_disk {
-                    flag.store(true, Ordering::Release);
+                let enough = matches!(check, Ok(Ok(free)) if free.saturating_sub(remaining) >= PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES);
+                if !enough && let Some(item) = download.take() {
+                    item.canceled();
                 }
-                if (low_disk.is_none() || !enough)
+            }
+            if matches!(state, Progress::Completed) {
+                if let Some(item) = download {
+                    return item.finish(id).await;
+                }
+                break;
+            }
+            if download.is_none() && !stopped {
+                stopped = true;
+                if let Some(connection) = connection.upgrade()
                     && let Err(error) = connection
                         .call(None, "Browser.cancelDownload", json!({"guid":id}))
                         .await
                 {
                     tracing::warn!(error = error.as_ref(), "Couldn't stop a browser download");
                 }
-            });
-            return Ok(());
-        }
-        let download = lock(&self.active).remove(guid);
-        if let Some(item) = &download
-            && state != "completed"
-            && item.low_disk.load(Ordering::Acquire)
-        {
-            item.canceled();
-        }
-        let complete = state == "completed";
-        let id = guid.to_owned();
-        let staging = self.staging.clone();
-        tokio::spawn(async move {
-            let result = if complete && let Some(download) = download {
-                download.finish(&id).await
-            } else {
-                staging.discard(&id).await
-            };
-            if let Err(error) = result {
-                tracing::warn!(error = error.as_ref(), "Couldn't finish a browser download");
             }
-        });
-        Ok(())
+            if progress.changed().await.is_err() {
+                break;
+            }
+        }
+        self.staging.discard(id).await
     }
 }
 
