@@ -42,6 +42,7 @@ axum = { workspace = true, features = ["http1", "tokio"] }
 base16ct.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+crab_nat.workspace = true
 crash-handler.workspace = true
 ed25519-dalek.workspace = true
 ferriki-textmate.workspace = true
@@ -55,7 +56,9 @@ getrandom.workspace = true
 hkdf.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
+igd-next.workspace = true
 interprocess.workspace = true
+ipnet.workspace = true
 jiff.workspace = true
 jwt-simple.workspace = true
 # Its version is the one `rusqlite` bundles, whose SQLite the vendored shell is checked against.
@@ -64,6 +67,7 @@ llrt_buffer.workspace = true
 llrt_crypto.workspace = true
 llrt_util.workspace = true
 lru.workspace = true
+mdns-sd.workspace = true
 memchr.workspace = true
 minidump.workspace = true
 minidump-processor.workspace = true
@@ -72,6 +76,7 @@ minidumper.workspace = true
 oauth2.workspace = true
 p256.workspace = true
 quick_cache.workspace = true
+quinn-udp.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
@@ -108,7 +113,10 @@ sidekicks-terminal.workspace = true
 sidekicks-workflow.workspace = true
 sidekicks-workspace.workspace = true
 snow.workspace = true
+socket2.workspace = true
+str0m.workspace = true
 strum.workspace = true
+stun-types.workspace = true
 subtle.workspace = true
 sysinfo.workspace = true
 tempfile.workspace = true

@@ -153,6 +153,9 @@ axum = { version = "0.8.9", default-features = false, features = ["json"] }
 base64 = "0.23.1"
 bytes = "1.12.1"
 chromiumoxide_cdp = "0.9.1"
+# Direct device connections.
+# PCP and NAT-PMP first. Fall back only to the Tokio IGD client for temporary UDP leases.
+crab_nat = "0.8.2"
 form_urlencoded = "1.2.2"
 garde = { version = "0.23.0", features = ["derive", "regex", "serde"] }
 h2 = "0.4.20"
@@ -163,9 +166,30 @@ httparse = "1.10.1"
 httpdate = "1.0.3"
 hyper = { version = "1.12.0", default-features = false }
 hyper-util = "0.1.21"
+igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio"] }
 instant-acme = "0.8.5"
 interprocess = { version = "2.4.6", features = ["tokio"] }
+# Use the network watch's exact address and prefix for both gateway and path selection.
+ipnet = "2.12.2"
 jsonschema = { version = "0.58.6", default-features = false }
+# Resolve browser ICE names on demand, without a second async runtime.
+mdns-sd = { version = "0.23.1", default-features = false, features = ["async"] }
+# Apple IPv4 source selection needs IP_PKTINFO. Return to crates.io when 0.6 ships the fix.
+# The multiple-versions warning alongside reqwest's quinn-udp 0.5 is expected.
+quinn-udp.git = "https://github.com/quinn-rs/quinn"
+quinn-udp.rev = "a2c55b36817ccaac1c39c6db92de8294f281819f"
+quinn-udp.version = "0.6"
+# Set IPv6-only before binding each peer's wildcard sockets.
+socket2 = "0.6.5"
+# Use the crypto provider's entropy for ICE and SCTP, with no fallback. Return to crates.io
+# when it ships that initialization and the 3 s WebRTC retransmission cap.
+str0m.git = "https://github.com/algesten/str0m"
+str0m.rev = "032f8335ac6773f607c7dd83880f67305791b495"
+str0m.default-features = false
+str0m.features = ["aws-lc-rs", "pii"]
+# The same typed codec handles public-address discovery and the self-hosted STUN responder.
+stun-types = "2.0.6"
+
 # Wire, contracts and network.
 # netwatcher's Tokio notifications and prefix lengths serve both one-shot and live reads.
 netwatcher = { version = "0.8.0", features = ["tokio"] }
