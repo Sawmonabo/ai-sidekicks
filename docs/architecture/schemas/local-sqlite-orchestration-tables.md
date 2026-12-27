@@ -197,14 +197,45 @@ CREATE TABLE session_peer_deliveries (
 CREATE INDEX idx_peer_deliveries_open ON session_peer_deliveries(sequence) WHERE finished = 0;
 CREATE INDEX idx_peer_deliveries_session ON session_peer_deliveries(session_id);
 
--- One entry for each send still waiting for a report from its provider. Both its words and
--- its latest state live in the log. A restart follows the same turn from those two events.
+-- A native tool call or addressed draft keeps its original request digest.
+-- An unfinished start already owns its creation key. The original checkout
+-- is needed only until the first prompt commits.
+CREATE TABLE session_local_receipts (
+  message_id         TEXT PRIMARY KEY,
+  source_session_id  TEXT NOT NULL,
+  target_session_id  TEXT,
+  request_digest     TEXT NOT NULL,
+  creation_key       TEXT UNIQUE,
+  creation_result    TEXT,
+  checkout           TEXT CHECK (checkout IS NULL OR json_valid(checkout)),
+  admitted           INTEGER NOT NULL CHECK (admitted IN (0, 1)),
+  CHECK (admitted = 0 OR target_session_id IS NOT NULL)
+) STRICT;
+CREATE INDEX idx_local_receipts_source ON session_local_receipts(source_session_id);
+
+-- Two external terminals have no local event. A completed delivery retains only
+-- the parties, the first receipt time and the disposition, never its contents.
+CREATE TABLE session_terminal_receipts (
+  message_id         TEXT PRIMARY KEY,
+  source_session_id  TEXT NOT NULL,
+  target_session_id  TEXT NOT NULL,
+  created_at         TEXT NOT NULL,
+  terminal_state     TEXT NOT NULL CHECK (json_valid(terminal_state))
+) STRICT;
+CREATE INDEX idx_terminal_receipts_source ON session_terminal_receipts(source_session_id);
+CREATE INDEX idx_terminal_receipts_target ON session_terminal_receipts(target_session_id);
+
+-- For hosted sends the event ids point at the original and latest log events.
+-- Without a log, both ids name the private receipt. Only the open row holds its
+-- route and turn for recovery. It holds no message text or files.
 CREATE TABLE session_open_sends (
   message_id         TEXT PRIMARY KEY,
   source_session_id  TEXT NOT NULL,
   target_session_id  TEXT NOT NULL,
   source_event_id    TEXT NOT NULL,
-  latest_event_id    TEXT NOT NULL
+  latest_event_id    TEXT NOT NULL,
+  terminal_route     TEXT CHECK (terminal_route IS NULL OR json_valid(terminal_route)),
+  attempts           INTEGER NOT NULL DEFAULT 1 CHECK (attempts BETWEEN 1 AND 2)
 ) STRICT;
 
 CREATE INDEX idx_open_sends_source ON session_open_sends(source_session_id);

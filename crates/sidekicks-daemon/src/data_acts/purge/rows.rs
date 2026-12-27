@@ -358,6 +358,8 @@ const DELETES_THROUGH_SESSION_ROW: &[&str] = &[
     DELETE_SESSION_OPEN_SENDS_SQL,
     DELETE_SESSION_PAUSED_MESSAGES_SQL,
     sidekicks_session::messaging::peers::PURGE,
+    sidekicks_session::messaging::receipts::PURGE,
+    sidekicks_session::messaging::receipts::PURGE_TERMINAL,
     sidekicks_session::messaging::webhooks::DELETE_SESSION_WEBHOOKS_SQL,
     DELETE_SESSION_WAITS_SQL,
     DELETE_SESSION_REMINDERS_SQL,

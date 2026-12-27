@@ -15,7 +15,7 @@ use std::sync::Arc;
 use super::super::{
     SessionDirectoryEntry, SessionDirectoryListing, acting_level, send::send_error, settle_action,
 };
-use super::{AgentToolError, Endpoint, RemoteGrant, SessionToolExecutor, ToolResult};
+use super::{Endpoint, RemoteGrant, SessionToolExecutor, ToolResult};
 use crate::orchestration::session_directory::reported::scoped_id;
 use crate::orchestration::session_messages::peers::{Submission, digest};
 
@@ -40,6 +40,7 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         listing: &SessionDirectoryListing,
         request: &SessionSendArguments,
+        message_id: QueueItemId,
     ) -> ToolResult<Option<String>> {
         let messages = Arc::clone(&self.actions.messages);
         if messages.peers.get().is_none() {
@@ -47,7 +48,6 @@ impl SessionToolExecutor {
         }
         acting_level(call)?;
         let hash = digest(request).map_err(send_error)?;
-        let message_id = message_id(call)?;
         if let Some(result) = messages
             .previous_submission(call.session_id, message_id, &hash)
             .await
@@ -203,27 +203,4 @@ pub(super) fn alias(
         })
         .map(SessionDirectoryEntry::hosted_id)
         .transpose()
-}
-
-// The terminal bridge mints a run for each connection. Only the registered
-// conversation and the provider's tool id survive a repeat of that call.
-pub(super) fn message_id(call: &CallbackToolInvocation) -> ToolResult<QueueItemId> {
-    if let Some(terminal) = &call.terminal {
-        return Ok(
-            crate::orchestration::session_messages::peers::terminal_message_id(
-                &terminal.provider,
-                call.session_id,
-                &call.tool_call_id,
-            ),
-        );
-    }
-    if let Some(key) = call
-        .standing
-        .as_ref()
-        .and_then(|s| s.native_request_key.as_ref())
-    {
-        return QueueItemId::new(key.as_str()).map_err(AgentToolError::failed);
-    }
-    // The transport request number can name a different call on a new link.
-    Ok(QueueItemId::try_from(mint_uuid_v7()).expect("minted delivery id"))
 }

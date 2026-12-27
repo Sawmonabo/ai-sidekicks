@@ -267,9 +267,34 @@ impl SessionMessageService {
     }
 
     /// A resumed run may have settled or canceled its call before observers start.
-    pub(super) fn follow_restored(&self, waits: Vec<SessionWait>) {
+    pub(super) async fn follow_restored(
+        &self,
+        waits: Vec<SessionWait>,
+    ) -> Result<(), SessionSendError> {
         for wait in waits {
             let key = (wait.session_id, wait.tool_call_id, wait.target.caller_run);
+            let wake = wait.target.wake_id;
+            let child = lock(&self.pending)
+                .get(&key)
+                .filter(|call| call.wakes.contains(&wake))
+                .and_then(|call| call.child.clone());
+            // Run recovery can end the child before its exit hook is listening.
+            // A selected result still belongs to that child alone.
+            if let (Some(child), Some(run)) = (child, key.2)
+                && (child.ended().is_cancelled()
+                    || self
+                        .wait_owner(&key, run)
+                        .await?
+                        .is_none_or(|row| row.state.is_terminal()))
+            {
+                child.ended().cancel();
+                if let Some(call) = self.take_call(&key, wake) {
+                    call.stop.cancel();
+                    let wake = call.winner.map_or(wake, |(id, _)| id);
+                    self.waits.remove_call(&key.0, &key.1, key.2, wake).await?;
+                }
+                continue;
+            }
             let stop = lock(&self.pending)
                 .get(&key)
                 .filter(|call| call.winner.is_none() && call.wakes.contains(&wait.target.wake_id))
@@ -278,6 +303,7 @@ impl SessionMessageService {
                 self.follow(key, stop, wait.target, wait.turn_record, wait.received);
             }
         }
+        Ok(())
     }
 
     /// A deleted caller can no longer consume any wait result.
@@ -399,6 +425,23 @@ impl SessionMessageService {
             let caller = key.2;
             let call = key.1.clone();
             let log = if caller.is_some() { sender } else { session };
+            if caller.is_none() && target.terminal_provider.is_some() {
+                let private = self
+                    .directory
+                    .pool
+                    .read(ReadLength::Short, move |reader| {
+                        sidekicks_session::messaging::receipts::terminal(
+                            reader,
+                            &message.to_string(),
+                            sender,
+                            session,
+                            MessageSource::Terminal(sender).origin(),
+                        )
+                        .map_err(SessionSendError::from)
+                    })
+                    .await?;
+                return Ok(private.and_then(|(_, state)| delivery_failure(state, None)));
+            }
             let recorded = self
                 .directory
                 .pool
@@ -614,16 +657,6 @@ impl SessionMessageService {
         let Some(row) = self.waits_for(id, context).await? else {
             return Ok(());
         };
-        // Two terminals have no hosted receipt event to carry the original turn.
-        if matches!(context.source, MessageSource::Terminal(_))
-            && context.is_terminal_target
-            && let Some(receipt) = wait_receipt(context, id, turn.as_deref())
-        {
-            self.writer
-                .write(vec![receipt])
-                .await
-                .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
-        }
         let key = (row.session_id, row.tool_call_id, row.target.caller_run);
         let stop = lock(&self.pending)
             .get(&key)
@@ -674,24 +707,23 @@ impl SessionMessageService {
     }
 
     /// A receipt with an immediate outcome ends the original wait.
-    pub(super) async fn finish_wait(&self, change: &SendMove) -> Result<bool, SessionSendError> {
+    pub(super) async fn finish_wait(&self, change: &SendMove) -> Result<(), SessionSendError> {
         let Some(end) = change
             .end
             .clone()
             .or_else(|| delivery_failure(change.state, change.reason.as_deref()))
         else {
-            return Ok(false);
+            return Ok(());
         };
         let Some(row) = self.waits_for(&change.message_id, &change.context).await? else {
-            return Ok(false);
+            return Ok(());
         };
         self.complete(
             (row.session_id, row.tool_call_id, row.target.caller_run),
             row.target,
             end,
         )
-        .await?;
-        Ok(true)
+        .await
     }
 }
 

@@ -122,6 +122,7 @@ impl RunQueue {
                         cancel,
                     },
                     Some(ChildFollowup {
+                        steer: None,
                         previous: run_id,
                         discussion: Some(Box::new(target)),
                         release: None,

@@ -24,7 +24,7 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::events::session::read::readable_event_sql;
 
 /// Reads for admission, a send, queue recovery and the receiver's original words.
-pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 10;
+pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 13;
 
 /// Purges both ends of a session's queue after its outstanding sends have been settled.
 pub const DELETE_SESSION_PAUSED_MESSAGES_SQL: &str = "DELETE FROM session_paused_message_queue
@@ -388,7 +388,7 @@ pub fn read_open_send(
 ) -> rusqlite::Result<Option<(String, SessionMessageUpdatedPayload)>> {
     reader
         .prepare_cached(
-            "SELECT q.source_event_id, e.payload
+            "SELECT q.source_event_id, COALESCE(q.terminal_route, e.payload)
         FROM session_open_sends q LEFT JOIN session_events e ON e.id = q.source_event_id
         WHERE q.message_id = ?1",
         )?
@@ -464,7 +464,8 @@ pub fn held_for(
            OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2))
         UNION ALL
         SELECT q.source_event_id, q.source_session_id,
-          json_set(json_remove(e.payload, '$.content'), '$.attachments', json_array()), 1, q.attempts
+          json_set(json_remove(COALESCE(q.terminal_route, e.payload), '$.content'),
+                   '$.attachments', json_array()), 1, q.attempts
         FROM session_open_sends q LEFT JOIN session_events e ON e.id = q.latest_event_id
         WHERE (q.target_session_id = ?1 AND (?2 IS NULL OR q.source_session_id = ?2))
            OR (q.source_session_id = ?1 AND (?2 IS NULL OR q.target_session_id = ?2))",
@@ -517,12 +518,16 @@ pub fn open_send_statement(
     original: &str,
     latest: &str,
 ) -> WriteStatement {
-    let open = send.state != SessionMessageState::Queued && is_open_send(send);
+    let open = is_open_send(send)
+        && (send.is_terminal_target || send.state != SessionMessageState::Queued);
     let id = text_binding("@messageId", &send.message_id);
     if !open {
         return WriteStatement {
-            sql: Cow::Borrowed("DELETE FROM session_open_sends WHERE message_id = @messageId"),
-            bindings: StatementBindings::Named(vec![id]),
+            sql: Cow::Borrowed(
+                "DELETE FROM session_open_sends
+                WHERE message_id = @messageId AND source_event_id = @original",
+            ),
+            bindings: StatementBindings::Named(vec![id, text_binding("@original", original)]),
             expected_row_count: None,
         };
     }
@@ -553,7 +558,8 @@ pub fn open_send_statement(
 pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<SessionMessageUpdatedPayload>> {
     reader
         .prepare_cached(
-            "SELECT original.payload, latest.payload
+            "SELECT COALESCE(pending.terminal_route, original.payload),
+                COALESCE(pending.terminal_route, latest.payload)
             FROM session_open_sends pending
             LEFT JOIN session_events original ON original.id = pending.source_event_id
             LEFT JOIN session_events latest ON latest.id = pending.latest_event_id

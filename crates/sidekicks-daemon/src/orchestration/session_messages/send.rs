@@ -1,7 +1,6 @@
 //! Sending one session's message to another: the target resolved by the directory, the named
 //! files read all or none and staged as the receiving session's own attachments, and the message
-//! handed to the receiving driver, whose `sent` opens the send's entry.
-use sidekicks_session::messaging::paused_queue::MessageSource;
+//! committed with its receipt before the receiving driver can accept it.
 use std::path::Path;
 use std::sync::Arc;
 
@@ -23,7 +22,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_provider::driver::attachments::{ProviderAttachment, compose_attachment_text};
+use sidekicks_provider::driver::attachments::{
+    ProviderAttachment, ResolvedAttachment, compose_attachment_text,
+};
 use sidekicks_provider::driver::callback_tool::{CallbackToolStanding, TerminalCaller};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
@@ -31,8 +32,10 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageTarget,
 };
 use sidekicks_session::messaging::SessionMessagingError;
-use sidekicks_session::messaging::paused_queue::read_message_receipt;
+use sidekicks_session::messaging::paused_queue::{MessageSource, read_message_receipt};
+use sidekicks_session::messaging::receipts;
 use sidekicks_session::working_folder::SessionWorkingFolders;
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
@@ -40,6 +43,16 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 use super::SessionMessageService;
 use super::states::SendContext;
 use crate::orchestration::session_directory::{SessionDirectoryEntry, SessionDirectoryError};
+
+/// A notification uses the existing delivery holds when it answers an open send.
+pub(super) struct Arrival {
+    pub(super) target: SessionId,
+    pub(super) terminal: bool,
+    pub(super) sender: MessageSource,
+    pub(super) sender_name: String,
+    pub(super) kind: SessionMessageKind,
+    pub(super) id: QueueItemId,
+}
 
 /// A first prompt stays bound to the checkout selected during session creation.
 pub(crate) struct FirstCheckout {
@@ -84,6 +97,8 @@ pub(crate) struct SessionMessageSend {
     pub(crate) context: SendContext,
     /// Stable across retries so a committed message is delivered only once.
     pub(crate) message_id: QueueItemId,
+    /// Claim this exact tool request or composer draft with the first receipt.
+    pub(crate) claim: WriteStatement,
     /// The sender's permission level carried to the receiving driver.
     pub(crate) sender_level: PermissionLevel,
     /// Message text without the composer's addressing prefix.
@@ -211,18 +226,18 @@ impl SessionMessageService {
     }
 
     /// Resolve the stored copies in order. An unreadable copy refuses the whole send.
-    pub(crate) async fn files(
+    async fn files(
         &self,
         session: SessionId,
         ids: Vec<ArtifactId>,
-    ) -> Result<Vec<FilesystemPath>, SessionSendError> {
+    ) -> Result<Vec<ResolvedAttachment>, SessionSendError> {
         self.attachments
             .resolve_attachments(session, ids)
             .await
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?
             .into_iter()
             .map(|file| match file {
-                ProviderAttachment::Resolved(file) => file_path(&file.path),
+                ProviderAttachment::Resolved(file) => Ok(file),
                 unresolved @ ProviderAttachment::Unresolved(_) => Err(SessionSendError::Refused(
                     compose_attachment_text(&unresolved),
                 )),
@@ -261,7 +276,12 @@ impl SessionMessageService {
                 }
             }
         }
-        let mut attachments = self.files(target_id, copies).await?;
+        let mut attachments = self
+            .files(target_id, copies)
+            .await?
+            .into_iter()
+            .map(|file| file_path(&file.path))
+            .collect::<Result<Vec<_>, _>>()?;
         let place = self
             .directory
             .pool
@@ -302,8 +322,8 @@ impl SessionMessageService {
                 "Not sent: {path} does not exist or cannot be read."
             )));
         }
-        if (!context.is_terminal_target || context.composer_mentions.is_some())
-            && !attachments.is_empty()
+        if !context.composer_attachments.is_empty()
+            || (!context.is_terminal_target && !attachments.is_empty())
         {
             let listing = self.directory.read_entries().await?;
             let Some(target) = listing.entries.iter().find(|target| {
@@ -317,17 +337,37 @@ impl SessionMessageService {
                     "The receiving session changed before the files could be copied.".into(),
                 ));
             };
-            attachments = match self
-                .stage_received_files(
-                    target,
-                    target_id,
-                    attachments.into_iter().map(|file| {
+            let sources = if context.composer_mentions.is_some() {
+                let source = context.source.peer_id().ok_or(SessionSendError::Denied)?;
+                self.files(source, context.composer_attachments.clone())
+                    .await?
+                    .into_iter()
+                    .map(|file| {
+                        let path = file_path(&file.path)?;
+                        let selected = self
+                            .pipeline
+                            .select_attachment(file)
+                            .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
+                        Ok::<_, SessionSendError>((path, StagingSource::Selected(selected)))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                attachments
+                    .into_iter()
+                    .map(|file| {
                         let source = StagingSource::File {
                             path: file.as_str().into(),
                             file_name: None,
                         };
                         (file, source)
-                    }),
+                    })
+                    .collect()
+            };
+            attachments = match self
+                .stage_received_files(
+                    target,
+                    target_id,
+                    sources.into_iter(),
                     sender.map(|sender| &sender.cancel),
                 )
                 .await
@@ -350,8 +390,19 @@ impl SessionMessageService {
                 context.run_id,
             ),
         };
+        let holds = self
+            .deliveries
+            .acquire_all(context.source.peer_id().into_iter().chain([target_id]))
+            .await;
         let (created_at, outcome) = self
-            .dispatch(context, message_id, kind, attachments, sender)
+            .dispatch(
+                &holds,
+                context,
+                message_id,
+                kind,
+                attachments,
+                Some((sender, &send.claim)),
+            )
             .await?;
         let result = match outcome {
             SessionMessageSent::Sent => SessionSendResult::Sent { name, id },
@@ -375,6 +426,46 @@ impl SessionMessageService {
         kind: SessionMessageKind,
         id: QueueItemId,
     ) -> Result<(), SessionSendError> {
+        let holds = self
+            .deliveries
+            .acquire_all(sender.peer_id().into_iter().chain([target]))
+            .await;
+        self.arrive_held(
+            &holds,
+            Arrival {
+                target,
+                terminal,
+                sender,
+                sender_name,
+                kind,
+                id,
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn arrive_held(
+        &self,
+        holds: &[KeyHold<'_, SessionId>],
+        arrival: Arrival,
+    ) -> Result<(), SessionSendError> {
+        let Arrival {
+            target,
+            terminal,
+            sender,
+            sender_name,
+            kind,
+            id,
+        } = arrival;
+        let address = if terminal {
+            SessionMessageTarget::Terminal(target.to_string())
+        } else {
+            SessionMessageTarget::Hosted(target)
+        };
+        let peer = SessionMessageSender::Session(sender.peer_id().ok_or(SessionSendError::Denied)?);
+        if self.receipt(id, &peer, &address, sender).await?.is_some() {
+            return Ok(());
+        }
         let listing = self.directory.read_entries().await?;
         // A temporarily unverifiable recipient can be checked again. Do not bind a
         // refusal (or a different provider's delivery) to this wake's permanent id.
@@ -405,7 +496,8 @@ impl SessionMessageService {
         };
         // An explicit refusal is a completed attempt. Retrying the same receipt
         // cannot make it a success, while a directory or storage error may clear.
-        self.dispatch(context, id, kind, Vec::new(), None).await?;
+        self.dispatch(holds, context, id, kind, Vec::new(), None)
+            .await?;
         Ok(())
     }
 
@@ -453,6 +545,83 @@ impl SessionMessageService {
         .await
     }
 
+    /// Check the original request before looking up names or touching staged files.
+    pub(crate) async fn local_submission(
+        &self,
+        id: QueueItemId,
+        source: SessionId,
+        digest: &str,
+    ) -> Result<Option<receipts::Submission>, SessionSendError> {
+        let saved = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let saved = receipts::submission(reader, id)?;
+                if saved.is_none()
+                    && sidekicks_session::queue_store::QueueItemReader::new(reader)
+                        .receipt(
+                            &source,
+                            &sidekicks_contracts::wire::id::ClientUuid::new(id.to_string())
+                                .expect("a message id is a client UUID"),
+                        )?
+                        .is_some()
+                {
+                    return Err(SessionSendError::Refused(
+                        "This message ID already belongs to another delivery.".into(),
+                    ));
+                }
+                Ok(saved)
+            })
+            .await?;
+        if saved
+            .as_ref()
+            .is_some_and(|saved| saved.source != source || saved.digest != digest)
+        {
+            return Err(SessionSendError::Refused(
+                "This message ID already belongs to another delivery.".into(),
+            ));
+        }
+        Ok(saved)
+    }
+
+    /// A repeat can read its own result, never register a second observer or choose another target.
+    pub(crate) async fn replay_tool(
+        &self,
+        id: QueueItemId,
+        saved: &receipts::Submission,
+        terminal: bool,
+    ) -> Result<String, SessionSendError> {
+        let target = saved
+            .target
+            .filter(|_| saved.admitted)
+            .ok_or(SessionSendError::Denied)?;
+        let source = saved.source;
+        let state = self
+            .directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let log = if terminal { target } else { source };
+                let origin = MessageSource::peer(source, terminal).origin();
+                if let Some((_, send)) = read_message_receipt(reader, log, &id.to_string())?
+                    && send.target_session_id == target
+                    && send.sender_origin == origin
+                    && send.source_session_id == source.text().as_str()
+                    && !send.by_person
+                {
+                    return Ok(Some(send.state));
+                }
+                Ok::<_, SessionSendError>(
+                    receipts::terminal(reader, &id.to_string(), source, target, origin)?
+                        .map(|(_, state)| state),
+                )
+            })
+            .await?;
+        let words = replay_words(state.ok_or_else(|| {
+            SessionSendError::Refused("The original delivery could not be confirmed.".into())
+        })?)?;
+        Ok(saved.created.clone().unwrap_or_else(|| words.into()))
+    }
+
     /// Check the original route before accepting any saved result. A terminal sender
     /// leaves the receipt on the receiving conversation.
     pub(super) async fn receipt(
@@ -486,6 +655,24 @@ impl SessionMessageService {
             })
             .await?;
         let Some((created_at, send)) = prior else {
+            if let SessionMessageTarget::Terminal(address) = target {
+                let target = SessionId::new(address)
+                    .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
+                return self
+                    .directory
+                    .pool
+                    .read(ReadLength::Short, move |reader| {
+                        Ok(receipts::terminal(
+                            reader,
+                            &message_id.to_string(),
+                            source,
+                            target,
+                            origin.origin(),
+                        )?
+                        .map(|(time, state)| (time, outcome(state, None))))
+                    })
+                    .await;
+            }
             return Ok(None);
         };
         let same_target = match target {
@@ -506,29 +693,21 @@ impl SessionMessageService {
                 "This message ID already belongs to another delivery.".to_owned(),
             ));
         }
-        let result = match send.state {
-            SessionMessageState::Queued => SessionMessageSent::Queued,
-            SessionMessageState::Refused | SessionMessageState::NotDelivered => {
-                SessionMessageSent::Refused {
-                    words: send.reason.unwrap_or_else(|| "Not delivered".to_owned()),
-                }
-            }
-            SessionMessageState::Sent
-            | SessionMessageState::Delivered
-            | SessionMessageState::Held
-            | SessionMessageState::Replied => SessionMessageSent::Sent,
-        };
+        let result = outcome(send.state, send.reason);
         Ok(Some((created_at, result)))
     }
 
     async fn dispatch(
         &self,
+        _holds: &[KeyHold<'_, SessionId>],
         context: SendContext,
         message_id: QueueItemId,
         kind: SessionMessageKind,
         attachments: Vec<FilesystemPath>,
-        sender: Option<&ToolSender>,
+        submission: Option<(Option<&ToolSender>, &WriteStatement)>,
     ) -> Result<(WireInstant, SessionMessageSent), SessionSendError> {
+        let (sender, claim) =
+            submission.map_or((None, None), |(sender, claim)| (sender, Some(claim)));
         let delivery = SessionMessageDelivery {
             message_id,
             target: if context.is_terminal_target && context.composer_mentions.is_none() {
@@ -542,15 +721,8 @@ impl SessionMessageService {
             attachments,
         };
         let target = context.target_session_id;
-        let _hold = self
-            .deliveries
-            .acquire_all([
-                context.source.peer_id().ok_or(SessionSendError::Denied)?,
-                target,
-            ])
-            .await;
-        if (context.composer_mentions.is_some() || context.tool_call_id.is_none())
-            && let Some(previous) = self
+        if claim.is_some()
+            && self
                 .receipt(
                     message_id,
                     &delivery.sender,
@@ -558,12 +730,13 @@ impl SessionMessageService {
                     context.source,
                 )
                 .await?
+                .is_some()
         {
-            return Ok(previous);
-        }
-        if context.composer_mentions.is_some() {
-            self.require_writer(context.source.peer_id().ok_or(SessionSendError::Denied)?)
-                .await?;
+            // A detached submission may have committed as its caller disconnected.
+            // Its original wait is the only one allowed to observe the outcome.
+            return Err(SessionSendError::Refused(
+                "This message already has a delivery receipt.".into(),
+            ));
         }
         if !context.is_terminal_target
             && matches!(delivery.kind, SessionMessageKind::Message { .. })
@@ -579,7 +752,7 @@ impl SessionMessageService {
                 "This message is already being delivered.".to_owned(),
             ));
         }
-        let sent = self.deliver(delivery, &context, sender).await;
+        let sent = self.deliver(delivery, &context, sender, claim).await;
         if matches!(
             sent,
             Ok((_, SessionMessageSent::Sent | SessionMessageSent::Queued))
@@ -632,4 +805,35 @@ fn refusal_words(cause: &SessionAttachmentRefusalCause) -> String {
         SessionAttachmentRefusalCause::DiskFull(_) => "the disk is full".to_owned(),
         SessionAttachmentRefusalCause::IngestBusy(_) => "busy · try again".to_owned(),
     }
+}
+
+fn outcome(state: SessionMessageState, reason: Option<String>) -> SessionMessageSent {
+    match state {
+        SessionMessageState::Queued => SessionMessageSent::Queued,
+        SessionMessageState::Refused | SessionMessageState::NotDelivered => {
+            SessionMessageSent::Refused {
+                words: reason.unwrap_or_else(|| "Not delivered".to_owned()),
+            }
+        }
+        SessionMessageState::Sent
+        | SessionMessageState::Delivered
+        | SessionMessageState::Held
+        | SessionMessageState::Replied => SessionMessageSent::Sent,
+    }
+}
+
+pub(super) fn replay_words(state: SessionMessageState) -> Result<&'static str, SessionSendError> {
+    use SessionMessageState as State;
+    Ok(match state {
+        State::Queued => "This message was already queued.",
+        State::Sent => "This message was already sent.",
+        State::Delivered => "This message was already delivered.",
+        State::Held => "This message is waiting for approval.",
+        State::Replied => "The other session already answered this message.",
+        State::NotDelivered | State::Refused => {
+            return Err(SessionSendError::Refused(
+                "Delivery was not confirmed. The message was not sent again.".into(),
+            ));
+        }
+    })
 }

@@ -1,6 +1,5 @@
 //! A send, including a new session's first prompt, and a stop scoped to its caller.
 
-use sidekicks_session::messaging::paused_queue::MessageSource;
 use std::sync::Arc;
 
 use sidekicks_agent::tools::session::send::{SessionSendArguments, SessionSendResult};
@@ -13,11 +12,14 @@ use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{DistributionPath, PathRules, resolve_path_against};
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
+use sidekicks_session::messaging::paused_queue::MessageSource;
+use sidekicks_session::messaging::receipts::{self, Destination};
+use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workspace::working_folder::read_working_folder;
 use sidekicks_workspace::wsl::{distribution_place, join};
 
-use super::start::StartedSession;
+use super::start::Opening;
 use super::{
     CallerReference, Selected, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
     ToolResult,
@@ -29,11 +31,13 @@ use crate::orchestration::session_messages::send::{
 use crate::orchestration::session_messages::states::{SendContext, StopOrigins};
 
 /// The same delivery and waiting behavior applies to the first and every later message.
-pub(super) struct Prompt {
+pub(super) struct Prompt<'a> {
+    pub(super) hold: KeyHold<'a, QueueItemId>,
+    pub(super) digest: String,
     pub(super) body: String,
     pub(super) files: Vec<FilesystemPath>,
     pub(super) wait: bool,
-    pub(super) started: Option<StartedSession>,
+    pub(super) started: Option<Opening>,
 }
 
 impl SessionToolExecutor {
@@ -51,11 +55,27 @@ impl SessionToolExecutor {
         } else {
             |name| format!("Not sent: {name} is this session.")
         });
-        if let Some(answer) = self.send_elsewhere(call, listing, &request).await? {
+        let messages = &self.actions.messages;
+        let id = message_id(call)?;
+        let hold = messages.submissions.acquire(id).await;
+        let digest = request_digest(call, &request)?;
+        if let Some(previous) = messages
+            .local_submission(id, call.session_id, &digest)
+            .await
+            .map_err(send_error)?
+        {
+            return messages
+                .replay_tool(id, &previous, call.terminal.is_some())
+                .await
+                .map_err(send_error);
+        }
+        if let Some(answer) = self.send_elsewhere(call, listing, &request, id).await? {
             return Ok(answer);
         }
         let target = listing.resolve(&call.session_id, &request.to, policy)?;
         let prompt = Prompt {
+            hold,
+            digest,
             body: request.message.into_string(),
             files: self
                 .message_files(call, request.files.unwrap_or_default())
@@ -72,12 +92,22 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         listing: &SessionDirectoryListing,
         target: &SessionDirectoryEntry,
-        prompt: Prompt,
+        prompt: Prompt<'_>,
         links: &mut Vec<CallbackToolSessionLink>,
     ) -> ToolResult {
         let target_session_id = target.session_id()?;
         let started = prompt.started.is_some();
-        let message_id = QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
+        let message_id = *prompt.hold.key();
+        let claim = if started {
+            receipts::admit_start(message_id, target_session_id, &prompt.digest)
+        } else {
+            receipts::claim(
+                message_id,
+                call.session_id,
+                &prompt.digest,
+                Destination::Send(target_session_id),
+            )
+        };
         let context = SendContext {
             source: MessageSource::peer(call.session_id, call.terminal.is_some()),
             target_session_id,
@@ -110,6 +140,7 @@ impl SessionToolExecutor {
         let send = SessionMessageSend {
             context,
             message_id,
+            claim,
             sender_level: super::acting_level(call)?,
             body: prompt.body,
             files: prompt.files,
@@ -131,6 +162,7 @@ impl SessionToolExecutor {
             messages.send(send, Some(&sender)).await.map_err(send_error)
         })
         .await?;
+        drop(prompt.hold);
         let result = match answer {
             SessionSendAnswer::NotSent(words) => return Err(AgentToolError::Refused(words)),
             SessionSendAnswer::State { result, .. } => result,
@@ -154,8 +186,20 @@ impl SessionToolExecutor {
         }
         if let Some(ticket) = ticket {
             self.wait_answer(ticket).await
+        } else if let Some(created) = created {
+            Ok(created)
+        } else if matches!(result, SessionSendResult::Queued { .. })
+            && (target.origin.is_typed_in_terminal()
+                || !self
+                    .actions
+                    .messages
+                    .paused(target_session_id)
+                    .await
+                    .map_err(send_error)?)
+        {
+            Ok("Delivery is pending. Do not resend the message.".into())
         } else {
-            Ok(created.map_or_else(|| result.to_string(), |start| start.to_string()))
+            Ok(result.to_string())
         }
     }
 
@@ -270,4 +314,43 @@ pub(super) fn send_error(error: SessionSendError) -> AgentToolError {
         SessionSendError::Internal(error) => AgentToolError::Failed(error),
         other => AgentToolError::failed(other),
     }
+}
+
+pub(super) fn request_digest(
+    call: &CallbackToolInvocation,
+    request: &impl serde::Serialize,
+) -> ToolResult {
+    let run = call.terminal.is_none().then_some(call.run_id);
+    let provider = call.terminal.as_ref().map(|terminal| &terminal.provider);
+    crate::orchestration::session_messages::peers::digest(&(
+        call.tool_name.as_str(),
+        call.session_id,
+        run,
+        provider,
+        request,
+    ))
+    .map_err(send_error)
+}
+
+// The terminal bridge mints a run for each connection. Only the registered
+// conversation and the provider's tool id survive a repeat of that call.
+pub(super) fn message_id(call: &CallbackToolInvocation) -> ToolResult<QueueItemId> {
+    if let Some(terminal) = &call.terminal {
+        return Ok(
+            crate::orchestration::session_messages::peers::terminal_message_id(
+                &terminal.provider,
+                call.session_id,
+                &call.tool_call_id,
+            ),
+        );
+    }
+    if let Some(key) = call
+        .standing
+        .as_ref()
+        .and_then(|s| s.native_request_key.as_ref())
+    {
+        return QueueItemId::new(key.as_str()).map_err(AgentToolError::failed);
+    }
+    // The transport request number can name a different call on a new link.
+    Ok(QueueItemId::try_from(mint_uuid_v7()).expect("minted delivery id"))
 }

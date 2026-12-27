@@ -248,18 +248,7 @@ impl SessionMessageService {
         } else {
             self.original(&row).await?.state
         };
-        let words = match state {
-            State::Queued => "This message was already queued.",
-            State::Sent => "This message was already sent.",
-            State::Delivered => "This message was already delivered.",
-            State::Held => "This message is waiting for approval.",
-            State::Replied => "The other session already answered this message.",
-            State::NotDelivered | State::Refused => {
-                return Err(SessionSendError::Refused(
-                    "Delivery was not confirmed. The message was not sent again.".into(),
-                ));
-            }
-        };
+        let words = super::super::send::replay_words(state)?;
         Ok(Some(if row.binding.opening.is_some() {
             format!("Started session {}. {words}", row.binding.peer)
         } else {

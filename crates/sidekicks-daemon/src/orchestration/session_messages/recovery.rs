@@ -117,7 +117,7 @@ impl SessionMessageService {
         restored: MessageRecovery,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.restore_inboxes()?;
-        self.follow_restored(restored.waits);
+        self.follow_restored(restored.waits).await?;
         for (context, message) in restored.tasks {
             self.recover_task_result(&context, message).await?;
         }
@@ -131,7 +131,9 @@ impl SessionMessageService {
                 for mut send in pending {
                     if matches!(
                         send.state,
-                        SessionMessageState::Sent | SessionMessageState::Held
+                        SessionMessageState::Sent
+                            | SessionMessageState::Held
+                            | SessionMessageState::Queued
                     ) {
                         match service
                             .stop
@@ -182,9 +184,7 @@ impl SessionMessageService {
         let Some(context) = self.states.context(&message_id) else {
             return Ok(());
         };
-        let Some(kind) = send.content.as_ref() else {
-            return Ok(());
-        };
+        let message = matches!(send.content, Some(SessionMessageKind::Message { .. }));
         let target = send.target_session_id;
         let id = QueueItemId::new(&message_id)
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
@@ -235,13 +235,15 @@ impl SessionMessageService {
         }
         let receipt = match receipt {
             Some(receipt) => receipt,
-            None => self.provider_receipt(&context, kind, id, opening).await?,
+            None => {
+                self.provider_receipt(&context, message, id, opening)
+                    .await?
+            }
         };
         let reading = match receipt {
             SessionMessageReceipt::Delivered { turn_record } => SessionMessageReading::Delivered {
                 message_id,
-                turn_record: turn_record
-                    .filter(|_| matches!(kind, SessionMessageKind::Message { .. })),
+                turn_record: turn_record.filter(|_| message),
             },
             SessionMessageReceipt::Absent => SessionMessageReading::NotDelivered { message_id },
             SessionMessageReceipt::Unconfirmed => return Ok(()),
@@ -301,12 +303,12 @@ impl SessionMessageService {
     pub(super) async fn provider_receipt(
         &self,
         context: &SendContext,
-        kind: &SessionMessageKind,
+        message: bool,
         id: QueueItemId,
         opening: Option<RunId>,
     ) -> Result<SessionMessageReceipt, SessionSendError> {
         let listing = self.directory.read_entries().await?;
-        let Some(entry) = Self::recipient(&listing, context, kind) else {
+        let Some(entry) = Self::recipient(&listing, context, message) else {
             return Ok(SessionMessageReceipt::Unconfirmed);
         };
         let driver = self.directory.providers.lookup(&entry.provider)?;
@@ -329,7 +331,7 @@ impl SessionMessageService {
             })
             .await?;
         let current = self.directory.read_entries().await?;
-        let Some(owner) = Self::recipient(&current, context, kind) else {
+        let Some(owner) = Self::recipient(&current, context, message) else {
             return Ok(SessionMessageReceipt::Unconfirmed);
         };
         if owner.reference() != entry.reference() || owner.provider != entry.provider {

@@ -53,7 +53,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 
-use super::receipts::SendKey;
+use super::receipts::{SendKey, SendRequest};
 use super::{RunQueue, created_response_of};
 use crate::admission::Dispatch;
 use crate::admission::agent::{HelperParent, helper_followup};
@@ -80,6 +80,7 @@ pub struct BridgeMessage {
 
 // A new turn in an existing child conversation keeps its parent, including a workflow parent.
 struct ChildFollowup {
+    steer: Option<SendKey>,
     previous: RunId,
     discussion: Option<Box<Discussion>>,
     release: Option<LimitRelease>,
@@ -106,6 +107,10 @@ impl RunQueue {
         device_id: DeviceId,
         release: Option<LimitRelease>,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
+        let key = SendKey::new(
+            request.client_idempotency_key.clone(),
+            SendRequest::Steer(&request, &device_id, release.is_some()),
+        );
         let AgentChildRunSteerRequest {
             session_id,
             child_handle,
@@ -113,13 +118,8 @@ impl RunQueue {
             client_idempotency_key,
             replaces_queue_item_id,
         } = request;
-        if let Some(saved) = self
-            .read_saved_item(session_id, &client_idempotency_key)
-            .await?
-        {
-            if saved.child_handle.as_ref() != Some(&child_handle)
-                || saved.person_message().is_none()
-            {
+        if let Some(saved) = key.match_request(&self.pool, session_id, None).await? {
+            if saved.device_id.as_ref() != Some(&device_id) {
                 return Err(queue_item_not_found(saved.id).into());
             }
             return Ok(created_response_of(saved));
@@ -219,7 +219,7 @@ impl RunQueue {
                         provider_account_id,
                         run_config: self.admission.lead_run_config(session_id).await?,
                         body,
-                        client_idempotency_key: SendKey::internal(client_idempotency_key),
+                        client_idempotency_key: key,
                     };
                     let written = match replaces_queue_item_id {
                         Some(id) => self.sends.replace(&hold, id, message, device_id).await?,
@@ -259,6 +259,7 @@ impl RunQueue {
                 .dispatch(
                     AgentRunStart::Device { request, device_id },
                     Some(ChildFollowup {
+                        steer: Some(key),
                         previous: run_id,
                         discussion: None,
                         release,
@@ -274,7 +275,7 @@ impl RunQueue {
             run_id,
             child_handle,
             content,
-            SendKey::internal(client_idempotency_key),
+            key,
             Some(device_id),
             helper,
         );
@@ -283,11 +284,12 @@ impl RunQueue {
         } else {
             SendRoute::LiveRun
         };
+        let attempted = item.id;
         let saved = self
             .sends
             .send_child(&hold, item, replaces_queue_item_id, route, release, None)
             .await?;
-        if self.admission.reached_limit(session_id).await?.is_some() {
+        if saved.id != attempted || self.admission.reached_limit(session_id).await?.is_some() {
             return Ok(created_response_of(saved));
         }
         if resumes_held {
@@ -369,30 +371,44 @@ impl RunQueue {
             device_id,
             bridge,
         ) = match request {
-            AgentRunStart::Device { request, device_id } => match request {
-                AgentRunCreateRequest::Agent(request) => (
-                    request.session_id,
-                    Some(request.target_agent_id),
-                    None,
-                    request.parent_run_id,
-                    request.config,
-                    request.content,
-                    SendKey::internal(request.client_idempotency_key),
-                    Some(device_id),
-                    None,
-                ),
-                AgentRunCreateRequest::Definition(request) => (
-                    request.session_id,
-                    None,
-                    Some((request.target_definition_id, request.binding)),
-                    request.parent_run_id,
-                    request.config,
-                    request.content,
-                    SendKey::internal(request.client_idempotency_key),
-                    Some(device_id),
-                    None,
-                ),
-            },
+            AgentRunStart::Device { request, device_id } => {
+                let key = followup
+                    .as_mut()
+                    .and_then(|prior| prior.steer.take())
+                    .unwrap_or_else(|| {
+                        let id = match &request {
+                            AgentRunCreateRequest::Agent(start) => &start.client_idempotency_key,
+                            AgentRunCreateRequest::Definition(start) => {
+                                &start.client_idempotency_key
+                            }
+                        };
+                        SendKey::new(id.clone(), SendRequest::Start(&request, &device_id))
+                    });
+                match request {
+                    AgentRunCreateRequest::Agent(request) => (
+                        request.session_id,
+                        Some(request.target_agent_id),
+                        None,
+                        request.parent_run_id,
+                        request.config,
+                        request.content,
+                        key,
+                        Some(device_id),
+                        None,
+                    ),
+                    AgentRunCreateRequest::Definition(request) => (
+                        request.session_id,
+                        None,
+                        Some((request.target_definition_id, request.binding)),
+                        request.parent_run_id,
+                        request.config,
+                        request.content,
+                        key,
+                        Some(device_id),
+                        None,
+                    ),
+                }
+            }
             AgentRunStart::Bridge {
                 session_id,
                 caller,
@@ -427,8 +443,10 @@ impl RunQueue {
                 )
             }
         };
-        let from_device = device_id.is_some();
-        if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
+        if let Some(saved) = self
+            .saved_dispatch(session_id, &key, device_id.as_ref())
+            .await?
+        {
             return Ok(saved);
         }
         self.refuse_unchangeable(session_id).await?;
@@ -459,7 +477,10 @@ impl RunQueue {
             None => (None, None, None, None),
         };
         let hold = self.session_lock.hold_checked(session_id).await?;
-        if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
+        if let Some(saved) = self
+            .saved_dispatch(session_id, &key, device_id.as_ref())
+            .await?
+        {
             return Ok(saved);
         }
         QueueError::check_admission(cancel.as_ref())?;
@@ -631,12 +652,12 @@ impl RunQueue {
         &self,
         session_id: SessionId,
         key: &SendKey,
-        from_device: bool,
+        device: Option<&DeviceId>,
     ) -> Result<Option<(AgentRunCreateResponse, QueueItemRecord)>, QueueError> {
         let Some(item) = key.read_for(&self.pool, session_id, true).await? else {
             return Ok(None);
         };
-        if item.device_id.is_some() != from_device {
+        if item.device_id.as_ref() != device {
             return Err(queue_item_not_found(item.id).into());
         }
         self.dispatch_receipt(item).await.map(Some)

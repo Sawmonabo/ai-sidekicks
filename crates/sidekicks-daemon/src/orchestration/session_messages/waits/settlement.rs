@@ -14,7 +14,7 @@ use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_session::directory::lookups::session_exists_statement;
 use sidekicks_session::messaging::paused_queue::MessageSource;
 use sidekicks_session::messaging::waits::{SessionWaitStore, WaitTarget};
-use sidekicks_session::run::read::RunStateReader;
+use sidekicks_session::run::read::{RunParentage, RunStateReader};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
@@ -33,6 +33,22 @@ struct Settlement {
 }
 
 impl SessionMessageService {
+    pub(super) async fn wait_owner(
+        &self,
+        key: &WaitKey,
+        run: RunId,
+    ) -> Result<Option<RunParentage>, SessionSendError> {
+        let session = key.0;
+        self.directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok(RunStateReader::new(reader)
+                    .read_run_parentage(&run)?
+                    .filter(|row| row.session_id == session))
+            })
+            .await
+    }
+
     pub(super) async fn child_wait(
         &self,
         key: &WaitKey,
@@ -41,17 +57,8 @@ impl SessionMessageService {
         let Some(run) = key.2 else {
             return Ok(None);
         };
-        let session = key.0;
-        let parentage = || {
-            self.directory.pool.read(ReadLength::Short, move |reader| {
-                Ok::<_, SessionSendError>(
-                    RunStateReader::new(reader)
-                        .read_run_parentage(&run)?
-                        .filter(|row| row.session_id == session),
-                )
-            })
-        };
-        if parentage()
+        if self
+            .wait_owner(key, run)
             .await?
             .is_some_and(|row| row.parent_run_id.is_none())
         {
@@ -62,7 +69,11 @@ impl SessionMessageService {
             .wait_on_child(run, wake.to_string())
             .ok_or(SessionSendError::Denied)?;
         // A final hook can race the first read. Only the original child can take this result.
-        if parentage().await?.is_none_or(|row| row.state.is_terminal()) {
+        if self
+            .wait_owner(key, run)
+            .await?
+            .is_none_or(|row| row.state.is_terminal())
+        {
             registration.ended().cancel();
         }
         Ok(Some(Arc::new(registration)))

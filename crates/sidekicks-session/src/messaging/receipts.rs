@@ -1,0 +1,255 @@
+//! Bind local requests to their first handoff, including endpoints without a session log.
+
+use std::borrow::Cow;
+
+use rusqlite::{Connection, OptionalExtension};
+use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::{
+    SessionMessageKind, SessionMessageOrigin, SessionMessageState, SessionMessageUpdatedPayload,
+};
+use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
+use sidekicks_store::database::stored_column::{optional_text_column, text_column};
+
+use super::paused_queue::{is_open_send, open_send_statement};
+
+/// A hosted caller keeps its receipt even if the target no longer exists.
+pub const PURGE: &str = "DELETE FROM session_local_receipts WHERE source_session_id = @sessionId";
+
+/// Remove the private disposition when either endpoint is erased.
+pub const PURGE_TERMINAL: &str = "DELETE FROM session_terminal_receipts
+    WHERE source_session_id = @sessionId OR target_session_id = @sessionId";
+
+/// A start claims its delivery key before creation. Only an admitted request
+/// has a message receipt, possibly in the receiving session alone.
+pub struct Submission {
+    /// Original caller.
+    pub source: SessionId,
+    /// Original recipient after choosing or creating it.
+    pub target: Option<SessionId>,
+    /// Canonical operation and arguments, including the actor.
+    pub digest: String,
+    /// The key given to session creation or fork.
+    pub creation_key: Option<ClientUuid>,
+    /// The original start answer, independent of later edits.
+    pub created: Option<String>,
+    /// The selected checkout while waiting to submit the first prompt.
+    pub checkout: Option<String>,
+    /// Whether a first message receipt committed.
+    pub admitted: bool,
+}
+
+/// Check for a conflicting session message before admitting an ordinary queue item.
+pub fn addressed(
+    reader: &Connection,
+    source: SessionId,
+    key: &ClientUuid,
+) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM session_local_receipts
+        WHERE message_id = ?1 AND source_session_id = ?2)",
+        )?
+        .query_row([key.as_str(), source.text().as_str()], |row| row.get(0))
+}
+
+/// Look up the original route before resolving a name or opening another waiter.
+pub fn submission(reader: &Connection, id: QueueItemId) -> rusqlite::Result<Option<Submission>> {
+    reader
+        .prepare_cached(
+            "SELECT source_session_id, target_session_id, request_digest,
+            creation_key, creation_result, checkout, admitted
+        FROM session_local_receipts WHERE message_id = ?1",
+        )?
+        .query_row([id.to_string()], |row| {
+            Ok(Submission {
+                source: text_column(row, 0, |text| SessionId::new(&text))?,
+                target: optional_text_column(row, 1, |text| SessionId::new(&text))?,
+                digest: row.get(2)?,
+                creation_key: optional_text_column(row, 3, ClientUuid::new)?,
+                created: row.get(4)?,
+                checkout: row.get(5)?,
+                admitted: row.get(6)?,
+            })
+        })
+        .optional()
+}
+
+/// A start reserves before creation. Other sends claim their key with the queued event.
+/// An intervening ordinary or child send rolls back the entire admission.
+pub fn claim(
+    id: QueueItemId,
+    source: SessionId,
+    digest: &str,
+    destination: Destination<'_>,
+) -> WriteStatement {
+    let (target, key) = match destination {
+        Destination::Start(key) => (None, Some(key.as_str())),
+        Destination::Send(target) => (Some(target.to_string()), None),
+    };
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "INSERT INTO session_local_receipts
+          (message_id,source_session_id,target_session_id,request_digest,creation_key,admitted)
+          SELECT @id,@source,@target,@digest,@key,@target IS NOT NULL
+          WHERE NOT EXISTS (SELECT 1 FROM queue_items
+             WHERE session_id=@source AND client_idempotency_key=@id)
+          AND NOT EXISTS (SELECT 1 FROM session_peer_deliveries WHERE message_id=@id)",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", &id.to_string()),
+            text_binding("@source", source.text().as_str()),
+            text_binding("@digest", digest),
+            nullable_text_binding("@target", target.as_deref()),
+            nullable_text_binding("@key", key),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Only a start can reserve a key before it knows its destination.
+pub enum Destination<'a> {
+    /// An existing receiving session.
+    Send(SessionId),
+    /// A creation or fork with its own key.
+    Start(&'a ClientUuid),
+}
+
+/// Save the creation result and first checkout before staging files.
+pub fn created(
+    id: QueueItemId,
+    key: &ClientUuid,
+    target: SessionId,
+    result: &str,
+    checkout: Option<&str>,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE session_local_receipts SET target_session_id=@target,
+            creation_result=@result, checkout=@checkout
+            WHERE message_id=@id AND creation_key=@key AND target_session_id IS NULL",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", &id.to_string()),
+            text_binding("@key", key.as_str()),
+            text_binding("@target", target.text().as_str()),
+            text_binding("@result", result),
+            nullable_text_binding("@checkout", checkout),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Only this unchanged start and original recipient can admit the first prompt.
+pub fn admit_start(id: QueueItemId, target: SessionId, digest: &str) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE session_local_receipts SET admitted=1, checkout=NULL
+            WHERE message_id=@id AND request_digest=@digest AND target_session_id=@target
+            AND admitted=0 AND creation_result IS NOT NULL",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", &id.to_string()),
+            text_binding("@digest", digest),
+            text_binding("@target", target.text().as_str()),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// A terminal-only delivery has no event on either endpoint. Only its original
+/// route may consume the disposition. A different route cannot insert the same id.
+pub fn terminal(
+    reader: &Connection,
+    message: &str,
+    source: SessionId,
+    target: SessionId,
+    origin: SessionMessageOrigin,
+) -> rusqlite::Result<Option<(WireInstant, SessionMessageState)>> {
+    let receipt = reader
+        .prepare_cached(
+            "SELECT created_at, terminal_state FROM session_terminal_receipts
+         WHERE message_id=?1 AND source_session_id=?2 AND target_session_id=?3",
+        )?
+        .query_row(
+            [message, source.text().as_str(), target.text().as_str()],
+            |row| {
+                let (sender, state): (SessionMessageOrigin, SessionMessageState) =
+                    text_column(row, 1, |text| serde_json::from_str(&text))?;
+                Ok((text_column(row, 0, WireInstant::try_from)?, sender, state))
+            },
+        )
+        .optional()?;
+    Ok(receipt.and_then(|(time, sender, state)| (sender == origin).then_some((time, state))))
+}
+
+/// Commit a terminal disposition and its place in the ordinary provider follow-up
+/// index together. The provider already owns the words, including any answer.
+pub fn terminal_progress(
+    mut send: SessionMessageUpdatedPayload,
+    time: &WireInstant,
+    initial: bool,
+) -> Result<Vec<WriteStatement>, serde_json::Error> {
+    let id = send.message_id.as_str();
+    let mut bindings = vec![
+        text_binding("@id", id),
+        text_binding("@source", &send.source_session_id),
+        text_binding("@target", send.target_session_id.text().as_str()),
+        text_binding(
+            "@state",
+            &serde_json::to_string(&(send.sender_origin, send.state))?,
+        ),
+    ];
+    let sql = if initial {
+        bindings.push(text_binding("@time", time.as_str()));
+        "INSERT INTO session_terminal_receipts
+         (message_id,source_session_id,target_session_id,created_at,terminal_state)
+         VALUES(@id,@source,@target,@time,@state)"
+    } else {
+        "UPDATE session_terminal_receipts SET terminal_state=@state WHERE message_id=@id
+         AND source_session_id=@source AND target_session_id=@target"
+    };
+    let mut writes = vec![
+        WriteStatement {
+            sql: Cow::Borrowed(sql),
+            bindings: StatementBindings::Named(bindings),
+            expected_row_count: Some(1),
+        },
+        open_send_statement(&send, id, id),
+    ];
+    if is_open_send(&send) {
+        // Terminal display labels can be previews of a private first message.
+        send.source_name.clone_from(&send.source_session_id);
+        send.target_name = send.target_session_id.to_string();
+        send.reason = None;
+        send.attachments.clear();
+        send.content = match send.content {
+            Some(SessionMessageKind::Message {
+                sender_level,
+                hop_chain,
+                ..
+            }) => Some(SessionMessageKind::Message {
+                sender_level,
+                hop_chain,
+                body: String::new(),
+            }),
+            _ => None,
+        };
+        writes.push(WriteStatement {
+            sql: Cow::Borrowed(
+                "UPDATE session_open_sends SET terminal_route=@route
+              WHERE message_id=@id AND source_event_id=@id AND latest_event_id=@id",
+            ),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@id", id),
+                text_binding("@route", &serde_json::to_string(&send)?),
+            ]),
+            expected_row_count: Some(1),
+        });
+    }
+    Ok(writes)
+}

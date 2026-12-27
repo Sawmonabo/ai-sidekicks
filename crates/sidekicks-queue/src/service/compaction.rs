@@ -50,7 +50,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::RunQueue;
-use super::receipts::{LeadRequest, SendKey};
+use super::receipts::{SendKey, SendRequest};
 use crate::admission::compactions::{FirstCompaction, QueuedCompactions};
 use crate::delivery::run_end::failed_delivery;
 use crate::delivery::{CompactionCall, LeadHoldId};
@@ -148,7 +148,7 @@ impl RunQueue {
             session_id,
             client_idempotency_key: key,
         } = request;
-        let key = SendKey::lead(key, LeadRequest::Compaction);
+        let key = SendKey::new(key, SendRequest::Compaction);
         let first = loop {
             if let Some(saved) = key.read(&self.pool, session_id).await? {
                 return Ok(held_of(&saved));

@@ -25,7 +25,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::machine::local::read_local_machine;
 
 use super::directory::{Computers, Owner, unavailable, until_lost};
-use super::send::{PeerPrompt, alias, message_id};
+use super::send::{PeerPrompt, alias};
 use super::{
     AgentToolError, Authority, Endpoint, Peers, SessionToolExecutor, ToolResult, peer_result,
 };
@@ -81,12 +81,12 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         listing: &SessionDirectoryListing,
         request: &SessionStartArguments,
+        id: QueueItemId,
     ) -> ToolResult<Option<String>> {
         if request.computer.is_none() && request.from_session.is_none() {
             return Ok(None);
         }
         let level = acting_level(call)?;
-        let id = message_id(call)?;
         let hash = digest(request).map_err(send_error)?;
         let messages = &self.actions.messages;
         if let Some(answer) = messages

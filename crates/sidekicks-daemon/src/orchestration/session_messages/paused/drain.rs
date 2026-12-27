@@ -225,7 +225,12 @@ impl SessionMessageService {
         else {
             return Ok(SessionMessageReceipt::Unconfirmed);
         };
-        self.provider_receipt(context, &delivery.kind, delivery.message_id, opening)
-            .await
+        self.provider_receipt(
+            context,
+            matches!(delivery.kind, SessionMessageKind::Message { .. }),
+            delivery.message_id,
+            opening,
+        )
+        .await
     }
 }

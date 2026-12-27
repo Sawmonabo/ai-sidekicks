@@ -8,7 +8,6 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
-use sidekicks_provider::driver::session_messages::{SessionMessageKind, SessionWaitEnd};
 use sidekicks_provider::port::run_state_publisher::RunStatePublisher;
 use sidekicks_provider::port::session_message_reading_publisher::{
     DeliveryBoundary, DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
@@ -68,6 +67,8 @@ pub(crate) struct SessionMessageService {
     pub(crate) appender: Arc<SessionEventAppender>,
     /// Refreshes both sessions' previews after a message changes.
     pub(crate) list_feed: Arc<SessionListFeed>,
+    /// Serialize a native request through creation and admission, never through a local wait.
+    pub(crate) submissions: KeyedLock<sidekicks_contracts::run::queue::QueueItemId>,
     /// Orders handoffs, pause changes and queue drains for the same sessions.
     pub(crate) deliveries: KeyedLock<SessionId>,
     open_sessions: Arc<OpenSessions>,
@@ -131,6 +132,7 @@ impl SessionMessageService {
             interventions: Arc::downgrade(&session.interventions),
             run_states: session.run_safety_holds.clone(),
             deliveries: KeyedLock::new(),
+            submissions: KeyedLock::new(),
             open_sessions: Arc::clone(&session.open_sessions),
             sessions: Arc::downgrade(&session.provider_sessions),
             queue: Arc::downgrade(&session.queue),
@@ -197,8 +199,27 @@ impl SessionMessageService {
                 .as_deref()
                 .and_then(|id| sidekicks_contracts::run::id::RunId::new(id).ok())
         };
-        if !self.record_state(&change, receiver_run_id).await? {
-            return Ok(());
+        let mut delay = std::time::Duration::from_secs(1);
+        loop {
+            match self.record_state(&change, receiver_run_id).await {
+                Ok(false) => return Ok(()),
+                Ok(true) => break,
+                Err(error) if change.end.is_some() => {
+                    // The original remains open. Retry the same answer after releasing
+                    // both delivery holds, checking its durable id before any handoff.
+                    tracing::warn!(%error, "retrying the original session reply");
+                    if self
+                        .stop
+                        .run_until_cancelled(tokio::time::sleep(delay))
+                        .await
+                        .is_none()
+                    {
+                        return Ok(());
+                    }
+                    delay = (delay * 2).min(std::time::Duration::from_secs(30));
+                }
+                Err(error) => return Err(error),
+            }
         }
         // The authenticated source computer consumes this answer via the
         // delivery receipt. Its scoped id is never a local reply address.
@@ -209,41 +230,14 @@ impl SessionMessageService {
             return Ok(());
         }
         if context.waiting && change.state == SessionMessageState::Delivered {
-            self.follow_delivery(&change.message_id, context, change.turn_record.clone())
-                .await?;
-        }
-        let Some(sender) = context.source.peer_id() else {
-            return Ok(());
-        };
-        if self.finish_wait(&change).await?
-            || context.waiting
-            || sender == context.target_session_id
-        {
-            return Ok(());
-        }
-        let body = match change.end {
-            Some(SessionWaitEnd::Finished { answer }) if !answer.is_empty() => answer,
-            Some(SessionWaitEnd::Failed { notice }) => notice,
-            _ => return Ok(()),
-        };
-        self.arrive(
-            sender,
-            matches!(
-                context.source,
-                sidekicks_session::messaging::paused_queue::MessageSource::Terminal(_)
-            ),
-            sidekicks_session::messaging::paused_queue::MessageSource::peer(
-                context.target_session_id,
-                context.is_terminal_target,
-            ),
-            context.target_name.clone(),
-            SessionMessageKind::Answer { body },
-            sidekicks_contracts::run::queue::QueueItemId::try_from(
-                sidekicks_contracts::wire::id::mint_uuid_v7(),
+            self.follow_delivery(
+                &change.message_id,
+                context,
+                change.turn_record.clone().filter(|_| change.starts_turn),
             )
-            .expect("a minted reply id"),
-        )
-        .await
+            .await?;
+        }
+        self.finish_wait(&change).await
     }
 }
 

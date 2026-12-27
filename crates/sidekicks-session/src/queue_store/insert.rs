@@ -24,14 +24,16 @@ static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
         "INSERT INTO queue_items
     (id, session_id, state, payload, target_run_id, device_id, child_handle, position,
      client_idempotency_key, request_digest, continue_at_version, created_at, updated_at)
-  VALUES (@id, @session_id, '{}', @payload, @target_run_id, @device_id, @child_handle,
+  SELECT @id, @session_id, '{}', @payload, @target_run_id, @device_id, @child_handle,
     COALESCE(
       (SELECT position FROM queue_items WHERE id = @replaces_id),
       (SELECT MAX(position) + 1 FROM queue_items
         WHERE session_id = @session_id AND {}),
       0),
     @client_idempotency_key, @request_digest, (SELECT continue_at_version FROM queue_items
-        WHERE id = @replaces_id AND target_run_id = @target_run_id), @now, @now)
+        WHERE id = @replaces_id AND target_run_id = @target_run_id), @now, @now
+  WHERE NOT EXISTS (SELECT 1 FROM session_local_receipts
+      WHERE message_id = @client_idempotency_key AND source_session_id = @session_id)
   ON CONFLICT (session_id, client_idempotency_key) DO NOTHING RETURNING position",
         <&'static str>::from(QueueItemState::Queued),
         *DELIVERY_TARGET_SQL

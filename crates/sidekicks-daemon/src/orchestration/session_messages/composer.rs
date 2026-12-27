@@ -11,6 +11,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{
     SessionShape, SessionState, UNTITLED_CHAT_NAME, UNTITLED_PROJECT_NAME,
 };
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
@@ -19,6 +20,7 @@ use sidekicks_provider::driver::session_messages::{
 };
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::messaging::paused_queue::MessageSource;
+use sidekicks_session::messaging::receipts::{self, Destination};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::SessionMessageService;
@@ -31,6 +33,7 @@ impl SessionMessageService {
         &self,
         request: AgentQueueItemCreateRequest,
         target: SessionId,
+        device_id: DeviceId,
         queue: &RunQueue,
     ) -> Result<AgentQueueItemCreateResponse, HandlerError> {
         let sender = request.session_id;
@@ -43,12 +46,22 @@ impl SessionMessageService {
             .expect("a client UUID is a queue item id");
         let from = SessionMessageSender::Person(sender);
         let to = SessionMessageTarget::Hosted(target);
-        let (created_at, result) = if let Some(saved) = self
-            .receipt(queue_item_id, &from, &to, MessageSource::Hosted(sender))
+        let _submission = self.submissions.acquire(queue_item_id).await;
+        let digest = RunQueue::addressed_digest(&request, &device_id);
+        let prior = self
+            .local_submission(queue_item_id, sender, digest.as_str())
             .await
-            .map_err(send_error)?
-        {
-            saved
+            .map_err(send_error)?;
+        let (created_at, result) = if let Some(saved) = prior {
+            if saved.target != Some(target) || !saved.admitted {
+                return Err(refused(
+                    "This message ID already belongs to another delivery.".into(),
+                ));
+            }
+            self.receipt(queue_item_id, &from, &to, MessageSource::Hosted(sender))
+                .await
+                .map_err(send_error)?
+                .ok_or_else(|| refused("The original delivery could not be confirmed.".into()))?
         } else {
             queue.refuse_unchangeable(sender).await?;
             if sender == target {
@@ -105,7 +118,7 @@ impl SessionMessageService {
                         .map(|mention| mention.session_id)
                         .collect(),
                 ),
-                composer_attachments: ids.clone(),
+                composer_attachments: ids,
             };
             let content = request.content.as_str();
             // Both plain and quoted relative files have a reserved prefix. A session name
@@ -124,19 +137,21 @@ impl SessionMessageService {
                     remainder.is_empty() || remainder.starts_with(char::is_whitespace)
                 })
                 .map_or(content, str::trim_start);
-            if body.is_empty() && ids.is_empty() {
+            if body.is_empty() && context.composer_attachments.is_empty() {
                 return Err(refused("Write a message or attach a file.".to_owned()));
             }
             let send = SessionMessageSend {
                 context,
                 message_id: queue_item_id,
+                claim: receipts::claim(
+                    queue_item_id,
+                    sender,
+                    digest.as_str(),
+                    Destination::Send(target),
+                ),
                 sender_level: self.level(sender).await.map_err(send_error)?,
                 body: body.to_owned(),
-                files: if ids.is_empty() {
-                    Vec::new()
-                } else {
-                    self.files(sender, ids).await.map_err(send_error)?
-                },
+                files: Vec::new(),
             };
             match self.send(send, None).await.map_err(send_error)? {
                 SessionSendAnswer::NotSent(reason)

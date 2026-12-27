@@ -3,7 +3,9 @@
 
 use serde::Serialize;
 use sidekicks_contracts::canonical_json::digest_canonical_json;
+use sidekicks_contracts::orchestration::AgentRunCreateRequest;
 use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_contracts::run::children::AgentChildRunSteerRequest;
 use sidekicks_contracts::run::queue::{AgentQueueItemCreateRequest, PlanMessage};
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
@@ -27,9 +29,13 @@ pub(super) enum MessageSource {
 /// A queued review, plan or compaction can itself be retried through the
 /// message API. Preserve the original method even when the resulting body agrees.
 #[derive(Serialize)]
-pub(super) enum LeadRequest<'a> {
+pub(super) enum SendRequest<'a> {
     /// The exact input the person accepted.
     Message(&'a AgentQueueItemCreateRequest, &'a DeviceId, MessageSource),
+    /// The original helper, including when its parent takes the follow-up.
+    Steer(&'a AgentChildRunSteerRequest, &'a DeviceId, bool),
+    /// A device opening a new helper run.
+    Start(&'a AgentRunCreateRequest, &'a DeviceId),
     /// A plan verdict, independent of generated transcript pointers.
     Plan(&'a PlanMessage, &'a DeviceId),
     /// The requested review target.
@@ -38,8 +44,14 @@ pub(super) enum LeadRequest<'a> {
     Compaction,
 }
 
-/// One queue key and the request it identifies. Helper and limit
-/// continuations have their own routing and never authorize a lead retry.
+impl SendRequest<'_> {
+    fn digest(self) -> Sha256Hex {
+        digest_canonical_json(&serde_json::json!(self))
+            .expect("a typed send request has bounded nesting")
+    }
+}
+
+/// One queue key and the request it identifies, independent of the final route.
 #[derive(Clone)]
 pub(crate) struct SendKey {
     /// The sender's session-scoped key.
@@ -50,12 +62,10 @@ pub(crate) struct SendKey {
 
 impl SendKey {
     /// Identify the original action without persisting a second copy of the message.
-    pub(super) fn lead(id: ClientUuid, request: LeadRequest<'_>) -> Self {
-        let digest = digest_canonical_json(&serde_json::json!(request))
-            .expect("a typed lead request has bounded nesting");
+    pub(super) fn new(id: ClientUuid, request: SendRequest<'_>) -> Self {
         Self {
             id,
-            digest: Some(digest),
+            digest: Some(request.digest()),
         }
     }
 
@@ -82,19 +92,42 @@ impl SendKey {
         session: SessionId,
         child: bool,
     ) -> Result<Option<QueueItemRecord>, QueueError> {
+        self.match_request(pool, session, Some(child)).await
+    }
+
+    // A steer can be routed through the parent lead or through a helper.
+    pub(super) async fn match_request(
+        &self,
+        pool: &DatabaseReadPool,
+        session: SessionId,
+        child: Option<bool>,
+    ) -> Result<Option<QueueItemRecord>, QueueError> {
         let key = self.clone();
         pool.read(ReadLength::Short, move |reader| {
             let Some((item, digest)) = QueueItemReader::new(reader).receipt(&session, &key.id)?
             else {
+                if sidekicks_session::messaging::receipts::addressed(reader, session, &key.id)? {
+                    let id = sidekicks_contracts::run::queue::QueueItemId::new(key.id.as_str())
+                        .expect("a client UUID is a queue id");
+                    return Err(queue_item_not_found(id).into());
+                }
                 return Ok(None);
             };
             if digest.as_deref() != key.digest.as_ref().map(Sha256Hex::as_str)
-                || (key.digest.is_some() && item.child_handle.is_some() != child)
+                || (key.digest.is_some()
+                    && child.is_some_and(|child| item.child_handle.is_some() != child))
             {
                 return Err(queue_item_not_found(item.id).into());
             }
             Ok(Some(item))
         })
         .await
+    }
+}
+
+impl super::RunQueue {
+    /// Bind an addressed submission to the same unexpanded request and device as a lead send.
+    pub fn addressed_digest(request: &AgentQueueItemCreateRequest, device: &DeviceId) -> Sha256Hex {
+        SendRequest::Message(request, device, MessageSource::Person).digest()
     }
 }

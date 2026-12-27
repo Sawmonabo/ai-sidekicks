@@ -1,6 +1,7 @@
 //! A session's pause, delivery and resume share a gate. New sends cannot pass the queue's
 //! head, and a provider reading cannot overtake the event declaring the send.
 
+mod admission;
 mod drain;
 mod events;
 
@@ -55,7 +56,10 @@ pub(super) enum Progress<'a> {
         &'a [WriteStatement],
         &'a sidekicks_store::events::log_service::admission::AppendCancellation,
     ),
-    Pending(&'a ToolSender),
+    Submission {
+        tool: Option<&'a ToolSender>,
+        claim: Option<&'a WriteStatement>,
+    },
     Continued(&'a HeldMessage),
     Reading(&'a str),
     Recovering(&'a str),
@@ -167,7 +171,7 @@ impl SessionMessageService {
             .await
     }
 
-    pub(super) async fn paused(&self, target: SessionId) -> Result<bool, SessionSendError> {
+    pub(crate) async fn paused(&self, target: SessionId) -> Result<bool, SessionSendError> {
         Ok(self
             .lead_run(target)
             .await?
@@ -268,55 +272,11 @@ impl SessionMessageService {
         Ok(())
     }
 
-    /// Hand a delivery to a running or idle receiver, or queue it without waking a paused one.
-    pub(super) async fn deliver(
-        &self,
-        delivery: SessionMessageDelivery,
-        context: &SendContext,
-        sender: Option<&ToolSender>,
-    ) -> Result<(WireInstant, SessionMessageSent), SessionSendError> {
-        let id = delivery.message_id.to_string();
-        let target = context.target_session_id;
-        let app_record = !context.is_terminal_target || context.composer_mentions.is_some();
-        let result = if app_record && !self.accepting(target).await? {
-            SessionMessageSent::Refused {
-                words: "The receiving session is closed or deleted.".to_owned(),
-            }
-        } else if !context.is_terminal_target && self.paused(target).await? {
-            admit_sender(sender).await?;
-            SessionMessageSent::Queued
-        } else {
-            // A continue may have moved to running just before the gate opened.
-            if !context.is_terminal_target {
-                self.drain_running(target).await?;
-            }
-            let new_message = matches!(delivery.kind, SessionMessageKind::Message { .. });
-            self.hand_over(delivery.clone(), context, sender, new_message)
-                .await?
-        };
-        let (state, reason) = initial_state(&result);
-        let send = payload_of(delivery, context, state, reason);
-        // After the driver accepts the message its receipt belongs to the delivery.
-        let progress = match sender {
-            Some(held) if result != SessionMessageSent::Sent => Progress::Pending(held),
-            _ => Progress::Initial(
-                sender
-                    .and_then(|sender| sender.wait.as_ref())
-                    .map_or(&[], std::slice::from_ref),
-            ),
-        };
-        let created_at = self.write_move(send, context, None, progress).await?;
-        if result == SessionMessageSent::Queued {
-            self.states.queued(&id);
-        }
-        Ok((created_at, result))
-    }
-
     // The same conversation must own both the receipt lookup and the next handoff.
     pub(super) fn recipient<'a>(
         listing: &'a SessionDirectoryListing,
         context: &SendContext,
-        kind: &SessionMessageKind,
+        message: bool,
     ) -> Option<&'a SessionDirectoryEntry> {
         let target = context.target_session_id;
         listing.entries.iter().find(|entry| {
@@ -333,7 +293,7 @@ impl SessionMessageService {
                 && context
                     .selected_conversation
                     .is_none_or(|reference| entry.reference() == Some(reference))
-                && (!matches!(kind, SessionMessageKind::Message { .. })
+                && (!message
                     || context
                         .source
                         .peer_id()
@@ -363,7 +323,11 @@ impl SessionMessageService {
                 return Ok(SessionMessageSent::Queued);
             }
         }
-        let Some(entry) = Self::recipient(&listing, context, &delivery.kind) else {
+        let Some(entry) = Self::recipient(
+            &listing,
+            context,
+            matches!(delivery.kind, SessionMessageKind::Message { .. }),
+        ) else {
             if let Some(changed) = task_changed {
                 self.wait_for_writer(target, false, Some(changed))?;
                 return Ok(SessionMessageSent::Queued);
@@ -457,9 +421,7 @@ impl SessionMessageService {
                 return self.record_remote_terminal(change).await;
             }
             // A reply still in flight when an exchange was interrupted cannot restart it.
-            return Ok(
-                matches!(context.source, MessageSource::Terminal(_)) && context.is_terminal_target
-            );
+            return Ok(false);
         };
         send.state = change.state;
         send.reason.clone_from(&change.reason);
@@ -477,9 +439,14 @@ impl SessionMessageService {
         {
             return Ok(false);
         }
+        // Keep the original open until the opposite handoff owns its receipt.
+        // A crash between these writes follows the same turn and finds the same answer id.
+        if let Some(reply) = change.reply() {
+            self.arrive_held(&_hold, reply).await?;
+        }
         self.write_move(send, context, receiver_run_id, Progress::Reading(&event_id))
             .await?;
-        if change.state == SessionMessageState::Queued {
+        if change.state == SessionMessageState::Queued && !context.is_terminal_target {
             self.states.queued(&change.message_id);
             self.drain(target).await?;
         }
@@ -501,7 +468,7 @@ impl SessionMessageService {
         let target = context.target_session_id;
         let initial = matches!(
             progress,
-            Progress::Initial(_) | Progress::Pending(_) | Progress::Peer(..)
+            Progress::Initial(_) | Progress::Submission { .. } | Progress::Peer(..)
         );
         let arrival = (!initial
             && !context.is_terminal_target
@@ -545,16 +512,10 @@ impl SessionMessageService {
             {
                 return Err(SessionSendError::Denied);
             }
-            if matches!(context.source, MessageSource::Terminal(_))
-                && context.is_terminal_target
-                && let Progress::Initial([wait]) = progress
-            {
-                self.writer
-                    .write(vec![wait.clone()])
-                    .await
-                    .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
+            if !context.is_terminal_target {
+                return Err(SessionSendError::Denied);
             }
-            return Ok(WireInstant::now());
+            return self.write_terminal(send, context, progress, initial).await;
         };
         let created_at = WireInstant::try_from(envelope.occurred_at.as_str().to_owned())
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
@@ -597,9 +558,10 @@ impl SessionMessageService {
                 writes.extend_from_slice(receipt);
                 envelope.id.as_str()
             }
-            Progress::Pending(tool) => {
+            Progress::Submission { tool, claim } => {
+                writes.extend(claim.cloned());
                 if send.state == SessionMessageState::Queued {
-                    writes.extend(tool.wait.clone());
+                    writes.extend(tool.and_then(|sender| sender.wait.clone()));
                 }
                 envelope.id.as_str()
             }
@@ -607,14 +569,18 @@ impl SessionMessageService {
             Progress::Continued(held) => held.source_event_id.as_str(),
         };
         if send.state == SessionMessageState::Delivered {
-            let run = send.receiver_run_id.map(|id| id.to_string());
+            // A steer can carry the run that absorbed it without opening a turn.
+            let run = send
+                .receiver_run_id
+                .filter(|_| send.starts_turn)
+                .map(|id| id.to_string());
             writes.extend(super::waits::wait_receipt(
                 context,
                 &send.message_id,
                 send.turn_record.as_deref().or(run.as_deref()),
             ));
         }
-        if send.state == SessionMessageState::Queued {
+        if send.state == SessionMessageState::Queued && !context.is_terminal_target {
             writes.push(session_takes_messages_statement(&target));
             // A provider explicitly returning a message has not taken it.
             // Only recovery of a lost answer transfers a pending reservation.
@@ -676,7 +642,10 @@ impl SessionMessageService {
                 send.reason.as_deref(),
             ));
         }
-        if let Progress::Pending(tool) = progress {
+        if let Progress::Submission {
+            tool: Some(tool), ..
+        } = progress
+        {
             events[0].1.cancel_before_queue = Some(tool.cancel.clone());
         }
         if let Progress::Peer(_, cancel) = progress {

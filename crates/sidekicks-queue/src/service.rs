@@ -62,7 +62,7 @@ use tokio_util::task::TaskTracker;
 use self::answer_continue::HaltedRunRecord;
 use self::compaction::{CompactionsAtRest, HoldSessionAwake};
 use self::lead_hold::QueueLeadFreeRunner;
-use self::receipts::{LeadRequest, MessageSource, SendKey};
+use self::receipts::{MessageSource, SendKey, SendRequest};
 use crate::admission::compactions::QueuedCompactions;
 use crate::admission::refused_turn_cut::RefusedTurnCuts;
 use crate::admission::{QUEUE_DELIVERY_TIMEOUT, QueueAdmission, QueueAdmissionDeps, RunOpenings};
@@ -454,9 +454,9 @@ impl RunQueue {
         source: MessageSource,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
         let session_id = request.session_id;
-        let key = SendKey::lead(
+        let key = SendKey::new(
             request.client_idempotency_key.clone(),
-            LeadRequest::Message(&request, &device_id, source),
+            SendRequest::Message(&request, &device_id, source),
         );
         let read = if matches!(source, MessageSource::Undo)
             || request.replaces_queue_item_id.is_some()
@@ -570,7 +570,7 @@ impl RunQueue {
             client_idempotency_key: key,
             target,
         } = request;
-        let key = SendKey::lead(key, LeadRequest::Review(target));
+        let key = SendKey::new(key, SendRequest::Review(target));
         // A repeated start answers what the first one saved, whatever its account or limit is now.
         if let Some(saved) = key.read(&self.pool, session_id).await? {
             return Ok(created_response_of(saved));
@@ -604,9 +604,9 @@ impl RunQueue {
         device_id: DeviceId,
         verdict: PlanVerdictWrite,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
-        let key = SendKey::lead(
+        let key = SendKey::new(
             client_idempotency_key,
-            LeadRequest::Plan(&plan_message, &device_id),
+            SendRequest::Plan(&plan_message, &device_id),
         );
         // A repeated send answers what the first one saved, whatever its account or limit is now.
         if let Some(saved) = key.read(&self.pool, session_id).await? {
@@ -779,21 +779,6 @@ impl RunQueue {
                 return;
             }
         }
-    }
-
-    async fn read_saved_item(
-        &self,
-        session_id: SessionId,
-        key: &ClientUuid,
-    ) -> Result<Option<QueueItemRecord>, QueueError> {
-        let key = key.clone();
-        self.pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(
-                    QueueItemReader::new(reader).get_by_idempotency_key(&session_id, &key)?,
-                )
-            })
-            .await
     }
 
     async fn read_queue(

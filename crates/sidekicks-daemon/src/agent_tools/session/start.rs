@@ -18,7 +18,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::directory::{
     ChatBindingKind, ProjectBindingKind, SessionChatBinding, SessionCreateChatRequest,
     SessionCreateProjectRequest, SessionCreateRequest, SessionForkRequest, SessionForkResponse,
-    SessionLead, SessionProjectBinding,
+    SessionLead, SessionProjectBinding, SessionWorkingFolderUpdateRequest,
 };
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
@@ -31,6 +31,7 @@ use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolSessionLink};
 use sidekicks_session::create::fork::SessionForkSettings;
 use sidekicks_session::create::{SessionModelChoice, session_lead};
+use sidekicks_session::messaging::receipts::{self, Destination};
 use sidekicks_session::run::agent::{read_session_lead, uses_provider_model};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
@@ -40,7 +41,7 @@ use sidekicks_workspace::project::records::{read_roots_on, session_project_sql};
 
 use super::read::READ_PAGE_MAX_BYTES;
 use super::remote::Authority;
-use super::send::Prompt;
+use super::send::{Prompt, message_id, request_digest, send_error};
 use super::{
     CallerReference, SessionDirectoryEntry, SessionDirectoryListing, SessionToolExecutor,
     ToolResult, tool_error,
@@ -56,6 +57,19 @@ pub(super) struct StartedSession {
     pub(super) result: SessionStartResult,
     /// The chosen checkout, including the one a fresh fork already uses.
     pub(super) checkout: Option<FirstCheckout>,
+}
+
+/// The first prompt retains the exact original result even after a rename.
+pub(super) struct Opening {
+    pub(super) result: String,
+    pub(super) checkout: Option<FirstCheckout>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Checkout {
+    request: SessionWorkingFolderUpdateRequest,
+    branch: Option<String>,
+    fork_tree: Option<WorktreeId>,
 }
 
 /// Everything the owner needs before a session has a recipient for its first message.
@@ -88,33 +102,141 @@ impl SessionToolExecutor {
         links: &mut Vec<CallbackToolSessionLink>,
         row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult {
-        if let Some(answer) = self.start_elsewhere(call, listing, &request).await? {
+        let messages = &self.actions.messages;
+        let id = message_id(call)?;
+        let hold = messages.submissions.acquire(id).await;
+        let digest = request_digest(call, &request)?;
+        let prior = messages
+            .local_submission(id, call.session_id, &digest)
+            .await
+            .map_err(send_error)?;
+        if let Some(previous) = prior.as_ref().filter(|prior| prior.admitted) {
+            return messages
+                .replay_tool(id, previous, call.terminal.is_some())
+                .await
+                .map_err(send_error);
+        }
+        if prior.is_none()
+            && let Some(answer) = self.start_elsewhere(call, listing, &request, id).await?
+        {
             return Ok(answer);
         }
-        let source = request
-            .from_session
-            .as_ref()
-            .map(|reference| {
-                listing.resolve(&call.session_id, reference, CallerReference::AnySession)
-            })
-            .transpose()?;
         let files = self
             .message_files(call, request.files.take().unwrap_or_default())
             .await?;
-        let creation = Creation {
-            key: ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted client id"),
-            level: super::acting_level(call)?,
-            source,
-            settings: self.start_settings(call, listing, &request).await?,
+        let (started, target) = if let Some(previous) = prior {
+            let key = previous.creation_key.ok_or_else(|| {
+                AgentToolError::Refused("This request already belongs to another action.".into())
+            })?;
+            let (Some(session), Some(result)) = (previous.target, previous.created) else {
+                let creation = self
+                    .actions
+                    .forks
+                    .creation
+                    .read_creation(key)
+                    .await
+                    .map_err(tool_error)?;
+                return Err(AgentToolError::Refused(match creation {
+                    Some(session) => format!(
+                        "Session {} created · First message not sent",
+                        session.session_id
+                    ),
+                    None => "The previous start could not be confirmed. Check session_list \
+                             before starting another session."
+                        .into(),
+                }));
+            };
+            let target = listing
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.has_record
+                        && !entry.origin.is_typed_in_terminal()
+                        && entry.id == session.text().as_str()
+                })
+                .ok_or_else(|| {
+                    AgentToolError::Refused("The original session is unavailable.".into())
+                })?;
+            let checkout = previous
+                .checkout
+                .as_deref()
+                .map(serde_json::from_str::<Checkout>)
+                .transpose()
+                .map_err(AgentToolError::failed)?
+                .map(|checkout| FirstCheckout {
+                    folders: Arc::clone(&self.actions.folders),
+                    request: checkout.request,
+                    branch: checkout.branch,
+                    fork_tree: checkout.fork_tree,
+                });
+            (Opening { result, checkout }, target.clone())
+        } else {
+            let source = request
+                .from_session
+                .as_ref()
+                .map(|reference| {
+                    listing.resolve(&call.session_id, reference, CallerReference::AnySession)
+                })
+                .transpose()?;
+            let key = ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted client id");
+            let creation = Creation {
+                key: key.clone(),
+                level: super::acting_level(call)?,
+                source,
+                settings: self.start_settings(call, listing, &request).await?,
+            };
+            messages
+                .writer
+                .write(vec![receipts::claim(
+                    id,
+                    call.session_id,
+                    &digest,
+                    Destination::Start(&key),
+                )])
+                .await
+                .map_err(AgentToolError::failed)?;
+            let (started, target) = self
+                .create_start(&Authority::Tool(call), creation, row)
+                .await?;
+            let result = started.result.to_string();
+            let checkout = started
+                .checkout
+                .as_ref()
+                .map(|checkout| {
+                    serde_json::to_string(&Checkout {
+                        request: checkout.request.clone(),
+                        branch: checkout.branch.clone(),
+                        fork_tree: checkout.fork_tree,
+                    })
+                })
+                .transpose()
+                .map_err(AgentToolError::failed)?;
+            messages
+                .writer
+                .write(vec![receipts::created(
+                    id,
+                    &key,
+                    target.hosted_id()?,
+                    &result,
+                    checkout.as_deref(),
+                )])
+                .await
+                .map_err(AgentToolError::failed)?;
+            (
+                Opening {
+                    result,
+                    checkout: started.checkout,
+                },
+                target,
+            )
         };
-        let (started, target) = self
-            .create_start(&Authority::Tool(call), creation, row)
-            .await?;
         self.prompt(
             call,
             listing,
             &target,
             Prompt {
+                hold,
+                digest,
                 body: request.message.into_string(),
                 files,
                 wait: request.wait.unwrap_or(false),
