@@ -51,7 +51,6 @@ export function sessionContextFeed(
         {
           initial: undefined,
           open: () => (state, update) => {
-            if (update === "costChanged") return { ...state, costChange: Symbol() };
             if (update === "disconnected")
               return {
                 ...state,
@@ -67,6 +66,7 @@ export function sessionContextFeed(
                 unreadableUsageFile: null,
               };
             if (update === "other-provider") return { ...state, frame: { kind: "empty" } };
+            if ("costChanged" in update) return { ...state, costChange: Symbol() };
             if ("unreadableUsageFile" in update)
               return { ...state, unreadableUsageFile: update.unreadableUsageFile };
             if ("tags" in update) return { ...state, tags: update.tags };
@@ -118,7 +118,7 @@ function followSessionContextReading(
         onEnded(end);
       }),
     onFrame: (update) => {
-      if (update !== "costChanged" && "reading" in update) {
+      if ("reading" in update) {
         provider = currentProvider();
         latest = update.reading;
         publish(latest);

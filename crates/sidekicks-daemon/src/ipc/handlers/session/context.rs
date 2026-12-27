@@ -13,6 +13,7 @@ use sidekicks_contracts::session::inspector::{
     SessionContextReading, SessionContextSubscribe, SessionContextUpdate,
 };
 use sidekicks_contracts::session::methods::SessionAddresses;
+use sidekicks_contracts::wire::True;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
@@ -113,7 +114,7 @@ impl<Detach: FnOnce() + Send> Feed for SessionContextFeed<Detach> {
                             return Ok(Some(SessionContextUpdate::Tags(self.tags.read().await?)));
                         },
                         Some(()) = self.costs.next() => {
-                            return Ok(Some(SessionContextUpdate::CostChanged));
+                            return Ok(Some(SessionContextUpdate::CostChanged(True::default())));
                         },
                         value = reading => Some(value),
                         Some(()) = self.changes.next() => None,

@@ -14,10 +14,10 @@ use crate::session::id::SessionId;
 use crate::session::methods::SessionAddresses;
 use crate::tag::TagList;
 use crate::typescript::{Definition, TypeScriptModule};
-use crate::wire::Never;
 use crate::wire::integer::SafeInt;
 use crate::wire::number::{Percent, PositiveNumber};
 use crate::wire::text::{BoundedText, ComposedText, NulFreeText};
+use crate::wire::{Never, True};
 
 /// Where the session compacts and the slider's range. The top stop is the provider's own compaction
 /// point on this window; the bottom stop is the session's fixed start plus a tenth of the window,
@@ -201,7 +201,7 @@ pub type UsageFileName = BoundedText<1, { crate::free_form_string::FILE_PATH_MAX
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum SessionContextUpdate {
     /// Read the cost receipt on open and after committed voice charges or durations.
-    CostChanged,
+    CostChanged(#[garde(skip)] True),
     /// The provider's latest context reading.
     Reading(#[garde(dive)] SessionContextReading),
     /// One unreadable file during fallback, cleared when reading or export resumes.
