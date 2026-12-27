@@ -1,12 +1,12 @@
-//! What the working line reads about the lead's running turn, from frames Claude Code already
-//! sends: the tokens received, the last `message_delta` count of each message summed over the
-//! turn, and the agent's task list, folded from its `TodoWrite` and `Task*` calls.
+//! The lead's current request, tokens received and task list. The working line sums the last
+//! `message_delta` count of each message and folds the agent's `TodoWrite` and `Task*` calls.
 
 use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
+use sidekicks_contracts::provider::driver::usage_limit::ProviderSpentRetriesSignal;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::turn::{
     ProviderTurnId, TurnTask, TurnTaskState, TurnTasksUpdate, TurnUsageUpdate,
@@ -59,10 +59,13 @@ lenient_object!(
     ClaudeStreamUsage
 );
 
-/// The lead's running turn as the working line reads it: its tokens received and its task list.
+/// What the lead's running turn reports about its requests and tasks.
 #[derive(Clone, Default)]
 pub(crate) struct ClaudeTurnReadings {
     turn: Option<(RunId, ProviderTurnId)>,
+    /// Claude Code names no request ID on a retry. Keep only the latest announcement
+    /// until the lead receives an answer or switches to another request.
+    pub(super) final_retry: Option<ProviderSpentRetriesSignal>,
     open_message: Option<String>,
     output_tokens: HashMap<String, u64>,
     tasks: TaskListFold,
@@ -168,6 +171,7 @@ impl ClaudeTurnReadings {
     /// agent's list outlives its turns.
     pub(crate) fn open(&mut self, run_id: RunId, turn_id: Option<ProviderTurnId>) {
         self.turn = turn_id.map(|turn_id| (run_id, turn_id));
+        self.final_retry = None;
         self.open_message = None;
         self.output_tokens.clear();
         self.task_calls.clear();
@@ -183,6 +187,7 @@ impl ClaudeTurnReadings {
         .event?;
         match event.event_type.as_deref() {
             Some("message_start") => {
+                self.final_retry = None;
                 self.open_message = event.message.and_then(|message| message.id);
                 None
             }

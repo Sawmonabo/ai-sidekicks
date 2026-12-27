@@ -847,11 +847,11 @@ type ProviderUsageLimitCause = "planAllowanceExhausted";
 // `account/rateLimits/read` pull + `account/rateLimits/updated` push pair the provider-wire
 // reference family's codex file records (Generated schema, Verified at the version that file
 // names), consumed by the codex event-normalizer's push row. The Claude leg emits no
-// usage-limit signal: Claude Code retries no plan limit, so its final announced `api_retry`
-// of a `rate_limit` or `overloaded` error is the spent-retries cause, `retriesExhausted`,
-// with no reset boundary — the mid-session retry taxonomy the provider-wire claude file
-// records (Binary probe, Verified at Claude Code 2.1.245). The sibling-axis rule and
-// typed-only recognition are `Spec-004 §Fallback Behavior`'s.
+// usage-limit signal from a retry. Claude Code announces the last attempt of any error
+// with `api_retry` and the applicable positive maximum, including a first-byte timeout
+// (Agent SDK `SDKAPIRetryMessage`). Only a failure of that request yields `retriesExhausted`.
+// An answer or a switch to another model ends the association. An account reset wait
+// remains separate from the failure cause (`Spec-004 §Fallback Behavior`).
 interface ProviderUsageLimitResetBoundary {
   resetsAt: string; // RFC 3339 UTC — the encoding `WorkflowStep.resumeAt` already consumes
 }

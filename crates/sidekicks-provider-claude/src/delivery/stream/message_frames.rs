@@ -56,6 +56,11 @@ impl ClaudeDeliveryStream {
             let mut guard = session.lock();
             let readings = &mut *guard;
             readings.has_turn_message = true;
+            // Without partial messages this is the first evidence of an answer.
+            // Claude Code also sends failures as assistant messages.
+            if frame.error().is_none() && !frame.is_written_by_claude_code() {
+                readings.turn_readings.final_retry = None;
+            }
             readings.peer_turn.assistant(frame);
             // Read before the rows move each call's input off the frame.
             let opened_writes =

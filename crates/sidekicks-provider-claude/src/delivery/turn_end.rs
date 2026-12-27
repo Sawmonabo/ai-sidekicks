@@ -121,8 +121,8 @@ pub(crate) struct ClaudeTurnEndMarks {
     pub(crate) is_resting_paused: bool,
     /// The refusal no other model took, which ends the turn refused.
     pub(crate) refusal: Option<RunFailureCause>,
-    /// Claude Code spent its own retries on the turn.
-    pub(crate) is_retries_spent: bool,
+    /// The current request reached its final retry without an answer.
+    pub(crate) has_final_retry: bool,
 }
 
 /// A turn's end as its `result` and marks compose it.
@@ -215,6 +215,7 @@ pub(crate) fn compose_claude_turn_end(
         None
     };
     let is_too_long = terminal_reason.is_some_and(ClaudeTerminalReason::is_too_long);
+    let has_declared_failure = is_declared_failure(frame);
     let (mut change, outcome, is_failed) = match marks.refusal {
         Some(refusal) => (
             RunStateReport {
@@ -224,7 +225,7 @@ pub(crate) fn compose_claude_turn_end(
             TurnOutcome::Failed(None),
             true,
         ),
-        None if unlisted_subtype.is_some() || is_declared_failure(frame) => {
+        None if unlisted_subtype.is_some() || has_declared_failure => {
             let cause = if is_too_long {
                 let returned_message_id = <ResultNaming as Lenient>::read(frame)
                     .ok()
@@ -241,12 +242,26 @@ pub(crate) fn compose_claude_turn_end(
                     cut_failure,
                 })
             } else {
-                marks
-                    .is_retries_spent
-                    .then_some(RunFailureCause::RetriesExhausted {
+                // Older builds can omit the reason. An explicit different reason or
+                // a turn-level budget or structured-output failure always takes precedence.
+                let has_request_failure = has_declared_failure
+                    && matches!(
+                        kind,
+                        ClaudeWireFrameKind::ResultSuccess
+                            | ClaudeWireFrameKind::ResultErrorDuringExecution
+                            | ClaudeWireFrameKind::ResultUnlisted { .. }
+                    )
+                    && (matches!(
+                        terminal_reason,
+                        Some(ClaudeTerminalReason::ApiError | ClaudeTerminalReason::ModelError)
+                    ) || (frame.get("terminal_reason").is_none()
+                        && unlisted_subtype.is_none()));
+                (marks.has_final_retry && has_request_failure).then_some(
+                    RunFailureCause::RetriesExhausted {
                         provider: crate::DESCRIPTOR.provider_id(),
                         origin: ProviderFailureOrigin::Value,
-                    })
+                    },
+                )
             };
             let words = describe_turn_failure(members);
             let detail = bound_provider_words(&match unlisted_subtype.flatten() {

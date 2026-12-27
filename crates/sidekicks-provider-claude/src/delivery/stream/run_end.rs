@@ -135,7 +135,6 @@ impl ClaudeDeliveryStream {
             readings.counted_step_messages.clear();
             readings.streamed_blocks.open_turn();
             readings.refusal = None;
-            readings.is_retries_spent = false;
             readings.is_goal_check_capped = false;
             readings.turn_readings.open(lead.run_id, turn_id.clone());
             let arrivals = readings.peer_turn.open(lead.run_id);
@@ -396,7 +395,8 @@ impl ClaudeDeliveryStream {
                 is_pause_effect: pause_effect == Some(lead.run_id),
                 is_resting_paused: pause_effect.is_none() && reported_pause == Some(lead.run_id),
                 refusal: readings.refusal.clone(),
-                is_retries_spent: readings.is_retries_spent,
+                has_final_retry: open_turn.is_some()
+                    && readings.turn_readings.final_retry.take().is_some(),
             };
             let end = compose_claude_turn_end(frame, kind, lead.run_id, marks);
             // An interrupted turn leaves no task list behind.

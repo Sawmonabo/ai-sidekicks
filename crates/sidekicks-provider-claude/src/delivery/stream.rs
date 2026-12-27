@@ -513,6 +513,7 @@ impl ClaudeDeliveryStream {
                     .await;
             }
             ClaudeWireFrameKind::SystemCompactBoundary => {
+                session.lock().turn_readings.final_retry = None;
                 after.context_read = Some(Some(lead));
             }
             ClaudeWireFrameKind::SystemStatus => {
@@ -539,15 +540,16 @@ impl ClaudeDeliveryStream {
                 self.send_marker(session, &lead, marker, Some(frame_kind))
                     .await;
             }
-            ClaudeWireFrameKind::SystemApiRetry => {
-                let retried = read_claude_api_retry(&members, session.session_id, lead.run_id);
-                let row = LateAppendableRow::UsageApiRequestRetried(retried);
-                self.send_row(session, &lead, row, frame_kind).await;
-                mark_retries_spent(session, members);
+            ClaudeWireFrameKind::SystemApiRetry | ClaudeWireFrameKind::SystemApiError => {
+                if may_open {
+                    session.lock().turn_readings.final_retry = classify_claude_spent_retries(&members);
+                }
+                if kind == ClaudeWireFrameKind::SystemApiRetry {
+                    let retried = read_claude_api_retry(&members, session.session_id, lead.run_id);
+                    let row = LateAppendableRow::UsageApiRequestRetried(retried);
+                    self.send_row(session, &lead, row, frame_kind).await;
+                }
             }
-            // Claude Code maps its `api_error` onto the retry announcement, which alone is a
-            // retried request.
-            ClaudeWireFrameKind::SystemApiError => mark_retries_spent(session, members),
             ClaudeWireFrameKind::SystemInformational => {
                 if let Some(text) = read_claude_warning(&members) {
                     after.reports_billed_checks = self.send_warning(session, text, frame_kind).await;
@@ -795,6 +797,9 @@ impl ClaudeDeliveryStream {
     ) -> Option<String> {
         let reroute =
             read_claude_model_reroute(frame_kind, members, session.session_id, lead.run_id)?;
+        if reroute.scope != ModelRerouteScope::Local {
+            session.lock().turn_readings.final_retry = None;
+        }
         let running_model = (reroute.scope == ModelRerouteScope::Session)
             .then(|| reroute.to_model.as_str().to_owned());
         let to_model = without_larger_window_mark(reroute.to_model.as_str());
@@ -866,13 +871,6 @@ fn record_unmapped(
             Value::from(session.session_id.to_string()),
         )]),
     });
-}
-
-// Marks the session's retries spent when a retry frame says Claude Code gave up retrying.
-fn mark_retries_spent(session: &ClaudeSessionStream, members: Map<String, Value>) {
-    if classify_claude_spent_retries(&Value::Object(members)).is_some() {
-        session.lock().is_retries_spent = true;
-    }
 }
 
 fn report_engine_failure(

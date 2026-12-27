@@ -1,7 +1,7 @@
 //! What the stream reads off one session's process while it runs: the open turn's run, number,
 //! opening message and the members of its command still to be reported, the messages taken while
 //! no turn of their run was open, its readings (the
-//! refusal, spent retries, a failed call's words, the step messages counted), each run's start
+//! refusal, a failed call's words, the step messages counted), each run's start
 //! report, the rows held for their tool call's start, the blocks streaming, the events each message
 //! was written as, the steers written `now` and not yet named taken, the runs an interrupt stopped,
 //! the turn gate, the command and tool-server tasks running, the run whose turn did not fit the
@@ -246,8 +246,6 @@ pub(crate) struct ClaudeStreamSession {
     pub(crate) failed_call_words: HashMap<String, String>,
     /// The refusal no other model took, which ends the turn refused.
     pub(crate) refusal: Option<RunFailureCause>,
-    /// Whether Claude Code spent its own retries during the turn.
-    pub(crate) is_retries_spent: bool,
     /// Whether Claude Code ended the turn's goal checks at its cap on unmet checks in a row.
     pub(crate) is_goal_check_capped: bool,
     /// The runs whose turn the driver's own interrupt is stopping.
@@ -365,7 +363,6 @@ impl ClaudeStreamSession {
             initialized_runs: HashSet::new(),
             failed_call_words: HashMap::new(),
             refusal: None,
-            is_retries_spent: false,
             is_goal_check_capped: false,
             interrupted_runs: HashSet::new(),
             continuable_run: None,
