@@ -420,20 +420,48 @@ impl Voice {
     }
 }
 
-// A transcript can contain newlines. Compare complete speaker lines from
-// recorded segments rather than parsing the user's text into new rows.
-fn matching_suffix<'a>(segments: &[&'a Voice], mut delta: &str) -> Option<Vec<&'a Voice>> {
+fn escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+// Compare whole recorded speaker lines. V1 keeps the final UTF-8 suffix
+// of the escaped field. It may even cut through an XML entity.
+fn matching_suffix<'a>(segments: &[&'a Voice], delta: &str) -> Option<Vec<&'a Voice>> {
+    const FIELD_BYTES: usize = 4 * 1024;
+    const MARKER: &str = "…";
+    let capped = delta
+        .strip_prefix(MARKER)
+        .filter(|_| delta.len() <= FIELD_BYTES);
+    let mut remaining = Some(delta);
+    let mut tail = Vec::new();
+    let mut bytes = 0;
     for (index, segment) in segments.iter().enumerate().rev() {
         let (role, text) = segment.words()?;
         let prefix = match role {
             Role::Assistant => "assistant: ",
             Role::User => "user: ",
         };
-        delta = delta.strip_suffix(text)?.strip_suffix(prefix)?;
-        if delta.is_empty() {
+        let line = format!("{prefix}{}", escaped(text));
+        remaining = remaining.and_then(|rest| rest.strip_suffix(line.as_str()));
+        if remaining == Some("") {
             return Some(segments[index..].to_vec());
         }
-        delta = delta.strip_suffix('\n')?;
+        remaining = remaining.and_then(|rest| rest.strip_suffix('\n'));
+        if let Some(expected) = capped {
+            bytes += line.len() + usize::from(!tail.is_empty());
+            tail.push(line);
+            if bytes > FIELD_BYTES {
+                tail.reverse();
+                let field = tail.join("\n");
+                let start = field.ceil_char_boundary(bytes - (FIELD_BYTES - MARKER.len()));
+                let first = index + usize::from(start >= tail[0].len());
+                return (&field[start..] == expected).then(|| segments[first..].to_vec());
+            }
+        } else if remaining.is_none() {
+            return None;
+        }
     }
     None
 }
@@ -506,7 +534,7 @@ impl<'a> Origins<'a> {
                     == item.get("completedAtMs").and_then(Value::as_i64)
             {
                 // An ordinary user prompt ends any previous pending flush.
-                self.pending = handoff.transcript.map(|delta| (index, delta));
+                self.pending = handoff.transcript.map(|delta| (index, delta.to_owned()));
                 return;
             } else if self.session.is_some() && self.legacy && !handoff.tail {
                 let input = handoff.input.as_str();
@@ -521,8 +549,8 @@ impl<'a> Origins<'a> {
                         .words()
                         .is_some_and(|(_, text)| text.trim() == input.trim())
                 });
-                let rows = match handoff.transcript.as_deref() {
-                    Some(delta) if spoken.is_some() || input == delta => {
+                let rows = match handoff.transcript {
+                    Some(delta) if spoken.is_some() || escaped(input) == delta => {
                         matching_suffix(&self.segments, delta)
                     }
                     None => spoken.map(|voice| vec![voice]),

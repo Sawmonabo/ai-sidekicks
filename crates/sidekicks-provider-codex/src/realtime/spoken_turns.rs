@@ -147,8 +147,8 @@ pub(crate) struct Handoff<'a> {
     pub(crate) envelope: &'a str,
     /// Unescaped request, or the service's instruction on a tail flush.
     pub(crate) input: String,
-    /// Prior speaker lines that the service handed to the coding turn.
-    pub(crate) transcript: Option<String>,
+    /// Escaped speaker lines. Codex caps older transcripts after escaping.
+    pub(crate) transcript: Option<&'a str>,
     /// A flush is context only and must never request a spoken answer.
     pub(crate) tail: bool,
 }
@@ -188,15 +188,13 @@ pub(crate) fn delegation(item: &Map<String, Value>) -> Option<Handoff<'_>> {
     let transcript = if rest.is_empty() {
         None
     } else {
-        Some(decode(
+        Some(
             rest.strip_prefix("\n  ")?
                 .strip_prefix(TRANSCRIPT)?
                 .strip_suffix("</transcript_delta>")?,
-        ))
+        )
     };
-    if tail.is_some()
-        && (input != TAIL_INSTRUCTION || transcript.as_deref().is_none_or(str::is_empty))
-    {
+    if tail.is_some() && (input != TAIL_INSTRUCTION || transcript.is_none_or(str::is_empty)) {
         return None;
     }
     Some(Handoff {
