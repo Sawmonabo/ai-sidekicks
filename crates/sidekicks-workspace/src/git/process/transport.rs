@@ -211,7 +211,9 @@ pub(crate) async fn serve(
     mut stream: WslStream,
 ) -> io::Result<()> {
     let input = if let Some(length) = command.input_bytes {
-        if length > GIT_OUTPUT_MAX_BYTES || !matches!(command.action, Action::Run(_)) {
+        if length > GIT_OUTPUT_MAX_BYTES
+            || !matches!(command.action, Action::Run(_) | Action::Spool(_))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid Git input length",
