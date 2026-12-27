@@ -13,9 +13,11 @@ import { PluginRefusal } from "../components/PluginRefusal.js";
 
 /** Repository text and a folder token are separate choices. Only main can supply a folder path. */
 export function AddMarketplace({
+  terminals,
   onSettled,
   onCancel,
 }: {
+  readonly terminals: ReadonlyMap<ProviderId, string>;
   readonly onSettled: (provider: ProviderId, name: string | undefined) => void;
   readonly onCancel: () => void;
 }): React.JSX.Element {
@@ -27,19 +29,28 @@ export function AddMarketplace({
   const [folder, setFolder] = useState<PickedFolder>();
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<ExtendedRefusal>();
-  const canAdd = provider !== undefined && !pending && (folder !== undefined || hasAddress);
+  const [reviewed, setReviewed] = useState<string>();
+  const terminal = provider && terminals.get(provider);
+  const changed = reviewed !== undefined && terminal !== undefined && reviewed !== terminal;
+  const canAdd =
+    provider !== undefined &&
+    terminal !== undefined &&
+    !changed &&
+    !pending &&
+    (folder !== undefined || hasAddress);
   const confirmation = useInlineConfirm(() => {
     if (!pending) onCancel();
   });
 
   async function chooseFolder(): Promise<void> {
-    if (pending) return;
+    if (pending || !terminal) return;
     setFailure(undefined);
     setPending(true);
     const chosen = await pickFolder(bridge);
     setPending(false);
     if (chosen.status === "refused") setFailure(chosen.refusal);
     else if (chosen.value !== null) {
+      setReviewed(terminal);
       setFolder(chosen.value);
       setHasAddress(false);
     }
@@ -52,6 +63,7 @@ export function AddMarketplace({
     setHasAddress(false);
     const reply = await callDaemon(bridge, "plugin.marketplace.add", {
       provider,
+      terminal,
       source: folder
         ? { kind: "folder", folderPath: folder.ref }
         : { kind: "repository", address: takeWriteOnlyValue(address.current).trim() },
@@ -83,9 +95,11 @@ export function AddMarketplace({
             disabled={pending}
             onChange={(event) => {
               setFailure(undefined);
-              setProvider(
-                sections.find((option) => option.provider === event.currentTarget.value)?.provider,
-              );
+              const selected = sections.find(
+                (option) => option.provider === event.currentTarget.value,
+              )?.provider;
+              setProvider(selected);
+              setReviewed(selected && terminals.get(selected));
             }}
           >
             {sections.map(({ provider, name }) => (
@@ -118,15 +132,18 @@ export function AddMarketplace({
               ref={address}
               autoComplete="off"
               spellCheck={false}
-              disabled={pending}
+              disabled={pending || !terminal}
               required
-              onChange={(event) => setHasAddress(event.currentTarget.value.trim() !== "")}
+              onChange={(event) => {
+                setReviewed(terminal);
+                setHasAddress(event.currentTarget.value.trim() !== "");
+              }}
             />
           )}
           <button
             type="button"
             className="meridian-link-button"
-            disabled={pending}
+            disabled={pending || !terminal}
             onClick={() => void chooseFolder()}
           >
             {folder ? "Change folder" : "Choose folder"}
@@ -152,6 +169,16 @@ export function AddMarketplace({
           </button>
         </div>
       </form>
+      {changed && (
+        <p className="meridian-plugins__note">
+          The terminal installation changed. Choose the folder or enter the address again.
+        </p>
+      )}
+      {!terminal && (
+        <p className="meridian-plugins__note">
+          Add is available when the terminal installation loads.
+        </p>
+      )}
       {failure && <PluginRefusal refusal={failure} />}
     </div>
   );

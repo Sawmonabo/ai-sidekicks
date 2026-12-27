@@ -38,7 +38,7 @@ export function PluginQuestion({
   readonly children: ReactNode;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
-  const { provider, id, displayName } = plugin;
+  const { provider, id, revision, displayName } = plugin;
   const name = useProviderName(provider);
   const fields = useRef(new Map<string, HTMLInputElement>());
   const { pending, checking, refusal, registerQuestion } = submission;
@@ -54,12 +54,13 @@ export function PluginQuestion({
     const values = enteredOptions(fields.current, answers);
     const result =
       change === "remove"
-        ? await callDaemon(bridge, "plugin.uninstall", { provider, id })
+        ? await callDaemon(bridge, "plugin.uninstall", { provider, id, revision })
         : change === "options"
-          ? await callDaemon(bridge, "plugin.options.update", { provider, id, values })
+          ? await callDaemon(bridge, "plugin.options.update", { provider, id, revision, values })
           : await callDaemon(bridge, "plugin.install", {
               provider,
               id,
+              revision,
               ...(answers.length ? { options: values } : {}),
             });
     if (result.status === "refused") return result;

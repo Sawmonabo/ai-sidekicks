@@ -22,6 +22,16 @@ export function PluginsScreen(props: { readonly navigation: RouteNavigation }): 
   const addButton = useRef<HTMLButtonElement>(null);
   const [query, setQuery] = useState("");
   const [adding, setAdding] = useState(false);
+  const [terminals, setTerminals] = useState<ReadonlyMap<ProviderId, string>>(() => new Map());
+  const rememberTerminal = useCallback((provider: ProviderId, terminal: string | undefined) => {
+    setTerminals((current) => {
+      if (current.get(provider) === terminal) return current;
+      const next = new Map(current);
+      if (terminal === undefined) next.delete(provider);
+      else next.set(provider, terminal);
+      return next;
+    });
+  }, []);
   const [changes, setChanges] = useState<ReadonlyMap<ProviderId, number>>(() => new Map());
   const [receipt, setReceipt] = useState<string>();
   const search = useDeferredValue(query.trim());
@@ -82,6 +92,7 @@ export function PluginsScreen(props: { readonly navigation: RouteNavigation }): 
         <div className="meridian-plugins__content">
           {adding && (
             <AddMarketplace
+              terminals={terminals}
               onCancel={closeMarketplace}
               onSettled={(provider, name) => {
                 refresh(provider);
@@ -107,6 +118,7 @@ export function PluginsScreen(props: { readonly navigation: RouteNavigation }): 
               search={search}
               revision={changes.get(provider) ?? 0}
               onRefresh={refresh}
+              onTerminal={rememberTerminal}
             />
           ))}
         </div>

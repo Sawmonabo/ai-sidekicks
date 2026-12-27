@@ -11,8 +11,8 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::plugin::{
     PluginAppListRequest, PluginAppListResponse, PluginCarriedCounts, PluginCarriedItems,
     PluginCatalogEntry, PluginInstallRequest, PluginMarketplace, PluginMarketplaceSource,
-    PluginOptionValues, PluginOptionsResponse, PluginReadResponse, PluginSection, PluginSource,
-    PluginSummary, PluginToken,
+    PluginOptionValues, PluginOptionsResponse, PluginReadResponse, PluginRef, PluginSection,
+    PluginSource, PluginSummary, PluginToken,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -29,8 +29,50 @@ pub mod inventory;
 /// Release catalog summaries and the provider's browsing resources after this much inactivity.
 pub const PLUGIN_BROWSE_IDLE: Duration = Duration::from_secs(60);
 
+/// The installation that supplied a list. Account-local plugins also depend on the active
+/// terminal sign-in. No private paths or account details leave the provider.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PluginTarget {
+    /// Terminal settings and the selected place and home.
+    pub terminal: PluginToken,
+    /// The active identity for account-scoped plugins, when available.
+    pub account: Option<PluginToken>,
+}
+
+/// Bind a reviewed row to provider-owned evidence. Use a daemon-local key to keep
+/// paths, configuration revisions and account names private even on a small input space.
+pub fn plugin_revision(evidence: impl serde::Serialize) -> Result<PluginToken, DriverError> {
+    static KEY: std::sync::LazyLock<Result<[u8; 32], getrandom::Error>> =
+        std::sync::LazyLock::new(|| {
+            let mut bytes = [0_u8; 32];
+            getrandom::fill(&mut bytes)?;
+            Ok(bytes)
+        });
+    let key = KEY
+        .as_ref()
+        .map_err(|_| plugin_failure("Couldn't identify the plugin installation."))?;
+    let mut hash = blake3::Hasher::new_keyed(key);
+    serde_json::to_writer(&mut hash, &evidence)
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
+    token(hash.finalize().to_hex().as_str())
+}
+
+/// Refuse to apply a confirmation to a replacement installation, account or source.
+pub fn require_revision(reviewed: &PluginToken, current: &PluginToken) -> Result<(), DriverError> {
+    if reviewed != current {
+        return Err(plugin_failure(
+            "The plugin or its installation changed. Refresh the catalog and try again.",
+        ));
+    }
+    Ok(())
+}
+
 /// The complete provider listing, before the daemon filters it into pages.
 pub struct PluginListing {
+    /// The installation that supplied these rows.
+    pub target: PluginTarget,
+    /// A provider failure that left a partial catalog usable.
+    pub warning: Option<NonEmptyText>,
     /// Plugin summaries in provider order.
     pub plugins: Vec<PluginCatalogEntry>,
     /// All marketplaces, including those without plugins.
@@ -55,8 +97,9 @@ pub struct PluginRoot {
 }
 
 /// A single read of the installation, including disabled or unloadable items in the list.
-#[derive(Default)]
 pub struct InstalledPlugins {
+    /// The installation that supplied these rows.
+    pub target: PluginTarget,
     /// All installed plugins.
     pub plugins: Vec<PluginSummary>,
     /// The installations contributing files to the libraries.
@@ -134,7 +177,7 @@ pub trait ProviderPlugins: Send + Sync {
     ) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>>;
 
     /// Resolves an id against the provider's list before inspecting its contents.
-    fn read(&self, id: PluginToken) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>>;
+    fn read(&self, plugin: PluginRef) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>>;
 
     /// Saves optional answers on installation before publishing the new plugin.
     fn install(
@@ -146,7 +189,7 @@ pub trait ProviderPlugins: Send + Sync {
     /// Removes an installation through its provider.
     fn uninstall(
         &self,
-        id: PluginToken,
+        plugin: PluginRef,
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
@@ -154,6 +197,7 @@ pub trait ProviderPlugins: Send + Sync {
     fn add_marketplace(
         &self,
         source: String,
+        terminal: PluginToken,
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<PluginToken, DriverError>>;
 
@@ -161,13 +205,15 @@ pub trait ProviderPlugins: Send + Sync {
     fn remove_marketplace(
         &self,
         name: PluginToken,
+        revision: PluginToken,
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Saves supplied fields only and reads back their presence, never the stored values.
     fn options(
         &self,
-        id: PluginToken,
+        plugin: PluginRef,
+        guest: Option<Arc<GuestHome>>,
         values: Option<PluginOptionValues>,
     ) -> BoxFuture<'_, Result<PluginOptionsResponse, DriverError>>;
 
@@ -290,6 +336,7 @@ pub fn catalog_entry(
     let count = |length: usize| SafeInt::new(length as u64).expect("plugin replies are bounded");
     PluginCatalogEntry {
         id: summary.id,
+        revision: summary.revision,
         name: summary.name,
         provider: summary.provider,
         marketplace: summary.marketplace,

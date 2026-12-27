@@ -423,6 +423,7 @@ interface AgentCallbackToolListResponse {
 // follows changes through its own provider. A plugin's agents and skills are read-only.
 interface PluginSummary {
   id: string;
+  revision: string; // return the selected row's revision with reads and changes
   provider: ProviderId;
   name: string;
   displayName: string;
@@ -441,19 +442,22 @@ interface PluginCatalogListRequest {
   limit?: number;
 }
 interface PluginCatalogListResponse {
+  terminal: string; // use the same installation for marketplace additions
   plugins: Array<
     PluginSummary & {
       section: "catalog" | "workspace" | "sharedWithMe";
       carries?: { agents: number; skills: number; mcpServers: number; hooks: number };
     }
   >;
-  marketplaces: Array<{ name: string; removable: boolean }>;
+  marketplaces: Array<{ name: string; revision: string; removable: boolean }>;
   total: number;
   workspaceTotal: number;
   sharedWithMeTotal: number;
   marketplaceTotal: number; // same offset and limit, counted separately from plugins
+  warning?: string; // the provider returned a partial catalog
 }
 interface PluginRef {
+  revision: string;
   provider: ProviderId;
   id: string;
 }
@@ -504,15 +508,18 @@ interface PluginInstalledListRequest {
   reuse?: true; // page through the last inventory when the catalog is unavailable
 }
 interface PluginInstalledListResponse {
+  terminal?: string; // present for a single provider
   plugins: PluginSummary[];
   total: number;
 }
 // Only the host's native picker supplies a folder path.
 interface PluginMarketplaceAddRequest {
+  terminal: string;
   provider: ProviderId;
   source: { kind: "repository"; address: string } | { kind: "folder"; folderPath: string };
 }
 interface PluginMarketplaceRemoveRequest {
+  revision: string;
   provider: ProviderId;
   name: string;
 }
@@ -523,6 +530,7 @@ interface PluginMarketplaceRemoveResponse {
   removed: true;
 }
 interface PluginAppListRequest {
+  revision: string;
   provider: ProviderId;
   pluginId: string;
   forceRefetch: boolean;

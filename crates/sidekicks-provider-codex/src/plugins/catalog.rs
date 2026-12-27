@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::plugin::PluginMarketplace;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::plugin::{PLUGIN_BROWSE_IDLE, PluginListing, catalog_entry, token};
+use sidekicks_provider::driver::plugin::{
+    PLUGIN_BROWSE_IDLE, PluginListing, PluginTarget, catalog_entry, plugin_revision, token,
+};
 use sidekicks_provider::driver::session_pack::MARKETPLACE_PREFIX;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
@@ -27,8 +29,13 @@ struct Browse {
 /// Installed plugins may no longer appear in the catalog. Each listing replaces its own keys.
 #[derive(Default)]
 pub(super) struct PluginIndex {
-    installed: Mutex<HashMap<String, PluginAddress>>,
-    catalog: Mutex<HashMap<String, PluginAddress>>,
+    installed: Mutex<Option<Addresses>>,
+    catalog: Mutex<Option<Addresses>>,
+}
+
+struct Addresses {
+    target: PluginTarget,
+    rows: HashMap<String, PluginAddress>,
 }
 
 impl PluginCatalog {
@@ -42,8 +49,8 @@ impl PluginCatalog {
             .as_ref()
             .and_then(|browse| browse.index.upgrade())
         {
-            lock(&index.installed).clear();
-            lock(&index.catalog).clear();
+            *lock(&index.installed) = None;
+            *lock(&index.catalog) = None;
         }
     }
 
@@ -81,24 +88,28 @@ impl PluginCatalog {
 }
 
 impl PluginIndex {
-    pub(super) fn find(&self, id: &str) -> Option<PluginAddress> {
-        lock(&self.installed)
-            .get(id)
-            .cloned()
-            .or_else(|| lock(&self.catalog).get(id).cloned())
+    pub(super) fn find(&self, id: &str) -> Option<(PluginAddress, PluginTarget)> {
+        for map in [&self.installed, &self.catalog] {
+            if let Some(addresses) = lock(map).as_ref()
+                && let Some(address) = addresses.rows.get(id)
+            {
+                return Some((address.clone(), addresses.target.clone()));
+            }
+        }
+        None
     }
 
-    pub(super) fn installed(&self, listing: &Listing) {
-        *lock(&self.installed) = listing.addresses();
+    pub(super) fn installed(&self, listing: &Listing, target: &PluginTarget) {
+        *lock(&self.installed) = Some(listing.addresses(target));
     }
 
-    pub(super) fn catalog(&self, listing: &Listing) {
-        *lock(&self.catalog) = listing.addresses();
+    pub(super) fn catalog(&self, listing: &Listing, target: &PluginTarget) {
+        *lock(&self.catalog) = Some(listing.addresses(target));
     }
 }
 
 impl Listing {
-    fn addresses(&self) -> HashMap<String, PluginAddress> {
+    fn addresses(&self, target: &PluginTarget) -> Addresses {
         let mut addresses = HashMap::new();
         for market in &self.marketplaces {
             if market.name.starts_with(MARKETPLACE_PREFIX) {
@@ -111,16 +122,27 @@ impl Listing {
                     .or_insert_with(|| PluginAddress::new(Arc::clone(&marketplace), plugin));
             }
         }
-        addresses
+        Addresses {
+            rows: addresses,
+            target: target.clone(),
+        }
     }
 
-    pub(super) fn into_catalog(self) -> Result<PluginListing, DriverError> {
+    pub(super) fn into_catalog(
+        mut self,
+        target: PluginTarget,
+    ) -> Result<PluginListing, DriverError> {
+        let warning = self.warning.take();
+        let mut seen = std::collections::HashSet::new();
         let marketplaces = self
             .marketplaces
             .iter()
-            .filter(|market| !market.name.starts_with(MARKETPLACE_PREFIX))
+            .filter(|market| {
+                !market.name.starts_with(MARKETPLACE_PREFIX) && seen.insert(market.name.clone())
+            })
             .map(|market| {
                 Ok(PluginMarketplace {
+                    revision: plugin_revision((&target.terminal, &market.name, &market.path))?,
                     name: token(&market.name)?,
                     removable: market.path.is_some() && market.name != "openai-curated",
                 })
@@ -128,9 +150,17 @@ impl Listing {
             .collect::<Result<_, DriverError>>()?;
         let plugins = self
             .selections()
-            .map(|entry| Ok(catalog_entry(entry.summary()?, entry.section(), None)))
+            .map(|entry| {
+                Ok(catalog_entry(
+                    entry.summary(&target)?,
+                    entry.section(),
+                    None,
+                ))
+            })
             .collect::<Result<_, DriverError>>()?;
         Ok(PluginListing {
+            target,
+            warning,
             plugins,
             marketplaces,
         })
@@ -144,7 +174,7 @@ mod tests {
     use serde_json::json;
     use sidekicks_provider::driver::plugin::{PLUGIN_BROWSE_IDLE, ProviderPlugins};
 
-    use crate::app_server_protocol::{PLUGIN_LIST_METHOD, PLUGIN_READ_METHOD};
+    use crate::app_server_protocol::{ACCOUNT_READ_METHOD, PLUGIN_LIST_METHOD, PLUGIN_READ_METHOD};
     use crate::lifecycle::CodexDriver;
     use crate::service::registry::CodexServiceRegistry;
     use crate::service::supervisor::test_service::start_scripted_terminal_service;
@@ -166,6 +196,10 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let catalog = async {
+            let account = scripted.next_request(ACCOUNT_READ_METHOD).await;
+            scripted.script.answer(&account, &json!({"account":null}));
+            let local = scripted.next_request(PLUGIN_LIST_METHOD).await;
+            scripted.script.answer(&local, &json!({"marketplaces":[]}));
             let sent = scripted.next_request(PLUGIN_LIST_METHOD).await;
             assert_eq!(sent["params"]["forceRefetch"], false);
             scripted.script.answer(
@@ -198,7 +232,14 @@ mod tests {
                 }}),
             );
         };
-        let (reply, ()) = tokio::join!(driver.read(rows[142].id.clone()), detail);
+        let (reply, ()) = tokio::join!(
+            driver.read(sidekicks_contracts::plugin::PluginRef {
+                provider: rows[142].provider.clone(),
+                id: rows[142].id.clone(),
+                revision: rows[142].revision.clone()
+            }),
+            detail
+        );
         assert_eq!(
             reply.expect("visible row").items.skills[0].name.as_str(),
             "Extract"

@@ -14,12 +14,11 @@ use sidekicks_provider::account::credential_home::is_managed_profile;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::account::resolver::credential_home_folders;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::plugin::plugin_failure;
+use sidekicks_provider::driver::plugin::{PluginTarget, plugin_failure, plugin_revision};
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::installation::UpdateSource;
-use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use sidekicks_provider::wsl::GuestHome;
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest};
 use zeroize::Zeroizing;
 
 use crate::account::credentials::SECURE_STORAGE_FOLDER_VARIABLE;
@@ -29,8 +28,7 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::process::ClaudeProcessOutput;
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::spawn::environment::{
-    ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
-    claude_profile_places, compose_claude_process_environment, compose_claude_scratch_folder,
+    ClaudeAccountFolders, ClaudeProcessHome, claude_profile_places, compose_claude_scratch_folder,
 };
 use crate::spawn::launch::control_only::ClaudeShortProcess;
 use crate::spawn::launch::installed_build::{resolve_claude_build, resolve_guest_build};
@@ -49,6 +47,14 @@ pub(crate) struct Commands<'sources> {
     /// The same login snapshot both the command and the install receipt use.
     pub(crate) folder: PathBuf,
     is_account: bool,
+}
+
+/// Account settings must follow even if no plugin command is needed. Only resolve
+/// a provider build when an install, update, removal or option edit is outstanding.
+pub(super) struct AccountCopy {
+    pub(super) folder: PathBuf,
+    guest: Option<Arc<GuestHome>>,
+    environment: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -95,22 +101,8 @@ impl<'sources> Commands<'sources> {
         }
         .send(&sources.spawner, &guest)
         .await?;
-        let environment = compose_claude_process_environment(
-            ClaudeProcessEnvironmentRequest {
-                session: SessionEnvironment {
-                    base: &guest.environment,
-                    every_project_rows: &[],
-                    project_rows: &[],
-                    reserved_names: &sources.reserved_names,
-                    rules: PathRules::Posix,
-                },
-                deny_env_vars: &[],
-                home: ClaudeProcessHome::Plugins { folder: &folder },
-                provider_scratch_folder: &guest.scratch,
-            },
-            &[],
-        )
-        .map_err(internal)?;
+        let environment = sources
+            .read_environment(Some(&guest), ClaudeProcessHome::Plugins { folder: &folder })?;
         let executable = resolve_guest_build(&sources.spawner, &guest, &environment).await?;
         Ok(Self {
             sources,
@@ -121,14 +113,100 @@ impl<'sources> Commands<'sources> {
         })
     }
 
-    /// Resolves the configured build on the terminal folder or the selected account.
-    pub(crate) async fn new(
+    /// Bind a personal command to the resolved login, build and plugin settings.
+    pub(super) async fn target(&self) -> Result<PluginTarget, DriverError> {
+        let guest = self.executable.guest.as_deref();
+        if guest.is_none() && self.folder != self.sources.plugin_folder() {
+            return Err(plugin_failure(
+                "The Claude Code folder changed. Refresh the catalog.",
+            ));
+        }
+        let terminal = plugin_revision((
+            &self.folder,
+            guest.map(|home| (&home.place, &home.user_home, &home.data)),
+            &self.executable.resolved_executable_path,
+            super::accounts::revision(&self.folder).await?,
+        ))?;
+        Ok(PluginTarget {
+            terminal,
+            account: None,
+        })
+    }
+
+    /// A browser command must stay on the installation selected for this read.
+    pub(super) async fn browser(
         sources: &'sources ClaudeSpawnSources,
-        account: Option<&RegisteredAccount>,
+        guest: Option<&Arc<GuestHome>>,
     ) -> Result<Self, DriverError> {
-        let Some(account) = account else {
-            return Self::terminal(sources, LaunchPolicy::AllowBoot).await;
-        };
+        match guest {
+            Some(guest) => Self::in_distribution(sources, Arc::clone(guest)).await,
+            None => Self::terminal(sources, LaunchPolicy::RunningOnly).await,
+        }
+    }
+
+    /// Refresh the same managed copy a session uses. A distribution follows its own
+    /// terminal and only updates accounts already registered there.
+    pub(super) async fn prepare_account(
+        driver: &'sources ClaudeDriver,
+        account: &RegisteredAccount,
+        selected: Option<&GuestHome>,
+    ) -> Result<Option<AccountCopy>, DriverError> {
+        let sources = &driver.sources;
+        if !tokio::fs::try_exists(account.credential_home.path())
+            .await
+            .map_err(internal)?
+        {
+            return Ok(None);
+        }
+        if let Some(selected) = selected {
+            if !account.distribution_homes.contains(&selected.place) {
+                return Ok(None);
+            }
+            let guest = account_guest(
+                &sources.spawner,
+                &sources.command_search,
+                &crate::DESCRIPTOR,
+                GuestTarget::Selected(selected),
+                Some((
+                    &account.account_id,
+                    &sources.ports.provider_account_registry,
+                )),
+            )
+            .await?;
+            if !guest.shares_storage(selected)
+                || guest_plugin_folder(&guest) != guest_plugin_folder(selected)
+            {
+                return Err(plugin_failure(
+                    "The Claude Code folder changed. Refresh the catalog.",
+                ));
+            }
+            let owner = guest
+                .account
+                .as_ref()
+                .ok_or_else(|| plugin_failure("The Claude Code account is unavailable."))?;
+            let folder = guest.host_path(&owner.local);
+            let environment = sources
+                .account_read_environment(&account.account_id, Some(&guest))
+                .await?;
+            crate::spawn::own_setup::distribution::hand_over(
+                &sources.spawner,
+                &guest,
+                &environment,
+                Some(account.account_id.clone()),
+            )
+            .await?
+            .ok_or_else(|| plugin_failure("Claude Code couldn't refresh this account."))?;
+            return Ok(Some(AccountCopy {
+                folder,
+                guest: Some(guest),
+                environment,
+            }));
+        }
+        sources
+            .own_setup
+            .hand_over(account)
+            .await
+            .map_err(internal)?;
         let folder = account.credential_home.path().to_path_buf();
         let folders = ClaudeAccountFolders::from(&credential_home_folders(
             Some(&crate::DESCRIPTOR),
@@ -136,7 +214,35 @@ impl<'sources> Commands<'sources> {
         ));
         let home = ClaudeProcessHome::Account { folders: &folders };
         let environment = sources.process_environment(home, &[], &[])?;
-        Self::native(sources, folder, environment, true).await
+        Ok(Some(AccountCopy {
+            folder,
+            guest: None,
+            environment,
+        }))
+    }
+
+    pub(super) async fn account(
+        driver: &'sources ClaudeDriver,
+        copy: AccountCopy,
+    ) -> Result<Self, DriverError> {
+        let sources = &driver.sources;
+        let AccountCopy {
+            folder,
+            guest,
+            environment,
+        } = copy;
+        let Some(guest) = guest else {
+            return Self::native(sources, folder, environment, true).await;
+        };
+        let scratch = driver.launcher.control_folder_for(Some(&guest)).await?;
+        let executable = resolve_guest_build(&sources.spawner, &guest, &environment).await?;
+        Ok(Self {
+            sources,
+            executable,
+            scratch,
+            folder,
+            is_account: true,
+        })
     }
 
     /// Bind the terminal command to its actual personal profile. A refresh must
@@ -232,6 +338,10 @@ impl<'sources> Commands<'sources> {
     async fn account_home(&self) -> Result<Option<&Path>, DriverError> {
         if !self.is_account {
             return Ok(None);
+        }
+        if self.executable.guest.is_some() {
+            // The one-shot guest launch refreshes its own managed copy before each command.
+            return Ok(Some(&self.folder));
         }
         self.sources
             .own_setup

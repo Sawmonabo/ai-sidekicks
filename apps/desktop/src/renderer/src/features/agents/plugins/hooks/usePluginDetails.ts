@@ -28,7 +28,7 @@ export function usePluginDetails(
   readonly details: ReturnType<typeof useDaemonRead<PluginReadResponse>>;
 } {
   const bridge = usePlatformBridge();
-  const { provider, id, carries } = plugin;
+  const { provider, revision: reviewed, id, carries } = plugin;
   const watch = useContext(PluginVisibility);
   const [visible, setVisible] = useState(false);
   const observe = useCallback(
@@ -38,8 +38,9 @@ export function usePluginDetails(
     [watch],
   );
   const read = useCallback(
-    (signal: AbortSignal) => callDaemon(bridge, "plugin.read", { provider, id }, { signal }),
-    [bridge, provider, id],
+    (signal: AbortSignal) =>
+      callDaemon(bridge, "plugin.read", { provider, id, revision: reviewed }, { signal }),
+    [bridge, provider, id, reviewed],
   );
   const needsCounts = carries === undefined && !plugin.loadError;
   const details = useDaemonRead(opened || (needsCounts && visible) ? read : undefined, revision);

@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import type { PluginCatalogListResponse } from "@ai-sidekicks/contracts/plugin";
+import type { PluginCatalogListResponse, PluginMarketplace } from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -28,7 +28,7 @@ export function MarketplaceList({
   readonly search: string;
   readonly onSettled: (failure: ExtendedRefusal | undefined) => void;
 }): React.JSX.Element | null {
-  const [removing, setRemoving] = useState<string>();
+  const [removing, setRemoving] = useState<PluginMarketplace>();
   const trigger = useRef<HTMLButtonElement>(null);
   const clock = useClock();
   const [start, setStart] = useState(0);
@@ -72,20 +72,20 @@ export function MarketplaceList({
           <LoadingNotice placement="inline" clock={clock} title="Loading marketplaces…" />
         )
       )}
-      {marketplaces?.map(({ name, removable }) => (
-        <div key={name} className="meridian-plugins__market">
-          <code>{name}</code>
-          {removable && (
+      {marketplaces?.map((marketplace) => (
+        <div key={marketplace.name} className="meridian-plugins__market">
+          <code>{marketplace.name}</code>
+          {marketplace.removable && (
             <button
               className="meridian-clickable-word"
               type="button"
-              aria-label={`Remove marketplace ${name}`}
-              aria-expanded={removing === name}
+              aria-label={`Remove marketplace ${marketplace.name}`}
+              aria-expanded={removing?.name === marketplace.name}
               aria-disabled={removing !== undefined}
               onClick={(event) => {
                 if (removing !== undefined) return;
                 trigger.current = event.currentTarget;
-                setRemoving(name);
+                setRemoving(marketplace);
               }}
             >
               Remove
@@ -96,7 +96,7 @@ export function MarketplaceList({
       {removing !== undefined && (
         <RemoveMarketplace
           provider={provider}
-          name={removing}
+          marketplace={removing}
           onCancel={() => {
             setRemoving(undefined);
             trigger.current?.focus();
@@ -113,12 +113,12 @@ export function MarketplaceList({
 
 function RemoveMarketplace({
   provider,
-  name,
+  marketplace: { name, revision },
   onCancel,
   onSettled,
 }: {
   readonly provider: ProviderId;
-  readonly name: string;
+  readonly marketplace: PluginMarketplace;
   readonly onCancel: () => void;
   readonly onSettled: (failure: ExtendedRefusal | undefined) => void;
 }): React.JSX.Element {
@@ -131,7 +131,11 @@ function RemoveMarketplace({
   async function remove(): Promise<void> {
     if (pending) return;
     setPending(true);
-    const reply = await callDaemon(bridge, "plugin.marketplace.remove", { provider, name });
+    const reply = await callDaemon(bridge, "plugin.marketplace.remove", {
+      provider,
+      name,
+      revision,
+    });
     setPending(false);
     onSettled(reply.status === "refused" ? reply.refusal : undefined);
   }

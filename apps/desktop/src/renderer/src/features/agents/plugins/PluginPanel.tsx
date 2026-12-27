@@ -33,11 +33,11 @@ export function PluginPanel({
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
-  const { provider, id } = plugin;
+  const { provider, revision: reviewed, id } = plugin;
   const readOptions = useCallback(
     (signal: AbortSignal) =>
-      callDaemon(bridge, "plugin.options.read", { provider, id }, { signal }),
-    [bridge, provider, id],
+      callDaemon(bridge, "plugin.options.read", { provider, id, revision: reviewed }, { signal }),
+    [bridge, provider, id, reviewed],
   );
   const settings = useDaemonRead(change === "options" ? readOptions : undefined, revision);
   const fields = change === "install" ? details : change === "options" ? settings : undefined;

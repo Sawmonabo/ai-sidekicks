@@ -1,4 +1,4 @@
-import { memo, useCallback, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { PluginSummary } from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
@@ -28,6 +28,7 @@ interface ProviderCatalogProps {
   readonly name: string;
   readonly search: string;
   readonly revision: number;
+  readonly onTerminal: (provider: ProviderId, terminal: string | undefined) => void;
   readonly onRefresh: (provider: ProviderId) => void;
 }
 
@@ -39,6 +40,7 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     search,
     revision,
     onRefresh,
+    onTerminal,
   }: ProviderCatalogProps): React.JSX.Element {
     const bridge = usePlatformBridge();
     const clock = useClock();
@@ -59,6 +61,11 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
     // Keep rows mounted while the refresh confirms the effect of a change.
     const [listing, setListing] = useState<Listing>();
     if (state.kind === "loaded" && state.value !== listing) setListing(state.value);
+    const terminal = listing?.first?.terminal;
+    useEffect(() => {
+      onTerminal(provider, terminal);
+      return () => onTerminal(provider, undefined);
+    }, [onTerminal, provider, terminal]);
     const { reply, retry } = useCatalogPage(provider, search, 0, search ? listing : undefined);
     const first = search ? (reply?.status === "served" ? reply.value : undefined) : listing?.first;
     const refreshing = state.kind === "not-loaded" || Boolean(search && listing?.first && !reply);
@@ -165,6 +172,9 @@ export const ProviderCatalog: React.NamedExoticComponent<ProviderCatalogProps> =
             Refresh catalog
           </button>
         </div>
+        {listing?.first?.warning && (
+          <p className="meridian-plugins__note">{listing.first.warning}</p>
+        )}
         {state.kind === "loaded" && state.value.catalogFailure && (
           <PluginRefusal refusal={state.value.catalogFailure} retry={() => onRefresh(provider)} />
         )}

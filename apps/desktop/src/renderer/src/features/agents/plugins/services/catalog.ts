@@ -3,8 +3,13 @@ import type {
   PluginInstalledListResponse,
 } from "@ai-sidekicks/contracts/plugin";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import {
+  callDaemon,
+  DAEMON_REPLY_REFUSAL_ORIGIN,
+  type DaemonReply,
+} from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 
 /** A short stretch of cards. Tall windows request several stretches at once. */
@@ -36,17 +41,18 @@ export async function readListing(
     { provider, limit: PLUGINS_PER_PAGE, ...(forceRefetch && { forceRefetch: true }) },
     { signal },
   );
+  const fallback = installed.status === "served" ? installedPage(installed.value) : installed;
   return {
     status: "served",
     value: {
       first:
         catalog.status === "served"
           ? catalog.value
-          : installed.status === "served"
-            ? installedPage(installed.value)
+          : fallback.status === "served"
+            ? fallback.value
             : undefined,
       catalogFailure: catalog.status === "refused" ? catalog.refusal : undefined,
-      installedFailure: installed.status === "refused" ? installed.refusal : undefined,
+      installedFailure: fallback.status === "refused" ? fallback.refusal : undefined,
     },
   };
 }
@@ -61,25 +67,56 @@ export async function readPluginCatalog(
   listing: Listing,
 ): Promise<DaemonReply<PluginCatalogListResponse>> {
   const page = { provider, offset, limit: PLUGINS_PER_PAGE, ...(query && { query }) };
-  if (!listing.catalogFailure) return callDaemon(bridge, "plugin.catalog.list", page, { signal });
-  const result = await callDaemon(
-    bridge,
-    "plugin.installed.list",
-    { ...page, reuse: true },
-    { signal },
-  );
-  return result.status === "refused"
-    ? result
-    : { status: "served", value: installedPage(result.value) };
+  let result: DaemonReply<PluginCatalogListResponse>;
+  if (listing.catalogFailure) {
+    const installed = await callDaemon(
+      bridge,
+      "plugin.installed.list",
+      { ...page, reuse: true },
+      { signal },
+    );
+    if (installed.status === "refused") return installed;
+    result = installedPage(installed.value);
+  } else {
+    result = await callDaemon(bridge, "plugin.catalog.list", page, { signal });
+  }
+  if (result.status === "refused") return result;
+  if (result.value.terminal !== listing.first?.terminal)
+    return {
+      status: "refused",
+      refusal: refuse(
+        DAEMON_REPLY_REFUSAL_ORIGIN,
+        "reply-unreadable",
+        "The terminal installation changed. Refresh the catalog.",
+      ),
+    };
+  return result;
 }
 
-function installedPage({ plugins, total }: PluginInstalledListResponse): PluginCatalogListResponse {
+function installedPage({
+  plugins,
+  total,
+  terminal,
+}: PluginInstalledListResponse): DaemonReply<PluginCatalogListResponse> {
+  if (!terminal)
+    return {
+      status: "refused",
+      refusal: refuse(
+        DAEMON_REPLY_REFUSAL_ORIGIN,
+        "reply-unreadable",
+        "The terminal installation could not be identified. Refresh the catalog.",
+      ),
+    };
   return {
-    plugins: plugins.map((row) => ({ ...row, section: "catalog" })),
-    total,
-    marketplaces: [],
-    marketplaceTotal: 0,
-    sharedWithMeTotal: 0,
-    workspaceTotal: 0,
+    status: "served",
+    value: {
+      terminal,
+      plugins: plugins.map((row) => ({ ...row, section: "catalog" })),
+      total,
+      marketplaces: [],
+      marketplaceTotal: 0,
+      sharedWithMeTotal: 0,
+      workspaceTotal: 0,
+    },
   };
 }

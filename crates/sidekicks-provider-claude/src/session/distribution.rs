@@ -153,6 +153,7 @@ impl Request {
                 | Self::PeerSend { .. }
                 | Self::Mcp(_)
                 | Self::HandOver { .. }
+                | Self::PluginScratch { .. }
                 | Self::HasManagedMcpFile
                 | Self::ControlFolder
                 | Self::PrepareControlRead

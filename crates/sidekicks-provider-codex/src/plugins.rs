@@ -10,11 +10,10 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_contracts::place::Place;
 use sidekicks_contracts::plugin::{
     PluginAppListRequest, PluginAppListResponse, PluginCarriedItems, PluginInstallRequest,
-    PluginOptionValues, PluginOptionsResponse, PluginReadResponse, PluginSection, PluginSource,
-    PluginSummary, PluginToken,
+    PluginOptionValues, PluginOptionsResponse, PluginReadResponse, PluginRef, PluginSection,
+    PluginSource, PluginSummary, PluginToken,
 };
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::PathRules;
@@ -25,19 +24,18 @@ use sidekicks_provider::driver::plugin::inventory::{
     child, empty_items, hook, item, metadata, read_files,
 };
 use sidekicks_provider::driver::plugin::{
-    InstalledPlugins, PluginInventory, PluginListing, ProviderPlugins, plugin_failure,
-    plugin_source, token,
+    InstalledPlugins, PluginInventory, PluginListing, PluginTarget, ProviderPlugins,
+    plugin_failure, plugin_revision, plugin_source, require_revision, token,
 };
 use sidekicks_provider::driver::session_pack::MARKETPLACE_PREFIX;
 use sidekicks_provider::wsl::GuestHome;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
-    MARKETPLACE_ADD_METHOD, MARKETPLACE_REMOVE_METHOD, PLUGIN_INSTALL_METHOD,
-    PLUGIN_INSTALLED_METHOD, PLUGIN_LIST_METHOD, PLUGIN_READ_METHOD, PLUGIN_UNINSTALL_METHOD,
+    MARKETPLACE_ADD_METHOD, MARKETPLACE_REMOVE_METHOD, PLUGIN_INSTALLED_METHOD, PLUGIN_LIST_METHOD,
+    PLUGIN_READ_METHOD,
 };
 use crate::lifecycle::CodexDriver;
-use crate::service::registry::account_home_read::HeldServiceOnHome;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, CodexRequests};
@@ -45,6 +43,8 @@ use crate::transport::connection::{CodexAppServerConnection, CodexRequests};
 pub(crate) mod accounts;
 pub(crate) mod apps;
 mod catalog;
+mod terminal;
+use terminal::Terminal;
 pub(crate) mod installation;
 
 pub(crate) use catalog::PluginCatalog;
@@ -57,6 +57,8 @@ const INSTALL_RECORD: &str = ".codex-marketplace-install.json";
 #[derive(Deserialize)]
 struct Listing {
     marketplaces: Vec<Marketplace>,
+    #[serde(skip)]
+    warning: Option<NonEmptyText>,
     #[serde(default, rename = "marketplaceLoadErrors")]
     load_errors: Vec<serde::de::IgnoredAny>,
 }
@@ -68,7 +70,7 @@ struct Marketplace {
     plugins: Vec<Summary>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Summary {
     id: String,
@@ -78,10 +80,11 @@ struct Summary {
     interface: Option<Interface>,
     installed: bool,
     enabled: bool,
+    version: Option<String>,
     local_version: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Interface {
     display_name: Option<String>,
@@ -201,9 +204,28 @@ impl Selection {
         }
     }
 
-    fn summary(&self) -> Result<PluginSummary, DriverError> {
+    fn revision(&self, target: &PluginTarget) -> Result<PluginToken, DriverError> {
+        let account =
+            accounts::private_marketplace(&self.marketplace.name).then_some(&target.account);
+        plugin_revision((
+            &target.terminal,
+            account,
+            &self.marketplace.name,
+            &self.marketplace.path,
+            &self.plugin.id,
+            &self.plugin.name,
+            &self.plugin.remote_plugin_id,
+            &self.plugin.source,
+            &self.plugin.version,
+            &self.plugin.local_version,
+            self.plugin.installed,
+        ))
+    }
+
+    fn summary(&self, target: &PluginTarget) -> Result<PluginSummary, DriverError> {
         let interface = self.plugin.interface.as_ref();
         Ok(PluginSummary {
+            revision: self.revision(target)?,
             id: token(&self.plugin.id)?,
             provider: DESCRIPTOR.provider_id(),
             name: token(&self.plugin.name)?,
@@ -309,46 +331,43 @@ async fn catalog(
     connection: &CodexAppServerConnection,
     force: bool,
 ) -> Result<Listing, CodexError> {
-    request(
+    // Codex includes its global catalog only when marketplaceKinds is absent. An
+    // explicit request adds collections and shared plugins but excludes that catalog.
+    let mut listing: Listing = request(
+        connection,
+        PLUGIN_LIST_METHOD,
+        json!({"forceRefetch":force}),
+    )
+    .await?;
+    let more: Result<Listing, _> = request(
         connection,
         PLUGIN_LIST_METHOD,
         json!({
             "marketplaceKinds": [
-                "local", "vertical", "workspace-directory", "shared-with-me", "created-by-me-remote"
+                "vertical", "workspace-directory", "shared-with-me", "created-by-me-remote"
             ],
             "forceRefetch": force,
         }),
     )
-    .await
-}
-
-async fn selection(
-    connection: &CodexAppServerConnection,
-    id: &PluginToken,
-    index: Option<&catalog::PluginIndex>,
-) -> Result<PluginAddress, CodexError> {
-    if let Some(address) = index.and_then(|index| index.find(id.as_str())) {
-        return Ok(address);
+    .await;
+    match more {
+        Ok(extra) => {
+            listing.marketplaces.extend(extra.marketplaces);
+            listing.load_errors.extend(extra.load_errors);
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = &error as &dyn std::error::Error,
+                "Could not read optional Codex marketplaces"
+            );
+            listing.warning =
+                NonEmptyText::new("Codex couldn't load the additional marketplaces.".to_owned());
+        }
     }
-    let installed: Listing = request(connection, PLUGIN_INSTALLED_METHOD, json!({})).await?;
-    if let Some(index) = index {
-        index.installed(&installed);
+    if !listing.load_errors.is_empty() {
+        listing.warning = NonEmptyText::new("Codex couldn't load all the marketplaces.".to_owned());
     }
-    if let Some(selection) = installed
-        .selections()
-        .find(|entry| entry.plugin.id == id.as_str())
-    {
-        return Ok(selection.address());
-    }
-    let listing = catalog(connection, false).await?;
-    if let Some(index) = index {
-        index.catalog(&listing);
-    }
-    listing
-        .selections()
-        .find(|entry| entry.plugin.id == id.as_str())
-        .map(|entry| entry.address())
-        .ok_or_else(|| CodexError::Driver(plugin_failure("Codex no longer lists this plugin.")))
+    Ok(listing)
 }
 
 /// The provider-selected installation and the server names it reports for this plugin.
@@ -481,53 +500,6 @@ impl<'service> InstalledCatalog<'service> {
 }
 
 impl CodexDriver {
-    async fn plugin_service(
-        &self,
-    ) -> Result<(Arc<HeldServiceOnHome>, Arc<catalog::PluginIndex>), CodexError> {
-        let held = if let Some(active) = self.plugin_catalog.active() {
-            active
-        } else {
-            let guest = self
-                .registry
-                .preferred_guest(None)
-                .await
-                .map_err(CodexError::Driver)?;
-            Arc::new(
-                self.registry
-                    .hold_personal_service(guest.as_ref(), PersonalFolderRead::Config)
-                    .await?,
-            )
-        };
-        let index = self.plugin_catalog.hold(Arc::clone(&held));
-        Ok((held, index))
-    }
-
-    async fn plugin_detail(
-        &self,
-        id: PluginToken,
-    ) -> Result<(Arc<HeldServiceOnHome>, PluginAddress, Detail), CodexError> {
-        let (held, index) = self.plugin_service().await?;
-        let connection = held.service().connection()?;
-        let address = selection(&connection, &id, Some(&index)).await?;
-        let detail = address.detail(&connection).await?;
-        Ok((held, address, detail))
-    }
-
-    async fn change_plugin(
-        &self,
-        guest: Option<&Arc<GuestHome>>,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, DriverError> {
-        Ok(self
-            .registry
-            .read_on_personal_folder(guest, PersonalFolderRead::Write, |service| async move {
-                let connection = service.connection()?;
-                request(&connection, method, params).await
-            })
-            .await?)
-    }
-
     fn plugin_home(&self, guest: Option<&GuestHome>) -> PathBuf {
         guest.map_or_else(
             || self.registry.personal_home(),
@@ -578,22 +550,24 @@ impl ProviderPlugins for CodexDriver {
     }
 
     fn browser_guest(&self) -> BoxFuture<'_, Result<Option<Arc<GuestHome>>, DriverError>> {
-        async move {
-            if let Some(active) = self.plugin_catalog.active() {
-                return Ok(active.service().dependencies().guest.clone());
-            }
-            self.registry.preferred_guest(None).await
-        }
-        .boxed()
+        self.registry.passive_guest().boxed()
     }
 
     fn catalog(&self, force_refetch: bool) -> BoxFuture<'_, Result<PluginListing, DriverError>> {
         async move {
-            let (held, index) = self.plugin_service().await?;
-            let connection = held.service().connection()?;
-            let listing = catalog(&connection, force_refetch).await?;
-            index.catalog(&listing);
-            listing.into_catalog()
+            let mut terminal = Terminal::open(
+                self,
+                self.browser_guest().await?,
+                PersonalFolderRead::Config,
+                true,
+            )
+            .await?;
+            let listing = catalog(&terminal.connection, force_refetch).await?;
+            terminal.verify().await?;
+            self.plugin_catalog
+                .hold(terminal.held)
+                .catalog(&listing, &terminal.target);
+            listing.into_catalog(terminal.target)
         }
         .boxed()
     }
@@ -607,22 +581,24 @@ impl ProviderPlugins for CodexDriver {
             let guest = inventory.guest();
             let read_roots = !browsing || guest.is_none();
             let home = self.plugin_home(guest.map(AsRef::as_ref));
-            let listing: Listing = {
-                let held = self
-                    .registry
-                    .hold_personal_service(guest, PersonalFolderRead::Config)
-                    .await?;
-                let connection = held.service().connection()?;
-                let listing = request(&connection, PLUGIN_INSTALLED_METHOD, json!({})).await?;
-                if browsing {
-                    self.plugin_catalog.hold(Arc::new(held)).installed(&listing);
-                }
-                listing
-            };
+            let mut terminal =
+                Terminal::open(self, guest.cloned(), PersonalFolderRead::Config, browsing).await?;
+            let listing = terminal.installed().await?;
+            terminal.verify().await?;
+            if browsing {
+                self.plugin_catalog
+                    .hold(terminal.held)
+                    .installed(&listing, &terminal.target);
+            }
+            let target = terminal.target;
             tokio::task::spawn_blocking(move || {
-                let mut result = InstalledPlugins::default();
+                let mut result = InstalledPlugins {
+                    target,
+                    plugins: Vec::new(),
+                    roots: Vec::new(),
+                };
                 for entry in listing.selections().filter(|entry| entry.plugin.installed) {
-                    let mut summary = entry.summary()?;
+                    let mut summary = entry.summary(&result.target)?;
                     if entry.plugin.enabled {
                         match entry.installed_package(&home) {
                             Ok(Some(package)) => {
@@ -662,9 +638,10 @@ impl ProviderPlugins for CodexDriver {
         .boxed()
     }
 
-    fn read(&self, id: PluginToken) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>> {
+    fn read(&self, plugin: PluginRef) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>> {
         async move {
-            let (held, address, detail) = self.plugin_detail(id).await?;
+            let (held, address, detail, target) =
+                self.plugin_detail(&plugin.id, &plugin.revision).await?;
             let home = held.service().home().codex_home.clone();
             tokio::task::spawn_blocking(move || {
                 let mut items = detail.items();
@@ -675,7 +652,7 @@ impl ProviderPlugins for CodexDriver {
                 if let Some(package) = selection.installed_package(&home)? {
                     let mut files = empty_items();
                     read_files(
-                        &selection.summary()?,
+                        &selection.summary(&target)?,
                         &package.folder,
                         &package.manifest,
                         &mut files,
@@ -701,45 +678,32 @@ impl ProviderPlugins for CodexDriver {
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
-            self.registry
-                .read_on_personal_folder(
-                    guest.as_ref(),
-                    PersonalFolderRead::Write,
-                    |service| async move {
-                        let connection = service.connection()?;
-                        let plugin = selection(&connection, &request.id, None).await?;
-                        connection
-                            .request(PLUGIN_INSTALL_METHOD, &plugin.params()?)
-                            .await?;
-                        Ok(())
-                    },
-                )
-                .await?;
-            Ok(())
+            self.change_installation(
+                PluginRef {
+                    provider: request.provider,
+                    id: request.id,
+                    revision: request.revision,
+                },
+                guest,
+                true,
+            )
+            .await
         }
         .boxed()
     }
 
     fn uninstall(
         &self,
-        id: PluginToken,
+        plugin: PluginRef,
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        async move {
-            self.change_plugin(
-                guest.as_ref(),
-                PLUGIN_UNINSTALL_METHOD,
-                json!({"pluginId":id}),
-            )
-            .await?;
-            Ok(())
-        }
-        .boxed()
+        self.change_installation(plugin, guest, false).boxed()
     }
 
     fn add_marketplace(
         &self,
         source: String,
+        reviewed: PluginToken,
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<PluginToken, DriverError>> {
         async move {
@@ -758,9 +722,10 @@ impl ProviderPlugins for CodexDriver {
             } else {
                 json!({"source":repository,"refName":reference})
             };
-            let result = self
-                .change_plugin(guest.as_ref(), MARKETPLACE_ADD_METHOD, params)
-                .await?;
+            let mut terminal =
+                Terminal::open(self, guest, PersonalFolderRead::Write, false).await?;
+            require_revision(&reviewed, &terminal.target.terminal)?;
+            let result = terminal.change(MARKETPLACE_ADD_METHOD, params).await?;
             token(
                 result["marketplaceName"]
                     .as_str()
@@ -773,15 +738,26 @@ impl ProviderPlugins for CodexDriver {
     fn remove_marketplace(
         &self,
         name: PluginToken,
+        revision: PluginToken,
         guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
-            self.change_plugin(
-                guest.as_ref(),
-                MARKETPLACE_REMOVE_METHOD,
-                json!({"marketplaceName":name}),
-            )
-            .await?;
+            let mut terminal =
+                Terminal::open(self, guest, PersonalFolderRead::Write, false).await?;
+            let listing = catalog(&terminal.connection, false)
+                .await?
+                .into_catalog(terminal.target.clone())?;
+            let market = listing
+                .marketplaces
+                .iter()
+                .find(|market| market.name == name && market.removable)
+                .ok_or_else(|| {
+                    plugin_failure("Codex no longer lists this marketplace for removal.")
+                })?;
+            require_revision(&revision, &market.revision)?;
+            terminal
+                .change(MARKETPLACE_REMOVE_METHOD, json!({"marketplaceName":name}))
+                .await?;
             Ok(())
         }
         .boxed()
@@ -789,7 +765,8 @@ impl ProviderPlugins for CodexDriver {
 
     fn options(
         &self,
-        _id: PluginToken,
+        _plugin: PluginRef,
+        _guest: Option<Arc<GuestHome>>,
         _values: Option<PluginOptionValues>,
     ) -> BoxFuture<'_, Result<PluginOptionsResponse, DriverError>> {
         async { Err(plugin_failure("Codex has no plugin options.")) }.boxed()
@@ -801,16 +778,12 @@ impl ProviderPlugins for CodexDriver {
         accounts: Vec<RegisteredAccount>,
     ) -> BoxFuture<'_, Result<PluginAppListResponse, DriverError>> {
         async move {
-            let (held, _, detail) = self.plugin_detail(request.plugin_id).await?;
-            let place = held
-                .service()
-                .dependencies()
-                .guest
-                .as_ref()
-                .map(|guest| Place::Wsl(guest.place.clone()));
+            let (held, _, detail, _) = self
+                .plugin_detail(&request.plugin_id, &request.revision)
+                .await?;
             apps::list(
                 self,
-                place.as_ref(),
+                held.service().dependencies().guest.as_deref(),
                 detail.apps,
                 accounts,
                 request.force_refetch,
@@ -829,7 +802,6 @@ impl ProviderPlugins for CodexDriver {
         async move {
             self.plugin_catalog.invalidate();
             let active = accounts::has_plugins(&self.plugin_home(guest.as_deref())).await?;
-            let place = guest.as_ref().map(|guest| Place::Wsl(guest.place.clone()));
             let mut first_failure = None;
             let mut refreshed = BTreeSet::new();
             for account in &accounts {
@@ -842,7 +814,7 @@ impl ProviderPlugins for CodexDriver {
                         refreshed.insert(account.account_id.clone());
                         let account_guest = self
                             .registry
-                            .account_guest(place.as_ref(), Some(&account.account_id))
+                            .account_on_terminal(guest.as_deref(), &account.account_id)
                             .await
                             .map_err(CodexError::Driver)?;
                         self.registry

@@ -3,11 +3,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use sidekicks_provider::wsl::GuestHome;
+use sidekicks_provider::wsl::{GuestHome, GuestTarget, account_guest};
 use sidekicks_std::file::run_on_blocking_thread;
 
 use super::account_home_read::HeldServiceOnHome;
@@ -19,10 +20,9 @@ use crate::service::supervisor::{CodexProgramResolver, CodexServiceDependencies}
 use crate::session::errors::CodexError;
 
 impl CodexServiceRegistry {
-    /// Start the probe on its own disk without waking a distribution. Refuse a changed
-    /// home or failed start. Releasing the hold stops the service before removing its folder.
-    pub(crate) async fn capability_read_service(&self) -> Result<HeldServiceOnHome, DriverError> {
-        let guest = sidekicks_provider::account::command::passive_guest(
+    /// Select the unplaced reader's installation without starting a distribution.
+    pub(crate) async fn passive_guest(&self) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        sidekicks_provider::account::command::passive_guest(
             &self.dependencies.spawner,
             &self.dependencies.pool,
             &self.dependencies.command_search,
@@ -30,7 +30,41 @@ impl CodexServiceRegistry {
             None,
             None,
         )
+        .await
+    }
+
+    /// Continue a passive read on the same terminal login and storage roots.
+    pub(crate) async fn account_on_terminal(
+        &self,
+        selected: Option<&GuestHome>,
+        account: &ProviderAccountId,
+    ) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let mut selected = selected.clone();
+        selected.require_running();
+        let dependencies = &self.dependencies;
+        let home = account_guest(
+            &dependencies.spawner,
+            &dependencies.command_search,
+            &crate::DESCRIPTOR,
+            GuestTarget::Selected(&selected),
+            Some((account, &dependencies.account_registry)),
+        )
         .await?;
+        if super::personal_folder(&home) != super::personal_folder(&selected) {
+            return Err(DriverError::Internal(Box::new(std::io::Error::other(
+                "The Codex terminal folder changed.",
+            ))));
+        }
+        Ok(Some(home))
+    }
+
+    /// Start the probe on its own disk without waking a distribution. Refuse a changed
+    /// home or failed start. Releasing the hold stops the service before removing its folder.
+    pub(crate) async fn capability_read_service(&self) -> Result<HeldServiceOnHome, DriverError> {
+        let guest = self.passive_guest().await?;
         let folder = ReadFolder::create(
             self.data_folder(),
             guest

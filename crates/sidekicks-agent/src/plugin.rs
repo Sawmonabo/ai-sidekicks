@@ -10,7 +10,7 @@ use sidekicks_contracts::plugin::{
     PluginAppListRequest, PluginAppListResponse, PluginInstallRequest, PluginInstallResponse,
     PluginMarketplaceAddRequest, PluginMarketplaceAddResponse, PluginMarketplaceRemoveRequest,
     PluginMarketplaceRemoveResponse, PluginOptionValues, PluginOptionsResponse,
-    PluginOptionsUpdateRequest, PluginReadResponse, PluginRef, PluginSummary, PluginToken,
+    PluginOptionsUpdateRequest, PluginReadResponse, PluginRef, PluginToken,
     PluginUninstallResponse,
 };
 use sidekicks_contracts::provider::account::record::{
@@ -25,7 +25,7 @@ use sidekicks_provider::account::registry::publication::AccountUpdate;
 use sidekicks_provider::driver::contract::ProviderDriver;
 pub use sidekicks_provider::driver::plugin::PluginRoot;
 use sidekicks_provider::driver::plugin::{
-    PluginInventory, ProviderPlugins, marketplace_source, plugin_failure,
+    InstalledPlugins, PluginInventory, ProviderPlugins, marketplace_source, plugin_failure,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -245,7 +245,7 @@ impl PluginLibrary {
         inventory: PluginInventory,
         changed: bool,
         configured: Option<(PluginToken, PluginOptionValues)>,
-    ) -> Result<Vec<PluginSummary>, HandlerError> {
+    ) -> Result<InstalledPlugins, HandlerError> {
         if changed {
             self.pages.lock().await.remove(id);
         }
@@ -267,11 +267,11 @@ impl PluginLibrary {
         } else {
             Ok(())
         };
-        let installed = driver.installed(inventory).await?;
+        let mut installed = driver.installed(inventory).await?;
         if !native {
             // Each distribution's file watcher publishes its own paths to the libraries.
             delivery?;
-            return Ok(installed.plugins);
+            return Ok(installed);
         }
         self.roots.send_if_modified(|current| {
             if !changed
@@ -284,7 +284,7 @@ impl PluginLibrary {
             }
             let roots = Arc::make_mut(current);
             roots.retain(|root| &root.provider != id);
-            roots.extend(installed.roots);
+            roots.append(&mut installed.roots);
             true
         });
         delivery?;
@@ -296,14 +296,14 @@ impl PluginLibrary {
                 revisions.remove(id);
             }
         }
-        Ok(installed.plugins)
+        Ok(installed)
     }
 
     /// One plugin's source and inventory, including its option schema before installation.
     pub async fn read(&self, request: PluginRef) -> Result<PluginReadResponse, HandlerError> {
         let driver = self.providers.lookup(&request.provider)?;
-        let _hold = self.operations.acquire(request.provider).await;
-        Ok(plugins(&driver)?.read(request.id).await?)
+        let _hold = self.operations.acquire(request.provider.clone()).await;
+        Ok(plugins(&driver)?.read(request).await?)
     }
 
     /// Configures and publishes an installation under the same hold, then returns the actual row.
@@ -331,8 +331,9 @@ impl PluginLibrary {
                 configured,
             )
             .await?
+            .plugins
             .into_iter()
-            .find(|plugin| plugin.id == selected)
+            .find(|plugin| plugin.id == selected && plugin.installed)
             .ok_or_else(|| plugin_failure("The provider did not list the installed plugin."))?;
         Ok(PluginInstallResponse { plugin })
     }
@@ -346,7 +347,7 @@ impl PluginLibrary {
         let provider = plugins(&driver)?;
         let _hold = self.operations.acquire(request.provider.clone()).await;
         let guest = provider.browser_guest().await?;
-        provider.uninstall(request.id, guest.clone()).await?;
+        provider.uninstall(request.clone(), guest.clone()).await?;
         self.publish(
             &request.provider,
             provider,
@@ -366,8 +367,11 @@ impl PluginLibrary {
         request: PluginRef,
     ) -> Result<PluginOptionsResponse, HandlerError> {
         let driver = self.providers.lookup(&request.provider)?;
-        let _hold = self.operations.acquire(request.provider).await;
-        Ok(plugins(&driver)?.options(request.id, None).await?)
+        let _hold = self.operations.acquire(request.provider.clone()).await;
+        let provider = plugins(&driver)?;
+        Ok(provider
+            .options(request, provider.browser_guest().await?, None)
+            .await?)
     }
 
     /// Saves changed answers and refreshes the sessions which use them.
@@ -378,13 +382,22 @@ impl PluginLibrary {
         let driver = self.providers.lookup(&request.provider)?;
         let provider = plugins(&driver)?;
         let _hold = self.operations.acquire(request.provider.clone()).await;
+        let guest = provider.browser_guest().await?;
         let options = provider
-            .options(request.id.clone(), Some(request.values.clone()))
+            .options(
+                PluginRef {
+                    provider: request.provider.clone(),
+                    id: request.id.clone(),
+                    revision: request.revision,
+                },
+                guest.clone(),
+                Some(request.values.clone()),
+            )
             .await?;
         self.publish(
             &request.provider,
             provider,
-            PluginInventory::Browser(provider.browser_guest().await?),
+            PluginInventory::Browser(guest),
             true,
             Some((request.id, request.values)),
         )
@@ -410,7 +423,9 @@ impl PluginLibrary {
                 .to_string_lossy()
                 .into_owned();
         }
-        let name = provider.add_marketplace(source, guest.clone()).await?;
+        let name = provider
+            .add_marketplace(source, request.terminal, guest.clone())
+            .await?;
         self.publish(
             &request.provider,
             provider,
@@ -432,7 +447,7 @@ impl PluginLibrary {
         let _hold = self.operations.acquire(request.provider.clone()).await;
         let guest = provider.browser_guest().await?;
         provider
-            .remove_marketplace(request.name, guest.clone())
+            .remove_marketplace(request.name, request.revision, guest.clone())
             .await?;
         self.publish(
             &request.provider,

@@ -12,6 +12,7 @@ use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::plugin::inventory::metadata;
 use sidekicks_provider::driver::plugin::token;
+use sidekicks_provider::wsl::GuestHome;
 
 use super::command::{Commands, argument};
 use crate::lifecycle::{ClaudeDriver, internal};
@@ -128,21 +129,15 @@ fn installation<'a>(records: &'a Value, id: &str) -> Option<&'a Value> {
 async fn apply(
     driver: &ClaudeDriver,
     account: &RegisteredAccount,
+    guest: Option<&GuestHome>,
     terminal: &Value,
     enabled: &BTreeSet<String>,
     configured: Option<&(PluginToken, PluginOptionValues)>,
 ) -> Result<(), DriverError> {
-    let folder = account.credential_home.path();
-    if !tokio::fs::try_exists(folder).await.map_err(internal)? {
+    let Some(copy) = Commands::prepare_account(driver, account, guest).await? else {
         return Ok(());
-    }
-    driver
-        .account_legs
-        .own_setup
-        .hand_over(account)
-        .await
-        .map_err(internal)?;
-    let current = records(folder).await?;
+    };
+    let current = records(&copy.folder).await?;
     let mut missing = false;
     let mut updates = Vec::new();
     for id in enabled {
@@ -171,7 +166,7 @@ async fn apply(
     if !missing && updates.is_empty() && removed.is_empty() && configured.is_none() {
         return Ok(());
     }
-    let commands = Commands::new(&driver.sources, Some(account)).await?;
+    let commands = Commands::account(driver, copy).await?;
     if missing {
         commands.warm(driver, account).await?;
     }
@@ -219,12 +214,13 @@ async fn apply(
 pub(super) async fn follow(
     driver: &ClaudeDriver,
     accounts: Vec<RegisteredAccount>,
+    guest: Option<&GuestHome>,
     configured: Option<(PluginToken, PluginOptionValues)>,
 ) -> Result<(), DriverError> {
     if accounts.is_empty() {
         return Ok(());
     }
-    let folder = driver.sources.plugin_folder();
+    let folder = driver.plugin_home(guest);
     let terminal = records(&folder).await?;
     let settings = read_claude_settings_file(&folder.join(CLAUDE_USER_SETTINGS_FILE))
         .await
@@ -240,7 +236,15 @@ pub(super) async fn follow(
         .collect();
     let mut first_failure = None;
     for account in accounts {
-        if let Err(error) = apply(driver, &account, &terminal, &enabled, configured.as_ref()).await
+        if let Err(error) = apply(
+            driver,
+            &account,
+            guest,
+            &terminal,
+            &enabled,
+            configured.as_ref(),
+        )
+        .await
         {
             tracing::warn!(%error,"Couldn't refresh Claude Code plugins for an account");
             first_failure.get_or_insert(error);

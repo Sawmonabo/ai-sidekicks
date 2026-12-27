@@ -8,13 +8,14 @@ use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::plugin::{
     PLUGIN_CATALOG_PAGE_LIMIT_MAX, PluginCatalogLimit, PluginCatalogListRequest,
     PluginCatalogListResponse, PluginInstalledListRequest, PluginInstalledListResponse,
-    PluginSection, PluginSummary,
+    PluginSection,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::plugin::{
-    PLUGIN_BROWSE_IDLE, PluginInventory, PluginListing, catalog_entry,
+    InstalledPlugins, PLUGIN_BROWSE_IDLE, PluginInventory, PluginListing, catalog_entry,
+    plugin_failure,
 };
 use tokio::sync::{MappedMutexGuard, MutexGuard};
 use tokio::time::{Instant, sleep_until};
@@ -25,7 +26,7 @@ use super::{PluginLibrary, plugins};
 /// The current provider listing and a single timer that releases it when browsing stops.
 pub(super) struct Catalog {
     pages: Option<Pages>,
-    installed: Option<Arc<Vec<PluginSummary>>>,
+    installed: Option<Arc<InstalledPlugins>>,
     expires: Instant,
     _expiry: AbortOnDropHandle<()>,
 }
@@ -74,6 +75,8 @@ impl PluginLibrary {
         self: &Arc<Self>,
         request: PluginInstalledListRequest,
     ) -> Result<PluginInstalledListResponse, HandlerError> {
+        let single = request.provider.is_some();
+        let mut terminal = None;
         let mut ids = request.provider.map_or_else(
             || {
                 self.providers
@@ -94,7 +97,10 @@ impl PluginLibrary {
         for id in ids {
             let _hold = self.operations.acquire(id.clone()).await;
             let installed = self.inventory(&id, request.reuse.is_some()).await?;
-            for row in installed.iter() {
+            if single {
+                terminal = Some(installed.target.terminal.clone());
+            }
+            for row in &installed.plugins {
                 if !query.is_empty()
                     && !matches_query(
                         &query,
@@ -116,6 +122,7 @@ impl PluginLibrary {
             }
         }
         Ok(PluginInstalledListResponse {
+            terminal,
             plugins: rows,
             total: SafeInt::from_usize(total),
         })
@@ -125,20 +132,29 @@ impl PluginLibrary {
         self: &Arc<Self>,
         id: &ProviderId,
         reuse: bool,
-    ) -> Result<Arc<Vec<PluginSummary>>, HandlerError> {
+    ) -> Result<Arc<InstalledPlugins>, HandlerError> {
         let driver = self.providers.lookup(id)?;
         let provider = plugins(&driver)?;
-        let prior = self.current(id).await.installed.clone();
-        if reuse && let Some(rows) = prior {
-            return Ok(rows);
+        let mut cache = self.current(id).await;
+        if reuse && let Some(rows) = &cache.installed {
+            return Ok(Arc::clone(rows));
         }
+        // A failed or abandoned fresh read must never leave the previous terminal's
+        // installed flags attached to a new listing. Restore unchanged pages on success.
+        let prior = cache.installed.take();
+        let pages = cache.pages.take();
+        drop(cache);
         let inventory = PluginInventory::Browser(provider.browser_guest().await?);
         let mut rows = self.publish(id, provider, inventory, false, None).await?;
         let mut seen = HashSet::new();
-        rows.retain(|row| row.installed && seen.insert(row.id.clone()));
+        rows.plugins
+            .retain(|row| row.installed && seen.insert(row.id.clone()));
         let mut cache = self.current(id).await;
-        if cache.installed.as_deref() != Some(&rows) {
-            cache.pages = None;
+        if prior
+            .as_deref()
+            .is_some_and(|prior| prior.target == rows.target && prior.plugins == rows.plugins)
+        {
+            cache.pages = pages;
         }
         let rows = Arc::new(rows);
         cache.installed = Some(Arc::clone(&rows));
@@ -197,8 +213,28 @@ impl PluginLibrary {
             catalog.pages = None;
             catalog.installed.clone()
         };
-        let listing = provider.catalog(force).await?;
-        let mut pages = Pages::new(listing, installed.as_deref().map(Vec::as_slice));
+        let mut listing = provider.catalog(force).await?;
+        if installed
+            .as_deref()
+            .is_some_and(|prior| prior.target.terminal != listing.target.terminal)
+        {
+            self.pages.lock().await.remove(&id);
+            return Err(
+                plugin_failure("The terminal installation changed. Refresh the catalog.").into(),
+            );
+        }
+        if installed
+            .as_deref()
+            .is_some_and(|prior| prior.target.account != listing.target.account)
+        {
+            // Do not combine two users' marketplaces. Keep this installation's local rows.
+            listing.plugins.retain(|row| !row.account_scoped);
+            listing.warning = sidekicks_contracts::wire::text::NonEmptyText::new(
+                "The signed-in account changed or couldn't be checked. Refresh the catalog."
+                    .to_owned(),
+            );
+        }
+        let mut pages = Pages::new(listing, installed.as_deref());
         let reply = pages.page(query, offset, limit);
         let mut catalog = self.current(&id).await;
         catalog.installed = installed;
@@ -233,11 +269,16 @@ impl PluginLibrary {
 }
 
 impl Pages {
-    fn new(mut listing: PluginListing, installed: Option<&[PluginSummary]>) -> Self {
+    fn new(mut listing: PluginListing, installed: Option<&InstalledPlugins>) -> Self {
         let mut seen = HashSet::new();
         listing.plugins.retain(|row| seen.insert(row.id.clone()));
         if let Some(installed) = installed {
-            let current: HashMap<_, _> = installed.iter().map(|row| (&row.id, row)).collect();
+            let same_account = installed.target.account == listing.target.account;
+            let installed = installed
+                .plugins
+                .iter()
+                .filter(|row| same_account || !row.account_scoped);
+            let current: HashMap<_, _> = installed.clone().map(|row| (&row.id, row)).collect();
             for entry in &mut listing.plugins {
                 if let Some(row) = current.get(&entry.id) {
                     let mut latest = catalog_entry((*row).clone(), entry.section, None);
@@ -253,7 +294,6 @@ impl Pages {
             }
             listing.plugins.extend(
                 installed
-                    .iter()
                     .filter(|row| !seen.contains(&row.id))
                     .cloned()
                     .map(|row| catalog_entry(row, PluginSection::Catalog, None)),
@@ -283,6 +323,8 @@ impl Pages {
             .map(|&index| self.listing.plugins[index].clone())
             .collect();
         PluginCatalogListResponse {
+            terminal: self.listing.target.terminal.clone(),
+            warning: self.listing.warning.clone(),
             plugins,
             marketplaces: matches
                 .markets
@@ -371,7 +413,7 @@ mod tests {
     use sidekicks_contracts::plugin::{PluginCatalogEntry, PluginSection};
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::wire::text::NonEmptyText;
-    use sidekicks_provider::driver::plugin::{PluginListing, token};
+    use sidekicks_provider::driver::plugin::{PluginListing, PluginTarget, token};
 
     use super::Pages;
 
@@ -379,6 +421,7 @@ mod tests {
     fn page_offsets_and_section_counts_follow_the_whole_catalog_search() {
         let row = |name: &str, section, installed| PluginCatalogEntry {
             id: token(name).expect("id"),
+            revision: token(name).expect("revision"),
             provider: ProviderId::new("provider".to_owned()).expect("provider"),
             name: token(name).expect("name"),
             display_name: NonEmptyText::new(name.to_owned()).expect("display name"),
@@ -394,6 +437,11 @@ mod tests {
         let shared = row("Tools", PluginSection::SharedWithMe, true);
         let mut pages = Pages::new(
             PluginListing {
+                target: PluginTarget {
+                    terminal: token("terminal").expect("terminal"),
+                    account: None,
+                },
+                warning: None,
                 plugins: vec![
                     shared.clone(),
                     row("Themes", PluginSection::Catalog, false),

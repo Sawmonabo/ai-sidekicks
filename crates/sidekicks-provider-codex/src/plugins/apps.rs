@@ -3,7 +3,6 @@
 
 use serde::Deserialize;
 use serde_json::json;
-use sidekicks_contracts::place::Place;
 use sidekicks_contracts::plugin::{PluginApp, PluginAppAccountLink, PluginAppListResponse};
 use sidekicks_contracts::provider::account::label::account_label;
 use sidekicks_contracts::provider::account::record::ProviderAuthMode;
@@ -12,6 +11,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::plugin::{plugin_failure, token};
+use sidekicks_provider::wsl::GuestHome;
 
 use super::request;
 use crate::DESCRIPTOR;
@@ -52,7 +52,7 @@ struct Page {
 
 async fn connections(
     driver: &CodexDriver,
-    place: Option<&Place>,
+    terminal: Option<&GuestHome>,
     account: &RegisteredAccount,
     force: bool,
     apps: &[App],
@@ -66,7 +66,7 @@ async fn connections(
     async {
         let guest = driver
             .registry
-            .account_guest(place, Some(&account.account_id))
+            .account_on_terminal(terminal, &account.account_id)
             .await
             .map_err(CodexError::Driver)?;
         driver
@@ -90,7 +90,7 @@ async fn connections(
 /// Reads only the selected plugin's apps, taking one account service at a time.
 pub(super) async fn list(
     driver: &CodexDriver,
-    place: Option<&Place>,
+    terminal: Option<&GuestHome>,
     apps: Vec<App>,
     accounts: Vec<RegisteredAccount>,
     force: bool,
@@ -120,7 +120,7 @@ pub(super) async fn list(
         .unwrap_or_else(|| {
             NonEmptyText::new(DESCRIPTOR.name.to_owned()).expect("a provider name is nonempty")
         });
-        let linked_apps = connections(driver, place, &account, force, &apps).await;
+        let linked_apps = connections(driver, terminal, &account, force, &apps).await;
         for (app, row) in apps.iter().zip(&mut rows) {
             let entry = linked_apps
                 .as_ref()

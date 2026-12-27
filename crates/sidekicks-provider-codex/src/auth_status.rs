@@ -37,7 +37,20 @@ struct AccountReadReply {
     account: Option<Option<Box<RawValue>>>,
     #[serde(default, deserialize_with = "read_lenient")]
     requires_openai_auth: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    user_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    workspace_routing: Option<WorkspaceRouting>,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceRouting {
+    #[serde(default, deserialize_with = "read_lenient")]
+    chatgpt_account_id: Option<String>,
+}
+
+sidekicks_provider::lenient_object!(WorkspaceRouting);
 
 /// The members of an account the readers take: its sign-in kind, a closed tag, its email and its
 /// plan, each read as text and dropped where it is anything else.
@@ -50,6 +63,8 @@ struct AccountKind {
     email: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     plan_type: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    workspace_name: Option<String>,
 }
 
 /// The account an `account/read` reply names.
@@ -108,6 +123,7 @@ pub(crate) async fn read_codex_account_state<'a>(
                 kind: Some(Value::String(kind)),
                 email,
                 plan_type,
+                ..
             }) if !kind.is_empty() => CodexAccountReading::SignedIn {
                 kind,
                 email: email.filter(|email| !email.is_empty()),
@@ -119,6 +135,42 @@ pub(crate) async fn read_codex_account_state<'a>(
         None => CodexAccountReading::Unreadable,
     };
     Ok((account, reply.requires_openai_auth))
+}
+
+/// Identify the terminal account on a remote plugin listing without refreshing its login.
+/// A local plugin never depends on this reading.
+pub(crate) async fn plugin_account(
+    connection: &CodexAppServerConnection,
+) -> Result<Option<sidekicks_contracts::plugin::PluginToken>, CodexError> {
+    let raw = request_account(connection.into(), false, CODEX_ACCOUNT_READ_TIMEOUT).await?;
+    let Some(reply) = read_codex_object::<AccountReadReply>(raw.get()) else {
+        return Ok(None);
+    };
+    let Some(Some(account)) = reply.account else {
+        return Ok(None);
+    };
+    let Some(identity) = read_codex_object::<AccountKind>(account.get()) else {
+        return Ok(None);
+    };
+    if identity.kind.as_ref().and_then(Value::as_str) != Some("chatgpt") {
+        return Ok(None);
+    }
+    let user = reply.user_id.filter(|value| !value.is_empty());
+    let email = identity.email.filter(|value| !value.is_empty());
+    if user.is_none() && email.is_none() {
+        return Ok(None);
+    }
+    let workspace = reply
+        .workspace_routing
+        .and_then(|route| route.chatgpt_account_id);
+    sidekicks_provider::driver::plugin::plugin_revision((
+        user,
+        email,
+        workspace,
+        identity.workspace_name,
+    ))
+    .map(Some)
+    .map_err(CodexError::Driver)
 }
 
 /// Asks `connection`'s service to renew the sign-in it holds, waiting at most `timeout`: Codex

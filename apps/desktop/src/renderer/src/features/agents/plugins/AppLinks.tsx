@@ -14,9 +14,16 @@ import { usePluginList } from "./hooks/usePluginList.js";
 export function AppLinks({ plugin }: { readonly plugin: PluginRef }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
-  const { provider, id } = plugin;
-  const { read, state } = usePluginList(structuralKey([provider, id]), (signal, forceRefetch) =>
-    callDaemon(bridge, "plugin.app.list", { provider, pluginId: id, forceRefetch }, { signal }),
+  const { provider, id, revision } = plugin;
+  const { read, state } = usePluginList(
+    structuralKey([provider, id, revision]),
+    (signal, forceRefetch) =>
+      callDaemon(
+        bridge,
+        "plugin.app.list",
+        { provider, pluginId: id, revision, forceRefetch },
+        { signal },
+      ),
   );
   if (state.kind === "not-loaded") return <LoadingNotice clock={clock} title="Loading apps…" />;
   if (state.kind === "failed")

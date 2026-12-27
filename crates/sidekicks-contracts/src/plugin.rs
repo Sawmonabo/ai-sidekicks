@@ -41,6 +41,8 @@ macro_rules! plugin_summary {
         pub struct $name {
             /// The provider's id for it.
             pub id: PluginToken,
+            /// The reviewed installation and the provider's identity for this source.
+            pub revision: PluginToken,
             /// Its provider.
             pub provider: ProviderId,
             /// Its name.
@@ -105,6 +107,8 @@ pub enum PluginSection {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginMarketplace {
+    /// The reviewed installation and the provider's identity for this source.
+    pub revision: PluginToken,
     /// Its provider-assigned name.
     pub name: PluginToken,
     /// Whether the provider allows removing it.
@@ -173,6 +177,8 @@ pub struct PluginCatalogListRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginCatalogListResponse {
+    /// The selected terminal installation for marketplace changes.
+    pub terminal: PluginToken,
     /// The page.
     pub plugins: Vec<PluginCatalogEntry>,
     /// The same page range in the provider's matching marketplaces, including empty ones.
@@ -185,6 +191,14 @@ pub struct PluginCatalogListResponse {
     pub shared_with_me_total: SafeInt<0>,
     /// Matching marketplaces, including those outside this page.
     pub marketplace_total: SafeInt<0>,
+    /// Why some marketplaces could not be included.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NonEmptyText")]
+    pub warning: Option<NonEmptyText>,
 }
 
 /// One plugin, named by its provider and that provider's id for it: what `plugin.read` and
@@ -193,6 +207,8 @@ pub struct PluginCatalogListResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginRef {
+    /// The reviewed installation and the provider's identity for this source.
+    pub revision: PluginToken,
     /// The provider.
     pub provider: ProviderId,
     /// The provider's id for it.
@@ -209,6 +225,8 @@ pub type PluginOptionValues = Record<PluginToken, ProviderValueText>;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginInstallRequest {
+    /// The reviewed installation and the provider's identity for this source.
+    pub revision: PluginToken,
     /// The provider.
     pub provider: ProviderId,
     /// The provider's id for it.
@@ -255,6 +273,8 @@ pub struct PluginOptionsResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginOptionsUpdateRequest {
+    /// The reviewed installation and the provider's identity for this source.
+    pub revision: PluginToken,
     /// The provider.
     pub provider: ProviderId,
     /// The provider's plugin id.
@@ -414,6 +434,14 @@ pub struct PluginInstalledListRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginInstalledListResponse {
+    /// The selected installation when the caller asked for one provider.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PluginToken")]
+    pub terminal: Option<PluginToken>,
     /// The plugins.
     pub plugins: Vec<PluginSummary>,
     /// Matching installations before paging.
@@ -449,6 +477,8 @@ pub enum PluginMarketplaceSource {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginMarketplaceAddRequest {
+    /// The selected terminal installation for marketplace changes.
+    pub terminal: PluginToken,
     /// The provider.
     pub provider: ProviderId,
     /// The repository address or folder.
@@ -469,6 +499,8 @@ pub struct PluginMarketplaceAddResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginMarketplaceRemoveRequest {
+    /// The reviewed installation and the provider's identity for this source.
+    pub revision: PluginToken,
     /// The provider.
     pub provider: ProviderId,
     /// The marketplace's name.
@@ -492,6 +524,8 @@ pub struct PluginMarketplaceRemoveResponse {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginAppListRequest {
+    /// The reviewed installation and the provider's identity for this source.
+    pub revision: PluginToken,
     /// The provider, one whose plugins carry apps.
     pub provider: ProviderId,
     /// The plugin.

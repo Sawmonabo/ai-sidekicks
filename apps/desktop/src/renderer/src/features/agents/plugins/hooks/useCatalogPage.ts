@@ -30,7 +30,7 @@ export function useCatalogPage(
       search,
       String(offset),
       String(attempt),
-      String(Boolean(listing?.first)),
+      listing?.first?.terminal ?? "",
       String(Boolean(listing?.catalogFailure)),
     ]),
     (_key, signal) =>

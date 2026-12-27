@@ -26,12 +26,17 @@ export function PluginRow({
   readonly onDismiss: () => void;
 }): React.JSX.Element {
   const [expanded, setExpanded] = useState(false);
-  const [change, setChange] = useState<PluginChange>();
+  const [question, setQuestion] = useState<{ change: PluginChange; revision: string }>();
+  const change = question?.change;
   const [receipt, setReceipt] = useState<string>();
   const disclosure = useRef<HTMLButtonElement>(null);
   // A terminal change while this window was away can invalidate the open question.
-  if (change && (change === "install" ? plugin.installed : !plugin.installed)) {
-    setChange(undefined);
+  if (
+    question &&
+    (question.revision !== plugin.revision ||
+      (change === "install" ? plugin.installed : !plugin.installed))
+  ) {
+    setQuestion(undefined);
   }
   if (receipt && !plugin.installed) setReceipt(undefined);
   const { checking, pending } = submission;
@@ -43,7 +48,7 @@ export function PluginRow({
   );
   const ask = (action: PluginChange): void => {
     onDismiss();
-    setChange(action);
+    setQuestion({ change: action, revision: plugin.revision });
     setReceipt(undefined);
   };
   return (
@@ -139,11 +144,11 @@ export function PluginRow({
           submission={submission}
           onCancel={() => {
             if (!checking) onDismiss();
-            setChange(undefined);
+            setQuestion(undefined);
             disclosure.current?.focus();
           }}
           onSaved={() => {
-            setChange(undefined);
+            setQuestion(undefined);
             if (change === "options") setReceipt("Options saved");
             disclosure.current?.focus();
           }}

@@ -53,6 +53,7 @@ impl SkillLibrary {
             let Some(mut home) = home else {
                 return Err(internal("The distribution stopped."));
             };
+            home.require_running();
             home.command = command_override(
                 &settings.provider_command_paths,
                 id,

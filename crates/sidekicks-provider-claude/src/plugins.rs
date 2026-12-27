@@ -7,13 +7,13 @@ use std::sync::Arc;
 use futures::{FutureExt, future::BoxFuture};
 use sidekicks_contracts::plugin::{
     PluginAppListRequest, PluginAppListResponse, PluginInstallRequest, PluginOptionValues,
-    PluginOptionsResponse, PluginReadResponse, PluginSection, PluginToken,
+    PluginOptionsResponse, PluginReadResponse, PluginRef, PluginSection, PluginToken,
 };
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::plugin::{
     InstalledPlugins, PluginInventory, PluginListing, ProviderPlugins, catalog_entry,
-    plugin_failure, token,
+    plugin_failure, require_revision, token,
 };
 use sidekicks_provider::wsl::GuestHome;
 
@@ -42,6 +42,14 @@ impl ClaudeDriver {
 }
 
 impl ProviderPlugins for ClaudeDriver {
+    fn browser_guest(&self) -> BoxFuture<'_, Result<Option<Arc<GuestHome>>, DriverError>> {
+        self.sources.passive_guest(None).boxed()
+    }
+
+    fn watch_login(&self) -> Option<sidekicks_platforms::LoginEnvironment> {
+        Some(self.sources.base_environment.clone())
+    }
+
     fn watch_paths(&self, guest: Option<&GuestHome>) -> Vec<PathBuf> {
         let home = self.plugin_home(guest);
         vec![
@@ -60,9 +68,9 @@ impl ProviderPlugins for ClaudeDriver {
 
     fn catalog(&self, _force_refetch: bool) -> BoxFuture<'_, Result<PluginListing, DriverError>> {
         async move {
-            let commands = Commands::new(&self.sources, None).await?;
-            let catalog =
-                inventory::read(&commands, self.sources.plugin_folder(), true, None).await?;
+            let guest = self.browser_guest().await?;
+            let commands = Commands::browser(&self.sources, guest.as_ref()).await?;
+            let catalog = inventory::read(&commands, true, guest).await?;
             let plugins = catalog
                 .rows
                 .into_iter()
@@ -75,6 +83,8 @@ impl ProviderPlugins for ClaudeDriver {
                 })
                 .collect();
             Ok(PluginListing {
+                target: catalog.target,
+                warning: None,
                 plugins,
                 marketplaces: catalog.marketplaces,
             })
@@ -88,13 +98,15 @@ impl ProviderPlugins for ClaudeDriver {
     ) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>> {
         async move {
             let guest = inventory.guest().cloned();
-            let home = self.plugin_home(guest.as_deref());
-            let commands = match &guest {
-                Some(guest) => Commands::in_distribution(&self.sources, Arc::clone(guest)).await?,
-                None => Commands::new(&self.sources, None).await?,
+            // Installation watches must stay on their own disk, unlike an unplaced browser read.
+            let commands = Commands::browser(&self.sources, guest.as_ref()).await?;
+            let inventory = inventory::read(&commands, false, guest).await?;
+            let mut result = InstalledPlugins {
+                target: inventory.target,
+                plugins: Vec::new(),
+                roots: Vec::new(),
             };
-            let mut result = InstalledPlugins::default();
-            for row in inventory::read(&commands, home, false, guest).await?.rows {
+            for row in inventory.rows {
                 result.plugins.push(row.summary);
                 result.roots.extend(row.root);
             }
@@ -103,18 +115,27 @@ impl ProviderPlugins for ClaudeDriver {
         .boxed()
     }
 
-    fn read(&self, id: PluginToken) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>> {
+    fn read(&self, plugin: PluginRef) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>> {
         async move {
-            let commands = Commands::new(&self.sources, None).await?;
-            let mut row = inventory::read(&commands, self.sources.plugin_folder(), true, None)
-                .await?
-                .rows
-                .into_iter()
-                .find(|row| row.summary.id == id)
-                .ok_or_else(|| plugin_failure("Claude Code no longer lists this plugin."))?;
+            let guest = self.browser_guest().await?;
+            let commands = Commands::browser(&self.sources, guest.as_ref()).await?;
+            let catalog = match inventory::read(&commands, true, guest.clone()).await {
+                Ok(listing) if listing.rows.iter().any(|row| row.summary.id == plugin.id) => {
+                    listing
+                }
+                Ok(_) => inventory::read(&commands, false, guest).await?,
+                Err(error) => {
+                    let installed = inventory::read(&commands, false, guest).await?;
+                    if !installed.rows.iter().any(|row| row.summary.id == plugin.id) {
+                        return Err(error);
+                    }
+                    installed
+                }
+            };
+            let mut row = catalog.selected(&plugin.id, &plugin.revision)?;
             if row.summary.installed && row.summary.has_options && row.summary.load_error.is_none()
             {
-                row.details.options = inventory::options(&commands, &id).await?.options;
+                row.details.options = inventory::options(&commands, &plugin.id).await?.options;
             }
             Ok(row.details)
         }
@@ -124,29 +145,27 @@ impl ProviderPlugins for ClaudeDriver {
     fn install(
         &self,
         request: PluginInstallRequest,
-        _guest: Option<Arc<GuestHome>>,
+        guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
-            let commands = Commands::new(&self.sources, None).await?;
-            let catalog =
-                inventory::read(&commands, self.sources.plugin_folder(), true, None).await?;
-            let selected = catalog
-                .rows
-                .iter()
-                .find(|row| row.summary.id == request.id)
-                .ok_or_else(|| plugin_failure("Claude Code no longer lists this plugin."))?;
-            let _hold = self.account_legs.own_setup.hold_changes().await;
-            if !selected.summary.installed {
-                commands
-                    .change(&["plugin", "install", argument(&request.id)?, "--json"])
-                    .await?;
+            let commands = Commands::browser(&self.sources, guest.as_ref()).await?;
+            let catalog = inventory::read(&commands, true, guest).await?;
+            let terminal = catalog.target.terminal.clone();
+            let selected = catalog.selected(&request.id, &request.revision)?;
+            if selected.summary.installed {
+                return Err(plugin_failure(
+                    "Claude Code already has this plugin. Refresh the catalog.",
+                ));
             }
+            let _hold = self.account_legs.own_setup.hold_changes().await;
+            require_revision(&terminal, &commands.target().await?.terminal)?;
+            commands
+                .change(&["plugin", "install", argument(&request.id)?, "--json"])
+                .await?;
             if let Some(values) = request.options
                 && let Err(error) = commands.configure(&request.id, &values).await
             {
-                if !selected.summary.installed {
-                    remove(&commands, &request.id).await?;
-                }
+                remove(&commands, &request.id).await?;
                 return Err(error);
             }
             Ok(())
@@ -156,12 +175,15 @@ impl ProviderPlugins for ClaudeDriver {
 
     fn uninstall(
         &self,
-        id: PluginToken,
-        _guest: Option<Arc<GuestHome>>,
+        plugin: PluginRef,
+        guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
-            let commands = Commands::new(&self.sources, None).await?;
-            remove(&commands, &id).await
+            let commands = Commands::browser(&self.sources, guest.as_ref()).await?;
+            inventory::read(&commands, false, guest)
+                .await?
+                .selected(&plugin.id, &plugin.revision)?;
+            remove(&commands, &plugin.id).await
         }
         .boxed()
     }
@@ -169,10 +191,12 @@ impl ProviderPlugins for ClaudeDriver {
     fn add_marketplace(
         &self,
         source: String,
-        _guest: Option<Arc<GuestHome>>,
+        terminal: PluginToken,
+        guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<PluginToken, DriverError>> {
         async move {
-            let commands = Commands::new(&self.sources, None).await?;
+            let commands = Commands::browser(&self.sources, guest.as_ref()).await?;
+            require_revision(&terminal, &commands.target().await?.terminal)?;
             let name = commands
                 .change(&["plugin", "marketplace", "add", &source, "--json"])
                 .await?
@@ -185,10 +209,20 @@ impl ProviderPlugins for ClaudeDriver {
     fn remove_marketplace(
         &self,
         name: PluginToken,
-        _guest: Option<Arc<GuestHome>>,
+        revision: PluginToken,
+        guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
-            let commands = Commands::new(&self.sources, None).await?;
+            let commands = Commands::browser(&self.sources, guest.as_ref()).await?;
+            let listing = inventory::read(&commands, true, guest).await?;
+            let current = listing
+                .marketplaces
+                .iter()
+                .find(|market| market.name == name && market.removable)
+                .ok_or_else(|| {
+                    plugin_failure("Claude Code no longer lists this marketplace for removal.")
+                })?;
+            require_revision(&revision, &current.revision)?;
             commands
                 .change(&[
                     "plugin",
@@ -205,11 +239,16 @@ impl ProviderPlugins for ClaudeDriver {
 
     fn options(
         &self,
-        id: PluginToken,
+        plugin: PluginRef,
+        guest: Option<Arc<GuestHome>>,
         values: Option<PluginOptionValues>,
     ) -> BoxFuture<'_, Result<PluginOptionsResponse, DriverError>> {
         async move {
-            let commands = Commands::new(&self.sources, None).await?;
+            let commands = Commands::browser(&self.sources, guest.as_ref()).await?;
+            let id = plugin.id;
+            inventory::read(&commands, false, guest)
+                .await?
+                .selected(&id, &plugin.revision)?;
             if let Some(values) = values {
                 commands.configure(&id, &values).await?;
             }
@@ -230,10 +269,10 @@ impl ProviderPlugins for ClaudeDriver {
         &self,
         accounts: Vec<RegisteredAccount>,
         configured: Option<(PluginToken, PluginOptionValues)>,
-        _guest: Option<Arc<GuestHome>>,
+        guest: Option<Arc<GuestHome>>,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
-            accounts::follow(self, accounts, configured).await?;
+            accounts::follow(self, accounts, guest.as_deref(), configured).await?;
             self.refresh_packs(true).await
         }
         .boxed()

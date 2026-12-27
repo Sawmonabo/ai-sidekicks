@@ -6,7 +6,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sidekicks_contracts::plugin::{
     PluginMarketplace, PluginOption, PluginOptionsResponse, PluginReadResponse, PluginSource,
@@ -18,7 +18,10 @@ use sidekicks_provider::driver::mcp_server::read::McpPluginVerdict;
 use sidekicks_provider::driver::plugin::inventory::{
     child, empty_items, hook, item, metadata, paths, read_files,
 };
-use sidekicks_provider::driver::plugin::{PluginRoot, plugin_failure, plugin_source, token};
+use sidekicks_provider::driver::plugin::{
+    PluginRoot, PluginTarget, plugin_failure, plugin_revision, plugin_source, require_revision,
+    token,
+};
 use sidekicks_provider::wsl::GuestHome;
 use std::sync::Arc;
 
@@ -83,7 +86,7 @@ fn read_server_names<'de, D: Deserializer<'de>>(
     deserializer.deserialize_map(ServerNames)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 /// A marketplace as listed by the person's provider.
 pub(crate) struct Marketplace {
@@ -113,8 +116,25 @@ pub(super) struct Row {
 
 /// Components grouped by installation, alongside all known marketplaces, including empty ones.
 pub(super) struct Inventory {
+    pub(super) target: PluginTarget,
     pub(super) rows: Vec<Row>,
     pub(super) marketplaces: Vec<PluginMarketplace>,
+}
+
+impl Inventory {
+    pub(super) fn selected(
+        self,
+        id: &PluginToken,
+        reviewed: &PluginToken,
+    ) -> Result<Row, DriverError> {
+        let row = self
+            .rows
+            .into_iter()
+            .find(|row| &row.summary.id == id)
+            .ok_or_else(|| plugin_failure("Claude Code no longer lists this plugin."))?;
+        require_revision(reviewed, &row.summary.revision)?;
+        Ok(row)
+    }
 }
 
 fn option_schema(
@@ -210,7 +230,12 @@ fn read_hooks(folder: &Path, manifest: &Value) -> Vec<sidekicks_contracts::plugi
     items
 }
 
-fn read_entry(entry: Entry, markets: &[Marketplace], registry: &Value) -> Result<Row, DriverError> {
+fn read_entry(
+    terminal: &PluginToken,
+    entry: Entry,
+    markets: &[Marketplace],
+    registry: &Value,
+) -> Result<Row, DriverError> {
     let (name, market) = entry
         .id
         .rsplit_once('@')
@@ -237,7 +262,22 @@ fn read_entry(entry: Entry, markets: &[Marketplace], registry: &Value) -> Result
             NonEmptyText::new("Claude Code couldn't load this plugin.".to_owned())
         }
     });
+    // An installed row is also available through the installed-only path. Its
+    // revision must not depend on metadata supplied only by --available.
+    let revision = plugin_revision((
+        terminal,
+        &entry.id,
+        &entry.scope,
+        &folder,
+        &manifest,
+        if installed {
+            None
+        } else {
+            Some((&entry.source, marketplace))
+        },
+    ))?;
     let summary = PluginSummary {
+        revision,
         provider: DESCRIPTOR.provider_id(),
         id: token(&entry.id)?,
         name: token(name)?,
@@ -282,7 +322,6 @@ fn read_entry(entry: Entry, markets: &[Marketplace], registry: &Value) -> Result
 /// Uses the available list only while browsing, never as part of an installation refresh.
 pub(super) async fn read(
     commands: &Commands<'_>,
-    folder: PathBuf,
     browse: bool,
     guest: Option<Arc<GuestHome>>,
 ) -> Result<Inventory, DriverError> {
@@ -290,9 +329,16 @@ pub(super) async fn read(
         let catalog: Catalog = commands
             .read(&["plugin", "list", "--json", "--available"])
             .await?;
-        let markets: Vec<Marketplace> = commands
+        let mut markets: Vec<Marketplace> = commands
             .read(&["plugin", "marketplace", "list", "--json"])
             .await?;
+        if let Some(guest) = &guest {
+            for market in &mut markets {
+                if let Some(folder) = market.install_location.as_mut() {
+                    *folder = guest.host_path(folder);
+                }
+            }
+        }
         (
             catalog
                 .installed
@@ -307,6 +353,8 @@ pub(super) async fn read(
             Vec::new(),
         )
     };
+    let folder = commands.folder.clone();
+    let target = commands.target().await?;
     tokio::task::spawn_blocking(move || {
         let registry = metadata(&folder, "plugins/installed_plugins.json");
         let mut seen = BTreeMap::<String, usize>::new();
@@ -328,19 +376,20 @@ pub(super) async fn read(
                 // The same installed id can be listed in several scopes. Keep the loading
                 // installation when one exists, and keep a failure over an available copy.
                 if previous.root.is_none() && entry.install_path.is_some() {
-                    let candidate = read_entry(entry, &markets, &registry)?;
+                    let candidate = read_entry(&target.terminal, entry, &markets, &registry)?;
                     if candidate.root.is_some() || previous.summary.load_error.is_none() {
                         *previous = candidate;
                     }
                 }
             } else {
-                rows.push(read_entry(entry, &markets, &registry)?);
+                rows.push(read_entry(&target.terminal, entry, &markets, &registry)?);
             }
         }
         let marketplaces = markets
             .into_iter()
             .map(|market| {
                 Ok(PluginMarketplace {
+                    revision: plugin_revision((&target.terminal, &market))?,
                     name: token(&market.name)?,
                     removable: market.source != "claudeai"
                         && !matches!(
@@ -350,7 +399,11 @@ pub(super) async fn read(
                 })
             })
             .collect::<Result<_, DriverError>>()?;
-        Ok(Inventory { rows, marketplaces })
+        Ok(Inventory {
+            target,
+            rows,
+            marketplaces,
+        })
     })
     .await
     .map_err(internal)?
