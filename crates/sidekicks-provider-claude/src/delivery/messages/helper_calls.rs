@@ -12,7 +12,7 @@ use super::{
     ClaudeKeptTrace, ClaudeMessageFrame, ClaudeOpenToolCall, call_origin, is_mcp_call,
     read_raw_value, take_raw_value,
 };
-use crate::delivery::commands::{CLAUDE_TOOL_SERVER_TASK_TYPE, ClaudeTaskFrame};
+use crate::delivery::commands::ClaudeTaskFrame;
 use crate::delivery::mcp_tasks::{ClaudeTaskRun, ClaudeToolServerTasks};
 
 /// The raw trace of a helper call whose opening had no accepted child run.
@@ -27,11 +27,8 @@ pub(crate) struct ClaudeHelperToolCall {
 
 impl ClaudeHelperToolCall {
     fn accepts(&mut self, frame: &ClaudeTaskFrame) -> bool {
-        frame
-            .task_type()
-            .is_none_or(|kind| kind == CLAUDE_TOOL_SERVER_TASK_TYPE)
+        frame.matches_mcp_call(&self.call_id)
             && frame.parent_task_id().is_none_or(|id| id == self.helper_id)
-            && frame.tool_use_id().is_none_or(|id| id == self.call_id)
             && self.task_run.accept(frame.run_id())
     }
 
@@ -258,11 +255,14 @@ impl ClaudeHelperToolCalls {
         let Some(listed) = frame.listed_task_ids() else {
             return;
         };
-        for (id, parent, run) in frame.listed_mcp_runs() {
+        for (id, entry) in frame.listed_entries() {
             if let Some(call) = self.held.get_mut(id)
-                && parent.is_none_or(|parent| parent == call.helper_id)
+                && entry.matches_mcp_call(&call.call_id)
+                && entry
+                    .parent_task_id()
+                    .is_none_or(|parent| parent == call.helper_id)
             {
-                call.task_run.accept(run);
+                call.task_run.accept(entry.run_id());
             }
         }
         let listed: HashSet<&str> = listed.collect();

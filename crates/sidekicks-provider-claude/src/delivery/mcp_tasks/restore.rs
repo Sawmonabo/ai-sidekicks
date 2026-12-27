@@ -292,6 +292,7 @@ impl ClaudeToolServerTasks {
                 task_run: Default::default(),
                 notified: false,
                 backgrounded: true,
+                stop_conflict: false,
             },
         );
     }
@@ -314,6 +315,7 @@ impl ClaudeToolServerTasks {
                 task_run: Default::default(),
                 notified: false,
                 backgrounded: true,
+                stop_conflict: false,
             },
         );
     }

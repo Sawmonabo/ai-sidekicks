@@ -95,6 +95,7 @@ impl ClaudeDeliveryStream {
             let held = &mut readings.tool_server_tasks;
             match kind {
                 ClaudeWireFrameKind::SystemTaskStarted => {
+                    held.check_stop_target(&task);
                     let helpers = &mut readings.helper_tool_calls;
                     if task
                         .task_type()

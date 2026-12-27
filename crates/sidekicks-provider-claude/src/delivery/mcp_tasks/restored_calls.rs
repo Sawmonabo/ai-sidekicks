@@ -17,8 +17,7 @@ impl ClaudeRestoredCalls {
         self.awaiting.insert(task_id);
     }
 
-    /// A matching start, list, update or progress confirms the task. An undo also takes
-    /// ownership of any settlement for a task it cuts.
+    /// A matching start, list, update or progress confirms the task.
     pub(crate) fn confirm(&mut self, task_id: &str) {
         self.awaiting.remove(task_id);
     }

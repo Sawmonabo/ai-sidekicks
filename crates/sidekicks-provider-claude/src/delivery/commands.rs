@@ -101,12 +101,33 @@ pub(crate) struct ClaudeListedTask {
     #[serde(default, deserialize_with = "read_lenient")]
     task_type: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
+    tool_use_id: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
     run_id: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     description: Option<String>,
 }
 
 impl ClaudeListedTask {
+    /// Lists normally omit the call id. Respect it if the provider supplies one.
+    pub(crate) fn matches_mcp_call(&self, saved: &str) -> bool {
+        matches_mcp_call(
+            self.task_type.as_deref(),
+            self.tool_use_id.as_deref(),
+            saved,
+        )
+    }
+
+    /// The parent task, when the list identifies one.
+    pub(super) fn parent_task_id(&self) -> Option<&str> {
+        filter_non_empty(self.parent_task_id.as_deref())
+    }
+
+    /// The numbered run, when the list identifies one.
+    pub(super) fn run_id(&self) -> Option<&str> {
+        filter_non_empty(self.run_id.as_deref())
+    }
+
     /// A listed helper and its optional run. A list by itself establishes no new helper.
     pub(crate) fn helper_run(&self) -> Option<(String, Option<String>)> {
         if self.task_type.as_deref() != Some(CLAUDE_HELPER_TASK_TYPE) {
@@ -122,6 +143,11 @@ impl ClaudeListedTask {
     fn is_command(&self) -> bool {
         is_command_task(filter_non_empty(self.task_type.as_deref()))
     }
+}
+
+fn matches_mcp_call(kind: Option<&str>, tool: Option<&str>, saved: &str) -> bool {
+    kind.is_none_or(|kind| kind == CLAUDE_TOOL_SERVER_TASK_TYPE)
+        && tool.is_none_or(|id| id == saved)
 }
 
 // The `command` of a Bash or Monitor call's input.
@@ -179,24 +205,17 @@ impl ClaudeTaskFrame {
             .then(|| self.listed_entries().map(|(task_id, _)| task_id))
     }
 
-    /// Every live MCP task, including one whose process has no run number for it.
-    pub(super) fn listed_mcp_runs(
-        &self,
-    ) -> impl Iterator<Item = (&str, Option<&str>, Option<&str>)> {
-        self.listed_entries().filter_map(|(id, entry)| {
-            if entry.task_type.as_deref() != Some(CLAUDE_TOOL_SERVER_TASK_TYPE) {
-                return None;
-            }
-            Some((
-                id,
-                filter_non_empty(entry.parent_task_id.as_deref()),
-                filter_non_empty(entry.run_id.as_deref()),
-            ))
-        })
+    /// An omitted tool id leaves the task's saved opening in force.
+    pub(crate) fn matches_mcp_call(&self, saved: &str) -> bool {
+        matches_mcp_call(
+            self.task_type.as_deref(),
+            self.tool_use_id.as_deref(),
+            saved,
+        )
     }
 
-    // Each task a background list names by a non-empty id, with its entry.
-    fn listed_entries(&self) -> impl Iterator<Item = (&str, &ClaudeListedTask)> {
+    /// Each task a background list names by a non-empty id, with its entry.
+    pub(crate) fn listed_entries(&self) -> impl Iterator<Item = (&str, &ClaudeListedTask)> {
         self.tasks
             .iter()
             .flat_map(|tasks| &tasks.0)

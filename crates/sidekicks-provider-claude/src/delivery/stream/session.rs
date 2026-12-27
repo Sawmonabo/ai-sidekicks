@@ -554,20 +554,28 @@ impl ClaudeSessionStream {
     /// says still run, which outlive the process; none, with nothing read, when no call is held.
     /// Fails as the read of what Claude Code keeps fails.
     pub(crate) async fn surviving_held_tasks(&self) -> io::Result<Vec<String>> {
-        let held: Vec<(String, String)> = self
+        let held: HashMap<String, String> = self
             .lock()
             .tool_server_tasks
-            .held_tasks()
+            .stop_targets()
             .map(|(task_id, call_id)| (task_id.to_owned(), call_id.to_owned()))
             .collect();
         if held.is_empty() {
             return Ok(Vec::new());
         }
         let kept = self.kept_calls.read().await?;
-        Ok(held
-            .into_iter()
-            .filter(|(task_id, call_id)| kept.call(call_id, task_id) == ClaudeKeptCall::Recorded)
-            .map(|(task_id, _)| task_id)
+        // A restore, completion or replacement may have arrived during the read.
+        let live = self.lock();
+        Ok(live
+            .tool_server_tasks
+            .stop_targets()
+            .filter(|&(task_id, call_id)| {
+                held.get(task_id).is_some_and(|saved| saved == call_id)
+                    && !live.restored_calls.is_awaiting(task_id)
+                    && live.command_tasks.held_command(task_id).is_none()
+                    && kept.call(call_id, task_id) == ClaudeKeptCall::Recorded
+            })
+            .map(|(task_id, _)| task_id.to_owned())
             .collect())
     }
 

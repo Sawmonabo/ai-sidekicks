@@ -6,6 +6,7 @@
 //! and the start that finishes a close a restart cut short, first stops its surviving tasks in a
 //! process resumed for that alone, which runs no turn.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
@@ -150,16 +151,13 @@ impl ClaudeDriver {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(session_id)?;
         let stream = parts.establishment.streams.get(session_id);
-        let task_ids: Vec<String> = calls
-            .iter()
-            .map(|call| call.task_id.as_str().to_owned())
-            .collect();
-        ClaudeDeliveryStream::begin_cut_held_call_stops(stream.as_deref(), &calls);
+        let (calls, mut refused) =
+            ClaudeDeliveryStream::begin_cut_held_call_stops(stream.as_deref(), calls);
         let channel = &*live.channel;
-        let stops = join_all(task_ids.iter().map(|task_id: &String| async move {
+        let stops = join_all(calls.iter().map(|call| async move {
             timeout(
                 HELD_TASK_STOP_BOUND,
-                stop_held_task(channel, task_id.clone()),
+                stop_held_task(channel, call.task_id.as_str().to_owned()),
             )
             .await
             .unwrap_or(false)
@@ -173,11 +171,12 @@ impl ClaudeDriver {
             .delivery
             .close_held_calls_directly(session_id, stream.as_deref(), settled.ends)
             .await;
-        if settled.not_stopped.is_empty() {
+        refused.extend(settled.not_stopped);
+        if refused.is_empty() {
             Ok(())
         } else {
             Err(DriverError::Internal(Box::new(HeldTasksNotStopped {
-                task_ids: settled.not_stopped,
+                task_ids: refused,
             })))
         }
     }
@@ -304,14 +303,14 @@ impl ClaudeDriver {
         conversation: &ClaudeEndedConversation,
         kept: ClaudeKeptCalls,
     ) -> ClaudeKeptCalls {
-        let surviving: Vec<String> = calls
+        let surviving: HashMap<&str, &str> = calls
             .iter()
             .filter(|call| {
                 call.end_cause.is_none()
                     && kept.call(call.tool_call_id.as_str(), call.task_id.as_str())
                         == ClaudeKeptCall::Recorded
             })
-            .map(|call| call.task_id.as_str().to_owned())
+            .map(|call| (call.task_id.as_str(), call.tool_call_id.as_str()))
             .collect();
         if surviving.is_empty() {
             return kept;
@@ -509,7 +508,7 @@ impl ClaudeDriver {
     }
 }
 
-// Sends `stop_task` on `context`'s process for each of `task_ids` once Claude Code names it
+// Sends `stop_task` on `context`'s process for each waiting call once Claude Code names it
 // restored, by its `task_started` or a background list, answering what the process asks meanwhile
 // as a process no one watches does, its in-process tool-server calls held in `tool_calls`. Ends
 // once every task's stop is answered, or the process exits.
@@ -517,7 +516,7 @@ async fn stop_restored_tasks(
     tool_calls: &ClaudeToolServerCalls,
     context: &ClaudeToolServerCallContext,
     arrivals: &mut mpsc::Receiver<ClaudeShortProcessMessage>,
-    mut waiting: Vec<String>,
+    mut waiting: HashMap<&str, &str>,
 ) {
     let mut stops = FuturesUnordered::new();
     while !waiting.is_empty() || !stops.is_empty() {
@@ -583,22 +582,35 @@ async fn answer_request_event(
     }
 }
 
-// Takes out of `waiting` each task `frame` names restored: a `task_started`'s task and a
-// background list's tasks.
-fn take_restored_tasks(frame: &ClaudeStreamFrame, waiting: &mut Vec<String>) -> Vec<String> {
+// Consume contradictory starts too. A later list that omits the tool id must
+// never authorize a stop that the earlier start identified as another call.
+fn take_restored_tasks(
+    frame: &ClaudeStreamFrame,
+    waiting: &mut HashMap<&str, &str>,
+) -> Vec<String> {
     let Some(task) = ClaudeTaskFrame::read(&frame.text) else {
         return Vec::new();
     };
-    let named: Vec<&str> = match ClaudeWireFrameKind::read(&frame.observation.frame_kind) {
-        Some(ClaudeWireFrameKind::SystemTaskStarted) => task.task_id().into_iter().collect(),
-        Some(ClaudeWireFrameKind::SystemBackgroundTasksChanged) => task
-            .listed_task_ids()
-            .map_or_else(Vec::new, Iterator::collect),
-        _ => Vec::new(),
-    };
-    let (restored, still_waiting): (Vec<String>, Vec<String>) = std::mem::take(waiting)
-        .into_iter()
-        .partition(|task_id| named.contains(&task_id.as_str()));
-    *waiting = still_waiting;
+    let mut restored = Vec::new();
+    match ClaudeWireFrameKind::read(&frame.observation.frame_kind) {
+        Some(ClaudeWireFrameKind::SystemTaskStarted) => {
+            if let Some(id) = task.task_id()
+                && let Some(saved) = waiting.remove(id)
+                && task.matches_mcp_call(saved)
+            {
+                restored.push(id.to_owned());
+            }
+        }
+        Some(ClaudeWireFrameKind::SystemBackgroundTasksChanged) => {
+            for (id, entry) in task.listed_entries() {
+                if let Some(saved) = waiting.remove(id)
+                    && entry.matches_mcp_call(saved)
+                {
+                    restored.push(id.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
     restored
 }

@@ -20,30 +20,35 @@ pub(crate) struct ClaudeCutCallStops {
 }
 
 impl ClaudeDeliveryStream {
-    /// Begins the stop of each of `calls` on `session`'s stream under its lock: a call it holds or
-    /// keeps settled is set apart, so an ending Claude Code reports before the stop answers closes
-    /// nothing and is kept for that answer, and a call a resume rebuilt and still awaits is
-    /// forgotten there.
+    /// Separate the calls this process can still stop from unconfirmed or replaced
+    /// tasks. A saved task id alone cannot select a task in a resumed process.
     pub(crate) fn begin_cut_held_call_stops(
         session: Option<&ClaudeSessionStream>,
-        calls: &[HeldToolCall],
-    ) {
-        let Some(session) = session else {
-            return;
-        };
-        let mut readings = session.lock();
+        calls: Vec<HeldToolCall>,
+    ) -> (Vec<HeldToolCall>, Vec<String>) {
+        let mut readings = session.map(ClaudeSessionStream::lock);
+        let mut selected = Vec::new();
+        let mut refused = Vec::new();
         for call in calls {
             let task_id = call.task_id.as_str();
-            readings.restored_calls.confirm(task_id);
-            readings.tool_server_tasks.begin_stop(task_id);
+            if let Some(live) = readings.as_mut()
+                && !live.restored_calls.is_awaiting(task_id)
+                && live.command_tasks.held_command(task_id).is_none()
+                && live.tool_server_tasks.begin_stop(&call)
+            {
+                selected.push(call);
+            } else {
+                refused.push(task_id.to_owned());
+            }
         }
+        (selected, refused)
     }
 
     /// Settles each of `calls` by whether Claude Code took its task's stop, `stops` one per call:
     /// a call whose stop was taken ends stopped with no body, one whose task ended while its stop
     /// waited ends as that ending said, and any other is held on `session`'s stream again, so its
-    /// own ending still closes it, its task named not stopped. A call the stream did not hold, and
-    /// every call where no stream is open, is rebuilt from the log when its stop was taken.
+    /// own ending still closes it, its task named not stopped. If the process exited
+    /// while a stop was in flight, its accepted stop still settles the saved call.
     pub(crate) fn finish_cut_held_call_stops(
         session: Option<&ClaudeSessionStream>,
         calls: Vec<HeldToolCall>,
