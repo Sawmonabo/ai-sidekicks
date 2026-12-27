@@ -31,7 +31,6 @@ use sidekicks_workflow::engine::ports::tool_call::{
     ToolCommandId,
 };
 use sidekicks_workflow::runs::step_action::StepAction;
-use sidekicks_workflow::secrets::redaction::RunRedaction;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use tokio::sync::watch;
 
@@ -102,7 +101,7 @@ impl McpStepToolCaller {
                 &call.cancel,
             )
             .await;
-        finish(answer, &call.command_id, None).await
+        finish(answer, &call, None).await
     }
 
     /// Adds the services for checking a workflow's binding and starting its server.
@@ -130,8 +129,8 @@ fn take_call(call: &mut StepToolCall, hook: Option<HookDispatch>) -> McpToolCall
 
 async fn finish(
     answer: Result<McpDispatchedCall, McpToolDispatchError>,
-    command: &ToolCommandId,
-    redaction: Option<&RunRedaction>,
+    call: &StepToolCall,
+    target: Option<StepToolTarget<'_>>,
 ) -> Result<StepToolCallEnd, PortError> {
     let mut dispatched = match answer {
         Ok(dispatched) => dispatched,
@@ -146,13 +145,21 @@ async fn finish(
     // after sending. Use the receipt's certainty for both recovery and this wait.
     let unknown =
         (dispatched.outcome == CommandOutcome::Unknown).then_some(StepToolCallEnd::Unknown);
-    if !matches!(command, ToolCommandId::Independent(_))
-        && let Some(redaction) = redaction
+    if !matches!(call.command_id, ToolCommandId::Independent(_))
+        && let Some(target) = target
         && let Some(end) = unknown
             .clone()
             .or_else(|| dispatched.end.as_ref().ok().cloned().map(Into::into))
     {
-        dispatched.step_answer = command.answer(end, redaction);
+        // Once the server has canceled the task, a sibling park cannot claim its
+        // cancellation while the receipt is being stored. Still await that write.
+        if matches!(end, StepToolCallEnd::Canceled)
+            && dispatched.outcome == CommandOutcome::Failed
+            && dispatched.settled_write.is_none()
+        {
+            target.confirm_canceled(call);
+        }
+        dispatched.step_answer = call.command_id.answer(end, target.redaction);
     }
     let (end, written) = dispatched.complete().await;
     match written {
@@ -164,7 +171,18 @@ async fn finish(
                 "could not record the tool call's unknown outcome"
             );
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => {
+            // The driver settles canceled even when the receipt write fails.
+            if matches!(call.command_id, ToolCommandId::Item { .. })
+                && matches!(end, Ok(McpToolCallEnd::Canceled))
+            {
+                tracing::error!(
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "could not record the tool call's cancellation"
+                );
+            }
+            return Err(error.into());
+        }
     }
     match unknown {
         Some(end) => Ok(end),
@@ -451,9 +469,7 @@ impl StepToolCaller for WorkflowTools {
                         Some(hold),
                     )
                     .await;
-                finish(answer, &call.command_id, Some(target.redaction))
-                    .await
-                    .map(Some)
+                finish(answer, call, Some(target)).await.map(Some)
             }
             .boxed();
             Ok(StepToolPreparation::Ready { action, dispatch })
@@ -526,9 +542,7 @@ impl StepToolCaller for WorkflowTools {
                 .dispatch
                 .resume(&standing, receipt, &contact, &call.cancel)
                 .await;
-            finish(answer, &call.command_id, Some(target.redaction))
-                .await
-                .map(Some)
+            finish(answer, call, Some(target)).await.map(Some)
         }
         .boxed()
     }

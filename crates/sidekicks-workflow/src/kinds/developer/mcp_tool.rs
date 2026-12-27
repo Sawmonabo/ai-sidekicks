@@ -138,6 +138,7 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
     let cancel = call.cancel.clone();
     let target = StepToolTarget {
         caller: context.tool_call.as_deref(),
+        step_cancel: &context.cancel,
         binding: &binding.binding,
         permission_level: context.permission_level,
         project: context.project,

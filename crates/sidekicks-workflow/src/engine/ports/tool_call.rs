@@ -26,6 +26,8 @@ use crate::secrets::redaction::RunRedaction;
 pub struct StepToolTarget<'step> {
     /// The agent that requested this tool, only for a call on an attached node.
     pub caller: Option<&'step super::attached::AttachedCall>,
+    /// The owning step's cancellation, distinct from an item's deadline.
+    pub(crate) step_cancel: &'step CancellationToken,
     /// The exact server selected by the workflow author.
     pub binding: &'step McpServerBindingRef,
     /// The run's level determines which sandbox the server needs.
@@ -40,6 +42,16 @@ pub struct StepToolTarget<'step> {
     pub environment_rows: &'step [sidekicks_contracts::machine::settings::EnvironmentRow],
     /// What to remove before committing a tool result.
     pub redaction: &'step RunRedaction,
+}
+
+impl StepToolTarget<'_> {
+    /// Mark an independent server cancellation before waiting for the receipt write.
+    /// A timeout cancels only the call, and an attached tool never owns its agent's step.
+    pub fn confirm_canceled(self, call: &StepToolCall) {
+        if matches!(call.command_id, ToolCommandId::Item { .. }) && !call.cancel.is_cancelled() {
+            self.step_cancel.cancel();
+        }
+    }
 }
 
 /// The result of opening a workflow's tool before asking for approval.
@@ -369,7 +381,7 @@ pub struct StepToolCall {
     /// The call's receipt key, unique per call: a reused one fails the call before anything is
     /// sent.
     pub command_id: ToolCommandId,
-    /// The step's cancel, which ends the call.
+    /// Cancels this call, including when the item's deadline expires.
     pub cancel: CancellationToken,
 }
 
