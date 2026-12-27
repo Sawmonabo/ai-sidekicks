@@ -17,6 +17,7 @@ use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationE
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_shell::table::ShellTable;
 use sidekicks_shell::table::restart::ShellRestart;
+use sidekicks_std::retry::waits::retry_wait;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::database::writer::messages::CommitPosition;
 use sidekicks_store::events::log_service::EventLogService;
@@ -48,6 +49,8 @@ struct RestartWait {
     provider_change: Option<BoxFuture<'static, ()>>,
     provider_count: usize,
     shells: Option<ShellRestart>,
+    folder_retry: Option<tokio::time::Instant>,
+    folder_failures: usize,
     sent: Option<DaemonWorkInFlight>,
     closed: bool,
 }
@@ -88,6 +91,8 @@ pub(super) fn register(
                         provider_change: None,
                         provider_count: 0,
                         shells: None,
+                        folder_retry: None,
+                        folder_failures: 0,
                         sent: None,
                         closed: false,
                     });
@@ -128,7 +133,18 @@ impl RestartWait {
         }
         if self.shells.is_none() || changed(&self.terminal_changes)? {
             self.terminal_changes.mark_unchanged();
-            self.shells = Some(self.sources.shells.prepare_restart().await);
+            let shells = self.sources.shells.prepare_restart().await;
+            // Only a failed read at an empty prompt can clear without an activity
+            // notification. Other commits must neither restart nor defer this wait.
+            self.folder_retry = if shells.folder_unavailable() {
+                let next = tokio::time::Instant::now() + retry_wait(self.folder_failures);
+                self.folder_failures = self.folder_failures.saturating_add(1);
+                Some(next)
+            } else {
+                self.folder_failures = 0;
+                None
+            };
+            self.shells = Some(shells);
         }
         Ok(())
     }
@@ -146,6 +162,9 @@ impl RestartWait {
                 self.shells = None;
             }
             () = provider => self.provider_change = None,
+            () = async {
+                if let Some(at) = self.folder_retry { tokio::time::sleep_until(at).await; }
+            }, if self.folder_retry.is_some() => self.shells = None,
         }
         Ok(())
     }

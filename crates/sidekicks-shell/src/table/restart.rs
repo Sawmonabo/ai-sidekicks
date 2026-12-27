@@ -33,6 +33,7 @@ const MAX_RECORD_BYTES: usize = 6 * SCROLLBACK_WINDOW_BYTES + 1024 * 1024;
 /// A restart reading. The scrollback stays in its current window until written.
 pub struct ShellRestart {
     blocked: usize,
+    folder_unavailable: bool,
     tabs: Vec<IdleTab>,
 }
 
@@ -85,9 +86,13 @@ impl ShellTable {
             (blocked, shells)
         };
         let mut tabs = Vec::new();
+        let mut folder_unavailable = false;
         for shell in shells {
             if let Some(prompt) = shell.restart_prompt()
-                && let Some(folder) = shell.restart_folder().await
+                && let Some(folder) = shell.restart_folder().await.unwrap_or_else(|_| {
+                    folder_unavailable = true;
+                    None
+                })
                 && valid_folder(shell.place.as_ref(), &folder)
                 && shell.restart_prompt() == Some(prompt)
             {
@@ -100,7 +105,11 @@ impl ShellTable {
                 blocked += 1;
             }
         }
-        ShellRestart { blocked, tabs }
+        ShellRestart {
+            blocked,
+            tabs,
+            folder_unavailable,
+        }
     }
 
     /// Read one bounded tab at a time, in saved order, before publishing the gateway.
@@ -152,6 +161,11 @@ impl ShellRestart {
     /// may still bring back the idle tabs.
     pub fn blocker_count(&self) -> usize {
         self.blocked
+    }
+
+    /// An idle shell had a folder read failure which may clear without shell activity.
+    pub fn folder_unavailable(&self) -> bool {
+        self.folder_unavailable
     }
 
     /// Whether any history needs publishing.
@@ -256,27 +270,29 @@ impl ShellRecord {
         })
     }
 
-    async fn restart_folder(self: &Arc<Self>) -> Option<PathBuf> {
+    async fn restart_folder(self: &Arc<Self>) -> io::Result<Option<PathBuf>> {
         if let Some(Place::Wsl(place)) = &self.place {
             return wsl::request_if_running::<Option<PathBuf>>(
                 self.terminals().spawner(),
                 place,
                 &crate::wsl::Request::WorkingFolder(self.terminal_id.clone()),
             )
-            .await
-            .ok()
+            .await?
             .flatten()
-            .flatten();
+            .map(Some)
+            .ok_or_else(|| io::ErrorKind::NotFound.into());
         }
         if DOES_SHELL_MODE_KEEP_ITS_FOLDER {
-            return self.marks.prompt_folder();
+            return Ok(self.marks.prompt_folder());
         }
         let shell = Arc::clone(self);
-        let handle = self.handle()?;
+        let Some(handle) = self.handle() else {
+            return Ok(None);
+        };
         tokio::task::spawn_blocking(move || process_folder(|| shell.terminals().process_id(handle)))
-            .await
-            .ok()
-            .flatten()
+            .await?
+            .map(Some)
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 }
 
