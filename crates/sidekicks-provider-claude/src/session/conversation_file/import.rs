@@ -1,5 +1,6 @@
 //! Import the surviving conversation chain, including the tool results recorded as user frames.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
@@ -122,7 +123,15 @@ impl ConversationReader for ClaudeDriver {
                     return Err(internal(io::Error::from(io::ErrorKind::WouldBlock)));
                 }
             }
-            let turns = mapped_turns(&file, request.session_id, &active, None, None).await?;
+            let turns = mapped_turns(
+                &file,
+                &request.provider_session_id,
+                request.session_id,
+                &active,
+                None,
+                None,
+            )
+            .await?;
             Ok(ImportedConversation { home, turns })
         })
     }
@@ -146,6 +155,7 @@ pub(crate) async fn terminal_page(
     };
     let mut turns = mapped_turns(
         &file,
+        session,
         request.reference,
         &active,
         Some(&first),
@@ -163,6 +173,7 @@ pub(crate) async fn terminal_page(
 
 async fn mapped_turns(
     file: &Path,
+    native: &str,
     session_id: SessionId,
     active: &ActiveChain,
     first: Option<&str>,
@@ -174,6 +185,10 @@ async fn mapped_turns(
     let mut failure = None;
     active
         .visit(file, |entry, text| {
+            if entry.belongs_to_another_session(native) {
+                failure = Some(internal(io::Error::from(io::ErrorKind::InvalidData)));
+                return ControlFlow::Break(());
+            }
             if let Some(id) = entry.uuid.as_deref() {
                 if Some(id) == next {
                     return ControlFlow::Break(());
@@ -205,6 +220,7 @@ async fn list_home(
 ) -> Result<(), DriverError> {
     let rules = guest.map_or(PathRules::NATIVE, |_| PathRules::Posix);
     let store = placed_path(home).map_err(internal)?;
+    let mut sessions = BTreeMap::<String, Vec<StoredConversation>>::new();
     for project in list_project_folders(home).await.map_err(internal)? {
         let Ok(mut files) = tokio::fs::read_dir(&project).await else {
             listing.unreadable.push(project);
@@ -225,23 +241,59 @@ async fn list_home(
             }
             match read_header(home, &file, id, rules).await {
                 Ok(Some((directory, title))) => {
-                    listing.conversations.push(StoredConversation {
-                        home: store.clone(),
-                        provider_session_id: id.to_owned(),
-                        file,
-                        directory: match guest {
-                            Some(guest) => guest.host_path(&directory),
-                            None => directory,
-                        },
-                        title,
-                    });
+                    sessions
+                        .entry(id.to_owned())
+                        .or_insert_with(|| Vec::with_capacity(1))
+                        .push(StoredConversation {
+                            home: store.clone(),
+                            provider_session_id: id.to_owned(),
+                            file,
+                            directory: match guest {
+                                Some(guest) => guest.host_path(&directory),
+                                None => directory,
+                            },
+                            title,
+                        });
                 }
                 Ok(None) => continue,
                 Err(_) => listing.unreadable.push(file),
             }
         }
     }
+    for mut records in sessions.into_values() {
+        if let Some(index) = newest_record(&records).await {
+            listing.conversations.push(records.swap_remove(index));
+        } else {
+            listing
+                .unreadable
+                .extend(records.into_iter().map(|record| record.file));
+        }
+    }
     Ok(())
+}
+
+// Claude's session list keeps the most recently modified copy within one home.
+// Only duplicate ids need a comparison. A tie gives no project precedence here.
+async fn newest_record(records: &[StoredConversation]) -> Option<usize> {
+    if records.len() == 1 {
+        return Some(0);
+    }
+    let mut latest = None;
+    let mut selected = None;
+    for (index, record) in records.iter().enumerate() {
+        let metadata = tokio::fs::symlink_metadata(&record.file).await.ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        let modified = metadata.modified().ok()?;
+        if latest.is_none_or(|time| modified > time) {
+            latest = Some(modified);
+            selected = Some(index);
+        } else if latest == Some(modified) {
+            selected = None;
+        }
+    }
+    selected
 }
 
 // A fork still owned by a pending publication is neither importable nor an unreadable file.
@@ -256,7 +308,21 @@ async fn read_header(
     let mut directory = None;
     let mut title = None;
     read_conversation_lines::<ConversationEntry>(input, file, 0, |line| {
-        if directory.is_none()
+        if line.entry.belongs_to_another_session(native) {
+            directory = None;
+            return ControlFlow::Break(());
+        }
+        if line.entry.entry_type.as_deref() == Some("relocated")
+            && line
+                .entry
+                .session_id
+                .as_deref()
+                .is_none_or(|id| id == native)
+            && let Some(path) = line.entry.relocated_cwd
+            && rules.names_complete_location(&path)
+        {
+            directory = Some(PathBuf::from(path));
+        } else if directory.is_none()
             && let Ok(header) = serde_json::from_str::<ProjectSessionHeader>(line.text)
         {
             directory = header

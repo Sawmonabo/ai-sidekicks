@@ -124,6 +124,8 @@ struct ConversationEntry {
     merged_send_uuids: Option<LenientList<String>>,
     #[serde(rename = "customTitle", default, deserialize_with = "read_lenient")]
     custom_title: Option<String>,
+    #[serde(rename = "relocatedCwd", default, deserialize_with = "read_lenient")]
+    relocated_cwd: Option<String>,
 }
 
 // The row a fork copied an entry from, in the conversation it forked.
@@ -665,6 +667,12 @@ impl ConversationAttachment {
 }
 
 impl ConversationEntry {
+    // Older messages may omit the session id. A different explicit owner invalidates the read.
+    fn belongs_to_another_session(&self, native: &str) -> bool {
+        matches!(self.entry_type.as_deref(), Some("user" | "assistant"))
+            && self.session_id.as_deref().is_some_and(|id| id != native)
+    }
+
     fn timestamp(&self) -> Option<Timestamp> {
         self.timestamp.as_deref()?.parse().ok()
     }

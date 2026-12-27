@@ -2,6 +2,7 @@
 //! or workspace admission never leaves a partial session for a later import to skip.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
 use sidekicks_contracts::agent::definition::AgentId;
@@ -26,13 +27,12 @@ use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
-use sidekicks_provider::account::registry::record::query_registered_account;
-use sidekicks_provider::account::resolver::credential_guard;
+use sidekicks_provider::account::resolver::{credential_guard, current_registered_account};
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::{LeadReadParams, LeadReading};
 use sidekicks_provider::driver::import::{
     ConversationRead, ConversationSource, ImportedRow, ImportedTurn,
 };
+use sidekicks_provider::driver::session_control::StartingLevel;
 use sidekicks_provider::left_conversations::claim_import;
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -44,6 +44,7 @@ use super::provisioning::activation_events;
 use super::{CreateTarget, SessionCreateError, SessionCreation, created_event};
 use crate::auto_title::{first_words_of, message_first_words};
 use crate::changes::session_name_of;
+use crate::permission_level::SessionPermission;
 use crate::run::projection::{RunStateSwap, insert_queued_run_statement, swap_run_state_statement};
 use crate::run::state_change::RunStateChange;
 
@@ -107,7 +108,7 @@ type ImportScope = (
 /// The provider's lead settings for each distinct folder and sign-in within one import.
 #[derive(Default)]
 pub struct ImportLeads {
-    readings: HashMap<ImportScope, LeadReading>,
+    readings: HashMap<ImportScope, (SessionLead, StartingLevel)>,
 }
 
 /// The receiving session's lead identifies each historical turn.
@@ -116,7 +117,8 @@ pub struct ImportedLead<'a> {
     pub session_id: SessionId,
     /// The lead on the selected leg.
     pub agent_id: AgentId,
-    /// The saved binding's account, never today's default.
+    /// The account admitting the copy, or the original binding's for a return.
+    /// Historical usage comes only from recorded provider events.
     pub account: &'a ProviderAccountId,
 }
 
@@ -139,30 +141,26 @@ impl SessionCreation {
         let reader = driver
             .conversation_reader()
             .ok_or(SessionImportError::NoStore)?;
-        let account = self.resolve_account(provider).await?.provider_account_id;
+        let selected = provider.clone();
+        let payer = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                Ok::<_, SessionCreateError>(current_registered_account(&snapshot, &selected)?)
+            })
+            .await?;
+        let account = &payer.account_id;
+        let generation = payer.credential_generation;
+        let authenticated = payer
+            .health
+            .as_ref()
+            .is_some_and(|health| health.state == ProviderAccountHealthState::Authenticated);
         let binding = self
             .workspaces
             .bind_import(session_id, import.repo_mount_id, &import.directory)
             .await
             .map_err(SessionCreateError::Workspace)?;
         let place = self.read_project_place(import.project_id).await?;
-        let selected = account.clone();
-        let (generation, authenticated) = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, SessionCreateError>(query_registered_account(reader, &selected)?.map(
-                    |row| {
-                        (
-                            row.credential_generation,
-                            row.health.is_some_and(|h| {
-                                h.state == ProviderAccountHealthState::Authenticated
-                            }),
-                        )
-                    },
-                ))
-            })
-            .await?
-            .ok_or(SessionImportError::AccountChanged)?;
         let folder_key = (
             provider.clone(),
             account.clone(),
@@ -171,47 +169,28 @@ impl SessionCreation {
             place.clone(),
             import.directory.clone(),
         );
-        let reading = if let Some(reading) = leads.readings.get(&folder_key) {
-            reading.clone()
-        } else {
-            let settings = self
-                .settings
-                .read_machine_settings()
-                .await
-                .map_err(SessionCreateError::Settings)?;
-            let knobs = settings.provider_knobs.knobs_of(provider);
-            let reading = driver
-                .read_lead(LeadReadParams {
-                    requested_level: None,
-                    place: place.clone(),
-                    provider_account_id: account.clone(),
-                    working_folder: Some(import.directory.clone()),
-                    model_id: None,
-                    larger_window: None,
-                    auto_compact_percent: knobs.auto_compact_percent,
-                })
-                .await?;
-            leads.readings.insert(folder_key, reading.clone());
-            reading
-        };
-        let LeadReading {
-            requested_level,
-            response: reading,
-            ..
-        } = reading;
-        let lead = SessionLead {
-            provider_name: provider.clone(),
-            model_id: reading.model_id,
-            effort: reading.effort,
-            larger_window: reading.larger_window,
-            options: None,
-            output_speed: None,
+        let (lead, starting) = match leads.readings.entry(folder_key) {
+            Entry::Occupied(held) => held.into_mut(),
+            Entry::Vacant(slot) => {
+                let (mut lead, reading) = self
+                    .read_initial_lead(
+                        &payer,
+                        place.clone(),
+                        Some(import.directory.clone()),
+                        None,
+                        None,
+                    )
+                    .await?;
+                // This is a preview for the first new turn. The imported turns made no picks.
+                lead.larger_window = None;
+                slot.insert((lead, StartingLevel::from_lead(reading, None)))
+            }
         };
         let target = CreateTarget {
-            use_provider_model: false,
+            use_provider_model: true,
             effort_toggle: None,
             key: &key,
-            lead: &lead,
+            lead,
             permission_level: None,
             session_mode: None,
             shape: SessionShape::Project,
@@ -221,9 +200,13 @@ impl SessionCreation {
             directory: Some(import.directory.to_string_lossy().into_owned()),
         };
         let (mut session, resolved) = self.prepare_birth(target, session_id, None).await?;
-        if resolved.provider_account_id != account {
+        if &resolved.provider_account_id != account {
             return Err(SessionImportError::AccountChanged);
         }
+        let selected_home = match &import.source {
+            ConversationSource::Local { home, .. } => Some(home.clone()),
+            ConversationSource::Account(_) => None,
+        };
         let imported = reader
             .read_conversation(ConversationRead {
                 place: import.source_place.clone(),
@@ -233,8 +216,9 @@ impl SessionCreation {
                 source: import.source,
             })
             .await?;
-        if imported.home.place.as_ref()
-            != sidekicks_workspace::wsl::distribution_place(import.source_place.as_ref())
+        if selected_home.is_some_and(|home| home != imported.home)
+            || imported.home.place.as_ref()
+                != sidekicks_workspace::wsl::distribution_place(import.source_place.as_ref())
         {
             return Err(SessionImportError::SourceChanged);
         }
@@ -255,13 +239,10 @@ impl SessionCreation {
         session.name = title.as_deref().map(session_name_of).transpose()?.flatten();
         session.place = place;
         let (_, draft, mut linkage) = created_event(&session, &resolved)?;
-        let permission = crate::permission_level::SessionPermission::starting(
-            requested_level,
-            reading.permission_level,
-            authenticated,
-        );
+        let permission =
+            SessionPermission::starting(starting.requested_level, starting.level, authenticated);
         linkage.transactional_prelude.push(credential_guard(
-            &account,
+            account,
             generation,
             permission.effective == PermissionLevel::Reviewed,
         ));
@@ -277,13 +258,13 @@ impl SessionCreation {
             session_id,
             None,
             permission,
-            reading.session_mode,
-            None,
+            starting.session_mode,
+            starting.provider_warning.clone(),
         )?);
         let lead = ImportedLead {
             session_id,
             agent_id: session.agent.agent_id,
-            account: &account,
+            account,
         };
         for turn in turns {
             lead.append_turn(turn, &mut appends)

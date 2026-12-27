@@ -47,11 +47,10 @@ impl SessionImports {
         let reader = driver.conversation_reader().ok_or_else(|| {
             HandlerError::Internal("This provider has no local conversations".into())
         })?;
-        let mut listing = reader.list_conversations().await.map_err(internal)?;
+        let listing = reader.list_conversations().await.map_err(internal)?;
         let listed_provider = provider.clone();
-        let total = listing.conversations.len();
         let candidates = listing.conversations;
-        listing.conversations = self
+        let (conversations, already_here) = self
             .reads
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
@@ -73,15 +72,15 @@ impl SessionImports {
                         fresh.push(candidate);
                     }
                 }
-                Ok::<_, ImportReadError>(fresh)
+                let already_here = known.len() - fresh.len();
+                Ok::<_, ImportReadError>((fresh, already_here))
             })
             .await
             .map_err(internal)?;
-        let already_here = total - listing.conversations.len();
         let mut folders = HashMap::new();
         let mut repositories = HashSet::new();
         let mut approvals = BTreeSet::new();
-        for conversation in &listing.conversations {
+        for conversation in &conversations {
             let folder = &conversation.directory;
             if folders.contains_key(folder) {
                 continue;
@@ -119,7 +118,7 @@ impl SessionImports {
                 projects_to_attach: SafeInt::from_usize(repositories.len()),
                 preview_id,
             },
-            conversations: listing.conversations,
+            conversations,
             folders,
             already_here,
             unreadable,
@@ -209,6 +208,9 @@ impl SessionImports {
                 }
                 Err(reason) => Err(reason.clone()),
             };
+            if stop.is_cancelled() {
+                return ProviderImportOutcome::Stopped {};
+            }
             let result = match project {
                 Ok((project, directory)) => self
                     .creation

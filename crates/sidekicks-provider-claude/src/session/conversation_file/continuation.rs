@@ -176,9 +176,7 @@ impl ReturnedHistory for ClaudeDriver {
             let mut links = ChainLinks::default();
             let before = source
                 .scan(|entry, text| {
-                    if matches!(entry.entry_type.as_deref(), Some("user" | "assistant"))
-                        && entry.session_id.as_deref().is_some_and(|id| id != session)
-                    {
+                    if entry.belongs_to_another_session(session) {
                         return Err(damaged());
                     }
                     if let Some(positions) = positions(&entry, text, &request)? {
