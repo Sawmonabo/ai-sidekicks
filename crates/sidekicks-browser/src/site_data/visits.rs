@@ -99,17 +99,20 @@ impl Store {
     /// A missing or discarded Chrome profile cannot supply an empty snapshot for old visits.
     pub(crate) async fn discard_shared_profile(&self) -> Result<()> {
         self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(
-                    "UPDATE preview_origins SET storage_owner=NULL
+            .write(vec![
+                super::statement("DELETE FROM preview_cookie_copies"),
+                WriteStatement {
+                    sql: Cow::Borrowed(
+                        "UPDATE preview_origins SET storage_owner=NULL
                      WHERE storage_owner=@shared",
-                ),
-                bindings: StatementBindings::Named(vec![text_binding(
-                    "@shared",
-                    Profile::Shared.id(),
-                )]),
-                expected_row_count: None,
-            }])
+                    ),
+                    bindings: StatementBindings::Named(vec![text_binding(
+                        "@shared",
+                        Profile::Shared.id(),
+                    )]),
+                    expected_row_count: None,
+                },
+            ])
             .await?;
         Ok(())
     }

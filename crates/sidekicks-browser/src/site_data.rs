@@ -36,6 +36,7 @@ use crate::page_link::PageLink;
 use crate::pages::{Refusal, Store};
 use crate::screencast::Viewer;
 
+mod cookies;
 mod desktop;
 mod secondary;
 mod storage;
@@ -198,8 +199,8 @@ fn inventory(mut reply: Value) -> Result<Vec<Value>> {
     Ok(cookies)
 }
 
-async fn write(connection: &Connection, mut cookies: Vec<Value>) -> Result<()> {
-    for cookie in &mut cookies {
+fn parameters(cookies: &mut [Value]) {
+    for cookie in cookies {
         if let Some(fields) = cookie.as_object_mut() {
             fields.retain(|key, _| {
                 matches!(
@@ -228,9 +229,13 @@ async fn write(connection: &Connection, mut cookies: Vec<Value>) -> Result<()> {
             }
         }
     }
-    if !cookies.is_empty() {
+}
+
+async fn write(connection: &Connection, mut cookies: Vec<Value>) -> Result<()> {
+    parameters(&mut cookies);
+    for batch in cookies.chunks(256) {
         connection
-            .call(None, "Storage.setCookies", json!({"cookies":cookies}))
+            .call(None, "Storage.setCookies", json!({"cookies":batch}))
             .await?;
     }
     Ok(())
@@ -477,6 +482,10 @@ impl<L: PageLink + 'static> Browser<L> {
                 }
                 Ok(())
             })
+            .await?;
+        self.inner
+            .pages
+            .forget_cookie_copies(domain.as_deref())
             .await?;
         if !cookies_only {
             // A target may have redirected while its storage was being cleared.

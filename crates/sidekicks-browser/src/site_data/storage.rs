@@ -7,8 +7,12 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::preview::page::{PreviewPageId, PreviewPageRequest};
+use sidekicks_contracts::preview::page_host::{
+    PreviewPageDebuggerMessageRequest, PreviewPageDebuggerSend,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_std::mutex_lock::lock;
@@ -17,6 +21,7 @@ use crate::cdp::{Connection, Page, Result, field};
 use crate::host::Browser;
 use crate::page_link::PageLink;
 use crate::pages::Store;
+use crate::site_data::cookies::Copies;
 use crate::site_data::{Profile, Visits};
 
 const STORAGE: &str = include_str!("../../../sidekicks-daemon/js/dist/playwright/storageScript.js");
@@ -137,6 +142,7 @@ fn databases(inventory: Value) -> Result<Vec<Database>> {
 
 struct Inspector {
     page: Page,
+    desktop_id: Option<PreviewPageId>,
     close: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
@@ -166,6 +172,7 @@ impl Inspector {
         let connection = Arc::clone(connection);
         let inspector = Self {
             page,
+            desktop_id: None,
             close: Some(Box::new(move || {
                 tokio::spawn(async move {
                     if let Err(error) = connection
@@ -198,6 +205,7 @@ impl Inspector {
         let browser = browser.clone();
         let inspector = Self {
             page,
+            desktop_id: Some(request.page_id.clone()),
             close: Some(Box::new(move || {
                 tokio::spawn(async move {
                     if browser.inner.relay.link.transport_id() == Some(owner)
@@ -235,25 +243,53 @@ impl Inspector {
         Ok(())
     }
 
-    async fn storage(&self, origin: &SiteOrigin, saved: Option<&Value>) -> Result<Value> {
+    async fn cookies(&self) -> Result<Vec<Value>> {
+        // Electron's cookie projection drops the partition key.
+        super::inventory(self.page.send("Network.getAllCookies", json!({})).await?)
+    }
+
+    fn preflight(&self, method: &str, params: &Value) -> Result<()> {
+        let message = crate::cdp::command(u64::MAX, Some(&self.page.session), method, params)?;
+        if let Some(page_id) = &self.desktop_id {
+            crate::relay::preflight::<PreviewPageDebuggerSend>(
+                &PreviewPageDebuggerMessageRequest {
+                    page_id: page_id.clone(),
+                    input_id: None,
+                    viewport_input: None,
+                    message,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    async fn inventory(&self, origin: &SiteOrigin) -> Result<Vec<Database>> {
         self.page
             .commands(None)
             .navigate(origin.as_str(), "domcontentloaded")
             .await?;
         let inventory = self.page.evaluate(DATABASES, json!(origin)).await?;
-        let selected = databases(inventory)?;
+        databases(inventory)
+    }
+
+    fn script(
+        origin: &SiteOrigin,
+        selected: &[Database],
+        saved: Option<&Value>,
+    ) -> (String, Value) {
         let expression = format!(
             "async function({{origin, databases, saved}}) {{ const script={STORAGE}; {COPY} }}"
         );
-        let mut state = self
-            .page
-            .evaluate(
-                &expression,
-                json!({
-                    "origin":origin, "databases":selected, "saved":saved
-                }),
-            )
-            .await?;
+        (
+            expression,
+            json!({"origin":origin, "databases":selected, "saved":saved}),
+        )
+    }
+
+    async fn storage(&self, origin: &SiteOrigin, saved: Option<&Value>) -> Result<Value> {
+        let selected = self.inventory(origin).await?;
+        let (expression, argument) = Self::script(origin, &selected, saved);
+        let mut state = self.page.evaluate(&expression, argument).await?;
         let Some(data) = state.as_object_mut() else {
             return Err("Chromium returned incomplete site data.".into());
         };
@@ -282,16 +318,38 @@ impl Inspector {
     }
 }
 
-// Preflight the complete source before touching a destination. Keep at most one pipe
-// frame of encoded snapshots in memory. No database contents are written to the daemon store.
+// Cache up to one pipe frame across all origins. A larger transfer re-reads the excess
+// from the original browser, checking the digest before each use. No site data goes to disk.
+struct Snapshot {
+    origin: SiteOrigin,
+    digest: [u8; 32],
+    cached: Option<Vec<u8>>,
+}
+
+impl Snapshot {
+    async fn read(&self, source: Option<&Inspector>) -> Result<Value> {
+        if let Some(encoded) = &self.cached {
+            return Ok(serde_json::from_slice(encoded)?);
+        }
+        let source = source.ok_or("Missing source browser.")?;
+        let saved = source.storage(&self.origin, None).await?;
+        let digest: [u8; 32] = Sha256::digest(serde_json::to_vec(&saved)?).into();
+        if digest != self.digest {
+            return Err("A site's saved data changed during the transfer.".into());
+        }
+        Ok(saved)
+    }
+}
+
 #[derive(Default)]
 struct Transfer {
-    pending: Vec<(SiteOrigin, Vec<u8>)>,
+    source: Option<Inspector>,
+    pending: Vec<Snapshot>,
     visits: Visits,
 }
 
 impl Transfer {
-    async fn collect(source: &Inspector, visits: Visits) -> Result<Self> {
+    async fn collect(source: Inspector, visits: Visits) -> Result<Self> {
         let mut transfer = Self::default();
         let mut remaining = crate::cdp::PIPE_MESSAGE_LIMIT;
         let secondary = source.page.connection.profile.secondary();
@@ -301,11 +359,24 @@ impl Transfer {
                 continue;
             }
             let encoded = serde_json::to_vec(&saved)?;
-            remaining = remaining
-                .checked_sub(encoded.len())
-                .ok_or("The browser storage transfer is too large.")?;
+            let digest = Sha256::digest(&encoded).into();
+            let cached = remaining.checked_sub(encoded.len()).map(|left| {
+                remaining = left;
+                encoded
+            });
             transfer.visits.push((origin.clone(), time));
-            transfer.pending.push((origin, encoded));
+            transfer.pending.push(Snapshot {
+                origin,
+                digest,
+                cached,
+            });
+        }
+        if transfer
+            .pending
+            .iter()
+            .any(|snapshot| snapshot.cached.is_none())
+        {
+            transfer.source = Some(source);
         }
         Ok(transfer)
     }
@@ -320,10 +391,10 @@ impl Transfer {
             return Ok(());
         }
         let mut retained = Vec::new();
-        for (origin, encoded) in self.pending.drain(..) {
-            let current = target.storage(&origin, None).await?;
-            if !lock(copy).changed(&origin, &current) {
-                retained.push((origin, encoded));
+        for snapshot in self.pending.drain(..) {
+            let current = target.storage(&snapshot.origin, None).await?;
+            if !lock(copy).changed(&snapshot.origin, &current) {
+                retained.push(snapshot);
             }
         }
         self.pending = retained;
@@ -331,9 +402,18 @@ impl Transfer {
     }
 
     async fn restore(&self, target: &Inspector) -> Result<()> {
-        for (origin, encoded) in &self.pending {
-            let saved = serde_json::from_slice(encoded)?;
-            let restored = target.storage(origin, Some(&saved)).await?;
+        // Read every target inventory before the first delete. Account for the CDP and
+        // execution-context ids, picker filtering, and the escaped desktop envelope.
+        for snapshot in &self.pending {
+            let selected = target.inventory(&snapshot.origin).await?;
+            let saved = snapshot.read(self.source.as_ref()).await?;
+            let (script, argument) = Inspector::script(&snapshot.origin, &selected, Some(&saved));
+            let params = crate::actions::evaluation(&json!(u64::MAX), &script, &argument);
+            target.preflight("Runtime.callFunctionOn", &params)?;
+        }
+        for snapshot in &self.pending {
+            let saved = snapshot.read(self.source.as_ref()).await?;
+            let restored = target.storage(&snapshot.origin, Some(&saved)).await?;
             if restored != saved {
                 return Err("Chromium couldn't restore the site's saved data.".into());
             }
@@ -345,8 +425,8 @@ impl Transfer {
         store.transferred(&self.visits, source, target).await?;
         if let Some(copy) = source.secondary().or_else(|| target.secondary()) {
             let mut baseline = lock(copy);
-            for (origin, encoded) in self.pending {
-                baseline.remember(origin, &encoded);
+            for snapshot in self.pending {
+                baseline.remember(snapshot.origin, snapshot.digest);
             }
         }
         Ok(())
@@ -366,7 +446,7 @@ pub(super) async fn between_modes(
         Transfer::default()
     } else {
         let inspector = Inspector::background(source).await?;
-        let mut transfer = Transfer::collect(&inspector, visits).await?;
+        let mut transfer = Transfer::collect(inspector, visits).await?;
         if !transfer.pending.is_empty() {
             let destination = Inspector::background(target).await?;
             if site.is_some() {
@@ -393,41 +473,64 @@ pub(super) async fn enter<L: PageLink + 'static>(
 
     let store = &browser.inner.pages;
     let visits = store.visits(Some(&connection.profile)).await?;
-    let (partitioned, cookies): (Vec<_>, Vec<_>) = super::cookies(connection)
-        .await?
-        .into_iter()
-        .partition(|cookie| !cookie["partitionKey"].is_null());
-    let cookies = cookies
-        .into_iter()
-        .map(super::for_main)
-        .collect::<Result<Vec<_>>>()?;
+    let mut incoming = super::cookies(connection).await?;
     let transfer = if visits.is_empty() {
         Transfer::default()
     } else {
-        Transfer::collect(&Inspector::background(connection).await?, visits).await?
+        Transfer::collect(Inspector::background(connection).await?, visits).await?
     };
-    if !transfer.pending.is_empty() || !partitioned.is_empty() {
-        let desktop = Inspector::desktop(browser, owner).await?;
-        transfer.restore(&desktop).await?;
-        if !partitioned.is_empty() {
-            desktop
-                .page
-                .send("Network.setCookies", json!({"cookies":partitioned}))
-                .await?;
-        }
+    let desktop = Inspector::desktop(browser, owner).await?;
+    let copies = Copies::reconcile(
+        store,
+        &connection.profile,
+        &mut incoming,
+        desktop.cookies().await?,
+    )
+    .await?;
+    // Set partitioned cookies and expire exact identities through the attached debugger.
+    let (mut keyed, ordinary): (Vec<_>, Vec<_>) = incoming
+        .into_iter()
+        .partition(|cookie| !cookie["partitionKey"].is_null() || cookie["expires"] == 0);
+    let ordinary = ordinary
+        .into_iter()
+        .map(super::for_main)
+        .collect::<Result<Vec<_>>>()?;
+    super::parameters(&mut keyed);
+    for batch in keyed.chunks(256) {
+        desktop.preflight("Network.setCookies", &json!({"cookies":batch}))?;
     }
-    if !cookies.is_empty() {
-        let link = &browser.inner.relay.link;
-        link.call_checked::<PreviewPageCookieUpdate>(
-            &PreviewPageCookieUpdateRequest { cookies },
-            || {
+    let requests: Vec<_> = ordinary
+        .chunks(256)
+        .map(|batch| PreviewPageCookieUpdateRequest {
+            cookies: batch.to_vec(),
+        })
+        .collect();
+    for request in &requests {
+        crate::relay::preflight::<PreviewPageCookieUpdate>(request)?;
+    }
+    transfer.restore(&desktop).await?;
+    for batch in keyed.chunks(256) {
+        desktop
+            .page
+            .send("Network.setCookies", json!({"cookies":batch}))
+            .await?;
+    }
+    let link = &browser.inner.relay.link;
+    for request in &requests {
+        let result = link
+            .call_checked::<PreviewPageCookieUpdate>(request, || {
                 link.page_lifetime(Some(owner))
                     .map(|_| ())
                     .map_err(Into::into)
-            },
-        )
-        .await?;
+            })
+            .await?;
+        if result.written
+            != sidekicks_contracts::wire::integer::SafeInt::from_usize(request.cookies.len())
+        {
+            return Err("The desktop did not write every cookie.".into());
+        }
     }
+    copies.commit(store).await?;
     transfer
         .commit(store, &connection.profile, &Profile::Desktop)
         .await
@@ -436,30 +539,25 @@ pub(super) async fn enter<L: PageLink + 'static>(
 pub(super) async fn leave<L: PageLink + 'static>(browser: &Browser<L>, owner: u64) -> Result<()> {
     let store = &browser.inner.pages;
     let desktop = Inspector::desktop(browser, owner).await?;
-    // Electron's public Cookies projection drops the partition key. Read exactly one
-    // inventory from the debugger attached to the Preview partition instead.
-    let reply = desktop
-        .page
-        .send("Network.getAllCookies", json!({}))
-        .await?;
-    let cookies = super::inventory(reply)?;
+    let mut cookies = desktop.cookies().await?;
     let visits = store.visits(Some(&Profile::Desktop)).await?;
-    let transfer = Transfer::collect(&desktop, visits).await?;
+    let transfer = Transfer::collect(desktop, visits).await?;
     let needed = !cookies.is_empty() || !transfer.pending.is_empty();
     browser
         .inner
         .browsers
         .with_primary(needed, false, async |connection| {
+            let existing = super::cookies(&connection).await?;
+            let copies =
+                Copies::reconcile(store, &connection.profile, &mut cookies, existing).await?;
             if !transfer.pending.is_empty() {
                 transfer
                     .restore(&Inspector::background(&connection).await?)
                     .await?;
             }
             browser.inner.relay.link.page_lifetime(Some(owner))?;
-            connection
-                .call(None, "Storage.clearCookies", json!({}))
-                .await?;
             super::write(&connection, cookies).await?;
+            copies.commit(store).await?;
             transfer
                 .commit(store, &Profile::Desktop, &connection.profile)
                 .await

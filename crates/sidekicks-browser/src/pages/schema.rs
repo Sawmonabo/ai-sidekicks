@@ -13,6 +13,10 @@ pub fn schema_parts() -> SchemaParts {
         CREATE TABLE preview_pending_clears (
             clear_json TEXT UNIQUE NOT NULL CHECK(json_valid(clear_json))
         ) STRICT;
+        CREATE TABLE preview_cookie_copies (
+            identity TEXT PRIMARY KEY,
+            site TEXT NOT NULL
+        ) STRICT;
         CREATE TABLE preview_desktop (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             partition_id TEXT NOT NULL

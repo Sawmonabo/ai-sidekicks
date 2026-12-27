@@ -75,6 +75,14 @@ const SUBMIT: &str = r"function(selector) {
     return true;
 }";
 
+/// The isolated world's exact command parameters, including the script and structured argument.
+pub(crate) fn evaluation(context: &Value, function: &str, argument: &Value) -> Value {
+    json!({
+        "executionContextId":context, "functionDeclaration":function,
+        "arguments":[{"value":argument}], "awaitPromise":true, "returnByValue":true,
+    })
+}
+
 impl Page {
     /// Runs a fixed function in an isolated world with its own structured argument.
     pub(crate) async fn evaluate(&self, function: &str, argument: Value) -> Result<Value> {
@@ -88,10 +96,8 @@ impl Page {
                 }),
             )
             .await?;
-        let result=self.send("Runtime.callFunctionOn",json!({
-            "executionContextId":context["executionContextId"],"functionDeclaration":function,
-            "arguments":[{"value":argument}],"awaitPromise":true,"returnByValue":true,
-        })).await?;
+        let params = evaluation(&context["executionContextId"], function, &argument);
+        let result = self.send("Runtime.callFunctionOn", params).await?;
         if result.get("exceptionDetails").is_some() {
             return Err(
                 "The page couldn't perform this action. Check the selector and fields.".into(),

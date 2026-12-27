@@ -13,7 +13,7 @@ use sidekicks_contracts::preview::screencast::PreviewInputMessageId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{PipeChildReader, PipeChildWriter};
 use sidekicks_std::mutex_lock::lock;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -22,6 +22,7 @@ use crate::site_data::Profile;
 use crate::tools::{Admission, Expired};
 
 mod children;
+mod pipe;
 pub(crate) use children::SignInTarget;
 
 /// A browser operation can fail at either host, in transit or in the page itself.
@@ -332,42 +333,24 @@ impl Routing {
         }
         Ok(())
     }
+}
 
-    fn oversized(&self, prefix: &[u8]) {
-        // Read the id before the incomplete result. The parser will reject the missing tail.
-        struct Capture<'a>(&'a mut Option<u64>);
-        impl<'de> serde::de::Visitor<'de> for Capture<'_> {
-            type Value = ();
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a DevTools reply")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<(), A::Error> {
-                while let Some(key) = map.next_key::<&str>()? {
-                    if key == "id" {
-                        *self.0 = Some(map.next_value()?);
-                        break;
-                    }
-                    map.next_value::<serde::de::IgnoredAny>()?;
-                }
-                Ok(())
-            }
-        }
-        let mut id = None;
-        drop(serde::Deserializer::deserialize_map(
-            &mut serde_json::Deserializer::from_slice(prefix),
-            Capture(&mut id),
-        ));
-        if let Some(id) = id
-            && let Some(reply) = lock(&self.replies).remove(&id)
-        {
-            drop(reply.send(Err("The browser reply was too large.".to_owned())));
-        } else {
-            tracing::warn!("Chromium sent a message larger than the pipe limit");
-        }
+/// Encode exactly what is sent on the pipe or nested inside the desktop relay request.
+pub(crate) fn command(
+    id: u64,
+    session: Option<&str>,
+    method: &str,
+    body: &Value,
+) -> Result<String> {
+    let mut message = json!({"id":id,"method":method,"params":body});
+    if let Some(session) = session {
+        message["sessionId"] = session.into();
     }
+    let message = message.to_string();
+    if message.len() > PIPE_MESSAGE_LIMIT {
+        return Err("The browser command was too large.".into());
+    }
+    Ok(message)
 }
 
 impl Connection {
@@ -428,7 +411,7 @@ impl Connection {
                     tracing::warn!(error = &error as &dyn std::error::Error,
                         "Browser pipe write failed");
                 },
-                result = read_pipe(reader, &routing) => if let Err(error) = result {
+                result = pipe::read(reader, &routing) => if let Err(error) = result {
                     tracing::warn!(error = error.as_ref(), "Browser pipe read failed");
                 }
             }
@@ -556,14 +539,7 @@ impl Connection {
         let call = async {
             let _permit = self.available.acquire().await?;
             let id = self.next.fetch_add(1, Ordering::Relaxed);
-            let mut message = json!({"id":id,"method":method,"params":params});
-            if let Some(session) = session {
-                message["sessionId"] = session.into();
-            }
-            let message = message.to_string();
-            if message.len() > PIPE_MESSAGE_LIMIT {
-                return Err("The browser command was too large.".into());
-            }
+            let message = command(id, session, method, &params)?;
             let (sender, receiver) = oneshot::channel();
             lock(&self.routing.replies).insert(id, sender);
             let _pending = Pending {
@@ -664,44 +640,6 @@ impl Connection {
             .prepare_session(self, &page.session, Some(page.events()), page.input_owner())
             .await?;
         Ok(page)
-    }
-}
-
-async fn read_pipe(reader: PipeChildReader, routing: &Routing) -> Result<()> {
-    let mut reader = BufReader::new(reader);
-    let mut message = Vec::new();
-    let mut oversized = false;
-    loop {
-        let input = reader.fill_buf().await?;
-        if input.is_empty() {
-            return Ok(());
-        }
-        let end = input.iter().position(|byte| *byte == 0);
-        let length = end.unwrap_or(input.len());
-        if message.len() + length > PIPE_MESSAGE_LIMIT {
-            oversized = true;
-        }
-        if !oversized {
-            message.extend_from_slice(&input[..length]);
-        }
-        reader.consume(length + usize::from(end.is_some()));
-        if end.is_some() {
-            if oversized {
-                routing.oversized(&message);
-            } else if !message.is_empty()
-                && let Err(error) = routing.receive(&message)
-            {
-                tracing::warn!(
-                    error = error.as_ref(),
-                    "Chromium sent an unreadable message"
-                );
-            }
-            message.clear();
-            if message.capacity() > 1024 * 1024 {
-                message.shrink_to(8192);
-            }
-            oversized = false;
-        }
     }
 }
 

@@ -4,6 +4,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
+use sidekicks_contracts::jsonrpc::message::{JsonRpcId, JsonRpcMessage};
+use sidekicks_contracts::method::Method;
 use sidekicks_contracts::preview::page::{PreviewPageId, PreviewPageRequest};
 use sidekicks_contracts::preview::page_host::{
     PreviewDebuggerTargetId, PreviewHiddenView, PreviewHostPage, PreviewPageDebuggerMessageRequest,
@@ -17,6 +20,22 @@ use tokio::time::Instant;
 use crate::cdp::{Connection, Dispatch, Page, Result};
 use crate::page_link::{PageLink, PageLinkError};
 use crate::tools::Admission;
+
+/// Measure a storage request as the gateway will encode it, allowing a full-width call id.
+/// The debugger message is itself a JSON string inside this frame.
+pub(crate) fn preflight<M: Method>(params: &M::Params) -> Result<()> {
+    let request = JsonRpcMessage::Request {
+        machine_route: None,
+        protocol_version: None,
+        id: JsonRpcId::Number(u64::MAX.into()),
+        method: M::DESCRIPTOR.method.to_owned(),
+        params: Some(serde_json::value::to_raw_value(params)?),
+    };
+    if request.to_vec()?.len() > MAX_MESSAGE_BYTES {
+        return Err("The desktop storage request is too large.".into());
+    }
+    Ok(())
+}
 
 struct NativeView {
     owner: u64,

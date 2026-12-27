@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_std::mutex_lock::lock;
 
+use super::cookies::identity;
 use super::{Profile, domain};
 use crate::cdp::{Connection, Result, field};
 
@@ -33,8 +34,8 @@ impl Baseline {
         )
     }
 
-    pub(super) fn remember(&mut self, origin: SiteOrigin, saved: &[u8]) {
-        self.origins.insert(origin, Sha256::digest(saved).into());
+    pub(super) fn remember(&mut self, origin: SiteOrigin, digest: Fingerprint) {
+        self.origins.insert(origin, digest);
     }
 
     pub(super) fn cleared(&mut self, origins: &[String], site: Option<&str>, cookies: &[Value]) {
@@ -52,15 +53,6 @@ impl Baseline {
 
 fn fingerprint(value: &Value) -> Fingerprint {
     Sha256::digest(value.to_string().as_bytes()).into()
-}
-
-fn identity(cookie: &Value) -> Fingerprint {
-    fingerprint(&serde_json::json!([
-        cookie["domain"],
-        cookie["path"],
-        cookie["name"],
-        cookie["partitionKey"]
-    ]))
 }
 
 fn selected(cookie: &Value, site: Option<&str>) -> Result<bool> {
