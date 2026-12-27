@@ -14,7 +14,11 @@ export type AttentionFeed = Feed<AttentionFrame>;
 
 /** Each projection is authoritative only while its own subscription remains connected. */
 export type AttentionFrame =
-  | { readonly items: AttentionProjection["items"]; readonly isCurrent: () => boolean }
+  | {
+      readonly items: AttentionProjection["items"];
+      readonly deviceBanners?: AttentionProjection["deviceBanners"];
+      readonly isCurrent: () => boolean;
+    }
   | { readonly refusal: Refusal; readonly retryStanding: RetryStanding };
 
 /** The service delivers all notifications together. A failed stream retries before a press. */
@@ -52,7 +56,14 @@ export class AttentionSummary {
   /** Only completions that open a session, never a workflow's run. */
   public readonly unseenCompletions: ReadonlySet<string>;
 
-  public constructor(items: readonly AttentionItem[]) {
+  /** A device selects the first enabled kind from each newly decided window. */
+  public readonly deviceBanners: NonNullable<AttentionProjection["deviceBanners"]>;
+
+  public constructor(
+    items: readonly AttentionItem[],
+    deviceBanners: AttentionProjection["deviceBanners"] = [],
+  ) {
+    this.deviceBanners = deviceBanners;
     this.liveItems = newestFirst(
       items.filter((item) => item.trigger === "providerBuild" || item.resolvedAt === undefined),
     );
@@ -99,7 +110,11 @@ export const attentionProjections: SharedFeeds<AttentionFrame, AttentionReading>
   initial: { phase: "reading" },
   open: () => (state, frame) =>
     "items" in frame
-      ? { phase: "read", summary: new AttentionSummary(frame.items), isCurrent: frame.isCurrent }
+      ? {
+          phase: "read",
+          summary: new AttentionSummary(frame.items, frame.deviceBanners),
+          isCurrent: frame.isCurrent,
+        }
       : { phase: "failed", ...frame, lastUnseenCompletions: unseenCompletionsOf(state) },
 });
 

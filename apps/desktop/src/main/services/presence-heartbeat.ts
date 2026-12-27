@@ -5,7 +5,7 @@
 // at once whenever that fact changes, and otherwise every 15 seconds, so the service never holds a
 // stale answer for long; nothing is sent while no link is up.
 
-import type { PresenceHeartbeatSendRequest } from "@ai-sidekicks/contracts/presence";
+import { Presence } from "#shared/presence.js";
 import type { App, PowerMonitor } from "electron";
 
 import { describeFailure } from "#shared/failure-message.js";
@@ -34,79 +34,44 @@ export class PresenceHeartbeat {
   readonly #dependencies: PresenceHeartbeatDependencies;
   #isScreenLocked = false;
   #isAsleep = false;
-  #lastSentAppVisible: boolean | undefined;
-  #linkClient: MainDaemonClient | undefined;
-  #nextBeat: ReturnType<typeof setTimeout> | undefined;
+  readonly #presence: Presence<MainDaemonClient>;
 
   public constructor(dependencies: PresenceHeartbeatDependencies) {
     this.#dependencies = dependencies;
+    this.#presence = new Presence<MainDaemonClient>(
+      "desktop",
+      () => this.isAppVisible(),
+      (client, request) => {
+        client.call("presence.heartbeat.send", request).catch((error: unknown) => {
+          dependencies.logWarning(
+            `The background service did not take this device's presence: ${describeFailure(error)}`,
+          );
+        });
+      },
+    );
     const onChange = (): void => {
-      this.#sendIfChanged();
+      this.#presence.changed();
     };
     dependencies.app.on("browser-window-focus", onChange);
     dependencies.app.on("browser-window-blur", onChange);
     dependencies.powerMonitor.on("lock-screen", () => {
       this.#isScreenLocked = true;
-      this.#sendIfChanged();
+      this.#presence.changed();
     });
     dependencies.powerMonitor.on("unlock-screen", () => {
       this.#isScreenLocked = false;
-      this.#sendIfChanged();
+      this.#presence.changed();
     });
     dependencies.powerMonitor.on("suspend", () => {
       this.#isAsleep = true;
-      this.#sendIfChanged();
+      this.#presence.changed();
     });
     dependencies.powerMonitor.on("resume", () => {
       this.#isAsleep = false;
-      this.#sendIfChanged();
+      this.#presence.changed();
     });
     dependencies.daemonLink.subscribe(() => {
-      this.#followLink();
-    });
-  }
-
-  /** A new link is sent the fact at once; a link gone stops the beat until the next one. */
-  #followLink(): void {
-    const client = this.#dependencies.daemonLink.client;
-    if (client === this.#linkClient) {
-      return;
-    }
-    this.#linkClient = client;
-    if (client === undefined) {
-      clearTimeout(this.#nextBeat);
-      this.#nextBeat = undefined;
-      this.#lastSentAppVisible = undefined;
-      return;
-    }
-    this.#send();
-  }
-
-  #sendIfChanged(): void {
-    if (this.isAppVisible() !== this.#lastSentAppVisible) {
-      this.#send();
-    }
-  }
-
-  /** Sends the fact now, when a link is up, and sets the next beat 15 seconds on. */
-  #send(): void {
-    const client = this.#dependencies.daemonLink.client;
-    if (client === undefined) {
-      return;
-    }
-    clearTimeout(this.#nextBeat);
-    this.#nextBeat = setTimeout(() => {
-      this.#send();
-    }, PRESENCE_HEARTBEAT_INTERVAL_MS);
-    const request: PresenceHeartbeatSendRequest = {
-      deviceType: DESKTOP_DEVICE_TYPE,
-      appVisible: this.isAppVisible(),
-    };
-    this.#lastSentAppVisible = request.appVisible;
-    client.call("presence.heartbeat.send", request).catch((error: unknown) => {
-      this.#dependencies.logWarning(
-        `The background service did not take this device's presence: ${describeFailure(error)}`,
-      );
+      this.#presence.follow(dependencies.daemonLink.client);
     });
   }
 
@@ -121,9 +86,3 @@ export class PresenceHeartbeat {
     );
   }
 }
-
-/** How long the service may go without hearing this device's presence, in ms. */
-const PRESENCE_HEARTBEAT_INTERVAL_MS = 15_000;
-
-/** The category this device reports itself under. */
-const DESKTOP_DEVICE_TYPE = "desktop";

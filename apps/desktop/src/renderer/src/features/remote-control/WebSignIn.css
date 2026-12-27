@@ -1,0 +1,40 @@
+.meridian-web-sign-in {
+  margin: auto;
+  padding: var(--meridian-space-6);
+  min-block-size: 100dvh;
+  max-inline-size: 30rem;
+  align-content: center;
+  overflow-wrap: anywhere;
+}
+.meridian-web-sign-in,
+.meridian-web-sign-in form,
+.meridian-web-sign-in label {
+  display: grid;
+  gap: var(--meridian-space-3);
+}
+.meridian-web-sign-in h1 {
+  font-size: var(--meridian-text-lg);
+  font-weight: 600;
+}
+.meridian-web-sign-in input,
+.meridian-web-sign-in video {
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+.meridian-web-sign-in__digits {
+  font-variant-numeric: tabular-nums;
+  font-size: var(--meridian-text-lg);
+  word-spacing: var(--meridian-space-2);
+}
+.meridian-web-sign-in__receipt {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-3);
+  position: fixed;
+  inset-block-start: var(--meridian-space-4);
+  inset-inline-end: var(--meridian-space-4);
+  padding: var(--meridian-space-3);
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-md);
+}

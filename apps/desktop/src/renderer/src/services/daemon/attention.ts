@@ -15,7 +15,10 @@ export const attentionFeedFor: (bridge: PlatformBridge) => AttentionFeed = new B
       bridge,
       ATTENTION_STREAM,
       attentionProjections,
-      (payload, isCurrent) => ({ items: (payload as AttentionProjection).items, isCurrent }),
+      (payload, isCurrent) => {
+        const { items, deviceBanners } = payload as AttentionProjection;
+        return { items, deviceBanners, isCurrent };
+      },
       (refusal, retryStanding) => ({ refusal, retryStanding }),
     ),
 ).feedFor;

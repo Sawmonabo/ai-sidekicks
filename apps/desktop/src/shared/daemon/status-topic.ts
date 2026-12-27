@@ -12,6 +12,7 @@ import type {
   DaemonCannotStop,
   DaemonStopStep,
 } from "@ai-sidekicks/contracts/daemon/service-status";
+import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 
 /**
  * What the app says when the background service does not answer: a call the operating system
@@ -105,6 +106,19 @@ export type ServiceCannotStop =
  * default: rendering `startedByApp: false` before anything said so would claim a fact never read.
  */
 export interface MainProcessState {
+  /** For a browser, the selected machine and the outcome of its last negotiation. */
+  readonly remote?: {
+    readonly machineId: MachineId;
+    readonly retrying: boolean;
+    readonly state:
+      | "connected"
+      | "offline"
+      | "unreachable"
+      | "displaced"
+      | "keyUnverified"
+      | "clientBehind"
+      | "machineBehind";
+  };
   readonly connection: DaemonConnection;
   /** This device as the linked service names it, for matching terminal holds. */
   readonly deviceId: string | undefined;

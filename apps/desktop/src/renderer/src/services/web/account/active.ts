@@ -1,0 +1,279 @@
+import { RelayError } from "@ai-sidekicks/channel/relay/websocket";
+import type { ChannelLinks } from "@ai-sidekicks/channel";
+import {
+  type DeviceListSnapshot,
+  type DevicePushAddressUpdateRequest,
+  validateDeviceStatementListResponse,
+} from "@ai-sidekicks/contracts/device";
+import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
+import { validateDevicePushKeyReadResponse } from "@ai-sidekicks/contracts/push";
+import { validateRelayNegotiationResponse } from "@ai-sidekicks/contracts/relay/negotiation";
+
+import { RealClock } from "#renderer/lib/clock.js";
+import type { WebAccount } from "../account.js";
+import { follow } from "./feed.js";
+import type { Identity } from "#renderer/store/persistence/web-account.js";
+import { Access, forget, remember, watchIdentity } from "./identity.js";
+import type { Link } from "./link.js";
+import { Refused, SignedOut } from "./request.js";
+import { Trust, Unverified } from "./trust.js";
+
+export interface SessionEvents {
+  ready(account: WebAccount): void;
+  ended(failed: boolean): void;
+  failed(unverified: boolean): void;
+}
+
+export function connect(
+  start: Identity | Link,
+  lifetime: AbortSignal,
+  events: SessionEvents,
+): void {
+  const fresh = "grant" in start ? start : undefined;
+  const identity: Identity =
+    "grant" in start
+      ? {
+          keys: start.keys,
+          userId: start.grant.userId,
+          refreshToken: start.grant.refreshToken,
+          head: "",
+        }
+      : start;
+  const { keys } = identity;
+  const { deviceId } = keys;
+  const session = new AbortController();
+  const ended = new AbortController();
+  const bound = AbortSignal.any([session.signal, lifetime]);
+  const access = new Access(keys, bound, () => end(false), fresh?.grant.accessToken);
+  const listeners = new Set<() => void>();
+  let trust = new Trust();
+  let state: ReturnType<WebAccount["feed"]> = "offline";
+  let latest: DeviceListSnapshot | undefined;
+
+  let asOf = "";
+  let updating = Promise.resolve();
+  let first = true;
+
+  const account: WebAccount = {
+    issuer: location.origin,
+    deviceId,
+    key: keys.channel,
+    signal: ended.signal,
+    justLinked: !!fresh,
+    snapshot: () => {
+      if (!latest) throw new Unverified();
+      return latest;
+    },
+    feed: () => state,
+    reading: () => {
+      const list = account.snapshot();
+      if (state === "unverified")
+        return { type: "unread", reason: "unreachable", displaced: false };
+      const keyReplacements = Array.from(trust.replacements, ([machineId, statement]) => ({
+        machineId,
+        statement,
+      }));
+      const base = { list, displaced: false, keyReplacements };
+      return state === "online"
+        ? { type: "live", ...base }
+        : { type: "held", reason: "unreachable", asOf, ...base };
+    },
+    statementHead: () => (bound.aborted || state === "unverified" ? null : trust.head),
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    statementsAfter: (head) =>
+      state === "unverified" || bound.aborted ? undefined : trust.after(head),
+    refreshStatements: async (head, signal) => {
+      try {
+        await serialized(async () => {
+          signal.throwIfAborted();
+          if (!trust.contains(head)) await extend(signal);
+        });
+      } catch (error) {
+        if (error instanceof Unverified) return false;
+        throw error;
+      }
+      return trust.contains(head) && state !== "unverified" && !bound.aborted;
+    },
+    links,
+    current: (pins) => {
+      const active = links(pins.machine.machineId);
+      return (
+        !!active &&
+        pins.device.deviceId === deviceId &&
+        active.device.channelKey.publicKey === pins.device.channelKey.publicKey &&
+        active.machine.channelKey.publicKey === pins.machine.channelKey.publicKey
+      );
+    },
+    negotiate: async (machineId, signal) => {
+      if (!links(machineId)) throw new RelayError("permissionChanged");
+      try {
+        return await access.call(
+          "relay.negotiate",
+          { machineId, transportPreferences: ["websocket"] },
+          validateRelayNegotiationResponse,
+          signal,
+        );
+      } catch (error) {
+        if (signal.aborted || bound.aborted) throw new RelayError("closed");
+        if (error instanceof Refused) {
+          if (error.status === 403) throw new RelayError("permissionChanged");
+          if (error.status < 500 && error.status !== 429) throw new RelayError("refused");
+        }
+        throw new RelayError("lost");
+      }
+    },
+    signOut: () => end(true),
+    pushKey: () => access.call("device.pushKey.read", {}, validateDevicePushKeyReadResponse),
+    pushAddress: async (request: DevicePushAddressUpdateRequest) => {
+      await access.call("device.pushAddress.update", request, empty);
+    },
+  };
+  function links(machineId: MachineId): ChannelLinks | undefined {
+    if (
+      bound.aborted ||
+      state === "unverified" ||
+      !latest?.machines.some((row) => row.machineId === machineId && row.remoteControl)
+    )
+      return;
+    const machine = trust.machines.get(machineId);
+    const device = trust.devices.get(deviceId);
+    if (machine && device) return { machine, device };
+  }
+
+  function publish() {
+    for (const listener of listeners) listener();
+  }
+
+  async function end(signOut: boolean) {
+    if (ended.signal.aborted) return;
+    session.abort();
+    ended.abort();
+    publish();
+    let failed = false;
+    try {
+      await forget(deviceId, signOut);
+    } catch {
+      failed = true;
+    }
+    if (!lifetime.aborted) events.ended(failed);
+  }
+
+  async function extend(signal: AbortSignal) {
+    const { statements } = await access.call(
+      "device.statement.list",
+      { after: trust.head },
+      validateDeviceStatementListResponse,
+      signal,
+    );
+    let next: Trust;
+    try {
+      next = await trust.extend(
+        statements,
+        keys,
+        identity.head,
+        first ? fresh?.enrollment : undefined,
+      );
+    } catch (error) {
+      if (error instanceof SignedOut) throw error;
+      throw new Unverified();
+    }
+    if (!next.head) throw new Unverified();
+    await remember(
+      { ...identity, head: next.head },
+      (head) => next.contains(head),
+      first && !!fresh,
+      bound,
+    );
+    bound.throwIfAborted();
+    trust = next;
+    if (!first) publish();
+  }
+
+  function serialized(work: () => Promise<void>): Promise<void> {
+    const turn = updating
+      .then(async () => {
+        bound.throwIfAborted();
+        await work();
+      })
+      .catch(async (error: unknown) => {
+        if (error instanceof SignedOut) await end(false);
+        if (error instanceof Unverified) interrupted("unverified");
+        throw error;
+      });
+    updating = turn.catch(() => undefined);
+    return turn;
+  }
+
+  function interrupted(reason: "offline" | "unverified") {
+    if (bound.aborted) return;
+    if (reason === "unverified" || state !== "unverified") state = reason;
+    if (first) events.failed(state === "unverified");
+    else publish();
+  }
+
+  async function snapshot(list: DeviceListSnapshot) {
+    if (list.account.userId !== identity.userId) throw new Unverified();
+    if (!list.statementHead) throw new Unverified();
+    if (!trust.contains(list.statementHead)) await extend(bound);
+    if (!trust.contains(list.statementHead)) throw new Unverified();
+    if (trust.head !== list.statementHead) return;
+    trust.checkList(list);
+    if (latest && latest.userHandle !== list.userHandle) throw new Unverified();
+    const credentialsChanged =
+      first ||
+      !latest ||
+      latest.passkeys.length !== list.passkeys.length ||
+      latest.passkeys.some((row, i) => row.passkeyId !== list.passkeys[i]?.passkeyId);
+    const renamed = latest?.account.displayName !== list.account.displayName;
+    asOf = new Date(new RealClock().now()).toISOString();
+    latest = list;
+    state = "online";
+    if (
+      renamed &&
+      typeof PublicKeyCredential !== "undefined" &&
+      typeof PublicKeyCredential.signalCurrentUserDetails === "function"
+    ) {
+      const { displayName } = list.account;
+      void PublicKeyCredential.signalCurrentUserDetails({
+        rpId: location.hostname,
+        userId: list.userHandle,
+        name: displayName,
+        displayName,
+      }).catch(() => undefined);
+    }
+    if (
+      credentialsChanged &&
+      typeof PublicKeyCredential !== "undefined" &&
+      typeof PublicKeyCredential.signalAllAcceptedCredentials === "function"
+    ) {
+      void PublicKeyCredential.signalAllAcceptedCredentials({
+        rpId: location.hostname,
+        userId: list.userHandle,
+        allAcceptedCredentialIds: [...trust.passkeys.keys()],
+      }).catch(() => undefined);
+    }
+    if (first) {
+      first = false;
+      events.ready(account);
+    }
+    publish();
+  }
+  const close = watchIdentity((id) => {
+    if (id === deviceId) void end(false);
+  });
+  bound.addEventListener("abort", close, { once: true });
+  follow(access, bound, {
+    snapshot: (list) => serialized(() => snapshot(list)),
+    interrupted,
+    revoked: () => end(false),
+  });
+}
+
+function empty(value: unknown): value is Record<string, never> {
+  return (
+    !!value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length === 0
+  );
+}
