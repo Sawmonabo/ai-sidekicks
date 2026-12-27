@@ -12,7 +12,12 @@ export const OwnerWindowContext: Context<Window | undefined> = createContext<Win
 export const CoarsePointerContext: Context<boolean> = createContext(false);
 
 /** Extra clearance above and below anchored popups in the visible viewport, in CSS pixels. */
-export const WindowInsetsContext: Context<{ top: number; bottom: number }> = createContext({
+export const WindowInsetsContext: Context<{
+  top: number;
+  bottom: number;
+  isKeyboardVisible: boolean;
+}> = createContext({
   top: 0,
   bottom: 0,
+  isKeyboardVisible: false,
 });

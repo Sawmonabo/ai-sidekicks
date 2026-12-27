@@ -22,6 +22,8 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { XtermTerminalAdapter } from "../../emulator/xterm/adapter.js";
+import { useSoftKeys } from "../hooks/useSoftKeys.js";
+import { SoftKeys } from "./SoftKeys.js";
 
 const NO_MATCHES = { resultIndex: -1, resultCount: 0 };
 const CLIPBOARD = terminalClipboardPresses(HOST_KEYBOARD_CONVENTION);
@@ -38,14 +40,21 @@ export function ShellScreen(props: {
   readonly sessionStore: SessionStore;
   readonly isActive: boolean;
   readonly isShown: boolean;
+  readonly isWriteEnabled: boolean;
   readonly typeKeys: (data: string) => void;
-  readonly children: React.ReactNode;
+  readonly children: (onKeystroke: (data: string) => void) => React.ReactNode;
 }): React.JSX.Element {
   const { adapter, isActive, isShown, sessionStore } = props;
   const { isFocused } = useSessionViews();
   const ownerWindow = useOwnerWindow();
   const announce = useAnnounce();
   const screen = useRef<HTMLDivElement>(null);
+  const [hasInputFocus, setHasInputFocus] = useState(false);
+  const keys = useSoftKeys(
+    adapter,
+    isActive && isFocused && isShown && props.isWriteEnabled && hasInputFocus,
+    props.typeKeys,
+  );
   const [selection, setSelection] = useState<SelectionEnd>();
   const [query, setQuery] = useState(() => props.history.queries.get(props.terminalId) ?? "");
   const [openCount, setOpenCount] = useState(0);
@@ -164,6 +173,8 @@ export function ShellScreen(props: {
     <div
       className="meridian-terminal-pane__screen"
       ref={screen}
+      onFocusCapture={(event) => setHasInputFocus(isTerminalTarget(event.target))}
+      onBlurCapture={() => setHasInputFocus(false)}
       onKeyDownCapture={takeKey}
       onContextMenuCapture={(event) => {
         if (isTerminalTarget(event.target)) {
@@ -172,7 +183,8 @@ export function ShellScreen(props: {
         }
       }}
     >
-      {props.children}
+      {props.children(keys.onKeystroke)}
+      {keys.isVisible ? <SoftKeys keys={keys} /> : null}
       {isFinding && isShown ? (
         <FindBox
           query={query}

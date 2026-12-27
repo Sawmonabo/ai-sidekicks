@@ -178,6 +178,11 @@ export class XtermTerminalAdapter {
     return this.#mountBinding.isWriteEnabled;
   }
 
+  /** The running program chooses the escape sequence for unmodified cursor keys. */
+  public get usesApplicationCursorKeys(): boolean {
+    return this.#terminal?.modes.applicationCursorKeysMode ?? false;
+  }
+
   /** The library's own gate, read back rather than mirrored. */
   public get isStdinDisabled(): boolean | undefined {
     return this.#mountBinding.isStdinDisabled;

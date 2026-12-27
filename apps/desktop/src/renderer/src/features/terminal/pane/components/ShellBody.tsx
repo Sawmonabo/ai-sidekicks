@@ -134,6 +134,7 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
   const isHeldHere = lease.holder === "held-by-this-device";
   const exitCode = status.state === "exited" ? status.exitCode : output.exitCode;
   const hasExited = exitCode !== undefined;
+  const isWriteEnabled = canTypeIntoShell(lease.holder) && output.isFollowing && !hasExited;
   const appearanceRefusal = useShellAppearance(
     bridge,
     { sessionId, terminalId },
@@ -179,23 +180,26 @@ function StartedShellBody(props: ShellBodyProps): React.JSX.Element {
         sessionStore={sessionStore}
         isActive={props.isActive}
         isShown={isShown}
+        isWriteEnabled={isWriteEnabled}
         typeKeys={output.typeKeys}
       >
-        <XtermMountPoint
-          terminalId={terminalId}
-          isWriteEnabled={canTypeIntoShell(lease.holder) && output.isFollowing && !hasExited}
-          isAwaitingOutput={!output.hasOutput && output.refusal === undefined}
-          isShown={isShown}
-          label={TERMINAL_OUTPUT_LABEL}
-          clock={clock}
-          onActivateLink={(url) => {
-            void openLink(new URL(url)).then(setLinkRefusal);
-          }}
-          onKeystroke={output.typeKeys}
-          onPaste={output.pasteText}
-          onGridResize={setGridSize}
-          openOutput={attach}
-        />
+        {(onKeystroke) => (
+          <XtermMountPoint
+            terminalId={terminalId}
+            isWriteEnabled={isWriteEnabled}
+            isAwaitingOutput={!output.hasOutput && output.refusal === undefined}
+            isShown={isShown}
+            label={TERMINAL_OUTPUT_LABEL}
+            clock={clock}
+            onActivateLink={(url) => {
+              void openLink(new URL(url)).then(setLinkRefusal);
+            }}
+            onKeystroke={onKeystroke}
+            onPaste={output.pasteText}
+            onGridResize={setGridSize}
+            openOutput={attach}
+          />
+        )}
       </ShellScreen>
       {appearanceRefusal ? <InlineRefusal {...appearanceRefusal} /> : null}
       {isShown && linkRefusal ? <InlineRefusal {...linkRefusal} /> : null}

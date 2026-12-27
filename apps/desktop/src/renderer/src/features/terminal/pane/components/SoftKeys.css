@@ -1,0 +1,38 @@
+.meridian-terminal-soft-keys,
+.meridian-terminal-soft-keys__space {
+  box-sizing: border-box;
+  block-size: calc(var(--meridian-touch-size) + 2 * var(--meridian-space-1) + 1px);
+  flex: none;
+}
+
+.meridian-terminal-soft-keys {
+  position: fixed;
+  z-index: 2;
+  inset-inline: 0;
+  inset-block-end: var(--meridian-visible-bottom);
+  display: flex;
+  justify-content: safe center;
+  gap: var(--meridian-space-1);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  touch-action: pan-x;
+  overscroll-behavior-inline: contain;
+  padding: var(--meridian-space-1);
+  background: var(--meridian-surface);
+  border-block-start: 1px solid var(--meridian-edge);
+  user-select: none;
+}
+
+.meridian-terminal-soft-keys__key {
+  flex: 0 0 var(--meridian-touch-size);
+  padding: 0;
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-terminal-soft-keys__key[aria-pressed="true"] {
+  border-color: var(--meridian-accent-text);
+  color: var(--meridian-accent-text);
+  background: var(--meridian-surface-sunken);
+}
