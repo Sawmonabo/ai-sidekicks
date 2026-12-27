@@ -95,11 +95,15 @@ impl EngineTick {
             Err(error) => return self.end_unrunnable(unrunnable, error).await,
         };
         let record = self.recorder.for_run(run_id, Arc::clone(&scope.redaction));
+        let by_index: HashMap<u64, &ReloadedStep> = steps
+            .iter()
+            .map(|row| (row.step.execution_index.get(), row))
+            .collect();
         let replayed = match reused_seeds(&events, scope.session_id, &*self.payloads).await {
             Ok(reused) => {
                 let under_way = self.runs_under_way.hold(run_id);
                 let live = seeded_run(scope, graph, (covered, sealed), reused, record, under_way);
-                replay_run(live, &events, repins, &*self.payloads).await
+                replay_run(live, &events, &by_index, repins, &*self.payloads).await
             }
             Err(reason) => Err(reason),
         };
@@ -107,7 +111,7 @@ impl EngineTick {
             Ok(replayed) => replayed,
             Err(reason) => return self.end_unrunnable(unrunnable, unfollowed(&reason)).await,
         };
-        let kept = match self.kept_steps(&replayed, &steps).await {
+        let kept = match self.kept_steps(&replayed, &by_index).await {
             Ok(kept) => kept,
             Err(reason) => return self.end_unrunnable(unrunnable, unfollowed(&reason)).await,
         };
@@ -121,18 +125,14 @@ impl EngineTick {
     async fn kept_steps<'rows>(
         &self,
         replayed: &ReplayedRun,
-        rows: &'rows [ReloadedStep],
+        rows: &HashMap<u64, &'rows ReloadedStep>,
     ) -> Result<Vec<(WalkReady, &'rows ReloadedStep, Vec<Vec<WorkflowItem>>)>, String> {
         let live = &replayed.live;
-        let by_index: HashMap<u64, &ReloadedStep> = rows
-            .iter()
-            .map(|row| (row.step.execution_index.get(), row))
-            .collect();
         let unsettled: Vec<WalkReady> = live.walk.unsettled().collect();
         let mut kept = Vec::with_capacity(unsettled.len());
         for ready in unsettled {
             let node_id = ready.step.node_id.as_str();
-            let row = by_index
+            let row = rows
                 .get(&ready.step.execution_index.get())
                 .filter(|row| row.step == ready.step)
                 .ok_or_else(|| format!("no row holds the step of node {node_id}"))?;
@@ -191,7 +191,7 @@ impl EngineTick {
             .count();
         if kept_unsettled
             != rows
-                .iter()
+                .values()
                 .filter(|row| unrunnable::is_kept_row(row))
                 .count()
         {
@@ -335,7 +335,9 @@ impl EngineTick {
             self.dispatch.stop_stored_run(&live.record, &step).await;
             let index = step.execution_index.get();
             let live_step = live.steps.get_mut(&index).expect("a wave's member is live");
-            live_step.is_park_canceled = is_parked
+            // A Resume can lift the park while its sibling wave is still winding down.
+            // The wave's cause survives, so its late cancel still readies the next attempt.
+            live_step.is_park_canceled = live.ending.is_none()
                 && matches!(
                     winding_down[&index],
                     WorkflowPhaseCancellationReason::SiblingFailure

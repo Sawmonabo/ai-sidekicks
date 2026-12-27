@@ -17,13 +17,16 @@ use sidekicks_contracts::workflow::run::events::{
     WorkflowRunFailedOutcome, WorkflowRunResumedPayload,
 };
 use sidekicks_contracts::workflow::run::snapshot::{WorkflowRunEpoch, WorkflowRunPauseNumber};
-use sidekicks_contracts::workflow::run::step::events::WorkflowPhaseCancellationReason;
+use sidekicks_contracts::workflow::run::status::WorkflowStepStatus;
 use sidekicks_contracts::workflow::run::step::events::suspended::WorkflowPhaseSuspendedPayload;
+use sidekicks_contracts::workflow::run::step::events::{
+    WorkflowPhaseCancellationReason, WorkflowReadiedStep,
+};
 use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
 
 use super::super::resuming::{RepinTarget, move_run};
 use crate::engine::ports::StepPayloadArtifacts;
-use crate::engine::start::{ReloadedRepin, ReplayedEvent, StartedReusedStep};
+use crate::engine::start::{ReloadedRepin, ReloadedStep, ReplayedEvent, StartedReusedStep};
 use crate::engine::tick::commit::RunEnding;
 use crate::engine::tick::live_runs::LiveRun;
 use crate::engine::tick::step_failure::RunStop;
@@ -87,14 +90,14 @@ pub(super) struct ReplayedAsk {
     pub(super) pause_number: Option<WorkflowRunPauseNumber>,
 }
 
-/// A replay under way: the run so far, the failed steps whose route the log has yet to name, the
-/// output lengths of each step it settled by execution index, and the re-pins still to follow.
-struct Replay<'payloads> {
+/// A replay under way, with the last failed step still eligible for an automatic retry.
+struct Replay<'run> {
     run: ReplayedRun,
-    failing: Vec<WorkflowStepKey>,
+    rows: &'run HashMap<u64, &'run ReloadedStep>,
+    failing: Option<WorkflowStepKey>,
     output_lengths: HashMap<u64, Vec<usize>>,
     repins: std::vec::IntoIter<ReloadedRepin>,
-    payloads: &'payloads dyn StepPayloadArtifacts,
+    payloads: &'run dyn StepPayloadArtifacts,
 }
 
 /// The earlier steps a node run or a retry replays, every one its started event among `events`
@@ -159,11 +162,12 @@ pub(super) fn replayed_epoch(events: &[ReplayedEvent]) -> WorkflowRunEpoch {
 /// Walks `live`, a run before any step, through `events` in log order, each settled step's
 /// outputs read back through `payloads`, and each Resume that moved it to another version onto
 /// that version's entry in `repins`. Fails with the reason when the log names a step the walk
-/// does not hold, a failure whose route it never wrote, an ending that ended the run, a re-pin
+/// does not hold, a failure missing from `rows`, an ending that ended the run, a re-pin
 /// whose version or kept step it cannot follow, or an output that does not read.
 pub(super) async fn replay_run(
     live: LiveRun,
     events: &[ReplayedEvent],
+    rows: &HashMap<u64, &ReloadedStep>,
     repins: Vec<ReloadedRepin>,
     payloads: &dyn StepPayloadArtifacts,
 ) -> Result<ReplayedRun, String> {
@@ -180,23 +184,43 @@ pub(super) async fn replay_run(
             asks: HashMap::new(),
             newest_sequence: SafeInt::ZERO,
         },
-        failing: Vec::new(),
+        rows,
+        failing: None,
         output_lengths: HashMap::new(),
         repins: repins.into_iter(),
         payloads,
     };
     for replayed in events {
         replay.run.newest_sequence = replayed.sequence;
+        // An automatic retry immediately follows its failure among the replayed events.
+        // A question settlement can intervene in the session log but isn't replayed here.
+        if !matches!(replayed.event, SessionEvent::WorkflowPhaseRetried(_)) {
+            replay.keep_failure();
+        }
         replay.apply(replayed).await?;
         replay.flush();
     }
-    if !replay.failing.is_empty() {
-        return Err("a failed step's route was never written".to_owned());
-    }
+    replay.keep_failure();
     Ok(replay.run)
 }
 
 impl Replay<'_> {
+    /// A failure without pass-on or retry stays live. A wait can mask the park in the
+    /// run's status, so there may be no run failure event before Resume or restart.
+    fn keep_failure(&mut self) {
+        if let Some(step) = self.failing.take() {
+            self.park(step);
+        }
+    }
+
+    /// Keep a failed or stopped attempt until Resume, respecting a decided ending.
+    fn park(&mut self, step: WorkflowStepKey) {
+        self.run.parked_steps.push(step);
+        if self.run.live.ending.is_none() {
+            self.run.live.stop = Some(RunStop::Park);
+        }
+    }
+
     /// Walks the run through `replayed`.
     #[expect(
         clippy::wildcard_enum_match_arm,
@@ -223,11 +247,6 @@ impl Replay<'_> {
                     attempt: failing.ending_step.attempt,
                     execution_index: failing.ending_step.execution_index,
                 };
-                // The ending step keeps its failed row; a parked one is kept already.
-                if let Some(position) = self.failing.iter().position(|step| *step == ending_step) {
-                    let failed = self.failing.remove(position);
-                    self.run.parked_steps.push(failed);
-                }
                 let live = &mut self.run.live;
                 live.stop = Some(RunStop::End);
                 live.ending = Some(RunEnding::Failed {
@@ -252,26 +271,13 @@ impl Replay<'_> {
                     self.settle(&step, &passed_on.output_ref, &passed_on.output_item_counts)
                         .await?;
                 } else {
-                    self.unsettled(&step)?;
-                    self.run.retried_at.remove(&step.execution_index.get());
-                    // A stopped run keeps a failure live as it is, its route written with no event.
-                    if self.run.live.stop.is_some() {
-                        self.run.parked_steps.push(step);
-                    } else {
-                        self.failing.push(step);
-                    }
+                    self.check_park(&step, WorkflowStepStatus::Failed)?;
+                    self.failing = Some(step);
                 }
             }
             SessionEvent::WorkflowPhaseRetried(retried) => {
                 let next = step_key!(retried);
-                let is_retried = |failed: &WorkflowStepKey| {
-                    failed.node_id == next.node_id && failed.attempt.get() + 1 == next.attempt.get()
-                };
-                let failed = if let Some(position) = self.failing.iter().position(is_retried) {
-                    self.failing.remove(position)
-                } else if let Some(position) = self.run.parked_steps.iter().position(is_retried) {
-                    self.run.parked_steps.remove(position)
-                } else {
+                let Some(failed) = self.failing.take() else {
                     return Err("a retry follows no failed step".to_owned());
                 };
                 if self.run.live.walk.retry(&failed).step != next {
@@ -283,20 +289,16 @@ impl Replay<'_> {
             }
             SessionEvent::WorkflowStepStopped(stopped) => {
                 let step = step_key!(stopped);
-                self.unsettled(&step)?;
-                self.run.retried_at.remove(&step.execution_index.get());
-                self.run.parked_steps.push(step);
-                // A stop parks its run as the live tick's stop does, an ending already decided
-                // kept.
-                let live = &mut self.run.live;
-                if live.stop != Some(RunStop::End) {
-                    live.stop = Some(RunStop::Park);
-                }
+                self.check_park(&step, WorkflowStepStatus::Stopped)?;
+                self.park(step);
             }
             SessionEvent::WorkflowRunFailed(failed) => match failed.outcome {
                 WorkflowRunFailedOutcome::Parked => {
-                    self.run.parked_steps.append(&mut self.failing);
-                    self.run.live.stop = Some(RunStop::Park);
+                    if !self.run.parked_steps.iter().any(|step| {
+                        self.rows[&step.execution_index.get()].status == WorkflowStepStatus::Failed
+                    }) {
+                        return Err("a failed park has no failed step".to_owned());
+                    }
                 }
                 WorkflowRunFailedOutcome::Ended => {
                     return Err("an unfinished run's log holds its failed ending".to_owned());
@@ -305,27 +307,41 @@ impl Replay<'_> {
             SessionEvent::WorkflowStepCanceled(canceled) => {
                 let step = step_key!(canceled);
                 self.forget(&step);
-                let is_parked = self.run.live.ending.is_none()
-                    && canceled.cancellation_reason
-                        != Some(WorkflowPhaseCancellationReason::MergeFirstToArrive)
-                    && (self.run.live.stop == Some(RunStop::Park) || !self.failing.is_empty());
+                let lost_merge = canceled.cancellation_reason
+                    == Some(WorkflowPhaseCancellationReason::MergeFirstToArrive);
                 let live = &mut self.run.live;
                 // A step the walk canceled itself never stayed in it.
                 if live.walk.is_unsettled(&step) {
-                    if is_parked {
+                    if live.is_parked() && !lost_merge {
                         self.run.park_canceled.push(step);
+                    } else if live.stop.is_none()
+                        && !lost_merge
+                        && let [next] = canceled.readied.as_slice()
+                        && next.node_id == step.node_id
+                        && next.attempt.get() == step.attempt.get() + 1
+                    {
+                        // Resume beat the park's cancel. Its next attempt rides this
+                        // cancellation instead of the earlier Resume event.
+                        replay_rerun(live, &step, next)?;
                     } else {
                         live.walk.drop_step(&step);
                     }
                 }
             }
             SessionEvent::WorkflowRunResumed(resumed) => {
+                // A run leaving a wait keeps its execution. Only a person's Resume opens one.
+                if resumed.epoch == self.run.live.epoch
+                    && resumed.repinned_to_workflow_version_id.is_none()
+                {
+                    return Ok(());
+                }
+                if !self.run.live.is_parked()
+                    || resumed.epoch.0.get() != self.run.live.epoch.0.get() + 1
+                {
+                    return Err("a Resume does not open the parked run's next execution".to_owned());
+                }
                 if let Some(joined) = resumed.repinned_to_workflow_version_id {
                     return self.repin(resumed, joined);
-                }
-                // A run leaving a wait keeps its execution; only the person's Resume opens one.
-                if resumed.epoch == self.run.live.epoch {
-                    return Ok(());
                 }
                 let live = &mut self.run.live;
                 live.epoch = resumed.epoch;
@@ -333,13 +349,20 @@ impl Replay<'_> {
                 self.run
                     .parked_steps
                     .sort_by_key(|step| step.execution_index.get());
+                if resumed.readied.len()
+                    != self.run.parked_steps.len() + self.run.park_canceled.len()
+                {
+                    return Err(
+                        "a Resume readied a different number of attempts than its park".to_owned(),
+                    );
+                }
                 let again = self
                     .run
                     .parked_steps
                     .drain(..)
                     .chain(self.run.park_canceled.drain(..));
-                for step in again {
-                    live.walk.retry(&step);
+                for (step, next) in again.zip(&resumed.readied) {
+                    replay_rerun(live, &step, next)?;
                 }
                 live.stop = None;
             }
@@ -454,9 +477,7 @@ impl Replay<'_> {
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        if resumed.epoch != live.epoch {
-            live.approval_pauses = 0;
-        }
+        live.approval_pauses = 0;
         live.epoch = resumed.epoch;
         let mut parked_steps = std::mem::take(&mut self.run.parked_steps);
         parked_steps.sort_by_key(|step| step.execution_index.get());
@@ -484,6 +505,29 @@ impl Replay<'_> {
         );
         let started = live.walk.start();
         self.take(started);
+        Ok(())
+    }
+
+    /// Check the exact row before a retry or Resume can replace the attempt in the walk.
+    fn check_park(
+        &mut self,
+        step: &WorkflowStepKey,
+        status: WorkflowStepStatus,
+    ) -> Result<(), String> {
+        self.unsettled(step)?;
+        let index = step.execution_index.get();
+        if self.run.parked_steps.contains(step)
+            || !self
+                .rows
+                .get(&index)
+                .is_some_and(|row| row.step == *step && row.status == status)
+        {
+            return Err(format!(
+                "the park of node {} disagrees with its step row",
+                step.node_id.as_str()
+            ));
+        }
+        self.run.retried_at.remove(&index);
         Ok(())
     }
 
@@ -582,6 +626,27 @@ impl Replay<'_> {
             self.take(flushed);
         }
     }
+}
+
+/// Reopen a parked step in the recorded order, verifying its identity and source items
+/// against the walk before a later settlement can use them.
+fn replay_rerun(
+    live: &mut LiveRun,
+    step: &WorkflowStepKey,
+    next: &WorkflowReadiedStep,
+) -> Result<(), String> {
+    if !live.walk.is_unsettled(step) {
+        return Err("a Resume repeats a step the walk no longer holds".to_owned());
+    }
+    let ready = live.walk.retry(step);
+    if ready.step.node_id != next.node_id
+        || ready.step.attempt != next.attempt
+        || ready.step.execution_index != next.execution_index
+        || ready.sources != next.sources
+    {
+        return Err("a resumed attempt is not the one the walk readies".to_owned());
+    }
+    Ok(())
 }
 
 /// What a person wait asks, absent on timers, account waits and a chain's own question.
