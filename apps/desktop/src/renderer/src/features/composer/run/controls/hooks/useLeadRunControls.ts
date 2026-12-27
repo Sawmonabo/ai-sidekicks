@@ -6,6 +6,8 @@
 
 import { useCallback, useMemo } from "react";
 
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { returnedDraft } from "#renderer/services/daemon/session/restore.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -16,11 +18,14 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 import { readComposerTarget } from "#renderer/features/composer/target.js";
 import { settleRunControl } from "../contributions/commands.js";
 import { leadRunOf } from "../lead-run.js";
+import { unfinishedPrompt } from "../services/unsend.js";
 import type { RunControlCalls } from "../services/dispatch.js";
 import { useRunControlDispatch, type RunControlDispatchState } from "./useRunControlDispatch.js";
 
 /** The lead's run controls: the dispatcher the palette's rows share, and `Send now`. */
 export interface LeadRunControls {
+  /** Words shown during Stop, separate from the person's saved, editable line. */
+  readonly returning: string | undefined;
   /** The one dispatcher and its in-flight latch, which the palette's rows dispatch through. */
   readonly dispatchState: RunControlDispatchState;
   /**
@@ -38,10 +43,43 @@ export function useLeadRunControls(
   const directory = useSessionDirectory(sessionDirectoryFeedFor(bridge));
   const exchangeEventId = listedSessionOf(directory, sessionStore.sessionId)?.exchange
     ?.latestEventId;
-  const calls = useMemo(
-    () => runControlCallsOver(bridge, exchangeEventId),
-    [bridge, exchangeEventId],
+  const { value: returning, publish } = useSubjectScopedState<{ words: string } | undefined>(
+    sessionStore,
+    sessionStore.sessionId,
+    () => undefined,
   );
+  const calls = useMemo((): RunControlCalls => {
+    const controls = runControlCallsOver(bridge, exchangeEventId);
+    return {
+      ...controls,
+      intervene: async (request) => {
+        if (
+          request.type !== "interrupt" ||
+          request.pending !== "nextTurn" ||
+          request.deliverFirst !== undefined ||
+          request.reason !== undefined ||
+          exchangeEventId !== undefined ||
+          request.exchangeEventId !== undefined
+        ) {
+          return await controls.intervene(request);
+        }
+        const preview = unfinishedPrompt(sessionStore.snapshot(), request.targetRunId);
+        if (preview) publish(preview);
+        try {
+          const response = await controls.intervene(request);
+          if (response.state === "applied" && response.unsent) {
+            const { message, files } = response.unsent;
+            void sessionStore.composerRequests.returnToDraft(
+              returnedDraft({ draft: [message], draftFiles: files }),
+            );
+          }
+          return response;
+        } finally {
+          if (preview) publish((current) => (current === preview ? undefined : current));
+        }
+      },
+    };
+  }, [bridge, exchangeEventId, publish, sessionStore]);
   const dispatchState = useRunControlDispatch(bridge, calls);
   const sendNow = useCallback(
     async (queueItemId: string) => {
@@ -63,7 +101,10 @@ export function useLeadRunControls(
     },
     [sessionStore, dispatchState],
   );
-  return useMemo(() => ({ dispatchState, sendNow }), [dispatchState, sendNow]);
+  return useMemo(
+    () => ({ dispatchState, sendNow, returning: returning?.words }),
+    [dispatchState, sendNow, returning],
+  );
 }
 
 /** The four control calls over the daemon; a refused call rejects with the daemon's refusal. */

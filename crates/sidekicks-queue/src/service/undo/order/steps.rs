@@ -97,6 +97,7 @@ impl UndoSteps for UndoService {
             if let SessionRestoreOutcome::RestoreFinished {
                 draft, draft_files, ..
             } = outcome
+                && draft_files.is_empty()
             {
                 *draft_files = self.read_draft_files(session_id, draft).await?;
             }

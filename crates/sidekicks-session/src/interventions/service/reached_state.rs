@@ -109,7 +109,7 @@ pub(super) fn response(
     let run_version = safe_run_version(run.version);
     let run_ended = run.state.is_terminal();
     macro_rules! plain {
-        ($arm:ident) => {
+        ($arm:ident $(, $extra:ident)?) => {
             AgentRunInterveneResponse::$arm {
                 intervention_id,
                 intervention_type,
@@ -117,13 +117,14 @@ pub(super) fn response(
                 run_ended,
                 rejection_reason: None,
                 failure_reason: None,
+                $($extra: None,)?
             }
         };
     }
     match state {
         ReachedState::Requested => plain!(Requested),
         ReachedState::Accepted => plain!(Accepted),
-        ReachedState::Applied => plain!(Applied),
+        ReachedState::Applied => plain!(Applied, unsent),
         ReachedState::Degraded => plain!(Degraded),
         ReachedState::Expired => plain!(Expired),
         ReachedState::Rejected(reason) => AgentRunInterveneResponse::Rejected {

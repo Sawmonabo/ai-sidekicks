@@ -14,6 +14,9 @@ use sidekicks_contracts::run::control::{
     AgentRunRefusalChoiceResolve, AgentRunResume, AgentRunUsageCreditsChoiceResolve,
 };
 use sidekicks_contracts::run::events::InterventionActor;
+use sidekicks_contracts::run::intervention::{
+    AgentRunInterveneRequest, InterventionInterruptRequest,
+};
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_session::interventions::service::InterventionService;
@@ -68,14 +71,35 @@ pub(crate) fn register_run_control(
     })?;
     let interventions = Arc::clone(&services.interventions);
     let messages = Arc::clone(&services.messages);
+    let recovery = Arc::clone(&services.recovery);
     registry.register::<AgentRunIntervene, _>(move |request, context: HandlerContext| {
         let interventions = Arc::clone(&interventions);
         let messages = Arc::clone(&messages);
+        let recovery = Arc::clone(&recovery);
         async move {
             let actor = calling_person(&context, AgentRunIntervene::DESCRIPTOR.method)?;
-            messages
+            // Send now, an exchange, a retry and Interrupt everything keep their own
+            // delivery rules. Only a plain Stop can return an interrupted prompt.
+            let stop = match &request {
+                AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
+                    target_run_id,
+                    deliver_first: None,
+                    exchange_event_id: None,
+                    reason: None,
+                    ..
+                }) => Some((*target_run_id, actor.device_id().clone())),
+                _ => None,
+            };
+            let mut receipt = messages
                 .intervene(&interventions, request, InterventionActor::Device(actor))
-                .await
+                .await?;
+            if let Some((run, device)) = stop {
+                recovery
+                    .undo
+                    .unsend(run, device, &mut receipt, Arc::clone(&recovery.files))
+                    .await;
+            }
+            Ok(receipt.answer)
         }
         .boxed()
     })?;

@@ -35,7 +35,7 @@ use tokio::time::timeout;
 use super::outcome::{queue_refusal, reason_of};
 use super::{UndoError, UndoFiles, UndoService, UndoSteps, live_turn, run_undo};
 use crate::error::QueueError;
-use crate::service::undo::reach::{QueuedOpeningKind, TurnOpening};
+use crate::service::undo::reach::{QueuedOpeningKind, ReachRead, TurnOpening};
 use crate::undo::UNDO_STOP_END_BOUND;
 
 struct RestoreFiles<'request> {
@@ -97,7 +97,18 @@ impl UndoService {
             .read_undo_reach(session_id, &target, scope)
             .await
             .map_err(|error| UndoError::Point(Box::new(error)))?;
+        self.preview_at(&read, scope, files).await
+    }
+
+    /// Describe the exact reach selected for a preview or held interruption.
+    pub(super) async fn preview_at(
+        &self,
+        read: &ReachRead,
+        scope: SessionRestoreScope,
+        files: &CheckpointFiles,
+    ) -> Result<SessionRestorePreviewResponse, UndoError> {
         let point = &read.reach.checkpoint;
+        let session_id = point.session_id;
         let mut stops = self
             .read_stops(session_id, point.stop_sequence())
             .await

@@ -395,33 +395,12 @@ export function sessionRestore(sessionStore: SessionStore, bridge: PlatformBridg
   return sessionStore.heldValues.valueOf(RESTORE, () => new SessionRestore(sessionStore, bridge));
 }
 
-function failureOf(refusal: ExtendedRefusal): string {
-  const { code, reason, detail } = refusal;
-  const cause = code.startsWith("session.restore.") ? detail : refusalCause(code, reason, detail);
-  return `Undo failed · ${cause}`;
-}
-
-function needsAgreement({ preview, request }: RestoreQuestion): boolean {
-  const { stops } = request;
-  return (
-    stops.agents.length > 0 ||
-    stops.commandIds.length > 0 ||
-    stops.unnamedCommandWrappers.length > 0 ||
-    stops.leadRunId !== undefined ||
-    preview.undoneTogether.length > 1 ||
-    preview.openingWords !== undefined ||
-    (request.scope === "files" && preview.alsoChangedBy.length > 0)
-  );
-}
-
-function sameRestore(left: SessionRestoreRequest, right: SessionRestoreRequest): boolean {
-  const { clientIdempotencyKey: _leftKey, ...first } = left;
-  const { clientIdempotencyKey: _rightKey, ...second } = right;
-  return JSON.stringify(first) === JSON.stringify(second);
-}
-
-function returnedDraft(
-  result: Extract<SessionRestoreOutcome, { outcome: "restoreFinished" }>,
+/** Return the queue’s original words, files, picks and output speed to the session draft. */
+export function returnedDraft(
+  result: Pick<
+    Extract<SessionRestoreOutcome, { outcome: "restoreFinished" }>,
+    "draft" | "draftFiles"
+  >,
 ): DraftHandBack {
   const files = [...new Map(result.draftFiles.map((file) => [file.artifactId, file])).values()];
   const skills = result.draft.flatMap((message) => message.skills ?? []);
@@ -447,4 +426,29 @@ function returnedDraft(
       callFormByPick: new Map(),
     },
   };
+}
+
+function failureOf(refusal: ExtendedRefusal): string {
+  const { code, reason, detail } = refusal;
+  const cause = code.startsWith("session.restore.") ? detail : refusalCause(code, reason, detail);
+  return `Undo failed · ${cause}`;
+}
+
+function needsAgreement({ preview, request }: RestoreQuestion): boolean {
+  const { stops } = request;
+  return (
+    stops.agents.length > 0 ||
+    stops.commandIds.length > 0 ||
+    stops.unnamedCommandWrappers.length > 0 ||
+    stops.leadRunId !== undefined ||
+    preview.undoneTogether.length > 1 ||
+    preview.openingWords !== undefined ||
+    (request.scope === "files" && preview.alsoChangedBy.length > 0)
+  );
+}
+
+function sameRestore(left: SessionRestoreRequest, right: SessionRestoreRequest): boolean {
+  const { clientIdempotencyKey: _leftKey, ...first } = left;
+  const { clientIdempotencyKey: _rightKey, ...second } = right;
+  return JSON.stringify(first) === JSON.stringify(second);
 }

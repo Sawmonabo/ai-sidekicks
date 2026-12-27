@@ -19,7 +19,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_session::interventions::mint_client_key;
 use sidekicks_session::interventions::service::{
-    InterruptAdmission, InterventionError, InterventionService,
+    InterruptAdmission, InterventionError, InterventionReceipt, InterventionService,
 };
 use sidekicks_session::messaging::exchanges::{ExchangePeer, exchanges_of};
 use sidekicks_session::messaging::paused_queue::{HeldMessage, delivered_statement, held_for};
@@ -180,7 +180,7 @@ impl SessionMessageService {
         interventions: &InterventionService,
         request: AgentRunInterveneRequest,
         actor: InterventionActor,
-    ) -> Result<AgentRunInterveneResponse, HandlerError> {
+    ) -> Result<InterventionReceipt, HandlerError> {
         let target = self.lead_target(&request).await.map_err(handler_error)?;
         let _gates = if let Some(LeadTarget {
             session,
@@ -221,7 +221,7 @@ impl SessionMessageService {
             .await
             .map_err(handler_error)?;
         }
-        Ok(receipt.answer)
+        Ok(receipt)
     }
 
     async fn lead_target(

@@ -138,6 +138,7 @@ export function MessageComposer(
       dispatchState={leadRunControls.dispatchState}
       needsLine={
         editor !== undefined ||
+        leadRunControls.returning !== undefined ||
         regular.reading.files.length !== 0 ||
         regular.reading.saveRefusal !== undefined
       }
@@ -370,6 +371,7 @@ function ComposerBody({
         )}
         <DraftLine
           {...props}
+          returning={editor === undefined ? leadRunControls.returning : undefined}
           draftStore={draftStore}
           scrollerRef={draftScrollerRef}
           voice={

@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
+use crate::artifacts::attachment_reference::MessageAttachmentSummary;
 use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::internal::branded::branded_uuid_id;
 use crate::method::KeyedRequest;
@@ -15,6 +16,7 @@ use crate::provider::driver::methods::{
 };
 use crate::run::id::RunId;
 use crate::run::queue::QueueItemId;
+use crate::session::restore::SessionRestoreResend;
 use crate::turn::ProviderTurnId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
@@ -415,13 +417,23 @@ pub enum AgentRunInterveneRequest {
 
 impl KeyedRequest for AgentRunInterveneRequest {}
 
+/// The one message taken back by Stop, including the files the draft can display.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnsentMessage {
+    /// The original picks, words and attachment references from the queue.
+    pub message: SessionRestoreResend,
+    /// The attachment names and availability at the cut.
+    pub files: Vec<MessageAttachmentSummary>,
+}
+
 /// Declares the intervention answer's arms on `state`: each repeats the members every answer
 /// carries; the arms before the `;` carry no reason, and each arm after it adds its own.
 macro_rules! intervention_request_response {
     (
         $(#[doc = $doc:literal])+
         pub enum $name:ident {
-            $($(#[doc = $plain_doc:literal])+ $plain_arm:ident,)+
+            $($(#[doc = $plain_doc:literal])+ $plain_arm:ident $({ $($data:tt)* })?,)+
             ;
             $($(#[doc = $arm_doc:literal])+ $arm:ident { $($extra:tt)* },)+
         }
@@ -465,6 +477,7 @@ macro_rules! intervention_request_response {
                     )]
                     #[schemars(with = "Never")]
                     failure_reason: Option<Never>,
+                    $($($data)*)?
                 },
             )+
             $(
@@ -500,7 +513,12 @@ intervention_request_response! {
         /// Taken by the daemon.
         Accepted,
         /// Carried out as asked.
-        Applied,
+        Applied {
+            /// Present only when Stop cut an otherwise empty turn back to its prompt.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[schemars(with = "UnsentMessage")]
+            unsent: Option<Box<UnsentMessage>>,
+        },
         /// Carried out through a fallback.
         Degraded,
         /// Outdated before it could apply.
@@ -554,6 +572,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<UndoInterruptRecord>(),
         Definition::read::<InterruptInterventionRecord>(),
         Definition::read::<AgentRunInterveneRequest>().checked(),
+        Definition::read::<UnsentMessage>(),
         Definition::read::<AgentRunInterveneResponse>(),
     ],
     constants: TS_CONSTANTS,

@@ -83,6 +83,8 @@ Intervention states:
 
 An interrupt's `applied` or `degraded` record and the run's state change — `interrupted`, or `stopped` for the daemon's stop at the run's token limit — commit in one write, so no restart finds one without the other; a run that ended first keeps its end, and the record lands alone. A restart's own settling of a run with a pending stop moves that stop's record to `applied` in the same write, and the run's state change carries the reason the stop recorded. Every row a run's end leaves with no outcome is settled in that run's own terminal write, so no daemon death between the end and the settle leaves one open; after a restart, the daemon settles each ended run still holding a `requested` or `accepted` row from its log, as its end would have.
 
+Stop or Esc on the lead uses one ordinary `nextTurn` interrupt. When only its single queued prompt and unfinished thinking or a retry remain, the daemon can return that message to the sending device in `applied.unsent`. The held conversation-and-files preview must find no other work to stop, no file changes and no gaps. A changed turn, another message, an exchange or an uncertain read leaves the ordinary interrupt in effect. The cut records the interruption’s identity and its draft together, so the original device can recover the result after a lost reply. The composer can show the prompt immediately, but only the confirmed queue item and its files join the saved draft ahead of anything typed meanwhile.
+
 ## Intervention Entity Relationship
 
 - `InterventionRequest`: the inbound command that initiates an intervention.
@@ -99,7 +101,7 @@ The `interventions` SQLite table (Plan-002) stores the full lifecycle entity —
 
 Intervention payloads are a discriminated union by type:
 
-- `interrupt`: `{targetRunId, expectedRunVersion, clientIdempotencyKey, pending, deliverFirst?, reason?}`
+- `interrupt`: `{targetRunId, expectedRunVersion, clientIdempotencyKey, pending, deliverFirst?, exchangeEventId?, reason?}`
 - `fasterModelRetry`: `{targetRunId, expectedRunVersion, clientIdempotencyKey, expectedTurnId, model}`
 
 A message the person sends mid-turn is not an intervention: it is a queue send (`agent.queueItem.create`), which the daemon delivers through the driver's own steer (§Field-Level Consistency) and which writes no `interventions` row and no `agent.intervention.*` event.

@@ -8,6 +8,8 @@ use rusqlite::{Connection, named_params};
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::control::RunRecoveryUndo;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::intervention::InterventionId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{SessionRestoreOutcome, SessionRestoreRequest};
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -43,7 +45,7 @@ const READ: &str = "SELECT receipt.request_digest, receipt.outcome, pending
 pub struct RestoreIdentity {
     /// The session whose undo order owns the key.
     pub session_id: SessionId,
-    /// The session-scoped client key or recovery question id.
+    /// The session-scoped client key, recovery question or applied interruption.
     pub key: ClientUuid,
     digest: Sha256Hex,
     resends: bool,
@@ -73,6 +75,23 @@ impl RestoreIdentity {
             digest: digest_canonical_json(&serde_json::json!([request, device, recovery]))
                 .expect("a restore request has bounded nesting"),
             resends: request.resend.is_some(),
+        }
+    }
+
+    /// A person's Stop may take back its original prompt only once. The interruption
+    /// already binds its caller's key, requested version and pending choice.
+    pub fn for_interrupt(
+        session_id: SessionId,
+        run: RunId,
+        id: InterventionId,
+        device: &DeviceId,
+    ) -> Self {
+        Self {
+            session_id,
+            key: ClientUuid::new(id.to_string()).expect("an intervention id is a UUID"),
+            digest: digest_canonical_json(&serde_json::json!(["interrupt", run, id, device]))
+                .expect("an intervention identity has bounded nesting"),
+            resends: false,
         }
     }
 

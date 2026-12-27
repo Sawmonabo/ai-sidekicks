@@ -26,6 +26,8 @@ export interface DraftLineProps extends ComposerProps {
   readonly scrollerRef?: React.RefObject<HTMLDivElement | null>;
   /** Send, drawn at the line's right end. */
   readonly send: React.ReactNode;
+  /** Provisional words from the current turn while Stop confirms the queue item. */
+  readonly returning?: string | undefined;
   readonly voice?:
     | Pick<Parameters<typeof useVoiceControls>[0], "sessionId" | "region" | "toggleVoice" | "caret">
     | undefined;
@@ -69,7 +71,7 @@ export function DraftLine(props: DraftLineProps): React.JSX.Element {
 
 /** The same input follows the picked draft and the session's line, with focus at entry. */
 export function MessageLine(
-  props: Pick<DraftLineProps, "draftStore" | "scrollerRef" | "send"> & {
+  props: Pick<DraftLineProps, "draftStore" | "scrollerRef" | "send" | "returning"> & {
     readonly speech?: SpeechLine | undefined;
     readonly bridge?: ComposerProps["bridge"];
     readonly sessionStore?: ComposerProps["sessionStore"];
@@ -82,6 +84,9 @@ export function MessageLine(
   const placeholder =
     speech?.placeholder ?? (shape === undefined ? undefined : DRAFT_PLACEHOLDERS[shape]);
   const { text } = useComposerDraftText(draftStore, draftKey);
+  // Never send or autosave provisional words. Typing and dictation have
+  // priority and the ordinary draft hand-back merges only a confirmed cut.
+  const returning = !text && !speech?.locked && !preview ? props.returning : undefined;
   const lineRef = useRef<HTMLTextAreaElement | null>(null);
   const recall = useSentMessageRecall(props, lineRef);
   const onChange = useCallback(
@@ -168,7 +173,8 @@ export function MessageLine(
           {...(props.scrollerRef === undefined ? {} : { scrollerRef: props.scrollerRef })}
           className={DRAFT_LINE_CLASS_NAME}
           aria-label="Message"
-          placeholder={placeholder}
+          placeholder={returning ? undefined : placeholder}
+          aria-description={returning}
           value={preview?.text ?? text}
           readOnly={speech?.locked}
           overlay={
@@ -178,7 +184,9 @@ export function MessageLine(
                 <span className="meridian-composer__hearing">{preview.interim}</span>
                 {preview.after}
               </>
-            ) : undefined
+            ) : (
+              returning
+            )
           }
           rows={1}
           // Grow to the cap, then scroll inside the box so the transcript keeps its room.

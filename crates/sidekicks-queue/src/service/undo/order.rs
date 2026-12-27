@@ -36,6 +36,7 @@ use crate::undo::{SESSION_START, UndoStopError, UndoStopSet, UndoStops};
 mod outcome;
 mod restore;
 mod steps;
+mod unsend;
 
 use self::outcome::{failed_after_stops, reason_of, recorded_files_answer, restore_outcome};
 use self::steps::recorded_cut;

@@ -388,8 +388,9 @@ interface SessionRestoreRequest {
   // answers `stopsChanged` with the new set, for the person to agree to again.
   stops: SessionRestoreStops;
   // The same call sends the edited message once the undo has applied.
-  resend?: { content: string } & Omit<SessionDraftExtras, "workspaceId">;
+  resend?: SessionRestoreResend;
 }
+type SessionRestoreResend = { content: string } & Omit<SessionDraftExtras, "workspaceId">;
 type SessionRestoreOutcome =
   | {
       outcome: "restoreFinished";
@@ -432,20 +433,15 @@ interface InterventionResponseBase {
   runEnded?: boolean; // A stale interruption of a finished run needs no second stop.
 }
 // A `rejected` answer always carries its `rejectionReason` and a `failed` one its `failureReason`;
-// no other state carries a reason. No state carries a result: what an intervention did reaches the
-// screen as the run's own events.
+// a plain lead Stop returns the prompt only after its one-message undo commits.
 type AgentRunInterveneResponse = InterventionResponseBase &
   (
     | {
         state: "rejected";
-        // machine-readable cause on a `rejected` OUTCOME, which is a normal `agent.run.intervene`
-        // response and not a JSON-RPC transport error, so the CLI renders WHY (e.g.
-        // `provider.capability.unsupported`). A request-admission refusal (e.g.
-        // `agent.intervention.idempotencyConflict`, 422) is a JsonRpcError that produces no
-        // intervention row, so it never rides here. Durable across a retry: the cause persists in
-        // the intervention row's own `rejection_reason` column (Plan-002 T1.4 DDL), so a retry that
-        // returns the saved result reconstructs the SAME machine-readable reason from that column,
-        // never fabricating one.
+        // A rejected intervention returns a code such as provider.capability.unsupported.
+        // Retries read the original rejection_reason. Admission failures such as
+        // agent.intervention.idempotencyConflict (422) create no intervention row
+        // and use JsonRpcError.
         rejectionReason: string;
       }
     | {
@@ -456,7 +452,11 @@ type AgentRunInterveneResponse = InterventionResponseBase &
         // the same reason
         failureReason: string;
       }
-    | { state: "requested" | "accepted" | "applied" | "degraded" | "expired" }
+    | {
+        state: "applied";
+        unsent?: { message: SessionRestoreResend; files: MessageAttachmentSummary[] };
+      }
+    | { state: "requested" | "accepted" | "degraded" | "expired" }
   );
 
 // RunStateChange (event, not request/response). The `agent.run.failed` variant carries the
