@@ -387,6 +387,7 @@ impl ShellTable {
             (Some(id), TerminalAction::Run) => id.clone(),
             (None, TerminalAction::OpenAndRun) => {
                 let request = TerminalOpenRequest {
+                    ended_on_arrival: None,
                     resume_binding_id: None,
                     session_id: session,
                     client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string())

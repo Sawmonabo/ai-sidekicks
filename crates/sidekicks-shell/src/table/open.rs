@@ -1,6 +1,7 @@
 //! Opening a shell: one open per key, the session's checks, the orphan registry's record around
 //! the terminal's start, and the shell's record whether or not its terminal started.
 
+use std::collections::HashSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +13,8 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::terminal::{
-    TerminalId, TerminalOpenRequest, TerminalOpenResponse, TerminalStartFailure,
+    TerminalId, TerminalOpenRequest, TerminalOpenResponse, TerminalShellStatus,
+    TerminalStartFailure,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -81,8 +83,8 @@ impl ShellTable {
         Ok(())
     }
 
-    /// Starts one shell per key or takes an explicit provider handoff. A failure
-    /// starting the shell leaves an ended tab with its cause.
+    /// Starts one shell per key or takes an explicit provider handoff. Automatic
+    /// opens share a tab, including a failed start with its cause.
     pub async fn open(
         &self,
         request: TerminalOpenRequest,
@@ -99,9 +101,17 @@ impl ShellTable {
         access: Option<&SharedShellAccess>,
     ) -> Result<TerminalOpenResponse, HandlerError> {
         let session_id = request.session_id;
-        if request.resume_binding_id.is_some() && (sandbox.is_some() || access.is_some()) {
+        let automatic = request.ended_on_arrival.is_some();
+        let handoff = request.resume_binding_id.is_some();
+        if (automatic && handoff)
+            || ((automatic || handoff) && (sandbox.is_some() || access.is_some()))
+        {
             return Err(handoff_refused());
         }
+        let ended = request
+            .ended_on_arrival
+            .as_ref()
+            .map(|tabs| tabs.as_slice().iter().collect::<HashSet<_>>());
         let key = ShellOpenKey {
             resume_binding_id: request.resume_binding_id,
             client_idempotency_key: request.client_idempotency_key,
@@ -123,7 +133,27 @@ impl ShellTable {
                         terminal_id: shell.terminal_id.clone(),
                     });
                 }
-                if let Some(waiting) = session.opening.get(&key) {
+                // The order contains just this session's visible tabs. Ignore an id from
+                // the opening list only while that same tab really is ended. Another
+                // pane may already have started a shell that failed or exited immediately.
+                if let Some(ended) = &ended
+                    && let Some(id) = session.order.iter().find(|id| {
+                        session.shells.get(*id).is_some_and(|shell| {
+                            !ended.contains(*id)
+                                || matches!(shell.status(), TerminalShellStatus::Running {})
+                        })
+                    })
+                {
+                    return Ok(TerminalOpenResponse {
+                        terminal_id: id.clone(),
+                    });
+                }
+                let waiting = if automatic {
+                    session.opening.values().next()
+                } else {
+                    session.opening.get(&key)
+                };
+                if let Some(waiting) = waiting {
                     waiting.clone()
                 } else {
                     let (opening, waiting) = watch::channel(());

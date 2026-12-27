@@ -274,6 +274,7 @@ async fn start_service_with_shell() -> ServiceWithShell {
     let session_id = SessionId::new(&session_id).expect("a minted UUID is a session id");
     let terminal_id = client
         .call::<TerminalOpen>(&TerminalOpenRequest {
+            ended_on_arrival: None,
             resume_binding_id: None,
             session_id,
             client_idempotency_key: ClientUuid::new(mint_uuid_v7().to_string())

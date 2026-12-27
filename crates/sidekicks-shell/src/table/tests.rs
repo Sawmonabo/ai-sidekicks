@@ -31,6 +31,7 @@ const RELEASE_BOUND: Duration = Duration::from_secs(10);
 
 fn open_request(key: u8) -> TerminalOpenRequest {
     TerminalOpenRequest {
+        ended_on_arrival: None,
         resume_binding_id: None,
         session_id: session(),
         client_idempotency_key: ClientUuid::new(format!(

@@ -255,6 +255,7 @@ async fn a_session_deleted_while_its_open_waits_on_a_folder_hold_refuses_the_ope
     let (_gate, gate_reader) = watch::channel(true);
     let fixture = table_fixture(gate_reader).await;
     let request = TerminalOpenRequest {
+        ended_on_arrival: None,
         resume_binding_id: None,
         session_id: session(),
         client_idempotency_key: ClientUuid::new("0190f5a2-7c1e-7a3b-8d4e-5f6a7b8c0002".to_owned())

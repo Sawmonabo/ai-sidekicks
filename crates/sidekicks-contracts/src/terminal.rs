@@ -283,6 +283,16 @@ pub struct TerminalOpenRequest {
     pub session_id: SessionId,
     /// The caller's key for this open.
     pub client_idempotency_key: ClientUuid,
+    /// Present for an automatic first tab, even when empty. The pane's first listing
+    /// already showed these tabs ended. New arrivals, including failed starts, are shared.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "UniqueList<TerminalId, 0, { usize::MAX }>")]
+    #[garde(dive)]
+    pub ended_on_arrival: Option<UniqueList<TerminalId, 0, { usize::MAX }>>,
     /// Present only for a handoff requested by the desktop on the host device.
     #[serde(
         default,
@@ -295,8 +305,8 @@ pub struct TerminalOpenRequest {
 
 impl KeyedRequest for TerminalOpenRequest {}
 
-/// The new shell's id. A shell that fails to start still has one: its tab stays and its list entry
-/// reads `didNotStart` with the cause.
+/// The selected shell's id. A shell that fails to start still has one. Its tab stays and its
+/// list entry reads `didNotStart` with the cause.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]

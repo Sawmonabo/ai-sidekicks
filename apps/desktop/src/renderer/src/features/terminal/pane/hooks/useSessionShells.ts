@@ -1,7 +1,7 @@
 // A session's shells as the pane reads them, kept current off the shell list for the session on
 // screen, with the tab this pane shows. Opening the pane reads the shells the session really has,
-// and a fresh shell is opened only when that first read finds none, once per visit, so closing the
-// last tab leaves the pane empty rather than opening another.
+// and a fresh shell is opened only when that first read finds none running. A shell that exits
+// during the visit keeps its tab. Closing the last tab leaves the pane empty.
 //
 // The pane returns to its previous active tab when it still exists. A shell this pane opened
 // takes the focus once the list carries it. Each tab shown since the pane
@@ -94,7 +94,7 @@ export function useSessionShells(
   );
 
   const newestOpen = useRef<string | undefined>(undefined);
-  const handoff = useRef<SessionId | undefined>(undefined);
+  const handoff = useRef<{ sessionId: SessionId; terminalId: TerminalId } | undefined>(undefined);
   const reserveFocus = useShellFocus(sessionId);
   const visitFocus = useRef<TakeShellFocus | undefined>(undefined);
   useLayoutEffect(() => {
@@ -103,7 +103,7 @@ export function useSessionShells(
   useLayoutEffect(
     () =>
       requests?.onTerminal(sessionId, (terminalId) => {
-        handoff.current = sessionId;
+        handoff.current = { sessionId, terminalId };
         newestOpen.current = undefined;
         const focus = reserveFocus();
         publish((current) => afterOpen(current, terminalId, focus));
@@ -111,7 +111,11 @@ export function useSessionShells(
     [sessionId, requests, publish, reserveFocus],
   );
   const requestShell = useCallback(
-    (focus: TakeShellFocus | undefined, splitFrom?: TerminalId) => {
+    (
+      focus: TakeShellFocus | undefined,
+      options?: { splitFrom: TerminalId } | { endedOnArrival: TerminalId[] },
+    ) => {
+      const splitFrom = options && "splitFrom" in options ? options.splitFrom : undefined;
       const clientIdempotencyKey = crypto.randomUUID();
       newestOpen.current = clientIdempotencyKey;
       publish((current) => ({
@@ -125,6 +129,7 @@ export function useSessionShells(
       void callDaemon(bridge, "terminal.open", {
         sessionId,
         clientIdempotencyKey,
+        ...(options && "endedOnArrival" in options ? options : {}),
       }).then((reply) => {
         publish((current) => {
           const settled = { ...current, openingCount: current.openingCount - 1 };
@@ -153,7 +158,7 @@ export function useSessionShells(
     const other = terminals?.find((shell) => shell.terminalId !== activeTerminalId);
     const focus = reserveFocus();
     if (other === undefined) {
-      requestShell(focus, activeTerminalId);
+      requestShell(focus, { splitFrom: activeTerminalId });
       return;
     }
     newestOpen.current = undefined;
@@ -169,6 +174,7 @@ export function useSessionShells(
 
   useEffect(() => {
     let isFirstRead = true;
+    const endedOnArrival = new Set<TerminalId>();
     return followShellList(bridge, sessionId, (frame) => {
       if (frame.kind === "reopenRefusal") {
         if (!isLinkLoss(frame.refusal)) {
@@ -181,18 +187,33 @@ export function useSessionShells(
         sessionId,
         frame.terminals.map((shell) => shell.terminalId),
       );
-      const deliberateOpen = isFirstRead && !isPassive && handoff.current !== sessionId;
+      // This pane omits earlier exits. Another pane may still be reading them, so only
+      // the complete listing above can retire the shared streams. A requested handoff
+      // stays visible even when the transferred program has already finished.
+      const requested =
+        handoff.current?.sessionId === sessionId ? handoff.current.terminalId : undefined;
+      if (isFirstRead || endedOnArrival.size > 0) {
+        for (const shell of frame.terminals) {
+          if (shell.status.state === "running" || shell.terminalId === requested)
+            endedOnArrival.delete(shell.terminalId);
+          else if (isFirstRead) endedOnArrival.add(shell.terminalId);
+        }
+      }
+      const terminals = endedOnArrival.size
+        ? frame.terminals.filter((shell) => !endedOnArrival.has(shell.terminalId))
+        : frame.terminals;
+      const deliberateOpen = isFirstRead && !isPassive && requested === undefined;
       const focus = deliberateOpen ? visitFocus.current : undefined;
       publish((current) => ({
         ...current,
-        ...activeShellAfter(current, frame.terminals, focus),
-        terminals: frame.terminals,
+        ...activeShellAfter(current, terminals, focus),
+        terminals,
         heldTerminalIdsAsked: current.heldTerminalIdsAsked.filter((asked) =>
-          frame.terminals.some((shell) => shell.terminalId === asked),
+          terminals.some((shell) => shell.terminalId === asked),
         ),
       }));
-      if (deliberateOpen && frame.terminals.length === 0) {
-        requestShell(focus);
+      if (deliberateOpen && terminals.length === 0) {
+        requestShell(focus, { endedOnArrival: [...endedOnArrival] });
       }
       handoff.current = undefined;
       isFirstRead = false;
