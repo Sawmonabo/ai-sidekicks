@@ -12,7 +12,7 @@ use rmcp::model::{
     CancelledNotificationParam, ClientRequest, CustomRequest, GetTaskParams, GetTaskRequest,
     GetTaskResult, ListPromptsRequest, ListResourcesRequest, PaginatedRequestParams, Prompt,
     ProtocolVersion, ReadResourceRequest, ReadResourceRequestParams, RequestId, Resource,
-    ResourceContents, ServerResult, UpdateTaskParams, UpdateTaskRequest,
+    ResourceContents, ResultType, ServerResult, UpdateTaskParams, UpdateTaskRequest,
 };
 use rmcp::service::{PeerRequestOptions, ServiceError};
 use rmcp::{Peer, RoleClient};
@@ -292,6 +292,9 @@ impl ServerRequests {
         request: ClientRequest,
     ) -> Result<(ServerReply<'_>, ProgressWatch<'_>), ServiceError> {
         let mut reply = self.send_bounded(request, RequestWait::ToolCall).await?;
+        if reply.raw.as_ref().is_some_and(is_mixed_tool_reply) {
+            return Err(ServiceError::UnexpectedResponse);
+        }
         let progress = reply
             .progress
             .take()
@@ -504,6 +507,37 @@ impl Drop for PendingRequest<'_> {
                 }
             });
         }
+    }
+}
+
+/// Both revisions must choose one outcome before we follow a handle or send another
+/// input round. rmcp can discard fields belonging to another outcome while decoding.
+/// Metadata, including an immediate message for the model, is valid on any outcome.
+fn is_mixed_tool_reply(reply: &Value) -> bool {
+    let Some(result) = reply.get("result").and_then(Value::as_object) else {
+        return false;
+    };
+    if reply.get("error").is_some() {
+        return true;
+    }
+    let kind = result.get("resultType").and_then(Value::as_str);
+    let has_task = result.contains_key("task")
+        || result.contains_key("taskId")
+        || kind == Some(ResultType::TASK.as_str());
+    let has_input = result.contains_key("inputRequests")
+        || result.contains_key("requestState")
+        || kind == Some(ResultType::INPUT_REQUIRED.as_str());
+    let has_output = result.contains_key("content")
+        || result.contains_key("structuredContent")
+        || result.contains_key("isError")
+        // Detailed task payloads belong to tasks/get, never to an acceptance.
+        || result.contains_key("result")
+        || result.contains_key("error")
+        || kind == Some(ResultType::COMPLETE.as_str());
+    if has_task {
+        has_input || has_output
+    } else {
+        has_input && has_output
     }
 }
 

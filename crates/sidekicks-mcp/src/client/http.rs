@@ -60,7 +60,7 @@ use sidekicks_std::outbound_http::{
 use crate::client::connection::{
     McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection,
 };
-use crate::client::raw_copy::RawReplyCopy;
+use crate::client::raw_copy::{RawReplyCopy, declare_legacy_tasks};
 
 /// The bound rmcp's own HTTP client holds an SSE event to when the transport passes none, rmcp's
 /// `DEFAULT_MAX_SSE_EVENT_SIZE`, which it does not export.
@@ -211,7 +211,7 @@ impl McpServerConnection {
                 name: name.as_str().to_owned(),
             });
         }
-        let raw = RawReplyCopy::default();
+        let raw = RawReplyCopy::for_http();
         let client = McpHttpClient {
             distribution: scope.distribution.clone(),
             http: scope.http.clone(),
@@ -385,12 +385,13 @@ impl StreamableHttpClient for McpHttpClient {
     async fn post_message_with_max_sse_event_size(
         &self,
         uri: Arc<str>,
-        message: ClientJsonRpcMessage,
+        mut message: ClientJsonRpcMessage,
         session_id: Option<Arc<str>>,
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        declare_legacy_tasks(&mut message);
         let is_session_attached = session_id.is_some();
         let session_id_sent = session_id.clone();
         let response = self

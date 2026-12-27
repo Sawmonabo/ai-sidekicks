@@ -18,7 +18,10 @@ use std::task::{Context, Poll, ready};
 
 use futures::future::Either;
 use rmcp::RoleClient;
-use rmcp::model::{ClientJsonRpcMessage, ClientRequest, RequestId};
+use rmcp::model::{
+    ClientJsonRpcMessage, ClientNotification, ClientRequest, CustomRequest, ProtocolVersion,
+    RequestId, TASKS_EXTENSION_ID,
+};
 use rmcp::transport::Transport;
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use serde_json::Value;
@@ -34,6 +37,8 @@ pub(super) const INITIALIZE_METHOD: &str = "initialize";
 #[derive(Clone, Default)]
 pub(super) struct RawReplyCopy {
     replies: Arc<Mutex<RawReplies>>,
+    /// The HTTP worker needs the typed initialize request to establish its session.
+    has_http_worker: bool,
 }
 
 #[derive(Default)]
@@ -73,8 +78,24 @@ pub(super) struct RawLineTee<R> {
 }
 
 impl RawReplyCopy {
-    /// Notes `message` as it goes out: a request the client reads raw has its reply kept.
-    pub(super) fn note_sent(&self, message: &ClientJsonRpcMessage) {
+    /// HTTP serializes the fallback handshake after its worker recognizes the request.
+    pub(super) fn for_http() -> Self {
+        Self {
+            has_http_worker: true,
+            ..Self::default()
+        }
+    }
+
+    fn note_sent(&self, message: &ClientJsonRpcMessage) {
+        // Dropping a request can race its queued send. The cancellation follows
+        // that send in rmcp's queue, so retire the id even if it was registered late.
+        if let ClientJsonRpcMessage::Notification(notification) = message
+            && let ClientNotification::CancelledNotification(cancel) = &notification.notification
+            && let Some(id) = &cancel.params.request_id
+        {
+            drop(self.take(id));
+            return;
+        }
         let ClientJsonRpcMessage::Request(request) = message else {
             return;
         };
@@ -138,12 +159,42 @@ impl RawReplyCopy {
     }
 }
 
+/// Translate rmcp's task extension only when writing the fallback handshake.
+/// The empty capability declares a requester with no inbound task operations.
+pub(super) fn declare_legacy_tasks(message: &mut ClientJsonRpcMessage) {
+    let ClientJsonRpcMessage::Request(request) = message else {
+        return;
+    };
+    let ClientRequest::InitializeRequest(initialize) = &mut request.request else {
+        return;
+    };
+    if initialize.params.protocol_version != ProtocolVersion::V_2025_11_25 {
+        return;
+    }
+    let capabilities = &mut initialize.params.capabilities;
+    let Some(extensions) = &mut capabilities.extensions else {
+        return;
+    };
+    if extensions.remove(TASKS_EXTENSION_ID).is_none() {
+        return;
+    }
+    if extensions.is_empty() {
+        capabilities.extensions = None;
+    }
+    let mut params = serde_json::to_value(&initialize.params)
+        .expect("initialize parameters contain only JSON fields");
+    params["capabilities"]["tasks"] = serde_json::json!({});
+    let mut legacy = CustomRequest::new(INITIALIZE_METHOD, Some(params));
+    legacy.extensions = std::mem::take(&mut initialize.extensions);
+    request.request = ClientRequest::CustomRequest(legacy);
+}
+
 impl<T: Transport<RoleClient>> Transport<RoleClient> for RawCopyTransport<T> {
     type Error = T::Error;
 
     fn send(
         &mut self,
-        item: ClientJsonRpcMessage,
+        mut item: ClientJsonRpcMessage,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let answered_id = match &item {
             ClientJsonRpcMessage::Response(response) => Some(&response.id),
@@ -155,6 +206,9 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for RawCopyTransport<T> {
             return Either::Left(std::future::ready(Ok(())));
         }
         self.raw.note_sent(&item);
+        if !self.raw.has_http_worker {
+            declare_legacy_tasks(&mut item);
+        }
         Either::Right(self.inner.send(item))
     }
 
