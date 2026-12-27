@@ -26,7 +26,7 @@ use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::session_message_reading_publisher::{
-    DeliveryBoundary, NoteReceipt, NoteSubmission, SessionMessageReadingPublisher,
+    DeliveryBoundary, NoteEcho, NoteReceipt, NoteSubmission, SessionMessageReadingPublisher,
 };
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
@@ -55,6 +55,60 @@ use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic}
 mod approval;
 pub(crate) mod record;
 mod review;
+
+/// One submission, shared between turn/start and the opening Codex actually routed.
+/// The hook can arrive before the start reply. Only the same turn can release its notes.
+#[derive(Clone, Default)]
+pub(crate) struct CodexOpeningNotes(Arc<Mutex<OpeningEvidence>>);
+
+#[derive(Default)]
+enum OpeningEvidence {
+    #[default]
+    Waiting,
+    Started(String, NoteEcho),
+    Blocked(String),
+    Closed,
+}
+
+impl CodexOpeningNotes {
+    // True only for an explicit refusal that raced this turn's start reply.
+    fn started(&self, turn: &str, receipt: NoteEcho) -> bool {
+        let mut evidence = lock(&self.0);
+        match std::mem::replace(&mut *evidence, OpeningEvidence::Closed) {
+            OpeningEvidence::Waiting => {
+                *evidence = OpeningEvidence::Started(turn.to_owned(), receipt);
+                false
+            }
+            OpeningEvidence::Blocked(blocked) => blocked == turn,
+            OpeningEvidence::Closed | OpeningEvidence::Started(..) => false,
+        }
+    }
+
+    /// Once the opening landed, a later hook can concern only a steer.
+    pub(crate) fn echoed(&self) {
+        *lock(&self.0) = OpeningEvidence::Closed;
+    }
+
+    /// Refuse the exact batch if the start reply came first, otherwise leave the
+    /// evidence for that sender. A different turn's reply will resolve nothing.
+    pub(crate) async fn blocked(&self, turn: &str) {
+        let receipt = {
+            let mut evidence = lock(&self.0);
+            match std::mem::replace(&mut *evidence, OpeningEvidence::Closed) {
+                OpeningEvidence::Waiting => {
+                    *evidence = OpeningEvidence::Blocked(turn.to_owned());
+                    return;
+                }
+                OpeningEvidence::Started(started, receipt) if started == turn => receipt,
+                previous => {
+                    *evidence = previous;
+                    return;
+                }
+            }
+        };
+        receipt(NoteReceipt::Refused).await;
+    }
+}
 
 /// How long a turn's start may take before it counts as not started. `turn/start` answers once
 /// Codex accepted the turn, so it matches the ordinary request deadline.
@@ -484,7 +538,7 @@ impl CodexRunStart {
             match port.take_notes(session_id, submission).await {
                 Ok(Some(notes)) => {
                     params.input.insert(0, compose_codex_text_input(notes.text));
-                    Some(notes.settle)
+                    Some((notes.settle, notes.echo))
                 }
                 Ok(None) => None,
                 Err(error) => {
@@ -581,23 +635,34 @@ impl CodexRunStart {
         {
             held.answer.mark_fallback_sent();
         }
-        let settled = self
-            .settle_turn(inbound, run_id, send.accepted, outcome)
-            .await;
-        if let Some(settle) = receipt
-            && let Err(error) = settle(if omitted {
+        // A hook can race the start reply in either direction. Release the claim's
+        // write guard before another session task call can wait behind that hook.
+        if let Some((settle, echo)) = receipt {
+            let blocked = match (&outcome, echo) {
+                (CodexTurnStartOutcome::Started { turn_id }, Some(echo))
+                    if !omitted && received == NoteReceipt::Unconfirmed =>
+                {
+                    send.notes.started(turn_id, echo)
+                }
+                _ => false,
+            };
+            if let Err(error) = settle(if omitted || blocked {
                 NoteReceipt::Refused
             } else {
                 received
             })
             .await
-        {
-            tracing::error!(
-                error = &error as &(dyn std::error::Error + 'static),
-                %session_id,
-                "could not record the delivery notes sent to Codex"
-            );
+            {
+                tracing::error!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    %session_id,
+                    "could not record the delivery notes sent to Codex"
+                );
+            }
         }
+        let settled = self
+            .settle_turn(inbound, run_id, send.accepted, outcome)
+            .await;
         settled.map_err(|error| {
             message_too_large_refusal(&error)
                 .map_or(error, |refusal| CodexError::Driver(refusal.into()))

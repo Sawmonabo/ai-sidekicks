@@ -380,9 +380,7 @@ impl SessionMessageService {
             }])
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        let echo = submission
-            .receipts
-            .is_none()
+        let echo = (boundary == DeliveryBoundary::Prompt || submission.receipts.is_none())
             .then(|| self.note_echo(session_id, claim.clone(), sequences.len()));
         Ok(Some(DeliveryNotes {
             text,
@@ -406,6 +404,10 @@ impl SessionMessageService {
                     return;
                 };
                 let _hold = service.notes.claims.acquire(session_id).await;
+                if receipt == NoteReceipt::Refused {
+                    // An intervening prompt may have cleared the original hint.
+                    service.notes.mark(session_id, DeliveryBoundary::Prompt);
+                }
                 if receipt == NoteReceipt::Unconfirmed {
                     service
                         .report_unconfirmed(session_id, Some(claim), count)

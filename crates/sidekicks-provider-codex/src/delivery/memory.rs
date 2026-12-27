@@ -185,8 +185,10 @@ pub(crate) struct CodexStreamedProse {
 }
 
 /// A turn's requested output and any messages it took at its start, in send order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct CodexTurnOpening {
+    /// The opening's hook decision, even if this turn ends before acknowledgement.
+    pub(crate) notes: crate::run::start::CodexOpeningNotes,
     /// The tier this request sends for this turn alone, including before acknowledgement.
     pub(crate) output_speed_for_turn: Option<String>,
     /// The queue item opening the turn, absent on a continuation with no queued messages.
@@ -200,7 +202,7 @@ pub(crate) struct CodexTurnOpening {
 }
 
 /// A run whose `turn/start` is on the wire, including any queued messages and output request.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct CodexStartingTurn {
     /// The run.
     pub(crate) run_id: RunId,

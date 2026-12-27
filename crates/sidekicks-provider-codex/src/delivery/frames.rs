@@ -364,7 +364,12 @@ impl CodexFrameDelivery {
             | AUTO_APPROVAL_REVIEW_STRICT_REVIEW_REQUIRED_METHOD => {
                 self.deliver_reviewer_frame(record, method, &members).await;
             }
-            HOOK_COMPLETED_METHOD => turns::read_prompt_hook_run(&members, &mut dispatch),
+            HOOK_COMPLETED_METHOD
+                if read_non_empty_string(&members, "threadId")
+                    == Some(record.thread_id.as_str()) =>
+            {
+                turns::read_prompt_hook_run(&members, &mut dispatch);
+            }
             TURN_PLAN_UPDATED_METHOD => deliver_codex_plan_update(record, &members, &mut dispatch),
             MODEL_SAFETY_BUFFERING_UPDATED_METHOD => {
                 self.deliver_safety_buffering(record, &members).await;

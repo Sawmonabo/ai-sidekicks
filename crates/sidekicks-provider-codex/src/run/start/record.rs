@@ -131,6 +131,8 @@ pub(crate) enum CodexTurnBeginAnswer {
 
 /// A turn's start the record took, to send off the task.
 pub(crate) struct CodexTurnSend {
+    /// Correlates only this opening's prompt hook with this send.
+    pub(crate) notes: super::CodexOpeningNotes,
     /// A held fallback must open a new turn, never reuse a named or active one.
     pub(crate) excluded_turns: Vec<String>,
     /// The connection the turn goes on.
@@ -406,24 +408,28 @@ pub(crate) async fn begin_codex_turn_start(
             run_id: begin.run_id,
         });
     }
-    // A turn can answer before Codex acknowledges the start. Even a resume with no queued
-    // messages carries its run's request for structured output.
+    // A turn can end before Codex acknowledges the start.
+    let notes = super::CodexOpeningNotes::default();
     let opening = run_turn.as_ref().and_then(|(params, accepted)| {
         let mut messages = accepted.input.client_message_ids.iter();
         let opening = messages
             .next()
             .and_then(|first| QueueItemId::new(first).ok());
         let expects_structured_output = params.output_schema.is_some();
-        (opening.is_some() || expects_structured_output || params.service_tier_for_turn.is_some())
-            .then(|| CodexTurnOpening {
-                output_speed_for_turn: params.service_tier_for_turn.clone(),
-                opening,
-                expects_structured_output,
-                structured_output: None,
-                later: messages
-                    .filter_map(|message_id| QueueItemId::new(message_id).ok())
-                    .collect(),
-            })
+        (opening.is_some()
+            || expects_structured_output
+            || params.service_tier_for_turn.is_some()
+            || held_target.is_some())
+        .then(|| CodexTurnOpening {
+            notes: notes.clone(),
+            output_speed_for_turn: params.service_tier_for_turn.clone(),
+            opening,
+            expects_structured_output,
+            structured_output: None,
+            later: messages
+                .filter_map(|message_id| QueueItemId::new(message_id).ok())
+                .collect(),
+        })
     });
     record.delivery.starting_turns.push_back(CodexStartingTurn {
         run_id: begin.run_id,
@@ -436,6 +442,7 @@ pub(crate) async fn begin_codex_turn_start(
         turns
     });
     CodexTurnBeginAnswer::Ready(Box::new(CodexTurnSend {
+        notes,
         excluded_turns,
         connection,
         thread_id: record.thread_id.clone(),
@@ -631,12 +638,8 @@ pub(crate) async fn compose_run_turn(
     ))
 }
 
-/// Settles a turn's start on the record with Codex's outcome, on the session's task: the run
-/// leaves the runs whose turn is starting; a started turn is routed to the run, unless a turn of
-/// another run already took its id, which fails the start; a start that started no turn lets a
-/// fork owed meanwhile go on; one whose outcome is unknown stops the run's turn where its first
-/// frame named one and lets the session's conversation go. A failed start gives the session back
-/// its binding. Answers the speed report a turn that already ended settled at.
+/// Route a confirmed turn to its run, restore the binding on refusal or release the
+/// conversation on uncertainty. Return the speed report if the turn already ended.
 pub(crate) async fn settle_codex_turn_start(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexRunCallDependencies,

@@ -120,6 +120,11 @@ pub(crate) async fn apply_codex_routed_frames(
             }
         }
         for taken in dispatch.taken_messages {
+            if let Some(opening) = record.delivery.turn_opening_by_turn_id.get(&taken.turn_id)
+                && opening.opening == Some(taken.message_id)
+            {
+                opening.notes.echoed();
+            }
             let run_id = record
                 .active_turn_run(&taken.turn_id)
                 .or_else(|| record.interrupted_turn_run(&taken.turn_id));
@@ -129,7 +134,7 @@ pub(crate) async fn apply_codex_routed_frames(
             }
         }
         for hook_run in dispatch.prompt_hook_runs {
-            remember_codex_prompt_hook_run(record, hook_run);
+            remember_codex_prompt_hook_run(record, hook_run).await;
         }
         if let Some(listener) = intake.ports.continue_given_back.port() {
             for (lead_run_id, hand) in dispatch.continues_given_back {

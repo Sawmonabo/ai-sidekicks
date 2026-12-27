@@ -75,14 +75,14 @@ pub trait NoteReceipts: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<NoteReceipt>, DriverError>>;
 }
 
-/// A later provider echo can settle an input after the driver releases its write guard.
+/// A later provider echo or hook refusal can settle an input after its write guard drops.
 pub type NoteEcho = Box<dyn FnOnce(NoteReceipt) -> BoxFuture<'static, ()> + Send>;
 
 /// Outstanding delivery results reserved on disk for one specific input.
 pub struct DeliveryNotes<'a> {
     /// The result words and any posted files, in delivery order.
     pub text: String,
-    /// Where to report a live echo when there is no native history reader.
+    /// Where a prompt hook or live provider echo reports a later decision.
     pub echo: Option<NoteEcho>,
     /// Settle this submission only. A failed receipt is a storage error.
     pub settle: Box<dyn FnOnce(NoteReceipt) -> BoxFuture<'a, Result<(), DriverError>> + Send + 'a>,

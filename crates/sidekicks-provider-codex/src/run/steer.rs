@@ -421,7 +421,7 @@ pub(crate) fn take_echoed_codex_steer(
 /// Remembers, on the session's task, one run of the person's own `userPromptSubmit` hook on a
 /// prompt of its turn, until that turn ends; a run naming no live turn is kept nowhere, since no
 /// end would let it go.
-pub(crate) fn remember_codex_prompt_hook_run(
+pub(crate) async fn remember_codex_prompt_hook_run(
     record: &mut CodexSessionRecord,
     hook_run: CodexPromptHookRun,
 ) {
@@ -433,11 +433,20 @@ pub(crate) fn remember_codex_prompt_hook_run(
         tracing::debug!(turn_id = ?hook_run.turn_id, "a codex prompt hook run names no live turn");
         return;
     };
-    record
+    let blocked = hook_run.is_blocked || hook_run.is_stopped;
+    let runs = record
         .prompt_hook_runs_by_turn_id
-        .entry(turn_id)
-        .or_default()
-        .push(hook_run);
+        .entry(turn_id.clone())
+        .or_default();
+    runs.push(hook_run);
+    // The opening is the first group of handlers. Codex can end the turn before
+    // acknowledging turn/start, when the delivery record is about to be retired.
+    if blocked
+        && read_refused_prompt_words(runs).len() == 1
+        && let Some(opening) = record.delivery.turn_opening_by_turn_id.get(&turn_id)
+    {
+        opening.notes.blocked(&turn_id).await;
+    }
 }
 
 /// Takes, on the session's task, the steers the turn `turn_id`, which ended `ending`, still holds
