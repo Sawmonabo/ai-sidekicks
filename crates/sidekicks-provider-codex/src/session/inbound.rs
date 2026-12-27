@@ -156,6 +156,8 @@ pub(crate) enum CodexHelperReopen {
     Restored { role: Option<String> },
     /// The approval read the native ancestry on this exact conversation and dial.
     Approval {
+        /// The native parent on the verified path to this session.
+        parent: String,
         /// The lead that owns the blocked action.
         root: String,
         /// The payer when the block was selected.

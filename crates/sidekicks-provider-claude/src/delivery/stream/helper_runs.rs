@@ -201,6 +201,7 @@ impl ClaudeDeliveryStream {
                     model.clone_from(&model_id);
                 }
                 let child = InboundDelivery::ChildRun {
+                    approval: None,
                     binding: DeliveryBinding {
                         binding_id: carrier.binding_id.clone(),
                         operation: parent_tool_call_id.map(|correlation_key| DeliveryOperation {

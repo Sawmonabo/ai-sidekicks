@@ -90,14 +90,24 @@ impl CodexRunRoutes {
                 tracing::warn!(%thread, %error, "could not read the Codex message recipient");
             })
             .ok()??;
-        let prior = read_prior_emitted(
-            &ports.usage,
-            DESCRIPTOR.provider_id(),
-            sender.session_id,
-            thread,
+        Some((helper, self.helper_usage(sender.session_id, thread).await?))
+    }
+
+    /// Restore the original thread's meter before replaying any held frames.
+    pub(crate) async fn helper_usage(
+        &self,
+        session: SessionId,
+        thread: &str,
+    ) -> Option<UsageAxisCounts> {
+        Some(
+            read_prior_emitted(
+                &self.helper_ports.as_ref()?.usage,
+                DESCRIPTOR.provider_id(),
+                session,
+                thread,
+            )
+            .await,
         )
-        .await;
-        Some((helper, prior))
     }
 
     /// Check only a call that passed the ordinary hook answers, including

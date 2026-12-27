@@ -6,7 +6,7 @@
 //! conversion that makes its event. A run's row that lands after its run, on that run's own
 //! binding, is its own delivery.
 
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::agent::definition::{AgentId, binding::ProviderToken};
 use sidekicks_contracts::command::AgentCommandEndedPayload;
 use sidekicks_contracts::event::declared_variants::{
     AgentOutputPayload, RunAgentOutputPayload, ToolActivityPayload, ToolCallBackgroundedPayload,
@@ -22,6 +22,7 @@ use sidekicks_contracts::event::usage::{
     UsageTokenCountRecordedPayload,
 };
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::{
     PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN,
@@ -66,6 +67,22 @@ pub struct DeliveryOperation<'key> {
     pub correlation_key: &'key str,
     /// Whether this is the operation's first delivery.
     pub is_opening: bool,
+}
+
+/// A person's one-use override, awaiting admission on its original native thread.
+/// The receiving epoch supplies the provider and the actual runtime binding.
+#[derive(Debug)]
+pub struct HelperApproval {
+    /// Run whose own action the person approved.
+    pub denied_run: RunId,
+    /// The session whose actor will deliver both requests.
+    pub session_id: SessionId,
+    /// The independently bound agent or lead holding this conversation.
+    pub agent_id: AgentId,
+    /// The payer held on this connection.
+    pub account: ProviderAccountId,
+    /// The conversation reached by the helper's native ancestry.
+    pub root: String,
 }
 
 /// The helper a child run is for, as its provider names it at its start.
@@ -154,6 +171,8 @@ pub enum InboundDelivery<'key> {
         parent_run_id: RunId,
         /// The subagent, as its provider names it.
         subagent: ChildRunSubagent,
+        /// Present only before a direct retry on an idle native helper.
+        approval: Option<Box<HelperApproval>>,
     },
     /// The provider's call that started the child run `child_run_id` reached the daemon after the
     /// run did; the run moves under `parent_run_id`.

@@ -280,7 +280,7 @@ impl CodexFrameDelivery {
         }
         let resting = record.delivery.resting_helper_by_thread_id.get(thread)?;
         let last_turn_id = resting.hook_turn_id.clone();
-        self.direct_carrier(record, thread, expected.parent, Some(expected.previous))?;
+        self.direct_carrier(record, thread, expected.parent, expected.previous)?;
         let connection = record.service.connection().ok()?;
         let service = Arc::clone(&record.service);
         let inbound = record.inbound.clone();
@@ -317,7 +317,7 @@ impl CodexFrameDelivery {
     }
 
     /// Admit a direct-input helper before sending anything to its thread. A discussion
-    /// stays bound to its original carrier. A confirmed approval follows its exact
+    /// stays bound to its original carrier. A pending approval follows its exact
     /// helper. An unanswered start keeps its admitted route for the actual frames.
     pub(crate) async fn continue_helper(
         &self,
@@ -341,18 +341,23 @@ impl CodexFrameDelivery {
             &record.provider_account_id,
         )?;
         let parent = target.parent_run_id.ok_or_else(missing)?;
-        let (words, previous, message) = match input {
-            IdleHelperInput::Approved(words) => (words, None, None),
+        let (words, previous, message, approval) = match input {
+            IdleHelperInput::Approved(words, pending, event) => {
+                (words, None, None, Some((pending, event)))
+            }
             IdleHelperInput::Discussion(previous, message) => (
                 message.words,
                 Some(previous),
                 Some((message.item_id, message.authority, message.admit)),
+                None,
             ),
         };
-        let carrier = self
-            .direct_carrier(record, thread, parent, previous)
-            .ok_or_else(missing)?;
-        let parent = carrier.carrier.run_id;
+        let carrier = previous
+            .map(|previous| {
+                self.direct_carrier(record, thread, parent, previous)
+                    .ok_or_else(missing)
+            })
+            .transpose()?;
         let _payer = record
             .service
             .hold_payer(&target.provider_account_id, &target.connection)?;
@@ -409,17 +414,27 @@ impl CodexFrameDelivery {
         };
         // A direct start has no turn id until Codex accepts it. Never attach
         // the preceding turn's authority or stop to this new run.
-        let resting = record
-            .delivery
-            .resting_helper_by_thread_id
-            .get_mut(thread)
-            .ok_or_else(missing)?;
-        if resting.hook_turn_id != target.last_turn_id {
-            return Err(missing());
-        }
-        resting.hook_turn_id = None;
-        self.open_own_run(record, thread, carrier, TURN_START_METHOD)
+        if let Some((pending, _)) = &approval {
+            self.open_approved_run(record, target, &reading, parent, pending.denied)
+                .await?;
+        } else {
+            let resting = record
+                .delivery
+                .resting_helper_by_thread_id
+                .get_mut(thread)
+                .ok_or_else(missing)?;
+            if resting.hook_turn_id != target.last_turn_id {
+                return Err(missing());
+            }
+            resting.hook_turn_id = None;
+            self.open_own_run(
+                record,
+                thread,
+                carrier.ok_or_else(missing)?,
+                TURN_START_METHOD,
+            )
             .await;
+        }
         let child_run = record
             .delivery
             .child_run_by_thread_id
@@ -443,14 +458,46 @@ impl CodexFrameDelivery {
                 .stopped_helpers
                 .is_stopped_with_every_agent(record.session_id, thread)
                 || task.routing.gate().is_intended_close_signaled()
-                || runs
-                    .execution_postures
-                    .resolved_posture_for(&parent)
-                    .as_ref()
-                    != Some(&target.posture)
+                || (approval.is_none()
+                    && runs
+                        .execution_postures
+                        .resolved_posture_for(&parent)
+                        .as_ref()
+                        != Some(&target.posture))
                 || !gate.confirm(run, &target.posture)
             {
                 return Err(CodexError::TurnWithdrawn { run_id: run });
+            }
+            if let Some((pending, event)) = approval {
+                let child = record
+                    .delivery
+                    .child_run_by_thread_id
+                    .get(thread)
+                    .ok_or_else(missing)?;
+                let bound = child.bound.as_ref().ok_or_else(missing)?;
+                if bound.child_run_id != run
+                    || bound.start_row_event_id.is_none()
+                    || (child.turn_cap.is_some() && bound.turn_number.is_none())
+                {
+                    return Err(missing());
+                }
+                target.verify(
+                    &record.inbound,
+                    &record.service,
+                    &record.thread_id,
+                    &record.provider_account_id,
+                )?;
+                pending.send(target, &record.service, event).await?;
+                target.hook_admission.verify(&record.service)?;
+                if gate.current(run).as_ref() != Some(&target.posture)
+                    || task.routing.gate().is_intended_close_signaled()
+                    || self
+                        .dependencies
+                        .stopped_helpers
+                        .is_stopped_with_every_agent(record.session_id, thread)
+                {
+                    return Err(CodexError::TurnWithdrawn { run_id: run });
+                }
             }
             let reply = target
                 .connection
@@ -492,30 +539,13 @@ impl CodexFrameDelivery {
         record: &CodexSessionRecord,
         thread: &str,
         parent: RunId,
-        previous: Option<RunId>,
+        previous: RunId,
     ) -> Option<CodexHelperMessage> {
-        let resting = record.delivery.resting_helper_by_thread_id.get(thread)?;
-        if resting.multi_agent_version != CodexMultiAgentVersion::V1
-            || previous.is_some_and(|run| {
-                resting
-                    .admission
-                    .as_ref()
-                    .is_none_or(|admission| admission.run_id != run)
-                    || record
-                        .delivery
-                        .helper_message_by_thread_id
-                        .contains_key(thread)
-                    || self
-                        .dependencies
-                        .stopped_helpers
-                        .is_stopped_at_token_limit(record.session_id, thread)
-            })
-            || record.delivery.child_run_by_thread_id.contains_key(thread)
-            || record.delivery.waiting_helper_thread_ids.contains(thread)
-            || self
-                .dependencies
-                .stopped_helpers
-                .is_stopped_with_every_agent(record.session_id, thread)
+        let resting = self.direct_recipient(record, thread)?;
+        if resting
+            .admission
+            .as_ref()
+            .is_none_or(|admission| admission.run_id != previous)
         {
             return None;
         }
@@ -528,10 +558,8 @@ impl CodexFrameDelivery {
             };
             run
         };
-        // A discussion selected a particular previous run. An approval instead
-        // names a verified native thread that can span several turns of its owner.
-        if (previous.is_some()
-            && (carrier.run_id != parent || carrier.binding_id != resting.binding_id))
+        if carrier.run_id != parent
+            || carrier.binding_id != resting.binding_id
             || record.binding_id.as_ref() != Some(&carrier.binding_id)
             || carrier.agent_id != resting.agent_id
         {
@@ -602,6 +630,7 @@ impl CodexFrameDelivery {
                 carrier.run_id,
                 parent_subagent_id,
                 helper_start,
+                None,
                 method,
             )
             .await;

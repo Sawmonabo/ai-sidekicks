@@ -248,7 +248,7 @@ struct RunToBind<'a> {
 /// parent's live context.
 struct RootFacts {
     parent_identity: Option<Box<CheckoutIdentity>>,
-    parent_run_id: Option<RunId>,
+    source: Option<(RunId, bool)>,
     execution_mode: ExecutionMode,
     execution_root: PathBuf,
     checkout_root: PathBuf,
@@ -506,7 +506,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             run,
             workspace,
             RootFacts {
-                parent_run_id: None,
+                source: None,
                 parent_identity: None,
                 bound_tree: workspace.bound_tree(),
                 execution_mode: workspace.execution_mode,
@@ -553,15 +553,11 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         &self,
         run: &RunToBind<'_>,
         source_run_id: RunId,
+        retained: bool,
         workspace: &RunWorkspace,
     ) -> Result<RunContextBinding, RunSetupGateError> {
         let parent = self
-            .read_parent_context(
-                run.session_id,
-                source_run_id,
-                workspace.id,
-                run.agent_run_id == Some(source_run_id),
-            )
+            .read_parent_context(run.session_id, source_run_id, workspace.id, retained)
             .await?;
         run_context_binding(&self.git, &self.workspaces, run, workspace, parent).await
     }
@@ -607,7 +603,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                             },
                             |row| {
                                 Ok(RootFacts {
-                                    parent_run_id: Some(parent_run_id),
+                                    source: Some((parent_run_id, retained)),
                                     execution_mode: text_column(row, 0, closed_word)?,
                                     execution_root: PathBuf::from(row.get::<_, String>(1)?),
                                     checkout_root: PathBuf::from(row.get::<_, String>(2)?),
@@ -759,12 +755,6 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
         context: &'a RunSetupContext,
     ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
         Box::pin(async move {
-            if context
-                .parent_run
-                .is_some_and(|parent| parent.workspace_id.is_none())
-            {
-                return Ok(());
-            }
             let run_id = context.run_id.text();
             let run = RunToBind {
                 session_id: context.session_id,
@@ -774,6 +764,24 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
                 workspace_id: named_workspace(context),
                 workflow_run_id: context.parent_run.and_then(|parent| parent.workflow_run_id),
             };
+            if let Some(parent) = context
+                .parent_run
+                .filter(|parent| parent.workspace_id.is_none())
+            {
+                // A retry of an unbound helper cannot silently enter a project.
+                if matches!(
+                    parent.posture_source,
+                    ChildPostureSource::Retained(source) if source != context.run_id
+                ) && let Some(workspace) = self.read_workspace(&run).await?
+                    && !workspace.is_managed
+                {
+                    return Err(unresolved(
+                        workspace.id,
+                        RunSetupGateError::Refused(root_mismatch().into()),
+                    ));
+                }
+                return Ok(());
+            }
             let Some(before) = self.read_workspace(&run).await? else {
                 return match run.workspace_id {
                     Some(workspace_id) => Err(unresolved(
@@ -787,11 +795,13 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
             };
             let bound = match context.parent_run {
                 Some(parent) => {
-                    let source = match parent.posture_source {
-                        ChildPostureSource::Retained => context.run_id,
-                        ChildPostureSource::Parent | ChildPostureSource::Agent => parent.run_id,
+                    let (source, retained) = match parent.posture_source {
+                        ChildPostureSource::Retained(run) => (run, true),
+                        ChildPostureSource::Parent | ChildPostureSource::Agent => {
+                            (parent.run_id, false)
+                        }
                     };
-                    match self.bind_helper(&run, source, &before).await {
+                    match self.bind_helper(&run, source, retained, &before).await {
                         Ok(binding) => self.write_context_row(&binding).await,
                         Err(cause) => Err(cause),
                     }

@@ -113,7 +113,7 @@ pub(crate) fn read_run_grant(
             named_params! {
                 "@session_id": session_id.text().as_str(),
                 "@run_id": run_id.text().as_str(),
-                "@released": state == RunState::Interrupted,
+                "@released": state.is_terminal(),
                 "@read_bound": read_bound,
             },
             |row| text_column(row, 0, |text| serde_json::from_str(&text)),
@@ -140,7 +140,7 @@ pub(crate) fn read_run_grant(
         opening_words: None,
         workspace_id,
         parent_run: run.parent_run_id.map(|parent| ParentRun {
-            posture_source: ChildPostureSource::Retained,
+            posture_source: ChildPostureSource::Retained(run_id),
             run_id: parent,
             workspace_id,
             workflow_run_id: workflow.map(|opening| opening.step.workflow_run_id),

@@ -31,9 +31,9 @@ impl ExecutionPostureService {
             .parent_run
             .filter(|parent| parent.posture_source == ChildPostureSource::Parent);
         let retained = rearming
-            || context
-                .parent_run
-                .is_some_and(|parent| parent.posture_source == ChildPostureSource::Retained);
+            || context.parent_run.is_some_and(|parent| {
+                matches!(parent.posture_source, ChildPostureSource::Retained(_))
+            });
         let follows_session = live_parent.is_none() && workflow.is_none();
         let requested = &context.execution_posture;
         let resolve_error = |error| RunSetupGateError::Failed(Box::new(error));

@@ -558,11 +558,13 @@ impl RunInboundDispatch {
             }
             InboundDelivery::ChildRun {
                 binding,
+                approval,
                 parent_run_id,
                 subagent,
             } => (
                 binding,
                 Absorbable::Run(RunWork::ChildRun {
+                    approval,
                     parent_run_id,
                     subagent,
                 }),

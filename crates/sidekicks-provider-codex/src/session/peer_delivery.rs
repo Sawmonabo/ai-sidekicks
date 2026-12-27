@@ -481,17 +481,16 @@ impl CodexPeerDelivery {
         }
     }
 
-    /// Continue a confirmed approval on its original conversation. A new turn that
-    /// loses its admission or its target fails separately from the accepted override.
+    /// Send a helper's approval inside its admission or wake the approved lead.
     pub(crate) async fn continue_after_approval(
         &self,
-        target: IdleApproval,
+        mut target: IdleApproval,
     ) -> Result<(), CodexError> {
-        if target.conversation.parent_run_id.is_some() {
+        if let Some(pending) = target.pending.take() {
             let words = target.words()?;
             return target
                 .conversation
-                .start_helper(IdleHelperInput::Approved(words))
+                .start_helper(IdleHelperInput::Approved(words, pending, target.event))
                 .await;
         }
         self.open_turn(

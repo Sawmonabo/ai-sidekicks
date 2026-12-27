@@ -6,16 +6,21 @@ use serde_json::Value;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::run_control::{DenialOverrideOutcome, OverrideDenialParams};
+use sidekicks_std::mutex_lock::lock;
 
-use super::{CodexSessionControls, IdleApproval, IdleConversation};
+use super::{
+    ApprovalReceipt, CodexSessionControls, IdleApproval, IdleConversation, PendingApproval,
+};
 use crate::app_server_protocol::{
     THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, ThreadApproveGuardianDeniedActionParams,
 };
 use crate::lifecycle::CodexDriver;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::service::hook_listing::HookAdmission;
+use crate::service::supervisor::CodexService;
+use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::calls::{CodexSessionReading, call_codex_session, wait_for_codex_turns};
-use crate::session::errors::CodexError;
+use crate::session::errors::{CodexError, CodexUnansweredCause};
 use crate::session::establishment::mcp_read::CodexCall;
 use crate::session::inbound::{CodexHelperReopen, CodexSessionCall, CodexSessionInboundSender};
 use crate::thread::view::request_thread_reading;
@@ -41,6 +46,10 @@ impl CodexDriver {
             None
         };
         if let Some(target) = parts.controls.override_denial(params).await? {
+            let receipt = target
+                .pending
+                .as_ref()
+                .map(|approval| Arc::clone(&approval.receipt));
             let continued = if let Some((run_id, binding, handle)) = opening {
                 parts
                     .run_start
@@ -50,6 +59,22 @@ impl CodexDriver {
                 parts.peer_delivery.continue_after_approval(target).await
             };
             if let Err(error) = continued {
+                if let Some(receipt) = receipt {
+                    match *lock(&receipt) {
+                        ApprovalReceipt::Unsent => return Err(error.into()),
+                        ApprovalReceipt::Unanswered => {
+                            if matches!(error, CodexError::Unanswered { .. }) {
+                                return Err(error.into());
+                            }
+                            return Err(CodexError::Unanswered {
+                                method: THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD.to_owned(),
+                                cause: CodexUnansweredCause::InvalidReply,
+                            }
+                            .into());
+                        }
+                        ApprovalReceipt::Accepted => {}
+                    }
+                }
                 return Ok(DenialOverrideOutcome::ContinuationFailed(error.into()));
             }
         }
@@ -60,7 +85,8 @@ impl CodexDriver {
 impl CodexSessionControls {
     /// Sends `Allow once` for a block Codex's reviewer made, with the review Codex sent as the
     /// block, on the conversation it was made in, returning the target for a follow-up
-    /// if the native approval went to history. An unloaded conversation is resumed first.
+    /// if the native approval went to history. A resting helper defers that request
+    /// until its own admission. An unloaded conversation is resumed first.
     /// On the session's own conversation a turn the daemon is stopping
     /// is waited out first, within the request deadline, past which this fails with
     /// `CodexError::SessionTurnInFlight`, nothing sent. Fails as the requests fail.
@@ -202,20 +228,27 @@ async fn send_approval(
     if !reading.is_thread_loaded {
         let payer = call.hold()?;
         let mut seen = HashSet::new();
+        let mut parent = None;
         let mut current = thread_id.clone();
         tokio::time::timeout(CODEX_REQUEST_TIMEOUT, async {
             while current != reading.thread_id {
                 if !seen.insert(current.clone()) {
                     return Err(changed());
                 }
-                current = request_thread_reading(&connection, &current, CODEX_REQUEST_TIMEOUT)
+                let next = request_thread_reading(&connection, &current, CODEX_REQUEST_TIMEOUT)
                     .await?
                     .filter(|thread| {
                         thread.id.as_ref() == Some(&current)
-                            && (current != thread_id || thread.can_accept_direct_input)
+                            && (current != thread_id
+                                || (thread.can_accept_direct_input
+                                    && thread.multi_agent_version == CodexMultiAgentVersion::V1))
                     })
                     .and_then(|thread| thread.spawned_by)
                     .ok_or_else(changed)?;
+                if current == thread_id {
+                    parent = Some(next.clone());
+                }
+                current = next;
             }
             Ok::<_, CodexError>(())
         })
@@ -223,9 +256,11 @@ async fn send_approval(
         .map_err(|_| changed())??;
         call.check()?;
         drop(payer);
+        let parent = parent.ok_or_else(changed)?;
         call_codex_session(inbound, |reply| CodexSessionCall::ReopenThread {
             thread_id: thread_id.clone(),
             source: CodexHelperReopen::Approval {
+                parent,
                 root: reading.thread_id.clone(),
                 account: reading.provider_account_id.clone(),
                 connection: Arc::clone(&connection),
@@ -246,30 +281,72 @@ async fn send_approval(
         reading.is_helper_turn_in_flight
     };
     hook_admission.verify(&service)?;
-    let approval = ThreadApproveGuardianDeniedActionParams { event, thread_id };
-    if !service.bind_approval(&connection, params.bind_recipient.as_ref()) {
-        return Err(changed());
+    let conversation = IdleConversation {
+        session_id: inbound.session_id(),
+        inbound: inbound.clone(),
+        parent_run_id: params.helper_parent,
+        last_turn_id: reading.last_turn_id,
+        posture: reading.execution_posture,
+        hook_admission,
+        thread_id,
+        root_thread_id: reading.thread_id,
+        provider_account_id: reading.provider_account_id,
+        connection: Arc::clone(&connection),
+    };
+    let pending = PendingApproval {
+        denied: params.run_id,
+        bind_recipient: params.bind_recipient,
+        receipt: Arc::new(std::sync::Mutex::new(ApprovalReceipt::Unsent)),
+    };
+    if running || conversation.parent_run_id.is_none() {
+        let event = pending.send(&conversation, &service, event).await?;
+        return Ok((!running).then_some(IdleApproval {
+            conversation,
+            event,
+            pending: None,
+        }));
     }
-    connection
-        .request_guarded_start(
-            THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD,
-            &approval,
-            &hook_admission.guards(),
-        )
-        .await?;
-    Ok((!running).then(|| IdleApproval {
-        conversation: IdleConversation {
-            session_id: inbound.session_id(),
-            inbound: inbound.clone(),
-            parent_run_id: params.helper_parent,
-            last_turn_id: reading.last_turn_id,
-            posture: reading.execution_posture,
-            hook_admission,
-            thread_id: approval.thread_id,
-            root_thread_id: reading.thread_id,
-            provider_account_id: reading.provider_account_id,
-            connection: Arc::clone(&connection),
-        },
-        event: approval.event,
+    Ok(Some(IdleApproval {
+        conversation,
+        event,
+        pending: Some(pending),
     }))
+}
+
+impl PendingApproval {
+    /// Bind the pending press to this process immediately before writing. If
+    /// the actor disappears during the request its caller still holds the press.
+    pub(crate) async fn send(
+        self,
+        target: &IdleConversation,
+        service: &CodexService,
+        event: Value,
+    ) -> Result<Value, CodexError> {
+        target.hook_admission.verify(service)?;
+        let approval = ThreadApproveGuardianDeniedActionParams {
+            event,
+            thread_id: target.thread_id.clone(),
+        };
+        if !service.bind_approval(&target.connection, self.bind_recipient.as_ref()) {
+            return Err(crate::session::slots::no_live_session_refusal(
+                target.session_id,
+            ));
+        }
+        *lock(&self.receipt) = ApprovalReceipt::Unanswered;
+        let result = target
+            .connection
+            .request_guarded_start(
+                THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD,
+                &approval,
+                &target.hook_admission.guards(),
+            )
+            .await;
+        *lock(&self.receipt) = match &result {
+            Ok(_) => ApprovalReceipt::Accepted,
+            Err(CodexError::Unanswered { .. }) => ApprovalReceipt::Unanswered,
+            Err(_) => ApprovalReceipt::Unsent,
+        };
+        result?;
+        Ok(approval.event)
+    }
 }

@@ -43,8 +43,8 @@ pub enum ChildPostureSource {
     Parent,
     /// An independent agent has its own admission, even in a shared checkout.
     Agent,
-    /// A held run rechecks its own grant and uses its own checkout.
-    Retained,
+    /// A held run or direct retry rechecks the exact run's grant and checkout.
+    Retained(RunId),
 }
 
 /// The run a child came from, and the authority for this admission.

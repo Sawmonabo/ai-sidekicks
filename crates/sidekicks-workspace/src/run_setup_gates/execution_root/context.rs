@@ -46,8 +46,9 @@ use crate::service::checkout::{
 };
 use crate::service::{WorkspaceService, root_mismatch};
 
-// Root starts take the workspace's current checkout. A child follows the
-// live parent, or reclaims its own released context when continuing.
+// A direct retry needs both the helper's original checkout and today's
+// workspace and branch. A workflow must still hold that same checkout.
+// A held run reclaims its own context. Ordinary children follow a live parent.
 // Both must still find the verified owner and the same attached repository.
 static UPSERT_RUN_CONTEXT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -67,24 +68,32 @@ static UPSERT_RUN_CONTEXT_SQL: LazyLock<String> = LazyLock::new(|| {
      AND mount.state = '{attached}'
      AND mount.place IS @place
      AND json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}') IS @git_common_dir
-     AND CASE WHEN @parent IS NULL THEN
+     AND ((@parent IS NOT NULL AND (NOT @retained OR @parent = @run_id)) OR (
           workspace.state = '{ready}' AND workspace.execution_mode = @execution_mode
           AND workspace.fs_root = @execution_root
           AND json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}') = @checkout_root
           AND json_extract(workspace.metadata, '{CHECKOUT_TREE_METADATA_PATH}')
-              IS coalesce(@bound_tree, @worktree_id)
-         ELSE EXISTS (
+              IS coalesce(@bound_tree, @worktree_id)))
+     AND (@parent IS NULL OR EXISTS (
           SELECT 1 FROM run_execution_contexts AS parent
            WHERE parent.run_id = @parent AND parent.workspace_id = @workspace_id
              AND parent.session_id = @session_id
-             AND (parent.released_at IS NOT NULL) = (@parent = @run_id)
+             AND (parent.released_at IS NOT NULL) = @retained
              AND parent.execution_mode = @execution_mode
              AND parent.git_common_dir IS @git_common_dir
              AND parent.checkout_identity = @identity
              AND parent.worktree_id IS @worktree_id AND parent.bound_worktree_id IS @bound_tree
              AND parent.checkout_root = @checkout_root
              AND parent.execution_root = @execution_root
-             AND parent.branch_context_id = @branch_context_id) END
+             AND parent.branch_context_id = @branch_context_id))
+     AND (NOT @retained OR @parent = @run_id OR @branch_context_id = (
+          SELECT id FROM branch_contexts WHERE workspace_id = @workspace_id
+            AND worktree_id IS @worktree_id ORDER BY updated_at DESC, id DESC LIMIT 1))
+     AND (@retry_workflow IS NULL OR EXISTS (
+          SELECT 1 FROM run_execution_contexts held
+           WHERE held.run_id = @retry_workflow AND held.workspace_id = @workspace_id
+             AND held.session_id = @session_id AND held.released_at IS NULL
+             AND held.checkout_identity = @identity AND held.branch_context_id = @branch_context_id))
      AND {admitted} AND {verified}
      AND EXISTS (SELECT 1 FROM branch_contexts
                   WHERE id = @branch_context_id AND workspace_id = @workspace_id
@@ -194,8 +203,10 @@ pub trait SessionRunBinder: Send + Sync {
 pub struct RunContextBinding {
     /// The run's id, an agent run's or a workflow run's, which the row is keyed by.
     pub(super) run_id: String,
-    /// The live parent, or the same run when reclaiming its released checkout.
-    pub(super) parent_run_id: Option<RunId>,
+    /// The source run and whether this admission requires its released checkout.
+    pub(super) source: Option<(RunId, bool)>,
+    /// A retry cannot outlive the workflow's own hold.
+    retry_workflow: Option<WorkflowRunId>,
     /// The run's session.
     pub(super) session_id: SessionId,
     /// The workspace the run works in.
@@ -280,7 +291,12 @@ pub(super) async fn run_context_binding(
     let binding = RunContextBinding {
         bound,
         run_id: run.run_id.to_owned(),
-        parent_run_id: facts.parent_run_id,
+        source: facts.source,
+        retry_workflow: run.workflow_run_id.filter(|_| {
+            facts
+                .source
+                .is_some_and(|(source, retained)| retained && Some(source) != run.agent_run_id)
+        }),
         session_id: run.session_id,
         workspace_id: workspace.id,
         repo_mount_id: workspace.repo_mount_id,
@@ -382,10 +398,22 @@ pub fn context_statement(binding: &RunContextBinding, now: &WireInstant) -> Writ
     bindings.extend([
         text_binding("@run_id", &binding.run_id),
         nullable_text_binding(
+            "@retry_workflow",
+            binding
+                .retry_workflow
+                .map(|id| id.text())
+                .as_ref()
+                .map(UuidText::as_str),
+        ),
+        (
+            "@retained".into(),
+            i64::from(binding.source.is_some_and(|(_, retained)| retained)).into(),
+        ),
+        nullable_text_binding(
             "@parent",
             binding
-                .parent_run_id
-                .map(|id| id.text())
+                .source
+                .map(|(id, _)| id.text())
                 .as_ref()
                 .map(UuidText::as_str),
         ),
@@ -546,7 +574,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionRunBinder for ExecutionRootSetup
                 .map_err(|cause| unresolved(workspace_id, cause))?;
             let source =
                 RunId::try_from(uuid::Uuid::from(parent)).expect("workflow run ids are run UUIDs");
-            self.bind_helper(&run, source, &workspace)
+            self.bind_helper(&run, source, false, &workspace)
                 .await
                 .map_err(|cause| unresolved(workspace_id, cause))
         })

@@ -69,9 +69,25 @@ pub(crate) struct CodexSessionControls {
     slots: Arc<CodexSessionSlots>,
 }
 
-/// The conversation and approval accepted while no turn was running on that thread.
+/// A resting helper must pass admission before the native approval can be sent.
+pub(crate) struct PendingApproval {
+    /// The helper's original run.
+    pub(crate) denied: RunId,
+    bind_recipient: Arc<dyn Fn(u64) + Send + Sync>,
+    receipt: Arc<std::sync::Mutex<ApprovalReceipt>>,
+}
+
+enum ApprovalReceipt {
+    Unsent,
+    Unanswered,
+    Accepted,
+}
+
+/// An idle conversation and the action the person selected.
 pub(crate) struct IdleApproval {
-    /// The exact conversation that accepted this action.
+    /// Only native helpers defer the approval until child admission.
+    pub(crate) pending: Option<PendingApproval>,
+    /// The exact conversation that owns this action.
     pub(crate) conversation: IdleConversation,
     /// The approved action, in Codex's own assessment event.
     pub(crate) event: Value,
@@ -80,8 +96,8 @@ pub(crate) struct IdleApproval {
 /// The input selected for one direct start. Peer messages have no path to
 /// the reviewer's approval request or the lead's opening.
 pub(crate) enum IdleHelperInput {
-    /// The action Codex already approved.
-    Approved(String),
+    /// The action to send only after the helper's own run passes admission.
+    Approved(String, PendingApproval, Value),
     /// A direct discussion with the helper that last ran on this thread.
     Discussion(RunId, IdleHelperMessage),
 }
@@ -713,6 +729,21 @@ mod tests {
             let read = script.next_sent().await;
             assert_eq!(read["method"], "thread/read");
             script.answer(&read, &fork_reply("thread-left", &selected));
+        };
+        let (allowed, ()) = tokio::time::timeout(
+            Duration::from_secs(10),
+            Box::pin(async { tokio::join!(task.drive(allow), flow) }),
+        )
+        .await
+        .expect("the approval settles");
+        let deferred = allowed
+            .expect("the helper reopens")
+            .expect("the helper needs its own turn");
+        let pending = deferred
+            .pending
+            .expect("the approval waits for helper admission");
+        let send = pending.send(&deferred.conversation, &task.record.service, deferred.event);
+        let service = async {
             let approved = script.next_sent().await;
             assert_eq!(approved["method"], "thread/approveGuardianDeniedAction");
             assert_eq!(approved["params"]["threadId"], "thread-left");
@@ -722,13 +753,13 @@ mod tests {
             );
             script.answer(&approved, &json!({}));
         };
-        let (allowed, ()) = tokio::time::timeout(
+        let (sent, ()) = tokio::time::timeout(
             Duration::from_secs(10),
-            Box::pin(async { tokio::join!(task.drive(allow), flow) }),
+            Box::pin(async { tokio::join!(send, service) }),
         )
         .await
         .expect("the approval settles");
-        let _follow_up = allowed.expect("Codex takes the approval");
+        sent.expect("Codex takes the approval");
 
         let idle_denial = json!({
             "threadId": TEST_THREAD,

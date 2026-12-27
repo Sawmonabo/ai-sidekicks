@@ -412,7 +412,7 @@ pub(crate) async fn run_codex_session_call(
             let resumed = match task.record.service.connection() {
                 Ok(connection)
                     if matches!(&source,
-                        CodexHelperReopen::Approval { root, account, connection: selected }
+                        CodexHelperReopen::Approval { root, account, connection: selected, .. }
                         if root != &task.record.thread_id
                             || account != &task.record.provider_account_id
                             || !Arc::ptr_eq(selected, &connection)
@@ -443,6 +443,12 @@ pub(crate) async fn run_codex_session_call(
                 }
                 Err(error) => Err(error),
             };
+            if let (Ok(reopened), CodexHelperReopen::Approval { parent, .. }) = (&resumed, source) {
+                routed = task
+                    .routing
+                    .restore_approved_helper(task.record, dependencies, thread_id, parent, reopened)
+                    .await;
+            }
             let _unheard = reply.send(resumed);
         }
         CodexSessionCall::RunControl(call) => {

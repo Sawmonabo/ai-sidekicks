@@ -219,6 +219,65 @@ pub(crate) async fn restore_reattached_codex_helper(
 }
 
 impl CodexSessionRouting {
+    /// A direct approval may be the first use of a helper after a daemon restart.
+    /// Restore only its idle route and meter. The child admission still checks
+    /// the exact owner, run, payer, role and conversation before sending.
+    pub(in crate::session) async fn restore_approved_helper(
+        &mut self,
+        record: &mut CodexSessionRecord,
+        dependencies: &CodexSessionCallDependencies,
+        thread: String,
+        parent: String,
+        reply: &RawValue,
+    ) -> CodexRoutedFrames {
+        let routes = &dependencies.runs.run_routes;
+        if self.is_helper_thread(&thread) || self.gate().is_intended_close_signaled() {
+            return CodexRoutedFrames::default();
+        }
+        let (Some(binding), Some(tree), Ok(id)) = (
+            record.binding_id.clone(),
+            routes.helper_tree(),
+            SubagentId::new(thread.clone()),
+        ) else {
+            return CodexRoutedFrames::default();
+        };
+        let reopened = CodexReopenedHelper::of_reply(reply);
+        let Ok(Some(helper)) = tree
+            .helper_by_subagent_id(
+                record.session_id,
+                crate::DESCRIPTOR.provider_id(),
+                thread.clone(),
+            )
+            .await
+        else {
+            return CodexRoutedFrames::default();
+        };
+        if helper.subagent_id != thread
+            || !helper.own_run_state.is_terminal()
+            || helper.provider_path.is_some()
+            || reopened.multi_agent_version != CodexMultiAgentVersion::V1
+        {
+            return CodexRoutedFrames::default();
+        }
+        let Some(prior) = routes.helper_usage(record.session_id, &thread).await else {
+            return CodexRoutedFrames::default();
+        };
+        let role = reopened.effective_role(helper.role.as_deref());
+        let child = record.restored_helper(binding, id, role, parent, reopened.multi_agent_version);
+        record
+            .delivery
+            .resting_helper_by_thread_id
+            .insert(thread.clone(), child);
+        self.restore_helper_thread(
+            &dependencies.forks.delivery,
+            record,
+            thread,
+            prior,
+            reopened.model,
+        )
+        .await
+    }
+
     /// Restore routing for a helper the provider contacted after restart. Its parent
     /// can report a queued message too, so leave it resting until its own turn starts.
     /// Never reopen the thread or inherit the ended run's tool or hook permissions.

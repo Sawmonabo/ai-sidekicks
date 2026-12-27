@@ -551,6 +551,7 @@ fn record_delivery(delivery: &InboundDelivery<'_>) -> RecordedDelivery {
             binding,
             parent_run_id,
             subagent,
+            ..
         } => {
             recorded.kind = "childRun";
             recorded.binding_id = Some(binding.binding_id.clone());

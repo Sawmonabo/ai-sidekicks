@@ -21,7 +21,7 @@ use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::DeliveryOperation;
 use sidekicks_provider::run::delivery::LateAppendableRow;
 use sidekicks_provider::run::delivery::{
-    ChildRunSubagent, DeliveryBinding, InboundDelivery, InboundOutcome,
+    ChildRunSubagent, DeliveryBinding, HelperApproval, InboundDelivery, InboundOutcome,
 };
 use sidekicks_provider::run::state_entry::RunStateEntry;
 
@@ -40,6 +40,7 @@ use crate::session::state::CodexSessionRecord;
 use crate::thread::view::{CodexThreadReading, request_thread_reading};
 use crate::turn_evidence::{CodexTurnStatus, compose_codex_child_terminal};
 
+mod approval;
 pub(crate) mod background;
 pub(crate) mod later_runs;
 
@@ -284,6 +285,7 @@ impl CodexFrameDelivery {
                     parent_run_id,
                     parent_subagent_id,
                     helper_start,
+                    None,
                     ITEM_COMPLETED_METHOD,
                 )
                 .await;
@@ -493,16 +495,22 @@ impl CodexFrameDelivery {
         parent_run_id: RunId,
         parent_subagent_id: Option<SubagentId>,
         mut helper_start: CodexHelperStart,
+        approval: Option<Box<HelperApproval>>,
         method: &str,
     ) -> Option<CodexBoundChildRun> {
         // Keep a granted start through the append. A resumed thread can
         // identify the recipient even when Codex omitted the message id.
-        let opening = self.dependencies.run_routes.take_helper_opening(
-            parent_run_id,
-            &child.parent_thread_id,
-            child.parent_tool_call_id.as_deref(),
-            child_thread_id,
-        );
+        let opening = approval
+            .is_none()
+            .then(|| {
+                self.dependencies.run_routes.take_helper_opening(
+                    parent_run_id,
+                    &child.parent_thread_id,
+                    child.parent_tool_call_id.as_deref(),
+                    child_thread_id,
+                )
+            })
+            .flatten();
         if child.multi_agent_version == CodexMultiAgentVersion::V1
             && child.role.is_none()
             && opening.as_ref().is_some_and(|call| call.unnamed_nonfork)
@@ -515,6 +523,7 @@ impl CodexFrameDelivery {
                 Some(FreeFormText::new(definition.name.clone()).expect("a default role"));
         }
         let start = InboundDelivery::ChildRun {
+            approval,
             binding: DeliveryBinding {
                 binding_id: child.binding_id.clone(),
                 operation: Some(DeliveryOperation {

@@ -11,7 +11,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::run::delivery::{
-    ChildRunSubagent, InboundOutcome, LateEventAbsorbReason, RunMarker,
+    ChildRunSubagent, HelperApproval, InboundOutcome, LateEventAbsorbReason, RunMarker,
 };
 use sidekicks_provider::run::state_entry::RunStateReport;
 use sidekicks_provider::run::turn_end::ProviderTurnEnd;
@@ -40,6 +40,7 @@ pub(super) enum RunWork {
     ChildRun {
         parent_run_id: RunId,
         subagent: ChildRunSubagent,
+        approval: Option<Box<HelperApproval>>,
     },
     ParentCorrected {
         child_run_id: RunId,
@@ -158,12 +159,21 @@ impl RunInboundDispatch {
             RunWork::ChildRun {
                 parent_run_id,
                 subagent,
+                approval,
             } => {
-                match self
-                    .engine
-                    .start_provider_subagent_run(parent_run_id, subagent)
-                    .await?
-                {
+                let started = match approval {
+                    Some(approval) => {
+                        self.engine
+                            .start_approved_helper(binding, parent_run_id, subagent, *approval)
+                            .await?
+                    }
+                    None => {
+                        self.engine
+                            .start_provider_subagent_run(parent_run_id, subagent)
+                            .await?
+                    }
+                };
+                match started {
                     Some(SubagentRunStart::Running(run_id)) => {
                         InboundOutcome::ChildRunStarted { run_id }
                     }

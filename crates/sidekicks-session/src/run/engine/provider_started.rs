@@ -7,13 +7,16 @@
 
 use std::sync::Weak;
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance, ProviderChildStart,
     RunQueuedSessionAgentPayload,
 };
 use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -23,6 +26,7 @@ use sidekicks_provider::run::posture::{ExecutionPostureRejection, PostureGateErr
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::log_service::admission::StartingWork;
 use sidekicks_store::events::session::appender::SessionEventDraft;
 use sidekicks_workspace::run_setup_gates::{RunSetupContext, RunSetupGateError};
 
@@ -38,6 +42,8 @@ use crate::run::projection::insert_queued_run_statement;
 use crate::run::read::{RunRead, RunStateReader, read_run_provider};
 use crate::run::refusals::RunRefusal;
 use crate::run::state_change::{RunStateChange, RunWriteCompanions};
+
+mod approved_helper;
 
 /// The disposition of a turn the provider already started with kept messages.
 #[derive(Debug)]
@@ -143,40 +149,17 @@ impl RunEngine {
             effort: subagent.effort,
             start_call_id: subagent.start_call_id,
         };
+        let queued = HelperQueue {
+            session_id,
+            run_id,
+            parent_run_id,
+            agent_id,
+            account: admitted_provider_account_id,
+            provider_child,
+        };
         let appended = self
-            .append_while_live(parent_run_id, |parent| {
-                let queued = AgentRunQueuedPayload::SessionAgent(RunQueuedSessionAgentPayload {
-                    session_id: parent.session_id,
-                    run_id,
-                    run_version: SafeInt::ZERO,
-                    new_state: AgentRunQueuedNewState::Value,
-                    agent_id,
-                    resolved_agent: None,
-                    provider_child: Some(Box::new(provider_child.clone())),
-                    parent_run_id: Some(parent_run_id),
-                    reached_by: Some(ChildRunProvenance::ProviderSubagent),
-                    effective_run_config: None,
-                    admitted_model_family: None,
-                    admitted_provider_account_id: admitted_provider_account_id.clone(),
-                });
-                Ok(LiveAppend {
-                    statements: vec![
-                        insert_queued_run_statement(&queued),
-                        provider_child_node_statement(
-                            parent.session_id,
-                            run_id,
-                            &provider_child,
-                            &started_at,
-                            node_write.clone(),
-                        ),
-                    ],
-                    draft: SessionEventDraft::of_session(
-                        parent.session_id,
-                        &SessionEvent::AgentRunQueued(queued),
-                    )?,
-                    preceding_events: Vec::new(),
-                    occurred_at: Some(started_at.clone()),
-                })
+            .append_while_live(parent_run_id, |_| {
+                queued.append(node_write.clone(), &started_at)
             })
             .await?;
         if appended.is_none() {
@@ -187,6 +170,25 @@ impl RunEngine {
                 ))),
             });
         }
+        self.admit_queued_helper(admission, run_id, || {
+            self.execution_postures.helper_context(
+                session_id,
+                run_id,
+                parent_run_id,
+                parent_workspace_id,
+            )
+        })
+        .await
+    }
+
+    // Both a provider start and a direct retry must pass every setup gate before
+    // their own run can carry a turn. Resolve live authority after entering starting.
+    async fn admit_queued_helper(
+        &self,
+        admission: StartingWork,
+        run_id: RunId,
+        context: impl FnOnce() -> Result<RunSetupContext, RunSetupGateError>,
+    ) -> Result<Option<SubagentRunStart>, RunEngineError> {
         self.change(
             RunStateChange {
                 expected_state: Some(RunState::Queued),
@@ -197,12 +199,7 @@ impl RunEngine {
         )
         .await?;
         drop(admission);
-        let gated = match self.execution_postures.helper_context(
-            session_id,
-            run_id,
-            parent_run_id,
-            parent_workspace_id,
-        ) {
+        let gated = match context() {
             Ok(context) => self.gates.assert_run_ready(&context).await,
             Err(source) => Err(source),
         };
@@ -450,6 +447,57 @@ impl RunEngine {
                 run_id,
                 source: Box::new(source),
             })
+    }
+}
+
+// The helper's own run and tree pointer always change in the same write.
+struct HelperQueue {
+    session_id: SessionId,
+    run_id: RunId,
+    parent_run_id: RunId,
+    agent_id: AgentId,
+    account: ProviderAccountId,
+    provider_child: ProviderChildStart,
+}
+
+impl HelperQueue {
+    fn append(
+        &self,
+        node_write: ProviderChildNodeWrite,
+        started_at: &WireInstant,
+    ) -> Result<LiveAppend, RunEngineError> {
+        let queued = AgentRunQueuedPayload::SessionAgent(RunQueuedSessionAgentPayload {
+            session_id: self.session_id,
+            run_id: self.run_id,
+            run_version: SafeInt::ZERO,
+            new_state: AgentRunQueuedNewState::Value,
+            agent_id: self.agent_id,
+            resolved_agent: None,
+            provider_child: Some(Box::new(self.provider_child.clone())),
+            parent_run_id: Some(self.parent_run_id),
+            reached_by: Some(ChildRunProvenance::ProviderSubagent),
+            effective_run_config: None,
+            admitted_model_family: None,
+            admitted_provider_account_id: self.account.clone(),
+        });
+        Ok(LiveAppend {
+            statements: vec![
+                insert_queued_run_statement(&queued),
+                provider_child_node_statement(
+                    self.session_id,
+                    self.run_id,
+                    &self.provider_child,
+                    started_at,
+                    node_write,
+                ),
+            ],
+            draft: SessionEventDraft::of_session(
+                self.session_id,
+                &SessionEvent::AgentRunQueued(queued),
+            )?,
+            preceding_events: Vec::new(),
+            occurred_at: Some(started_at.clone()),
+        })
     }
 }
 
