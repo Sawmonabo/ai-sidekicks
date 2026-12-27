@@ -307,7 +307,8 @@ impl CodexProxy {
     /// in this turn can stand in only if it names the same tool with the same spelling.
     pub(crate) fn hook_spelling(&self, turn: &str, ask: &McpToolAsk) -> Option<String> {
         let name = ask.tool_name.as_ref()?;
-        let is_app = matches!(ask.binding.as_ref()?, McpServerBindingRef::Connector { .. });
+        let binding = ask.binding.as_ref()?;
+        let is_app = matches!(binding, McpServerBindingRef::Connector { .. });
         let identities = lock(&self.identities);
         let mut names = identities
             .calls
@@ -326,9 +327,12 @@ impl CodexProxy {
                     .map(|(_, name)| name)
             });
         let first = names.next()??;
-        names
-            .all(|other| other == Some(first))
-            .then(|| first.clone())
+        let joined = identities.joined.get(first)?.as_ref()?;
+        (joined.tool.binding == *binding
+            && joined.tool.name == *name
+            && !first.trim().is_empty()
+            && names.all(|other| other == Some(first)))
+        .then(|| first.clone())
     }
 
     /// The call id is exact even when Codex abbreviated a long or colliding tool name.

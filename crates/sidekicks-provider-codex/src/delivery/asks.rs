@@ -51,7 +51,7 @@ use tokio_util::task::TaskTracker;
 use self::attribution::HeldCard;
 use self::corrections::{CorrectionKey, correction_context};
 use self::decision::{codex_approval_tool, compose_codex_answer};
-use crate::delivery::ask_action::read_codex_ask_action;
+use crate::delivery::ask_action::{offers_tool_session, read_codex_ask_action};
 use crate::delivery::asks::questions::observe_answer;
 use crate::delivery::frames::CodexFrameDelivery;
 use crate::hooks::agents::AgentHookTarget;
@@ -545,6 +545,9 @@ impl CodexAskHandOff {
             && let Some(exact) = proxy.and_then(|proxy| proxy.hook_spelling(turn, tool))
         {
             *tool_name = exact;
+            if tool.can_remember() && offers_tool_session(params) {
+                reading.rule_scopes.push(RememberedScopeKind::Session);
+            }
         }
         Ok(CodexHeldApproval {
             mcp_tool,

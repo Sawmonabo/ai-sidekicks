@@ -17,7 +17,6 @@ use crate::app_server_protocol::{
     ITEM_COMMAND_EXECUTION_REQUEST_APPROVAL_METHOD, ITEM_FILE_CHANGE_REQUEST_APPROVAL_METHOD,
     MCP_SERVER_ELICITATION_REQUEST_METHOD,
 };
-use crate::written_names::qualify_codex_tool_names;
 
 // The answer that keeps an allow for the rest of the conversation, on a command's ask.
 const CODEX_SESSION_DECISION: &str = "acceptForSession";
@@ -172,14 +171,10 @@ fn read_written_input(command: &str) -> String {
         .unwrap_or_else(|| command.to_owned())
 }
 
-// Keep the server's spelling for display even when its binding is ambiguous.
-fn read_tool_server_ask(
-    method: &str,
-    params: &Map<String, Value>,
-    called_tool: Option<&McpToolAsk>,
-) -> CodexAskReading {
-    let meta = params.get("_meta").and_then(Value::as_object);
-    let keeps_for_session = meta
+/// Whether the server allows this approval to stand for the rest of the session.
+pub(super) fn offers_tool_session(params: &Map<String, Value>) -> bool {
+    params
+        .get("_meta")
         .and_then(|meta| meta.get("persist"))
         .is_some_and(|persist| match persist {
             Value::String(scope) => scope == CODEX_PERSIST_SESSION,
@@ -187,28 +182,28 @@ fn read_tool_server_ask(
                 .iter()
                 .any(|scope| scope.as_str() == Some(CODEX_PERSIST_SESSION)),
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => false,
-        });
+        })
+}
+
+// Keep the server's spelling for display even when its binding is ambiguous.
+fn read_tool_server_ask(
+    method: &str,
+    params: &Map<String, Value>,
+    called_tool: Option<&McpToolAsk>,
+) -> CodexAskReading {
+    let meta = params.get("_meta").and_then(Value::as_object);
     let server_name = read_non_empty_string(params, "serverName");
     let server_tool_name = meta
         .and_then(|meta| read_non_empty_string(meta, "tool_name"))
         .or_else(|| called_tool?.tool_name.as_ref().map(McpToolName::as_str));
-    let tool_name = match (server_name, server_tool_name) {
-        (Some(server_name), Some(server_tool_name)) => {
-            qualify_codex_tool_names(&[(server_name, server_tool_name)])
-                .pop()
-                .expect("one qualified name")
-        }
-        (Some(server_name), None) => server_name.to_owned(),
-        (None, _) => method.to_owned(),
-    };
-    let can_remember = keeps_for_session && called_tool.is_some_and(McpToolAsk::can_remember);
+    let tool_name = server_tool_name
+        .or(server_name)
+        .unwrap_or(method)
+        .to_owned();
     CodexAskReading {
         action: ProviderAskAction::Tool { tool_name },
-        rule_scopes: if can_remember {
-            vec![RememberedScopeKind::Session]
-        } else {
-            Vec::new()
-        },
+        // The provider's display name cannot identify a future pre-tool hook.
+        rule_scopes: Vec::new(),
         command_rule: None,
         command_refusal: None,
     }
