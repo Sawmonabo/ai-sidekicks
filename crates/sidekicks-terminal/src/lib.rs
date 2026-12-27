@@ -381,13 +381,16 @@ impl Terminals {
         let live = Arc::clone(&self.live);
         let closing = tokio::spawn(async move {
             let result = if let Some(remote) = &entry.control.remote {
-                remote.close(&entry.control).await
+                remote
+                    .close(&entry.control)
+                    .await
+                    .map(|()| kill::DeliveredEndings::default())
             } else {
                 kill::end_through_endings(&*entry, &entry.escalation, terminal_ending_route).await
             }
-            .map(|()| {
+            .map(|delivered| {
                 if first {
-                    entry.control.close_outcome()
+                    entry.control.close_outcome(&delivered)
                 } else {
                     TerminalClose::Unconfirmed
                 }
@@ -573,7 +576,7 @@ impl ChildEnding for TerminalEntry {
         self.control.process_id()
     }
 
-    fn send_signal(&self, signal: TerminalSignal) -> io::Result<()> {
+    fn send_signal(&self, signal: TerminalSignal) -> io::Result<bool> {
         self.control.send_signal(signal)
     }
 
@@ -601,7 +604,6 @@ impl ChildEnding for TerminalEntry {
 
     fn end_tree(&self, process_id: u32) -> impl Future<Output = io::Result<ProcessTreeEnd>> + Send {
         self.is_escalated.store(true, Ordering::SeqCst);
-        self.control.begin_tree_end();
         sidekicks_platforms::end_process_tree(&self.spawner, process_id)
     }
 

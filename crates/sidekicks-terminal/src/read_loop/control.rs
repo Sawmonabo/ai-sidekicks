@@ -12,6 +12,7 @@ use crate::exit::{TerminalClose, TerminalExit};
 use crate::input::queue::{
     PasteCut, PastePart, QueuedWrite, SignalKeyClaim, TerminalWriteError, WriteIntake,
 };
+use crate::kill::DeliveredEndings;
 use crate::read_loop::run::LoopEnd;
 
 /// The read loop owns the master, so it samples and signals the foreground group itself.
@@ -49,13 +50,6 @@ pub(super) enum ExitReport {
     Reported(TerminalExit),
 }
 
-/// What the loop knows of the program.
-pub(super) enum ChildState {
-    Running,
-    Stopping,
-    Ended(TerminalClose),
-}
-
 /// One shell's controls, shared by the terminals and the shell's read loop.
 pub(crate) struct TerminalControl {
     /// A shell that has taken agent input cannot stand for the person.
@@ -77,7 +71,7 @@ pub(crate) struct TerminalControl {
     pub(super) process_id: Option<u32>,
     /// Held across the program's reap and its mark as exited, and across each signal sent to it,
     /// so no signal sent here reaches its process id once the reap has freed it.
-    pub(super) child_state: Mutex<ChildState>,
+    pub(super) child_state: Mutex<Option<TerminalClose>>,
     pub(super) child_exit: watch::Sender<bool>,
     /// Held while the closing flag is set, so no exit is reported once the close begins.
     pub(super) exit_report: Mutex<ExitReport>,
@@ -251,45 +245,36 @@ impl TerminalControl {
 
     /// A forced report takes precedence over any later cleanup. The reap can
     /// also precede the final output and its exit report.
-    pub(crate) fn close_outcome(&self) -> TerminalClose {
+    pub(crate) fn close_outcome(&self, delivered: &DeliveredEndings) -> TerminalClose {
         if let Some(exit) = self.reported_exit() {
             return TerminalClose::Exited(exit);
         }
         match *self.lock_child_state() {
-            ChildState::Ended(outcome) => outcome,
-            ChildState::Running | ChildState::Stopping => TerminalClose::Unconfirmed,
-        }
-    }
-
-    /// A tree ending runs in a platform helper instead of sending a signal.
-    pub(crate) fn begin_tree_end(&self) {
-        let mut state = self.lock_child_state();
-        if self.is_closing() && matches!(*state, ChildState::Running) {
-            *state = ChildState::Stopping;
+            Some(TerminalClose::Exited(exit)) if delivered.confirms(exit) => {
+                TerminalClose::Requested
+            }
+            Some(outcome) => outcome,
+            None => TerminalClose::Unconfirmed,
         }
     }
 
     /// Sends `signal` to the program; sends nothing once the program has exited, since its id may
     /// already be another process's. Fails when the program has no process id or the system
     /// refuses the signal.
-    pub(crate) fn send_signal(&self, signal: TerminalSignal) -> io::Result<()> {
-        let mut child_state = self.lock_child_state();
-        if matches!(*child_state, ChildState::Ended(_)) {
-            return Ok(());
+    pub(crate) fn send_signal(&self, signal: TerminalSignal) -> io::Result<bool> {
+        let child_state = self.lock_child_state();
+        if child_state.is_some() {
+            return Ok(false);
         }
         let Some(process_id) = self.process_id else {
             return Err(io::Error::other("the terminal's program has no process id"));
         };
-        sidekicks_platforms::send_signal(process_id, signal)?;
-        if self.is_closing() {
-            *child_state = ChildState::Stopping;
-        }
-        Ok(())
+        sidekicks_platforms::send_signal(process_id, signal)
     }
 
     /// Whether the program has exited.
     pub(crate) fn has_child_exited(&self) -> bool {
-        matches!(*self.lock_child_state(), ChildState::Ended(_))
+        self.lock_child_state().is_some()
     }
 
     /// Resolves once the program has exited, at once when it already has.
@@ -364,10 +349,8 @@ impl TerminalControl {
         let mut child_state = self.lock_child_state();
         let status = watch.take_child_exit()?;
         let exit = TerminalExit::from_status(status);
-        *child_state = ChildState::Ended(if status.is_none() {
+        *child_state = Some(if status.is_none() {
             TerminalClose::Unconfirmed
-        } else if matches!(*child_state, ChildState::Stopping) {
-            TerminalClose::Requested
         } else {
             TerminalClose::Exited(exit)
         });
@@ -384,10 +367,10 @@ impl TerminalControl {
     /// The release fallback must never replace a result from the PTY owner.
     pub(super) fn record_end(&self, outcome: TerminalClose) {
         let mut state = self.lock_child_state();
-        if matches!(*state, ChildState::Ended(_)) {
+        if state.is_some() {
             return;
         }
-        *state = ChildState::Ended(outcome);
+        *state = Some(outcome);
         drop(state);
         self.child_exit.send_replace(true);
     }
@@ -402,7 +385,7 @@ impl TerminalControl {
         }
     }
 
-    fn lock_child_state(&self) -> MutexGuard<'_, ChildState> {
+    fn lock_child_state(&self) -> MutexGuard<'_, Option<TerminalClose>> {
         self.child_state
             .lock()
             .expect("no panic holds a terminal's lock, since a panic ends the daemon")

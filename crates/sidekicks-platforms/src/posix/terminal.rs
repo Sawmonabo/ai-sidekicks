@@ -97,15 +97,16 @@ pub fn terminal_ending_route(signal: TerminalSignal) -> TerminalSignalRoute {
     TerminalSignalRoute::Signal(signal)
 }
 
-/// Sends `signal` to the process `pid` alone; a process already gone is not an error. Fails with
+/// Sends `signal` to the process `pid` alone. Returns false if already gone. Fails with
 /// `InvalidInput` for a pid of 0 or past `i32::MAX`, and with the system's error when the send is
 /// refused.
-pub fn send_signal(pid: u32, signal: TerminalSignal) -> io::Result<()> {
+pub fn send_signal(pid: u32, signal: TerminalSignal) -> io::Result<bool> {
     match kill(
         Pid::from_raw(system_process_id(pid)?.get()),
         posix_signal(signal),
     ) {
-        Ok(()) | Err(Errno::ESRCH) => Ok(()),
+        Ok(()) => Ok(true),
+        Err(Errno::ESRCH) => Ok(false),
         Err(errno) => Err(io::Error::from(errno)),
     }
 }

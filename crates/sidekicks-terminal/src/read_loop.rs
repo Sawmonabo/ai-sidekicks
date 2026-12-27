@@ -18,7 +18,7 @@ use crate::input::answers::{ConsoleInputRead, TerminalAnswers};
 use crate::input::queue::WriteQueue;
 use crate::osc_limit::OscPayloadLimit;
 use crate::pty::OpenedPty;
-use crate::read_loop::control::{ChildState, ExitReport, TerminalControl};
+use crate::read_loop::control::{ExitReport, TerminalControl};
 use crate::read_loop::output::{OutputFilter, TerminalOutput};
 use crate::read_loop::pause::PausedRead;
 use crate::read_loop::run::ReadLoop;
@@ -98,7 +98,7 @@ fn channels<L: ScreenListener>(
         is_closing: AtomicBool::new(false),
         is_waiting_for_room: AtomicBool::new(false),
         process_id,
-        child_state: Mutex::new(ChildState::Running),
+        child_state: Mutex::new(None),
         child_exit: watch::Sender::new(false),
         exit_report: Mutex::new(ExitReport::Pending),
         exit_reported: watch::Sender::new(false),

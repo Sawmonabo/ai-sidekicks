@@ -2,7 +2,7 @@
 //! escalation to an outright end, and a close's hangup, stop and kill in turn.
 
 use std::error::Error;
-use std::future::{Future, pending};
+use std::future::Future;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +14,7 @@ use sidekicks_std::mutex_lock::{get_mut, lock};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
+use crate::exit::TerminalExit;
 use crate::input::queue::TerminalWriteError;
 
 /// How long a console break is given before the program's tree is ended outright.
@@ -28,6 +29,24 @@ const CLOSE_ENDINGS: [TerminalSignal; 3] = [
     TerminalSignal::Terminate,
     TerminalSignal::Kill,
 ];
+
+/// Only deliveries confirmed by the platform can account for an observed exit.
+#[derive(Default)]
+pub(crate) struct DeliveredEndings([Option<TerminalSignalRoute>; CLOSE_ENDINGS.len()]);
+
+impl DeliveredEndings {
+    /// A signal sent to a zombie may succeed. Keep an independent exit status
+    /// unless the system reported one of the signals we actually delivered.
+    pub(crate) fn confirms(&self, exit: TerminalExit) -> bool {
+        self.0.iter().flatten().any(|route| match route {
+            TerminalSignalRoute::Signal(signal) => exit
+                .signal_code
+                .is_some_and(|code| sidekicks_platforms::stop_signal_number(*signal) == Some(code)),
+            TerminalSignalRoute::EndTree => exit.signal_code.is_none(),
+            TerminalSignalRoute::ConsoleBreak | TerminalSignalRoute::WriteInterrupt => false,
+        })
+    }
+}
 
 /// A terminal's one pending escalation: every signal cancels it first, so a stale one cannot end
 /// the program later, possibly under a reused process id.
@@ -62,8 +81,8 @@ pub enum KillError {
 pub(crate) trait ChildEnding: Send + Sync + 'static {
     /// The program's process id, when the system gave one.
     fn process_id(&self) -> Option<u32>;
-    /// Sends `signal` to the program's process; succeeds, sending nothing, once it has exited.
-    fn send_signal(&self, signal: TerminalSignal) -> io::Result<()>;
+    /// Sends `signal` to the program's process. Returns false if it had already exited.
+    fn send_signal(&self, signal: TerminalSignal) -> io::Result<bool>;
     /// Writes byte `0x03` to the terminal's input; fails when the write is refused or left
     /// unwritten.
     fn write_interrupt(&self) -> impl Future<Output = Result<(), TerminalWriteError>> + Send;
@@ -97,7 +116,7 @@ pub(crate) async fn deliver_signal<E: ChildEnding>(
     }
     match route {
         TerminalSignalRoute::Signal(_) | TerminalSignalRoute::WriteInterrupt => {
-            deliver_ending(&**ending, route).await
+            deliver_ending(&**ending, route).await.map(|_| ())
         }
         TerminalSignalRoute::ConsoleBreak => {
             let process_id = ending.process_id().ok_or(KillError::NoProcessId)?;
@@ -132,43 +151,41 @@ pub(crate) async fn deliver_signal<E: ChildEnding>(
 
 /// Ends the program for a close after cancelling the pending escalation: a hangup, a stop and a
 /// kill in turn, each reaching it by `route_of` and each lasting at most its step, its delivery
-/// included, stopping once the program has exited. Nothing is reported, since a closing terminal
-/// reports nothing; a failed
-/// ending is logged and the next tried. Fails when the program outlives its kill.
+/// included. Keep confirmed deliveries for comparison with the reaped status.
+/// Log failed attempts and try the next. Fails when the program outlives its kill.
 pub(crate) async fn end_through_endings<E: ChildEnding>(
     ending: &E,
     escalation: &Escalation,
     route_of: fn(TerminalSignal) -> TerminalSignalRoute,
-) -> Result<(), KillError> {
+) -> Result<DeliveredEndings, KillError> {
     escalation.cancel();
-    for signal in CLOSE_ENDINGS {
+    let mut delivered = DeliveredEndings::default();
+    for (index, signal) in CLOSE_ENDINGS.into_iter().enumerate() {
         if ending.has_child_exited() {
-            return Ok(());
+            return Ok(delivered);
         }
-        // The delivery and the wait run together, so a slow delivery cannot stretch the step.
-        let delivered_then_waited = async {
-            if let Err(error) = deliver_ending(ending, route_of(signal)).await {
-                tracing::warn!(
+        // A helper can acknowledge the tree kill after the process exits.
+        // Give both the same step deadline without canceling the receipt on exit.
+        let step = async {
+            let route = route_of(signal);
+            match deliver_ending(ending, route).await {
+                Ok(true) => delivered.0[index] = Some(route),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
                     ?signal,
                     error = &error as &(dyn Error + 'static),
                     "a closing terminal's ending did not reach it"
-                );
+                ),
             }
-            pending::<()>().await;
-        };
-        let step = async {
-            tokio::select! {
-                () = delivered_then_waited => {}
-                () = ending.child_exited() => {}
-            }
+            ending.child_exited().await;
         };
         // Timing out only moves on to the next ending; the last check below says how it went.
         if tokio::time::timeout(ENDING_STEP, step).await.is_ok() {
-            return Ok(());
+            return Ok(delivered);
         }
     }
     if ending.has_child_exited() {
-        return Ok(());
+        return Ok(delivered);
     }
     Err(KillError::OutlivedKill {
         process_id: ending.process_id(),
@@ -230,8 +247,8 @@ async fn hard_stop<E: ChildEnding>(ending: &E, process_id: u32) {
     }
 }
 
-/// Ends the program's tree outright and waits for that up to its bound, logging how it went.
-async fn end_tree_within_bound<E: ChildEnding>(ending: &E, process_id: u32) {
+/// Returns true only when the helper confirms it ended this tree.
+async fn end_tree_within_bound<E: ChildEnding>(ending: &E, process_id: u32) -> bool {
     match tokio::time::timeout(HELPER_PROGRAM_TIME_LIMIT, ending.end_tree(process_id)).await {
         Ok(Ok(tree_end)) => {
             tracing::debug!(
@@ -239,6 +256,7 @@ async fn end_tree_within_bound<E: ChildEnding>(ending: &E, process_id: u32) {
                 ?tree_end,
                 "a terminal's program tree was ended outright"
             );
+            return tree_end == ProcessTreeEnd::Ended;
         }
         Ok(Err(error)) => {
             tracing::warn!(
@@ -256,32 +274,36 @@ async fn end_tree_within_bound<E: ChildEnding>(ending: &E, process_id: u32) {
             );
         }
     }
+    false
 }
 
-/// Delivers a signal by `route` once, arming nothing and reporting nothing; an outright end is
-/// waited for up to its bound.
+/// Delivers once, reporting whether the platform confirmed delivery.
 async fn deliver_ending<E: ChildEnding>(
     ending: &E,
     route: TerminalSignalRoute,
-) -> Result<(), KillError> {
+) -> Result<bool, KillError> {
     match route {
         TerminalSignalRoute::Signal(signal) => {
             ending.send_signal(signal).map_err(KillError::Signal)
         }
         TerminalSignalRoute::WriteInterrupt => {
-            ending.write_interrupt().await.map_err(KillError::Interrupt)
+            ending
+                .write_interrupt()
+                .await
+                .map_err(KillError::Interrupt)?;
+            Ok(true)
         }
         TerminalSignalRoute::ConsoleBreak => {
             let process_id = ending.process_id().ok_or(KillError::NoProcessId)?;
             ending
                 .send_console_break(process_id)
                 .await
-                .map_err(KillError::ConsoleBreak)
+                .map_err(KillError::ConsoleBreak)?;
+            Ok(true)
         }
         TerminalSignalRoute::EndTree => {
             let process_id = ending.process_id().ok_or(KillError::NoProcessId)?;
-            end_tree_within_bound(ending, process_id).await;
-            Ok(())
+            Ok(end_tree_within_bound(ending, process_id).await)
         }
     }
 }
@@ -368,9 +390,9 @@ mod tests {
             Some(ROOT_PROCESS_ID)
         }
 
-        fn send_signal(&self, signal: TerminalSignal) -> io::Result<()> {
+        fn send_signal(&self, signal: TerminalSignal) -> io::Result<bool> {
             self.record(Call::Signal(signal));
-            Ok(())
+            Ok(true)
         }
 
         fn write_interrupt(&self) -> impl Future<Output = Result<(), TerminalWriteError>> + Send {

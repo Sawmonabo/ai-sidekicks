@@ -122,7 +122,7 @@ pub fn terminal_ending_route(_signal: TerminalSignal) -> TerminalSignalRoute {
 }
 
 /// Sends a POSIX signal, which Windows has none of: always fails with `Unsupported`.
-pub fn send_signal(_pid: u32, _signal: TerminalSignal) -> io::Result<()> {
+pub fn send_signal(_pid: u32, _signal: TerminalSignal) -> io::Result<bool> {
     Err(io::Error::new(
         ErrorKind::Unsupported,
         "Windows has no POSIX signals",
