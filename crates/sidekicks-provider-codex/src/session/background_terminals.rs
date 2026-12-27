@@ -165,7 +165,7 @@ async fn end_matching_commands(
     }
     for (id, process) in matched {
         if let Err(error) =
-            terminate_codex_running_command(connection, thread_id, id, Some(process)).await
+            terminate_codex_running_command(connection, thread_id, id, Some(process), || true).await
         {
             CodexTeardownStep::BackgroundTerminalTerminate.report_failed(error);
         }
@@ -181,6 +181,7 @@ pub(crate) async fn terminate_codex_running_command(
     thread_id: &str,
     item_id: &str,
     process_id: Option<&str>,
+    still_owned: impl FnOnce() -> bool,
 ) -> Result<bool, CodexError> {
     let commands = list_codex_running_commands(connection, thread_id).await?;
     // The item sent before approval may not have named a process yet. The
@@ -191,6 +192,9 @@ pub(crate) async fn terminate_codex_running_command(
     }) else {
         return Ok(false);
     };
+    if !still_owned() {
+        return Ok(false);
+    }
     terminate_process(connection, thread_id, &command.process_id).await
 }
 

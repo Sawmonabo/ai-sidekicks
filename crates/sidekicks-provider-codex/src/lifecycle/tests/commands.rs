@@ -68,7 +68,7 @@ async fn a_commands_row_outlives_its_turn_and_service_and_its_stop_reaches_codex
             .command_start(
                 session_id,
                 &CommandId::new(CALL.to_owned()).expect("a call id"),
-                |start| start.process_id.as_deref() == Some("7"),
+                |start| start.run_id == session.run_id,
             )
             .expect("the original command"),
         cause: CommandStopCause::Person,

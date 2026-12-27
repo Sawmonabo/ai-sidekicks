@@ -63,19 +63,33 @@ struct WriteAnswer {
 impl CodexRunningCommandReading {
     // Use the connection the owning queue returned, even if the service changes
     // while the wrapper is stopping.
-    async fn terminate(self, command: &CommandId) -> Result<bool, CodexError> {
+    async fn terminate(
+        self,
+        driver: &CodexDriver,
+        start: &RunningCommandStart,
+    ) -> Result<bool, CodexError> {
         let connection = self.connection?;
         terminate_codex_running_command(
             &connection,
             &self.thread_id,
-            command.as_str(),
+            start.command_id.as_str(),
             self.terminal_process_id.as_deref(),
+            || driver.holds_attempt(start),
         )
         .await
     }
 }
 
 impl CodexDriver {
+    // A retry keeps its output but replaces its executor. A replacement command
+    // can reuse both native ids while the terminal list is in flight.
+    fn holds_attempt(&self, start: &RunningCommandStart) -> bool {
+        self.ports.command_output.port().is_some_and(|sets| {
+            sets.command_start(start.session_id, &start.command_id, |held| held == start)
+                .is_some()
+        })
+    }
+
     /// Stops the command `params` names, whatever its cause, since Codex is told no words of it:
     /// through its wrapper where one runs it, then with Codex's terminate of the terminal its
     /// item's `processId` names, answered done once it ended, a terminal Codex no longer holds
@@ -103,6 +117,10 @@ impl CodexDriver {
         {
             params.process_id.clone_from(&held.executor_process_id);
         }
+        if !self.holds_attempt(&params) {
+            self.require_command_gone(&params)?;
+            return Ok(StoppedCommandParties::default());
+        }
         let Some((relay, command)) = self.find_relayed(&params, CodexExecRelay::relayed_command)
         else {
             match self.find_relayed(&params, CodexExecRelay::exited_command) {
@@ -111,7 +129,7 @@ impl CodexDriver {
                 // where the terminal cannot be named.
                 Some((_relay, _command)) => {
                     if let Some(terminal) = reading? {
-                        terminal.terminate(&params.command_id).await?;
+                        terminal.terminate(self, &params).await?;
                     }
                 }
                 None => {
@@ -154,7 +172,7 @@ impl CodexDriver {
             WrapperStop::Ended => {
                 let recorded = match reading {
                     Ok(reading) => match reading {
-                        Some(terminal) => terminal.terminate(&params.command_id).await.map(drop),
+                        Some(terminal) => terminal.terminate(self, &params).await.map(drop),
                         None => Ok(()),
                     },
                     Err(error) => Err(error),
@@ -174,7 +192,7 @@ impl CodexDriver {
             WrapperStop::UseExecutor => reading?,
         };
         let is_terminated = match terminal {
-            Some(terminal) => terminal.terminate(&params.command_id).await?,
+            Some(terminal) => terminal.terminate(self, &params).await?,
             None => false,
         };
         if is_terminated {
@@ -232,12 +250,16 @@ impl CodexDriver {
         reading: Option<CodexRunningCommandReading>,
     ) -> Result<(), DriverError> {
         if let Some(reading) = reading
-            && reading.terminate(&params.command_id).await?
+            && reading.terminate(self, params).await?
         {
             return Ok(());
         }
-        // The command can also end during the read. A missing reading alone
-        // does not prove that a command on another queue has stopped.
+        self.require_command_gone(params)
+    }
+
+    // The command can also end during the read. A missing reading alone
+    // does not prove that a command on another queue has stopped.
+    fn require_command_gone(&self, params: &RunningCommandStart) -> Result<(), DriverError> {
         if self
             .ports
             .command_output
