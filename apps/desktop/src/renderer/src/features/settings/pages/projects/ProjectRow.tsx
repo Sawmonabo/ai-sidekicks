@@ -1,5 +1,3 @@
-import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { Collapsible } from "@base-ui/react/collapsible";
 import { useId, useState, type ReactNode } from "react";
 
@@ -40,6 +38,16 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
   const { project, bridge, settings, sessionDirectory, editorId, onEditorChanged } = props;
   const { name, place, projectId, repoMountId, sessionCount } = project;
   const archive = useRowEdit();
+  const environment = useRowEdit({
+    bridge,
+    key: JSON.stringify(["environment", projectId, repoMountId]),
+    isCurrent: props.isCurrent,
+  });
+  const branch = useRowEdit({
+    bridge,
+    key: JSON.stringify(["branch", projectId, repoMountId]),
+    isCurrent: props.isCurrent,
+  });
   const row = projectControls(project);
   const isCurrent = props.isCurrent();
   const setupKey = useCatalogEditor(
@@ -108,7 +116,11 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
     );
   }
   return (
-    <Collapsible.Root>
+    <Collapsible.Root
+      defaultOpen={
+        environment.pending || branch.pending || !!environment.refusal || !!branch.refusal
+      }
+    >
       <Collapsible.Trigger className="meridian-settings-projects__line meridian-settings-projects__trigger meridian-disclosure-trigger">
         {summary}
       </Collapsible.Trigger>
@@ -127,7 +139,14 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
             />
           )}
           {settings === undefined ? null : (
-            <Overrides {...props} settings={settings} controls={row.controls} />
+            <Overrides
+              key={repoMountId}
+              {...props}
+              settings={settings}
+              controls={row.controls}
+              environment={environment}
+              branch={branch}
+            />
           )}
           <div className="meridian-settings-projects__line">
             <Rename
@@ -183,13 +202,12 @@ function Overrides(
   props: ProjectRowProps & {
     readonly settings: MachineSettings;
     readonly controls: ActiveProjectControls;
+    readonly environment: ReturnType<typeof useRowEdit>;
+    readonly branch: ReturnType<typeof useRowEdit>;
   },
 ): ReactNode {
-  const owner = useOwnerWindow();
-  const { project, bridge, settings, projects } = props;
+  const { project, bridge, settings, projects, environment, branch } = props;
   const { projectId, branchPattern } = project;
-  const environment = useRowEdit();
-  const branch = useRowEdit();
   const id = useId();
   return (
     <>
@@ -200,20 +218,16 @@ function Overrides(
         pending={environment.pending}
         onChange={(environmentRows) =>
           environment.submit(() =>
-            pendingSaves.setting(
-              callDaemon(bridge, "project.environment.update", { projectId, environmentRows }),
-              (reply) => reply.status === "served",
-              owner,
-            ),
+            callDaemon(bridge, "project.environment.update", { projectId, environmentRows }),
           )
         }
       />
       {environment.refusal === undefined ? null : (
         <InlineRefusal
-          isQuiet
           code={environment.refusal.code}
           detail={environment.refusal.detail}
           attempt={environment.refusal}
+          onTryAgain={environment.retry}
         />
       )}
       <div
@@ -228,14 +242,10 @@ function Overrides(
           pending={branch.pending}
           onChange={(pattern) =>
             branch.submit(() =>
-              pendingSaves.setting(
-                callDaemon(bridge, "project.branchPattern.update", {
-                  projectId,
-                  pattern: pattern === "" ? null : pattern,
-                }),
-                (reply) => reply.status === "served",
-                owner,
-              ),
+              callDaemon(bridge, "project.branchPattern.update", {
+                projectId,
+                pattern: pattern === "" ? null : pattern,
+              }),
             )
           }
         />
@@ -247,10 +257,10 @@ function Overrides(
       </div>
       {branch.refusal === undefined ? null : (
         <InlineRefusal
-          isQuiet
           code={branch.refusal.code}
           detail={branchRefusalDetail(branch.refusal, projects)}
           attempt={branch.refusal}
+          onTryAgain={branch.retry}
         />
       )}
     </>

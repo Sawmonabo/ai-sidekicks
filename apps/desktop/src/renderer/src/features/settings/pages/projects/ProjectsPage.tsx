@@ -67,7 +67,9 @@ function ProjectsPage({ bridge, hasServiceAnswered }: SettingsPageContext): Reac
         member="cloneFolder"
         control={clone}
         descriptionLines={[clone.hint]}
-        renderWriteRefusal={(failure) => <FolderFailure failure={failure} />}
+        renderWriteRefusal={(failure) => (
+          <FolderFailure failure={failure} retry={() => preferences.retry("cloneFolder")} />
+        )}
         renderControlRow={() =>
           hasServiceAnswered && (
             <CloneFolder bridge={bridge} preferences={preferences} projectCount={entries.length} />

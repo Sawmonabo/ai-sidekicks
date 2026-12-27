@@ -1,5 +1,5 @@
-import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { pendingSaves } from "#renderer/store/persistence/flush.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { useMemo, useState, type ReactNode } from "react";
 import {
@@ -33,7 +33,6 @@ export function CommandRow({
   readonly reading: ProviderPlaceReading;
   readonly isStopped: boolean;
 }): ReactNode {
-  const owner = useOwnerWindow();
   const bridge = usePlatformBridge();
   const locale = useClockLocale();
   const { provider, name } = section;
@@ -54,17 +53,37 @@ export function CommandRow({
   );
   const install = useInstallation(providerInstalls, request);
   const update = useInstallation(providerUpdates, request);
-  const [draft, setDraft] = useState<string>();
+  const key = JSON.stringify(["provider.update", provider, place]);
+  const pathEdit = useRowEdit({ bridge, key, onAccepted: clearInterruptions });
+  const { value: draft, publish: setDraft } = useSubjectScopedState<string | undefined>(
+    bridge,
+    key,
+    () => undefined,
+  );
   const [operation, setOperation] = useState<Operation>();
   const [failure, setFailure] = useState<{ action: string; refusal: ExtendedRefusal }>();
   const [confirmed, setConfirmed] = useState(false);
   const isInstalling = install.isStarting || install.frame?.state === "running";
   const isUpdating = update.isStarting || update.frame?.state === "running";
-  const isBusy = operation !== undefined || isUpdating || isInstalling;
+  const isBusy = operation !== undefined || pathEdit.pending || isUpdating || isInstalling;
   const value = draft ?? commandPath ?? "";
   // Keep an unfinished edit if the distribution stops. Check starts it with the saved path.
   const changed = !isStopped && value !== (commandPath ?? "");
-  const checking = operation === "check" || operation === "save" || (isChecking && !changed);
+  const checking = operation === "check" || pathEdit.pending || (isChecking && !changed);
+
+  function clearInterruptions(): void {
+    if (install.isInterrupted) install.clearInterruption();
+    if (update.isInterrupted) update.clearInterruption();
+  }
+
+  function savePath(): void {
+    if (isBusy || !changed) return;
+    const next = value.trim() === "" ? null : value;
+    setDraft(undefined);
+    setConfirmed(false);
+    setFailure(undefined);
+    pathEdit.submit(() => callDaemon(bridge, "provider.update", { ...request, commandPath: next }));
+  }
 
   async function run(action: Operation): Promise<void> {
     setOperation(action);
@@ -72,15 +91,6 @@ export function CommandRow({
     setFailure(undefined);
     const result = await (() => {
       switch (action) {
-        case "save":
-          return pendingSaves.setting(
-            callDaemon(bridge, "provider.update", {
-              ...request,
-              commandPath: value.trim() === "" ? null : value,
-            }),
-            (reply) => reply.status === "served",
-            owner,
-          );
         case "check":
           return callDaemon(bridge, "provider.probe", request);
         case "install":
@@ -96,14 +106,13 @@ export function CommandRow({
       setFailure({ action, refusal: result.refusal });
       return;
     }
-    if (install.isInterrupted) install.clearInterruption();
-    if (update.isInterrupted) update.clearInterruption();
-    if (action === "save") setDraft(undefined);
+    clearInterruptions();
     if (action === "check") setConfirmed(true);
   }
 
   const error = failure?.refusal ?? install.refusal ?? update.refusal;
   const unavailable = installation?.state === "noBuildForSystem";
+  const retryPath = isBusy || unavailable || isStopped ? undefined : pathEdit.retry;
   const installed = installation?.state === "installed";
   const canUpdate = installed && installation.canUpdate && !isStopped;
   const version = installed ? commandVersion(installation) : undefined;
@@ -132,7 +141,7 @@ export function CommandRow({
           // A changed path is checked as it saves. Let the click commit it once, without a blur.
           if (changed && event.button === 0) event.preventDefault();
         }}
-        onClick={() => void run(changed ? "save" : "check")}
+        onClick={() => (changed ? savePath() : void run("check"))}
       >
         {checking ? "Checking…" : checkLabel}
       </button>
@@ -148,16 +157,18 @@ export function CommandRow({
       spellCheck={false}
       disabled={isBusy}
       onChange={(event) => {
+        pathEdit.clear();
         setDraft(event.target.value);
         setFailure(undefined);
         setConfirmed(false);
       }}
       onBlur={() => {
-        if (changed && !isBusy) void run("save");
+        if (changed) savePath();
+        else setDraft(undefined);
       }}
       onKeyDown={(event) => {
         if (event.nativeEvent.isComposing) return;
-        if (event.key === "Enter" && changed) {
+        if (event.key === "Enter") {
           event.preventDefault();
           event.currentTarget.blur();
         }
@@ -272,12 +283,24 @@ export function CommandRow({
           politeness="polite"
         />
       )}
-      {!error && !isBusy && (install.isInterrupted || update.isInterrupted) && (
-        <AnnouncedLine
-          element="p"
-          className="meridian-settings-page__state meridian-settings-page__state--failed"
-          words={`Couldn't confirm whether ${name} ${install.isInterrupted ? "installed" : "updated"}. Check the command before trying again.`}
-          politeness="assertive"
+      {!error &&
+        !pathEdit.refusal &&
+        !isBusy &&
+        (install.isInterrupted || update.isInterrupted) && (
+          <AnnouncedLine
+            element="p"
+            className="meridian-settings-page__state meridian-settings-page__state--failed"
+            words={`Couldn't confirm whether ${name} ${install.isInterrupted ? "installed" : "updated"}. Check the command before trying again.`}
+            politeness="assertive"
+          />
+        )}
+      {pathEdit.refusal && (
+        <InlineRefusal
+          isQuiet={!retryPath}
+          code={pathEdit.refusal.code}
+          attempt={pathEdit.refusal}
+          detail={commandRefusal("save", pathEdit.refusal)}
+          onTryAgain={retryPath}
         />
       )}
       {error !== undefined && (
@@ -285,16 +308,17 @@ export function CommandRow({
           isQuiet
           code={error.code}
           attempt={error}
-          detail={
-            error.code === PROVIDER_COMMAND_PATH_NOT_RUNNABLE_CODE
-              ? "Nothing runnable at that path."
-              : (distributionRefusal(error) ??
-                refusedActWords(failure?.action ?? "read progress", error))
-          }
+          detail={commandRefusal(failure?.action ?? "read progress", error)}
         />
       )}
     </div>
   );
 }
 
-type Operation = "check" | "save" | "install" | "cancel" | "update";
+type Operation = "check" | "install" | "cancel" | "update";
+
+function commandRefusal(action: string, error: ExtendedRefusal): string {
+  return error.code === PROVIDER_COMMAND_PATH_NOT_RUNNABLE_CODE
+    ? "Nothing runnable at that path."
+    : (distributionRefusal(error) ?? refusedActWords(action, error));
+}

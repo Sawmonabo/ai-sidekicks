@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useState, type KeyboardEvent, type ReactNode } from "react";
 
 import type { EnvironmentRow } from "@ai-sidekicks/contracts/machine/settings";
 import { ChangedFromDefaultMark } from "../../components/ChangedFromDefaultMark.js";
@@ -32,7 +32,7 @@ export function EnvironmentRows(props: {
       ) : null}
       {rows.map((row, index) => (
         <Variable
-          key={JSON.stringify([index, row.name, row.value, pending])}
+          key={JSON.stringify([index, row.name, row.value])}
           row={row}
           pending={pending}
           overrides={inherited?.some((entry) => entry.name === row.name) === true}
@@ -45,7 +45,7 @@ export function EnvironmentRows(props: {
         />
       ))}
       <Variable
-        key={pending ? "adding" : "new"}
+        key="new"
         pending={pending}
         onChange={(entry) => {
           if (entry !== undefined) onChange([...rows, entry]);
@@ -62,10 +62,23 @@ function Variable(props: {
   readonly onChange: (entry: EnvironmentRow | undefined) => void;
 }): ReactNode {
   const { row, pending, onChange } = props;
-  const [name, setName] = useState(row?.name ?? "");
-  const [value, setValue] = useState(row?.value ?? "");
+  const [draft, setDraft] = useState<EnvironmentRow>();
+  const { name, value } = draft ?? row ?? { name: "", value: "" };
   const apply = (): void => {
-    if (!pending && (row?.name !== name || row.value !== value)) onChange({ name, value });
+    if (pending || !draft || (!row && name === "")) return;
+    setDraft(undefined);
+    if (row?.name !== name || row.value !== value) onChange(draft);
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if (event.nativeEvent.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setDraft(undefined);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      apply();
+    }
   };
   return (
     <form
@@ -75,7 +88,8 @@ function Variable(props: {
         apply();
       }}
       onBlur={(event) => {
-        if (row !== undefined && !event.currentTarget.contains(event.relatedTarget)) apply();
+        // Moving from name to value or to the row's own button is still the same edit.
+        if (!event.currentTarget.contains(event.relatedTarget)) apply();
       }}
     >
       <input
@@ -84,7 +98,8 @@ function Variable(props: {
         placeholder="Name"
         value={name}
         disabled={pending}
-        onChange={(event) => setName(event.currentTarget.value)}
+        onChange={(event) => setDraft({ name: event.currentTarget.value, value })}
+        onKeyDown={onKeyDown}
       />
       <input
         className="meridian-form__input meridian-form__input--wire"
@@ -92,7 +107,8 @@ function Variable(props: {
         placeholder="Value"
         value={value}
         disabled={pending}
-        onChange={(event) => setValue(event.currentTarget.value)}
+        onChange={(event) => setDraft({ name, value: event.currentTarget.value })}
+        onKeyDown={onKeyDown}
       />
       {props.overrides === true ? (
         <span className="meridian-settings-page__aside">Overrides Every project</span>
@@ -102,19 +118,17 @@ function Variable(props: {
           Add
         </button>
       ) : (
-        <>
-          <button type="submit" hidden>
-            Apply
-          </button>
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            disabled={pending}
-            onClick={() => onChange(undefined)}
-          >
-            Remove
-          </button>
-        </>
+        <button
+          type="button"
+          className="meridian-clickable-word"
+          disabled={pending}
+          onClick={() => {
+            setDraft(undefined);
+            onChange(undefined);
+          }}
+        >
+          Remove
+        </button>
       )}
     </form>
   );

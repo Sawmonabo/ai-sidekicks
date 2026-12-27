@@ -1,4 +1,4 @@
-import { useCallback, useId, type ReactNode } from "react";
+import { useCallback, useId, useState, type ReactNode } from "react";
 
 import { MACHINE_SETTINGS_DEFAULTS } from "@ai-sidekicks/contracts/machine/settings";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
@@ -95,21 +95,30 @@ export function PatternField(props: {
   readonly pending: boolean;
   readonly onChange: (pattern: string) => void;
 }): ReactNode {
+  const [draft, setDraft] = useState<string>();
   return (
     <input
-      key={JSON.stringify([props.pending, props.pattern])}
       id={props.id}
       className="meridian-form__input meridian-form__input--wire"
       aria-describedby={props.describedBy}
       placeholder={props.inherited}
       disabled={props.pending}
-      defaultValue={props.pattern}
+      value={draft ?? props.pattern}
+      onChange={(event) => setDraft(event.currentTarget.value)}
       onKeyDown={(event) => {
-        if (event.key === "Enter" && !event.nativeEvent.isComposing) event.currentTarget.blur();
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          setDraft(undefined);
+        } else if (event.key === "Enter") {
+          event.preventDefault();
+          event.currentTarget.blur();
+        }
       }}
-      onBlur={(event) => {
-        const pattern = event.currentTarget.value;
-        if (pattern !== props.pattern) props.onChange(pattern);
+      onBlur={() => {
+        setDraft(undefined);
+        if (!props.pending && draft !== undefined && draft !== props.pattern) props.onChange(draft);
       }}
     />
   );
