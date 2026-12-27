@@ -17,10 +17,10 @@
 // `PreloadApi` carries the members main answers and the members the renderer already calls.
 // `createStubBridge` is the same object with every round-trip member throwing
 // `NotImplementedError`, the shape the live bridge is checked against.
-// The request and reply types of the bridge calls not built yet are declared here as well, and
-// each call joins `PreloadApi` with its main handler.
+// Each call joins `PreloadApi` with its main handler.
 
 import type { AccountSignInAttemptId } from "@ai-sidekicks/contracts/account/sign-in";
+import type { ArtifactExportRequest } from "@ai-sidekicks/contracts/artifacts/operations";
 import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
 import type {
   BackupListEntry,
@@ -89,9 +89,10 @@ export type WindowAction = "new" | "close" | WindowSaveAction | { readonly retur
 /** Opaque reference to a file path; the renderer never sees the raw path, main dereferences it. */
 export type FilePathRef = string & { readonly __brand: "FilePathRef" };
 
-/** The file name a save dialog starts with. It cannot select a folder. */
+/** A save chooser for a workflow definition or the exact stored artifact shown. */
 export interface SaveDialogOptions {
   readonly suggestedName: string;
+  readonly artifact?: Pick<ArtifactExportRequest, "sessionId" | "artifactId">;
 }
 
 /** The export destination the person approved, or `null` on cancel. */

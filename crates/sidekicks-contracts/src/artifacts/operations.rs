@@ -1,5 +1,4 @@
-//! Listing a session's artifacts and reading one of them, and the refusal codes the artifact
-//! calls answer with.
+//! Listing, reading and exporting originals from a session, and artifact refusals.
 
 use std::borrow::Cow;
 
@@ -10,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::artifacts::id::ArtifactId;
 use crate::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use crate::artifacts::manifest::ArtifactManifest;
+use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::framing::MAX_ONE_ATTACHMENT_BYTES;
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::plan::{PlanId, PlanState};
@@ -249,6 +249,28 @@ pub enum ArtifactReadResponse {
     Inline(#[garde(dive)] ArtifactReadInline),
 }
 
+/// Save the original bytes of one resolved manifest, never the latest version of its group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ArtifactExportRequest {
+    /// The viewing session, which may share the recording session's chat folder.
+    pub session_id: SessionId,
+    /// The manifest returned by the read, including when the display shows a PDF preview.
+    pub artifact_id: ArtifactId,
+    /// The destination from the native save dialog. Main substitutes it for the page's token.
+    pub file_path: FilesystemPath,
+}
+
+/// The exact manifest written by `artifact.export`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ArtifactExportResponse {
+    /// The published copy's source.
+    pub artifact_id: ArtifactId,
+}
+
 ts_constants! {
     /// Every refusal an artifact call answers with.
     pub const ARTIFACT_REFUSAL_CODES: [RefusalCode; 6] = [
@@ -334,8 +356,7 @@ pub enum ArtifactTooLargeReason {
 /// The module's TypeScript face.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "artifacts/operations",
-    doc: "Listing a session's artifacts and reading one of them, and the refusal codes the \
-          artifact calls answer with.",
+    doc: "Listing, reading and exporting originals from a session, and artifact refusals.",
     definitions: &[
         Definition::read::<ArtifactListRequest>(),
         Definition::read::<ArtifactListEntry>(),
@@ -345,6 +366,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ArtifactPictureSize>(),
         Definition::read::<ArtifactPdfPreview>(),
         Definition::read::<ArtifactReadResponse>(),
+        Definition::read::<ArtifactExportRequest>(),
+        Definition::read::<ArtifactExportResponse>(),
         Definition::read::<ArtifactRefusalCode>(),
         Definition::read::<IngestStreamInvalidReason>(),
         Definition::read::<ArtifactTooLargeReason>(),

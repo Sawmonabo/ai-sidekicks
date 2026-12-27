@@ -5,6 +5,7 @@ import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { FileReadFailure } from "#renderer/components/Nothing/FileReadFailure.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { SaveArtifact } from "#renderer/components/SaveArtifact/SaveArtifact.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
@@ -96,8 +97,16 @@ export function StoredFile({
           </button>
           {file && (
             <WireFigure
-              value={formatDateTime(file.createdAt, locale)}
-              hoverLabel={formatZonedDateTime(file.createdAt, locale)}
+              value={formatDateTime(file.manifest.createdAt, locale)}
+              hoverLabel={formatZonedDateTime(file.manifest.createdAt, locale)}
+            />
+          )}
+          {file && session && !failure && (
+            <SaveArtifact
+              bridge={bridge}
+              sessionId={session.sessionId}
+              manifest={file.manifest}
+              name={title ?? "file"}
             />
           )}
           {version.number > 1 && (

@@ -20,6 +20,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import nodePath from "node:path";
 
 import { AGENT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/agent/methods";
+import { ARTIFACT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/artifacts/methods";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import { PLUGIN_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/plugin";
 import { PROVIDER_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/provider/settings";
@@ -41,7 +42,12 @@ import type { FilePathRef } from "#shared/preload-api.js";
 
 import { isPlainObject } from "../../services/plain-object.js";
 
-import type { FilePathPurpose, FilePathRefOwner, FilePathRefs } from "./refs.js";
+import {
+  artifactSelection,
+  type FilePathPurpose,
+  type FilePathRefOwner,
+  type FilePathRefs,
+} from "./refs.js";
 
 /** Where one path sits in a request or a reply: keys from the root, `*` for each list element. */
 type PathLocation = readonly string[];
@@ -49,7 +55,7 @@ type PathLocation = readonly string[];
 /** One request member that holds a file, and the purpose its token must have been minted for. */
 interface RequestPathMember {
   readonly location: PathLocation;
-  readonly purpose: FilePathPurpose;
+  readonly purpose: FilePathPurpose | typeof artifactSelection;
 }
 
 /** The verb that stages files for the next message, which the service copies into its store. */
@@ -57,6 +63,7 @@ const ATTACHMENT_ADD_METHOD = SESSION_DRAFT_METHOD_DESCRIPTORS["session.attachme
 
 // Moving a mount and attaching a different repository can use the same folder pick.
 const MOUNT_FOLDER: readonly RequestPathMember[] = [{ location: ["localPath"], purpose: "folder" }];
+const EXPORT_FILE: PathLocation = ["filePath"];
 const DEFINITION_FOLDER: readonly RequestPathMember[] = [
   { location: ["folder"], purpose: "folder" },
 ];
@@ -83,7 +90,11 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
   ],
   [
     WORKFLOW_DEFINITION_METHOD_DESCRIPTORS["workflow.definition.export"].method,
-    [{ location: ["filePath"], purpose: "export" }],
+    [{ location: EXPORT_FILE, purpose: "export" }],
+  ],
+  [
+    ARTIFACT_METHOD_DESCRIPTORS["artifact.export"].method,
+    [{ location: EXPORT_FILE, purpose: artifactSelection }],
   ],
   // A human form's `path` field, answered with a folder picked by the platform's chooser.
   [WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.submit"].method, FORM_FOLDERS],
@@ -244,7 +255,8 @@ export function swapTokensForPaths(
   }
   let swapped = params;
   for (const { location, purpose } of REQUEST_PATH_MEMBERS.get(method) ?? []) {
-    swapped = replaceAt(swapped, location, (ref) => filePathRefs.requirePath(owner, ref, purpose));
+    const expected = typeof purpose === "function" ? purpose(params) : purpose;
+    swapped = replaceAt(swapped, location, (ref) => filePathRefs.requirePath(owner, ref, expected));
   }
   return swapped;
 }

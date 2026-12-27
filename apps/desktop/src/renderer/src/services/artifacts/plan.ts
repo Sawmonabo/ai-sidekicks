@@ -7,7 +7,7 @@ import { readArtifactPayload, type ArtifactReadCall } from "./payload-read.js";
 /** The stored Markdown with its original provenance, or an artifact that cannot be read as text. */
 export type StoredPlan =
   | { readonly kind: "plan"; readonly manifest: ArtifactManifest; readonly text: string }
-  | { readonly kind: "unavailable" };
+  | { readonly kind: "unavailable"; readonly manifest: ArtifactManifest };
 
 /** Read the whole plan from the session's artifact, including every payload window. */
 export async function readStoredPlan(
@@ -22,6 +22,6 @@ export async function readStoredPlan(
     value:
       content.status === "text"
         ? { kind: "plan", manifest: reply.manifest, text: content.text }
-        : { kind: "unavailable" },
+        : { kind: "unavailable", manifest: reply.manifest },
   };
 }

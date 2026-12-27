@@ -235,7 +235,7 @@ impl PayloadStore {
         let expected = content_hash.clone();
         run_blocking(move || {
             let mut bytes = Vec::new();
-            if !copy_verified(&root, &expected, size.get(), &mut bytes)? {
+            if !copy_verified(&root, &expected, size.get(), &mut bytes, || false)? {
                 return Err(io::ErrorKind::NotFound.into());
             }
             String::from_utf8(bytes).map_err(|_| changed_payload())
@@ -246,15 +246,16 @@ impl PayloadStore {
 
     /// Stream a stored payload into an unpublished destination. Return false
     /// only if the stored object was absent. Fail on any
-    /// changed size, digest, redirection or shared file. The caller must discard
+    /// cancellation, changed size, digest, redirection or shared file. The caller must discard
     /// incomplete output on error. Blocks on the file system.
     pub fn copy_verified(
         &self,
         content_hash: &ContentHash,
         size: u64,
         output: &mut impl io::Write,
+        canceled: impl Fn() -> bool,
     ) -> io::Result<bool> {
-        copy_verified(&self.objects_folder, content_hash, size, output)
+        copy_verified(&self.objects_folder, content_hash, size, output, canceled)
     }
 
     /// Where the payload stored under `content_hash` sits, `sha256/ab/abcd…` under the store's
@@ -274,6 +275,7 @@ fn copy_verified(
     expected: &ContentHash,
     size: u64,
     output: &mut impl io::Write,
+    canceled: impl Fn() -> bool,
 ) -> io::Result<bool> {
     let path = object_path(root, expected);
     let folder = path.parent().expect("each payload has a fan-out folder");
@@ -293,6 +295,9 @@ fn copy_verified(
     let mut buffer = [0; 8192];
     let mut remaining = size;
     loop {
+        if canceled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let count = input.read(&mut buffer)?;
         if count == 0 {
             break;

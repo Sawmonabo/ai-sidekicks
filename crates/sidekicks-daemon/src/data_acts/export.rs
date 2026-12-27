@@ -26,6 +26,7 @@ use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::Serialize;
 use serde_json::Value;
+use sidekicks_artifact::export::SESSION_ORIGINALS_SQL;
 use sidekicks_artifact::payload_store::{ContentHash, PayloadStore};
 use sidekicks_artifact::validation::MANIFEST_FILE_NAME_SQL;
 use sidekicks_contracts::account::methods::AccountExportResponse;
@@ -106,17 +107,9 @@ const INTERVENTIONS_SQL: &str = "SELECT intervention.id, intervention.target_run
 // chat wrote it, each once.
 static ARTIFACT_FILES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, {MANIFEST_FILE_NAME_SQL}, content_hash, size_bytes, created_at FROM artifact_manifests \
-         WHERE session_id = ?1 AND first_page_of IS NULL \
-         UNION \
-         SELECT manifests.id, {MANIFEST_FILE_NAME_SQL}, manifests.content_hash, \
-                manifests.size_bytes, manifests.created_at \
-           FROM managed_folder_holds AS hold \
-           JOIN artifact_manifests AS manifests \
-             ON manifests.repo_mount_id = hold.repo_mount_id \
-            AND manifests.workspace_path IS NOT NULL \
-          WHERE hold.session_id = ?1 \
-         ORDER BY created_at, id"
+        "SELECT id, {MANIFEST_FILE_NAME_SQL}, content_hash, size_bytes, created_at
+           FROM ({SESSION_ORIGINALS_SQL})
+          ORDER BY created_at, id"
     )
 });
 
@@ -743,10 +736,13 @@ fn write_session_files(
             .unwrap_or_else(|| manifest_id.as_ref());
         let folder = session.child(&manifest_id)?;
         let result = folder.write(Path::new(name), |file| {
-            if payloads.copy_verified(&hash, size, file)? {
-                Ok(())
-            } else {
-                Err(ExportError::MissingPayload)
+            match payloads.copy_verified(&hash, size, file, || stop.is_cancelled()) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(ExportError::MissingPayload),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted && stop.is_cancelled() => {
+                    Err(ExportError::Canceled)
+                }
+                Err(error) => Err(error.into()),
             }
         });
         match result {

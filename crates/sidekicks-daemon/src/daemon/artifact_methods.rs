@@ -1,5 +1,5 @@
 //! Builds the artifact store over the daemon's one database and registers the `artifact.*` calls it
-//! answers: the three ingest calls, the publish, the list and the read. The store sits in the data
+//! answers: the three ingest calls, publish, list, read and export. The store sits in the data
 //! folder, the content-addressed payloads in `objects/` and the spools of ingests and publishes
 //! beside them in `spool/`, on one volume, so a spool moves into the store by a rename. Its start
 //! schedules the ingest reaper on the daemon's one scheduler: a pass at once, which clears the
@@ -20,6 +20,7 @@ use sidekicks_artifact::payload_store::PayloadStore;
 use sidekicks_artifact::publish::ArtifactPublishService;
 use sidekicks_artifact::staging::StagedAttachmentStore;
 use sidekicks_artifact::validation::ArtifactPipeline;
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_platforms::{Spawner, WallClock, volume_free_bytes};
 use sidekicks_queue::memory_gate::MemoryGate;
@@ -41,7 +42,7 @@ use crate::daemon::process::method_inputs::budget::memory_gate;
 use crate::ipc::handlers::artifact::ingest::register_artifact_ingest;
 use crate::ipc::handlers::artifact::list::register_artifact_list;
 use crate::ipc::handlers::artifact::publish::register_artifact_publish;
-use crate::ipc::handlers::artifact::read::register_artifact_read;
+use crate::ipc::handlers::artifact::read::register_artifact_access;
 
 /// The artifact store's folder in the data folder.
 pub(crate) const ARTIFACTS_FOLDER_NAME: &str = "artifacts";
@@ -77,6 +78,8 @@ const INGEST_REAPER_BUDGET: JobBudget<IngestReaperWorkUnit> = JobBudget::new(&[
 
 /// What the artifact store is built from.
 pub(crate) struct ArtifactMethodsDeps {
+    /// The local device whose save dialog can select a destination.
+    pub(crate) machine_device_id: DeviceId,
     /// The daemon's one event log, which each artifact's rows are written with.
     pub(crate) event_log: Arc<EventLogService>,
     /// The daemon's database readers.
@@ -212,7 +215,13 @@ pub(crate) async fn register_artifact_methods(
     ));
     register_artifact_publish(registry, Arc::clone(&publisher))?;
     register_artifact_list(registry, Arc::clone(&deps.reads))?;
-    register_artifact_read(registry, Arc::clone(&deps.reads), Arc::clone(&payloads))?;
+    register_artifact_access(
+        registry,
+        Arc::clone(&deps.reads),
+        Arc::clone(&payloads),
+        deps.data_folder,
+        deps.machine_device_id,
+    )?;
     let staged_attachments = Arc::new(StagedAttachmentStore::new(
         Arc::clone(&deps.reads),
         deps.writer,
@@ -268,8 +277,10 @@ mod tests {
     use sha2::{Digest as _, Sha256};
     use sidekicks_artifact::payload_store::ContentHash;
     use sidekicks_artifact::test_store::{ArtifactTestStore, write_payload_reference};
+    use sidekicks_contracts::trust_statement::DeviceId;
     use sidekicks_ipc::registry::MethodRegistryBuilder;
     use sidekicks_platforms::{Spawner, WallClockTimer};
+    use sidekicks_session::run::engine::test_fixture::TEST_MACHINE_DEVICE;
     use tokio_util::sync::CancellationToken;
 
     use super::{ARTIFACTS_FOLDER_NAME, ArtifactMethodsDeps, register_artifact_methods};
@@ -283,6 +294,8 @@ mod tests {
         let methods = register_artifact_methods(
             &mut MethodRegistryBuilder::new(),
             ArtifactMethodsDeps {
+                machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
+                    .expect("the test device id fits"),
                 event_log: Arc::clone(&store.event_log),
                 reads: Arc::clone(&store.reads),
                 writer: Arc::clone(&store.writer),

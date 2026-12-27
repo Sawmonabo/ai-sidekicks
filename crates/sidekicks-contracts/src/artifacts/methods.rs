@@ -7,7 +7,8 @@ use crate::artifacts::ingest::{
     ArtifactIngestStartResponse, ArtifactIngestWriteRequest, ArtifactIngestWriteResponse,
 };
 use crate::artifacts::operations::{
-    ArtifactListRequest, ArtifactListResponse, ArtifactReadRequest, ArtifactReadResponse,
+    ArtifactExportRequest, ArtifactExportResponse, ArtifactListRequest, ArtifactListResponse,
+    ArtifactReadRequest, ArtifactReadResponse,
 };
 use crate::artifacts::publication::{ArtifactPublishRequest, ArtifactPublishResponse};
 use crate::method::methods;
@@ -29,6 +30,13 @@ methods! {
             params: ArtifactReadRequest,
             result: ArtifactReadResponse,
             refusals: [ArtifactNotFound],
+        },
+        /// Saves one immutable original to a chosen local file.
+        ArtifactExport = mutation "artifact.export" {
+            mutating: true,
+            params: ArtifactExportRequest,
+            result: ArtifactExportResponse,
+            refusals: [ArtifactNotFound, RequestMethodNotAllowed],
         },
         /// Opens an ingest stream for one file.
         ArtifactIngestStart = mutation "artifact.ingest.start" {

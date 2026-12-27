@@ -6,11 +6,20 @@ import { randomUUID } from "node:crypto";
 
 import type { WslPlace } from "@ai-sidekicks/contracts/place";
 import type { ReviewFileOrigin } from "@ai-sidekicks/contracts/repo/git-reads";
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type { FilePathRef } from "#shared/preload-api.js";
+import { validateArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
+import { validateSessionId, type SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { FilePathRef, SaveDialogOptions } from "#shared/preload-api.js";
+import { isPlainObject } from "../../services/plain-object.js";
 
 /** The operation a token grants. A clone preview grants only a clone into that parent. */
-export type FilePathPurpose = "attach" | "import" | "export" | "folder" | "clone" | "open";
+export type FilePathPurpose =
+  | "attach"
+  | "import"
+  | "export"
+  | "folder"
+  | "clone"
+  | "open"
+  | NonNullable<SaveDialogOptions["artifact"]>;
 
 interface FileLocation {
   readonly path: string;
@@ -40,9 +49,8 @@ export class FilePathRefs {
   readonly #pagesById = new Map<number, PageTokens>();
 
   /**
-   * Reuse an identical offer. A refresh can overlap the version still on screen, and either
-   * reply can arrive first. Keep both without rebinding either token. Older offers require a
-   * reload, even if the same name returns. A closed page cannot receive a grant.
+   * A save dialog permits one export. Other identical offers can be reused. Keep two overlapping
+   * offers without rebinding either token. A closed page cannot receive a grant.
    */
   public mint(
     owner: FilePathRefOwner,
@@ -61,22 +69,26 @@ export class FilePathRefs {
     const committed = review === undefined ? undefined : review.version.commit !== undefined;
     // A comparison requests its grant on a press. Keep the two overlapping
     // requests for the page, regardless of how many different paths were visited.
-    const key =
-      retention === "press"
+    const singleUse = isExport(purpose);
+    const key = singleUse
+      ? "export"
+      : retention === "press"
         ? "press"
         : JSON.stringify([purpose, location, path, folder, committed]);
     const held = page.refsByMintKey.get(key) ?? [];
     const [current, previous] = held;
-    const known = held.find((ref) => {
-      const mint = page.mintsByRef.get(ref);
-      return (
-        mint?.path === path &&
-        mint.purpose === purpose &&
-        mint.folder === folder &&
-        JSON.stringify(mint.location) === JSON.stringify(location) &&
-        JSON.stringify(mint.review) === JSON.stringify(review)
-      );
-    });
+    const known = singleUse
+      ? undefined
+      : held.find((ref) => {
+          const mint = page.mintsByRef.get(ref);
+          return (
+            mint?.path === path &&
+            mint.purpose === purpose &&
+            mint.folder === folder &&
+            JSON.stringify(mint.location) === JSON.stringify(location) &&
+            JSON.stringify(mint.review) === JSON.stringify(review)
+          );
+        });
     if (known !== undefined) {
       if (current !== undefined && known !== current) {
         page.refsByMintKey.set(key, [known, current]);
@@ -96,7 +108,9 @@ export class FilePathRefs {
    * page's file, or hand one verb a file picked for another.
    */
   public requirePath(owner: FilePathRefOwner, ref: unknown, purpose: FilePathPurpose): string {
-    return this.#require(owner, ref, purpose).path;
+    const { path } = this.#require(owner, ref, purpose);
+    if (isExport(purpose)) this.#pageOf(owner).mintsByRef.delete(ref as FilePathRef);
+    return path;
   }
 
   /** Check the token before letting a press supersede an earlier open in this page. */
@@ -120,7 +134,7 @@ export class FilePathRefs {
       typeof ref === "string" && !owner.isDestroyed()
         ? this.#pagesById.get(owner.id)?.mintsByRef.get(ref as FilePathRef)
         : undefined;
-    if (mint === undefined || mint.purpose !== purpose) {
+    if (mint === undefined || !samePurpose(mint.purpose, purpose)) {
       throw new TypeError("That file reference is not one this window was given for this.");
     }
     return mint;
@@ -144,9 +158,29 @@ export class FilePathRefs {
   }
 }
 
+/** Bind the save grant to the same two validated IDs on both sides of the picker. */
+export function artifactSelection(value: unknown): NonNullable<SaveDialogOptions["artifact"]> {
+  if (isPlainObject(value)) {
+    const sessionId = value["sessionId"];
+    const artifactId = value["artifactId"];
+    if (validateSessionId(sessionId) && validateArtifactId(artifactId))
+      return { sessionId, artifactId };
+  }
+  throw new TypeError("A saved copy needs a session and a selected artifact.");
+}
+
 /** One page's tokens: each by what it was minted for, and what each stands for. */
 interface PageTokens {
   opening?: symbol;
   readonly refsByMintKey: Map<string, readonly FilePathRef[]>;
   readonly mintsByRef: Map<FilePathRef, FileLocation & { readonly purpose: FilePathPurpose }>;
+}
+
+function isExport(purpose: FilePathPurpose): boolean {
+  return purpose === "export" || typeof purpose === "object";
+}
+
+function samePurpose(held: FilePathPurpose, requested: FilePathPurpose): boolean {
+  if (typeof held !== "object" || typeof requested !== "object") return held === requested;
+  return held.sessionId === requested.sessionId && held.artifactId === requested.artifactId;
 }

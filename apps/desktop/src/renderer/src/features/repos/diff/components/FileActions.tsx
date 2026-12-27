@@ -1,3 +1,10 @@
+import { Menu } from "@base-ui/react/menu";
+import {
+  contextMenuAnchor,
+  opensContextMenu,
+  type ContextMenuAnchor,
+} from "#renderer/components/OverlayPopups/context-menu.js";
+import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenuPopup.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import type { DiffFile } from "../model.js";
 import type { FilePathRef } from "#shared/preload-api.js";
@@ -26,22 +33,31 @@ export function FileActions({
     () => "idle",
   );
 
-  async function open(): Promise<void> {
+  const { value: anchor, publish: setAnchor } = useSubjectScopedState<
+    ContextMenuAnchor | undefined
+  >(scope, undefined, () => undefined);
+
+  async function open(action: "editor" | "reveal"): Promise<void> {
+    if (state === "busy") return;
     const press = scope.openRound();
+    if (!press.isCurrent) return;
     publish("busy");
     try {
       const ref = editor ? await editor.read(press.signal) : fileRef;
-      if (ref && press.isCurrent) await bridge.native.openInEditor(ref, line);
+      if (!press.isCurrent) return;
+      if (!ref) throw new Error("The file is unavailable.");
+      if (action === "reveal") await bridge.native.revealInFileExplorer(ref);
+      else await bridge.native.openInEditor(ref, line);
       press.settle(() => publish("idle"));
     } catch {
       if (!press.isCurrent) return;
+      const detail =
+        action === "editor" ? "Couldn’t open in editor." : "Couldn’t show the file in its folder.";
       publish(
         refuse(
           "review",
           "file-not-opened",
-          reload
-            ? "Couldn’t open in editor. Reload if the file changed."
-            : "Couldn’t open in editor.",
+          reload ? detail + " Reload if the file changed." : detail,
         ),
       );
     }
@@ -53,11 +69,42 @@ export function FileActions({
         <button
           type="button"
           className="meridian-clickable-word"
-          disabled={state === "busy"}
-          onClick={() => void open()}
+          data-hold-menu=""
+          aria-disabled={state === "busy"}
+          aria-description={`Context menu · ${bridge.app.hostWords.reveal}`}
+          aria-keyshortcuts="Shift+F10"
+          onClick={() => void open("editor")}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            if (state === "busy") return;
+            event.currentTarget.focus({ preventScroll: true });
+            setAnchor(contextMenuAnchor(event));
+          }}
+          onKeyDown={(event) => {
+            if (state === "busy" || !opensContextMenu(event)) return;
+            event.preventDefault();
+            setAnchor(event.currentTarget);
+          }}
         >
           Open in editor
         </button>
+      )}
+      {anchor && (
+        <Menu.Root
+          open
+          onOpenChange={(isOpen) => {
+            if (!isOpen) setAnchor(undefined);
+          }}
+        >
+          <OverlayMenuPopup anchor={anchor} className="meridian-move-menu">
+            <Menu.Item className="meridian-move-menu__row" onClick={() => void open("editor")}>
+              Open in editor
+            </Menu.Item>
+            <Menu.Item className="meridian-move-menu__row" onClick={() => void open("reveal")}>
+              {bridge.app.hostWords.reveal}
+            </Menu.Item>
+          </OverlayMenuPopup>
+        </Menu.Root>
       )}
       {typeof state === "object" && (
         <InlineRefusal

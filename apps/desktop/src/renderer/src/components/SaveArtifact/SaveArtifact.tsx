@@ -1,0 +1,90 @@
+import type { SaveDialogOptions, SaveDialogResult } from "#shared/preload-api.js";
+import type { ArtifactManifest } from "@ai-sidekicks/contracts/artifacts/manifest";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import { lastPathSegment } from "#renderer/lib/path-segment.js";
+import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
+import { isSavedFolder } from "#renderer/lib/wire/artifact.js";
+import { answerLost, callDaemon } from "#renderer/services/daemon/reply.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { InlineRefusal } from "../Refusal/InlineRefusal.js";
+
+/** The displayed version owns the picker. Only the service reads the original bytes. */
+export function SaveArtifact({
+  bridge,
+  sessionId,
+  manifest,
+  name,
+}: {
+  readonly bridge: PlatformBridge;
+  readonly sessionId: string;
+  readonly manifest: ArtifactManifest;
+  readonly name: string;
+}): React.JSX.Element | null {
+  const scope = useReadScope(bridge, JSON.stringify([sessionId, manifest.id]));
+  const { value, publish } = useSubjectScopedState<"idle" | "busy" | Refusal>(
+    scope,
+    undefined,
+    () => "idle",
+  );
+  if (isSavedFolder(manifest)) return null;
+
+  async function save(): Promise<void> {
+    if (value === "busy") return;
+    const press = scope.openRound();
+    if (!press.isCurrent) return;
+    publish("busy");
+    const sourceName = manifest.metadata["fileName"];
+    const suggestedName = lastPathSegment(typeof sourceName === "string" ? sourceName : name);
+    const artifact: NonNullable<SaveDialogOptions["artifact"]> = {
+      sessionId: heldIdAsWireId(sessionId),
+      artifactId: manifest.id,
+    };
+    let chosen: SaveDialogResult;
+    try {
+      chosen = await bridge.native.showSaveDialog({ suggestedName, artifact });
+    } catch {
+      press.settle(() =>
+        publish(refuse("artifacts", "save-dialog", "Couldn’t open the save dialog.")),
+      );
+      return;
+    }
+    if (!press.isCurrent) return;
+    if (!chosen) {
+      publish("idle");
+      return;
+    }
+    const reply = await callDaemon(bridge, "artifact.export", {
+      ...artifact,
+      filePath: chosen.ref,
+    });
+    press.settle(() => {
+      if (reply.status === "served") {
+        publish("idle");
+        return;
+      }
+      const detail = answerLost(reply)
+        ? "Couldn’t confirm the save. Check the destination before trying again."
+        : reply.refusal.code === "artifact.notFound"
+          ? "This version is no longer available."
+          : "Couldn’t save a copy. Try another name or folder.";
+      publish(refuse("artifacts", reply.refusal.code, detail));
+    });
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        aria-disabled={value === "busy"}
+        aria-busy={value === "busy"}
+        onClick={() => void save()}
+      >
+        Save a copy
+      </button>
+      {typeof value === "object" && <InlineRefusal {...value} attempt={value} isQuiet />}
+    </>
+  );
+}

@@ -80,7 +80,7 @@ mod reports;
 mod tool_claims;
 
 /// The media type a folder's manifest records.
-const FOLDER_MEDIA_TYPE: &str = "inode/directory";
+pub(crate) const FOLDER_MEDIA_TYPE: &str = "inode/directory";
 
 // Folder payloads and empty files have the same digest.
 const NEWEST_VERSION_SQL: &str = "SELECT manifests.content_hash, refs.media_type

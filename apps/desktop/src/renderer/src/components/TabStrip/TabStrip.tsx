@@ -13,6 +13,7 @@
 import "./TabStrip.css";
 
 import { HoverLabel } from "../HoverLabel/HoverLabel.js";
+import { contextMenuAnchor, opensContextMenu } from "../OverlayPopups/context-menu.js";
 import { CoarsePointerContext } from "../OwnerWindow/context.js";
 import { useContext, useMemo, useRef, useState } from "react";
 
@@ -143,20 +144,10 @@ export function TabStrip<Key extends string>(props: TabStripProps<Key>): React.J
               }}
               onContextMenu={(event) => {
                 event.preventDefault();
-                // A right-click opens the menu at the pointer; a keyboard's opens it at the tab.
-                const tabElement = event.currentTarget;
-                const pointX = event.clientX;
-                const pointY = event.clientY;
-                setMenuTarget({
-                  key: tab.key,
-                  anchor:
-                    event.button === SECONDARY_BUTTON
-                      ? { getBoundingClientRect: () => DOMRect.fromRect({ x: pointX, y: pointY }) }
-                      : tabElement,
-                });
+                setMenuTarget({ key: tab.key, anchor: contextMenuAnchor(event) });
               }}
               onKeyDown={(event) => {
-                if (opensTabMenu(event)) {
+                if (opensContextMenu(event)) {
                   event.preventDefault();
                   setMenuTarget({ key: tab.key, anchor: event.currentTarget });
                 }
@@ -234,9 +225,6 @@ export function TabStrip<Key extends string>(props: TabStripProps<Key>): React.J
 /** The middle button's number in `MouseEvent.button`. */
 const MIDDLE_BUTTON = 1;
 
-/** The secondary button's number in `MouseEvent.button`: a right-click. */
-const SECONDARY_BUTTON = 2;
-
 function tabClassName(isActive: boolean, isEnded: boolean): string {
   return [
     "meridian-tab",
@@ -245,13 +233,4 @@ function tabClassName(isActive: boolean, isEnded: boolean): string {
   ]
     .filter((name) => name !== undefined)
     .join(" ");
-}
-
-// Exactly the menu key alone or Shift+F10: a further modifier makes it another chord, which the
-// strip leaves to whatever holds it.
-function opensTabMenu(event: React.KeyboardEvent): boolean {
-  if (event.ctrlKey || event.altKey || event.metaKey) {
-    return false;
-  }
-  return event.shiftKey ? event.key === "F10" : event.key === "ContextMenu";
 }

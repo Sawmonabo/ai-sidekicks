@@ -322,6 +322,7 @@ impl DaemonProcess {
         let artifacts = register_artifact_methods(
             &mut builder,
             ArtifactMethodsDeps {
+                machine_device_id: machine_device_id.clone(),
                 spawner: self.spawner.clone(),
                 daemon_program: daemon_program.to_path_buf(),
                 stop: self.work_stop.clone(),
@@ -333,8 +334,7 @@ impl DaemonProcess {
             },
         )
         .await?;
-        // Before any driver is built, so no conversation's first call meets a closed port; on a
-        // stop of its own, which the stop cancels once the drivers are shut down.
+        // Open before any driver's first call. Keep listening until all drivers have stopped.
         let tool_server_stop = CancellationToken::new();
         let tool_server_listener =
             bind_tool_server_listener(&data_folder, tool_server_stop.clone()).await;

@@ -30,10 +30,9 @@ import { FilePages, type FileRow, type ReadBytes } from "./pages.js";
 
 /** The selected manifest, including its position in the history of this path. */
 export interface FileVersion {
-  readonly id: ArtifactId;
+  readonly manifest: ArtifactReadResponse["manifest"];
   readonly path: string | undefined;
   readonly name: string | undefined;
-  readonly createdAt: string;
   readonly number: number;
   readonly count: number;
   readonly pages: FilePages | undefined;
@@ -77,7 +76,7 @@ export class VersionComparison {
     clock: Clock,
     signal: AbortSignal,
   ): Promise<DaemonReply<VersionComparison | undefined>> {
-    const result = await readVersion(bridge, file.id, file.number - 1, clock, signal);
+    const result = await readVersion(bridge, file.manifest.id, file.number - 1, clock, signal);
     if (result.status === "refused") return result;
     const previous = result.value;
     if (previous.failure) return { status: "refused", refusal: previous.failure };
@@ -386,10 +385,9 @@ function versionOf({
 }: ArtifactReadResponse): Omit<FileVersion, "pages" | "failure"> {
   const fileName = manifest.metadata["fileName"];
   return {
-    id: manifest.id,
+    manifest,
     path: workspacePath,
     name: typeof fileName === "string" ? fileName : undefined,
-    createdAt: manifest.createdAt,
     number: versionNumber,
     count: versionCount,
   };

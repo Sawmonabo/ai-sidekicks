@@ -125,6 +125,16 @@ interface ArtifactListResponse {
   artifacts: ArtifactListEntry[];
 }
 
+// Save the resolved manifest even when a newer version has arrived.
+interface ArtifactExportRequest {
+  sessionId: SessionId; // the viewing session, which can hold a shared chat folder
+  artifactId: ArtifactId; // the selected original's manifest.id, including for a PDF
+  filePath: string; // main replaces a single-use save-dialog grant bound to both IDs
+}
+interface ArtifactExportResponse {
+  artifactId: ArtifactId;
+}
+
 // ArtifactIngest — the interface family purpose-built for untrusted caller-supplied bytes, and
 // the primary surface the Spec-012 §Ingest Validation And Payload Bounds (V1) pipeline binds (the
 // pipeline binds to the trust boundary, not to a method name — see the ArtifactPublish note above
@@ -237,6 +247,7 @@ A client publishes into this manifest space, and the session screen reads it, th
 | `artifact.publish` | `mutation` | `ArtifactPublishRequest` | `ArtifactPublishResponse` |
 | `artifact.list` | `query` | `ArtifactListRequest` | `ArtifactListResponse` |
 | `artifact.read` | `query` | `ArtifactReadRequest` | `ArtifactReadResponse` |
+| `artifact.export` | `mutation` | `ArtifactExportRequest` | `ArtifactExportResponse` |
 | `artifact.ingest.start` | `mutation` | `ArtifactIngestStartRequest` | `ArtifactIngestStartResponse` |
 | `artifact.ingest.write` | `mutation` | `ArtifactIngestWriteRequest` | `ArtifactIngestWriteResponse` |
 | `artifact.ingest.complete` | `mutation` | `ArtifactIngestCompleteRequest` | `ArtifactIngestCompleteResponse` |

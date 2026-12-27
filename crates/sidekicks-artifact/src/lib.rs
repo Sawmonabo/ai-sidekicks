@@ -7,6 +7,7 @@ pub mod admission;
 pub mod attachment_resolver;
 pub mod chat_file_versions;
 pub(crate) mod detection;
+pub mod export;
 pub(crate) mod id;
 pub mod ingest;
 pub mod ingest_worker;

@@ -1,5 +1,6 @@
 import "./ArtifactReader.css";
 
+import type { ArtifactManifest } from "@ai-sidekicks/contracts/artifacts/manifest";
 import type { ArtifactPictureSize } from "@ai-sidekicks/contracts/artifacts/operations";
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { readStoredPlan, type StoredPlan } from "#renderer/services/artifacts/plan.js";
@@ -8,6 +9,7 @@ import { PicturePreview } from "#renderer/components/PicturePreview/PicturePrevi
 import { FileReaderDialog } from "#renderer/components/FileReaderDialog/FileReaderDialog.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { FileReadFailure } from "#renderer/components/Nothing/FileReadFailure.js";
+import { SaveArtifact } from "#renderer/components/SaveArtifact/SaveArtifact.js";
 import { PlanDocument } from "#renderer/components/PlanDocument/PlanDocument.js";
 import { usePlanDocument } from "#renderer/registries/screens/hooks/usePlanDocument.js";
 import {
@@ -34,7 +36,7 @@ export function ArtifactReader({
     [frameStore, session],
   );
   const close = useCallback(() => setRequest(undefined), []);
-  if (request === undefined) return null;
+  if (request?.sessionId !== session.sessionId) return null;
   return (
     <ReaderDialog
       key={"read" in request ? request.visit : request.artifactId}
@@ -56,6 +58,7 @@ type Contents =
   | StoredPlan
   | {
       readonly kind: "picture";
+      readonly manifest?: ArtifactManifest;
       readonly bytes: Uint8Array;
       readonly before?: Uint8Array | undefined;
       readonly pageCount: number | undefined;
@@ -86,11 +89,12 @@ async function readContents(
       body.kind === "picture"
         ? {
             kind: "picture",
+            manifest: reply.manifest,
             bytes: body.bytes,
             naturalSize: reply.naturalSize,
             pageCount: reply.pdfPreview?.pageCount,
           }
-        : { kind: "unavailable" },
+        : { kind: "unavailable", manifest: reply.manifest },
   };
 }
 
@@ -145,6 +149,14 @@ function ReaderDialog({ request, session, bridge, close }: DialogProps): React.J
         />
       ) : (
         <p>{request.plan ? NO_PREVIEW_LINE : request.name}</p>
+      )}
+      {reply?.status === "served" && reply.value.manifest && !request.cover && (
+        <SaveArtifact
+          bridge={bridge}
+          sessionId={request.sessionId}
+          manifest={reply.value.manifest}
+          name={request.plan ? request.name + ".md" : request.name}
+        />
       )}
     </FileReaderDialog>
   );

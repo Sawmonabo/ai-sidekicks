@@ -10,7 +10,14 @@ import type { AccountSignInState } from "@ai-sidekicks/contracts/account/sign-in
 import { validateBackupListEntry } from "@ai-sidekicks/contracts/daemon/backup";
 import type { MachineFolderNativePathResponse } from "@ai-sidekicks/contracts/repo/folders";
 
-import { clipboard, dialog, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
+import {
+  clipboard,
+  dialog,
+  ipcMain,
+  shell,
+  type IpcMainInvokeEvent,
+  type SaveDialogOptions,
+} from "electron";
 import { getNotificationStatus } from "notify-status";
 
 import {
@@ -40,7 +47,7 @@ import { isPlainObject } from "../services/plain-object.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import type { AppDiagnosticRelay } from "../services/app-diagnostic/relay.js";
 import { MainTopics } from "./daemon.js";
-import type { FileOpening, FilePathRefs } from "./file-path/refs.js";
+import { artifactSelection, type FileOpening, type FilePathRefs } from "./file-path/refs.js";
 import { KEYBOARD_MAP_FILE_NAME, KeyboardMapFile, parseKeyboardMap } from "./keyboard-map-file.js";
 import { ClipboardCopies, ClipboardCopyReleased } from "./native/clipboard/copies.js";
 import { clipboardHostsOn } from "./native/clipboard/host.js";
@@ -170,9 +177,10 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
   }
   function saveDialog(defaultPath: string) {
     const owner = windowContext.openWindows.windowUsedLast();
+    const options: SaveDialogOptions = { defaultPath, properties: ["showOverwriteConfirmation"] };
     return owner === undefined
-      ? dialog.showSaveDialog({ defaultPath })
-      : dialog.showSaveDialog(owner, { defaultPath });
+      ? dialog.showSaveDialog(options)
+      : dialog.showSaveDialog(owner, options);
   }
   const backupReads = new WeakMap<IpcMainInvokeEvent["sender"], Map<string, AbortController>>();
   function backupFolder(event: IpcMainInvokeEvent, ref: unknown): string | undefined {
@@ -317,7 +325,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       ) {
         throw new TypeError("A save dialog needs a file name.");
       }
-      // Workflow names may include slashes. Only a name can reach the chooser as a suggestion.
+      // Artifact and workflow names may include slashes. Only a name can reach the chooser as a suggestion.
       const defaultPath = options.suggestedName.replace(/[\\/:*?"<>|]/gu, "-").trim();
       if (
         !defaultPath ||
@@ -327,10 +335,11 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       ) {
         throw new TypeError("A save dialog needs a file name.");
       }
+      const purpose = "artifact" in options ? artifactSelection(options.artifact) : "export";
       const chosen = await saveDialog(defaultPath);
       return chosen.canceled
         ? null
-        : { ref: filePathRefs.mint(event.sender, "export", chosen.filePath) };
+        : { ref: filePathRefs.mint(event.sender, purpose, chosen.filePath) };
     },
     [BRIDGE_CHANNELS.getDroppedFileRef]: (event, droppedPath) =>
       refForDroppedFile(filePathRefs, event.sender, droppedPath),
