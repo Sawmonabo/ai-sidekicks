@@ -26,7 +26,8 @@ use sidekicks_contracts::jsonrpc::message::JsonRpcError;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_platforms::service::{scheduled_service, while_signed_out, withdraw_banner};
 use sidekicks_platforms::{
-    DaemonInstance as Instance, ServiceOwner, SystemServiceOwner, service_registration,
+    DaemonInstance as Instance, LoginAgentSelection, LoginService, ServiceOwner,
+    SystemServiceOwner, service_registration,
 };
 use sidekicks_std::mutex_lock::lock;
 
@@ -54,12 +55,18 @@ pub enum LoginAgentAction {
     Release,
 }
 
+// Keep the exact list inspected by main across consent and launch checks.
+struct LoginAgentHold {
+    _guard: std::fs::File,
+    selected: Option<LoginAgentSelection>,
+}
+
 /// One daemon selected for the lifetime of the helper, including status reads and restarts.
 #[napi]
 pub struct DaemonInstance {
     instance: Result<Instance, String>,
     scheduled_start: Mutex<ScheduledStart>,
-    registration: Arc<Mutex<Option<std::fs::File>>>,
+    registration: Arc<Mutex<Option<LoginAgentHold>>>,
 }
 
 #[napi]
@@ -323,9 +330,20 @@ impl DaemonInstance {
                     let disabled =
                         command_line && registration.is_turned_off().map_err(io::Error::other)?;
                     let loaded = registration.is_agent_loaded().map_err(io::Error::other)?;
+                    let system = matches!(
+                        service,
+                        Some(LoginService::On | LoginService::TurnedOffInLoginItems)
+                    );
+                    let selected = (command_line && !disabled && !system)
+                        .then(|| registration.select_login_agent())
+                        .transpose()
+                        .map_err(io::Error::other)?;
                     let home = registration.account_home().map_err(io::Error::other)?;
                     let running = is_data_folder_held(&home.join(DAEMON_DATA_FOLDER_NAME))?;
-                    *held = Some(guard);
+                    *held = Some(LoginAgentHold {
+                        _guard: guard,
+                        selected,
+                    });
                     return Ok(serde_json::json!({
                         "whileSignedOut": service,
                         "commandLine": command_line,
@@ -353,14 +371,17 @@ impl DaemonInstance {
                         Ok(())
                     };
                     if matches!(action, LoginAgentAction::Retire) {
-                        let selected = registration
-                            .select_login_agent()
-                            .map_err(io::Error::other)?;
+                        let selected = held
+                            .as_mut()
+                            .and_then(|hold| hold.selected.take())
+                            .ok_or(io::ErrorKind::Interrupted)?;
                         if registration.is_turned_off().map_err(io::Error::other)? {
                             return Err(io::ErrorKind::PermissionDenied.into());
                         }
                         current()?;
-                        registration.boot_out_agent().map_err(io::Error::other)?;
+                        registration
+                            .boot_out_agent(Some(&selected))
+                            .map_err(io::Error::other)?;
                         selected.retire().map_err(io::Error::other)?;
                     } else {
                         if registration.owner().map_err(io::Error::other)? != ServiceOwner::App {

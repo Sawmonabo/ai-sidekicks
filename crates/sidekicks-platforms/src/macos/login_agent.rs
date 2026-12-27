@@ -46,19 +46,15 @@ struct AppPrograms {
 }
 
 impl ServiceRegistration {
-    /// Keep desktop registration out of a command-line takeover and its rollback.
-    /// Hold an existing directory, including on a first install. Root's install as
-    /// the account can share its parent's hold. Never create a file as root.
+    /// Serialize desktop and command-line changes through takeover and rollback.
+    /// Lock the existing account home so a first install needs no lock file.
     pub fn hold_registration(&self, desktop: bool) -> io::Result<File> {
         if !self.is_account_home().map_err(io::Error::other)? || (desktop && self.runs_as_root()) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let folder = File::open(self.account_home().map_err(io::Error::other)?)?;
-        if desktop {
-            folder.try_lock()?;
-        } else {
-            folder.try_lock_shared()?;
-        }
+        let home = self.account_home().map_err(io::Error::other)?;
+        let folder = crate::posix::file_system::open_directory(&home)?;
+        folder.try_lock()?;
         Ok(folder)
     }
 

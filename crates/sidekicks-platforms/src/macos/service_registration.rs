@@ -14,7 +14,7 @@ use std::process::{Command, Output, Stdio};
 use std::thread;
 use std::time::Duration;
 
-use nix::unistd::{Uid, User, chown, geteuid};
+use nix::unistd::{Uid, User, fchown, geteuid};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::app_identity::DAEMON_LAUNCHD_LABEL;
@@ -24,7 +24,8 @@ use crate::macos::access_control_list::{FolderRights, grants_others};
 use crate::macos::login_items::{LoginItemStatus, LoginItemStatusError, read_login_item_status};
 use crate::service_registration::{ServiceInstall, ServiceOwner, ServiceRegistrationError};
 use crate::{
-    FileFacts, HeldFolder, LeftoverSweep, current_user_id, file_facts_of, replace_file_atomically,
+    ConditionalWrite, FileFacts, HeldFolder, current_user_id, file_facts_of,
+    write_file_atomically_while,
 };
 
 // The service manager, by its full path so no `PATH` entry stands in for it.
@@ -42,6 +43,9 @@ pub(crate) const SYSTEM_LIST_FOLDER: &str = "/Library/LaunchDaemons";
 
 // The agent's list is the person's, and launchd refuses one that others can write.
 const AGENT_LIST_MODE: u32 = 0o644;
+
+// One program path and the fixed XML envelope fit well below this bound.
+const MAX_LIST_BYTES: u64 = 64 * 1024;
 
 // How long an uninstall waits before its one retry of a removal launchd answers is still running.
 const BUSY_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -143,12 +147,39 @@ impl LoginAgentSelection {
             .map_err(|source| self.changed(source))
     }
 
+    /// Enable and load this exact registration. Recheck after enabling in case
+    /// the list changed while launchd processed the request.
+    pub fn bootstrap(&self) -> Result<(), ServiceRegistrationError> {
+        let target = self.registration.service_target()?;
+        let domain = self.registration.domain_target()?;
+        self.verify()?;
+        run_launchctl("enable", ["enable", &target])?.succeeded("enable")?;
+        let arguments = [
+            OsStr::new("bootstrap"),
+            OsStr::new(&domain),
+            self.path.as_os_str(),
+        ];
+        self.verify()?;
+        run_launchctl("bootstrap", arguments)?.succeeded("bootstrap")
+    }
+
     /// Remove only the selected, unloaded registration. Never stop another
     /// agent. Fail if the login session is unavailable or the selection changed.
     pub fn retire(self) -> Result<(), ServiceRegistrationError> {
         if self.registration.runs_as_root() || !self.registration.has_screen_session()? {
             return Err(self.changed(io::ErrorKind::PermissionDenied.into()));
         }
+        self.remove(false)
+    }
+
+    /// Unload and remove the selected CLI list, including an unloaded
+    /// installation in an account without an active login session.
+    pub fn uninstall(self) -> Result<(), ServiceRegistrationError> {
+        self.registration.boot_out_agent(Some(&self))?;
+        self.remove(true)
+    }
+
+    fn remove(self, allow_logged_out: bool) -> Result<(), ServiceRegistrationError> {
         let name = Path::new(self.path.file_name().expect("the selected list has a name"));
         let remove = |source| ServiceRegistrationError::Remove {
             path: self.path.clone(),
@@ -157,14 +188,22 @@ impl LoginAgentSelection {
         let removed = self
             .parent
             .remove_regular_file_while(self.folder(), name, &self.file, || {
-                self.verify().map_err(io::Error::other)?;
-                // A failed discovery can mean the login session is gone or
-                // inaccessible. Only an explicit missing label permits removal.
+                // Require a missing label. Only an explicit uninstall can
+                // remove the file when there is no login domain at all.
                 let reply = self.registration.print_agent().map_err(io::Error::other)?;
-                if reply.status.code() != Some(PRINT_NO_SERVICE_STATUS) {
-                    reply.succeeded("print").map_err(io::Error::other)?;
+                if reply.status.success() {
                     return Ok(false);
                 }
+                if reply.status.code() != Some(PRINT_NO_SERVICE_STATUS)
+                    && (!allow_logged_out
+                        || self
+                            .registration
+                            .has_screen_session()
+                            .map_err(io::Error::other)?)
+                {
+                    reply.succeeded("print").map_err(io::Error::other)?;
+                }
+                self.verify().map_err(io::Error::other)?;
                 Ok(true)
             })
             .map_err(remove)?;
@@ -202,22 +241,21 @@ impl ServiceRegistration {
         let folder = path.parent().expect("a login list has a folder");
         let name = Path::new(path.file_name().expect("a login list has a name"));
         let parent = HeldFolder::open_stored(&home, folder).map_err(read)?;
-        let (mut file, facts) = parent
+        let (file, facts) = parent
             .open_isolated_file(folder, name)
             .map_err(read)?
             .ok_or_else(|| read(io::ErrorKind::NotFound.into()))?;
         let user = self.account_user_id()?;
-        for handle in [&parent.folder, &file] {
-            let metadata = handle.metadata().map_err(read)?;
-            if metadata.uid() != user
-                || metadata.mode() & 0o022 != 0
-                || grants_others(handle, user, FolderRights::Any).map_err(read)?
-            {
-                return Err(read(io::ErrorKind::PermissionDenied.into()));
-            }
-        }
+        require_account_entry(&parent.folder, user).map_err(read)?;
+        require_account_entry(&file, user).map_err(read)?;
         let mut contents = Vec::new();
-        file.read_to_end(&mut contents).map_err(read)?;
+        (&file)
+            .take(MAX_LIST_BYTES + 1)
+            .read_to_end(&mut contents)
+            .map_err(read)?;
+        if contents.len() as u64 > MAX_LIST_BYTES {
+            return Err(read(io::ErrorKind::InvalidData.into()));
+        }
         let list: AgentList = plist::from_bytes(&contents)
             .map_err(|error| read(io::Error::new(io::ErrorKind::InvalidData, error)))?;
         let program = list
@@ -257,11 +295,10 @@ impl ServiceRegistration {
             return Ok(ServiceOwner::None);
         }
         let path = self.agent_list_path()?;
-        let has_own_list = path
-            .try_exists()
-            .map_err(|source| ServiceRegistrationError::Read { path, source })?;
-        if has_own_list {
-            return Ok(ServiceOwner::CommandLine);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => return Ok(ServiceOwner::CommandLine),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(ServiceRegistrationError::Read { path, source }),
         }
         Ok(if self.is_agent_loaded()? {
             ServiceOwner::App
@@ -279,41 +316,42 @@ impl ServiceRegistration {
     pub fn install(
         &self,
         daemon_program: &Path,
+        selected: Option<&LoginAgentSelection>,
     ) -> Result<ServiceInstall, ServiceRegistrationError> {
         let path = self.agent_list_path()?;
-        let list = AgentList::naming(daemon_program);
-        let written: Option<AgentList> = read_launchd_list(&path)?;
-        let is_current = written.as_ref() == Some(&list);
-        if is_current && self.is_agent_loaded()? {
-            return Ok(ServiceInstall::Unchanged);
+        if !self.is_account_home()?
+            || selected.is_some_and(|prior| {
+                prior.path != path || prior.registration.user_id != self.user_id
+            })
+        {
+            return Err(ServiceRegistrationError::Read {
+                path,
+                source: io::ErrorKind::PermissionDenied.into(),
+            });
         }
-        if !is_current {
-            if written.is_some() {
-                self.boot_out_agent()?;
+        let written;
+        let agent = if let Some(agent) = selected
+            && agent.program().as_os_str() == daemon_program.as_os_str()
+        {
+            agent.verify()?;
+            if self.is_agent_loaded()? {
+                agent.verify()?;
+                return Ok(ServiceInstall::Unchanged);
             }
-            self.write_agent_list(&path, &list)?;
-        }
+            agent
+        } else {
+            if let Some(prior) = selected {
+                self.boot_out_agent(Some(prior))?;
+            }
+            written = self.write_agent_list(&path, daemon_program, selected)?;
+            &written
+        };
         if !self.has_screen_session()? {
+            agent.verify()?;
             return Ok(ServiceInstall::AtNextLogin);
         }
-        self.bootstrap_agent()?;
+        agent.bootstrap()?;
         Ok(ServiceInstall::Loaded)
-    }
-
-    /// Loads the command line's own login agent from the list it keeps into the login session,
-    /// which starts the service: `launchctl enable`, then `bootstrap`; the list is left as it is.
-    /// Fails with the step that failed and its cause.
-    pub fn bootstrap_agent(&self) -> Result<(), ServiceRegistrationError> {
-        // A label the person once turned off stays refused by `bootstrap` until it is enabled.
-        run_launchctl("enable", ["enable", &self.service_target()?])?.succeeded("enable")?;
-        let domain_target = self.domain_target()?;
-        let path = self.agent_list_path()?;
-        let arguments = [
-            OsStr::new("bootstrap"),
-            OsStr::new(&domain_target),
-            path.as_os_str(),
-        ];
-        run_launchctl("bootstrap", arguments)?.succeeded("bootstrap")
     }
 
     /// The program the command line's own login agent starts, read from its list; `None` with no
@@ -336,20 +374,6 @@ impl ServiceRegistration {
     /// not loaded or is turned off.
     pub fn kickstart(&self) -> Result<(), ServiceRegistrationError> {
         run_launchctl("kickstart", ["kickstart", &self.service_target()?])?.succeeded("kickstart")
-    }
-
-    /// Removes the command line's login agent: `launchctl bootout --wait`, which waits for the
-    /// service to exit, retried once a second later when launchd answers that a removal is still
-    /// running, then the list deleted. Fails with the step that failed and its cause.
-    pub fn uninstall(&self) -> Result<(), ServiceRegistrationError> {
-        self.boot_out_agent()?;
-        let path = self.agent_list_path()?;
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            // Gone already, so the goal holds.
-            Err(missing) if missing.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(ServiceRegistrationError::Remove { path, source }),
-        }
     }
 
     /// Whether a person is logged in at this Mac's screen, read from whether this user's login
@@ -391,22 +415,49 @@ impl ServiceRegistration {
         run_launchctl("print", ["print", &service_target])
     }
 
-    /// Unloads the agent from the account's login session and waits for the service to exit, so a
-    /// `bootstrap` after it cannot race the exit; an agent that is not loaded, such as one whose
-    /// list was written while no one was at the screen, is already out. Fails with `launchctl`'s
-    /// refusal, and as [`Self::is_agent_loaded`] fails.
-    pub fn boot_out_agent(&self) -> Result<(), ServiceRegistrationError> {
+    /// Unload the selected login agent and wait for it to exit. With no selection,
+    /// only the app's agent can be unloaded. Refuse a changed list on either attempt.
+    pub fn boot_out_agent(
+        &self,
+        selected: Option<&LoginAgentSelection>,
+    ) -> Result<(), ServiceRegistrationError> {
         let service_target = self.service_target()?;
         let arguments = ["bootout", "--wait", service_target.as_str()];
-        let mut answer = run_launchctl("bootout", arguments)?;
-        if answer.status.code() == Some(libc::EINPROGRESS) {
-            thread::sleep(BUSY_RETRY_DELAY);
-            answer = run_launchctl("bootout", arguments)?;
-        }
-        if answer.status.code() == Some(libc::ESRCH) {
+        let mut retried = false;
+        if !self.has_screen_session()? {
+            if let Some(agent) = selected {
+                agent.verify()?;
+            }
             return Ok(());
         }
-        answer.succeeded("bootout")
+        loop {
+            if let Some(agent) = selected {
+                if agent.registration.user_id != self.user_id {
+                    return Err(agent.changed(io::ErrorKind::PermissionDenied.into()));
+                }
+                agent.verify()?;
+            } else {
+                match self.owner()? {
+                    ServiceOwner::App => {}
+                    ServiceOwner::None => return Ok(()),
+                    ServiceOwner::CommandLine => {
+                        return Err(ServiceRegistrationError::Read {
+                            path: self.agent_list_path()?,
+                            source: io::ErrorKind::ResourceBusy.into(),
+                        });
+                    }
+                }
+            }
+            let answer = run_launchctl("bootout", arguments)?;
+            match answer.status.code() {
+                Some(libc::ESRCH) => return Ok(()),
+                Some(libc::EINPROGRESS) if !retried => {
+                    retried = true;
+                    thread::sleep(BUSY_RETRY_DELAY);
+                }
+                _ => return answer.succeeded("bootout"),
+            }
+        }
     }
 
     /// The command that runs `program` as the account: under root's rights through
@@ -478,47 +529,93 @@ impl ServiceRegistration {
             .join(format!("{DAEMON_LAUNCHD_LABEL}.plist")))
     }
 
-    // Writes `list` to `path` through a temporary file renamed over it, making the folder first,
-    // which a new account lacks. Under root's rights the list and a folder made here are handed to
-    // the account, so no file of root's is left in its home.
+    // Retain the original directory on replacement and require a vacant name
+    // for a new agent. Change ownership only on verified open handles.
     fn write_agent_list(
         self,
         path: &Path,
-        list: &AgentList,
-    ) -> Result<(), ServiceRegistrationError> {
-        let write_failure = |source: io::Error| ServiceRegistrationError::Write {
+        program: &Path,
+        selected: Option<&LoginAgentSelection>,
+    ) -> Result<LoginAgentSelection, ServiceRegistrationError> {
+        let failure = |source: io::Error| ServiceRegistrationError::Write {
             path: path.to_owned(),
             source,
         };
-        let contents = launchd_list_text(list).map_err(write_failure)?;
-        let folder = path
-            .parent()
-            .expect("the agent's list path ends in a file name");
-        let has_folder = folder.try_exists().map_err(write_failure)?;
-        fs::create_dir_all(folder).map_err(write_failure)?;
-        replace_file_atomically(
+        let contents = launchd_list_text(&AgentList::naming(program)).map_err(failure)?;
+        if !program.is_absolute() || contents.len() as u64 > MAX_LIST_BYTES {
+            return Err(failure(io::ErrorKind::InvalidInput.into()));
+        }
+        let folder = path.parent().expect("the agent's list has a parent");
+        let account = self.account()?;
+        let assign = |handle: &File| -> Result<(), ServiceRegistrationError> {
+            if self.runs_as_root {
+                fchown(handle, Some(account.uid), Some(account.gid))
+                    .map_err(|error| failure(error.into()))?;
+            }
+            Ok(())
+        };
+        let created;
+        let (parent, change) = if let Some(prior) = selected {
+            (&prior.parent, ConditionalWrite::Replace(&prior.file))
+        } else {
+            let home = self.account_home()?;
+            let mut current = HeldFolder::open_stored(&home, &home).map_err(failure)?;
+            let mut parent = home.clone();
+            for part in ["Library", "LaunchAgents"] {
+                let next = parent.join(part);
+                current = match HeldFolder::open_stored(&home, &next) {
+                    Ok(existing) => existing,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        require_account_entry(&current.folder, account.uid.as_raw())
+                            .map_err(failure)?;
+                        let child = current
+                            .create_held_copy_child(&parent, OsStr::new(part))
+                            .map_err(failure)?;
+                        assign(&child.folder)?;
+                        child
+                    }
+                    Err(error) => return Err(failure(error)),
+                };
+                parent = next;
+            }
+            created = current;
+            (&created, ConditionalWrite::Create(AGENT_LIST_MODE))
+        };
+        require_account_entry(&parent.folder, account.uid.as_raw()).map_err(failure)?;
+        let identity = write_file_atomically_while(
             path,
             contents.as_bytes(),
-            AGENT_LIST_MODE,
-            LeftoverSweep::Unswept,
-        )
-        .map_err(|source| write_failure(io::Error::other(source)))?;
-        if !self.runs_as_root {
-            return Ok(());
-        }
-        let account = self.account()?;
-        let hand_over = |made: &Path| {
-            chown(made, Some(account.uid), Some(account.gid)).map_err(|errno| {
-                ServiceRegistrationError::Write {
-                    path: made.to_owned(),
-                    source: io::Error::from(errno),
+            parent,
+            change,
+            || {
+                if let Some(prior) = selected {
+                    prior.verify().map_err(io::Error::other)?;
+                } else {
+                    require_account_entry(&parent.folder, account.uid.as_raw())?;
                 }
-            })
-        };
-        if !has_folder {
-            hand_over(folder)?;
+                Ok(true)
+            },
+            |_| true,
+        )
+        .map_err(|error| failure(io::Error::other(error)))?
+        .ok_or_else(|| failure(io::ErrorKind::ResourceBusy.into()))?;
+        if self.runs_as_root {
+            let name = Path::new(path.file_name().expect("the login list has a name"));
+            let (file, _) = parent
+                .open_isolated_file(folder, name)
+                .map_err(failure)?
+                .filter(|(_, facts)| facts.identity == identity)
+                .ok_or_else(|| failure(io::ErrorKind::InvalidData.into()))?;
+            assign(&file)?;
         }
-        hand_over(path)
+        parent.flush(folder).map_err(failure)?;
+        let written = self.select_login_agent()?;
+        parent.require_named_entry(folder).map_err(failure)?;
+        if written.facts.identity != identity || written.program.as_os_str() != program.as_os_str()
+        {
+            return Err(failure(io::ErrorKind::InvalidData.into()));
+        }
+        Ok(written)
     }
 
     // The account's login session in launchd.
@@ -533,6 +630,17 @@ impl ServiceRegistration {
             self.account_user_id()?
         ))
     }
+}
+
+fn require_account_entry(handle: &File, user: u32) -> io::Result<()> {
+    let metadata = handle.metadata()?;
+    if metadata.uid() != user
+        || metadata.mode() & 0o022 != 0
+        || grants_others(handle, user, FolderRights::Any)?
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 /// Whether the person turned the legacy launchd list at `path` off in Login Items. Blocks on the

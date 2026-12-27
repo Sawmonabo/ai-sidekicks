@@ -40,7 +40,7 @@ use crate::commands::daemon::install::system_service::data_folder_holder::is_sys
 use crate::commands::daemon::install::wait_for_installed_daemon;
 use crate::commands::daemon::registration::{
     LoginRegistration, RootStepFailure, read_home_refusal, read_owner, read_root_step_failure,
-    registration_failure,
+    registration_failure, select_agent, verify_agent,
 };
 use crate::commands::daemon::secrets_place::read_secrets_place;
 use crate::connected_command::run_listening_for_ctrl_c;
@@ -189,23 +189,23 @@ pub(crate) trait LoggedOutServiceRegistration: LoginRegistration {
     fn is_agent_loaded(&self) -> Result<bool, ServiceRegistrationError>;
 
     /// Unloads the login agent, waiting for its service to exit; fails with the step's refusal.
-    fn boot_out_agent(&self) -> Result<(), ServiceRegistrationError>;
+    fn boot_out_agent(
+        &self,
+        agent: Option<&LoginAgentSelection>,
+    ) -> Result<(), ServiceRegistrationError>;
 
     /// Starts the loaded login agent; fails with the step's refusal.
     fn kickstart(&self) -> Result<(), ServiceRegistrationError>;
 
     /// Loads the command line's own login agent from its kept list, as it is; fails with the
     /// step's refusal.
-    fn bootstrap_agent(&self) -> Result<(), ServiceRegistrationError>;
+    fn bootstrap_agent(&self, agent: Option<&LoginAgentSelection>) -> anyhow::Result<()>;
 
     /// The account's home folder; fails when it cannot be read.
     fn account_home(&self) -> Result<PathBuf, ServiceRegistrationError>;
 
     /// Whether this run has root's rights, as under `sudo`.
     fn runs_as_root(&self) -> bool;
-
-    /// Hold the command line's login registration. Fail if the list cannot be verified.
-    fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError>;
 
     /// Installs the system service starting `daemon_program`, attributed to the app when
     /// `is_attributed_to_app`, its root step started on `spawner`'s thread; fails with the step's
@@ -223,10 +223,6 @@ impl LoggedOutServiceRegistration for ServiceRegistration {
         ServiceRegistration::app_agent_program(self)
     }
 
-    fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError> {
-        ServiceRegistration::select_login_agent(self)
-    }
-
     fn system_service_owner(
         &self,
         daemon_program: Option<&Path>,
@@ -238,16 +234,24 @@ impl LoggedOutServiceRegistration for ServiceRegistration {
         ServiceRegistration::is_agent_loaded(self)
     }
 
-    fn boot_out_agent(&self) -> Result<(), ServiceRegistrationError> {
-        ServiceRegistration::boot_out_agent(self)
+    fn boot_out_agent(
+        &self,
+        agent: Option<&LoginAgentSelection>,
+    ) -> Result<(), ServiceRegistrationError> {
+        ServiceRegistration::boot_out_agent(self, agent)
     }
 
     fn kickstart(&self) -> Result<(), ServiceRegistrationError> {
         ServiceRegistration::kickstart(self)
     }
 
-    fn bootstrap_agent(&self) -> Result<(), ServiceRegistrationError> {
-        ServiceRegistration::bootstrap_agent(self)
+    fn bootstrap_agent(&self, agent: Option<&LoginAgentSelection>) -> anyhow::Result<()> {
+        agent
+            .context("missing the original login registration")?
+            .bootstrap()
+            .map_err(|failure| {
+                registration_failure(failure, "could not load the login agent again")
+            })
     }
 
     fn account_home(&self) -> Result<PathBuf, ServiceRegistrationError> {
@@ -412,8 +416,9 @@ fn install_as_root<Output: Write, ErrorOutput: Write>(
     let agent = select_agent(registration, owner)?;
     context.stdout.write_all(FILES_LINE.as_bytes())?;
     context.stdout.flush()?;
-    verify_agent(agent.as_ref())?;
-    if let Err(failure) = registration.boot_out_agent() {
+    if owner != ServiceOwner::None
+        && let Err(failure) = registration.boot_out_agent(agent.as_ref())
+    {
         let put_back = warn_left_stopped(
             &mut context.stderr,
             restore_agent_steps(registration, agent.as_ref(), owner, was_agent_loaded),
@@ -505,27 +510,6 @@ pub(crate) fn read_system_service_owner(
         })
 }
 
-// Only the command line's list belongs to this takeover. Keep its original
-// handles across the credential move, the prompt and the startup wait.
-fn select_agent(
-    registration: &impl LoggedOutServiceRegistration,
-    owner: ServiceOwner,
-) -> anyhow::Result<Option<LoginAgentSelection>> {
-    (owner == ServiceOwner::CommandLine)
-        .then(|| registration.select_login_agent())
-        .transpose()
-        .map_err(|failure| registration_failure(failure, "could not verify the login registration"))
-}
-
-fn verify_agent(agent: Option<&LoginAgentSelection>) -> anyhow::Result<()> {
-    if let Some(agent) = agent {
-        agent.verify().map_err(|failure| {
-            registration_failure(failure, "could not confirm the original login registration")
-        })?;
-    }
-    Ok(())
-}
-
 /// Wait for the first answer. A login or manual service can also answer the socket,
 /// so require this program's system service to hold the folder before deleting the list.
 /// Keep the old list on any uncertainty about the service or the prior registration.
@@ -582,6 +566,9 @@ impl Takeover {
         should_suggest_start: &mut bool,
     ) -> anyhow::Result<()> {
         let spawner = start_spawner()?;
+        if let Some(agent) = self.agent.clone() {
+            run_blocking(move || verify_agent(Some(&agent))).await?;
+        }
         let ended = end_running_daemon(
             &sidekicks_platforms::DaemonInstance::Account,
             DaemonEndingVerb::Stop,
@@ -630,10 +617,11 @@ impl Takeover {
             let registration = self.registration;
             let agent = self.agent.clone();
             run_blocking(move || {
-                verify_agent(agent.as_deref())?;
-                registration.boot_out_agent().map_err(|failure| {
-                    registration_failure(failure, "could not unload the login agent")
-                })
+                registration
+                    .boot_out_agent(agent.as_deref())
+                    .map_err(|failure| {
+                        registration_failure(failure, "could not unload the login agent")
+                    })
             })
             .await
             .map_err(InstallFailure::Other)?;
@@ -731,22 +719,32 @@ fn restore_agent_steps(
     let is_loaded = registration.is_agent_loaded().map_err(|failure| {
         registration_failure(failure, "could not read whether the login agent is loaded")
     })?;
-    verify_agent(agent)?;
     if is_loaded {
-        registration.kickstart().map_err(|failure| {
-            registration_failure(failure, "could not start the login agent again")
-        })?;
+        kickstart_selected(registration, agent)?;
         return Ok(false);
     }
     match owner {
         ServiceOwner::CommandLine => {
-            registration.bootstrap_agent().map_err(|failure| {
-                registration_failure(failure, "could not load the login agent again")
-            })?;
+            registration.bootstrap_agent(agent)?;
             Ok(false)
         }
         ServiceOwner::App | ServiceOwner::None => Ok(true),
     }
+}
+
+/// Start the original loaded agent. Without a CLI selection, only the
+/// app can own it. Fail if the registration changed or launchd refused.
+pub(crate) fn kickstart_selected(
+    registration: &impl LoggedOutServiceRegistration,
+    agent: Option<&LoginAgentSelection>,
+) -> anyhow::Result<()> {
+    if agent.is_none() && read_owner(registration)? != ServiceOwner::App {
+        anyhow::bail!("the login registration changed before the service could start");
+    }
+    verify_agent(agent)?;
+    registration
+        .kickstart()
+        .map_err(|failure| registration_failure(failure, "could not start the login agent"))
 }
 
 /// `put_back`'s outcome, with the warning that the service stays stopped written on `stderr` where

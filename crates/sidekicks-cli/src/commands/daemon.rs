@@ -8,6 +8,7 @@ use std::io::Write;
 use std::process::Stdio;
 
 use clap::Subcommand;
+use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::daemon::lifecycle::DaemonDistributionStart;
 use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
@@ -17,7 +18,7 @@ use sidekicks_platforms::wsl::GuestCli;
 use sidekicks_platforms::{ServiceRegistration, service_registration};
 
 use crate::command_context::CommandContext;
-use crate::commands::daemon::install::{InstallArgs, install};
+use crate::commands::daemon::install::{InstallArgs, install, wait_for_installed_daemon};
 use crate::commands::daemon::registration::{read_home_refusal, refuse_other_home, run_as_account};
 use crate::commands::daemon::restart::{RestartArgs, restart, restart_system_service};
 use crate::commands::daemon::start::{
@@ -148,6 +149,9 @@ pub(crate) enum ServiceRegistrationCommand {
     Install(InstallArgs),
     /// Stop the background service and remove its start at login; your data is kept.
     Uninstall,
+    /// The account-only handshake after a system service uninstall under sudo.
+    #[command(hide = true)]
+    WaitForLoginAgent,
 }
 
 /// Runs a `daemon` command and answers its exit code; under root's rights, as under `sudo`, a
@@ -242,19 +246,39 @@ pub(crate) fn run_daemon_command<Output: Write, ErrorOutput: Write>(
             ServiceRegistrationCommand::Uninstall => {
                 uninstall::uninstall_scheduled(*tasks, context)
             }
+            ServiceRegistrationCommand::WaitForLoginAgent => Ok(ExitCode::Usage),
         },
         DaemonCommand::Registration(ServiceManager::LoginAgent(registration), command) => {
             refuse_other_home(*registration)?;
-            let _hold = registration.hold_registration(false).map_err(|error| {
-                if registration.runs_as_root() {
-                    read_home_refusal(error.into())
-                } else {
-                    anyhow::Error::new(error)
-                }
-            })?;
+            let hold = || {
+                registration.hold_registration(false).map_err(|error| {
+                    if registration.runs_as_root() {
+                        read_home_refusal(error.into())
+                    } else {
+                        anyhow::Error::new(error)
+                    }
+                })
+            };
             match command {
-                ServiceRegistrationCommand::Install(args) => install(args, *registration, context),
-                ServiceRegistrationCommand::Uninstall => uninstall(registration, context),
+                ServiceRegistrationCommand::Install(args) => {
+                    if registration.runs_as_root() && !args.while_signed_out {
+                        return run_again_as_account(*registration);
+                    }
+                    let _hold = hold()?;
+                    install(args, *registration, context)
+                }
+                ServiceRegistrationCommand::Uninstall => {
+                    let _hold = hold()?;
+                    uninstall(registration, context)
+                }
+                ServiceRegistrationCommand::WaitForLoginAgent => {
+                    // The root process holds the registration and already started the agent.
+                    if registration.runs_as_root() {
+                        return Ok(ExitCode::Usage);
+                    }
+                    wait_for_installed_daemon(&mut context.stderr, HANDSHAKE_DEADLINE, None)?;
+                    Ok(ExitCode::Success)
+                }
             }
         }
     }

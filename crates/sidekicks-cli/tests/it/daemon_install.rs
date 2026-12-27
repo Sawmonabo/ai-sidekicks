@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 use serde::Deserialize;
 use sidekicks_contracts::app_identity::DAEMON_LAUNCHD_LABEL;
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
-use sidekicks_platforms::{PathRules, has_file_mode, service_registration};
+use sidekicks_platforms::{LoginAgentSelection, PathRules, has_file_mode, service_registration};
 
 use crate::helpers::{PrivateFolders, built_daemon_program, cli_program, path_text, text};
 
@@ -56,7 +56,6 @@ fn an_install_or_uninstall_under_another_home_is_refused_with_78_and_changes_not
 fn an_uninstall_removes_what_the_install_wrote_and_keeps_the_data_folder() {
     let home = std::env::home_dir().expect("this account has a home");
     let daemon = built_daemon_program();
-    let _boot_out = AgentBootOut;
 
     let installed =
         run_sidekicks_as_this_account(&["daemon", "install", "--daemon-path", path_text(&daemon)]);
@@ -70,6 +69,11 @@ fn an_uninstall_removes_what_the_install_wrote_and_keeps_the_data_folder() {
         text(&installed.stdout),
         "Installed the background service. It starts at login and is running now.\n"
     );
+    let selected = service_registration()
+        .expect("the tested service registration is available")
+        .select_login_agent()
+        .expect("the install wrote a login agent");
+    let mut cleanup = AgentBootOut(Some(selected));
     assert!(
         agent_list(&home).is_file(),
         "the install wrote no registration"
@@ -90,6 +94,7 @@ fn an_uninstall_removes_what_the_install_wrote_and_keeps_the_data_folder() {
         !agent_list(&home).exists(),
         "the registration is still there"
     );
+    cleanup.0 = None;
     assert!(
         data_folder.is_dir(),
         "the uninstall removed the data folder"
@@ -213,7 +218,7 @@ fn an_uninstall_moves_the_secrets_back_into_the_login_keychain() {
 /// Boots the login agent out of this account's login session and removes its list through the
 /// system's registration itself when it drops, not through the command line, so a failed assert or
 /// a broken uninstall leaves no login agent behind.
-struct AgentBootOut;
+struct AgentBootOut(Option<LoginAgentSelection>);
 
 /// The secrets file `daemon status --json` names, present only while the service keeps its
 /// secrets in a file.
@@ -269,10 +274,8 @@ impl Drop for AgentBootOut {
         reason = "a drop cannot fail the test, so a failed removal is said on its output"
     )]
     fn drop(&mut self) {
-        if let Err(error) = service_registration()
-            .as_ref()
-            .expect("the tested service registration is available")
-            .uninstall()
+        if let Some(agent) = self.0.take()
+            && let Err(error) = agent.uninstall()
         {
             eprintln!("the test's login agent could not be removed: {error}");
         }

@@ -6,25 +6,28 @@
 //! stopped with the secrets still in the system service's files, this run moves them back first.
 
 use std::io::Write;
+use std::process::Stdio;
 
 use anyhow::Context as _;
 use sidekicks_client::daemon_ending::DaemonEndingVerb;
 use sidekicks_contracts::daemon::lifecycle::WSL_UNINSTALL_MODE;
 use sidekicks_platforms::service::{ScheduledRegistration, ServiceSchedule};
-use sidekicks_platforms::{ServiceOwner, SystemServiceOwner, wsl};
+use sidekicks_platforms::{ServiceOwner, ServiceRegistration, SystemServiceOwner, wsl};
 
 use crate::command_context::CommandContext;
 use crate::commands::daemon::ending::end_running_daemon;
 use crate::commands::daemon::install::system_service::{
     read_system_service_owner, registration_program, write_line,
 };
-use crate::commands::daemon::registration::{read_owner, read_schedule, registration_failure};
+use crate::commands::daemon::registration::{
+    read_owner, read_schedule, registration_failure, run_as_account, select_agent, verify_agent,
+};
 use crate::commands::daemon::uninstall::system_service::{
-    LoggedOutServiceUninstall, are_secrets_in_files, finish_moving_secrets_back, put_agent_back,
-    uninstall_logged_out_service,
+    are_secrets_in_files, finish_moving_secrets_back, put_agent_back, uninstall_logged_out_service,
 };
 use crate::commands::data::offline_mode::run_offline_mode;
 use crate::connected_command::run_listening_for_ctrl_c;
+use crate::daemon_program::daemon_program;
 use crate::exit_codes::{CommandFailure, ExitCode};
 
 pub(crate) mod system_service;
@@ -40,15 +43,22 @@ pub(crate) mod system_service;
 /// agent's put-back fails, a step the service manager refused as
 /// [`CommandFailure::RegistrationRefused`].
 pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
-    registration: &impl LoggedOutServiceUninstall,
+    registration: &ServiceRegistration,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
     let system_service_owner = read_system_service_owner(registration, None)?;
     let owner = read_owner(registration)?;
+    let selected = select_agent(registration, owner)?;
     match system_service_owner {
         SystemServiceOwner::ThisAccount | SystemServiceOwner::ThisAccountOtherProgram => {
             let (program, _) = registration_program(registration, None)?;
-            return uninstall_logged_out_service(registration, owner, &program, context);
+            return uninstall_logged_out_service(
+                registration,
+                owner,
+                selected.as_ref(),
+                &program,
+                context,
+            );
         }
         SystemServiceOwner::NotInstalled | SystemServiceOwner::OtherAccount => {}
     }
@@ -61,9 +71,17 @@ pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
                 registration_failure(failure, "could not read whether the login agent is loaded")
             })?;
         let (program, _) = registration_program(registration, None)?;
+        verify_agent(selected.as_ref())?;
         finish_moving_secrets_back(registration, &program, is_agent_loaded)?;
         if !is_agent_loaded || owner == ServiceOwner::App {
-            let line = put_agent_back(registration, owner, &program, &mut context.stderr).context(
+            let line = put_agent_back(
+                registration,
+                owner,
+                selected.as_ref(),
+                &program,
+                &mut context.stderr,
+            )
+            .context(
                 "moved the secrets back into the login keychain, but could not put the login \
                      agent back",
             )?;
@@ -73,19 +91,28 @@ pub(crate) fn uninstall<Output: Write, ErrorOutput: Write>(
     if owner == ServiceOwner::App {
         return Err(CommandFailure::AppOwnsService.into());
     }
-    let line = if owner == ServiceOwner::CommandLine {
+    let line = if let Some(agent) = selected {
+        verify_agent(Some(&agent))?;
         // Stopped through the one ending, its flush first, so the removal's own stop finds
         // nothing unwritten; a service not running is already stopped.
-        run_listening_for_ctrl_c(async |ctrl_c| {
-            end_running_daemon(
-                &sidekicks_platforms::DaemonInstance::Account,
-                DaemonEndingVerb::Stop,
-                "could not stop the background service before removing it",
-                ctrl_c,
-            )
-            .await
-        })?;
-        registration.uninstall().map_err(|failure| {
+        if registration.runs_as_root() {
+            let stopped =
+                run_as_account(*registration, ["daemon", "stop", "--yes"], Stdio::null())?;
+            if stopped != ExitCode::Success {
+                return Ok(stopped);
+            }
+        } else {
+            run_listening_for_ctrl_c(async |ctrl_c| {
+                end_running_daemon(
+                    &sidekicks_platforms::DaemonInstance::Account,
+                    DaemonEndingVerb::Stop,
+                    "could not stop the background service before removing it",
+                    ctrl_c,
+                )
+                .await
+            })?;
+        }
+        agent.uninstall().map_err(|failure| {
             registration_failure(failure, "could not remove the background service")
         })?;
         "Removed the background service. Your data is kept.\n"

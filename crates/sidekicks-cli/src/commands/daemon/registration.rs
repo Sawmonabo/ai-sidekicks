@@ -6,16 +6,16 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::Stdio;
 
 use anyhow::Context as _;
 use sidekicks_platforms::service::{
     SERVICE_DISABLED, ScheduledRegistration, ScheduledStartup, ServiceHomeMismatch, ServiceSchedule,
 };
 use sidekicks_platforms::{
-    ServiceInstall, ServiceOwner, ServiceRegistration, ServiceRegistrationError,
-    SystemServiceOwner, wait_through_ctrl_c,
+    LoginAgentSelection, ServiceInstall, ServiceOwner, ServiceRegistration,
+    ServiceRegistrationError, SystemServiceOwner, wait_through_ctrl_c,
 };
 
 use crate::daemon_program::this_program;
@@ -63,12 +63,16 @@ pub(crate) trait LoginRegistration {
     /// Which registration starts the service at login; fails when it cannot be read.
     fn owner(&self) -> Result<ServiceOwner, ServiceRegistrationError>;
 
+    /// Hold the command line's login registration. Fail if the list cannot be verified.
+    fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError>;
+
     /// Installs the command line's registration starting `daemon_program`, and answers what that
     /// did; fails with the step that failed.
-    fn install(&self, daemon_program: &Path) -> Result<ServiceInstall, ServiceRegistrationError>;
-
-    /// Removes the command line's registration; fails with the step that failed.
-    fn uninstall(&self) -> Result<(), ServiceRegistrationError>;
+    fn install(
+        &self,
+        daemon_program: &Path,
+        agent: Option<&LoginAgentSelection>,
+    ) -> Result<ServiceInstall, ServiceRegistrationError>;
 }
 
 /// Refuses an install or uninstall through `registration` with
@@ -100,18 +104,6 @@ pub(super) fn read_schedule(schedule: ServiceSchedule) -> anyhow::Result<Schedul
     }
 }
 
-/// This program's own file, and the command that runs it as the account through
-/// `account_command`. Fails when this program or the account cannot be named.
-pub(crate) fn this_program_as_account(
-    account_command: impl FnOnce(&Path) -> Result<Command, ServiceRegistrationError>,
-) -> anyhow::Result<(PathBuf, Command)> {
-    let program = this_program()?;
-    let command = account_command(&program).map_err(|failure| {
-        registration_failure(failure, "could not name the account to run this program as")
-    })?;
-    Ok((program, command))
-}
-
 /// Runs this program with `arguments` as the account through `registration`, on this run's
 /// terminal, its standard output to `output`, and answers the exit code it ended with. A Ctrl-C
 /// ends only that run, which this one waits out, so the shell's prompt comes back once it has
@@ -122,8 +114,10 @@ pub(crate) fn run_as_account(
     arguments: impl IntoIterator<Item = impl AsRef<OsStr>>,
     output: Stdio,
 ) -> anyhow::Result<ExitCode> {
-    let (program, mut command) =
-        this_program_as_account(|program| registration.account_command(program))?;
+    let program = this_program()?;
+    let mut command = registration.account_command(&program).map_err(|failure| {
+        registration_failure(failure, "could not name the account to run this program as")
+    })?;
     let mut child = command
         .args(arguments)
         .stdout(output)
@@ -223,6 +217,27 @@ pub(crate) fn read_owner(registration: &impl LoginRegistration) -> anyhow::Resul
     })
 }
 
+/// Hold the command line's list through every step which could use or replace it.
+pub(super) fn select_agent(
+    registration: &impl LoginRegistration,
+    owner: ServiceOwner,
+) -> anyhow::Result<Option<LoginAgentSelection>> {
+    (owner == ServiceOwner::CommandLine)
+        .then(|| registration.select_login_agent())
+        .transpose()
+        .map_err(|failure| registration_failure(failure, "could not verify the login registration"))
+}
+
+/// Refuse a changed list before affecting the running service.
+pub(super) fn verify_agent(agent: Option<&LoginAgentSelection>) -> anyhow::Result<()> {
+    if let Some(agent) = agent {
+        agent.verify().map_err(|failure| {
+            registration_failure(failure, "could not confirm the original login registration")
+        })?;
+    }
+    Ok(())
+}
+
 /// Whether the service starts through `registration`: this account's system service first, and
 /// whether the person turned it off; else the login agent's owner, and for the command line's own
 /// agent whether the person turned it off. Fails as any of these reads does.
@@ -299,12 +314,16 @@ impl LoginRegistration for ServiceRegistration {
         ServiceRegistration::owner(self)
     }
 
-    fn install(&self, daemon_program: &Path) -> Result<ServiceInstall, ServiceRegistrationError> {
-        ServiceRegistration::install(self, daemon_program)
+    fn install(
+        &self,
+        daemon_program: &Path,
+        agent: Option<&LoginAgentSelection>,
+    ) -> Result<ServiceInstall, ServiceRegistrationError> {
+        ServiceRegistration::install(self, daemon_program, agent)
     }
 
-    fn uninstall(&self) -> Result<(), ServiceRegistrationError> {
-        ServiceRegistration::uninstall(self)
+    fn select_login_agent(&self) -> Result<LoginAgentSelection, ServiceRegistrationError> {
+        ServiceRegistration::select_login_agent(self)
     }
 }
 

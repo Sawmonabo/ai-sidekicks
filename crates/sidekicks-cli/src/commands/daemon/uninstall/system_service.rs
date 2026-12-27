@@ -7,16 +7,16 @@
 //! finds the record still naming the files and finishes the job.
 //!
 //! Under `sudo` no secrets move, since root cannot reach the login keychain: with items in the
-//! files it refuses, and otherwise it puts the agent back by running this program's install as the
-//! account, so the agent's list and its folder are the account's own.
+//! files it refuses. Otherwise it restores the account's login agent under the same
+//! registration hold, without connecting to the service as root.
 
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
-use anyhow::{Context as _, bail};
+use anyhow::Context as _;
 use sidekicks_client::daemon_connection::HANDSHAKE_DEADLINE;
 use sidekicks_client::daemon_ending::DaemonEndingVerb;
 use sidekicks_client::error::ClientError;
@@ -27,25 +27,25 @@ use sidekicks_contracts::daemon::secrets_place::{
 };
 use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_platforms::{
-    CtrlCListener, ServiceInstall, ServiceOwner, ServiceRegistration, ServiceRegistrationError,
-    Spawner, read_child_exit,
+    CtrlCListener, LoginAgentSelection, ServiceInstall, ServiceOwner, ServiceRegistration,
+    ServiceRegistrationError, Spawner,
 };
 use tokio::runtime::Handle;
 
 use crate::command_context::CommandContext;
 use crate::commands::daemon::ending::{end_running_daemon, flush_running_daemon};
 use crate::commands::daemon::install::system_service::{
-    LoggedOutServiceRegistration, secrets_move_arguments, write_line,
+    LoggedOutServiceRegistration, kickstart_selected, secrets_move_arguments, write_line,
 };
 use crate::commands::daemon::install::wait_for_installed_daemon;
 use crate::commands::daemon::registration::{
     RootStepFailure, read_home_refusal, read_root_step_failure, registration_failure,
-    this_program_as_account,
+    run_as_account, verify_agent,
 };
 use crate::commands::daemon::secrets_place::read_secrets_place;
 use crate::commands::data::offline_mode::{run_offline_mode, store_details};
 use crate::connected_command::run_listening_for_ctrl_c;
-use crate::exit_codes::{CommandFailure, ExitCode, describe_child_ending};
+use crate::exit_codes::{CommandFailure, ExitCode};
 
 /// The line for the system service removed and the login agent's service running.
 const REMOVED_RUNNING_LINE: &str = "The background service no longer runs while you are logged \
@@ -71,6 +71,9 @@ pub(crate) enum SystemServiceKeptCause {
 /// The steps the system service's uninstall takes beside the install's, behind one trait so a
 /// test can answer for the service manager and the daemon's program.
 pub(crate) trait LoggedOutServiceUninstall: LoggedOutServiceRegistration {
+    /// Wait for the account's own service without starting anything. Fail on timeout or refusal.
+    fn wait_for_agent(&self, stderr: &mut impl Write) -> anyhow::Result<()>;
+
     /// Whether this account is logged in at the Mac's screen; fails when it cannot be read.
     fn has_screen_session(&self) -> Result<bool, ServiceRegistrationError>;
 
@@ -80,9 +83,6 @@ pub(crate) trait LoggedOutServiceUninstall: LoggedOutServiceRegistration {
         &self,
         spawner: &Spawner,
     ) -> Result<(), ServiceRegistrationError>;
-
-    /// The command that runs `program` as this account; fails when the account cannot be named.
-    fn account_command(&self, program: &Path) -> Result<Command, ServiceRegistrationError>;
 
     /// Runs the daemon's program `program` in the mode `arguments` name. Fails with the mode's
     /// refusal as a `ClientError::Remote`, and as the program's run fails.
@@ -112,6 +112,7 @@ pub(crate) trait LoggedOutServiceUninstall: LoggedOutServiceRegistration {
 pub(crate) fn uninstall_logged_out_service<Output: Write, ErrorOutput: Write>(
     registration: &impl LoggedOutServiceUninstall,
     owner: ServiceOwner,
+    selected: Option<&LoginAgentSelection>,
     program: &Path,
     context: &mut CommandContext<Output, ErrorOutput>,
 ) -> anyhow::Result<ExitCode> {
@@ -128,6 +129,7 @@ pub(crate) fn uninstall_logged_out_service<Output: Write, ErrorOutput: Write>(
     if has_secrets_in_files && runs_as_root {
         return Err(CommandFailure::SecretsKeychainLocked(None).into());
     }
+    verify_agent(selected)?;
     // A Ctrl-C reaches the modes and the prompt, which share the terminal, and the command still
     // reads how each ended; only the service's flush and stop watch the listener.
     run_listening_for_ctrl_c(async |ctrl_c| {
@@ -148,10 +150,11 @@ pub(crate) fn uninstall_logged_out_service<Output: Write, ErrorOutput: Write>(
         }
         Ok(())
     })?;
-    let line = put_agent_back(registration, owner, program, &mut context.stderr).context(
-        "removed the background service that runs while you are logged out, but could not put \
+    let line = put_agent_back(registration, owner, selected, program, &mut context.stderr)
+        .context(
+            "removed the background service that runs while you are logged out, but could not put \
          the login agent back",
-    )?;
+        )?;
     write_line(context, line)
 }
 
@@ -197,31 +200,27 @@ pub(crate) fn are_secrets_in_files(
 }
 
 /// Puts the login agent back through `registration` and starts it: the command line's agent for
-/// `program` unless the app's agent is the `owner`, installed under root's rights by running this
-/// program's install as the account, and a loaded agent started, since its service could not run
-/// beside the system service. Answers the line for what it did, the next login's where the agent
-/// is not loaded. Fails as the install, the start or the wait for the service on `stderr` fails.
+/// `program` unless the app's agent is the `owner`. Only the originally selected
+/// list may be replaced. Start a loaded agent since it could not run beside the system service.
+/// Report the next login when the agent is not loaded. Fail on install, start or handshake errors.
 pub(crate) fn put_agent_back(
     registration: &impl LoggedOutServiceUninstall,
     owner: ServiceOwner,
+    selected: Option<&LoginAgentSelection>,
     program: &Path,
     stderr: &mut impl Write,
 ) -> anyhow::Result<&'static str> {
     if owner != ServiceOwner::App {
-        if registration.runs_as_root() {
-            install_agent_as_account(registration, program)?;
-        } else {
-            let installed = registration.install(program).map_err(|failure| {
-                registration_failure(failure, "could not install the login agent")
-            })?;
-            match installed {
-                ServiceInstall::Loaded => {
-                    wait_for_installed_daemon(stderr, HANDSHAKE_DEADLINE, None)?;
-                    return Ok(REMOVED_RUNNING_LINE);
-                }
-                ServiceInstall::AtNextLogin => return Ok(REMOVED_AT_NEXT_LOGIN_LINE),
-                ServiceInstall::Unchanged => {}
+        let installed = registration.install(program, selected).map_err(|failure| {
+            registration_failure(failure, "could not install the login agent")
+        })?;
+        match installed {
+            ServiceInstall::Loaded => {
+                registration.wait_for_agent(stderr)?;
+                return Ok(REMOVED_RUNNING_LINE);
             }
+            ServiceInstall::AtNextLogin => return Ok(REMOVED_AT_NEXT_LOGIN_LINE),
+            ServiceInstall::Unchanged => {}
         }
     }
     let is_loaded = registration.is_agent_loaded().map_err(|failure| {
@@ -230,40 +229,9 @@ pub(crate) fn put_agent_back(
     if !is_loaded {
         return Ok(REMOVED_AT_NEXT_LOGIN_LINE);
     }
-    registration
-        .kickstart()
-        .map_err(|failure| registration_failure(failure, "could not start the login agent"))?;
-    // Root cannot pass the service's own-account check, so only the account's own run waits.
-    if !registration.runs_as_root() {
-        wait_for_installed_daemon(stderr, HANDSHAKE_DEADLINE, None)?;
-    }
+    kickstart_selected(registration, selected)?;
+    registration.wait_for_agent(stderr)?;
     Ok(REMOVED_RUNNING_LINE)
-}
-
-/// Installs the command line's login agent by running this program's `daemon install` as the
-/// account through `registration`, its own line dropped for the uninstall's and its failure lines
-/// on this command's error output. Fails when this program or the account cannot be named, the
-/// run cannot start, or the install fails.
-fn install_agent_as_account(
-    registration: &impl LoggedOutServiceUninstall,
-    daemon: &Path,
-) -> anyhow::Result<()> {
-    let (program, mut command) =
-        this_program_as_account(|program| registration.account_command(program))?;
-    let status = command
-        .args(["daemon", "install", "--daemon-path"])
-        .arg(daemon)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .status()
-        .with_context(|| format!("could not run {} as this account", program.display()))?;
-    if !status.success() {
-        bail!(
-            "the login agent's install, run as this account, ended {}",
-            describe_child_ending(&read_child_exit(&status, None))
-        );
-    }
-    Ok(())
 }
 
 /// Removes the system service through `registration`, behind the administrator password unless
@@ -385,6 +353,18 @@ impl fmt::Display for SystemServiceKeptCause {
 }
 
 impl LoggedOutServiceUninstall for ServiceRegistration {
+    fn wait_for_agent(&self, stderr: &mut impl Write) -> anyhow::Result<()> {
+        if !self.runs_as_root() {
+            return wait_for_installed_daemon(stderr, HANDSHAKE_DEADLINE, None);
+        }
+        let result = run_as_account(*self, ["daemon", "wait-for-login-agent"], Stdio::null())?;
+        anyhow::ensure!(
+            result == ExitCode::Success,
+            "the login agent did not answer"
+        );
+        Ok(())
+    }
+
     fn has_screen_session(&self) -> Result<bool, ServiceRegistrationError> {
         ServiceRegistration::has_screen_session(self)
     }
@@ -394,10 +374,6 @@ impl LoggedOutServiceUninstall for ServiceRegistration {
         spawner: &Spawner,
     ) -> Result<(), ServiceRegistrationError> {
         ServiceRegistration::uninstall_system_service(self, spawner).await
-    }
-
-    fn account_command(&self, program: &Path) -> Result<Command, ServiceRegistrationError> {
-        ServiceRegistration::account_command(self, program)
     }
 
     async fn run_daemon_mode(
@@ -434,7 +410,6 @@ mod tests {
     use std::cell::RefCell;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     use sidekicks_client::error::{ClientError, RemoteError};
     use sidekicks_contracts::daemon::data::{
@@ -474,24 +449,24 @@ mod tests {
             unreachable!("the uninstall is handed the owner")
         }
 
-        fn install(&self, _program: &Path) -> Result<ServiceInstall, ServiceRegistrationError> {
+        fn install(
+            &self,
+            _program: &Path,
+            _selected: Option<&sidekicks_platforms::LoginAgentSelection>,
+        ) -> Result<ServiceInstall, ServiceRegistrationError> {
             unreachable!("a refused uninstall puts no agent back")
-        }
-
-        fn uninstall(&self) -> Result<(), ServiceRegistrationError> {
-            unreachable!("a refused uninstall removes no agent")
-        }
-    }
-
-    impl LoggedOutServiceRegistration for LockedKeychainRegistration {
-        fn app_agent_program(&self) -> std::io::Result<Option<PathBuf>> {
-            Ok(None)
         }
 
         fn select_login_agent(
             &self,
         ) -> Result<sidekicks_platforms::LoginAgentSelection, ServiceRegistrationError> {
             unreachable!("uninstall selects no login agent")
+        }
+    }
+
+    impl LoggedOutServiceRegistration for LockedKeychainRegistration {
+        fn app_agent_program(&self) -> std::io::Result<Option<PathBuf>> {
+            Ok(None)
         }
 
         fn system_service_owner(
@@ -505,7 +480,10 @@ mod tests {
             unreachable!("a refused uninstall starts no agent")
         }
 
-        fn boot_out_agent(&self) -> Result<(), ServiceRegistrationError> {
+        fn boot_out_agent(
+            &self,
+            _agent: Option<&sidekicks_platforms::LoginAgentSelection>,
+        ) -> Result<(), ServiceRegistrationError> {
             unreachable!("the uninstall unloads no agent")
         }
 
@@ -513,7 +491,10 @@ mod tests {
             unreachable!("a refused uninstall starts no agent")
         }
 
-        fn bootstrap_agent(&self) -> Result<(), ServiceRegistrationError> {
+        fn bootstrap_agent(
+            &self,
+            _agent: Option<&sidekicks_platforms::LoginAgentSelection>,
+        ) -> anyhow::Result<()> {
             unreachable!("a refused uninstall loads no agent")
         }
 
@@ -540,6 +521,10 @@ mod tests {
     }
 
     impl LoggedOutServiceUninstall for LockedKeychainRegistration {
+        fn wait_for_agent(&self, _stderr: &mut impl std::io::Write) -> anyhow::Result<()> {
+            unreachable!("a refused uninstall starts no agent")
+        }
+
         fn has_screen_session(&self) -> Result<bool, ServiceRegistrationError> {
             Ok(true)
         }
@@ -554,10 +539,6 @@ mod tests {
         ) -> Result<(), ServiceRegistrationError> {
             self.steps.borrow_mut().push("remove");
             Err(ServiceRegistrationError::Canceled)
-        }
-
-        fn account_command(&self, _program: &Path) -> Result<Command, ServiceRegistrationError> {
-            unreachable!("a run at the screen installs the agent itself")
         }
 
         #[expect(
@@ -638,6 +619,7 @@ mod tests {
         let failure = uninstall_logged_out_service(
             &registration,
             ServiceOwner::CommandLine,
+            None,
             Path::new("/usr/local/bin/sidekicks-daemon"),
             &mut context,
         )
@@ -688,6 +670,7 @@ mod tests {
         let failure = uninstall_logged_out_service(
             &registration,
             ServiceOwner::CommandLine,
+            None,
             Path::new("/usr/local/bin/sidekicks-daemon"),
             &mut context,
         )

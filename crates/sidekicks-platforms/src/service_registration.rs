@@ -237,6 +237,16 @@ impl LoginAgentSelection {
         match *self {}
     }
 
+    /// Load this exact list. No selection can be made here.
+    pub fn bootstrap(&self) -> Result<(), ServiceRegistrationError> {
+        match *self {}
+    }
+
+    /// Unload and remove a selected agent. No selection can be made here.
+    pub fn uninstall(self) -> Result<(), ServiceRegistrationError> {
+        match self {}
+    }
+
     /// Remove the verified list. No selection can be made here.
     pub fn retire(self) -> Result<(), ServiceRegistrationError> {
         match self {}
@@ -279,6 +289,7 @@ impl ServiceRegistration {
     pub fn install(
         &self,
         _daemon_program: &std::path::Path,
+        _selected: Option<&LoginAgentSelection>,
     ) -> Result<ServiceInstall, ServiceRegistrationError> {
         match *self {}
     }
@@ -318,11 +329,6 @@ impl ServiceRegistration {
         match *self {}
     }
 
-    /// Removes the registration; never called, since no value exists.
-    pub fn uninstall(&self) -> Result<(), ServiceRegistrationError> {
-        match *self {}
-    }
-
     /// Whether a person is logged in at the screen; never called, since no value exists.
     pub fn has_screen_session(&self) -> Result<bool, ServiceRegistrationError> {
         match *self {}
@@ -330,12 +336,6 @@ impl ServiceRegistration {
 
     /// The program the command line's own login agent starts; never called, since no value exists.
     pub fn agent_program(&self) -> Result<Option<PathBuf>, ServiceRegistrationError> {
-        match *self {}
-    }
-
-    /// Loads the command line's own login agent from its kept list; never called, since no value
-    /// exists.
-    pub fn bootstrap_agent(&self) -> Result<(), ServiceRegistrationError> {
         match *self {}
     }
 
@@ -394,7 +394,10 @@ impl ServiceRegistration {
     }
 
     /// Unloads the login agent; never called, since no value exists.
-    pub fn boot_out_agent(&self) -> Result<(), ServiceRegistrationError> {
+    pub fn boot_out_agent(
+        &self,
+        _selected: Option<&LoginAgentSelection>,
+    ) -> Result<(), ServiceRegistrationError> {
         match *self {}
     }
 

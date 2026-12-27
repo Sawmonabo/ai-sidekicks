@@ -26,7 +26,7 @@ use crate::commands::daemon::install::system_service::{
     install_while_signed_out, read_system_service_owner, write_line,
 };
 use crate::commands::daemon::registration::{
-    LoginRegistration, read_owner, read_schedule, registration_failure,
+    LoginRegistration, read_owner, read_schedule, registration_failure, select_agent,
 };
 use crate::commands::daemon::start::{RepairLine, wait_for_registered_daemon};
 use crate::connected_command::{daemon_endpoint, interruptible, run_listening_for_ctrl_c};
@@ -234,10 +234,14 @@ fn install_with<Output: Write, ErrorOutput: Write>(
     let line = match owner {
         ServiceOwner::App => APP_INSTALLED,
         ServiceOwner::CommandLine | ServiceOwner::None => {
+            let selected = select_agent(registration, owner)?;
             let program = daemon_program(daemon_path)?;
-            let installed = registration.install(&program).map_err(|failure| {
-                registration_failure(failure, "could not install the background service")
-            })?;
+            let installed =
+                registration
+                    .install(&program, selected.as_ref())
+                    .map_err(|failure| {
+                        registration_failure(failure, "could not install the background service")
+                    })?;
             match installed {
                 ServiceInstall::Unchanged => LOGIN_UNCHANGED,
                 ServiceInstall::Loaded => {
@@ -310,13 +314,19 @@ mod tests {
             Ok(ServiceOwner::App)
         }
 
-        fn install(&self, _program: &Path) -> Result<ServiceInstall, ServiceRegistrationError> {
+        fn install(
+            &self,
+            _program: &Path,
+            _selected: Option<&sidekicks_platforms::LoginAgentSelection>,
+        ) -> Result<ServiceInstall, ServiceRegistrationError> {
             self.is_install_asked.set(true);
             Ok(ServiceInstall::Loaded)
         }
 
-        fn uninstall(&self) -> Result<(), ServiceRegistrationError> {
-            unreachable!("an install never removes the registration")
+        fn select_login_agent(
+            &self,
+        ) -> Result<sidekicks_platforms::LoginAgentSelection, ServiceRegistrationError> {
+            unreachable!("an app registration never selects a CLI agent")
         }
     }
 

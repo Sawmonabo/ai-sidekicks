@@ -32,24 +32,24 @@ impl LoginRegistration for SudoRegistration {
         Ok(ServiceOwner::CommandLine)
     }
 
-    fn install(&self, _program: &Path) -> Result<ServiceInstall, ServiceRegistrationError> {
+    fn install(
+        &self,
+        _program: &Path,
+        _selected: Option<&sidekicks_platforms::LoginAgentSelection>,
+    ) -> Result<ServiceInstall, ServiceRegistrationError> {
         unreachable!("nothing was unloaded, so nothing is loaded again")
-    }
-
-    fn uninstall(&self) -> Result<(), ServiceRegistrationError> {
-        unreachable!("a refused run removes no agent")
-    }
-}
-
-impl LoggedOutServiceRegistration for SudoRegistration {
-    fn app_agent_program(&self) -> std::io::Result<Option<PathBuf>> {
-        Ok(None)
     }
 
     fn select_login_agent(
         &self,
     ) -> Result<sidekicks_platforms::LoginAgentSelection, ServiceRegistrationError> {
         unreachable!("a keychain refusal precedes selection of the login agent")
+    }
+}
+
+impl LoggedOutServiceRegistration for SudoRegistration {
+    fn app_agent_program(&self) -> std::io::Result<Option<PathBuf>> {
+        Ok(None)
     }
 
     fn system_service_owner(
@@ -63,7 +63,10 @@ impl LoggedOutServiceRegistration for SudoRegistration {
         Ok(self.is_agent_loaded)
     }
 
-    fn boot_out_agent(&self) -> Result<(), ServiceRegistrationError> {
+    fn boot_out_agent(
+        &self,
+        _agent: Option<&sidekicks_platforms::LoginAgentSelection>,
+    ) -> Result<(), ServiceRegistrationError> {
         self.is_booted_out.set(true);
         Ok(())
     }
@@ -72,7 +75,10 @@ impl LoggedOutServiceRegistration for SudoRegistration {
         unreachable!("nothing was unloaded, so nothing is started again")
     }
 
-    fn bootstrap_agent(&self) -> Result<(), ServiceRegistrationError> {
+    fn bootstrap_agent(
+        &self,
+        _agent: Option<&sidekicks_platforms::LoginAgentSelection>,
+    ) -> anyhow::Result<()> {
         self.is_bootstrapped.set(true);
         Ok(())
     }
