@@ -345,7 +345,7 @@ impl PayloadStore {
 
 /// Copy at most the recorded length, failing on cancellation, growth, truncation or corruption.
 pub(crate) fn copy_checked(
-    file: File,
+    file: impl io::Read,
     expected: &ContentHash,
     size: u64,
     output: &mut impl io::Write,
@@ -384,6 +384,27 @@ pub(crate) fn changed_payload() -> io::Error {
 }
 
 impl ContentHash {
+    /// Check an isolated selected file from the first byte and return it rewound.
+    /// Blocks on disk. Reject a canceled read, changed length, digest, link or file facts.
+    pub fn verified(
+        &self,
+        mut file: File,
+        size: u64,
+        canceled: impl Fn() -> bool,
+    ) -> io::Result<File> {
+        let before = sidekicks_platforms::file_facts_of(&file)?;
+        if before.size != size || before.link_count != 1 {
+            return Err(changed_payload());
+        }
+        file.rewind()?;
+        copy_checked(&file, self, size, &mut io::sink(), canceled)?;
+        if sidekicks_platforms::file_facts_of(&file)? != before {
+            return Err(changed_payload());
+        }
+        file.rewind()?;
+        Ok(file)
+    }
+
     /// The content hash of a payload whose SHA-256 digest is `digest`.
     pub fn of_sha256(digest: &[u8]) -> Self {
         Self(format!(
@@ -490,7 +511,7 @@ impl PayloadStore {
             if sidekicks_platforms::open_file_identity(&stored)? == facts.identity {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            copy_checked(stored, hash, facts.size, &mut io::sink(), || false)?;
+            hash.verified(stored, facts.size, || false)?;
             parent.remove_regular_file_while(folder, name, &file, || {
                 self.objects.verify().map(|()| true)
             })?;
@@ -512,10 +533,25 @@ impl PayloadStore {
         sidekicks_platforms::rename_without_replacing(source, &object)?;
         spool.keep();
         let destination = selected.held()?;
-        let (_, published) = destination
+        let (stored, published) = destination
             .open_isolated_file(fan_out, Path::new(hash.hex()))?
             .ok_or(io::ErrorKind::NotFound)?;
         if published.identity != facts.identity || published.size != facts.size {
+            return Err(changed_payload());
+        }
+        if let Err(failure) = hash.verified(stored, size, || false) {
+            return Err(match self.remove(hash, Some(&file)) {
+                Ok(()) => failure,
+                Err(removal) => io::Error::other(sidekicks_platforms::AtomicWriteError {
+                    failure,
+                    removal_failure: Some(removal),
+                }),
+            });
+        }
+        if !destination
+            .open_isolated_file(fan_out, Path::new(hash.hex()))?
+            .is_some_and(|(_, current)| current == published)
+        {
             return Err(changed_payload());
         }
         destination.flush(fan_out)?;

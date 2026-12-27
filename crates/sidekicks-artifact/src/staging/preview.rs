@@ -22,7 +22,7 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use super::{StagedAttachmentStore, open_file};
 use crate::admission::AdmittedUpload;
 use crate::detection::detect_media_type;
-use crate::ingest::service::in_process::{Spooled, copy_source};
+use crate::ingest::service::in_process::Spooled;
 use crate::picture_size::{PictureFormat, read_picture_size};
 use crate::refusals::ArtifactError;
 use crate::spool::Spool;
@@ -58,13 +58,7 @@ impl StagedAttachmentStore {
             .await?
             .map_err(|cause| refused().with_detail(cause))?;
         let pipeline = &self.ingest.pipeline;
-        let upload = pipeline.admission.admit(source.size_bytes, None).await?;
-        let (spool, mut file) = pipeline.admission.open_spool().await?;
-        let (mut spool, copy) = tokio::task::spawn_blocking(move || {
-            let copy = copy_source(source.reader, &mut file, source.size_bytes, None);
-            (spool, copy)
-        })
-        .await?;
+        let (upload, mut spool, copy) = source.spool(&pipeline.admission, None, None).await?;
         let (mut content_hash, leading_bytes, is_utf8, mut size_bytes) = match copy? {
             Spooled::Whole {
                 content_hash,
@@ -75,7 +69,6 @@ impl StagedAttachmentStore {
             Spooled::SourceFailed(error) => return Err(refused().with_source(error).into()),
             Spooled::SourceChanged => return Err(refused().into()),
         };
-        upload.set_remaining_bytes(0);
         let format = detect_media_type(&leading_bytes);
         let mut natural_size =
             if let Some(picture) = format.and_then(PictureFormat::from_file_format) {

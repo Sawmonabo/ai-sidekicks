@@ -17,8 +17,10 @@ use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::SessionEventAppendError;
+use tokio_util::sync::CancellationToken;
 
 use super::ArtifactIngestService;
+use crate::admission::{AdmittedUpload, UploadAdmission};
 use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
@@ -111,43 +113,23 @@ impl ArtifactIngestService {
         Refusal: Send,
     {
         check_artifact_owner(&self.reads, session_id, None).await?;
-        let OpenedSource {
-            file_name,
-            size_bytes,
-            reader: source,
-        } = opened;
         // A mark label contains the page's path, never a source file path.
         let file_name = if marks.is_some() {
             BoundedText::new(
-                sidekicks_std::text_cut::cut_to_code_points(&file_name, FILE_PATH_MAX_LEN)
+                sidekicks_std::text_cut::cut_to_code_points(&opened.file_name, FILE_PATH_MAX_LEN)
                     .to_owned(),
             )
             .expect("a mark label is not empty")
         } else {
-            normalize_file_name(&file_name)
+            normalize_file_name(&opened.file_name)
         };
-        // Held until the copy is stored or refused, which gives its place and room back.
-        let upload = self
-            .pipeline
-            .admission
-            .admit(size_bytes, Some(file_name.as_str()))
+        let (_upload, spool, spooled) = opened
+            .spool(
+                &self.pipeline.admission,
+                Some(file_name.as_str()),
+                cancel_before_queue.clone(),
+            )
             .await?;
-        let folder = self.pipeline.admission.spool.clone();
-        let before_copy = cancel_before_queue.clone();
-        let (spool, spooled) = tokio::task::spawn_blocking(move || {
-            if before_copy
-                .as_ref()
-                .is_some_and(AppendCancellation::is_canceled)
-            {
-                return Err(ArtifactError::Append(SessionEventAppendError::Append(
-                    EventAppendError::Canceled,
-                )));
-            }
-            let (spool, mut writer) = Spool::create(folder)?;
-            let written = copy_source(source, &mut writer, size_bytes, before_copy.as_ref());
-            Ok((spool, written))
-        })
-        .await??;
         let (content_hash, leading_bytes, is_utf8, copied_bytes) = match spooled {
             Ok(Spooled::Whole {
                 content_hash,
@@ -165,7 +147,6 @@ impl ArtifactIngestService {
             }
             Err(error) => return Err(spool.failed(error).await),
         };
-        upload.set_remaining_bytes(0);
         let payload = SpooledPayload {
             spool: Arc::clone(&spool),
             format: detect_media_type(&leading_bytes),
@@ -219,12 +200,47 @@ impl ArtifactIngestService {
     }
 }
 
-/// Copy, type and hash a local pick into an already opened private spool.
-pub(crate) fn copy_source(
+impl OpenedSource {
+    /// Keep the admission and spool with the blocking copy through cancellation.
+    /// Return both so a successful preview or ingest still holds its upload slot.
+    pub(crate) async fn spool(
+        self,
+        admission: &UploadAdmission,
+        file_name: Option<&str>,
+        cancellation: Option<AppendCancellation>,
+    ) -> Result<(AdmittedUpload, Arc<Spool>, Result<Spooled, ArtifactError>), ArtifactError> {
+        let upload = admission.admit(self.size_bytes, file_name).await?;
+        let folder = admission.spool.clone();
+        let stop = CancellationToken::new();
+        let _end = stop.clone().drop_guard();
+        tokio::task::spawn_blocking(move || {
+            let canceled = || {
+                stop.is_cancelled()
+                    || cancellation
+                        .as_ref()
+                        .is_some_and(AppendCancellation::is_canceled)
+            };
+            if canceled() {
+                return Err(ArtifactError::Append(SessionEventAppendError::Append(
+                    EventAppendError::Canceled,
+                )));
+            }
+            let (spool, mut writer) = Spool::create(folder)?;
+            let written = copy_source(self.reader, &mut writer, self.size_bytes, canceled);
+            drop(writer);
+            upload.set_remaining_bytes(0);
+            Ok((upload, spool, written))
+        })
+        .await?
+    }
+}
+
+// Copy, type and hash a local pick into an already opened private spool.
+fn copy_source(
     mut source: Box<dyn Read + Send>,
     spool: &mut std::fs::File,
     size_bytes: u64,
-    cancellation: Option<&AppendCancellation>,
+    canceled: impl Fn() -> bool,
 ) -> Result<Spooled, ArtifactError> {
     let mut content_hash = Sha256::new();
     let mut utf8 = Utf8Check::default();
@@ -232,7 +248,7 @@ pub(crate) fn copy_source(
     let mut copied_bytes = 0_u64;
     let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
     loop {
-        if cancellation.is_some_and(AppendCancellation::is_canceled) {
+        if canceled() {
             return Err(ArtifactError::Append(SessionEventAppendError::Append(
                 EventAppendError::Canceled,
             )));

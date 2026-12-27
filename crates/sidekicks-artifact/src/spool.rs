@@ -25,9 +25,14 @@ use crate::refusals::ArtifactError;
 pub(crate) struct Spool {
     folder: StoredTree,
     path: PathBuf,
-    original: File,
     cleanup: AtomicBool,
-    _claim: KeyHold<'static, PathBuf>,
+    selected: Option<Selection>,
+}
+
+// Move both the file and its claim to the last cleanup, including on cancellation.
+struct Selection {
+    original: File,
+    claim: KeyHold<'static, PathBuf>,
 }
 
 impl UploadAdmission {
@@ -73,14 +78,14 @@ impl Spool {
             Arc::new(Self {
                 folder,
                 path,
-                original,
                 cleanup: AtomicBool::new(true),
-                _claim: claim,
+                selected: Some(Selection { original, claim }),
             }),
             writer,
         ))
     }
 
+    /// The exclusive name reserved for this spool.
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -89,6 +94,7 @@ impl Spool {
         Path::new(self.path.file_name().expect("a spool is a child entry"))
     }
 
+    /// The wire ingest identifier minted with the file.
     pub(crate) fn id(&self) -> &str {
         self.name().to_str().expect("a minted spool name is text")
     }
@@ -100,7 +106,11 @@ impl Spool {
             .held()?
             .open_isolated_file(self.folder.path(), self.name())?
             .ok_or(io::ErrorKind::NotFound)?;
-        if facts.identity != open_file_identity(&self.original)? || size != facts.size {
+        let selected = self
+            .selected
+            .as_ref()
+            .expect("a live spool owns its selection");
+        if facts.identity != open_file_identity(&selected.original)? || size != facts.size {
             return Err(changed_payload());
         }
         Ok(file)
@@ -140,28 +150,38 @@ impl Spool {
         self.cleanup.store(false, Ordering::Relaxed);
     }
 
-    fn remove(&self) -> io::Result<()> {
-        if !self.cleanup.swap(false, Ordering::Relaxed) {
-            return Ok(());
+    fn retirement(&mut self) -> Option<impl FnOnce() -> io::Result<()> + Send + 'static + use<>> {
+        if !*self.cleanup.get_mut() {
+            return None;
         }
-        let parent = self.folder.held()?;
-        parent
-            .remove_regular_file_while(self.folder.path(), self.name(), &self.original, || {
-                self.folder.verify()?;
-                if sidekicks_platforms::file_facts_of(&self.original)?.link_count != 1 {
-                    return Err(changed_payload());
-                }
-                Ok(true)
-            })
-            .none_if_missing()?;
-        Ok(())
+        let selected = self.selected.take()?;
+        let folder = self.folder.clone();
+        let name = self.name().to_owned();
+        Some(move || {
+            let _claim = selected.claim;
+            folder
+                .held()?
+                .remove_regular_file_while(folder.path(), &name, &selected.original, || {
+                    folder.verify()?;
+                    if sidekicks_platforms::file_facts_of(&selected.original)?.link_count != 1 {
+                        return Err(changed_payload());
+                    }
+                    Ok(true)
+                })
+                .none_if_missing()?;
+            Ok(())
+        })
     }
 
     /// A dropped blocking writer may still own a copy. The last holder then cleans up.
     pub(crate) fn remove_last(self: Arc<Self>) -> io::Result<()> {
-        Arc::into_inner(self).map_or(Ok(()), |spool| spool.remove())
+        Arc::into_inner(self)
+            .and_then(|mut spool| spool.retirement())
+            .map_or(Ok(()), |remove| remove())
     }
 
+    /// Unlink the last holder’s verified file on the blocking pool. Report
+    /// any storage or task failure to the abandoning operation.
     pub(crate) async fn discard(self: Arc<Self>) -> io::Result<()> {
         tokio::task::spawn_blocking(move || self.remove_last())
             .await
@@ -177,11 +197,21 @@ impl Spool {
 
 impl Drop for Spool {
     fn drop(&mut self) {
-        if let Err(error) = self.remove() {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "failed to clean up an abandoned artifact spool"
-            );
+        let Some(remove) = self.retirement() else {
+            return;
+        };
+        let retire = move || {
+            if let Err(error) = remove() {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "failed to clean up an abandoned artifact spool"
+                );
+            }
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn_blocking(retire));
+        } else {
+            retire();
         }
     }
 }
@@ -211,9 +241,8 @@ impl crate::payload_store::PayloadStore {
         let spool = Arc::new(Spool {
             folder,
             path,
-            original,
             cleanup: AtomicBool::new(true),
-            _claim: claim,
+            selected: Some(Selection { original, claim }),
         });
         self.admit(spool, hash, facts.size, record).await
     }

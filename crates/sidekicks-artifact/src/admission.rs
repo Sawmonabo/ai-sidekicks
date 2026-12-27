@@ -107,6 +107,16 @@ impl UploadAdmission {
         file_name: Option<&str>,
         is_new: bool,
     ) -> Result<(), ArtifactError> {
+        // A completed write reduces both free space and its reservation. Observe
+        // reservations first so the same bytes never appear free on both sides.
+        let (open_count, reserved_bytes) = {
+            let open_uploads = lock_open_uploads(&self.open_uploads);
+            let reserved_bytes: u64 = open_uploads
+                .iter()
+                .map(|upload| upload.load(Ordering::Acquire))
+                .fold(0, u64::saturating_add);
+            (open_uploads.len(), reserved_bytes)
+        };
         let spool = self.spool.clone();
         let read_volume_free_bytes = self.read_volume_free_bytes;
         let available_bytes = tokio::task::spawn_blocking(move || {
@@ -117,14 +127,6 @@ impl UploadAdmission {
         if declared_size_bytes > available_bytes {
             return Err(artifact_too_large_for_volume(file_name, available_bytes).into());
         }
-        let (open_count, reserved_bytes) = {
-            let open_uploads = lock_open_uploads(&self.open_uploads);
-            let reserved_bytes: u64 = open_uploads
-                .iter()
-                .map(|upload| upload.load(Ordering::Relaxed))
-                .sum();
-            (open_uploads.len(), reserved_bytes)
-        };
         #[cfg(test)]
         self.pause.pass().await;
         let has_room = available_bytes
@@ -147,7 +149,7 @@ impl AdmittedUpload {
     /// Sets the declared bytes the upload has yet to write, as its chunks land.
     pub(crate) fn set_remaining_bytes(&self, remaining_bytes: u64) {
         self.remaining_bytes
-            .store(remaining_bytes, Ordering::Relaxed);
+            .store(remaining_bytes, Ordering::Release);
     }
 }
 
