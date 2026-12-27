@@ -31,15 +31,22 @@ use crate::usage_limit_signal::{
     observe_codex_rate_limit_read, observe_codex_rate_limit_update,
 };
 
+struct LoadedThread {
+    last_seen: u64,
+    // True if this thread may still hold an earlier payer's allowance.
+    ambiguous: bool,
+}
+
 /// Codex replays a loaded thread's last limits even on a later turn that
 /// received no new limits. The notification names neither a thread nor a login.
 #[derive(Default)]
 pub(super) struct QuotaThreads {
-    // False until a change of payer makes this particular thread ambiguous.
-    loaded: BTreeMap<String, bool>,
+    loaded: BTreeMap<String, LoadedThread>,
     // A retained process can have conversations we have not seen on this dial.
     unknown: bool,
     revision: u64,
+    // Listings started before a login, close, overflow or accepted list are stale.
+    oldest_listing: u64,
     // Coalesce close notifications while one listing is already on this dial.
     checking_dial: Option<u64>,
     check_requested: Option<u64>,
@@ -49,11 +56,31 @@ impl QuotaThreads {
     /// Remember a thread before it can report a cached token count.
     pub(super) fn loaded(&mut self, id: &str) {
         self.revision += 1;
-        if self.loaded.len() >= LOADED_THREADS_PAGE_BOUND * LOADED_THREADS_PAGE_LIMIT as usize {
-            self.unknown |= !self.loaded.contains_key(id);
+        self.remember(id, self.unknown);
+    }
+
+    fn remember(&mut self, id: &str, ambiguous: bool) {
+        if let Some(thread) = self.loaded.get_mut(id) {
+            thread.last_seen = self.revision;
+        } else if self.loaded.len()
+            >= LOADED_THREADS_PAGE_BOUND * LOADED_THREADS_PAGE_LIMIT as usize
+        {
+            self.unknown = true;
+            self.oldest_listing = self.revision;
         } else {
-            self.loaded.entry(id.to_owned()).or_insert(self.unknown);
+            self.loaded.insert(
+                id.to_owned(),
+                LoadedThread {
+                    last_seen: self.revision,
+                    ambiguous,
+                },
+            );
         }
+    }
+
+    fn invalidate_listings(&mut self) {
+        self.revision += 1;
+        self.oldest_listing = self.revision;
     }
 
     /// A retained process may have served another login before the daemon rejoined.
@@ -63,13 +90,13 @@ impl QuotaThreads {
     }
 
     fn change_payer(&mut self) {
-        self.revision += 1;
-        for earlier in self.loaded.values_mut() {
-            *earlier = true;
+        self.invalidate_listings();
+        for thread in self.loaded.values_mut() {
+            thread.ambiguous = true;
         }
     }
 
-    /// A concurrent load or login invalidates a listing as evidence of unload.
+    /// Mark the start of a listing before requesting its first page.
     pub(super) fn revision(&self) -> u64 {
         self.revision
     }
@@ -77,23 +104,27 @@ impl QuotaThreads {
     /// Only a successful loaded-thread list proves an old cache left. A close can
     /// be stale, and a fresh allowance read never clears Codex's per-thread state.
     pub(super) fn listed(&mut self, revision: u64, ids: &[String]) {
-        if self.revision != revision {
+        if revision < self.oldest_listing || revision > self.revision {
             return;
         }
         self.check_requested = None;
-        let prior = mem::take(&mut self.loaded);
-        let unknown = mem::take(&mut self.unknown);
-        self.revision += 1;
+        self.invalidate_listings();
+        // Keep each thread seen since the request, even if missing from the
+        // reply. Its activity says nothing about another thread's absence.
         for id in ids {
-            self.loaded(id);
-            if let Some(earlier) = self.loaded.get_mut(id) {
-                *earlier = prior.get(id).copied().unwrap_or(unknown);
+            if let Some(thread) = self.loaded.get_mut(id) {
+                thread.last_seen = self.revision;
             }
+        }
+        self.loaded.retain(|_, thread| thread.last_seen > revision);
+        let unknown = mem::take(&mut self.unknown);
+        for id in ids {
+            self.remember(id, unknown);
         }
     }
 
     fn ambiguous(&self) -> bool {
-        self.unknown || self.loaded.values().any(|earlier| *earlier)
+        self.unknown || self.loaded.values().any(|thread| thread.ambiguous)
     }
 }
 
@@ -368,7 +399,7 @@ impl CodexService {
         {
             return;
         }
-        threads.revision += 1;
+        threads.invalidate_listings();
         let mut requested = threads.revision;
         threads.check_requested = Some(requested);
         if threads.checking_dial.replace(dial) == Some(dial) {
