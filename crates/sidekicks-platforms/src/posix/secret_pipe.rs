@@ -38,6 +38,15 @@ pub(crate) fn make_secret_pipe(secret: &[u8]) -> io::Result<OwnedFd> {
 /// standard streams, descriptors already marked close-on-exec, other file types
 /// and a different reported UID.
 pub(crate) fn inherited_pipe(descriptor: RawFd) -> io::Result<File> {
+    let pipe = inherited_file(descriptor)?;
+    if !pipe.metadata()?.file_type().is_fifo() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(pipe)
+}
+
+/// Secures the original across exec and duplicates only a caller-owned inherited descriptor.
+pub(crate) fn inherited_file(descriptor: RawFd) -> io::Result<File> {
     if descriptor <= libc::STDERR_FILENO {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -62,10 +71,9 @@ pub(crate) fn inherited_pipe(descriptor: RawFd) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: this successful duplication gave us sole ownership of copy.
-    let pipe = unsafe { File::from_raw_fd(copy) };
-    let info = pipe.metadata()?;
-    if !info.file_type().is_fifo() || info.uid() != getuid().as_raw() {
+    let file = unsafe { File::from_raw_fd(copy) };
+    if file.metadata()?.uid() != getuid().as_raw() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    Ok(pipe)
+    Ok(file)
 }

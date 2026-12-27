@@ -1,6 +1,6 @@
 # Linux sandbox programs
 
-The Linux service carries two independent executables for providers that use them. On first start they work offline in a native home or in a WSL distribution. A static musl build runs on both musl and glibc systems. Distribution packages depend on their own libraries, and the available third-party static builds predate upstream fixes. Building from source lets us pin the programs and their linked libraries together.
+The Linux service carries two independent provider tools and a small [command entry](prefix.c). The entry starts the service's command wrapper with a clean environment. It is a separate executable because a dynamic loader could otherwise act on a local server's environment before the wrapper could check its permission. On first start they work offline in a native home or in a WSL distribution. A static musl build runs on both musl and glibc systems. Distribution packages depend on their own libraries, and the available third-party static builds predate upstream fixes. Building from source lets us pin the programs and their linked libraries together.
 
 ## Build inputs
 
@@ -13,7 +13,7 @@ The unmodified archives and license texts are under [vendor](../../vendor/). The
 | [musl 1.2.6](https://distfiles.alpinelinux.org/distfiles/v3.25/musl-1.2.6.tar.gz) | [Alpine's source checksum](https://github.com/alpinelinux/aports/blob/3.25-stable/main/musl/APKBUILD) | MIT and accompanying notices |
 | [libcap 2.78](https://www.kernel.org/pub/linux/libs/security/linux-privs/libcap2/libcap-2.78.tar.xz) | [Kernel.org checksums](https://www.kernel.org/pub/linux/libs/security/linux-privs/libcap2/sha256sums.asc) | BSD-3-Clause with [copyright notices](libcap-copyright.txt) |
 
-Keep these four archives, notices and both scripts available with the corresponding distributed version. Both the compressed files and the installed programs travel with their license texts. The service runs the programs as separate processes.
+Keep these four archives, notices and both scripts available with the corresponding distributed version. All three programs travel with their license texts. The command entry links only musl. Its small executable stays uncompressed for copying directly into a protected command channel. The service runs the programs as separate processes.
 
 ## Prepare a Linux build
 
@@ -21,4 +21,4 @@ Run `sh tools/sandbox/build.sh` at the repository root before compiling the Linu
 
 The script pins the multi-architecture image by digest. It builds at a fixed path and date, checks the executables' architectures and static linkage, then verifies the gzip round trip. The image digest covers the base system. Each target records the installed compiler and tool versions in `packages.txt` because Alpine updates its package index independently.
 
-For an update, replace the archives and notices, confirm the upstream digests, and update the source list, compilation paths and versions in [the Linux package table](../../crates/sidekicks-platforms/src/linux/sandbox_programs.rs). Build twice with matching package versions. Compare the compressed copies and `programs/SHA256SUMS` before committing the complete `programs/` folder. The service reads that same list to verify each uncompressed executable at installation.
+For an update, replace the archives and notices, confirm the upstream digests, and update the source list, compilation paths and versions in [the Linux package table](../../crates/sidekicks-platforms/src/linux/sandbox_programs.rs). Build twice with matching package versions. Compare all three executables and `programs/SHA256SUMS` before committing the complete `programs/` folder. The service reads that same list to verify each uncompressed executable at installation.

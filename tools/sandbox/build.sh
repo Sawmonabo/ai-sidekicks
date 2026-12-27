@@ -27,13 +27,15 @@ for platform in amd64 arm64; do
     cp "$recipe/libcap-copyright.txt" "$stage/$arch/libcap.Copyright"
     podman run --rm --platform "linux/$platform" \
         -v "$PWD/vendor:/vendor:ro" -v "$PWD/$recipe/compile.sh:/compile.sh:ro" \
+        -v "$PWD/$recipe/prefix.c:/prefix.c:ro" \
         -v "$PWD/$stage/$arch:/out" "$image" sh /compile.sh "$arch"
 done
 
 # One checksum list for the uncompressed executables embedded in each Linux target.
 (
     cd "$stage"
-    sha256sum aarch64/bwrap aarch64/socat x86_64/bwrap x86_64/socat > SHA256SUMS
+    sha256sum aarch64/bwrap aarch64/socat aarch64/prefix \
+        x86_64/bwrap x86_64/socat x86_64/prefix > SHA256SUMS
     for program in */bwrap */socat; do
         gzip -n -9 -c "$program" > "$program.gz"
         gzip -dc "$program.gz" > "$program"

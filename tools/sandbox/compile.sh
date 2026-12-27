@@ -13,7 +13,7 @@ for source in /vendor/musl/musl-1.2.6.tar.gz /vendor/libcap/libcap-2.78.tar.xz \
     tar -xf "$source"
 done
 
-# Use the pinned libc archive and startup objects for both links.
+# Use the pinned libc archive and startup objects for all three links.
 (
     cd musl-1.2.6
     ./configure --prefix=/usr --disable-shared
@@ -34,7 +34,10 @@ meson setup build bubblewrap-0.13.1 --buildtype=minsize --wrap-mode=nodownload \
 meson compile -C build bwrap
 strip -o /out/bwrap build/bwrap
 
-for program in /out/socat /out/bwrap; do
+cc -std=c17 -Os -Wall -Wextra -Werror -static-pie -o /out/prefix /prefix.c
+strip /out/prefix
+
+for program in /out/socat /out/bwrap /out/prefix; do
     readelf -hld "$program" > headers
     case "$1" in
         aarch64) grep -q 'Machine:.*AArch64' headers ;;
