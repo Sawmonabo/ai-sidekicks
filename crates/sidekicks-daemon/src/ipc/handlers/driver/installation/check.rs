@@ -14,7 +14,7 @@ use sidekicks_provider::command_search::typed_command;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::install_table::ProviderCommandLookup;
-use sidekicks_provider::driver::session_control::ProviderBuildChange;
+use sidekicks_provider::driver::session_control::ProviderBuildTarget;
 use sidekicks_provider::installation::{
     CheckedBuild, CommandTarget, StoredPlaceReading, installation_environment, read_build,
     read_place_reading, record_check, record_update,
@@ -269,7 +269,7 @@ impl Installations {
             .await
     }
 
-    /// Stores an observation under the command lock and moves sessions if the build changed.
+    /// Stores an observation under the command lock and reconciles live builds.
     pub(in crate::ipc::handlers::driver) async fn commit_check(
         self: &Arc<Self>,
         key: &Key,
@@ -409,18 +409,18 @@ impl Installations {
         if refresh_build || (refresh && (key.1.is_none() || installed.is_some())) {
             self.refresher.refresh_now().await;
         }
-        if let Some((from_version, to_version)) = change {
+        // A session can still run an earlier build after a failed move. The
+        // installation history alone cannot identify the session's version.
+        if let Some(to_version) = after {
             self.providers
                 .lookup(&key.0)?
-                .move_to_provider_build(ProviderBuildChange {
+                .move_to_provider_build(ProviderBuildTarget {
                     place: match &key.1 {
                         Some(Place::Wsl(place)) => Some(place.clone()),
                         None | Some(Place::Windows(_)) => None,
                     },
-                    from_version: from_version.clone(),
                     to_version: to_version.clone(),
-                })
-                .await?;
+                });
         }
         Ok(installed)
     }

@@ -24,7 +24,7 @@ use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, DriverResumeResult, MoveSessionToForkParams,
-    MoveSessionToForkResult, ProviderBuildChange, ProviderSessionHandle, PurgeSessionParams,
+    MoveSessionToForkResult, ProviderBuildTarget, ProviderSessionHandle, PurgeSessionParams,
     ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt,
 };
 use sidekicks_provider::record_readers::filter_non_empty;
@@ -237,9 +237,9 @@ impl CodexDriver {
     /// Moves the sessions of each of the driver's services not serving the installed build onto
     /// it; run at every check, so a service a failed move left behind moves at the next. None is
     /// live before the session pieces are composed.
-    pub(crate) fn move_to_provider_build(&self, change: &ProviderBuildChange) {
+    pub(crate) fn reconcile_build(&self, target: &ProviderBuildTarget) {
         if let Some(parts) = self.parts.get() {
-            parts.recovery.move_to_provider_build(change);
+            parts.recovery.move_to_provider_build(target);
         }
     }
 

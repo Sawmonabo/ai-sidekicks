@@ -19,7 +19,7 @@ use sidekicks_provider::driver::rewind::{
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, DriverResumeResult, MoveSessionToForkParams, MoveSessionToForkResult,
-    NameSessionParams, ProviderBuildChange, PurgeSessionParams, ResumeSessionParams,
+    NameSessionParams, ProviderBuildTarget, PurgeSessionParams, ResumeSessionParams,
     SessionCloseCause,
 };
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
@@ -312,15 +312,10 @@ impl ClaudeDriver {
         Ok(())
     }
 
-    /// Moves every live session onto the build that replaced the running one; none is live before
-    /// the session pieces are composed.
-    pub(crate) async fn move_to_provider_build(
-        &self,
-        change: ProviderBuildChange,
-    ) -> Result<(), DriverError> {
-        match self.composed_parts() {
-            Some(parts) => parts.restarts.move_to_provider_build(&change).await,
-            None => Ok(()),
+    /// Only live sessions need a move. A new session starts with the current command.
+    pub(crate) fn reconcile_build(&self, target: &ProviderBuildTarget) {
+        if let Some(parts) = self.composed_parts() {
+            parts.restarts.move_to_provider_build(target);
         }
     }
 

@@ -75,7 +75,7 @@ use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
     DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
     ExportHandoverBriefParams, ForkSessionParams, ForkedSession, KeptTurnsEnding,
-    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
+    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildTarget,
     ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams,
     ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt, RevokeRuleParams,
     SessionGoalParams, SettleHeldToolCallsParams, StartingLevel, StartingLevelParams,
@@ -451,11 +451,8 @@ impl ProviderDriver for ClaudeDriver {
         self.restart_session(params).boxed()
     }
 
-    fn move_to_provider_build(
-        &self,
-        change: ProviderBuildChange,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.move_to_provider_build(change).boxed()
+    fn move_to_provider_build(&self, target: ProviderBuildTarget) {
+        self.reconcile_build(&target);
     }
 
     fn purge_session(&self, params: PurgeSessionParams) -> BoxFuture<'_, Result<(), DriverError>> {

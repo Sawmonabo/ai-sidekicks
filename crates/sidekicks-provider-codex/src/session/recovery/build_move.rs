@@ -22,8 +22,9 @@ use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::CAN_LINK_A_SOCKET;
-use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderBuildChange};
-use sidekicks_provider::spawned_version::parse_cli_version_report;
+use sidekicks_provider::driver::session_control::{
+    DriverResumeResult, ProviderBuildChange, ProviderBuildTarget,
+};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -102,36 +103,42 @@ pub(super) struct MoveToward<'recovery> {
 enum ClaimedIdle<'slots> {
     /// Idle, held in its slot, on the conversation and the service named.
     Idle(CodexSessionClaim<'slots>, Box<CodexSessionReading>),
-    /// A turn is in flight; the slot is let go.
-    Busy,
+    /// The slot is let go until the session's work ends.
+    Busy(CodexTurnWait),
     /// The session closed or was established anew.
     Gone,
 }
 
 impl CodexServiceRecovery {
-    /// Moves every session on each of the driver's services that serves another build than the
-    /// installed one, `change`'s, onto it, each when its running reply ends or at once while idle,
-    /// and tells each session moved; the person's own service stays on the build it runs, and so
-    /// does one whose version did not parse, which no build compares with. Each call moves every
-    /// service not on the installed build, so one whose second could not start keeps serving and
-    /// is moved at the next call. Answers once every move is under way.
-    pub(crate) fn move_to_provider_build(self: &Arc<Self>, change: &ProviderBuildChange) {
-        for service in self.dependencies.services.services() {
-            if service.kind() == CodexServiceKind::Joined
-                || service
-                    .dependencies()
-                    .guest
-                    .as_ref()
-                    .map(|guest| &guest.place)
-                    != change.place.as_ref()
-                || service.kind() != CodexServiceKind::Terminal
-                    && service.attached_sessions().is_empty()
-                    && service.attached_agents().is_empty()
-                || !is_behind_build(&service, change.to_version.as_str())
-            {
+    /// Reconcile each managed home on every successful check. A failed start
+    /// leaves the owner behind. A failed transfer leaves just that queue behind.
+    pub(crate) fn move_to_provider_build(self: &Arc<Self>, target: &ProviderBuildTarget) {
+        let services = &self.dependencies.services;
+        for service in services.services() {
+            let Some(served) = managed_version(&service, target) else {
                 continue;
+            };
+            let backlog = services.transfer_sources(&service);
+            if served == target.to_version.as_str() {
+                // A previous promotion succeeded but a conversation could not
+                // move. Retry through the same per-queue worker, without a restart.
+                for from in backlog {
+                    if let Some(change) =
+                        target.change_from(managed_version(&from, target).as_deref())
+                    {
+                        self.schedule_source(&from, &service, Some(change.from_version.as_str()));
+                    }
+                }
+            } else if (service.kind() == CodexServiceKind::Terminal
+                || !service.attached_sessions().is_empty()
+                || !service.attached_agents().is_empty()
+                || backlog
+                    .iter()
+                    .any(|from| !from.attached_sessions().is_empty()))
+                && let Some(change) = target.change_from(Some(&served))
+            {
+                self.request_restart(&service, CodexServiceRestart::Beside(Some(change)));
             }
-            self.request_restart(&service, CodexServiceRestart::Beside(Some(change.clone())));
         }
     }
 
@@ -271,22 +278,35 @@ impl CodexServiceRecovery {
         replacement: &CodexService,
         change: Option<&ProviderBuildChange>,
     ) {
-        self.lock()
-            .replacement_changes
-            .insert(replacement.id(), change.cloned());
         let sources = if service.kind() == CodexServiceKind::Account {
             self.dependencies.services.transfer_sources(replacement)
         } else {
             vec![Arc::clone(service)]
         };
         for from in sources {
-            let sessions = from.attached_sessions();
-            if sessions.is_empty() {
-                self.retire_when_empty(&from);
-            }
-            for inbound in sessions {
-                self.schedule_transfer(inbound, &from, replacement.id(), change);
-            }
+            // Only the outgoing service's own queues ran its build. Other
+            // transfers take their source version directly from their service.
+            let earlier = change
+                .filter(|_| Arc::ptr_eq(service, &from))
+                .map(|change| change.from_version.as_str());
+            self.schedule_source(&from, replacement, earlier);
+        }
+    }
+
+    fn schedule_source(
+        self: &Arc<Self>,
+        from: &Arc<CodexService>,
+        replacement: &CodexService,
+        earlier: Option<&str>,
+    ) {
+        let sessions = from.attached_sessions();
+        if sessions.is_empty() {
+            self.retire_when_empty(from);
+            return;
+        }
+        let version = earlier.map(str::to_owned).or_else(|| serving_version(from));
+        for inbound in sessions {
+            self.schedule_transfer(inbound, from, replacement.id(), version.as_deref());
         }
     }
 
@@ -358,15 +378,15 @@ impl CodexServiceRecovery {
                 }
                 match self.claim_idle(&inbound).await {
                     ClaimedIdle::Idle(claim, _) => held.push((claim, inbound)),
-                    ClaimedIdle::Busy => {
-                        busy = Some(inbound);
+                    ClaimedIdle::Busy(wait) => {
+                        busy = Some((inbound, wait));
                         break;
                     }
                     ClaimedIdle::Gone => {}
                 }
             }
-            if let Some(busy) = busy {
-                let _settled = wait_for_codex_turns(&busy, CodexTurnWait::Idle, None).await;
+            if let Some((busy, wait)) = busy {
+                let _settled = wait_for_codex_turns(&busy, wait, None).await;
                 continue;
             }
             // A new enrollment could have completed during the idle checks.
@@ -422,32 +442,15 @@ impl CodexServiceRecovery {
                 continue;
             };
             let result = self.settle_resumed(service, &inbound, claim, outcome).await;
-            self.report_moved(service, &inbound, result, change).await;
+            self.report_moved(
+                service,
+                &inbound,
+                result,
+                change.map(|change| change.from_version.as_str()),
+            )
+            .await;
         }
         Ok(())
-    }
-
-    // The build change to tell a session that moved to `to` under `change`: from the build it
-    // left to the one `to` serves, where a later build move started `to`.
-    fn read_told_change(
-        &self,
-        change: Option<ProviderBuildChange>,
-        to: &CodexService,
-    ) -> Option<ProviderBuildChange> {
-        let started_by = self
-            .lock()
-            .replacement_changes
-            .get(&to.id())
-            .cloned()
-            .flatten();
-        match (change, started_by) {
-            (Some(left), Some(started_by)) => Some(ProviderBuildChange {
-                place: left.place,
-                from_version: left.from_version,
-                to_version: started_by.to_version,
-            }),
-            (change, started_by) => change.or(started_by),
-        }
     }
 
     // Retires `service` once it holds none, where a second service took its place on its home.
@@ -482,7 +485,10 @@ impl CodexServiceRecovery {
         })
         .await;
         match reading {
-            Ok(reading) if reading.is_turn_in_flight => ClaimedIdle::Busy,
+            Ok(reading) if reading.is_move_held && reading.service.is_serving() => {
+                ClaimedIdle::Busy(CodexTurnWait::Movable)
+            }
+            Ok(reading) if reading.is_turn_in_flight => ClaimedIdle::Busy(CodexTurnWait::Idle),
             Ok(reading) => ClaimedIdle::Idle(claim, Box::new(reading)),
             Err(_) => ClaimedIdle::Gone,
         }
@@ -564,23 +570,29 @@ impl CodexServiceRecovery {
         .await
     }
 
-    // Tells a session it moved to `change`'s build once its conversation resumed there.
+    // Record where the conversation actually landed, even after a later promotion.
     async fn report_moved(
         &self,
         service: &CodexService,
         inbound: &CodexSessionInboundSender,
         result: DriverResumeResult,
-        change: Option<&ProviderBuildChange>,
+        earlier: Option<&str>,
     ) {
         let session_id = inbound.session_id();
-        let is_resumed = matches!(result, DriverResumeResult::Resumed { .. });
-        let Some(change) = change.filter(|_| is_resumed) else {
+        let place = service
+            .dependencies()
+            .guest
+            .as_ref()
+            .map(|guest| guest.place.clone());
+        let Some(change) = ProviderBuildTarget::resumed(place, &result)
+            .and_then(|target| target.change_from(earlier))
+        else {
             return;
         };
         self.post_notice(
             service,
             session_id,
-            DESCRIPTOR.update_notice(session_id, change),
+            DESCRIPTOR.update_notice(session_id, &change),
         )
         .await;
     }
@@ -600,7 +612,6 @@ impl CodexServiceRecovery {
             {
                 return;
             }
-            state.replacement_changes.remove(&service.id());
         }
         let retiring = Arc::clone(service);
         let release = Arc::clone(&self.dependencies.release);
@@ -657,41 +668,35 @@ impl RestartMark {
                 .dependencies
                 .services
                 .home_service(&self.service.home().codex_home);
-            match home_service {
-                Some(home_service) if Arc::ptr_eq(&home_service, &self.service) => {
-                    state.restarting.insert(service_id, under_way);
+            // Re-read the process that actually owns the home. In-place
+            // restarts can have completed the joined request too.
+            let target = ProviderBuildTarget {
+                place: joined.place,
+                to_version: joined.to_version,
+            };
+            let Some((home_service, change)) = home_service.and_then(|service| {
+                let change = target.change_from(managed_version(&service, &target).as_deref())?;
+                Some((service, change))
+            }) else {
+                self.is_removed = true;
+                break (restarted, under_way.waiters);
+            };
+            restart = CodexServiceRestart::Beside(Some(change));
+            if !Arc::ptr_eq(&home_service, &self.service) {
+                self.is_removed = true;
+                drop(state);
+                if let Err(error) = &restarted {
+                    report_restart_failed(&self.service, error);
                 }
-                // The second this restart started already serves the joined change's build.
-                Some(home_service)
-                    if !is_behind_build(&home_service, joined.to_version.as_str()) =>
-                {
-                    self.is_removed = true;
-                    break (restarted, under_way.waiters);
-                }
-                Some(home_service) => {
-                    self.is_removed = true;
-                    drop(state);
-                    if let Err(error) = &restarted {
-                        report_restart_failed(&self.service, error);
-                    }
-                    self.recovery.enter_restart(
-                        &home_service,
-                        CodexServiceRestart::Beside(Some(joined)),
-                        under_way.waiters,
-                    );
-                    return;
-                }
-                // The home's service left it meanwhile, so the change has no service to run on.
-                None => {
-                    self.is_removed = true;
-                    break (restarted, under_way.waiters);
-                }
+                self.recovery
+                    .enter_restart(&home_service, restart, under_way.waiters);
+                return;
             }
+            state.restarting.insert(service_id, under_way);
             drop(state);
             if let Err(error) = &restarted {
                 report_restart_failed(&self.service, error);
             }
-            restart = CodexServiceRestart::Beside(Some(joined));
         };
         let heard = waiters
             .into_iter()
@@ -771,16 +776,26 @@ impl Drop for MoveToward<'_> {
     }
 }
 
-// Whether `service` serves a build other than `version`, both read as parsed versions; `false`
-// where either does not parse, since no build then compares with it.
-fn is_behind_build(service: &CodexService, version: &str) -> bool {
-    let served = service
-        .version_reading()
-        .and_then(|served| served.report.parsed_version);
-    let installed = parse_cli_version_report(&DESCRIPTOR, Some(version)).parsed_version;
-    served
-        .zip(installed)
-        .is_some_and(|(served, installed)| served != installed)
+// A queued restart may find another owner by the time it runs. A personally
+// owned server or another distribution never inherits the move.
+fn managed_version(service: &CodexService, target: &ProviderBuildTarget) -> Option<String> {
+    if !matches!(
+        service.kind(),
+        CodexServiceKind::Account | CodexServiceKind::Terminal
+    ) || service
+        .dependencies()
+        .guest
+        .as_ref()
+        .map(|guest| &guest.place)
+        != target.place.as_ref()
+    {
+        return None;
+    }
+    serving_version(service)
+}
+
+fn serving_version(service: &CodexService) -> Option<String> {
+    service.version_reading()?.report.parsed_version
 }
 
 fn report_restart_failed(service: &CodexService, error: &CodexError) {

@@ -74,7 +74,7 @@ use crate::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
     DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
     ExportHandoverBriefParams, ForkSessionParams, ForkedSession, KeptTurnsEnding,
-    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
+    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildTarget,
     ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams,
     ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt, RevokeRuleParams,
     SessionAccountPin, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
@@ -439,12 +439,9 @@ pub trait ProviderDriver:
         params: ResumeSessionParams,
     ) -> BoxFuture<'_, Result<DriverResumeResult, DriverError>>;
 
-    /// Moves every live session onto the provider build that replaced the running one, each when
-    /// its running reply ends or at once while idle.
-    fn move_to_provider_build(
-        &self,
-        change: ProviderBuildChange,
-    ) -> BoxFuture<'_, Result<(), DriverError>>;
+    /// Schedules moves for managed sessions on another build. Each move waits
+    /// for that session's work and reports its own outcome.
+    fn move_to_provider_build(&self, target: ProviderBuildTarget);
 
     /// Deletes the provider's own copy of each conversation the session opened, from every account
     /// home it ran in; a conversation that fails to delete fails the call after the rest were

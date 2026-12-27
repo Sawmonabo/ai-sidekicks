@@ -88,6 +88,8 @@ pub(crate) struct CodexSessionReading {
     pub(crate) needs_repair: bool,
     /// Whether a turn runs, starts or still ends, so a turn the daemon starts would fold into it.
     pub(crate) is_turn_in_flight: bool,
+    /// A service move must also wait for background work on this record.
+    pub(crate) is_move_held: bool,
     /// The named helper has an active run or a turn waiting to be attributed to one.
     pub(crate) is_helper_turn_in_flight: bool,
     /// The runs whose turns are live, one entry per live turn.
@@ -628,6 +630,7 @@ fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> C
         settled_selection: record.settled_selection(),
         needs_repair: record.needs_turn_repair(),
         is_turn_in_flight: record.is_turn_in_flight(None),
+        is_move_held: record.is_move_held(),
         is_helper_turn_in_flight: thread_id.is_some_and(|thread| {
             record.delivery.child_run_by_thread_id.contains_key(thread)
                 || record.delivery.waiting_helper_thread_ids.contains(thread)

@@ -13,7 +13,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
-use futures::future::join_all;
 use serde_json::json;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
@@ -26,15 +25,12 @@ use sidekicks_provider::driver::diagnostics::{
 };
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::ports::DriverPorts;
-use sidekicks_provider::driver::session_control::{
-    DriverResumeResult, ProviderBuildChange, ResumeSessionParams,
-};
+use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::run::delivery::InboundDelivery;
 use sidekicks_provider::run::state_entry::ProviderProcessExit;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::settle_all::settle_all;
 use tokio::sync::SetOnce;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -43,7 +39,7 @@ use self::account_move::{
     drop_waiting_account_move, take_waiting_account_move,
 };
 use self::ended_process::{ClaudeEndedConversation, ended_conversation_of};
-use self::relaunch::{ClaudeRelaunch, compose_claude_relaunch};
+use self::relaunch::compose_claude_relaunch;
 use crate::DESCRIPTOR;
 use crate::delivery::claude_delivery_origin;
 use crate::delivery::stream::ClaudeSessionStream;
@@ -56,6 +52,7 @@ use crate::session::state::{ClaudeLiveSettings, ClaudeSlotSettled, LiveClaudeSes
 use crate::session::waiting_changes::ClaudeWaitingChanges;
 
 pub(crate) mod account_move;
+mod build_move;
 pub(crate) mod ended_process;
 pub(crate) mod relaunch;
 
@@ -64,9 +61,8 @@ pub(crate) mod relaunch;
 struct ClaudeRestartTable {
     crash_windows: HashMap<SessionId, CrashWindow>,
     restarting: HashMap<SessionId, ClaudeRestartStage>,
-    // The build each busy session moves to when its turn settles or a command's hold on it is let
-    // go with no turn of its own.
-    pending_build_moves: HashMap<SessionId, ProviderBuildChange>,
+    // The latest requested build while a turn, command or relaunch still holds the session.
+    pending_build_moves: HashMap<SessionId, build_move::PendingBuild>,
     // The moves of each session onto another account: its relaunch onto one, and the move that
     // waits for its turn to settle, for a command's hold on it to be let go with no turn of its
     // own, or for that relaunch to end.
@@ -385,7 +381,7 @@ impl ClaudeSessionRestarts {
     /// background work running. Called where such a moment comes: a change to the session's rules
     /// or level, a turn's hold let go, and each frame read, which may end the last background work.
     pub(crate) fn start_owed_relaunch(self: &Arc<Self>, live: &Arc<LiveClaudeSession>) {
-        if !self.take_due_relaunch(live) {
+        if self.start_waiting_build(live) || !self.take_due_relaunch(live) {
             return;
         }
         let (restarts, live) = (Arc::clone(self), Arc::clone(live));
@@ -492,42 +488,6 @@ impl ClaudeSessionRestarts {
         is_held
     }
 
-    /// Moves every live session onto the build that replaced the running one: an idle one at once,
-    /// a busy one when its turn settles or a command's hold on it is let go with no turn of its
-    /// own, each told with a `providerUpdated` notice. The idle ones move together, so one that
-    /// fails strands none of the rest; fails with every failure once all have moved.
-    pub(crate) async fn move_to_provider_build(
-        self: &Arc<Self>,
-        change: &ProviderBuildChange,
-    ) -> Result<(), DriverError> {
-        let mut idle = Vec::new();
-        for live in self.slots.live_sessions() {
-            if live
-                .spawn_bound_legs
-                .guest
-                .as_ref()
-                .map(|guest| &guest.place)
-                != change.place.as_ref()
-            {
-                continue;
-            }
-            // Read under the table's lock, which the start of a parked move takes, so a move
-            // parked as the turn is let go is taken then.
-            let mut table = lock(&self.table);
-            if self.routes.is_turn_held(live.session_id) {
-                table
-                    .pending_build_moves
-                    .insert(live.session_id, change.clone());
-            } else {
-                idle.push(live);
-            }
-        }
-        let moves = join_all(idle.iter().map(|live| self.move_to_build(live, change))).await;
-        settle_all(moves, "moving Claude Code sessions to the new build")
-            .map(drop)
-            .map_err(|failures| DriverError::Internal(Box::new(failures)))
-    }
-
     /// Starts the account move or build move parked for `live`'s turn where nothing holds that
     /// turn now, as after its turn settled or after a command's hold was let go with no turn of
     /// its own, the account move's relaunch landing on the build installed now too, and with
@@ -535,38 +495,18 @@ impl ClaudeSessionRestarts {
     /// for its own release.
     pub(crate) fn start_moves_waiting_for_turn(self: &Arc<Self>, live: &Arc<LiveClaudeSession>) {
         let session_id = live.session_id;
-        let (is_account_move, build_change) = {
-            // Read under the table's lock, as a move asked meanwhile reads it, so each move either
-            // parks for a turn still held or goes now.
+        let move_account = {
             let mut table = lock(&self.table);
             if self.routes.is_turn_held(session_id) {
                 return;
             }
-            if take_waiting_account_move(&mut table, session_id) {
-                (true, None)
-            } else {
-                (false, table.pending_build_moves.remove(&session_id))
-            }
+            take_waiting_account_move(&mut table, session_id)
         };
-        if is_account_move {
+        if move_account {
             self.spawn_account_relaunches(session_id);
-            return;
-        }
-        let Some(change) = build_change else {
+        } else {
             self.start_owed_relaunch(live);
-            return;
-        };
-        let (restarts, live) = (Arc::clone(self), Arc::clone(live));
-        tokio::spawn(async move {
-            if let Err(error) = restarts.move_to_build(&live, &change).await {
-                record_unheard_claude_failure(
-                    DriverDiagnosticKind::ProcessReportFailed,
-                    live.session_id,
-                    "the move to a new provider build",
-                    &error,
-                );
-            }
-        });
+        }
     }
 
     /// Records that the session's process runs again, and tells the person once where a crash
@@ -598,31 +538,6 @@ impl ClaudeSessionRestarts {
             )
             .await;
         }
-    }
-
-    // Ends the process the way a close does and resumes its conversation on the new build.
-    async fn move_to_build(
-        &self,
-        live: &Arc<LiveClaudeSession>,
-        change: &ProviderBuildChange,
-    ) -> Result<(), DriverError> {
-        let session_id = live.session_id;
-        lock(&self.table).pending_build_moves.remove(&session_id);
-        let Some((relaunching, answer)) = self.relaunch(live, ClaudeRelaunch::Build).await? else {
-            return Ok(());
-        };
-        let is_resumed = matches!(answer.result, DriverResumeResult::Resumed { .. });
-        if !is_resumed {
-            self.report_gone(session_id);
-        }
-        self.record_relaunch(session_id, answer).await?;
-        // A carried account watch can hand back this binding only after it exists.
-        drop(relaunching);
-        if is_resumed {
-            self.post_notice(session_id, DESCRIPTOR.update_notice(session_id, change))
-                .await;
-        }
-        Ok(())
     }
 
     /// Claim the same live process only between turns, keeping its resume settings.
@@ -861,13 +776,15 @@ impl ClaudeSessionRestarts {
     fn take_due_relaunch(&self, live: &LiveClaudeSession) -> bool {
         live.launch_held.take_due(
             || self.routes.is_turn_held(live.session_id),
-            || {
-                self.establishment
-                    .upgrade()
-                    .and_then(|establishment| establishment.streams.get(live.session_id))
-                    .is_some_and(|stream| stream.has_background_work())
-            },
+            || self.has_background_work(live),
         )
+    }
+
+    fn has_background_work(&self, live: &LiveClaudeSession) -> bool {
+        self.establishment
+            .upgrade()
+            .and_then(|establishment| establishment.streams.get(live.session_id))
+            .is_some_and(|stream| stream.has_background_work())
     }
 
     /// Marks the session relaunching until the mark drops.

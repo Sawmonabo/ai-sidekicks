@@ -548,6 +548,17 @@ impl CodexSessionRecord {
             || self.is_turn_besides_compaction_in_flight(opening_turn_id)
     }
 
+    /// A resumed lead can be waiting for an answer without holding a live
+    /// turn. Keep its routes and any background work on this process.
+    pub(crate) fn is_move_held(&self) -> bool {
+        self.is_turn_in_flight(None)
+            || self.held_lead_run_id.is_some()
+            || self.owed_continuation.is_some()
+            || !self.delivery.running_command_by_item_id.is_empty()
+            || !self.delivery.child_run_by_thread_id.is_empty()
+            || !self.delivery.waiting_helper_thread_ids.is_empty()
+    }
+
     /// Whether a turn other than the person's compaction's runs, is starting or is still ending,
     /// or one Codex started by itself is opening or runs with no run. The opening of
     /// `opening_turn_id` itself does not count.

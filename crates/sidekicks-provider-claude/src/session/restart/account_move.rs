@@ -538,7 +538,7 @@ impl ClaudeSessionRestarts {
         let previous = live.admitted_provider_account_id();
         let mut relaunch = self.retire_for_relaunch(close, &live).await;
         // The relaunch resumes on the build installed now, so a build move that waited lands here.
-        let build_change = lock(&self.table).pending_build_moves.remove(&session_id);
+        let pending_build = lock(&self.table).pending_build_moves.remove(&session_id);
         // Resolve the person's target after the old process drains. Driver requests already
         // resolved their exact binding at dispatch. On a failed read resume on the old payer.
         let moved = async {
@@ -611,9 +611,11 @@ impl ClaudeSessionRestarts {
         }
         // A move that was not written leaves the session resumed on its own account.
         let relaunched = moved.and(relaunched);
+        let build_change =
+            pending_build.and_then(|pending| pending.change.landed_on(&answer.result));
         self.record_relaunch(session_id, answer).await?;
         drop(relaunching);
-        if is_resumed && let Some(change) = &build_change {
+        if let Some(change) = &build_change {
             self.post_notice(
                 session_id,
                 crate::DESCRIPTOR.update_notice(session_id, change),

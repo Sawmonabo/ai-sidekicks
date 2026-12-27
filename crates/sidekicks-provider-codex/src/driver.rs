@@ -77,7 +77,7 @@ use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
     DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
     ExportHandoverBriefParams, ForkSessionParams, ForkedSession, KeptTurnsEnding,
-    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
+    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildTarget,
     ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, RefreshRulesParams,
     ResumeSessionParams, ResumedBinding, ResumedRequests, ResumedRunHalt, RevokeRuleParams,
     RuleFileChange, SessionGoalAction, SessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
@@ -421,12 +421,8 @@ impl ProviderDriver for CodexDriver {
         self.restart_session(params).boxed()
     }
 
-    fn move_to_provider_build(
-        &self,
-        change: ProviderBuildChange,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        self.move_to_provider_build(&change);
-        ready(Ok(())).boxed()
+    fn move_to_provider_build(&self, target: ProviderBuildTarget) {
+        self.reconcile_build(&target);
     }
 
     fn purge_session(&self, params: PurgeSessionParams) -> BoxFuture<'_, Result<(), DriverError>> {

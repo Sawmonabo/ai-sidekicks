@@ -16,7 +16,9 @@ use sidekicks_provider::driver::error_causes::{
     failed_resume, failed_resume_error, session_process_unavailable,
 };
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
-use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
+use sidekicks_provider::driver::session_control::{
+    DriverResumeResult, ProviderBuildChange, ResumeSessionParams,
+};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_std::mutex_lock::lock;
@@ -33,7 +35,7 @@ use crate::session::ultracode::relaunch_claude_options;
 /// Which change needs a fresh process on the same conversation.
 pub(super) enum ClaudeRelaunch {
     /// A build move opens a fresh binding.
-    Build,
+    Build(ProviderBuildChange),
     /// Apply values held from the last start.
     StartChange,
     /// An unsent opening needs a different agent prompt on its selected model.
@@ -184,14 +186,28 @@ impl ClaudeSessionRestarts {
         reason: ClaudeRelaunch,
     ) -> Result<Option<(ClaudeRelaunchMark<'_>, ClaudeResumeAnswer)>, DriverError> {
         self.check_live_writer(live).await?;
-        let is_recorded = matches!(reason, ClaudeRelaunch::Build);
+        let is_recorded = matches!(reason, ClaudeRelaunch::Build(_));
         // Installation can make the slot live before the stream and binding are registered.
         let Some((stream, relaunching, close)) = self
             .after_settlement(live.session_id, |table, _| {
                 let stream = self.live_stream(live);
                 let draining = stream.as_ref().map(Arc::downgrade).unwrap_or_default();
-                let reserve = || self.reserve_relaunch_in(table, live, draining);
-                let (mark, close) = if let ClaudeRelaunch::Model {
+                let (mark, close) = if let ClaudeRelaunch::Build(change) = &reason {
+                    // The writer check can overlap a new turn or a newer target.
+                    let id = live.session_id;
+                    let pending = table.pending_build_moves.get_mut(&id)?;
+                    if pending.change != *change {
+                        return None;
+                    }
+                    pending.checking = false;
+                    if self.has_background_work(live) {
+                        return None;
+                    }
+                    self.routes.with_idle_turn(id, || {
+                        table.pending_build_moves.remove(&id);
+                        self.reserve_relaunch_in(table, live, draining)
+                    })??
+                } else if let ClaudeRelaunch::Model {
                     admission, turn, ..
                 } = &reason
                 {
@@ -200,9 +216,11 @@ impl ClaudeSessionRestarts {
                     {
                         return None;
                     }
-                    self.routes.with_idle_turn(live.session_id, reserve)??
+                    self.routes.with_idle_turn(live.session_id, || {
+                        self.reserve_relaunch_in(table, live, draining)
+                    })??
                 } else {
-                    reserve()?
+                    self.reserve_relaunch_in(table, live, draining)?
                 };
                 Some((stream, mark, close))
             })

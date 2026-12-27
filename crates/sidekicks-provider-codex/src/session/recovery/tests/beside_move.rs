@@ -254,6 +254,7 @@ async fn run_a_busy_session(
                     settled_selection: None,
                     needs_repair: false,
                     is_turn_in_flight,
+                    is_move_held: is_turn_in_flight,
                     is_helper_turn_in_flight: false,
                     live_turn_runs: Vec::new(),
                     is_thread_loaded: true,

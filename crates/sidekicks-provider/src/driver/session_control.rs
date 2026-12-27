@@ -29,7 +29,6 @@ use sidekicks_contracts::provider::driver::length_limits::{
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
-use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -52,6 +51,7 @@ use crate::driver::idle_sleep::KeptSchedule;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
 use crate::driver::session_control::held_run_continue::HeldRunContinue;
 
+mod build;
 mod effort;
 mod fork;
 mod halt;
@@ -62,6 +62,7 @@ mod rules;
 mod starting_level;
 mod subagent_policy;
 
+pub use self::build::{ProviderBuildChange, ProviderBuildTarget};
 pub use self::effort::{RequestedEffort, check_effort_toggle, conversation_key};
 pub use self::fork::{
     CopiedPrompts, ForkSessionParams, ForkSettlement, ForkedSession, MoveSessionToForkParams,
@@ -497,17 +498,6 @@ pub struct SessionGoalParams {
     pub target: SessionGoalTarget,
     /// The requested operation.
     pub action: SessionGoalAction,
-}
-
-/// The provider build a driver's sessions move from and to, as each build printed its version.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProviderBuildChange {
-    /// Only sessions in this distribution move. Absent for the native command.
-    pub place: Option<sidekicks_contracts::place::WslPlace>,
-    /// The version the sessions ran on.
-    pub from_version: ProviderVersion,
-    /// The version they move to.
-    pub to_version: ProviderVersion,
 }
 
 /// One provider conversation a session opened, by handle and account, and the recovery data kept

@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderBuildChange};
+use sidekicks_provider::driver::session_control::DriverResumeResult;
 
 use super::{
-    ClaimedIdle, CodexServiceRecovery, MoveToward, report_restart_failed, wait_for_agents,
+    ClaimedIdle, CodexServiceRecovery, MoveToward, report_restart_failed, serving_version,
+    wait_for_agents,
 };
-use crate::run::turn_end_waiters::CodexTurnWait;
 use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::wait_for_codex_turns;
@@ -66,7 +66,7 @@ impl CodexServiceRecovery {
         inbound: CodexSessionInboundSender,
         from: &Arc<CodexService>,
         promoted: CodexServiceId,
-        change: Option<&ProviderBuildChange>,
+        earlier: Option<&str>,
     ) {
         let mut state = self.lock();
         let moves = state.transfers.entry(inbound.session_id()).or_default();
@@ -82,12 +82,12 @@ impl CodexServiceRecovery {
             released: false,
         };
         let mut from = Arc::clone(from);
-        let mut change = change.cloned();
+        let mut earlier = earlier.map(str::to_owned);
         self.dependencies.tasks.spawn(async move {
             loop {
                 from = mark
                     .recovery
-                    .move_when_idle(&mark.inbound, from, &mut change, &mut mark.observed)
+                    .move_when_idle(&mark.inbound, from, &mut earlier, &mut mark.observed)
                     .await;
                 if !mark.finish(Some(&from)) {
                     return;
@@ -101,7 +101,7 @@ impl CodexServiceRecovery {
         &self,
         inbound: &CodexSessionInboundSender,
         mut from: Arc<CodexService>,
-        change: &mut Option<ProviderBuildChange>,
+        earlier: &mut Option<String>,
         observed: &mut CodexServiceId,
     ) -> Arc<CodexService> {
         loop {
@@ -180,7 +180,7 @@ impl CodexServiceRecovery {
                     } else {
                         None
                     };
-                    let told = self.read_told_change(change.take(), &to);
+                    let left = earlier.take().or_else(|| serving_version(&from));
                     let resumed = match self.move_claimed(inbound, &from, &to, *reading).await {
                         Some(outcome) => {
                             Some(self.settle_resumed(&to, inbound, claim, outcome).await)
@@ -199,18 +199,16 @@ impl CodexServiceRecovery {
                         to.detach_session(inbound);
                     }
                     drop(toward);
-                    self.report_moved(&to, inbound, result, told.as_ref()).await;
+                    self.report_moved(&to, inbound, result, left.as_deref())
+                        .await;
                     if !is_resumed {
                         break;
                     }
                     self.retire_when_empty(&from);
                     from = to;
                 }
-                ClaimedIdle::Busy => {
-                    if wait_for_codex_turns(inbound, CodexTurnWait::Idle, None)
-                        .await
-                        .is_err()
-                    {
+                ClaimedIdle::Busy(wait) => {
+                    if wait_for_codex_turns(inbound, wait, None).await.is_err() {
                         break;
                     }
                 }

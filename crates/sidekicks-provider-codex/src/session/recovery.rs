@@ -123,9 +123,6 @@ struct RecoveryState {
     moving_toward: HashMap<CodexServiceId, usize>,
     // A session id can outlive a closed queue. Only the same queue shares a move.
     transfers: HashMap<SessionId, Vec<CodexSessionInboundSender>>,
-    // The build change each service a build move started beside another was started for, which a
-    // session reaching it from an older service is told of.
-    replacement_changes: HashMap<CodexServiceId, Option<ProviderBuildChange>>,
     // The services whose requested restart has not ended, so a second request joins it.
     restarting: HashMap<CodexServiceId, ServiceRestart>,
     // The terminal services whose replacement a restart asked for has not taken their place, each
@@ -178,7 +175,6 @@ impl CodexServiceRecovery {
         state.owed_restart_notices.remove(&id);
         state.turn_ends.remove(&id);
         state.restart_waits.remove(&id);
-        state.replacement_changes.remove(&id);
         state.retiring.remove(&id);
     }
 

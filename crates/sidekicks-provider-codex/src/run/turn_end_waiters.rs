@@ -37,6 +37,8 @@ pub(crate) enum CodexTurnWait {
     TurnInFlight,
     /// No turn to run, start, still end or open its run, so the session is idle.
     Idle,
+    /// The session can leave its service without interrupting background work.
+    Movable,
     /// The person's compaction `compaction_id` no longer waiting for its turn: it holds one, or
     /// it ended.
     CompactionTurnTaken {
@@ -199,6 +201,7 @@ impl CodexTurnWait {
                 record.active_turns.is_empty()
             }
             Self::Idle => record.is_turn_in_flight(None),
+            Self::Movable => record.is_move_held(),
             Self::CompactionTurnTaken { compaction_id } => {
                 is_compaction_waiting_for_turn(record, *compaction_id)
             }
