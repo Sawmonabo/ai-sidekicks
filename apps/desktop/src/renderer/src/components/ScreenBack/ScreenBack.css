@@ -3,9 +3,17 @@
   align-items: center;
   gap: var(--meridian-space-1);
   align-self: flex-start;
+  min-inline-size: 0;
+  max-inline-size: 100%;
   margin-inline-start: env(titlebar-area-x, 0px);
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
+}
+
+.meridian-screen-back > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .meridian-screen-back:hover {

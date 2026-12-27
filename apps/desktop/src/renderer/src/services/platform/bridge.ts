@@ -11,8 +11,8 @@ import type { TransportReconnectSignal } from "../transport/reconnect.js";
 import type { ClockLocale } from "./clock-locale.js";
 import type { PendingClipboardCopies } from "./clipboard/pending-copies.js";
 
-/** Which bridge the window is running against. Rendered, never inferred. */
-export type PlatformBridgeSource = "live" | "fixture";
+/** The selected desktop, fixture or browser host. Rendered, never inferred. */
+export type PlatformBridgeSource = "live" | "fixture" | "web";
 
 /** The bridge a window holds: the host's capabilities and the signals every host answers. */
 export interface PlatformBridge extends Omit<PreloadApi, "daemon"> {

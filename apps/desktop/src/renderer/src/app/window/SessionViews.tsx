@@ -44,6 +44,7 @@ export function SessionViews({
   readonly windows: WindowStores;
 }): React.JSX.Element {
   const { frameStore } = context;
+  const isWeb = context.bridge.source === "web";
   const isBehindList = useWindowStore(frameStore, isScreenBehindList);
   const isFrameFolded = useWindowStore(frameStore, (state) => state.isFrameFolded);
   const { views, focused } = useWindowStore(frameStore, (state) => state.layout);
@@ -68,11 +69,12 @@ export function SessionViews({
     );
   };
   const movesFor = (view: SessionView, index: number): readonly MoveChoice[] | undefined => {
-    if (!coarse || !routeSessionId(view.route)) return undefined;
+    if (!coarse || isFrameFolded || !routeSessionId(view.route)) return undefined;
     const moves: MoveChoice[] = [];
     if (index > 0) moves.push({ label: "Move left", move: () => move(view.id, index - 1) });
     if (index + 1 < views.length)
       moves.push({ label: "Move right", move: () => move(view.id, index + 1) });
+    if (isWeb) return moves;
     for (const [number, target] of windows.viewDestinations(frameStore).entries()) {
       const title = target.openWindow.window.document.title;
       moves.push({
@@ -89,18 +91,24 @@ export function SessionViews({
     clock,
     {
       isHandleRequired: true,
-      beyond: {
-        ...drag.beyond,
-        onDrop: (key, release) => {
-          drag.beyond.onDrop(key, release);
-          reorder.settle();
+      ...(!isWeb && {
+        beyond: {
+          ...drag.beyond,
+          onDrop: (key, release) => {
+            drag.beyond.onDrop(key, release);
+            reorder.settle();
+          },
         },
-      },
+      }),
     },
   );
   return (
     <PaneEdgeDragContext value={edgeDrag}>
-      <div ref={scroll} className="meridian-session-views" {...drag.events}>
+      <div
+        ref={scroll}
+        className="meridian-session-views"
+        {...(!isWeb && !isFrameFolded && drag.events)}
+      >
         {views.map((view, index) => (
           <View
             key={view.id}
@@ -109,7 +117,7 @@ export function SessionViews({
             context={context}
             windows={windows}
             isFocused={!isBehindList && index === focused}
-            neighbor={views[index + 1]}
+            neighbor={isFrameFolded ? undefined : views[index + 1]}
             shareUnit={shareUnit}
             moves={movesFor(view, index)}
             register={reorder.itemRef(view.id)}
@@ -167,10 +175,9 @@ function View({
   );
   const [paneFloor, setFloor] = useState(0);
   const paneWindows =
-    sessionId === undefined
+    sessionId === undefined || context.bridge.source === "web"
       ? undefined
       : {
-          setFloor,
           registerDetach: (act: () => void) => windows.registerDetach(frameStore, act),
           detach: (address: BlockPaneAddress) => windows.showPane(sessionId, address, "detach"),
           raise: (address: BlockPaneAddress | undefined) => {
@@ -208,10 +215,14 @@ function View({
       id={id}
       ref={attach}
       data-session-view={view.id}
+      inert={actions.isFrameFolded && !isFocused}
       className="meridian-session-views__view"
       style={{
         flexGrow: `var(${LIVE_GROW_PROPERTY}, ${String(view.width / shareUnit)})`,
-        minWidth: `calc(var(--meridian-conversation-floor) + ${String(sessionId ? paneFloor : 0)}rem)`,
+        display: actions.isFrameFolded && !isFocused ? "none" : undefined,
+        minWidth: actions.isFrameFolded
+          ? 0
+          : `calc(var(--meridian-conversation-floor) + ${String(sessionId ? paneFloor : 0)}rem)`,
       }}
       tabIndex={-1}
       onPointerDownCapture={focus}
@@ -227,7 +238,8 @@ function View({
           isFocused,
           isCommandTarget: isFocused && actions.isCommandTarget,
           moves,
-          titleGrip: sessionId && !moves ? grip : () => undefined,
+          setPaneFloor: setFloor,
+          titleGrip: !actions.isFrameFolded && sessionId && !moves ? grip : () => undefined,
           closeView: () => windows.closeView(frameStore, view.id),
           ...(paneWindows ? { paneWindows } : {}),
         }}

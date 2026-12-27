@@ -16,7 +16,6 @@
     var(--meridian-frame-rail-track) + var(--meridian-sessions-track-width) +
       var(--meridian-session-view-floor)
   );
-  --meridian-frame-layout: if(style(--meridian-split-width > 100vw): single; else: split);
 }
 
 .meridian-frame {
@@ -51,31 +50,24 @@
     minmax(0, 1fr);
 }
 
-/* The first visible layout can follow a much smaller hidden window. CSS picks the layout
-   before the renderer receives the resize. */
-@container style(--meridian-frame-layout: single) {
-  .meridian-frame {
-    --meridian-track-available: calc(100vw - var(--meridian-frame-rail-track));
-  }
+.meridian-frame[data-folded] {
+  --meridian-track-available: calc(100vw - var(--meridian-frame-rail-track));
 
   .meridian-frame__sessions-edge {
     display: none;
   }
 
-  .meridian-frame:is([data-sessions-track="opening"], [data-sessions-track="open"]) {
+  &:is([data-sessions-track="opening"], [data-sessions-track="open"]) {
     grid-template-columns: var(--meridian-frame-rail-track) var(--meridian-track-available) 0;
   }
 
-  .meridian-frame:not([data-session-detail]):is(
-      [data-sessions-track="opening"],
-      [data-sessions-track="open"]
-    )
+  &:not([data-session-detail]):is([data-sessions-track="opening"], [data-sessions-track="open"])
     .meridian-frame__column,
-  .meridian-frame[data-session-detail] :is(.meridian-rail, .meridian-frame__sessions-track) {
+  &[data-session-detail] :is(.meridian-rail, .meridian-frame__sessions-track) {
     display: none;
   }
 
-  .meridian-frame[data-session-detail][data-sessions-track] {
+  &[data-session-detail][data-sessions-track] {
     grid-template-columns: 0 0 minmax(0, 1fr);
     transition: none;
   }
@@ -97,6 +89,10 @@
   & .meridian-rail {
     display: none;
   }
+}
+
+.meridian-frame__column:has([data-pane-level]) > .meridian-frame__back {
+  display: none;
 }
 
 .meridian-frame__back {

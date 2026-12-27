@@ -16,7 +16,7 @@ export function ScreenBack(props: {
       aria-label={props.accessibleName}
       onClick={props.onBack}
     >
-      <Glyph name="chevron-left" /> {props.label}
+      <Glyph name="chevron-left" /> <span>{props.label}</span>
     </button>
   );
 }

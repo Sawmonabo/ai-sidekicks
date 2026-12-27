@@ -62,7 +62,7 @@ export type SessionScreenProps = Pick<
 /** The open session's panes, transcript and composer, each mounted through its own registry. */
 export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   const sessionId = routeSessionId(props.route);
-  const { entry, lastEntry, actions } = useSessionHeaderRead(sessionId, undefined);
+  const { title, entry, lastEntry, actions } = useSessionHeaderRead(sessionId, undefined);
   const isDirectoryCurrent = actions?.isDirectoryCurrent;
   const wireSessionId = sessionId === undefined ? undefined : readSessionId(sessionId);
   const clone =
@@ -286,6 +286,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
           ? undefined
           : {
               controls,
+              sessionTitle: title?.text,
               inspector,
               isModalDialogOpen,
               layout,

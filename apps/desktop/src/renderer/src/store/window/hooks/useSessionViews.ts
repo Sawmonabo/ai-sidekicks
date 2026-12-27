@@ -19,6 +19,7 @@ export interface SessionViewActions {
   readonly openBeside: (sessionId: string, cursor?: string) => void;
   readonly openInNewWindow: (sessionId: string) => void;
   readonly closeView: () => void;
+  readonly setPaneFloor?: (paneFloorRem: number) => void;
   readonly paneWindows?: {
     readonly registerDetach: (action: () => void) => () => void;
     readonly detach: (address: BlockPaneAddress) => boolean;
@@ -26,7 +27,6 @@ export interface SessionViewActions {
     readonly raise: (address: BlockPaneAddress | undefined) => boolean;
     readonly isRestoring: (kind: BlockPaneKind) => boolean;
     readonly detachedAddress: (kind: BlockPaneKind) => BlockPaneAddress | undefined;
-    readonly setFloor: (paneFloorRem: number) => void;
   };
 }
 

@@ -32,6 +32,8 @@ export interface SessionPaneSlotProps {
   /** The width a person set for this kind, in CSS px, or `undefined` at its rule's width. */
   readonly widthPx: number | undefined;
   readonly isFullWidth: boolean;
+  readonly isFolded: boolean;
+  readonly isHidden: boolean;
   readonly registry: PaneRegistry;
   /**
    * What this pane's body is handed, or why its address cannot be served. The kind and entity
@@ -110,7 +112,7 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
         ...(props.registerDragHandle === undefined
           ? {}
           : { registerDragHandle: props.registerDragHandle }),
-        ...(rule.isResizable
+        ...(rule.isResizable && !props.isFolded
           ? {
               fullWidth: {
                 isHeld: isFullWidth,
@@ -133,6 +135,7 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
         props.registerDragHandle,
         props.moves,
         rule.isResizable,
+        props.isFolded,
         isFullWidth,
         titleId,
       ],
@@ -168,8 +171,9 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
       throw new Error(`no body is registered for the ${pane.kind} pane kind`);
     }
     // A pane holding the full width has no edge to drag; the others are not drawn.
-    const hasWidthEdge = rule.isResizable && props.placement !== "terminal-stacked" && !isFullWidth;
-    const hasHeightEdge = props.placement === "terminal-stacked" && !isFullWidth;
+    const hasWidthEdge =
+      !props.isFolded && rule.isResizable && props.placement !== "terminal-stacked" && !isFullWidth;
+    const hasHeightEdge = !props.isFolded && props.placement === "terminal-stacked" && !isFullWidth;
     const style: PaneSlotStyle =
       props.placement === "terminal-stacked"
         ? {}
@@ -183,6 +187,7 @@ export const SessionPaneSlot: React.NamedExoticComponent<SessionPaneSlotProps> =
         id={slotId}
         className="meridian-pane-layout__pane"
         data-pane-id={pane.paneId}
+        inert={props.isHidden}
         data-placement={props.placement}
         data-last-sized={props.isLastSized || undefined}
         data-full-width={isFullWidth ? "" : undefined}

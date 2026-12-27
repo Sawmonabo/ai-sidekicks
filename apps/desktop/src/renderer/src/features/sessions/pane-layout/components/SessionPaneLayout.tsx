@@ -11,6 +11,8 @@
 
 import "./SessionPaneLayout.css";
 
+import { ScreenBack } from "#renderer/components/ScreenBack/ScreenBack.js";
+import { FoldedControlsContext, usePaneLevel } from "../hooks/usePaneLevel.js";
 import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
 import type { MoveChoice } from "#renderer/lib/reorder-drag.js";
 import {
@@ -63,6 +65,7 @@ import { SessionPaneSlot, paneSlotSelector, type PaneSlotPlacement } from "./Ses
 /** What the pane layout needs: its store, its registry, each pane's context, the conversation. */
 export interface SessionPaneLayoutProps {
   readonly layout: PaneLayoutStore;
+  readonly sessionTitle?: string | undefined;
   readonly controls?: SessionPaneControls | undefined;
   readonly inspector?: SessionInspector | undefined;
   /** A palette command can resolve while the closing dialog still holds focus. */
@@ -87,7 +90,16 @@ export interface SessionPaneLayoutProps {
 export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Element {
   const { layout } = props;
   const state = usePaneLayoutState(layout);
-  const { paneWindows, isFocused, isCommandTarget } = useSessionViews();
+  const {
+    paneWindows,
+    isFocused,
+    isCommandTarget,
+    isFrameFolded,
+    setPaneFloor: setFloor,
+  } = useSessionViews();
+  const level = usePaneLevel(layout, state, isFrameFolded, props.controls);
+  const reveal = level.reveal;
+  const fullWidth = isFrameFolded ? level.shown : state.fullWidthPaneId;
   const detach = useCallback(
     (pane: SessionPane) => {
       const address = parsePaneAddress(pane.kind, pane.entity);
@@ -104,7 +116,6 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       if (pane) detach(pane);
     });
   }, [layout, isFocused, paneWindows, detach]);
-  const setFloor = paneWindows?.setFloor;
   useLayoutEffect(() => {
     setFloor?.(
       Math.max(0, ...state.panes.map((pane) => PANE_WIDTH_RULE_BY_KIND[pane.kind].floorRem)),
@@ -126,7 +137,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
   const clock = useClock();
   const row = useMemo(() => rowPanes(state.panes), [state.panes]);
   const terminal = terminalPane(state.panes);
-  const isFull = state.fullWidthPaneId !== undefined;
+  const isFull = fullWidth !== undefined;
   const sizes = useKeptPaneSizes(props.uiStateStore);
   const { onPaneSizesRefused } = props;
   useEffect(() => {
@@ -147,9 +158,9 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
         slot.querySelector<HTMLElement>(".meridian-pane")?.focus({ preventScroll: true });
         revealInRow(block, slot, "pane-reveal");
       }
-      layout.focus(paneId);
+      reveal(paneId);
     },
-    [layout],
+    [reveal],
   );
 
   const readInspectedCheckout = useReadInspectedCheckout(props.sessionId);
@@ -166,7 +177,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
   );
   const { inspector } = props;
   useLayoutEffect(() => inspector?.bind(acts.openInspector), [acts, inspector]);
-  useMountedPaneLayout(acts, props.controls, inspector);
+  useMountedPaneLayout(acts, level.foldedControls ?? props.controls, inspector);
 
   // A pane holding the full width does not move; the order it sits in stays as it was.
   const rowKeys = useMemo(() => (isFull ? [] : row.map((pane) => pane.paneId)), [isFull, row]);
@@ -368,6 +379,45 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       focusPaneFrame(focusedPaneId);
   }, [state, isFocused, isCommandTarget, focusedPaneId, focusPaneFrame]);
 
+  // Back restores focus after the conversation is no longer inert. Resizing a
+  // split never moves focus out of a menu or a field that stayed visible.
+  const previousLevel = useRef(level.shown);
+  useLayoutEffect(() => {
+    const before = previousLevel.current;
+    previousLevel.current = level.shown;
+    const view = layoutRef.current;
+    if (
+      before === level.shown ||
+      !isFrameFolded ||
+      !isFocused ||
+      !isCommandTarget ||
+      !view ||
+      props.isModalDialogOpen
+    )
+      return;
+    const owner = view.ownerDocument;
+    const active = owner.activeElement;
+    if (active && active !== owner.body && !active.closest("[inert]")) return;
+    if (level.shown) {
+      focusPaneFrame(level.shown);
+      return;
+    }
+    const pane = state.panes.find((each) => each.paneId === before);
+    const opener = before && liveOpeners.current.get(before);
+    if (pane?.restoreFocus) pane.restoreFocus();
+    else if (opener && conversationRef.current?.contains(opener))
+      opener.focus({ preventScroll: true });
+    if (owner.activeElement === owner.body) conversationRef.current?.focus({ preventScroll: true });
+  }, [
+    level.shown,
+    isFrameFolded,
+    isFocused,
+    isCommandTarget,
+    props.isModalDialogOpen,
+    state.panes,
+    focusPaneFrame,
+  ]);
+
   const onBlockFocus = useCallback((event: React.FocusEvent<HTMLDivElement>) => {
     focusHolderPaneIdRef.current =
       event.target.closest<HTMLElement>(paneSlotSelector())?.dataset["paneId"];
@@ -384,8 +434,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
   );
 
   const leaveFullWidth = useViewDismissal("fullWidth", (event) => {
-    const { fullWidthPaneId } = layout.snapshot();
-    if (fullWidthPaneId === undefined) return undefined;
+    if (fullWidth === undefined) return undefined;
     // Ordinary pane fields keep Escape. Preview yields it after discarding typed text, and a
     // child's conversation goes back into the row before Interrupt.
     if (
@@ -395,7 +444,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       !event.target.hasAttribute("data-dismiss-full-width")
     )
       return undefined;
-    return () => layout.setFullWidth(undefined);
+    return isFrameFolded ? level.back : () => layout.setFullWidth(undefined);
   });
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -513,7 +562,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
 
   const coarse = useContext(CoarsePointerContext);
   const moves = useMemo(() => {
-    if (!coarse || isFull) return undefined;
+    if (!coarse || isFull || isFrameFolded) return undefined;
     const options = new Map<string, readonly MoveChoice[]>();
     for (const [index, id] of rowKeys.entries()) {
       options.set(id, [
@@ -541,6 +590,7 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
   }, [
     coarse,
     isFull,
+    isFrameFolded,
     rowKeys,
     commitRowMove,
     layout,
@@ -557,18 +607,20 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       <SessionPaneSlot
         key={pane.paneId}
         pane={pane}
-        isFocused={focusedPaneId === pane.paneId}
+        isFocused={isFrameFolded ? level.shown === pane.paneId : focusedPaneId === pane.paneId}
+        isFolded={isFrameFolded}
+        isHidden={isFrameFolded && level.shown !== pane.paneId}
         placement={placement}
         side={state.side}
         terminalPlace={state.terminalPlace}
         widthPx={sizes.widthsPx[pane.kind]}
-        isFullWidth={state.fullWidthPaneId === pane.paneId}
+        isFullWidth={fullWidth === pane.paneId}
         registry={props.registry}
         paneContextFor={props.paneContextFor}
         isSessionOpen={props.isSessionOpen}
         moves={moves?.get(pane.paneId)}
         registerItem={drag.itemRef(pane.paneId)}
-        registerDragHandle={drag.handleRef(pane.paneId)}
+        registerDragHandle={isFrameFolded ? undefined : drag.handleRef(pane.paneId)}
         measureWidthCeilingPx={measureWidthCeilingPx}
         measureTerminalHeight={measureTerminalHeight}
         previewTerminalHeight={previewTerminalHeight}
@@ -601,15 +653,34 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
       className="meridian-pane-layout"
       data-side={state.side}
       data-full-width={isFull ? "" : undefined}
+      data-folded={isFrameFolded || undefined}
+      data-pane-level={level.shown && isFocused ? "" : undefined}
       data-resizing={edgeDrag.isResizing ? "" : undefined}
     >
       <PaneEdgeDragContext value={edgeDrag}>
-        <div ref={conversationRef} className="meridian-pane-layout__conversation">
-          {props.conversation}
+        {level.shown && (
+          <div className="meridian-pane-layout__back">
+            <ScreenBack
+              label={props.sessionTitle ?? "Session"}
+              accessibleName={`Back to ${props.sessionTitle ?? "session"}`}
+              onBack={level.back}
+            />
+          </div>
+        )}
+        <div
+          ref={conversationRef}
+          className="meridian-pane-layout__conversation"
+          tabIndex={-1}
+          inert={isFull}
+        >
+          <FoldedControlsContext value={level.foldedControls}>
+            {props.conversation}
+          </FoldedControlsContext>
         </div>
         {state.panes.length === 0 ? null : (
           <div
             ref={drawBlockScrollbar}
+            inert={isFrameFolded && !level.shown}
             className="meridian-pane-layout__block"
             data-terminal={terminal === undefined ? undefined : isStacked ? "stacked" : "alone"}
             data-terminal-place={state.terminalPlace}

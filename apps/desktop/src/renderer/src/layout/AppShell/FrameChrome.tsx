@@ -53,6 +53,7 @@ export interface FrameChromeProps {
   readonly sessionsTrackWidth?: SessionsTrackWidth;
   /** A single column showing a conversation keeps the sessions list mounted behind it. */
   readonly isSessionDetail?: boolean;
+  readonly isFrameFolded?: boolean;
   readonly onFoldChange?: (isFolded: boolean) => void;
   /** The window's smallest size, in CSS px, reported on first layout and on every change. */
   readonly onWindowFloorChange: (floor: WindowSize) => void;
@@ -120,6 +121,7 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
       data-resizing={edgeDrag.isResizing || undefined}
       data-sessions-track={sessionsTrack.state}
       data-session-detail={props.isSessionDetail || undefined}
+      data-folded={props.isFrameFolded || undefined}
       onTransitionEnd={sessionsTrack.onTransitionEnd}
       onTransitionCancel={sessionsTrack.onTransitionEnd}
     >
@@ -153,7 +155,14 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
               />
             </div>
           ) : null}
-          <div className="meridian-frame__column">
+          <div
+            className="meridian-frame__column"
+            inert={
+              props.isFrameFolded &&
+              !props.isSessionDetail &&
+              (sessionsTrack.state === "opening" || sessionsTrack.state === "open")
+            }
+          >
             {props.isSessionDetail ? (
               <div className="meridian-frame__back">
                 <ScreenBack

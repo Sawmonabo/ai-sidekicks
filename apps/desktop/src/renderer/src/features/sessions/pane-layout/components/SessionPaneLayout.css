@@ -205,6 +205,42 @@
   max-inline-size: none;
 }
 
+/* Changing levels leaves each pane mounted at its saved position. */
+.meridian-pane-layout[data-folded] {
+  grid-template-columns: minmax(0, 1fr);
+
+  & > .meridian-pane-layout__conversation,
+  & > .meridian-pane-layout__block {
+    grid-column: 1;
+  }
+
+  & > [inert] {
+    display: none;
+  }
+
+  &[data-full-width] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  & > .meridian-pane-layout__block {
+    grid-row: 2;
+  }
+
+  & .meridian-pane-layout__pane[data-full-width] {
+    justify-self: stretch;
+    min-inline-size: 0;
+    max-inline-size: none;
+    inline-size: 100%;
+  }
+}
+
+.meridian-pane-layout__back {
+  display: flex;
+  min-width: 0;
+  padding: var(--meridian-space-2) var(--meridian-space-3);
+}
+
 /* While an edge is dragged nothing under the pointer is selected. */
 .meridian-pane-layout[data-resizing] {
   user-select: none;

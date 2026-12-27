@@ -3,7 +3,7 @@ import "./SessionHeader.css";
 import { Menu } from "@base-ui/react/menu";
 import { MoveMenuPopup } from "#renderer/components/OverlayPopups/MoveMenuPopup.js";
 import type { SessionPaneControl, SessionPaneControls } from "../panes.js";
-import type { ReactNode } from "react";
+import { useContext, type ReactNode } from "react";
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -13,6 +13,7 @@ import { TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js"
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { SessionConversion } from "../../components/SessionConversion.js";
+import { FoldedControlsContext } from "../../pane-layout/hooks/usePaneLevel.js";
 import { SessionName } from "../../components/SessionName.js";
 import { SessionRecovery } from "../../components/SessionRecovery.js";
 import { canEditSession } from "#renderer/store/session/directory/state.js";
@@ -34,7 +35,8 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
     props.sessionId,
     props.draftShape,
   );
-  const controls = entry ? props.controls : undefined;
+  const foldedControls = useContext(FoldedControlsContext);
+  const controls = entry ? (foldedControls ?? props.controls) : undefined;
   const review = controls?.review;
   const summary = review?.summary;
   const name = title === undefined ? null : <SessionTitle title={title} />;

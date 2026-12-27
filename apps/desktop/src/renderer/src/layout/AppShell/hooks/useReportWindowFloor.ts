@@ -26,9 +26,9 @@ export function useReportWindowFloor(
       const limits = trackLimitsRef.current;
       const watch = watchElementsResize(view, (entries) => {
         const floor = entries.find((entry) => entry.target === element);
-        // CSS resolves the same breakpoint for zoom, font changes and window resizing.
-        const layout = view.getComputedStyle(element).getPropertyValue("--meridian-frame-layout");
-        const folded = layout.trim() === "single";
+        // Measure the same CSS floor for every host, including engines without style queries.
+        const minimum = floor?.contentRect.width ?? element.getBoundingClientRect().width;
+        const folded = minimum > view.innerWidth;
         onFoldChangeRef.current?.(folded);
         const bounds = entries.find((entry) => entry.target === limits);
         if (folded) setTrackLimits(undefined);

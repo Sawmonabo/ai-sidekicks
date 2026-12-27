@@ -193,6 +193,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
       route={route}
       onFoldChange={(folded) => frameStore.setFrameFolded(folded)}
       isSessionDetail={isSessionDetail}
+      isFrameFolded={isFrameFolded}
       rail={{
         entries: RAIL_ENTRIES,
         settingsEntry: RAIL_SETTINGS_ENTRY,
