@@ -82,6 +82,8 @@ export function ExportBlock(): ReactNode {
       {failure && (
         <InlineRefusal
           {...failure}
+          isQuiet={isRunning}
+          detail={isRunning ? "Export updates paused" : failure.detail}
           onTryAgain={isRunning ? resume : progress?.state === "completed" ? reveal : start}
         />
       )}

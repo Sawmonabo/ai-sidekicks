@@ -3,7 +3,7 @@ import type { DataExportProgress } from "@ai-sidekicks/contracts/daemon/data";
 
 import { useKeyBoundValue } from "#renderer/hooks/useKeyBoundValue.js";
 import type { Clock } from "#renderer/lib/clock.js";
-import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
+import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { KeyBoundHolder } from "#renderer/lib/key-bound-holder.js";
@@ -23,13 +23,14 @@ interface ExportSnapshot {
   readonly progress?: DataExportProgress;
   readonly pending?: "choosing" | "canceling" | "stopping";
   readonly failure?: Refusal;
+  readonly retryStanding?: RetryStanding | undefined;
   readonly cancelFailure?: Refusal;
 }
 
 interface DataExportControls extends ExportSnapshot {
   readonly isRunning: boolean;
   readonly start: () => void;
-  readonly resume: () => void;
+  readonly resume: (() => void) | undefined;
   readonly cancel: () => void;
   readonly reveal: () => void;
 }
@@ -77,19 +78,21 @@ class DataExport {
   }
 
   public resume(clock: Clock): void {
-    const { job, failure } = this.#snapshot;
-    if (!job || !failure || !isRunning(this.#snapshot)) return;
+    const { job, retryStanding } = this.#snapshot;
+    if (!job || retryStanding !== "spent" || !isRunning(this.#snapshot)) return;
     this.#close?.();
     this.#close = undefined;
-    const { failure: _failure, ...running } = this.#snapshot;
+    const { failure: _failure, retryStanding: _standing, ...running } = this.#snapshot;
     this.#publish(running);
     this.#follow(job, clock);
   }
 
   public async cancel(): Promise<void> {
-    const { job, progress, pending } = this.#snapshot;
+    const { job, pending } = this.#snapshot;
     if (!job || pending || !this.#close) return;
-    this.#publish({ job, ...(progress && { progress }), pending: "canceling" });
+    // Cancel still needs the stream's final answer, even when its retries are spent.
+    const { cancelFailure: _failed, ...current } = this.#snapshot;
+    this.#publish({ ...current, pending: "canceling" });
     const reply = await callDaemon(this.#bridge, "daemon.dataExport.cancel", { jobId: job.jobId });
     if (this.#snapshot.job !== job || !isRunning(this.#snapshot)) return;
     if (reply.status === "refused") {
@@ -131,17 +134,19 @@ class DataExport {
   }
 
   #follow(job: Job, clock: Clock): void {
+    const retries = new ReadRetries(clock);
     const close = openReopeningSubscription<DataExportProgress>({
       signal: this.#bridge.transportReconnect,
       subject: DATA_EXPORT_STREAM,
       clock,
-      retries: new ReadRetries(clock),
+      retries,
       firstOpenFailure: "refuseAndRetry",
       open: (deliver, onEnded) =>
         this.#bridge.daemon.subscribe(DATA_EXPORT_STREAM, { jobId: job.jobId }, deliver, onEnded),
       onFrame: (progress) => {
         if (progress.state === "running") {
-          this.#publish({ ...this.#snapshot, progress });
+          const { failure: _failed, retryStanding: _standing, ...running } = this.#snapshot;
+          this.#publish({ ...running, progress });
         } else if (progress.state === "failed") {
           this.#settle({ failure: refuse(DATA_EXPORT_STREAM, "export-failed", progress.message) });
         } else {
@@ -152,10 +157,9 @@ class DataExport {
         if (failure?.code === "daemon.dataExport.notFound") {
           this.#settle({ failure });
         } else if (failure !== undefined) {
-          this.#publish({ ...this.#snapshot, failure });
-        } else {
-          const { failure: _failed, ...running } = this.#snapshot;
-          this.#publish(running);
+          this.#publish({ ...this.#snapshot, failure, retryStanding: retries.standing });
+        } else if (this.#snapshot.retryStanding === "spent") {
+          this.#publish({ ...this.#snapshot, retryStanding: undefined });
         }
       },
     });
@@ -189,7 +193,7 @@ export function useDataExport(): DataExportControls {
     ...snapshot,
     isRunning: isRunning(snapshot),
     start: () => void acquire().start(clock),
-    resume: () => acquire().resume(clock),
+    resume: snapshot.retryStanding === "spent" ? () => acquire().resume(clock) : undefined,
     cancel: () => void acquire().cancel(),
     reveal: () => void acquire().reveal(),
   };

@@ -7,7 +7,7 @@ import type {
 } from "@ai-sidekicks/contracts/daemon/retention";
 
 import { RETENTION_STREAM } from "#shared/daemon/streams.js";
-import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
+import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -20,7 +20,10 @@ export function useRetention(): RetentionControls {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const [bounds, setBounds] = useState<DaemonRetentionBounds>();
-  const [feedFailure, setFeedFailure] = useState<Refusal>();
+  const [feedFailure, setFeedFailure] = useState<{
+    refusal: Refusal;
+    standing: RetryStanding | undefined;
+  }>();
   const [revision, setRevision] = useState(0);
   const [pending, setPending] = useState<RetentionControls["pending"]>();
   const [saveFailure, setSaveFailure] = useState<RetentionSaveFailure>();
@@ -28,29 +31,31 @@ export function useRetention(): RetentionControls {
   const [preview, setPreview] = useState<DaemonRetentionReadResponse>();
   const [receipt, setReceipt] = useState<string>();
 
-  useEffect(
-    () =>
-      openReopeningSubscription<DaemonRetentionBounds>({
-        signal: bridge.transportReconnect,
-        clock,
-        retries: new ReadRetries(clock),
-        subject: RETENTION_STREAM,
-        firstOpenFailure: "refuseAndRetry",
-        open: (deliver, onEnded) => bridge.daemon.subscribe(RETENTION_STREAM, {}, deliver, onEnded),
-        onFrame: (value) => {
-          setBounds(value);
-          setFeedFailure(undefined);
+  useEffect(() => {
+    const retries = new ReadRetries(clock);
+    return openReopeningSubscription<DaemonRetentionBounds>({
+      signal: bridge.transportReconnect,
+      clock,
+      retries,
+      subject: RETENTION_STREAM,
+      firstOpenFailure: "refuseAndRetry",
+      open: (deliver, onEnded) => bridge.daemon.subscribe(RETENTION_STREAM, {}, deliver, onEnded),
+      onFrame: (value) => {
+        setBounds(value);
+        setFeedFailure(undefined);
+        setPreview(undefined);
+      },
+      onReopenRefusal: (refusal) => {
+        if (refusal !== undefined) {
+          setFeedFailure({ refusal, standing: retries.standing });
           setPreview(undefined);
-        },
-        onReopenRefusal: (refusal) => {
-          if (refusal !== undefined) {
-            setFeedFailure(refusal);
-            setPreview(undefined);
-          }
-        },
-      }),
-    [bridge, clock, revision],
-  );
+        } else {
+          // Only a frame confirms the bounds. Keep edits paused until it arrives.
+          setFeedFailure((previous) => previous && { ...previous, standing: undefined });
+        }
+      },
+    });
+  }, [bridge, clock, revision]);
 
   function begin(operation: NonNullable<typeof pending>): void {
     setFailure(undefined);
@@ -101,8 +106,14 @@ export function useRetention(): RetentionControls {
 
   return {
     bounds,
-    feedFailure,
-    retry: () => setRevision((current) => current + 1),
+    feedFailure: feedFailure?.refusal,
+    retry:
+      feedFailure?.standing === "spent"
+        ? () => {
+            setFeedFailure({ ...feedFailure, standing: undefined });
+            setRevision((current) => current + 1);
+          }
+        : undefined,
     pending,
     saveFailure,
     failure,
@@ -123,7 +134,7 @@ interface RetentionSaveFailure {
 interface RetentionControls {
   readonly bounds: DaemonRetentionBounds | undefined;
   readonly feedFailure: Refusal | undefined;
-  readonly retry: () => void;
+  readonly retry: (() => void) | undefined;
   readonly pending: "save" | "preview" | "purge" | undefined;
   readonly saveFailure: RetentionSaveFailure | undefined;
   readonly failure: Refusal | undefined;

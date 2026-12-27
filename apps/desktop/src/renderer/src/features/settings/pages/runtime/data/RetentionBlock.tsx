@@ -58,7 +58,14 @@ export function RetentionBlock({ children }: { readonly children?: ReactNode }):
             onTryAgain={disabled ? undefined : () => void retention.save(saveFailure.change)}
           />
         )}
-        {feedFailure && <InlineRefusal {...feedFailure} onTryAgain={retention.retry} />}
+        {feedFailure && (
+          <InlineRefusal
+            isQuiet
+            code={feedFailure.code}
+            detail="Retention updates paused"
+            onTryAgain={retention.retry}
+          />
+        )}
       </section>
       {children}
       <section className="meridian-settings-page__block">
