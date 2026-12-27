@@ -9,6 +9,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use tokio::sync::watch;
 
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
+use crate::driver::session_control::CopiedPrompts;
 
 /// Where a cut ends the provider's history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +118,8 @@ pub struct ForkedBinding {
     pub binding_id: RuntimeBindingId,
     /// The conversation the session runs on now: the fork.
     pub resume_handle: NonEmptyText,
+    /// Physical prompt ids renamed by this restart's verified copy.
+    pub prompts: CopiedPrompts,
     /// The restarted build's version and path, from the one reading its spawn took.
     pub spawned_version: SpawnedVersionBindingCarriers,
 }

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use sidekicks_agent::tools::session::start::{
     LevelOrigin, SessionStartArguments, SessionStartResult,
@@ -41,7 +41,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::session::appender::{SessionEventAppendError, SessionEventEmitError};
-use sidekicks_store::events::session::read::session_read_bound;
+use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 use sidekicks_workspace::execution_root::ExecutionRootError;
 use sidekicks_workspace::git::worktree::creation::{
     CreateWorktreeInput, NameCollision, WorktreeCreationError, WorktreeNameRequest,
@@ -128,7 +128,7 @@ impl SessionToolExecutor {
                     "A conversation copy stays in its original project.".into(),
                 ));
             }
-            let provider = self.start_provider(&request, &source.provider)?;
+            let provider = self.start_provider(&request)?;
             let anchor_cursor = self.last_message(session_id).await?;
             let level = super::acting_level(call)?;
             let copied = self
@@ -167,7 +167,9 @@ impl SessionToolExecutor {
         } else {
             let project = self.project(call, &request).await?;
             let caller = listing.provider(call)?;
-            let provider = self.start_provider(&request, &caller)?;
+            let provider = self
+                .start_provider(&request)?
+                .unwrap_or_else(|| caller.clone());
             let inherited = if provider != caller {
                 None
             } else if call.terminal.is_some() {
@@ -311,16 +313,23 @@ impl SessionToolExecutor {
         let bound = session_read_bound(&*self.directory.read_damaged_from_sequence, &session, None);
         self.pool
             .read(ReadLength::Short, move |reader| {
+                static LAST: LazyLock<String> = LazyLock::new(|| {
+                    format!(
+                        "SELECT MAX(sent.sequence) FROM session_events AS sent
+                     LEFT JOIN runs ON runs.run_id=sent.run_id
+                    WHERE sent.session_id=@session AND {} AND sent.type IN (@user,@agent)
+                      AND runs.parent_run_id IS NULL",
+                        readable_event_sql("sent")
+                    )
+                });
                 let sequence: Option<i64> = reader.query_row(
-                    "SELECT MAX(sent.sequence) FROM session_events AS sent
-                 LEFT JOIN runs ON runs.run_id=sent.run_id WHERE sent.session_id=?1
-                 AND sent.sequence<?2 AND sent.type IN (?3,?4) AND runs.parent_run_id IS NULL",
-                    rusqlite::params![
-                        session.to_string(),
-                        bound,
-                        SessionEventType::UserMessageSent.as_str(),
-                        SessionEventType::AgentMessageSent.as_str()
-                    ],
+                    &LAST,
+                    rusqlite::named_params! {
+                        "@session": session.to_string(),
+                        "@read_bound": bound,
+                        "@user": SessionEventType::UserMessageSent.as_str(),
+                        "@agent": SessionEventType::AgentMessageSent.as_str()
+                    },
                     |row| row.get(0),
                 )?;
                 let sequence = sequence.ok_or_else(|| {
@@ -395,20 +404,16 @@ impl SessionToolExecutor {
             .await
     }
 
-    fn start_provider(
-        &self,
-        request: &SessionStartArguments,
-        fallback: &ProviderId,
-    ) -> ToolResult<ProviderId> {
+    fn start_provider(&self, request: &SessionStartArguments) -> ToolResult<Option<ProviderId>> {
         let Some(name) = &request.provider else {
-            return Ok(fallback.clone());
+            return Ok(None);
         };
         for (id, _) in self.providers.drivers() {
             let descriptor = self.providers.descriptor(id).map_err(tool_error)?;
             if id.as_str() == name.as_str()
                 || fold_name(descriptor.name) == fold_name(name.as_str())
             {
-                return Ok(id.clone());
+                return Ok(Some(id.clone()));
             }
         }
         Err(AgentToolError::Refused(format!(

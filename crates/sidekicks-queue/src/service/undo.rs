@@ -33,6 +33,9 @@ use sidekicks_session::checkpoints::restore_cuts::record_cut_statement;
 use sidekicks_session::checkpoints::store::kept::{CheckpointReadError, read_checkpoint};
 use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
 use sidekicks_session::run::binding_cursors::RunBindingCursorError;
+use sidekicks_session::run::conversation_anchors::{
+    ActivePrompts, ConversationAnchorsReadError, ConversationRuns,
+};
 use sidekicks_session::run::engine::undo::{
     RollbackCheckError, RollbackCompanionCheck, RollbackCompanions, RunCut, RunRollback,
     check_rollback,
@@ -42,6 +45,7 @@ use sidekicks_session::run::superseded::StoredRollbackMismatchError;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
+use sidekicks_store::events::session::read::SessionEventReads;
 use tokio::sync::watch;
 
 use self::reach::cut_messages::read_cut_messages;
@@ -204,6 +208,8 @@ struct CutReach {
     // The binding the session runs on now and the point its run is cut at.
     binding: RuntimeBinding,
     binding_point: SourcePosition,
+    // Only a restart can replace the physical prompts retained before the cut.
+    prompts: ActivePrompts,
 }
 
 impl RunQueue {
@@ -366,7 +372,13 @@ impl RunQueue {
             .current_binding(&session_id)
             .ok_or(ConversationCutError::NoLiveBinding)?;
         let cut_reach = self
-            .read_cut_reach(session_id, reach, binding_id, &companions.check)
+            .read_cut_reach(
+                session_id,
+                reach,
+                binding_id,
+                &companions.check,
+                is_restart_agreed && provider_cut != ProviderCut::AlreadyMade,
+            )
             .await?;
         let (driver, target) = reach.provider();
         let driver = Arc::clone(driver);
@@ -456,6 +468,9 @@ impl RunQueue {
                         .await);
                 }
             }
+            companion_write
+                .statements
+                .extend(cut_reach.prompts.remap(session_id, &fork.prompts));
         }
         // A turn opening that meets this mark waits for the write to end, so it cannot refuse the
         // rollback; one already past its check can, and the write then answers `Unrecorded`.
@@ -580,14 +595,20 @@ impl RunQueue {
         reach: &ReachRead,
         binding_id: RuntimeBindingId,
         check: &RollbackCompanionCheck,
+        may_restart: bool,
     ) -> Result<CutReach, ConversationCutError> {
         let checkpoint = reach.reach.checkpoint.clone();
         let later_run_ids = reach.later_run_ids.clone();
         let pressed_group = reach.pressed_group.clone();
         let check = Arc::clone(check);
         let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
+        let length = if may_restart {
+            ReadLength::Long
+        } else {
+            ReadLength::Short
+        };
         self.pool
-            .read(ReadLength::Short, move |reader| {
+            .read(length, move |reader| {
                 let kept = read_checkpoint(
                     reader,
                     &*read_damaged_from_sequence,
@@ -672,7 +693,28 @@ impl RunQueue {
                 } else {
                     Vec::new()
                 };
+                let prompts = if may_restart {
+                    let snapshot = reader.unchecked_transaction().map_err(QueueError::from)?;
+                    let head = SessionEventReads::new(&snapshot, &*read_damaged_from_sequence)
+                        .read_head(&session_id)
+                        .map_err(QueueError::from)?
+                        .ok_or(ConversationCutError::Damaged)?;
+                    let owners = ConversationRuns::lead(&snapshot, session_id, &binding.id, head)
+                        .map_err(QueueError::from)?;
+                    ActivePrompts::read(&snapshot, session_id, head, &owners)
+                        .map_err(|error| match error {
+                            ConversationAnchorsReadError::Database(error) => QueueError::from(error).into(),
+                            ConversationAnchorsReadError::Log(error) => QueueError::from(error).into(),
+                            fault => {
+                                tracing::warn!(%session_id, %fault, "could not read the active prompts before restart");
+                                ConversationCutError::Damaged
+                            }
+                        })?
+                } else {
+                    ActivePrompts::default()
+                };
                 Ok(CutReach {
+                    prompts,
                     cut_messages,
                     cut,
                     later_cuts,

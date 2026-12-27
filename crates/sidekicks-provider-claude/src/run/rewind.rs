@@ -17,6 +17,7 @@ use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::failure_cause::{TooLongTurnCutFailure, TooLongTurnCutFailureCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{
     RewindBoundary, RewindConversationParams, RewindConversationResult, RewindTargetPresence,
@@ -183,12 +184,12 @@ impl ClaudeRewindTarget {
         let index = if params.boundary == RewindBoundary::Start {
             0
         } else {
-            let prompt = params.target_turn_id.as_ref().map_or(
-                params.target_message_id.as_str(),
-                sidekicks_contracts::turn::ProviderTurnId::as_str,
-            );
-            let mapped = find_missing_target_entry(live, prompt).await?;
-            let prompt = mapped.as_deref().unwrap_or(prompt);
+            let turn = params.target_turn_id.as_ref();
+            let mapped = find_missing_target_entry(live, &params.target_message_id, turn).await?;
+            let prompt = mapped
+                .as_deref()
+                .or_else(|| turn.map(ProviderTurnId::as_str))
+                .unwrap_or(&params.target_message_id);
             let Some(position) = outline.prompt_uuids.iter().position(|uuid| uuid == prompt) else {
                 return Ok(Self::Missing);
             };
@@ -512,7 +513,8 @@ impl ClaudeConversationCuts {
         if let ClaudeCutAnswer::Refused(refusal) = &answer
             && refusal.is_target_missing()
             && refusal.refusal != Some(ClaudeRewindRefusal::UsageLimited)
-            && let Some(entry_uuid) = find_missing_target_entry(live, target_message_id).await?
+            && let Some(entry_uuid) =
+                find_missing_target_entry(live, target_message_id, None).await?
         {
             (answer, held_lead) = self
                 .cut_holding_lead(live, &entry_uuid, stream, hold)
@@ -780,17 +782,18 @@ async fn read_refused_cut(
 async fn find_missing_target_entry(
     live: &LiveClaudeSession,
     message_id: &str,
+    turn: Option<&ProviderTurnId>,
 ) -> Result<Option<String>, DriverError> {
     let Some(config_folder) = live.spawn_bound_legs.host_config_folder() else {
         return Ok(None);
     };
-    let entry = resolve_claude_message(&config_folder, &live.provider_session_id, message_id)
+    let entry = resolve_claude_message(&config_folder, &live.provider_session_id, message_id, turn)
         .await
         .none_if_missing()
         .map_err(read_failure)?
         .flatten();
     Ok(entry
-        .filter(|entry| entry.needs_resend && entry.uuid != message_id)
+        .filter(|entry| entry.needs_resend && (turn.is_some() || entry.uuid != message_id))
         .map(|entry| entry.uuid))
 }
 
@@ -827,7 +830,7 @@ async fn read_target_rows(
         && is_claude_fork(&file).await?
         && let Some(home) = live.spawn_bound_legs.host_config_folder()
         && let Some(entry) =
-            resolve_claude_message(&home, &live.provider_session_id, message_id).await?
+            resolve_claude_message(&home, &live.provider_session_id, message_id, None).await?
     {
         return read_claude_cut_rows(&file, &entry.uuid).await;
     }

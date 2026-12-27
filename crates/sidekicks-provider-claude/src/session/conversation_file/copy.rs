@@ -12,6 +12,7 @@ use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::session_control::CopiedPrompts;
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::left_conversations::retained_conversation;
 use sidekicks_provider::wsl::GuestHome;
@@ -37,6 +38,30 @@ static OWNER: LazyLock<Uuid> = LazyLock::new(mint_uuid_v7);
 pub(crate) struct Claim {
     owner: Uuid,
     native: Uuid,
+}
+
+/// A guest returns only the claim and byte proof. The receiving host
+/// reads the verified prompt ids from that exact copy without a wire-size map.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum CopyReply {
+    /// A publication checked against the receipt on its own disk.
+    Published {
+        claim: Claim,
+        digest: [u8; 32],
+        #[serde(skip)]
+        prompts: CopiedPrompts,
+    },
+    /// The existing receipt or its settlement.
+    Receipt(Option<Claim>),
+}
+
+impl CopyReply {
+    fn receipt(self) -> Result<Option<Claim>, DriverError> {
+        match self {
+            Self::Receipt(claim) => Ok(claim),
+            Self::Published { .. } => Err(internal(io::Error::from(io::ErrorKind::InvalidData))),
+        }
+    }
 }
 
 /// All paths are native to the original disk.
@@ -97,11 +122,7 @@ pub(crate) async fn require_idle(home: &Path, native: &str) -> io::Result<()> {
 
 impl Source {
     /// Apply a host-authorized operation after checking its native location.
-    pub(crate) async fn apply(
-        self,
-        data: &Path,
-        operation: Operation,
-    ) -> io::Result<Option<Claim>> {
+    pub(crate) async fn apply(self, data: &Path, operation: Operation) -> io::Result<CopyReply> {
         check_session_id(&self.native)?;
         if !check_local_home(data, &self.home).await? {
             return Err(io::ErrorKind::NotFound.into());
@@ -115,10 +136,11 @@ impl Source {
                 let file = find_claude_conversation_file(&self.home, &self.native)
                     .await?
                     .ok_or(io::ErrorKind::NotFound)?;
-                publication::publish(self, file, claim, &through, title).await?;
-                Ok(Some(claim))
+                publication::publish(self, file, claim, &through, title).await
             }
-            operation => publication::receipt(self, operation).await,
+            operation => publication::receipt(self, operation)
+                .await
+                .map(CopyReply::Receipt),
         }
     }
 }
@@ -146,7 +168,7 @@ impl Original {
             source: Source { home, native },
         }
     }
-    async fn apply(&self, operation: Operation) -> Result<Option<Claim>, DriverError> {
+    async fn apply(&self, operation: Operation) -> Result<CopyReply, DriverError> {
         if let Some(guest) = &self.guest {
             return Request::Copy(self.source.clone(), operation)
                 .send(&self.sources.spawner, guest)
@@ -159,7 +181,7 @@ impl Original {
             .map_err(internal)
     }
     async fn recover(&self) -> Result<(), DriverError> {
-        if let Some(claim) = self.apply(Operation::Pending).await?
+        if let Some(claim) = self.apply(Operation::Pending).await?.receipt()?
             && claim.owner != *OWNER
         {
             self.settle(claim, false).await?;
@@ -179,7 +201,14 @@ impl Original {
                 .require_unused(home, &id, self.guest.clone())
                 .await?;
         }
-        self.apply(Operation::Settle { claim, keep }).await?;
+        if let Some(settled) = self
+            .apply(Operation::Settle { claim, keep })
+            .await?
+            .receipt()?
+            && settled != claim
+        {
+            return Err(internal(io::Error::from(io::ErrorKind::InvalidData)));
+        }
         Ok(())
     }
 }
@@ -255,6 +284,7 @@ impl ClaudeSpawnSources {
 pub(crate) struct PendingCopy {
     original: Option<Original>,
     claim: Claim,
+    prompts: CopiedPrompts,
 }
 
 impl PendingCopy {
@@ -282,13 +312,36 @@ impl PendingCopy {
                     title,
                 })
                 .await;
-            let pending = Self {
+            // From here even a bad reply or a failed host-side read retires
+            // only this claim. No binding can take up an unverified copy.
+            let mut pending = Self {
                 original: Some(original),
                 claim,
+                prompts: CopiedPrompts::new(),
             };
-            if result? != Some(claim) {
+            let CopyReply::Published {
+                claim: returned,
+                digest,
+                prompts,
+            } = result?
+            else {
+                return Err(internal(io::Error::from(io::ErrorKind::InvalidData)));
+            };
+            if returned != claim {
                 return Err(internal(io::Error::from(io::ErrorKind::InvalidData)));
             }
+            let original = pending
+                .original
+                .as_ref()
+                .expect("the receipt has one owner");
+            pending.prompts = if let Some(guest) = &original.guest {
+                let home = guest.host_path(&original.source.home);
+                publication::guest_prompts(home, &original.source.native, claim, digest)
+                    .await
+                    .map_err(internal)?
+            } else {
+                prompts
+            };
             Ok(pending)
         })
         .await
@@ -298,6 +351,11 @@ impl PendingCopy {
     /// The fresh native identity recorded in the published transcript.
     pub(crate) fn native(&self) -> String {
         self.claim.native.to_string()
+    }
+
+    /// Move only the verified prompt mapping into the binding write.
+    pub(crate) fn take_prompts(&mut self) -> CopiedPrompts {
+        std::mem::take(&mut self.prompts)
     }
 
     /// Settle the claim according to the outcome of recording the new binding.

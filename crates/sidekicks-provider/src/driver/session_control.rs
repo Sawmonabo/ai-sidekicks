@@ -64,7 +64,7 @@ mod subagent_policy;
 
 pub use self::effort::{RequestedEffort, check_effort_toggle, conversation_key};
 pub use self::fork::{
-    ForkSessionParams, ForkSettlement, ForkedSession, MoveSessionToForkParams,
+    CopiedPrompts, ForkSessionParams, ForkSettlement, ForkedSession, MoveSessionToForkParams,
     MoveSessionToForkResult,
 };
 pub use self::halt::{ResumedRequests, ResumedRunHalt};

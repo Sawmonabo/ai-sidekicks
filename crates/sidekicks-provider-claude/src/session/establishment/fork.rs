@@ -63,12 +63,12 @@ impl ClaudeSessionEstablishment {
             .config_folder()
             .ok_or_else(|| DriverError::Internal(FILE_GONE.into()))?;
         let handle = stored.provider_session_id;
-        let prompt = match (&params.target_turn_id, params.is_user_message) {
-            (Some(turn), false) => turn.as_str(),
-            _ => &params.target_message_id,
-        };
+        let turn = params
+            .target_turn_id
+            .as_ref()
+            .filter(|_| !params.is_user_message);
         let missing = || DriverError::Internal(MESSAGE_MISSING.into());
-        let entry = resolve_claude_message(&folder, &handle, prompt)
+        let entry = resolve_claude_message(&folder, &handle, &params.target_message_id, turn)
             .await
             .map_err(internal)?
             .ok_or_else(missing)?;
@@ -77,7 +77,7 @@ impl ClaudeSessionEstablishment {
         } else {
             Cut::Turn(entry.uuid)
         };
-        let pending = PendingCopy::publish(
+        let mut pending = PendingCopy::publish(
             &self.sources,
             stored.guest,
             original.clone(),
@@ -99,6 +99,7 @@ impl ClaudeSessionEstablishment {
                 spawned_version: params.source_version,
                 runtime_metadata: metadata,
             },
+            prompts: pending.take_prompts(),
             settlement: ForkSettlement::Staged(Box::new(move |committed| {
                 Box::pin(pending.finish(committed))
             })),

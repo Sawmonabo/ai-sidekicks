@@ -2,6 +2,7 @@
 //! provider message id and each step by the provider's id of it, oldest first, every turn an
 //! accepted rollback superseded left out.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
@@ -12,7 +13,7 @@ use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::{RunRecoveryChoice, RunRecoveryQuestion};
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::row::TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE;
@@ -22,6 +23,10 @@ use sidekicks_contracts::transcript::turn_attribution::{
 use sidekicks_provider::driver::record_reading::{
     ConversationAnchor, ProviderStep, RecordAnchor, StepEffect,
 };
+use sidekicks_provider::driver::session_control::CopiedPrompts;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, json_list_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::insert::{
     PROVIDER_MESSAGE_ID_PAYLOAD_KEY, TOOL_CALL_ID_PAYLOAD_KEY,
@@ -30,7 +35,7 @@ use sidekicks_store::events::session::read::{
     SessionEventFilter, SessionEventReads, SessionLogReadError, readable_event_sql,
 };
 
-use crate::checkpoints::store::kept::read_provider_message_id;
+use crate::checkpoints::store::kept::{fork_checkpoints, read_provider_message_id};
 use crate::transcript::turn_attribution::{
     RunTurnReads, SessionTurnAttribution, TurnAttributionError,
 };
@@ -148,6 +153,66 @@ impl ConversationRuns {
     /// The queued event already belongs to a copy operation and may be rekeyed again.
     pub(crate) fn inherited(&self, run: RunId) -> bool {
         self.copied.contains(&run)
+    }
+}
+
+/// Physical prompt identities on the live branch before a provider copies it.
+#[derive(Default)]
+pub struct ActivePrompts(HashSet<QueueItemId>);
+
+impl ActivePrompts {
+    /// Resolve only openings on this lead conversation. Fails on unreadable anchors.
+    pub fn read(
+        reader: &Transaction<'_>,
+        session: SessionId,
+        head: i64,
+        owners: &ConversationRuns,
+    ) -> Result<Self, ConversationAnchorsReadError> {
+        let (anchors, _) = read_conversation_anchors(reader, &session, head, owners, None)?;
+        Ok(Self(
+            anchors
+                .into_iter()
+                .filter_map(|anchor| match anchor.anchor {
+                    RecordAnchor::TurnOpening(id) => Some(id),
+                    RecordAnchor::Step { .. } => None,
+                })
+                .collect(),
+        ))
+    }
+
+    /// Assign the provider's replacement identifiers in the same write as the
+    /// new binding. A copied prefix may contain fewer prompts than its source.
+    /// Leave ambiguous assignments, helpers and unrelated conversations alone.
+    pub fn remap(&self, session: SessionId, prompts: &CopiedPrompts) -> Option<WriteStatement> {
+        let changed: Vec<_> = prompts
+            .iter()
+            .filter(|(old, new)| old != new && self.0.contains(*old))
+            .collect();
+        if changed.is_empty() {
+            return None;
+        }
+        Some(WriteStatement {
+            sql: Cow::Borrowed(
+                "WITH copies AS MATERIALIZED (
+                    SELECT json_extract(value, '$[0]') AS original, json_extract(value, '$[1]') AS copied
+                    FROM json_each(@copies)
+                 ), eligible AS (
+                    SELECT min(id) AS item, coalesce(provider_message_id, id) AS physical
+                    FROM queue_items
+                    WHERE session_id = @session AND child_handle IS NULL AND state = @admitted
+                    GROUP BY coalesce(provider_message_id, id) HAVING count(*) = 1
+                 )
+                 UPDATE queue_items SET provider_message_id = copies.copied
+                 FROM eligible JOIN copies ON eligible.physical = copies.original
+                 WHERE queue_items.id = eligible.item",
+            ),
+            bindings: StatementBindings::Named(vec![
+                json_list_binding("@copies", &changed),
+                text_binding("@session", session.text().as_str()),
+                text_binding("@admitted", QueueItemState::Admitted.into()),
+            ]),
+            expected_row_count: None,
+        })
     }
 }
 
@@ -510,7 +575,33 @@ pub fn read_conversation_anchors(
     })?;
     // A message a run took but no turn has started on yet still opens the turn the provider is to
     // run next.
-    anchors.extend(openings.into_waiting());
+    anchors.extend(openings.take_waiting());
+    // A copied prefix can end at the person's prompt, before the admission.
+    // Only the retained checkpoint on that inherited run can place it. All
+    // attributed, superseded and canceled items have already been consumed.
+    if !owners.copied.is_empty() && !openings.sent_sequence_by_item.is_empty() {
+        let mut unmatched: HashMap<_, _> = openings
+            .sent_sequence_by_item
+            .into_iter()
+            .map(|(item, sequence)| (sequence, item))
+            .collect();
+        for stored in fork_checkpoints(reader, &move |_| Some(head + 1), *session_id)
+            .map_err(TurnAttributionError::from)?
+        {
+            let point = stored.checkpoint;
+            let sequence = i64::from(point.message_sequence);
+            if owners.inherited(point.run_id)
+                && !point.is_bring_back()
+                && let Some(item) = unmatched.remove(&sequence)
+            {
+                anchors.push(ConversationAnchor {
+                    anchor: RecordAnchor::TurnOpening(item),
+                    run_id: point.run_id,
+                    sequence,
+                });
+            }
+        }
+    }
     // Attribute events by queue id first. The provider's record names the
     // physical write, including copied prompts and withdrawn, re-handed items.
     for anchor in &mut anchors {
@@ -564,7 +655,7 @@ impl TurnOpenings {
         })
     }
 
-    fn into_waiting(mut self) -> Vec<ConversationAnchor> {
+    fn take_waiting(&mut self) -> Vec<ConversationAnchor> {
         let waiting: Vec<(RunId, QueueItemId)> = self
             .waiting_by_run_id
             .iter()

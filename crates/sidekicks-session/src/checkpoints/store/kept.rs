@@ -3,6 +3,7 @@
 //! reopened a prompt, the one before a queue item's sent prompt, the lead's last one before a point
 //! at a prompt sent through the queue, and those of the runs an undo reaches from a point on.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::LazyLock;
@@ -25,6 +26,9 @@ use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::cloud::store::can_undo_bring_back;
 use sidekicks_store::database::sql_list::sql_list_of;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::stored_column::{
     optional_text_column, safe_int_column, text_column,
 };
@@ -56,8 +60,8 @@ static PROVIDER_TURN_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The queue id recorded in the provider's conversation. Copying a conversation keeps that
-/// id even though the fork has queue entries of its own.
+/// The physical prompt id in this conversation. A fork can assign a new id,
+/// retain the source id or use the queue item's own id unchanged.
 pub fn read_provider_message_id(
     reader: &Connection,
     item: QueueItemId,
@@ -187,7 +191,8 @@ static SENT_MESSAGE_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
 // through the queue, with its queue item, past each a rollback cut away: the k-th readable
 // rollback of a run cuts its positions above its target in epochs k and earlier, the cuts
 // `is_superseded` reads. Read newest first on the session's prompt order, so it stops at the
-// first it keeps.
+// first it keeps. A reply instead names the exact point of its attributed
+// turn, including an opening with no new queued prompt.
 static LEAD_MESSAGE_BEFORE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH rollbacks AS (
@@ -203,9 +208,14 @@ static LEAD_MESSAGE_BEFORE_SQL: LazyLock<String> = LazyLock::new(|| {
     JOIN session_events AS sent
       ON sent.session_id = kept.session_id AND sent.sequence = kept.message_sequence
   WHERE kept.session_id = @sessionId AND kept.message_sequence < @messageSequence
-    AND runs.parent_run_id IS NULL AND sent.type = '{sent}'
-    AND json_extract(sent.payload, '$.queueItemId') IS NOT NULL AND {readable_sent}
-    AND json_extract(sent.payload, '$.cloudTask') IS NULL
+    AND runs.parent_run_id IS NULL AND {readable_sent}
+    AND ((@reply IS NULL AND sent.type = '{sent}'
+           AND json_extract(sent.payload, '$.queueItemId') IS NOT NULL
+           AND json_extract(sent.payload, '$.cloudTask') IS NULL)
+      OR (kept.checkpoint_id = @reply AND EXISTS (
+          SELECT 1 FROM session_events AS reply
+           WHERE reply.session_id = kept.session_id AND reply.sequence = @messageSequence - 1
+             AND {readable_reply})))
     AND NOT EXISTS (SELECT 1 FROM rollbacks WHERE rollbacks.run_id = kept.run_id
       AND rollbacks.rewound_epoch >= kept.epoch AND rollbacks.point < kept.position)
   ORDER BY kept.message_sequence DESC LIMIT 1",
@@ -213,6 +223,7 @@ static LEAD_MESSAGE_BEFORE_SQL: LazyLock<String> = LazyLock::new(|| {
         sent = SessionEventType::UserMessageSent.as_str(),
         readable_rollback = readable_event_sql("event"),
         readable_sent = readable_event_sql("sent"),
+        readable_reply = readable_event_sql("reply"),
     )
 });
 
@@ -508,6 +519,36 @@ pub fn list_checkpoints(
     )
 }
 
+/// Visible checkpoints for a fork. A skipped message cannot supply the
+/// provider cut, the preview count or a copied checkpoint.
+pub(crate) fn fork_checkpoints(
+    connection: &Connection,
+    damaged: &DamagedFromSequenceReader,
+    session_id: SessionId,
+) -> Result<Vec<StoredCheckpoint>, SupersededTurnsReadError> {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT * FROM ({CHECKPOINTS_OF_SESSION_SQL}) AS point
+          WHERE EXISTS (SELECT 1 FROM session_events AS event
+                         WHERE event.session_id = point.session_id
+                           AND event.sequence = point.message_sequence AND {})
+          ORDER BY point.message_sequence",
+            readable_event_sql("event")
+        )
+    });
+    let points = connection
+        .prepare_cached(&SQL)?
+        .query_map(
+            named_params! {
+                "@sessionId": session_id.text().as_str(),
+                "@read_bound": session_read_bound(damaged, &session_id, None),
+            },
+            stored_checkpoint_of,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    kept_of(connection, damaged, session_id, points)
+}
+
 /// The checkpoint the start of turn `turn_number` of `run_id` wrote in its own write, `None` when
 /// the session holds none for it. A turn a steer still lands in stands whole in one epoch, so the
 /// caller that reads it for a standing steer's turn needs no check that an undo cut it away.
@@ -621,22 +662,68 @@ pub fn lead_message_checkpoint_before(
     session_id: SessionId,
     before_sequence: SafeInt<0>,
 ) -> rusqlite::Result<Option<(StoredCheckpoint, QueueItemId)>> {
+    Ok(fork_checkpoint_before(
+        connection,
+        session_id,
+        before_sequence,
+        session_read_bound(read_damaged_from_sequence, &session_id, None),
+        None,
+    )?
+    .and_then(|(stored, item)| item.map(|item| (stored, item))))
+}
+
+/// The lead's last local prompt, or the exact visible point for a reply.
+pub(crate) fn fork_checkpoint_before(
+    connection: &Connection,
+    session_id: SessionId,
+    before_sequence: SafeInt<0>,
+    bound: i64,
+    reply: Option<&SnapshotId>,
+) -> rusqlite::Result<Option<(StoredCheckpoint, Option<QueueItemId>)>> {
     connection
         .prepare_cached(&LEAD_MESSAGE_BEFORE_SQL)?
         .query_row(
             named_params! {
                 "@sessionId": session_id.text().as_str(),
                 "@messageSequence": i64::from(before_sequence),
-                "@read_bound": session_read_bound(read_damaged_from_sequence, &session_id, None),
+                "@read_bound": bound,
+                "@reply": reply.map(SnapshotId::as_str),
             },
             |row| {
                 Ok((
                     stored_checkpoint_of(row)?,
-                    text_column(row, 9, |text| QueueItemId::new(&text))?,
+                    optional_text_column(row, 9, |text| QueueItemId::new(&text))?,
                 ))
             },
         )
         .optional()
+}
+
+/// Require the same visible checkpoint at publication, even after an
+/// undo or the acceptance of a waiting message.
+pub(crate) fn fork_checkpoint_guard(
+    pressed: &Checkpoint,
+    before: SafeInt<0>,
+    bound: i64,
+    reply: bool,
+) -> WriteStatement {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT 1 FROM ({}) WHERE checkpoint_id = @checkpoint",
+            *LEAD_MESSAGE_BEFORE_SQL
+        )
+    });
+    WriteStatement {
+        sql: Cow::Borrowed(&SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", pressed.session_id.text().as_str()),
+            ("@messageSequence".into(), i64::from(before).into()),
+            ("@read_bound".into(), bound.into()),
+            text_binding("@checkpoint", pressed.checkpoint_id.as_str()),
+            nullable_text_binding("@reply", reply.then_some(pressed.checkpoint_id.as_str())),
+        ]),
+        expected_row_count: Some(1),
+    }
 }
 
 /// The checkpoints an undo to `reach` in `session_id` takes, oldest prompt first, but those a

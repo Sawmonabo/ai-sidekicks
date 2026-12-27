@@ -1,10 +1,12 @@
 //! A new session's independent copy of a conversation and a cut that moves an existing session.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FALLBACK_ACTION_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -14,11 +16,17 @@ use super::{ProviderSessionHandle, ResumeSessionParams};
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 
+/// Physical prompt ids that the provider renamed in a verified copy, keyed
+/// by the id it used in the original. Merged and unchanged members are omitted.
+pub type CopiedPrompts = BTreeMap<QueueItemId, QueueItemId>;
+
 /// A new conversation and its provider's cleanup decision. Only a fully independent
 /// conversation may be purged if recording the fork fails.
 pub struct ForkedSession {
     /// Identity to bind to the new session.
     pub handle: ProviderSessionHandle,
+    /// The copied conversation's physical prompt ids.
+    pub prompts: CopiedPrompts,
     /// What to do once the binding transaction finishes.
     pub settlement: ForkSettlement,
 }
@@ -36,6 +44,7 @@ impl ForkedSession {
     pub fn independent(handle: ProviderSessionHandle) -> Self {
         Self {
             handle,
+            prompts: CopiedPrompts::new(),
             settlement: ForkSettlement::PurgeOnFailure,
         }
     }

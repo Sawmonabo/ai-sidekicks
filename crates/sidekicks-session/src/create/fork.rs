@@ -42,7 +42,7 @@ use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
-use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
@@ -61,6 +61,7 @@ use crate::checkpoints::restore_cuts::FilesPutBack;
 use crate::console_state::auto_memory_change_statement;
 use crate::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use crate::run::agent::SessionLead as StoredLead;
+use crate::run::conversation_anchors::ActivePrompts;
 use crate::tool_server_switch_offs::inherit_switch_offs;
 
 mod errors;
@@ -85,8 +86,8 @@ pub trait ForkResume: Send + Sync {
 pub struct SessionForkSettings {
     /// The calling session's own permission level.
     pub caller_level: PermissionLevel,
-    /// The provider named by the caller or shown on the source.
-    pub provider: ProviderId,
+    /// An explicit provider must agree with the conversation at the chosen message.
+    pub provider: Option<ProviderId>,
     /// Only explicit choices override the source that owns the conversation.
     pub choice: SessionModelChoice,
 }
@@ -196,16 +197,13 @@ impl SessionForks {
             })
             .await?;
         let session_id = SessionId::try_from(mint_uuid_v7()).expect("a minted session id");
-        let history = self
-            .history(
-                request.session_id,
-                source.sequence,
-                session_id,
-                Arc::clone(&source.owners),
-            )
-            .await?;
+        let history = self.history(&source, session_id).await?;
         let caller_level = if let Some(settings) = settings {
-            if settings.provider != source.binding.provider_name {
+            if settings
+                .provider
+                .as_ref()
+                .is_some_and(|provider| provider != &source.binding.provider_name)
+            {
                 return Err(refused(
                     "A conversation copy stays with its original provider.",
                 ));
@@ -377,7 +375,12 @@ impl SessionForks {
             .execution_posture
             .clone_from(&resume.execution_posture);
         spawn_config.output_speed.clone_from(&resume.output_speed);
-        let ForkedSession { handle, settlement } = driver
+        spawn_config.is_account_pinned = source.lead.binding.provider_account_id.is_some();
+        let ForkedSession {
+            handle,
+            prompts,
+            settlement,
+        } = driver
             .fork_session(ForkSessionParams {
                 auto_memory,
                 session_id,
@@ -390,7 +393,7 @@ impl SessionForks {
                 },
                 working_folder: destination.folder.clone(),
                 target_turn_id: source.turn_id.clone(),
-                target_message_id: source.message_id.to_string(),
+                target_message_id: source.message_id.clone(),
                 is_user_message: source.is_user_message,
                 name: request.name.as_ref().map(|name| name.as_str().to_owned()),
             })
@@ -401,6 +404,25 @@ impl SessionForks {
             runtime_metadata: handle.runtime_metadata.clone(),
         };
         let result = async {
+            if !prompts.is_empty() {
+                let parent = request.session_id;
+                let owners = Arc::clone(&source.owners);
+                let damaged = Arc::clone(&self.read_damaged_from_sequence);
+                let remap = self
+                    .creation
+                    .reads
+                    .read(ReadLength::Long, move |reader| {
+                        let snapshot = reader.unchecked_transaction()?;
+                        // Admission and turn attribution can follow the selected prompt.
+                        let head = SessionEventReads::new(&snapshot, &*damaged)
+                            .read_head(&parent)?
+                            .ok_or_else(|| refused("The selected message is no longer readable"))?;
+                        let active = ActivePrompts::read(&snapshot, parent, head, &owners)?;
+                        Ok::<_, ForkError>(active.remap(session_id, &prompts))
+                    })
+                    .await?;
+                history.statements.extend(remap);
+            }
             let answer = match &destination.tree {
                 None => SessionForkResponse::Chat { session_id },
                 Some((tree, _)) => {
@@ -489,8 +511,8 @@ impl SessionForks {
                 .as_ref()
                 .map(|_| destination.folder.to_string_lossy().into_owned()),
         };
-        // Guard the account that owns this copy. The live lead still follows the parent's
-        // account selection after the fork, even if the default has changed in the meantime.
+        // Guard the account that owns this conversation. Keep the lead's
+        // pin choice separate from the account used for the copy.
         history.main_agent.binding = binding.clone();
         history.main_agent.binding.provider_account_id =
             Some(source.binding.spawn_config.provider_account_id.clone());

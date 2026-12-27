@@ -137,6 +137,7 @@ fn applied_in_place() -> RewindAnswer {
 /// conversation `resume_handle` under the build `2.0.0` at `/opt/provider/fork`.
 fn applied_on_fork(binding_id: &RuntimeBindingId, resume_handle: &str) -> RewindAnswer {
     let fork = ForkedBinding {
+        prompts: Default::default(),
         binding_id: binding_id.clone(),
         resume_handle: NonEmptyText::new(resume_handle.to_owned()).expect("a resume handle"),
         spawned_version: spawned_build("2.0.0", "/opt/provider/fork"),

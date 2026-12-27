@@ -21,6 +21,7 @@ use sidekicks_workspace::working_folder::WorkingFolderReadError;
 
 use crate::checkpoints::put_back::PutBackError;
 use crate::create::SessionCreateError;
+use crate::run::conversation_anchors::ConversationAnchorsReadError;
 use crate::run::superseded::SupersededTurnsReadError;
 
 /// Why a fork did not start, or its committed copy has yet to finish provisioning.
@@ -68,6 +69,9 @@ pub enum ForkError {
     /// The log could not be read.
     #[error(transparent)]
     Log(#[from] SessionLogReadError),
+    /// The active prompts in the original conversation could not be identified.
+    #[error(transparent)]
+    Anchors(#[from] ConversationAnchorsReadError),
     /// An event did not read as its type.
     #[error(transparent)]
     Event(#[from] SessionEventReadError),
@@ -108,6 +112,7 @@ impl From<ForkError> for HandlerError {
             | ForkError::Preview(_)
             | ForkError::Text(_)
             | ForkError::Log(_)
+            | ForkError::Anchors(_)
             | ForkError::Event(_)
             | ForkError::Turns(_)
             | ForkError::Projection(_)

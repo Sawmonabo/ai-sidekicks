@@ -6,6 +6,8 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
 
+use sidekicks_contracts::turn::ProviderTurnId;
+
 use super::{check_session_id, find_conversation_file_in, list_project_folders, read_entries};
 
 /// Where a fork of a conversation ends so it stops before one of its entries.
@@ -30,14 +32,21 @@ pub(crate) struct ClaudeMessageEntry {
 
 /// The entry of conversation `conversation_id` that holds the person's message `message_id`: the
 /// entry itself, or the copy each fork made of it, followed down the conversations each one forked
-/// from. Returns `None` if the message is missing or the chain is broken. Fails on a missing
+/// from. With an immutable `turn`, the queue's id identifies the physical
+/// opening prompt on this exact binding. Returns `None` if the message is
+/// missing or the chain is broken. Fails on a missing
 /// conversation file, an invalid conversation id or any other read error.
 pub(crate) async fn resolve_claude_message(
     config_folder: &Path,
     conversation_id: &str,
     message_id: &str,
+    turn: Option<&ProviderTurnId>,
 ) -> io::Result<Option<ClaudeMessageEntry>> {
     check_session_id(conversation_id)?;
+    let copied_opener = turn
+        .filter(|id| id.as_str() != message_id)
+        .map(|_| message_id);
+    let message_id = turn.map_or(message_id, ProviderTurnId::as_str);
     // Listed once, so each fork walked past is looked up without listing the folders again.
     let project_folders = list_project_folders(config_folder).await?;
     // The conversations walked past, each a fork of the next, with their files.
@@ -49,10 +58,30 @@ pub(crate) async fn resolve_claude_message(
             .await?
             .ok_or(io::ErrorKind::NotFound)?;
         let mut hit = None;
+        let mut physical = None;
         let mut source = None;
         // Matched by the id the message was sent with, which a prompt taken mid-turn keeps apart
         // from its entry's uuid.
         read_entries(&file, |entry| {
+            // An ancestor can be gone. Prefer the recorded id if it still
+            // resolves here, otherwise accept only this copy's exact opening.
+            if forks.is_empty()
+                && let Some(opener) = copied_opener
+                && entry.uuid.as_deref() == Some(opener)
+                && entry.is_person_prompt()
+                && entry.forked_from.as_ref().is_some_and(|source| {
+                    source
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|id| check_session_id(id).is_ok())
+                        && source
+                            .message_uuid
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty())
+                })
+            {
+                physical = Some((opener.to_owned(), true));
+            }
             let is_merged = entry.merged_message(message_id);
             // A direct copy still identifies its original prompt after its parent was purged.
             let copies_message = entry
@@ -75,7 +104,7 @@ pub(crate) async fn resolve_claude_message(
             ControlFlow::Continue(())
         })
         .await?;
-        if let Some(uuid) = hit {
+        if let Some(uuid) = hit.or(physical) {
             break uuid;
         }
         visited.insert(conversation.clone());

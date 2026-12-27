@@ -184,6 +184,49 @@ pub fn runtime_payer_guard(
     }
 }
 
+/// A fork must still address the selected branch and its exact native handle.
+/// Another branch on this provider can have a newer binding of its own.
+pub(crate) fn fork_binding_guard(
+    session_id: &SessionId,
+    lead: &SessionLead,
+    bound: i64,
+    selected: &RuntimeBinding,
+) -> WriteStatement {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "WITH latest AS (
+                SELECT id, resume_handle, updated_at,
+                       json_extract(spawn_config, '$.{PROVIDER_ACCOUNT_MEMBER}') AS payer
+                  FROM runtime_bindings
+                 WHERE run_id IN ({}) AND provider_name = @provider AND resume_handle IS NOT NULL
+                   AND coalesce(conversation_origin, id) = (
+                       SELECT coalesce(conversation_origin, id) FROM runtime_bindings
+                        WHERE id = @binding)
+                 ORDER BY created_at DESC, id DESC LIMIT 1)
+             SELECT 1 FROM latest WHERE id = @binding AND payer = @account
+               AND resume_handle = @handle AND updated_at = @updated",
+            *SELECT_AGENT_RUN_IDS_SQL,
+        )
+    });
+    WriteStatement {
+        sql: std::borrow::Cow::Borrowed(&SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            text_binding("@agentId", lead.agent_id.text().as_str()),
+            text_binding("@provider", selected.provider_name.as_str()),
+            ("@read_bound".into(), bound.into()),
+            text_binding("@binding", selected.id.as_str()),
+            text_binding(
+                "@account",
+                selected.spawn_config.provider_account_id.as_str(),
+            ),
+            nullable_text_binding("@handle", selected.resume_handle.as_deref()),
+            text_binding("@updated", &selected.updated_at),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
 /// Selects the newest binding for an agent on one provider within the caller's snapshot.
 pub(super) fn read_agent_runtime_binding(
     reader: &Connection,

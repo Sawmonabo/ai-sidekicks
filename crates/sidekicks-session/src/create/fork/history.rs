@@ -41,14 +41,14 @@ use sidekicks_store::events::projection::{SessionProjection, SessionProjectionFo
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
 
-use super::{ForkError, SessionForks, refused};
+use super::{ForkError, SessionForks, Source, refused};
 use crate::agent_tree::projection::AgentTreeProjection;
 use crate::agent_tree::store::mint_child_handle;
 use crate::agent_tree::{agent_queue_handle, child_queue_agent};
 use crate::agents::hand_over::copy_hand_over_brief;
 use crate::checkpoints::fork::ForkPoint;
-use crate::checkpoints::store::insert_checkpoint_statement;
-use crate::checkpoints::store::kept::list_checkpoints;
+use crate::checkpoints::store::kept::fork_checkpoints;
+use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
 use crate::queue_store::{QueueItemBody, QueueItemReader};
 use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::projection::{
@@ -69,17 +69,21 @@ impl SessionForks {
     /// Reads the prefix in pages. Its bodies stay attached to the event they belong to.
     pub(super) async fn history(
         &self,
-        parent: SessionId,
-        through: i64,
+        source: &Source,
         fork: SessionId,
-        owners: Arc<ConversationRuns>,
     ) -> Result<History, ForkError> {
+        let pressed = source.pressed.clone();
+        let through = source.sequence;
+        let owners = Arc::clone(&source.owners);
+        let late_queue = source.late_queue();
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         self.creation
             .reads
             .read(ReadLength::Long, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
-                read_history(&snapshot, &*damaged, parent, through, fork, owners)
+                read_history(
+                    &snapshot, &*damaged, pressed, through, fork, owners, late_queue,
+                )
             })
             .await
     }
@@ -94,7 +98,7 @@ struct CopiedRun {
 struct Prefix {
     session_id: SessionId,
     agent: Option<AgentSubscribeEntry>,
-    lead_run: Option<RunId>,
+    selected: RunId,
     binding_id: RuntimeBindingId,
     owners: Arc<ConversationRuns>,
     ids: HashMap<String, String>,
@@ -110,15 +114,18 @@ struct Prefix {
 fn read_history(
     reader: &Connection,
     damaged: &DamagedFromSequenceReader,
-    parent: SessionId,
+    pressed: Checkpoint,
     through: i64,
     fork: SessionId,
     owners: Arc<ConversationRuns>,
+    late_queue: Option<i64>,
 ) -> Result<History, ForkError> {
+    let selected = pressed.run_id;
+    let parent = pressed.session_id;
     let mut prefix = Prefix {
         session_id: fork,
         agent: None,
-        lead_run: None,
+        selected,
         binding_id: mint_runtime_binding_id(),
         owners,
         ids: HashMap::from([(parent.to_string(), fork.to_string())]),
@@ -150,8 +157,29 @@ fn read_history(
             return Err(refused("The selected message is no longer readable"));
         }
     }
+    if let Some(sequence) = late_queue {
+        // Only the queue record belongs to this prompt. Later messages,
+        // answers and admissions remain outside the copied prefix.
+        let row = events
+            .read_page_hydrated(&parent, sequence - 1, Some(sequence))?
+            .events
+            .pop()
+            .ok_or_else(|| refused("The message has no lead run"))?;
+        if !matches!(SessionEvent::from_envelope(&row.event)?,
+            SessionEvent::AgentRunQueued(queued) if queued.run_id() == selected)
+        {
+            return Err(refused("The message has no lead run"));
+        }
+        prefix.copy_row(reader, row, 1)?;
+    }
+    let lead_run = prefix
+        .ids
+        .get(&selected.to_string())
+        .and_then(|id| RunId::new(id).ok())
+        .filter(|run| prefix.runs.contains_key(run))
+        .ok_or_else(|| refused("The message has no lead run"))?;
     let mut points = Vec::new();
-    for stored in list_checkpoints(reader, damaged, parent)? {
+    for stored in fork_checkpoints(reader, damaged, parent)? {
         let mut point = stored.checkpoint;
         // An application of a cloud result stays with the checkout it changed.
         if point.is_bring_back() {
@@ -188,9 +216,7 @@ fn read_history(
         main_agent: prefix
             .agent
             .ok_or_else(|| refused("The session has no lead"))?,
-        lead_run: prefix
-            .lead_run
-            .ok_or_else(|| refused("The message has no lead run"))?,
+        lead_run,
         appends: prefix.appends,
         statements: prefix.statements,
     })
@@ -247,7 +273,7 @@ impl Prefix {
         let kind = original.event_type();
         // The operation that creates this copy also creates its inherited runs. Preserve
         // unrelated correlations, notably imports that point to their own boundary marker.
-        let carried = if let SessionEvent::AgentRunQueued(queued) = &original {
+        if let SessionEvent::AgentRunQueued(queued) = &original {
             let run = queued.run_id();
             let carried = self.owners.contains(run) && queued.parent_run_id().is_none();
             if carried && (envelope.correlation_id.is_none() || self.owners.inherited(run)) {
@@ -256,10 +282,7 @@ impl Prefix {
                         .expect("a minted binding id fits"),
                 );
             }
-            carried
-        } else {
-            false
-        };
+        }
         if matches!(
             kind,
             SessionEventType::AgentRunRecoveryStepsAdded
@@ -331,9 +354,6 @@ impl Prefix {
             .apply(&envelope, &event, &mut self.statements)?;
         self.helpers
             .apply(&envelope, &event, &mut self.statements)?;
-        if carried && let SessionEvent::AgentRunQueued(queued) = &event {
-            self.lead_run = Some(queued.run_id());
-        }
         self.observe(&event)?;
         let mut linkage = SessionEventLinkage {
             correlation_id: envelope.correlation_id,
@@ -368,12 +388,21 @@ impl Prefix {
                             .expect("a copied run id");
                 }
             }
+            let target = if source.target_run_id == Some(self.selected) {
+                let id = self
+                    .ids
+                    .entry(self.selected.to_string())
+                    .or_insert_with(|| mint_uuid_v7().to_string());
+                Some(RunId::new(id).expect("a copied run id"))
+            } else {
+                prompt.run_id
+            };
             self.statements.push(copy_message(
                 parent,
                 self.session_id,
                 &item.to_string(),
                 &new_item.to_string(),
-                prompt.run_id,
+                target,
                 child.as_ref(),
                 &serde_json::to_string(&source.body)?,
             ));

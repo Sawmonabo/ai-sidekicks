@@ -92,7 +92,7 @@ impl ClaudeConversationCuts {
             .retire_terminated_for_bring_up(&self.routes, &restart.restarts.ports)
             .await;
         give_back_untaken(restart.restarts, session_id, &untaken);
-        let plan = match plan {
+        let mut plan = match plan {
             ClaudeRestartPlan::Fork(plan) => plan,
             ClaudeRestartPlan::NewConversation => {
                 let new_conversation = mint_uuid_v7().to_string();
@@ -119,7 +119,8 @@ impl ClaudeConversationCuts {
         )
         .await
         {
-            Ok(fork) => {
+            Ok(mut fork) => {
+                fork.prompts = plan.take_prompts();
                 plan.after_binding(fence.clone());
                 return applied_on(fork);
             }
@@ -150,7 +151,7 @@ async fn plan_fork(
         .await
         .map_err(|error| source_failure(&error))?
         .ok_or(RewindConversationResult::FileGone(FILE_GONE))?;
-    let entry = resolve_claude_message(&config_folder, conversation_id, target_message_id)
+    let entry = resolve_claude_message(&config_folder, conversation_id, target_message_id, None)
         .await
         .map_err(|error| source_failure(&error))?
         .ok_or(RewindConversationResult::MessageMissing(MESSAGE_MISSING))?;
@@ -222,6 +223,7 @@ async fn restart_on(
             spawned_version,
             ..
         } => Ok(ForkedBinding {
+            prompts: Default::default(),
             binding_id,
             resume_handle,
             spawned_version,

@@ -85,7 +85,7 @@ async fn a_message_is_found_through_each_fork_and_a_queued_prompt_by_its_source_
     write_forks(config.path());
 
     assert!(matches!(
-        resolve_claude_message(config.path(), "e", "m2").await,
+        resolve_claude_message(config.path(), "e", "m2", None).await,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
     ));
 
@@ -98,7 +98,7 @@ async fn a_message_is_found_through_each_fork_and_a_queued_prompt_by_its_source_
     ] {
         let found = tokio::time::timeout(
             Duration::from_secs(5),
-            resolve_claude_message(config.path(), conversation, message),
+            resolve_claude_message(config.path(), conversation, message, None),
         )
         .await
         .expect("the walk ends")

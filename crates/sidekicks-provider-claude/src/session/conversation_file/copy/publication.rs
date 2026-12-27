@@ -8,14 +8,17 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_platforms::{
     DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, HeldTemporary, RegularFileChange,
     ReplacementMode, file_facts_of, retain_file_attributes,
 };
+use sidekicks_provider::driver::session_control::CopiedPrompts;
 use sidekicks_std::file::run_on_blocking_thread;
 
-use super::super::{ConversationEntry, chain::ChainLinks, read_conversation_lines};
-use super::{Claim, Cut, Operation, Source, rewrite};
+use super::super::chain::{ChainLinks, scan};
+use super::super::{ConversationEntry, find_claude_conversation_file, read_conversation_lines};
+use super::{Claim, CopyReply, Cut, Operation, Source, rewrite};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -87,7 +90,7 @@ pub(super) async fn publish(
     claim: Claim,
     through: &Cut,
     title: String,
-) -> io::Result<()> {
+) -> io::Result<CopyReply> {
     let directory = file.parent().ok_or_else(invalid)?.to_owned();
     let home = source.home.clone();
     let selected = directory.clone();
@@ -140,7 +143,7 @@ pub(super) async fn publish(
     } else {
         title
     };
-    run_on_blocking_thread(move || {
+    let (published, facts, receipt) = run_on_blocking_thread(move || {
         let native = claim.native.to_string();
         let target = name(&native);
         check(parent.open_isolated_file(&directory, &target)?.is_none())?;
@@ -228,21 +231,99 @@ pub(super) async fn publish(
         let (published, facts) = parent
             .open_isolated_file(&directory, &target)?
             .ok_or_else(invalid)?;
-        receipt.check_bytes(&published, facts)
+        receipt.check_identity(&published, facts)?;
+        Ok((published, facts, receipt))
     })
     .await
-    .map_err(io::Error::from)
+    .map_err(io::Error::from)?;
+    let digest = receipt.digest;
+    let prompts = published_prompts(published, facts, &receipt.source, claim, digest).await?;
+    Ok(CopyReply::Published {
+        claim,
+        digest,
+        prompts,
+    })
+}
+
+// The guest supplies no host path. Locate the fresh host-minted id under
+// the selected profile and read only the file opened under its held parent.
+pub(super) async fn guest_prompts(
+    home: PathBuf,
+    source: &str,
+    claim: Claim,
+    digest: [u8; 32],
+) -> io::Result<CopiedPrompts> {
+    let native = claim.native.to_string();
+    let path = find_claude_conversation_file(&home, &native)
+        .await?
+        .ok_or_else(invalid)?;
+    let (file, facts) = run_on_blocking_thread(move || {
+        let project = path.parent().ok_or_else(invalid)?;
+        let parent = HeldFolder::open_stored(&home, project)?;
+        parent
+            .open_isolated_file(project, &name(&native))?
+            .ok_or_else(invalid)
+    })
+    .await
+    .map_err(io::Error::from)?;
+    published_prompts(file, facts, source, claim, digest).await
+}
+
+// Fold aliases into the final digest pass. Only a retained person's prompt
+// gets a fresh physical submit id. Merged members and attachment entry ids
+// are not separate submitted prompts.
+async fn published_prompts(
+    file: File,
+    facts: FileFacts,
+    source: &str,
+    claim: Claim,
+    digest: [u8; 32],
+) -> io::Result<CopiedPrompts> {
+    let native = claim.native.to_string();
+    let mut prompts = CopiedPrompts::new();
+    let mut input = tokio::fs::File::from_std(file);
+    let hash = scan(
+        &mut input,
+        &name(&native),
+        facts.size,
+        |entry, _| {
+            check(entry.session_id.as_deref() == Some(native.as_str()))?;
+            if entry.is_person_prompt() {
+                let fork = entry.forked_from.as_ref().ok_or_else(invalid)?;
+                check(fork.session_id.as_deref() == Some(source))?;
+                let original = fork.message_uuid.as_deref().ok_or_else(invalid)?;
+                let copied = entry.uuid.as_deref().ok_or_else(invalid)?;
+                // Terminal prompts may not have a queue-compatible id.
+                if let Ok(id) = QueueItemId::new(original) {
+                    let new_id = QueueItemId::new(copied).map_err(|_| invalid())?;
+                    check(new_id != id && prompts.insert(id, new_id).is_none())?;
+                }
+            }
+            Ok(())
+        },
+        std::convert::identity,
+    )
+    .await?;
+    check(hash.as_bytes() == &digest)?;
+    let file = input.into_std().await;
+    run_on_blocking_thread(move || check(file_facts_of(&file)? == facts))
+        .await
+        .map_err(io::Error::from)?;
+    Ok(prompts)
 }
 
 impl Receipt {
-    fn check_bytes(&self, file: &File, facts: FileFacts) -> io::Result<()> {
+    fn check_identity(&self, file: &File, facts: FileFacts) -> io::Result<()> {
         check(
             facts.identity == self.copy
                 && facts.link_count == 1
-                && self.created == file.metadata()?.created().ok()
-                && digest(file)?.as_bytes() == &self.digest
-                && file_facts_of(file)? == facts,
+                && self.created == file.metadata()?.created().ok(),
         )
+    }
+
+    fn check_bytes(&self, file: &File, facts: FileFacts) -> io::Result<()> {
+        self.check_identity(file, facts)?;
+        check(digest(file)?.as_bytes() == &self.digest && file_facts_of(file)? == facts)
     }
 
     // A content or generation change is not permission to discard user work.

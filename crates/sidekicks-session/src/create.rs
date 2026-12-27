@@ -102,9 +102,9 @@ mod workflow;
 /// session's state with whether a hand-off names it, the key a session's create was recorded
 /// under, for a hand-off's birth its record, the planning session's working folder and its
 /// project, and for the start pass each unfinished hand-off by destination and its progress.
-/// Forks also read
-/// their saved result, the parent's source and its name. Unattended runs look up a workflow session.
-pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 21;
+/// Forks also read their saved result, the parent's source and name, visible checkpoints and
+/// the selected run's opening. Unattended runs look up a workflow session.
+pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 23;
 
 // Each statement's position in `session.created`'s write: the request's record, then the account
 // guard; a project session's project and folder guards and its group guard follow.
