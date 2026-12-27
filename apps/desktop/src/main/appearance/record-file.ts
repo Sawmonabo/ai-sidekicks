@@ -15,21 +15,8 @@ import type {
   SettingsFileRepairCause,
 } from "@ai-sidekicks/contracts/machine/settings";
 
-import * as z from "zod/mini";
-
-import { HEX_COLOR_PATTERN } from "@ai-sidekicks/contracts/color";
-
-import {
-  DEFAULT_APPEARANCE_RECORD,
-  TEXT_SIZES,
-  TRANSCRIPT_WIDTH_CEILING,
-  TRANSCRIPT_WIDTH_FLOOR,
-  type AppearanceChoice,
-  type AppearanceGrounds,
-  type AppearanceRecord,
-} from "#shared/appearance.js";
-import { COLOR_SCHEMES, SYSTEM_SCHEME_PREFERENCE } from "#shared/color-scheme.js";
-import { APPEARANCE_THEMES } from "#shared/theme/registry.js";
+import { DEFAULT_APPEARANCE_RECORD, type AppearanceRecord } from "#shared/appearance.js";
+import { appearanceRecordSchema } from "#shared/device-preferences.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { isMissingPath } from "../services/missing-path.js";
@@ -43,31 +30,6 @@ import {
 
 /** The file's name inside the app's user-data folder. */
 export const APPEARANCE_FILE_NAME = "appearance.json";
-
-/** A ground as the platform paints it: `#rrggbb`. */
-const groundSchema = z.string().check(z.regex(new RegExp(HEX_COLOR_PATTERN)));
-
-const appearanceChoiceShape = {
-  theme: z.enum(APPEARANCE_THEMES),
-  scheme: z.enum([...COLOR_SCHEMES, SYSTEM_SCHEME_PREFERENCE]),
-  textSize: z.literal(TEXT_SIZES),
-  transcriptWidth: z.number().check(z.gte(TRANSCRIPT_WIDTH_FLOOR), z.lte(TRANSCRIPT_WIDTH_CEILING)),
-};
-
-/** Parses the choice the renderer sends; throws on anything that is not one. */
-export const appearanceChoiceSchema: z.ZodMiniType<AppearanceChoice> =
-  z.strictObject(appearanceChoiceShape);
-
-/** Parses the grounds the renderer sends; throws on anything that is not two `#rrggbb` colors. */
-export const appearanceGroundsSchema: z.ZodMiniType<AppearanceGrounds> = z.strictObject({
-  light: groundSchema,
-  dark: groundSchema,
-});
-
-const appearanceRecordSchema: z.ZodMiniType<AppearanceRecord> = z.strictObject({
-  ...appearanceChoiceShape,
-  grounds: appearanceGroundsSchema,
-});
 
 const LOG_SOURCE = "main/appearance";
 

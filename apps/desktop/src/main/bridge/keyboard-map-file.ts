@@ -16,10 +16,9 @@ import type {
   SettingsFileRepair,
   SettingsFileRepairCause,
 } from "@ai-sidekicks/contracts/machine/settings";
-import * as z from "zod/mini";
 
 import type { KeyboardMap, KeyboardMapReading } from "#shared/preload-api.js";
-import { KEYBOARD_MAP_TEXT_MAX_LEN } from "#shared/chord.js";
+import { keyboardMapSchema } from "#shared/device-preferences.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import { readOwnedPath } from "../operating-system/ownership.js";
 import { describeFailure } from "#shared/failure-message.js";
@@ -32,20 +31,6 @@ import {
 
 /** The file's name inside the app's user-data folder. */
 export const KEYBOARD_MAP_FILE_NAME = "keyboard-map.json";
-
-const keyboardMapTextSchema = z
-  .string()
-  .check(z.minLength(1), z.maxLength(KEYBOARD_MAP_TEXT_MAX_LEN));
-
-const keyboardMapSchema: z.ZodMiniType<KeyboardMap> = z.record(
-  keyboardMapTextSchema,
-  z.nullable(keyboardMapTextSchema),
-);
-
-/** Parses a map the renderer asks to store; throws on anything that is not one. */
-export function parseKeyboardMap(candidate: unknown): KeyboardMap {
-  return keyboardMapSchema.parse(candidate);
-}
 
 /** Where the keyboard map file lives, the clock that stamps a repair, and the system it is on. */
 export interface KeyboardMapFileOptions {

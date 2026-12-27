@@ -16,7 +16,7 @@ import {
 
 import type { KeptAppearance } from "../appearance/kept-record.js";
 import type { MainOperatingSystem } from "../operating-system/contract.js";
-import { appearanceChoiceSchema, appearanceGroundsSchema } from "../appearance/record-file.js";
+import { appearanceChoiceSchema, appearanceGroundsSchema } from "#shared/device-preferences.js";
 import { WindowFloors } from "../windows/floor.js";
 import type { OpenWindows } from "../windows/registry.js";
 import { bringWindowForward } from "../windows/reveal.js";

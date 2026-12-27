@@ -49,7 +49,8 @@ import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import type { AppDiagnosticRelay } from "../services/app-diagnostic/relay.js";
 import { MainTopics } from "./daemon.js";
 import { artifactSelection, type FileOpening, type FilePathRefs } from "./file-path/refs.js";
-import { KEYBOARD_MAP_FILE_NAME, KeyboardMapFile, parseKeyboardMap } from "./keyboard-map-file.js";
+import { keyboardMapSchema } from "#shared/device-preferences.js";
+import { KEYBOARD_MAP_FILE_NAME, KeyboardMapFile } from "./keyboard-map-file.js";
 import { ClipboardCopies, ClipboardCopyReleased } from "./native/clipboard/copies.js";
 import { clipboardHostsOn } from "./native/clipboard/host.js";
 import { listEditors } from "./native/editors/installed.js";
@@ -477,7 +478,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     [BRIDGE_CHANNELS.readKeyboardMap]: () => keyboardMapFile.read(),
     [BRIDGE_CHANNELS.readMenuKeys]: readMenuKeys,
     [BRIDGE_CHANNELS.writeKeyboardMap]: (_event, map) =>
-      keyboardMapFile.write(parseKeyboardMap(map)),
+      keyboardMapFile.write(keyboardMapSchema.parse(map)),
     [BRIDGE_CHANNELS.reportWindowDiagnostics]: (_event, reports) => {
       appDiagnosticRelay.reportFromWindow(parseWindowDiagnosticReports(reports));
     },
