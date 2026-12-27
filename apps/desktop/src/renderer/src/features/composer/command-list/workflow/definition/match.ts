@@ -7,22 +7,29 @@
 import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
 
-/** What resolving a typed name against the enumeration answered. */
-export type WorkflowDefinitionMatch =
-  | { readonly status: "matched"; readonly definition: WorkflowDefinitionSummary }
-  | { readonly status: "none" };
-
-/**
- * Match one typed name against the saved workflows. The library holds a name once ignoring case,
- * so at most one workflow matches.
+/** Prefer the longest exact name at a word boundary. Folding can change its length,
+ * so take the unmodified argument text from the original line.
  */
 export function matchWorkflowDefinition(
   definitions: readonly WorkflowDefinitionSummary[],
-  typedName: string,
-): WorkflowDefinitionMatch {
-  const wanted = foldName(typedName);
-  const definition = definitions.find((candidate) => foldName(candidate.name) === wanted);
-  return definition === undefined ? { status: "none" } : { status: "matched", definition };
+  line: string,
+): { readonly definition: WorkflowDefinitionSummary; readonly tail: string } | undefined {
+  const names = new Map<string, WorkflowDefinitionSummary>();
+  let longest = 0;
+  for (const definition of definitions) {
+    const key = foldName(definition.name);
+    longest = Math.max(longest, key.length);
+    names.set(key, definition);
+  }
+  let result: { definition: WorkflowDefinitionSummary; tail: string } | undefined;
+  for (const word of line.matchAll(/\S+/gu)) {
+    const end = word.index + word[0].length;
+    const key = foldName(line.slice(0, end));
+    if (key.length > longest) break;
+    const definition = names.get(key);
+    if (definition !== undefined) result = { definition, tail: line.slice(end).trim() };
+  }
+  return result;
 }
 
 /**

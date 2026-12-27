@@ -62,10 +62,8 @@ export function createConsoleCommandExecutor(options: {
     if (command === undefined) {
       return commandUnavailable(line.commandName);
     }
-    const refused = (failure: unknown): CommandOutcome => ({
-      status: "refused",
-      refusal: commandFailure(CONSOLE_COMMAND_REFUSAL_ORIGIN, command, failure),
-    });
+    const refusalOf = (failure: unknown) =>
+      commandFailure(CONSOLE_COMMAND_REFUSAL_ORIGIN, command, failure);
     try {
       // Argument-reading commands need the typed line. Running their palette act would drop it.
       const handler = options.readCommandLineHandlers().get(command.id);
@@ -74,11 +72,15 @@ export function createConsoleCommandExecutor(options: {
         if (
           outcome.status === "send-as-typed" &&
           result?.kind === "control" &&
+          // Workflow resolves its own verbs and saved names before it can recognize the line.
+          name !== WORKFLOW_COMMAND_ROOT &&
           !(name === "background" && splitFirstWord(line.text).rest.trim() === "")
         ) {
           return commandUnavailable(line.commandName);
         }
-        return outcome.status === "refused" ? refused(outcome.refusal) : outcome;
+        return outcome.status === "refused"
+          ? { ...outcome, refusal: refusalOf(outcome.refusal) }
+          : outcome;
       }
       if (result !== undefined || options.lineReadingCommandIds.includes(command.id)) {
         return commandUnavailable(line.commandName, "Open a session to use this command");
@@ -91,7 +93,7 @@ export function createConsoleCommandExecutor(options: {
       await outcome.completion;
       return { status: "applied" };
     } catch (failure) {
-      return refused(failure);
+      return { status: "refused", refusal: refusalOf(failure) };
     }
   };
 }

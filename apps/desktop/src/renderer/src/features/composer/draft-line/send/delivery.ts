@@ -94,6 +94,9 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
               void composerRequests.returnToDraft({
                 words: applied ? "" : request.content,
                 sent: taken,
+                ...(command.status === "refused" && command.unansweredWorkflow
+                  ? { unansweredWorkflow: command.unansweredWorkflow }
+                  : {}),
                 ...(!applied && caret !== undefined ? { caret } : {}),
               });
             }

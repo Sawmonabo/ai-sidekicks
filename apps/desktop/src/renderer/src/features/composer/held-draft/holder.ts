@@ -14,6 +14,7 @@ import {
   type SessionDraftUpdateResponse,
 } from "@ai-sidekicks/contracts/session/draft";
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
+import type { WorkflowRunStartRequest } from "@ai-sidekicks/contracts/workflow/run/control";
 import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 
 import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
@@ -81,6 +82,8 @@ export class ComposerHeldDraft {
   /** Failed presses form an ordered prefix ahead of whatever the person has typed since. */
   #returned: DraftHandBack[] = [];
   #returnedEntry: DraftEntry | undefined;
+  /** A command keeps its receipt only on the draft entry from that press. */
+  public unansweredWorkflow: { entry: DraftEntry; request: WorkflowRunStartRequest } | undefined;
   #pendingCaret: DraftHandBack["caret"];
   #returnedExtras: SessionDraftExtras | undefined;
   #beforeReturns: SessionDraftExtras | undefined;
@@ -488,6 +491,11 @@ export class ComposerHeldDraft {
       unanswered.onConfirmation = () => this.#withdraw(handBack);
     }
     this.#writeReturns(typed);
+    if (handBack.unansweredWorkflow && !typed && this.#returned.length === 1 && this.#returnedEntry)
+      this.unansweredWorkflow = {
+        entry: this.#returnedEntry,
+        request: handBack.unansweredWorkflow,
+      };
     const caret = handBack.caret;
     if (caret && this.#returnedEntry) {
       // A later failed press sits after earlier returns and before anything typed since.
@@ -656,13 +664,9 @@ export class ComposerHeldDraft {
   }
 
   #checkReturnedWords(): void {
-    if (this.#returned.length === 0) {
-      return;
-    }
     const entry = this.#draftStore.read(this.#draftKey);
-    if (entry === this.#returnedEntry) {
-      return;
-    }
+    if (entry !== this.unansweredWorkflow?.entry) this.unansweredWorkflow = undefined;
+    if (this.#returned.length === 0 || entry === this.#returnedEntry) return;
     const prefix = this.#returnedWords();
     if (prefix.length > 0 && entry?.text !== prefix && !entry?.text.startsWith(`${prefix}\n`)) {
       this.#forgetReturns();

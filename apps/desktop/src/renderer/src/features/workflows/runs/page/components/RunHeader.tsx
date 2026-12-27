@@ -221,7 +221,11 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
         ) : null}
         {startedBy.kind === "chat" ? (
           <SessionHeaderLink
-            label="Open the message that started it"
+            label={
+              startedBy.messageAnchorCursor === undefined
+                ? "Open the session that started it"
+                : "Open the message that started it"
+            }
             pressedControl="run-started-by-message"
             onPress={() =>
               props.onOpenMessage(

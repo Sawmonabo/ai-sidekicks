@@ -6,6 +6,7 @@
 // input, an answer `applied` carries that says nothing was done renders there once it comes,
 // `not-run` leaves the line as typed, and `send-as-typed` sends the line to the provider.
 
+import type { WorkflowRunStartRequest } from "@ai-sidekicks/contracts/workflow/run/control";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
@@ -18,6 +19,8 @@ export interface ComposerCommandLine {
   readonly commandName: string;
   /** The whole trimmed line, leading slash included. */
   readonly text: string;
+  /** A second press on the same untouched draft can ask for its original receipt. */
+  readonly unansweredWorkflow?: WorkflowRunStartRequest;
 }
 
 /**
@@ -33,7 +36,11 @@ export type CommandOutcome =
   | { readonly status: "not-run" }
   | { readonly status: "send-as-typed" }
   | { readonly status: "compose"; readonly content: string }
-  | { readonly status: "refused"; readonly refusal: Refusal };
+  | {
+      readonly status: "refused";
+      readonly refusal: Refusal;
+      readonly unansweredWorkflow?: WorkflowRunStartRequest;
+    };
 
 /** Run one recognized console command. Returns a settlement; never throws to report one. */
 export type CommandExecutor = (line: ComposerCommandLine) => Promise<CommandOutcome>;

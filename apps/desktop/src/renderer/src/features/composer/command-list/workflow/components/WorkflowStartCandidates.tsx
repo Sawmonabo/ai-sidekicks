@@ -6,7 +6,7 @@ import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import { CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { CommandListPopover } from "../../components/CommandListPopover.js";
-import { workflowDefinitionCandidates } from "../definition/match.js";
+import { matchWorkflowDefinition, workflowDefinitionCandidates } from "../definition/match.js";
 import {
   readWorkflowDefinitions,
   type WorkflowDefinitionEnumeration,
@@ -48,35 +48,34 @@ export function WorkflowStartCandidates(
     };
   }, [bridge]);
   const served = listing !== undefined && "definitions" in listing ? listing : undefined;
-  const entries = workflowDefinitionCandidates(served?.definitions ?? [], typedPrefix).map(
-    (definition) => ({
-      source: "argument" as const,
-      key: definition.id,
-      name: definition.name,
-      description: undefined,
-      text:
-        "/" +
-        WORKFLOW_COMMAND_ROOT +
-        " " +
-        verb +
-        " " +
-        definition.name +
-        (["edit", "fix", "schedule"].includes(verb) ? " " : ""),
-    }),
-  );
-  if (
-    typedPrefix !== undefined &&
-    entries.length === 0 &&
-    served?.definitions.some(({ name }) =>
-      typedPrefix.toLowerCase().startsWith(name.toLowerCase() + " "),
-    )
-  ) {
+  const definitions = served?.definitions ?? [];
+  const candidates = workflowDefinitionCandidates(definitions, typedPrefix);
+  // Finish the name before treating the rest as arguments. A longer name may still match.
+  const match =
+    typedPrefix && (candidates.length === 0 || /\s$/u.test(typedPrefix))
+      ? matchWorkflowDefinition(definitions, typedPrefix)
+      : undefined;
+  if (match !== undefined && (candidates.length === 0 || match.tail === "")) {
+    const hint = verb === "run" ? match.definition.argumentHint : undefined;
     return (
       <CommandListPopover {...navigation} entries={[]}>
-        {null}
+        {hint === undefined ? null : (
+          <div className="meridian-workflow-start__candidates">{hint}</div>
+        )}
       </CommandListPopover>
     );
   }
+  const entries = candidates.map((definition) => {
+    const hint = verb === "run" ? definition.argumentHint : undefined;
+    const takesArguments = hint !== undefined || ["edit", "fix", "schedule"].includes(verb);
+    return {
+      source: "argument" as const,
+      key: definition.id,
+      name: definition.name,
+      description: hint,
+      text: `/${WORKFLOW_COMMAND_ROOT} ${verb} ${definition.name}${takesArguments ? " " : ""}`,
+    };
+  });
   return (
     <CommandListPopover {...navigation} entries={entries}>
       {listing !== undefined && "refusal" in listing ? (

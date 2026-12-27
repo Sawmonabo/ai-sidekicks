@@ -208,7 +208,7 @@ describe("a run's header", () => {
       document.querySelector(".meridian-missing-target-line")?.textContent;
     // The session's first read, which the window's event subscriber asks for on every open.
     const pressAndRead = async (): Promise<void> => {
-      fireEvent.click(control("Open the message that started it"));
+      fireEvent.click(control("Open the session that started it"));
       await act(async () => {
         registry.requestRefresh(goneSessionId, "subscribe");
         clock.advance(0);

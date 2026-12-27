@@ -17,6 +17,7 @@ import type {
   DiffFile,
   GitDiffFrame,
 } from "@ai-sidekicks/contracts/git/local";
+import type { WorkflowRunStartRequest } from "@ai-sidekicks/contracts/workflow/run/control";
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import type { SessionRestoreResend } from "@ai-sidekicks/contracts/session/restore";
@@ -136,6 +137,7 @@ export interface DraftHandBack {
     readonly focus: boolean;
   };
   readonly unanswered?: UnansweredSend;
+  readonly unansweredWorkflow?: WorkflowRunStartRequest;
   readonly words: string;
   /** Insert a selection below the existing draft and move the caret to its end. */
   readonly append?: true;

@@ -37,7 +37,7 @@ export function useComposerCommandLineHandlers(
     readonly controls: ComposerControls;
     readonly commandEnumeration?: ProviderCommandEnumeration;
     readonly sessionId: string;
-    /** The two calls a typed `/workflow run <name>` makes: the definition read and the start. */
+    /** List workflows, read the selected version’s inputs when supplied, and start the run. */
     readonly workflowStartOperations: WorkflowStartOperations;
     /** The session's context reading, whose compaction starting clears a sent `/compact`. */
     readonly sessionContext: FollowedSessionContext;

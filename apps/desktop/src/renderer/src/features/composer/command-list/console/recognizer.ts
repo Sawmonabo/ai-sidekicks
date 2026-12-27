@@ -57,7 +57,8 @@ export function commandScope(
 export function resolveCommand(spelling: string, scope: CommandScope): CommandResolution {
   const { section } = scope;
   const local = consoleWord(spelling, section);
-  if (local === "goal" || local === "voice") return { kind: "control", word: local };
+  if (local === "goal" || local === "voice" || local === "workflow")
+    return { kind: "control", word: local };
   const exact = scope.exact.get(spelling);
   const row = exact ?? scope.aliases.get(spelling);
   const custom =

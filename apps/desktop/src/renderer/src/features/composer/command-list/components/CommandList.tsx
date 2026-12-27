@@ -191,11 +191,11 @@ function CommandPicker(
     drafts,
   );
   const insert = useCallback(
-    (value: string) => {
+    (value: string, retainHint = false) => {
       if (draftStore.read(draftKey)?.text !== text) return false;
       draftStore.write(draftKey, value);
       setSelected(undefined);
-      dismiss();
+      if (!retainHint) dismiss();
       if (region.current !== null) draftLineIn(region.current)?.focus();
       return true;
     },
@@ -324,7 +324,10 @@ function CommandPicker(
         return;
       }
       case "argument":
-        insert(entry.text);
+        insert(
+          entry.text,
+          argumentWord === WORKFLOW_COMMAND_ROOT && entry.description !== undefined,
+        );
         return;
       case "provider":
         insert("/" + entry.name + " ");

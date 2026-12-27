@@ -236,7 +236,18 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         }
         const line = draftStore.read(draftKey);
         const picks = heldDraft.snapshot().extras;
-        const settled = await commandExecutor({ commandName, text: body.trim() });
+        const previous = heldDraft.unansweredWorkflow;
+        const settled = await commandExecutor({
+          commandName,
+          text: body.trim(),
+          ...(previous && previous.entry === line ? { unansweredWorkflow: previous.request } : {}),
+        });
+        if (line && draftStore.read(draftKey) === line) {
+          heldDraft.unansweredWorkflow =
+            settled.status === "refused" && settled.unansweredWorkflow
+              ? { entry: line, request: settled.unansweredWorkflow }
+              : undefined;
+        }
         switch (settled.status) {
           case "refused":
             // Kept: the text is what the person would otherwise retype.

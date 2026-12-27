@@ -1,4 +1,4 @@
-// One pair of stub calls (paged enumeration and run start) shared by the workflow suites.
+// Workflow fixtures share the paged definition list and start operations.
 
 import type {
   WorkflowDefinitionId,
@@ -14,13 +14,13 @@ export const WORKFLOW_TEST_SESSION_ID = "session-workflow-start";
 
 const PAGE_CURSOR_PREFIX = "page-";
 
-/** The requests each of the two operations received, in call order. */
+/** The requests the list and start received, in call order. */
 export interface WorkflowCalls {
   readonly listed: Parameters<ReadWorkflowDefinitionPage>[0][];
   readonly started: WorkflowRunStartRequest[];
 }
 
-/** Stubs for the two workflow operations, paging by the cursor the previous page returned. */
+/** Stubs for the workflow operations, paging by the cursor the previous page returned. */
 export function fixtureWorkflowStartOperations(
   options: WorkflowFixtureOptions = {},
 ): WorkflowStartOperations {
@@ -43,6 +43,7 @@ export function fixtureWorkflowStartOperations(
         nextCursor: hasNextPage ? `${PAGE_CURSOR_PREFIX}${String(pageIndex + 1)}` : undefined,
       };
     },
+    readInputs: async () => [],
     startRun: async (request) => {
       options.calls?.started.push(request);
     },
