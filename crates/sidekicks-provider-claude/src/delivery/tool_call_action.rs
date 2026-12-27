@@ -201,18 +201,25 @@ impl ClaudeToolHeading {
         name: &EventText,
         own_name: Option<&McpToolName>,
         input: Option<&RawValue>,
+        mcp: bool,
     ) -> ToolCallAction {
-        if name.as_str().starts_with(TOOL_SERVER_TOOL_PREFIX) {
+        if mcp {
             self.enrich_mcp(own_name, input);
             self.late_parts = false;
-            return self.facts.late_action.take().unwrap_or(ToolCallAction {
+            let mut action = self.facts.late_action.take().unwrap_or(ToolCallAction {
                 kind: ToolCallActionKind::Tool,
                 subject: None,
                 line: None,
                 column: None,
                 notebook_cell_id: None,
                 app_tool_family: None,
+                mcp_server_pending: None,
             });
+            // Claude can emit the MCP block before the hook names its server.
+            if self.facts.server.is_none() && !matches!(self.mcp_name, McpName::Daemon) {
+                action.mcp_server_pending = Some(True::default());
+            }
+            return action;
         }
         let action = read_claude_tool_call_action(name, input);
         if action.kind == ToolCallActionKind::Tool {

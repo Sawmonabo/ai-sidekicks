@@ -8,7 +8,10 @@ import type {
   ProjectedTranscriptRow,
   SessionToolActivity,
 } from "#renderer/store/session/entities/vocabulary.js";
-import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
+import {
+  awaitingMcpServer,
+  projectedPayload,
+} from "#renderer/store/session/events/wire-payload.js";
 import type { PublishedKeyedList } from "./published-keyed-list.js";
 
 /** Join the provider's timing, the tool's answer and delivery changes on one transcript row. */
@@ -69,7 +72,7 @@ export class SessionToolRows {
       return { ...row, toolStatusAmbiguous: "beforeHandoff" };
     }
     const toolHandoff = payload as unknown as ToolCallBackgroundedPayload;
-    const position = this.positionOf(key, undefined, toolHandoff.mcpServerLabel);
+    const position = this.positionOf(key, undefined, toolHandoff.mcpServerLabel ?? null);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
     this.#tasks.set(structuralKey([key, toolHandoff.taskId]), position);
@@ -77,21 +80,24 @@ export class SessionToolRows {
     return { ...row, hasToolOpening: true };
   }
 
-  /** A named background result belongs to its handoff even after the call ID is reused. */
-  public positionOf(key: string, taskId?: string, server?: string): number | undefined {
+  /** Results and handoffs know when there is no server (null). An approval can lack that fact. */
+  public positionOf(key: string, taskId?: string, server?: string | null): number | undefined {
     if (taskId !== undefined) return this.#tasks.get(structuralKey([key, taskId]));
     const calls = this.#calls.get(key);
     if (!calls) return undefined;
+    if (server === null) return calls.get(undefined);
     if (server !== undefined) {
       const exact = calls.get(server);
       if (exact !== undefined) return exact;
       const unnamed = calls.get(undefined);
       if (unnamed === undefined) return undefined;
       const opening = this.#rows.at(unnamed)!;
-      return opening.toolResult || opening.toolHandoff ? undefined : unnamed;
+      return opening.toolResult || opening.toolHandoff || !awaitingMcpServer(opening)
+        ? undefined
+        : unnamed;
     }
     if (calls.size === 1) return calls.values().next().value;
-    // A completion can omit its server. Never choose between live calls by order.
+    // An approval can omit its server. Never choose between live calls by order.
     let only: number | undefined;
     for (const position of calls.values()) {
       const opening = this.#rows.at(position)!;

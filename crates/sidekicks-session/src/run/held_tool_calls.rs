@@ -29,7 +29,7 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::events::session::read::readable_event_sql;
 
 use crate::run::read::{NEAREST_LINEAGE_BINDING_ORDER_SQL, provider_lineage_sql};
-use crate::transcript::tool::same_call_sql;
+use crate::transcript::tool::{opening_order_sql, same_call_sql};
 
 // The payload member that names why a call ended with no result.
 const END_CAUSE_PAYLOAD_KEY: &str = "endCause";
@@ -124,7 +124,7 @@ static SELECT_HELD_TOOL_CALLS_SQL: LazyLock<String> = LazyLock::new(|| {
       WHERE invoked.type = '{invoked}'
         AND invoked.sequence < held.sequence
         AND {same_opening}
-      ORDER BY invoked.sequence DESC
+      ORDER BY {opening_order}
       LIMIT 1) AS opening_sequence
   FROM session_events AS held
   WHERE held.session_id = @session_id
@@ -154,6 +154,7 @@ ORDER BY background.sequence DESC
 LIMIT {HELD_TOOL_CALLS_READ_MAX}",
         closes_held_call = closes_held_call_sql(),
         same_opening = same_call_sql("invoked", "held"),
+        opening_order = opening_order_sql("invoked"),
         backgrounded = SessionEventType::AgentToolCallBackgrounded.as_str(),
         invoked = SessionEventType::AgentToolCallInvoked.as_str(),
         lineage =

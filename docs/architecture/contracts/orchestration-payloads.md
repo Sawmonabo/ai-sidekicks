@@ -96,9 +96,11 @@ type ToolCallAction = {
   subject?: string; // the command line, the input, a file's path, the pattern or query, the host, or the tool's own name for `tool`; at most 4096 code points for a file path, 256 otherwise; absent while the provider has not named it, as a Codex web search before its query
   line?: number; // a one-based line supplied with a file path
   column?: number; // a one-based column on that line
+  mcpServerPending?: true; // Claude identified an MCP invocation before its hook named the server
 };
 // Shared by an invocation, its completion and its failure. A built-in action already names its
 // subject. A server label may arrive with the result when the hook runs after the invocation.
+// Codex MCP items name their server at invocation. A dynamic tool or sleep has no MCP server.
 type ToolCallHeading = {
   toolName: string; // the name on the provider wire
   toolWord?: string; // the driver's shared word, or the tool's own name in PascalCase

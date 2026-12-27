@@ -56,8 +56,11 @@ fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
             let frame: serde_json::Value =
                 serde_json::from_str(params.get()).expect("a live start");
             let id = frame["item"]["id"].as_str().expect("an item id");
-            (!delivery.take_written_row(run.run_id, id, SessionEventType::AgentToolCallInvoked))
-                .then(|| params.get())
+            (!delivery.take_written_row(
+                &ReorderItemId::new(run.run_id, id),
+                SessionEventType::AgentToolCallInvoked,
+            ))
+            .then(|| params.get())
         })
         .collect();
     assert_eq!(released_params, [item_started("new").params.get()]);
@@ -82,15 +85,13 @@ fn an_item_the_reading_listed_and_codex_sent_live_is_written_once_and_pairs() {
     let frame = item_started("listed-later");
     assert!(hold.hold_or_pass(frame, opened_at).is_some());
     assert!(delivery.take_written_row(
-        run.run_id,
-        "listed-later",
+        &ReorderItemId::new(run.run_id, "listed-later"),
         SessionEventType::AgentToolCallInvoked
     ));
     let frame = item_started("later");
     assert!(hold.hold_or_pass(frame, opened_at).is_some());
     assert!(!delivery.take_written_row(
-        run.run_id,
-        "later",
+        &ReorderItemId::new(run.run_id, "later"),
         SessionEventType::AgentToolCallInvoked
     ));
 }

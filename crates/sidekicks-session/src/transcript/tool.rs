@@ -59,18 +59,25 @@ pub(crate) fn changes_sql(alias: &str) -> String {
     )
 }
 
-/// Later rows can supply a missing epoch or server. When both rows name
-/// either one, they must agree even if another tool used the same call id.
+/// Only a provider-marked MCP opening can learn its server later. An exact
+/// task handle can also identify a result that omitted its server.
 pub(crate) fn same_call_sql(row: &str, held: &str) -> String {
     format!(
         "{row}.session_id = {held}.session_id
         AND {row}.run_id = {held}.run_id
         AND json_extract({row}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
           = json_extract({held}.payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}')
-        AND (json_extract({row}.payload, '$.mcpServerLabel') IS NULL
-          OR json_extract({held}.payload, '$.mcpServerLabel') IS NULL
-          OR json_extract({row}.payload, '$.mcpServerLabel')
-            = json_extract({held}.payload, '$.mcpServerLabel'))
+        AND (json_extract({row}.payload, '$.mcpServerLabel')
+               IS json_extract({held}.payload, '$.mcpServerLabel')
+          OR ({row}.type = '{OPENING}' AND {held}.type <> '{OPENING}'
+            AND json_extract({row}.payload, '$.mcpServerLabel') IS NULL
+            AND json_extract({row}.payload, '$.action.mcpServerPending') = 1)
+          OR ({row}.type = '{OPENING}' AND {held}.type IN ('{COMPLETED}', '{FAILED}')
+            AND json_extract({held}.payload, '$.taskId') IS NOT NULL
+            AND json_extract({held}.payload, '$.mcpServerLabel') IS NULL)
+          OR (json_extract({row}.payload, '$.taskId') = json_extract({held}.payload, '$.taskId')
+            AND (json_extract({row}.payload, '$.mcpServerLabel') IS NULL
+              OR json_extract({held}.payload, '$.mcpServerLabel') IS NULL)))
         AND (json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
           OR json_extract({held}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}') IS NULL
           OR json_extract({row}.payload, '$.{SOURCE_EPOCH_PAYLOAD_KEY}')
@@ -113,6 +120,13 @@ fn indexed(alias: &str) -> String {
     )
 }
 
+/// A known server outranks an opening still awaiting its provider metadata.
+pub(crate) fn opening_order_sql(opening: &str) -> String {
+    format!(
+        "json_extract({opening}.payload, '$.mcpServerLabel') IS NOT NULL DESC, {opening}.sequence DESC"
+    )
+}
+
 /// The opening a late label can change. This is also the only row the search index must revisit.
 pub(crate) fn opening_sql(update: &str) -> String {
     format!(
@@ -130,7 +144,8 @@ pub(crate) fn opening_sql(update: &str) -> String {
                    AND json_extract(held.payload, '$.taskId')
                      = json_extract({update}.payload, '$.taskId')
                  ORDER BY held.sequence DESC LIMIT 1) ELSE {update}.sequence END
-          ORDER BY anchor.sequence DESC LIMIT 1) END",
+          ORDER BY {opening_order} LIMIT 1) END",
+        opening_order = opening_order_sql("anchor"),
         indexed = indexed("anchor"),
         identity = same_call("anchor", update),
         readable = outside_skipped_ranges_sql("anchor"),

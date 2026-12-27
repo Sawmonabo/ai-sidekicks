@@ -37,6 +37,7 @@ pub fn compose_tool_call_action(kind: ToolCallActionKind, subject: &str) -> Opti
             column: None,
             notebook_cell_id: None,
             app_tool_family: None,
+            mcp_server_pending: None,
         })
 }
 

@@ -1,4 +1,3 @@
-import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ToolCallStatusUpdate } from "@ai-sidekicks/contracts/tool-call-status";
 import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-attribution";
@@ -6,6 +5,7 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import type { ProjectedTranscriptRow } from "./entities/vocabulary.js";
+import { awaitingMcpServer } from "./events/wire-payload.js";
 
 /** A session and its child views share each live line without adding it to the transcript. */
 export class SessionToolStatuses {
@@ -56,12 +56,7 @@ export class SessionToolStatuses {
       return row.toolStatusAmbiguous === "always" ? undefined : task;
     }
     if (row.toolStatusAmbiguous) return undefined;
-    // A driver may first learn the server after a generic tool invocation.
-    // Commands and the app's own tools cannot own another server's line.
-    if (!server) {
-      const { action } = row.payload as unknown as ToolActivityPayload;
-      if (action?.kind !== "tool" || action.appToolFamily) return undefined;
-    }
+    if (!server && !awaitingMcpServer(row)) return undefined;
     // A native task line names only its handoff. Keep it until that event arrives.
     // A fresh transcript page may contain only a newer opening with the same id.
     let match: ToolCallStatusUpdate | undefined;

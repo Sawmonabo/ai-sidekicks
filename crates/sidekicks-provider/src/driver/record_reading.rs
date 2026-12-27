@@ -40,6 +40,8 @@ pub struct ReorderItemId {
     pub run_id: RunId,
     /// The provider's id, unchanged for delivery and diagnostics.
     pub provider_id: String,
+    /// The original MCP server for providers that scope tool events by server.
+    pub server: Option<String>,
 }
 
 impl ReorderItemId {
@@ -48,7 +50,14 @@ impl ReorderItemId {
         Self {
             run_id,
             provider_id: provider_id.into(),
+            server: None,
         }
+    }
+
+    /// Keep the provider id unchanged when distinguishing servers within a run.
+    pub fn on_server(mut self, server: Option<&str>) -> Self {
+        self.server = server.map(str::to_owned);
+        self
     }
 }
 

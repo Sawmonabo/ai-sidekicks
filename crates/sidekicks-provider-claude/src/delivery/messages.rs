@@ -621,12 +621,10 @@ pub(crate) fn read_claude_assistant_rows(
             continue;
         }
         let call_id = call_id.to_owned();
-        let input = block
-            .input
-            .as_deref()
-            .map_or(ClaudeMessageBody::Absent, |input| {
-                ClaudeMessageBody::Text(input.get().to_owned())
-            });
+        let arguments = block.input.as_deref();
+        let input = arguments.map_or(ClaudeMessageBody::Absent, |input| {
+            ClaudeMessageBody::Text(input.get().to_owned())
+        });
         let mut opened = ClaudeOpenToolCall::new(tool_name, run.clone(), now);
         opened.origin = origin;
         opened.message_id.clone_from(&message_id);
@@ -638,9 +636,10 @@ pub(crate) fn read_claude_assistant_rows(
                 outcome: None,
             });
         }
+        let mcp = opened.is_mcp();
         let action = opened
             .heading
-            .read(&opened.tool_name, own_name, block.input.as_deref());
+            .read(&opened.tool_name, own_name, arguments, mcp);
         let activity = opened.heading.activity(
             session_id,
             run_id,

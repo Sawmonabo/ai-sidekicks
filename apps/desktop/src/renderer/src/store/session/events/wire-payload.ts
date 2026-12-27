@@ -10,6 +10,7 @@
 // `lib/wire/strings.ts`; a caller reads `readWireString(projectedPayload(row)["toolName"])`.
 
 import type { CloudTaskLink } from "@ai-sidekicks/contracts/cloud";
+import type { ToolCallAction } from "@ai-sidekicks/contracts/provider/tool-call";
 import type { ProjectedTranscriptRow } from "../entities/vocabulary.js";
 
 /** The empty record a row with no open payload reads as; frozen for memoized callers. */
@@ -24,6 +25,12 @@ const NO_PAYLOAD: Readonly<Record<string, unknown>> = Object.freeze({});
  */
 export function projectedPayload(row: ProjectedTranscriptRow): Readonly<Record<string, unknown>> {
   return row.kind === "rollbackBoundary" ? NO_PAYLOAD : row.payload;
+}
+
+/** Only an MCP opening identified by the provider can gain a server after invocation. */
+export function awaitingMcpServer(row: ProjectedTranscriptRow): boolean {
+  const action = projectedPayload(row)["action"] as ToolCallAction | undefined;
+  return action?.mcpServerPending === true && !action.appToolFamily;
 }
 
 /** The original task link or a fork’s history-only marker for a cloud prompt. */

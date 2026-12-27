@@ -100,8 +100,8 @@ pub(crate) struct CodexRowRun {
 /// A provider operation a row opens or continues, owned until the row is dispatched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexRowOperation {
-    /// The provider's key for the operation: the tool call's item id.
-    pub(crate) correlation_key: String,
+    /// Native item and server, even when the server has no display label.
+    pub(crate) item: ReorderItemId,
     /// Whether this is the operation's first delivery.
     pub(crate) is_opening: bool,
 }
@@ -161,11 +161,10 @@ pub(crate) struct CodexItemProse {
 }
 
 /// The provider's internal identity and the separate display facts available on this item.
-pub(super) struct CodexToolName<'item> {
+struct CodexToolName<'item> {
     raw: Cow<'item, str>,
     own: Option<&'item str>,
-    /// The external server a completion can use to find its own opening.
-    pub(super) server_label: Option<&'item str>,
+    server_label: Option<&'item str>,
     is_daemon: bool,
 }
 
@@ -200,7 +199,7 @@ impl CodexRow {
         let binding = DeliveryBinding {
             binding_id,
             operation: operation.map(|operation| DeliveryOperation {
-                correlation_key: &operation.correlation_key,
+                correlation_key: &operation.item.provider_id,
                 is_opening: operation.is_opening,
             }),
         };
@@ -244,13 +243,14 @@ pub(crate) fn read_codex_tool_start_row(
 ) -> Option<CodexItemRow> {
     let payload = tool_activity(item, run, line_shells, ToolRowPhase::Opening)?;
     let tool_call_id = payload.tool_call_id.as_ref()?.as_str();
+    let key = item_key(run.run_id, tool_call_id, item);
     Some(ReorderBufferedEvent {
-        tool_call_id: Some(ReorderItemId::new(run.run_id, tool_call_id)),
+        tool_call_id: Some(key.clone()),
         pairing_role: ReorderPairingRole::Initiation,
         event: CodexRowDelivery {
             binding_id: run.binding_id.clone(),
             operation: Some(CodexRowOperation {
-                correlation_key: tool_call_id.to_owned(),
+                item: key,
                 is_opening: true,
             }),
             row: CodexRow::Late(LateAppendableRow::AgentToolCallInvoked(payload)),
@@ -319,13 +319,14 @@ pub(crate) fn read_codex_item_completed_row(
     } else {
         (LateAppendableRow::AgentToolCallCompleted(payload), result)
     };
+    let key = item_key(run.run_id, &item_id, item);
     Some(ReorderBufferedEvent {
-        tool_call_id: Some(ReorderItemId::new(run.run_id, item_id.clone())),
+        tool_call_id: Some(key.clone()),
         pairing_role: ReorderPairingRole::Completion,
         event: CodexRowDelivery {
             binding_id: run.binding_id.clone(),
             operation: Some(CodexRowOperation {
-                correlation_key: item_id,
+                item: key,
                 is_opening: false,
             }),
             row: CodexRow::Late(row),
@@ -508,9 +509,24 @@ fn tool_activity(
     })
 }
 
+/// Pair start, completion and timing by the same provider identity.
+pub(super) fn item_key(run: RunId, id: &str, item: &Map<String, Value>) -> ReorderItemId {
+    ReorderItemId::new(run, id).on_server(item_server(item))
+}
+
+/// Codex supplies the actual server only on MCP items. A dynamic tool's
+/// namespace, display name or arguments cannot identify a server.
+fn item_server(item: &Map<String, Value>) -> Option<&str> {
+    if item_type(item) == Some(MCP_TOOL_CALL_ITEM_TYPE) {
+        read_non_empty_string(item, "server")
+    } else {
+        None
+    }
+}
+
 /// Only a daemon call needs qualification. Never form another qualified ID from an existing
 /// one or from a wire kind standing in for a missing tool name.
-pub(super) fn read_tool_name(item: &Map<String, Value>) -> CodexToolName<'_> {
+fn read_tool_name(item: &Map<String, Value>) -> CodexToolName<'_> {
     let kind = item_type(item).unwrap_or_default();
     let supplied = match kind {
         MCP_TOOL_CALL_ITEM_TYPE
@@ -519,11 +535,7 @@ pub(super) fn read_tool_name(item: &Map<String, Value>) -> CodexToolName<'_> {
         _ => Some(kind),
     };
     let own = supplied.filter(|name| is_own_tool_name(name));
-    let server = if kind == MCP_TOOL_CALL_ITEM_TYPE {
-        read_non_empty_string(item, "server")
-    } else {
-        None
-    };
+    let server = item_server(item);
     let mut raw = Cow::Borrowed(supplied.unwrap_or(kind));
     let is_daemon = matches!(
         server,

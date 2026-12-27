@@ -600,7 +600,7 @@ class WindowAccumulation {
     const commandEnd = command ? (row.payload as unknown as AgentCommandEndedPayload) : undefined;
     const position = command
       ? this.#sessionTools.commandPosition(commandEnd?.openingSequence)
-      : this.#sessionTools.positionOf(key, result?.taskId, result?.mcpServerLabel);
+      : this.#sessionTools.positionOf(key, result?.taskId, result?.mcpServerLabel ?? null);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;
     if (

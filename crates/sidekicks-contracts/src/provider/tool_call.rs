@@ -9,6 +9,7 @@ use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::FILE_PATH_MAX_LEN;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::True;
 use crate::wire::integer::SafeInt;
 use crate::wire::text::{FreeFormText, branded_free_form_text};
 
@@ -103,6 +104,14 @@ pub struct ToolCallAction {
     )]
     #[schemars(with = "AppToolFamily")]
     pub app_tool_family: Option<AppToolFamily>,
+    /// The provider identified an MCP invocation before its hook supplied the server.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub mcp_server_pending: Option<True>,
 }
 
 /// The TypeScript module of a provider's tool call.

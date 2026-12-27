@@ -443,7 +443,7 @@ impl CodexFrameDelivery {
                 id,
                 activity.run_id,
                 row.binding_id.clone(),
-                activity.mcp_server_label.clone(),
+                row.operation.as_ref()?.item.server.clone(),
             ))
         });
         let CodexRowDelivery {
@@ -475,12 +475,10 @@ impl CodexFrameDelivery {
         let event_id = posted.and_then(|outcome| outcome.event_id().cloned());
         if let Some((id, run_id, binding_id, server)) = opening
             && let Some(event_id) = &event_id
-            && let Some(call) = record.delivery.tool_opening(
-                &id,
-                run_id,
-                &binding_id,
-                server.as_ref().map(FreeFormText::as_str),
-            )
+            && let Some(call) =
+                record
+                    .delivery
+                    .tool_opening(&id, run_id, &binding_id, server.as_deref())
         {
             call.event_id = Some(event_id.clone());
             let reviews = record

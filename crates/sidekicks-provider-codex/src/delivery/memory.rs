@@ -15,7 +15,6 @@ use sidekicks_contracts::event::declared_variants::ToolActivityPayload;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -220,41 +219,22 @@ pub(super) struct CodexToolOpening {
     pub(super) action: Option<OpeningAction>,
     /// The event a reviewer flag points to, once the start is stored.
     pub(super) event_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
-    /// Only generic tool calls can return a task handle. The body stays on the event.
+    /// Native server identity, including the app's own server, independent of display.
+    server: Option<String>,
+    /// Only MCP items can return a task handle. The body stays on the event.
     pub(super) activity: Option<Box<ToolActivityPayload>>,
 }
 
 impl CodexToolOpening {
-    fn server(&self) -> Option<&str> {
-        self.activity
-            .as_ref()?
-            .mcp_server_label
-            .as_ref()
-            .map(FreeFormText::as_str)
-    }
-
-    // Some completions omit the server. Only one compatible opening can
-    // supply it, and a matching named opening takes precedence.
     fn position(
         openings: &[Self],
         run_id: RunId,
         binding_id: &RuntimeBindingId,
         server: Option<&str>,
     ) -> Option<usize> {
-        let mut candidates = openings
+        openings
             .iter()
-            .enumerate()
-            .filter(|(_, call)| call.matches(run_id, binding_id));
-        if let Some(server) = server
-            && let Some((index, _)) = candidates
-                .clone()
-                .find(|(_, call)| call.server() == Some(server))
-        {
-            return Some(index);
-        }
-        let (index, only) = candidates.next()?;
-        (candidates.next().is_none() && (server.is_none() || only.server().is_none()))
-            .then_some(index)
+            .position(|call| call.matches(run_id, binding_id) && call.server.as_deref() == server)
     }
 
     fn matches(&self, run_id: RunId, binding_id: &RuntimeBindingId) -> bool {
@@ -318,7 +298,7 @@ pub(crate) struct CodexDeliveryMemory {
     /// Each helper-spawning tool call in flight, by its thread; oldest first.
     pub(crate) spawn_calls_by_thread_id: HashMap<String, Vec<CodexSpawnCall>>,
     /// Item starts in Unix milliseconds by conversation, turn and item.
-    pub(super) item_starts: HashMap<(String, String), HashMap<String, u64>>,
+    pub(super) item_starts: HashMap<(String, String), HashMap<ReorderItemId, u64>>,
     /// Each command whose row is open, by item id; it leaves on the command's own end.
     pub(crate) running_command_by_item_id: HashMap<String, CodexRunningCommand>,
     /// The files each change item in flight touches, by item id, which its approval names; each
@@ -463,22 +443,13 @@ impl CodexDeliveryMemory {
     }
 
     /// Consumes one matching replay. Either half of a tool call can be delivered first.
-    pub(crate) fn take_written_row(
-        &mut self,
-        run_id: RunId,
-        item_id: &str,
-        kind: SessionEventType,
-    ) -> bool {
-        if self.written_items.is_empty() {
-            return false;
-        }
-        let id = ReorderItemId::new(run_id, item_id);
-        let Some(rows) = self.written_items.get_mut(&id) else {
+    pub(crate) fn take_written_row(&mut self, id: &ReorderItemId, kind: SessionEventType) -> bool {
+        let Some(rows) = self.written_items.get_mut(id) else {
             return false;
         };
         let written = rows.remove(&kind);
         if rows.is_empty() {
-            self.written_items.remove(&id);
+            self.written_items.remove(id);
         }
         written
     }
@@ -486,20 +457,16 @@ impl CodexDeliveryMemory {
     /// Register the item before dispatch, so the run still owns a review if writing fails.
     pub(super) fn open_tool(
         &mut self,
-        id: String,
+        id: ReorderItemId,
         thread_id: String,
         turn_id: String,
         run: CodexRowRun,
         action: Option<OpeningAction>,
         invocation: Option<&ToolActivityPayload>,
     ) {
-        let server = invocation
-            .and_then(|call| call.mcp_server_label.as_ref())
-            .map(FreeFormText::as_str);
-        let openings = self.tool_openings.entry(id).or_default();
-        if !openings
-            .iter()
-            .any(|call| call.matches(run.run_id, &run.binding_id) && call.server() == server)
+        let openings = self.tool_openings.entry(id.provider_id).or_default();
+        if CodexToolOpening::position(openings, id.run_id, &run.binding_id, id.server.as_deref())
+            .is_none()
         {
             openings.push(CodexToolOpening {
                 thread_id,
@@ -508,12 +475,10 @@ impl CodexDeliveryMemory {
                 action,
                 event_id: None,
                 activity: invocation
-                    .filter(|_| {
-                        server.is_some()
-                            || action.is_some_and(|action| action.kind == ToolCallActionKind::Tool)
-                    })
+                    .filter(|_| id.server.is_some())
                     .cloned()
                     .map(Box::new),
+                server: id.server,
             });
         }
     }
@@ -669,23 +634,26 @@ impl CodexDeliveryMemory {
     /// Releases only this conversation's item starts and unfinished calls. A helper turn can
     /// have the same id as a lead turn, whose bookkeeping remains on the lead.
     pub(crate) fn forget_turn_items(&mut self, thread_id: &str, turn_id: &str) {
-        for item_id in self
+        for item in self
             .item_starts
             .remove(&(thread_id.to_owned(), turn_id.to_owned()))
             .unwrap_or_default()
             .keys()
         {
+            let item_id = &item.provider_id;
             let running = self.running_command_by_item_id.get(item_id);
             if let Some(openings) = self.tool_openings.get_mut(item_id) {
                 openings.retain(|call| {
                     if call.thread_id != thread_id
                         || call.turn_id != turn_id
-                        || running.is_some_and(|command| command.row == call.run)
+                        || item.run_id != call.run.run_id
+                        || item.server != call.server
+                        || (item.server.is_none()
+                            && running.is_some_and(|command| command.row == call.run))
                     {
                         return true;
                     }
-                    self.reorder_buffer
-                        .forget_initiation(&ReorderItemId::new(call.run.run_id, item_id.clone()));
+                    self.reorder_buffer.forget_initiation(item);
                     false
                 });
                 if openings.is_empty() {

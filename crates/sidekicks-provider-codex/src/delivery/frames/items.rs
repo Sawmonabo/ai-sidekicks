@@ -43,9 +43,9 @@ use crate::delivery::memory::{CodexRunningCommand, CodexStreamedProse};
 use crate::delivery::patches::CodexFileChange;
 use crate::delivery::rows::{
     CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND, CodexItemRow, CodexProseRowType, CodexRow,
-    CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_type, read_codex_frame_item,
-    read_codex_item_completed_row, read_codex_item_prose, read_codex_tool_start_row,
-    read_codex_tool_trace, read_duration_ms, read_tool_failure_status, read_tool_name,
+    CodexRowRun, compose_codex_prose_piece, is_codex_tool_item, item_key, item_type,
+    read_codex_frame_item, read_codex_item_completed_row, read_codex_item_prose,
+    read_codex_tool_start_row, read_codex_tool_trace, read_duration_ms, read_tool_failure_status,
 };
 use crate::run::helper_move::is_codex_helper_move_note;
 use crate::run::steer::take_echoed_codex_steer;
@@ -94,7 +94,7 @@ impl CodexFrameDelivery {
             if let Some(kind) = kind
                 && record
                     .delivery
-                    .take_written_row(run.row.run_id, &item_id, kind)
+                    .take_written_row(&item_key(run.row.run_id, &item_id, &item), kind)
             {
                 return;
             }
@@ -126,7 +126,7 @@ impl CodexFrameDelivery {
             .item_starts
             .entry((thread_id.clone(), run.turn_id.clone()))
             .or_default()
-            .insert(item_id.clone(), started_at_ms);
+            .insert(item_key(run.row.run_id, &item_id, &item), started_at_ms);
         match item_type(&item) {
             Some(COMMAND_EXECUTION_ITEM_TYPE) => {
                 let start = self.publish_command_started(
@@ -191,7 +191,9 @@ impl CodexFrameDelivery {
             ITEM_STARTED_METHOD,
         ) {
             record.delivery.open_tool(
-                item_id,
+                row.tool_call_id
+                    .clone()
+                    .expect("an invocation has an item id"),
                 thread_id,
                 run.turn_id,
                 run.row,
@@ -351,7 +353,9 @@ impl CodexFrameDelivery {
                         .delivery
                         .item_starts
                         .get_mut(&(thread_id.clone(), run.turn_id))
-                        .and_then(|started| started.remove(&item_id));
+                        .and_then(|started| {
+                            started.remove(&item_key(run.row.run_id, &item_id, &item))
+                        });
                     (run.row, started_at_ms)
                 }),
         };
@@ -539,8 +543,11 @@ impl CodexFrameDelivery {
                 record.settle_spawn_call(thread_id, item_id);
             }
         }
-        record.delivery.changes_by_item_id.remove(item_id);
-        let server = read_tool_name(item).server_label;
+        if item_type(item) == Some(FILE_CHANGE_ITEM_TYPE) {
+            record.delivery.changes_by_item_id.remove(item_id);
+        }
+        let key = item_key(run.run_id, item_id, item);
+        let server = key.server.as_deref();
         let opening = record
             .delivery
             .tool_opening(item_id, run.run_id, &run.binding_id, server)
@@ -568,9 +575,9 @@ impl CodexFrameDelivery {
                 }
                 _ => return true,
             };
-            !record.delivery.take_written_row(run.run_id, item_id, kind)
+            !record.delivery.take_written_row(&key, kind)
         });
-        if row.is_none() {
+        if row.is_none() && is_codex_tool_item(item) {
             record
                 .delivery
                 .take_tool_opening(item_id, run.run_id, &run.binding_id, server);

@@ -223,19 +223,14 @@ impl BackgroundCalls {
     }
 
     /// The background task behind one provider tool result, if the result is a handle.
-    pub fn for_call(
-        &self,
-        run: RunId,
-        call: &str,
-        server: Option<&str>,
-    ) -> Option<Arc<BackgroundCall>> {
+    pub fn for_call(&self, run: RunId, call: &str, server: &str) -> Option<Arc<BackgroundCall>> {
         let mut entries = lock(&self.0);
         let mut matching = entries.values_mut().filter_map(|entry| match entry {
             Entry::Task(task)
                 if !task.claimed
                     && task.task.run_id == run
                     && task.task.tool_call_id.as_str() == call
-                    && server.is_none_or(|name| task.task.server == name) =>
+                    && task.task.server == server =>
             {
                 Some(task)
             }

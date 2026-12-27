@@ -93,7 +93,7 @@ fn a_codex_reviewer_block_goes_once_on_the_reviewed_item_s_run() {
     let mut memory = CodexDeliveryMemory::new();
     let item_run = test_row_run();
     memory.open_tool(
-        "item-1".to_owned(),
+        sidekicks_provider::driver::record_reading::ReorderItemId::new(item_run.run_id, "item-1"),
         "thread-1".to_owned(),
         "turn-1".to_owned(),
         item_run.clone(),

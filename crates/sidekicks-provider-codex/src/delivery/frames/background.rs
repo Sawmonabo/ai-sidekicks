@@ -25,6 +25,7 @@ impl CodexFrameDelivery {
         record: &mut CodexSessionRecord,
         row: &mut CodexRowDelivery,
     ) -> Option<(Arc<BackgroundCall>, HeldToolCall)> {
+        let server = row.operation.as_ref()?.item.server.as_deref();
         let payload = match &row.row {
             CodexRow::Late(LateAppendableRow::AgentToolCallCompleted(payload)) => payload,
             CodexRow::Late(LateAppendableRow::AgentToolCallFailed(failed)) => {
@@ -32,30 +33,23 @@ impl CodexFrameDelivery {
                     failed.tool_call_id.as_ref()?.as_str(),
                     failed.run_id,
                     &row.binding_id,
-                    failed.mcp_server_label.as_ref().map(FreeFormText::as_str),
+                    server,
                 );
                 return None;
             }
             CodexRow::Late(_) | CodexRow::Thinking(_) => return None,
         };
         let id = payload.tool_call_id.as_ref()?;
-        let server = payload.mcp_server_label.as_ref();
         let opening = record
             .delivery
-            .take_tool_opening(
-                id.as_str(),
-                payload.run_id,
-                &row.binding_id,
-                server.map(FreeFormText::as_str),
-            )
+            .take_tool_opening(id.as_str(), payload.run_id, &row.binding_id, server)
             .filter(|opening| opening.event_id.is_some())
             .and_then(|opening| opening.activity)
             .map(|activity| *activity);
-        let server = server.or_else(|| opening.as_ref()?.mcp_server_label.as_ref());
         let task = self.dependencies.run_routes.background_tasks.for_call(
             payload.run_id,
             id.as_str(),
-            server.map(FreeFormText::as_str),
+            server?,
         )?;
         // An item completion can omit its original name or arguments. Only persist
         // what the provider or authenticated callback first disclosed at handoff.
@@ -76,8 +70,9 @@ impl CodexFrameDelivery {
             mcp_server_label: if task.server == DAEMON_TOOL_SERVER_NAME {
                 None
             } else {
-                server
-                    .cloned()
+                payload
+                    .mcp_server_label
+                    .clone()
                     .or_else(|| FreeFormText::new(task.server.clone()).ok())
             },
             tool_argument_summary: payload
