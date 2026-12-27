@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use rusqlite::OptionalExtension as _;
 use serde::{Deserialize, Serialize};
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
@@ -68,6 +68,18 @@ pub struct BridgeTask {
     pub output_schema: Option<serde_json::Map<String, serde_json::Value>>,
     /// A previous task on the same conversation which must finish first.
     pub after_run_id: Option<RunId>,
+}
+
+impl BridgeTask {
+    /// Applies just this run's explicit choices, leaving provider defaults intact.
+    pub fn apply_to(&self, binding: &mut AgentProviderBinding) {
+        if let Some(model) = &self.model {
+            binding.model_id.clone_from(model);
+        }
+        if let Some(effort) = &self.effort {
+            binding.effort = Some(effort.clone());
+        }
+    }
 }
 
 /// The identities checked at admission, independent of the recipient's parent.

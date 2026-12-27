@@ -31,7 +31,6 @@ use sidekicks_store::events::session::usage::token_count_sum_sql;
 use crate::agent_tree::read::ancestry::AncestryWalk;
 use crate::agent_tree::read::head::{HEAD_LOG_STATEMENT_CAPACITY, HeadLog, run_ids_json};
 use crate::agent_tree::store::{AgentTreeNode, read_node, read_session_nodes};
-use crate::agents::projection::read_agent_row;
 use crate::run::agent::{RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgentReader};
 use crate::run::read::RunStateReader;
 
@@ -124,17 +123,19 @@ static SELECT_REPORTED_EFFORTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Each listed run's token count, as the run's tally seed counts it.
+// Each listed run's visible token count. The durable tally is independent of the read bound.
 static SELECT_TOKEN_COUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT run_id, {tokens}
-  FROM session_events
-  WHERE session_id = @session_id
-    AND type = '{usage}'
-    AND run_id IN (SELECT value FROM json_each(@run_ids))
-  GROUP BY run_id",
+        "SELECT recorded.run_id, {tokens}
+  FROM session_events AS recorded
+  WHERE recorded.session_id = @session_id
+    AND recorded.type = '{usage}'
+    AND recorded.run_id IN (SELECT value FROM json_each(@run_ids))
+    AND {readable}
+  GROUP BY recorded.run_id",
         tokens = token_count_sum_sql(),
         usage = SessionEventType::UsageTokenCountRecorded.as_str(),
+        readable = readable_event_sql("recorded"),
     )
 });
 
@@ -267,8 +268,8 @@ pub fn resolve_child(
 /// `session_id`'s whole agent tree: every bridged or workflow run and every provider helper at any
 /// depth, oldest first, each with its head; the badge's figures; and the refused creates that name
 /// a parent run. What the log reports is read from its events before `read_bound` outside its
-/// skipped ranges; each head's binding and name are its agent's row as it stands now, which no
-/// bound limits, except that a provider helper's model and effort are its own where its start named
+/// skipped ranges. A run shows its provider's reports before the choices admitted for that run.
+/// A provider helper's model and effort are its own where its start named
 /// them, else those of the nearest helper above it whose start did, the model it ran on coming
 /// before both and each helper's reported effort, none included, before its named one, and its
 /// name is its node's role, its nickname kept apart, and its ask its node's; each head's spend is
@@ -309,7 +310,7 @@ pub fn read_agent_tree(
         })
         .collect();
     let head_runs: Vec<RunId> = drafts.iter().map(|draft| draft.head_run).collect();
-    let token_counts = read_token_counts(reader, session_id, &head_runs)?;
+    let token_counts = read_token_counts(reader, session_id, read_bound, &head_runs)?;
     let ended_runs: Vec<RunId> = drafts
         .iter()
         .filter(|draft| draft.subject.state().is_terminal())
@@ -320,7 +321,7 @@ pub fn read_agent_tree(
         .filter(|draft| matches!(draft.subject, LinkSubject::Run { .. }))
         .map(|draft| draft.head_run)
         .collect();
-    let head_log = HeadLog::read(
+    let mut head_log = HeadLog::read(
         reader,
         session_id,
         read_bound,
@@ -335,7 +336,7 @@ pub fn read_agent_tree(
     };
     let mut links = Vec::with_capacity(drafts.len());
     for draft in drafts {
-        let run_agent = ancestry
+        let mut run_agent = ancestry
             .agents
             .read_agent_binding(session_id, &draft.head_run)?;
         // A provider helper runs under its parent's agent, so the model and effort its own start
@@ -344,7 +345,18 @@ pub fn read_agent_tree(
         // reported effort, a report of none included, before the effort its start named.
         let place = match &draft.subject {
             LinkSubject::Node { place, .. } => Some(*place),
-            LinkSubject::Run { .. } => None,
+            LinkSubject::Run { .. } => {
+                head_log.apply_invocation(
+                    reader,
+                    session_id,
+                    draft.head_run,
+                    &mut run_agent.binding,
+                )?;
+                if let Some((_, effort)) = reported_efforts.get(&draft.head_run) {
+                    run_agent.binding.effort.clone_from(effort);
+                }
+                None
+            }
         };
         let model_id = newest_of(&draft.own_runs, &newest_models)
             .and_then(|(_, model)| model.clone())
@@ -363,10 +375,10 @@ pub fn read_agent_tree(
         // its provider started it in, its nickname kept apart, and asked as its start named.
         let (agent_name, nickname, ask) = match &draft.subject {
             LinkSubject::Run { .. } => (
-                read_agent_row(reader, &run_agent.agent_id)?.map(|row| {
-                    FreeFormText::new(row.name.into_string())
-                        .expect("an agent's name fits a handle's cap")
-                }),
+                Some(
+                    FreeFormText::new(run_agent.name.into_string())
+                        .expect("an agent's name fits a handle's cap"),
+                ),
                 None,
                 head_log.admitted_ask(draft.head_run),
             ),
@@ -797,6 +809,7 @@ fn newest_of<'readings>(
 fn read_token_counts(
     reader: &Connection,
     session_id: &SessionId,
+    read_bound: i64,
     run_ids: &[RunId],
 ) -> rusqlite::Result<HashMap<RunId, SafeInt<0>>> {
     reader
@@ -805,6 +818,7 @@ fn read_token_counts(
             named_params! {
                 "@session_id": session_id.text().as_str(),
                 "@run_ids": run_ids_json(run_ids),
+                "@read_bound": read_bound,
             },
             |row| {
                 Ok((

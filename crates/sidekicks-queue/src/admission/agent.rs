@@ -137,12 +137,7 @@ impl QueueAdmission {
     ) -> Result<Dispatch, QueueError> {
         QueueError::check_admission(cancel)?;
         if let Some(task) = task {
-            if let Some(model) = &task.model {
-                agent.binding.model_id = model.clone();
-            }
-            if let Some(effort) = &task.effort {
-                agent.binding.effort = Some(effort.clone());
-            }
+            task.apply_to(&mut agent.binding);
         }
         let binding = &agent.binding;
         let account = match admitted {
