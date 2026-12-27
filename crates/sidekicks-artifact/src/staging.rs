@@ -44,6 +44,7 @@ use sidekicks_store::events::session::appender::SessionEventAppendError;
 use crate::attachment_resolver::{ArtifactAttachmentResolver, StoredTextUnfit};
 use crate::ingest::service::ArtifactIngestService;
 use crate::ingest::service::in_process::{InProcessIngest, IngestedCopy, OpenedSource};
+use crate::ingest::service::temporary::SelectedAttachment;
 use crate::refusals::ArtifactError;
 use crate::validation::{MANIFEST_FILE_NAME_SQL, MANIFEST_MARKS_SQL};
 
@@ -94,6 +95,8 @@ static STAGED_SET_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// One thing to copy into the store and stage.
 pub enum StagingSource {
+    /// A completed peer upload. Preserve the approved digest through the entire copy.
+    Selected(SelectedAttachment),
     /// A fully written upload, still held under the pick's opening key.
     Upload {
         /// The opaque handle returned by ingest start.
@@ -185,41 +188,34 @@ impl StagedAttachmentStore {
     pub async fn copy_for_message(
         &self,
         session_id: SessionId,
-        path: PathBuf,
+        source: StagingSource,
         picture_limit: Option<&PictureRefusal>,
         cancel_before_queue: Option<AppendCancellation>,
     ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, HandlerError> {
-        self.copy(
-            session_id,
-            None,
-            StagingSource::File {
-                path,
-                file_name: None,
-            },
-            picture_limit,
-            cancel_before_queue,
-        )
-        .await
-        .map_err(|error| {
-            let mut original = &error;
-            while let ArtifactError::WithCleanup(failures) = original {
-                original = failures.original();
-            }
-            if matches!(
-                original,
-                ArtifactError::Append(SessionEventAppendError::Append(EventAppendError::Canceled))
-            ) {
-                if matches!(error, ArtifactError::WithCleanup(_)) {
-                    tracing::error!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        "could not clean up a canceled message attachment"
-                    );
+        self.copy(session_id, None, source, picture_limit, cancel_before_queue)
+            .await
+            .map_err(|error| {
+                let mut original = &error;
+                while let ArtifactError::WithCleanup(failures) = original {
+                    original = failures.original();
                 }
-                HandlerError::Canceled
-            } else {
-                error.into()
-            }
-        })
+                if matches!(
+                    original,
+                    ArtifactError::Append(SessionEventAppendError::Append(
+                        EventAppendError::Canceled
+                    ))
+                ) {
+                    if matches!(error, ArtifactError::WithCleanup(_)) {
+                        tracing::error!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            "could not clean up a canceled message attachment"
+                        );
+                    }
+                    HandlerError::Canceled
+                } else {
+                    error.into()
+                }
+            })
     }
 
     async fn copy(
@@ -284,6 +280,17 @@ impl StagedAttachmentStore {
                     }
                     Err(error) => Err(error),
                 };
+            }
+            StagingSource::Selected(selected) => {
+                tokio::task::spawn_blocking(move || {
+                    Ok::<_, io::Error>(OpenedSource {
+                        file_name: selected.name().to_owned(),
+                        size_bytes: selected.size(),
+                        reader: Box::new(selected.open()?),
+                        expected: Some(selected.hash().clone()),
+                    })
+                })
+                .await??
             }
             StagingSource::File { path, file_name } => {
                 match tokio::task::spawn_blocking(move || open_file(&path)).await? {
@@ -461,6 +468,7 @@ fn open_file(path: &Path) -> Result<OpenedSource, SessionAttachmentRefusalCause>
         file_name: path.to_string_lossy().into_owned(),
         size_bytes: opened.len(),
         reader: Box::new(file),
+        expected: None,
     })
 }
 

@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use sidekicks_artifact::payload_store::ContentHash;
+use sidekicks_artifact::staging::StagingSource;
 use sidekicks_artifact::validation::normalize_file_name;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
@@ -131,6 +132,7 @@ impl Incoming {
 pub(in super::super) struct AcceptedFiles {
     /// The receiver's paths in the sender's order.
     pub(in super::super) paths: Vec<FilesystemPath>,
+    selected: Vec<super::SelectedAttachment>,
     folders: Vec<Folder>,
 }
 
@@ -203,6 +205,7 @@ impl SessionMessageService {
                 path,
                 file.key.clone(),
                 name,
+                name,
                 file.size.get(),
             )
             .await?;
@@ -233,10 +236,7 @@ impl SessionMessageService {
             upload.append(chunk).await?;
         }
         let ack = upload.progress.clone();
-        if ack.received_bytes == file.size
-            && upload.writer.content_hash(ack.ingest_id.as_str()).is_none()
-            && upload.finish(file.file_name.as_str()).await? != file.content_hash
-        {
+        if ack.received_bytes == file.size && upload.finish(&cancel).await? != file.content_hash {
             return Err(SessionSendError::Denied);
         }
         require_authorization(Some(&cancel))?;
@@ -266,27 +266,30 @@ impl SessionMessageService {
             return Err(SessionSendError::Denied);
         }
         let mut accepted = AcceptedFiles::default();
+        let mut attachments = Vec::with_capacity(message.files.len());
         for file in &message.files {
             let part = batch
                 .files
                 .remove(&file.key)
                 .ok_or(SessionSendError::Denied)?;
-            let upload = part.upload;
-            if part.file != *file
-                || upload
-                    .writer
-                    .content_hash(upload.progress.ingest_id.as_str())
-                    .is_none_or(|hash| hash.as_str() != file.content_hash.as_str())
-            {
+            let mut upload = part.upload;
+            let selected = upload.selection()?;
+            if part.file != *file || selected.hash().as_str() != file.content_hash.as_str() {
                 return Err(SessionSendError::Denied);
             }
-            let path = upload.folder.path.join(file.file_name.as_str());
-            accepted.paths.push(file_path(&path)?);
+            let path = file_path(&selected.path())?;
+            if target.origin.is_typed_in_terminal() {
+                super::verify(selected.clone(), cancel).await?;
+                accepted.paths.push(path);
+                accepted.selected.push(selected);
+            } else {
+                attachments.push((path, StagingSource::Selected(selected)));
+            }
             accepted.folders.push(upload.folder);
         }
         if !target.origin.is_typed_in_terminal() {
             accepted.paths = self
-                .stage_received_files(target, local, &accepted.paths, Some(cancel))
+                .stage_received_files(target, local, attachments.into_iter(), Some(cancel))
                 .await?;
         }
         require_authorization(Some(cancel))?;

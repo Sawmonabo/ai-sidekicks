@@ -194,6 +194,11 @@ fn name(path: &Path) -> io::Result<&Path> {
 }
 
 impl CopySource<'_> {
+    /// Facts read from the selected file that this copy will use.
+    pub fn facts(&self) -> FileFacts {
+        self.facts
+    }
+
     /// Place this file under `root`, checking caller ownership after the flush.
     /// Retain the completed file for the caller. An occupied create returns
     /// `AlreadyExists`. A displaced file or a failed cleanup is an error.

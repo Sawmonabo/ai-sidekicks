@@ -3,6 +3,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use sidekicks_artifact::ingest::service::temporary::{SelectedAttachment, TemporaryUploads};
 use sidekicks_contracts::preview::page::PreviewPageId;
 use sidekicks_contracts::preview::staging::PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES;
 use sidekicks_contracts::session::id::SessionId;
@@ -69,16 +70,56 @@ impl Scratch {
         self.held.take();
     }
 
+    /// Bind the active chooser to this exact scratch folder on the blocking pool.
+    pub(crate) fn uploads(&self) -> io::Result<TemporaryUploads> {
+        TemporaryUploads::new(
+            &self.path,
+            self.held.as_ref().expect("scratch folder is held"),
+        )
+    }
+
     /// Snapshot the opened file into a fresh destination with no replacement.
-    pub(crate) fn copy(&self, source_root: &Path, source: &Path, target: &Path) -> Result<u64> {
+    pub(crate) fn copy(
+        &self,
+        source_root: &Path,
+        source: &Path,
+        target: &Path,
+        expected: Option<(&SelectedAttachment, &CancellationToken)>,
+    ) -> Result<u64> {
+        let held = self.held.as_ref().expect("scratch folder is held");
+        held.require_named_entry(&self.path)?;
         let destination = CopyRoot::open(&self.path)?;
+        held.require_named_entry(&self.path)?;
         let source_folder = CopyRoot::open(source_root)?;
         let input = source_folder.source(source)?;
-        let size = source.metadata()?.len();
+        let size = input.facts().size;
+        if let Some((selected, _)) = expected
+            && sidekicks_platforms::file_facts_of(&selected.open()?)? != input.facts()
+        {
+            return Err(Refusal::FilePath.into());
+        }
         self.room(size)?;
         let published =
             input.clone_or_copy(&destination, target, CopyPolicy::Private, || self.room(0))?;
         let facts = published.into_readable_facts(&destination)?;
+        if let Some((selected, canceled)) = expected {
+            let folder = target.parent().ok_or(Refusal::FilePath)?;
+            let name = Path::new(target.file_name().ok_or(Refusal::FilePath)?);
+            let (file, actual) = destination
+                .folder(folder)?
+                .open_isolated_file(folder, name)?
+                .ok_or(Refusal::FilePath)?;
+            if actual != facts {
+                return Err(Refusal::FilePath.into());
+            }
+            selected
+                .hash()
+                .verified(file, selected.size(), || canceled.is_cancelled())?;
+            if destination.source(target)?.facts() != facts {
+                return Err(Refusal::FilePath.into());
+            }
+        }
+        held.require_named_entry(&self.path)?;
         Ok(facts.size)
     }
 

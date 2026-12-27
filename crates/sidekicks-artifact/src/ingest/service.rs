@@ -91,6 +91,8 @@ struct StartRecord {
 /// What a stream has written so far; taken out while a chunk is written on the blocking pool.
 struct StreamProgress {
     writer: std::fs::File,
+    // Admission must outlive a detached blocking write, even on cancellation.
+    upload: AdmittedUpload,
     // A canceled chunk keeps its claim until this writer closes.
     spool: Arc<Spool>,
     content_hash: Sha256,
@@ -103,9 +105,10 @@ struct StreamProgress {
 }
 
 impl StreamProgress {
-    fn new(writer: std::fs::File, spool: Arc<Spool>) -> Self {
+    fn new(writer: std::fs::File, spool: Arc<Spool>, upload: AdmittedUpload) -> Self {
         Self {
             writer,
+            upload,
             spool,
             content_hash: Sha256::new(),
             utf8: Utf8Check::default(),
@@ -127,8 +130,6 @@ struct OpenStream {
     /// The type the caller declared, kept only for UTF-8 text whose signature names no type.
     declared_media_type: Option<String>,
     declared_size_bytes: u64,
-    /// The stream's place among the open uploads and the room it has yet to write.
-    upload: AdmittedUpload,
     opened_at: SystemTime,
     /// Taken by a write or completion. Close the writer before releasing the spool.
     progress: Option<StreamProgress>,
@@ -282,9 +283,8 @@ impl ArtifactIngestService {
                     .media_type
                     .map(|media_type| media_type.as_str().to_owned()),
                 declared_size_bytes,
-                upload,
                 opened_at: self.clock.now(),
-                progress: Some(StreamProgress::new(writer, Arc::clone(&spool))),
+                progress: Some(StreamProgress::new(writer, Arc::clone(&spool), upload)),
                 spool,
             })),
         );
@@ -345,7 +345,7 @@ impl ArtifactIngestService {
         };
         let received_bytes = progress.received_bytes;
         if let Some(IngestStream::Open(stream)) = self.lock_registry().streams.get_mut(&ingest_id) {
-            stream
+            progress
                 .upload
                 .set_remaining_bytes(stream.declared_size_bytes - received_bytes);
             stream.progress = Some(progress);
@@ -468,9 +468,9 @@ impl ArtifactIngestService {
                             },
                             payload,
                             stream.file_name.clone(),
+                            // Moving out admission closes the writer before publication.
+                            stream.progress.take().expect("a completing stream").upload,
                         );
-                        // No further appends. Windows requires the writer closed before rename.
-                        stream.progress = None;
                         Ok(Some(completion))
                     }
                 },
@@ -480,7 +480,7 @@ impl ArtifactIngestService {
             Ok(completing) => completing,
             Err(gone) => return Err(self.refuse_gone(&ingest_id, gone).await),
         };
-        let Some((manifest, payload, file_name)) = completing else {
+        let Some((manifest, payload, file_name, _upload)) = completing else {
             let mismatch = ingest_stream_invalid(
                 &ingest_id,
                 IngestStreamInvalidReason::CompletionRecordMismatch,

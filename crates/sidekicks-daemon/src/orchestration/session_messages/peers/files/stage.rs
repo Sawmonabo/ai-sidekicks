@@ -4,6 +4,7 @@
 use std::io::{self, SeekFrom};
 use std::path::Path;
 
+use sidekicks_artifact::payload_store::ContentHash;
 use sidekicks_artifact::validation::normalize_file_name;
 use sidekicks_client::error::ClientError;
 use sidekicks_contracts::session::peer::SessionPeerFileWrite;
@@ -95,6 +96,7 @@ impl SessionMessageService {
                 self.paths.1.clone(),
                 outbox(&self.paths.1, owner, &key),
                 key.clone(),
+                PAYLOAD,
                 name.as_str(),
                 size.get(),
             )
@@ -119,7 +121,7 @@ impl SessionMessageService {
                     file.as_str()
                 )));
             }
-            let content_hash = upload.finish(PAYLOAD).await?;
+            let content_hash = upload.finish(cancel).await?;
             staged.files.push(PeerFile {
                 key,
                 file_name: name,
@@ -182,12 +184,17 @@ impl SessionMessageService {
         for file in &binding.files {
             let root = self.paths.1.clone();
             let path = outbox(&root, row.owner, &file.key);
+            let hash = ContentHash::from_stored(file.content_hash.as_str().to_owned())
+                .map_err(canceled)?;
+            let size = file.size.get();
+            let stop = cancel.clone();
             let mut input = tokio::task::spawn_blocking(move || {
                 let folder = HeldFolder::open_stored(&root, &path)?;
                 let (payload, _) = folder
                     .open_isolated_file(&path, Path::new(PAYLOAD))?
                     .ok_or(io::ErrorKind::NotFound)?;
-                Ok::<_, io::Error>(File::from_std(payload))
+                hash.verified(payload, size, || stop.is_cancelled())
+                    .map(File::from_std)
             })
             .await
             .map_err(canceled)?
@@ -197,7 +204,6 @@ impl SessionMessageService {
                 file: file.clone(),
                 part: None,
             };
-            let size = file.size.get();
             let mut offset = 0;
             loop {
                 let current = self

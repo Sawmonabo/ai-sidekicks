@@ -47,9 +47,8 @@ impl UploadAdmission {
 
 impl Spool {
     /// A chooser or peer transfer already owns this private directory and its cleanup.
-    pub(crate) fn temporary(folder: &Path) -> io::Result<(Arc<Self>, File)> {
-        let root = RemovalRoot::open(folder.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-        let (spool, writer) = Self::create(root.select(folder)?)?;
+    pub(crate) fn temporary(folder: StoredTree, name: PathBuf) -> io::Result<(Arc<Self>, File)> {
+        let (spool, writer) = Self::create_named(folder, name)?;
         spool.keep();
         Ok((spool, writer))
     }
@@ -57,7 +56,10 @@ impl Spool {
     /// Create an exclusive child. Unlock only after the independent reader selects
     /// the very same file. Close the writer before rename or removal on Windows.
     pub(crate) fn create(folder: StoredTree) -> io::Result<(Arc<Self>, File)> {
-        let name = PathBuf::from(mint_uuid_v7().to_string());
+        Self::create_named(folder, PathBuf::from(mint_uuid_v7().to_string()))
+    }
+
+    fn create_named(folder: StoredTree, name: PathBuf) -> io::Result<(Arc<Self>, File)> {
         let path = folder.path().join(&name);
         let claim = OBJECTS
             .try_acquire(path.clone())

@@ -1,5 +1,6 @@
 //! A claimed answer cannot cross to a later input, even on the same document.
 
+use sidekicks_artifact::ingest::service::temporary::SelectedAttachment;
 use sidekicks_contracts::preview::screencast::{
     PreviewChosenFile, PreviewScreencastFileChooseRequest as Request,
     PreviewScreencastFileChooseResponse as Response,
@@ -75,7 +76,7 @@ impl Answer {
 
     /// Sources are the session resolver's stored paths and original leaf names in request order.
     /// No path outside those stored copies and this chooser's private spools comes from a peer.
-    pub async fn set(self, mut sources: Vec<(PathBuf, String)>) -> Result<Response> {
+    pub async fn set(self, mut sources: Vec<SelectedAttachment>) -> Result<Response> {
         let Self {
             question,
             reply,
@@ -105,11 +106,11 @@ impl Answer {
             let uploads = question.uploads.lock().await;
             let uploads = uploads.as_ref().ok_or(Refusal::FilePath)?;
             for file in &request.files {
-                let (path, name) = uploads
+                let selected = uploads
                     .files
                     .file(file.artifact_id)
                     .ok_or(Refusal::FilePath)?;
-                sources.push((path.to_owned(), name.to_owned()));
+                sources.push(selected);
             }
         }
         if sources.len() != count {
@@ -129,17 +130,19 @@ impl Answer {
                 selection.paths.push(root);
                 selection.copies.push(scratch);
             }
-            for (file, (source, name)) in request.files.into_iter().zip(sources) {
+            for (file, selected) in request.files.into_iter().zip(sources) {
                 question.check()?;
+                let source = selected.path();
+                let expected = Some((&selected, &question.canceled));
                 let origin = source.parent().ok_or(Refusal::FilePath)?;
                 if folder {
                     let target = child(&selection.paths[0], &file)?;
                     create_missing_private_folders(target.parent().ok_or(Refusal::FilePath)?)?;
-                    selection.copies[0].copy(origin, &source, &target)?;
+                    selection.copies[0].copy(origin, &source, &target, expected)?;
                 } else {
                     let scratch = question.area.scratch()?;
-                    let target = scratch.path.join(clean_name(&name));
-                    scratch.copy(origin, &source, &target)?;
+                    let target = scratch.path.join(clean_name(selected.name()));
+                    scratch.copy(origin, &source, &target, expected)?;
                     selection.paths.push(target);
                     selection.copies.push(scratch);
                 }

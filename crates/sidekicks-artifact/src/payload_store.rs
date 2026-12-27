@@ -319,6 +319,18 @@ impl PayloadStore {
             .join(hex)
     }
 
+    /// Recover a manifest's original digest only from its exact store location.
+    pub(crate) fn object_hash(&self, path: &Path) -> io::Result<ContentHash> {
+        let hex = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(changed_payload)?;
+        ContentHash::from_stored(format!("{CONTENT_HASH_ALGORITHM}:{hex}"))
+            .ok()
+            .filter(|hash| self.object_path_of(hash) == path)
+            .ok_or_else(changed_payload)
+    }
+
     /// Block to open the isolated object under its original data folder. Fail on
     /// absence, redirection or a mismatch with any supplied manifest length.
     pub(crate) fn open(&self, hash: &ContentHash, size: Option<u64>) -> io::Result<File> {

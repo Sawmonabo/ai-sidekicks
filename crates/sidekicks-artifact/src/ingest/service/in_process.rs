@@ -40,6 +40,8 @@ pub(crate) struct OpenedSource {
     pub(crate) size_bytes: u64,
     /// The source still open at the first byte.
     pub(crate) reader: Box<dyn Read + Send>,
+    /// The approved digest for a transfer whose contents are already known.
+    pub(crate) expected: Option<ContentHash>,
 }
 
 impl OpenedSource {
@@ -49,6 +51,7 @@ impl OpenedSource {
             file_name,
             size_bytes: u64::try_from(bytes.len()).expect("a length fits in u64"),
             reader: Box::new(io::Cursor::new(bytes)),
+            expected: None,
         }
     }
 }
@@ -226,7 +229,7 @@ impl OpenedSource {
                 )));
             }
             let (spool, mut writer) = Spool::create(folder)?;
-            let written = copy_source(self.reader, &mut writer, self.size_bytes, canceled);
+            let written = copy_source(self, &mut writer, canceled);
             drop(writer);
             upload.set_remaining_bytes(0);
             Ok((upload, spool, written))
@@ -237,9 +240,8 @@ impl OpenedSource {
 
 // Copy, type and hash a local pick into an already opened private spool.
 fn copy_source(
-    mut source: Box<dyn Read + Send>,
+    mut source: OpenedSource,
     spool: &mut std::fs::File,
-    size_bytes: u64,
     canceled: impl Fn() -> bool,
 ) -> Result<Spooled, ArtifactError> {
     let mut content_hash = Sha256::new();
@@ -253,14 +255,14 @@ fn copy_source(
                 EventAppendError::Canceled,
             )));
         }
-        let read = match source.read(&mut buffer) {
+        let read = match source.reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,
             Err(failure) if failure.kind() == io::ErrorKind::Interrupted => continue,
             Err(failure) => return Ok(Spooled::SourceFailed(failure)),
         };
         copied_bytes += u64::try_from(read).expect("a read's length fits in u64");
-        if copied_bytes > size_bytes {
+        if copied_bytes > source.size_bytes {
             return Ok(Spooled::SourceChanged);
         }
         let chunk = &buffer[..read];
@@ -269,11 +271,13 @@ fn copy_source(
         utf8.feed(chunk);
         keep_leading_bytes(&mut leading_bytes, chunk);
     }
-    if copied_bytes != size_bytes {
+    let content_hash = ContentHash::of_sha256(&content_hash.finalize());
+    if copied_bytes != source.size_bytes || source.expected.is_some_and(|hash| hash != content_hash)
+    {
         return Ok(Spooled::SourceChanged);
     }
     Ok(Spooled::Whole {
-        content_hash: ContentHash::of_sha256(&content_hash.finalize()),
+        content_hash,
         leading_bytes,
         is_utf8: utf8.is_utf8(),
         size_bytes: copied_bytes,

@@ -89,7 +89,7 @@ pub(super) fn stage(area: &Area, device: &DeviceInput, source: Source, order: u6
             let folder = relative
                 .map(|path| FilesystemPath::new(PathRules::NATIVE.posix_form(&path)))
                 .transpose()?;
-            let size = scratch.copy(&area.folder(), &path, &target)?;
+            let size = scratch.copy(&area.folder(), &path, &target, None)?;
             (clean_name(name), None, folder, Some(path), size)
         }
     };

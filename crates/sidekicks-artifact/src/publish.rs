@@ -36,6 +36,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::session::appender::SessionEventAppender;
 
+use crate::admission::AdmittedUpload;
 use crate::detection::{DETECTION_PREFIX_BYTES, detect_media_type};
 use crate::id::mint_artifact_id;
 use crate::manifest_write::{
@@ -162,8 +163,7 @@ impl ArtifactPublishService {
             .admission
             .admit(size_bytes.get(), None)
             .await?;
-        let spool = self.spool(payload).await?;
-        upload.set_remaining_bytes(0);
+        let (spool, _upload) = self.spool(payload, Some(upload)).await?;
         let spooled = SpooledPayload {
             spool: Arc::clone(&spool),
             format: detect_media_type(&reading.leading_bytes),
@@ -237,7 +237,7 @@ impl ArtifactPublishService {
         check_artifact_owner(&self.reads, payload.session_id, payload.run_id).await?;
         let reading = read_payload(payload.payload.clone()).await?;
         let size_bytes = payload_size(&payload.payload);
-        let spool = self.spool(payload.payload.clone()).await?;
+        let (spool, _) = self.spool(payload.payload.clone(), None).await?;
         let mut manifest = self.daemon_manifest(payload, &reading.content_hash, size_bytes);
         let format = detect_media_type(&reading.leading_bytes);
         manifest.media_type = produced_media_type(format, manifest.media_type);
@@ -295,13 +295,22 @@ impl ArtifactPublishService {
     }
 
     // Keep deletion with the writer if this call is canceled during the copy.
-    async fn spool(&self, payload: ByteBuffer) -> Result<Arc<Spool>, ArtifactError> {
+    async fn spool(
+        &self,
+        payload: ByteBuffer,
+        upload: Option<AdmittedUpload>,
+    ) -> Result<(Arc<Spool>, Option<AdmittedUpload>), ArtifactError> {
         let folder = self.pipeline.admission.spool.clone();
-        let (spool, ()) = tokio::task::spawn_blocking(move || {
-            Spool::copy(folder, |file| file.write_all(&payload))
+        Ok(tokio::task::spawn_blocking(move || {
+            Spool::copy(folder, |file| {
+                file.write_all(&payload)?;
+                if let Some(upload) = &upload {
+                    upload.set_remaining_bytes(0);
+                }
+                Ok(upload)
+            })
         })
-        .await??;
-        Ok(spool)
+        .await??)
     }
 }
 

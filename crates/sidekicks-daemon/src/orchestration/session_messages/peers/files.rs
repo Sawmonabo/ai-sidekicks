@@ -5,7 +5,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sidekicks_artifact::ingest::service::temporary::{ArtifactError, TemporaryUploads};
+use sidekicks_artifact::ingest::service::temporary::{
+    ArtifactError, SelectedAttachment, TemporaryUploads,
+};
 use sidekicks_artifact::validation::ArtifactPipeline;
 use sidekicks_contracts::artifacts::ingest::{
     ARTIFACT_CHUNK_MAX_BYTES, ArtifactIngestWriteRequest, ArtifactIngestWriteResponse,
@@ -121,7 +123,8 @@ impl Drop for Folder {
 }
 
 // Both directions use exactly the ingest writer's admission, ordered chunks and
-// checksum. The file is published under its final name only after completion.
+// checksum. Create the exclusive leaf in the private folder once, before any
+// bytes are written. The delivery alone publishes it after verification.
 struct Upload {
     // Close any in-progress upload before scheduling its folder's removal.
     writer: TemporaryUploads,
@@ -135,16 +138,26 @@ impl Upload {
         data: PathBuf,
         path: PathBuf,
         key: ClientUuid,
+        leaf: &str,
         name: &str,
         size: u64,
     ) -> Result<Self, SessionSendError> {
-        let folder = tokio::task::spawn_blocking(move || Folder::create(&data, path))
-            .await
-            .map_err(internal)?
-            .map_err(internal)?;
-        let mut writer = TemporaryUploads::default();
+        let (folder, mut writer) = tokio::task::spawn_blocking(move || {
+            let folder = Folder::create(&data, path)?;
+            let writer = TemporaryUploads::new(
+                &folder.path,
+                folder
+                    .held
+                    .as_ref()
+                    .expect("a newly created folder is held"),
+            )?;
+            Ok::<_, io::Error>((folder, writer))
+        })
+        .await
+        .map_err(internal)?
+        .map_err(internal)?;
         let opened = writer
-            .start(pipeline, &folder.path, key, name, size, 0)
+            .start(pipeline, Some(leaf), key, name, size, 0)
             .await
             .map_err(staging)?;
         Ok(Self {
@@ -165,28 +178,34 @@ impl Upload {
         Ok(())
     }
 
-    async fn finish(&mut self, name: &str) -> Result<NonEmptyText, SessionSendError> {
+    fn selection(&mut self) -> Result<SelectedAttachment, SessionSendError> {
         let id = self.progress.ingest_id.as_str();
         let artifact = self.writer.complete(id).map_err(staging)?;
-        let hash = self
-            .writer
-            .content_hash(id)
-            .ok_or(SessionSendError::Denied)?;
-        let source = self
-            .writer
-            .file(artifact)
-            .ok_or(SessionSendError::Denied)?
-            .0
-            .to_owned();
-        let destination = self.folder.path.join(name);
-        if source != destination {
-            tokio::task::spawn_blocking(move || {
-                sidekicks_platforms::rename_without_replacing(&source, &destination)
-            })
-            .await
-            .map_err(internal)?
-            .map_err(internal)?;
-        }
-        Ok(NonEmptyText::new(hash.as_str().to_owned()).expect("a SHA-256 digest has text"))
+        self.writer.file(artifact).ok_or(SessionSendError::Denied)
     }
+
+    async fn finish(
+        &mut self,
+        cancel: &AppendCancellation,
+    ) -> Result<NonEmptyText, SessionSendError> {
+        let source = self.selection()?;
+        verify(source, cancel).await
+    }
+}
+
+async fn verify(
+    source: SelectedAttachment,
+    cancel: &AppendCancellation,
+) -> Result<NonEmptyText, SessionSendError> {
+    let cancel = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        let hash = source.hash();
+        hash.verified(source.open()?, source.size(), || cancel.is_canceled())?;
+        Ok::<_, io::Error>(
+            NonEmptyText::new(hash.as_str().to_owned()).expect("a SHA-256 digest has text"),
+        )
+    })
+    .await
+    .map_err(internal)?
+    .map_err(internal)
 }

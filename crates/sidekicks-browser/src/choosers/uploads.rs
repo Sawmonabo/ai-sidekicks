@@ -24,7 +24,7 @@ use crate::screencast::Viewer;
 pub(super) struct Uploads {
     // Close any in-progress upload before scheduling its folder's removal.
     pub(super) files: TemporaryUploads,
-    folder: Scratch,
+    _folder: Scratch,
 }
 
 impl<L: PageLink + 'static> Browser<L> {
@@ -55,18 +55,23 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         if selected.is_none() {
             let area = question.area.clone();
-            let folder = tokio::task::spawn_blocking(move || area.scratch()).await??;
-            *selected = Some(Uploads {
-                folder,
-                files: TemporaryUploads::default(),
-            });
+            *selected = Some(
+                tokio::task::spawn_blocking(move || -> Result<Uploads> {
+                    let folder = area.scratch()?;
+                    Ok(Uploads {
+                        files: folder.uploads()?,
+                        _folder: folder,
+                    })
+                })
+                .await??,
+            );
         }
         let uploads = selected.as_mut().expect("an open temporary folder");
         let response = uploads
             .files
             .start(
                 pipeline,
-                &uploads.folder.path,
+                None,
                 request.client_idempotency_key,
                 request.file_name.as_str(),
                 request.declared_size_bytes.get(),

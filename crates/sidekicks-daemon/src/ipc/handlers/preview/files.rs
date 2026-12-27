@@ -35,9 +35,11 @@ pub(super) fn register(
     pipeline: Arc<ArtifactPipeline>,
 ) -> Result<(), RegistrationError> {
     let service = Arc::clone(browser);
+    let store = Arc::clone(&pipeline);
     registry.register::<PreviewScreencastFileChoose, _>(move |request, context| {
         let browser = Arc::clone(&service);
         let attachments = Arc::clone(&attachments);
+        let store = Arc::clone(&store);
         async move {
             let answer = browser
                 .claim_chooser(&viewer(&context)?, request)
@@ -58,7 +60,11 @@ pub(super) fn register(
                     let ProviderAttachment::Resolved(file) = file else {
                         return Err(failure(Refusal::FilePath.into()));
                     };
-                    sources.push((file.path, file.file_name.as_str().to_owned()));
+                    sources.push(
+                        store
+                            .select_attachment(file)
+                            .map_err(|error| failure(error.into()))?,
+                    );
                 }
             }
             answer.set(sources).await.map_err(failure)

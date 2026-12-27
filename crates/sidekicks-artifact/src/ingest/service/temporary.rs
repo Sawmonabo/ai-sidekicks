@@ -2,7 +2,9 @@
 //! It shares the upload ledger, spool writer, ordering and replay checks. There is no manifest.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sha2::Digest as _;
@@ -11,12 +13,14 @@ use sidekicks_contracts::artifacts::ingest::{
     ArtifactIngestStartResponse, ArtifactIngestWriteRequest, ArtifactIngestWriteResponse,
 };
 use sidekicks_contracts::artifacts::operations::IngestStreamInvalidReason;
-use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_platforms::HeldFolder;
+use sidekicks_provider::driver::attachments::ResolvedAttachment;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 
 use super::{MAX_INGEST_STREAM_LIFETIME, StreamProgress, ingest_id_text, write_chunk};
-use crate::admission::AdmittedUpload;
 use crate::id::mint_artifact_id;
-use crate::payload_store::ContentHash;
+use crate::payload_store::{ContentHash, PayloadStore, changed_payload};
 use crate::refusals::{ingest_start_idempotency_conflict, ingest_stream_invalid};
 use crate::spool::Spool;
 use crate::validation::ArtifactPipeline;
@@ -26,38 +30,55 @@ pub use crate::refusals::ArtifactError;
 struct File {
     key: ClientUuid,
     name: String,
-    path: PathBuf,
     declared: u64,
     opened: Instant,
     state: State,
 }
 
 enum State {
-    Writing(AdmittedUpload, Box<StreamProgress>),
+    Writing(Box<StreamProgress>),
     Dropped,
-    Complete(ArtifactId, ContentHash),
+    Complete(ArtifactId, SelectedAttachment),
 }
 
 /// The owner supplies a private temporary folder, releases it on cancellation or handoff
 /// and confines all access to the requester that holds this set.
-#[derive(Default)]
-pub struct TemporaryUploads(HashMap<String, File>);
+pub struct TemporaryUploads {
+    folder: StoredTree,
+    files: HashMap<String, File>,
+}
 
 impl TemporaryUploads {
     /// Owner deadline for abandoning a stalled selection.
     pub const LIFETIME: Duration = MAX_INGEST_STREAM_LIFETIME;
 
+    /// Bind a private folder to its creator's open handle. Blocks on disk and
+    /// fails on a missing or substituted folder.
+    pub fn new(path: &Path, held: &HeldFolder) -> io::Result<Self> {
+        let root = RemovalRoot::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let folder = root.select(path)?;
+        if folder.held()?.identity()? != held.identity()? {
+            return Err(changed_payload());
+        }
+        Ok(Self {
+            folder,
+            files: HashMap::new(),
+        })
+    }
+
     /// Open or replay the same selection. Leave the requested reserve free on the volume.
+    /// A peer snapshot reserves its verified single leaf immediately. A browser
+    /// selection uses its opaque stream id and never supplies a filesystem name.
     pub async fn start(
         &mut self,
         pipeline: &ArtifactPipeline,
-        folder: &Path,
+        leaf: Option<&str>,
         key: ClientUuid,
         name: &str,
         declared: u64,
         reserve: u64,
     ) -> Result<ArtifactIngestStartResponse, ArtifactError> {
-        if let Some((id, prior)) = self.0.iter().find(|(_, file)| file.key == key) {
+        if let Some((id, prior)) = self.files.iter().find(|(_, file)| file.key == key) {
             if prior.name != name || prior.declared != declared {
                 return Err(ingest_start_idempotency_conflict(id).into());
             }
@@ -71,19 +92,23 @@ impl TemporaryUploads {
             .admit(declared.saturating_add(reserve), Some(name))
             .await?;
         upload.set_remaining_bytes(declared);
-        let folder = folder.to_owned();
+        let id = mint_uuid_v7().to_string();
+        let leaf = leaf.unwrap_or(&id);
+        if leaf.contains(':') || Path::new(leaf).file_name() != Some(std::ffi::OsStr::new(leaf)) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+        }
+        let leaf = PathBuf::from(leaf);
+        let folder = self.folder.clone();
         let (spool, writer) =
-            tokio::task::spawn_blocking(move || Spool::temporary(&folder)).await??;
-        let id = spool.id().to_owned();
-        self.0.insert(
+            tokio::task::spawn_blocking(move || Spool::temporary(folder, leaf)).await??;
+        self.files.insert(
             id.clone(),
             File {
                 key,
                 name: name.to_owned(),
-                path: spool.path().to_owned(),
                 declared,
                 opened: Instant::now(),
-                state: State::Writing(upload, Box::new(StreamProgress::new(writer, spool))),
+                state: State::Writing(Box::new(StreamProgress::new(writer, spool, upload))),
             },
         );
         Ok(ArtifactIngestStartResponse {
@@ -93,7 +118,7 @@ impl TemporaryUploads {
 
     /// True for a stream in this one selection, including its completed handles.
     pub fn contains(&self, id: &str) -> bool {
-        self.0.contains_key(id)
+        self.files.contains_key(id)
     }
 
     /// Return the ordinary stream refusal when there is no matching active selection.
@@ -102,7 +127,7 @@ impl TemporaryUploads {
     }
 
     fn stream(&mut self, id: &str) -> Result<&mut File, ArtifactError> {
-        let file = self.0.get_mut(id).ok_or_else(|| Self::unknown(id))?;
+        let file = self.files.get_mut(id).ok_or_else(|| Self::unknown(id))?;
         if file.opened.elapsed() > Self::LIFETIME {
             file.state = State::Dropped;
             return Err(
@@ -124,8 +149,7 @@ impl TemporaryUploads {
                 ingest_stream_invalid(id, IngestStreamInvalidReason::AlreadyCompleted).into(),
             );
         }
-        let State::Writing(upload, progress) = std::mem::replace(&mut file.state, State::Dropped)
-        else {
+        let State::Writing(progress) = std::mem::replace(&mut file.state, State::Dropped) else {
             return Err(ArtifactError::StreamWriteDropped);
         };
         let declared = file.declared;
@@ -140,8 +164,10 @@ impl TemporaryUploads {
             &file.name,
             declared,
         )?;
-        upload.set_remaining_bytes(declared - progress.received_bytes);
-        file.state = State::Writing(upload, Box::new(progress));
+        progress
+            .upload
+            .set_remaining_bytes(declared - progress.received_bytes);
+        file.state = State::Writing(Box::new(progress));
         Ok(reply)
     }
 
@@ -151,10 +177,18 @@ impl TemporaryUploads {
         match &file.state {
             State::Complete(artifact, _) => Ok(*artifact),
             State::Dropped => Err(ArtifactError::StreamWriteDropped),
-            State::Writing(_, progress) if progress.received_bytes == file.declared => {
+            State::Writing(progress) if progress.received_bytes == file.declared => {
                 let artifact = mint_artifact_id();
                 let hash = ContentHash::of_sha256(&progress.content_hash.clone().finalize());
-                file.state = State::Complete(artifact, hash);
+                file.state = State::Complete(
+                    artifact,
+                    SelectedAttachment {
+                        source: Source::Temporary(Arc::clone(&progress.spool)),
+                        name: file.name.clone(),
+                        size: file.declared,
+                        hash,
+                    },
+                );
                 Ok(artifact)
             }
             State::Writing(..) => {
@@ -163,19 +197,74 @@ impl TemporaryUploads {
         }
     }
 
-    /// The hash computed as the spool accepted chunks, excluding replayed bytes.
-    pub fn content_hash(&self, ingest_id: &str) -> Option<&ContentHash> {
-        match &self.0.get(ingest_id)?.state {
-            State::Complete(_, hash) => Some(hash),
-            State::Writing(..) | State::Dropped => None,
+    /// Only an already completed local reference can answer this selection.
+    pub fn file(&self, id: ArtifactId) -> Option<SelectedAttachment> {
+        self.files.values().find_map(|file| match &file.state {
+            State::Complete(done, selected) if *done == id => Some(selected.clone()),
+            _ => None,
+        })
+    }
+}
+
+/// One authorized file and its expected contents. Spools retain the original
+/// identity, while stored objects are bound to the resolver's manifest digest.
+#[derive(Clone)]
+pub struct SelectedAttachment {
+    source: Source,
+    name: String,
+    size: u64,
+    hash: ContentHash,
+}
+
+#[derive(Clone)]
+enum Source {
+    Temporary(Arc<Spool>),
+    Stored(Arc<PayloadStore>),
+}
+
+impl ArtifactPipeline {
+    /// Bind a session resolver result to this store. Reject a different store or
+    /// a path that cannot name the originally resolved digest.
+    pub fn select_attachment(&self, file: ResolvedAttachment) -> io::Result<SelectedAttachment> {
+        Ok(SelectedAttachment {
+            hash: self.payloads.object_hash(&file.path)?,
+            size: file.size_bytes.get(),
+            name: file.file_name.as_str().to_owned(),
+            source: Source::Stored(Arc::clone(&self.payloads)),
+        })
+    }
+}
+
+impl SelectedAttachment {
+    /// Original display name. Never use this as a trusted path.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Location inside the selected store or private upload directory.
+    pub fn path(&self) -> PathBuf {
+        match &self.source {
+            Source::Temporary(spool) => spool.path().to_owned(),
+            Source::Stored(store) => store.object_path_of(&self.hash),
         }
     }
 
-    /// Only an already completed local reference can answer this selection.
-    pub fn file(&self, id: ArtifactId) -> Option<(&Path, &str)> {
-        self.0.values().find_map(|file| {
-            matches!(file.state, State::Complete(done, _) if done == id)
-                .then_some((file.path.as_path(), file.name.as_str()))
-        })
+    /// Content approved by the sender or manifest.
+    pub fn hash(&self) -> &ContentHash {
+        &self.hash
+    }
+
+    /// Expected size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Open the isolated source for a copy that checks the resulting digest.
+    /// Blocks on disk and fails if the original selection cannot be established.
+    pub fn open(&self) -> io::Result<std::fs::File> {
+        match &self.source {
+            Source::Temporary(spool) => spool.read(self.size),
+            Source::Stored(store) => store.open(&self.hash, Some(self.size)),
+        }
     }
 }

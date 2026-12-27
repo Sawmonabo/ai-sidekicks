@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_agent::tools::session::send::SessionSendResult;
+use sidekicks_artifact::staging::StagingSource;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -234,22 +235,17 @@ impl SessionMessageService {
         &self,
         target: &SessionDirectoryEntry,
         target_id: SessionId,
-        attachments: &[FilesystemPath],
+        attachments: impl ExactSizeIterator<Item = (FilesystemPath, StagingSource)> + Send,
         cancel: Option<&AppendCancellation>,
     ) -> Result<Vec<FilesystemPath>, SessionSendError> {
         let driver = self.directory.providers.lookup(&target.provider)?;
         let picture_refusal = driver.picture_refusal();
         let mut copies = Vec::with_capacity(attachments.len());
-        for file in attachments {
+        for (file, source) in attachments {
             require_authorization(cancel)?;
             let copied = self
                 .staging
-                .copy_for_message(
-                    target_id,
-                    file.as_str().into(),
-                    picture_refusal.as_ref(),
-                    cancel.cloned(),
-                )
+                .copy_for_message(target_id, source, picture_refusal.as_ref(), cancel.cloned())
                 .await;
             match copied.map_err(|error| match error {
                 HandlerError::Canceled => SessionSendError::Denied,
@@ -325,7 +321,13 @@ impl SessionMessageService {
                 .stage_received_files(
                     target,
                     target_id,
-                    &attachments,
+                    attachments.into_iter().map(|file| {
+                        let source = StagingSource::File {
+                            path: file.as_str().into(),
+                            file_name: None,
+                        };
+                        (file, source)
+                    }),
                     sender.map(|sender| &sender.cancel),
                 )
                 .await
