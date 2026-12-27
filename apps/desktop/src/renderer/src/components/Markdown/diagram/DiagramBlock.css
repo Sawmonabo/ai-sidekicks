@@ -18,6 +18,18 @@
   background: var(--meridian-surface);
 }
 
+.meridian-diagram__open {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-self: center;
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+
 .meridian-diagram__picture {
   place-self: center;
   max-width: 100%;

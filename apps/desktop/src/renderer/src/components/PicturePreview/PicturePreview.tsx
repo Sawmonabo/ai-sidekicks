@@ -1,5 +1,5 @@
 import "./PicturePreview.css";
-import { useRef, useState, type PointerEvent } from "react";
+import { useRef, useState, type PointerEvent, type RefObject } from "react";
 import type { ArtifactPictureSize } from "@ai-sidekicks/contracts/artifacts/operations";
 import type {
   SessionAttachmentCoverBox,
@@ -7,6 +7,7 @@ import type {
 } from "@ai-sidekicks/contracts/session/draft";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { ArtifactPicture } from "#renderer/components/ArtifactPicture/ArtifactPicture.js";
+import { useDrawnDiagram } from "#renderer/components/Markdown/diagram/useDrawnDiagram.js";
 import { enablePictureZoom } from "./zoom.js";
 
 /** Commit these boxes to the staged file and show its replacement, or reject and keep editing. */
@@ -16,14 +17,12 @@ export type PictureCover = (
 ) => Promise<void>;
 
 /** Picture or first page, with a cover tool only while the sender owns the staged copy. */
-export function PicturePreview({
-  name,
-  bytes,
-  before,
-  pageCount,
-  naturalSize,
-  cover,
-}: PicturePreviewProps): React.JSX.Element {
+export function PicturePreview(props: PicturePreviewProps): React.JSX.Element {
+  const { name } = props;
+  const picture = "bytes" in props ? props : undefined;
+  const pageCount = picture?.pageCount;
+  const naturalSize = picture?.naturalSize;
+  const cover = picture?.cover;
   const figure = useRef<HTMLElement>(null);
   const [bounds, setBounds] = useState<string>();
   const [drag, setDrag] = useState<Drag>();
@@ -42,12 +41,12 @@ export function PicturePreview({
       },
     );
   };
-  if (before !== undefined) {
+  if (picture?.before !== undefined) {
     return (
       <>
         <div className="meridian-reader__comparison">
-          <PicturePreview name="before" bytes={before} />
-          <PicturePreview name="after" bytes={bytes} />
+          <PicturePreview name="before" bytes={picture.before} />
+          <PicturePreview name="after" bytes={picture.bytes} />
         </div>
         <span className="meridian-reader__name">{name}</span>
       </>
@@ -61,7 +60,11 @@ export function PicturePreview({
         ref={enablePictureZoom}
       >
         <figure ref={figure}>
-          <ArtifactPicture bytes={bytes} alt={name} className="meridian-reader__image" />
+          {"diagram" in props ? (
+            <DiagramImage source={props.diagram} frame={figure} />
+          ) : (
+            <ArtifactPicture bytes={props.bytes} alt={name} className="meridian-reader__image" />
+          )}
           {bounds !== undefined && (
             <svg
               aria-hidden="true"
@@ -154,14 +157,40 @@ export function PicturePreview({
   );
 }
 
-interface PicturePreviewProps {
-  readonly name: string;
-  readonly bytes: Uint8Array;
-  readonly before?: Uint8Array | undefined;
-  readonly naturalSize?: ArtifactPictureSize | undefined;
-  readonly pageCount?: number | undefined;
-  readonly cover?: PictureCover | undefined;
+/** Hold the same cached drawing and color changes as the picture under the reader. */
+function DiagramImage({
+  source,
+  frame,
+}: {
+  readonly source: string;
+  readonly frame: RefObject<HTMLElement | null>;
+}): React.JSX.Element {
+  const { drawing, pictureRef } = useDrawnDiagram(source, true, frame);
+  if (drawing.status === "failed") return <p>Couldn't draw diagram · {drawing.reason}</p>;
+  if (drawing.status === "waiting") return <pre>{source}</pre>;
+  return (
+    <img
+      className="meridian-reader__image"
+      alt={drawing.picture.textAlternative}
+      draggable={false}
+      ref={pictureRef}
+    />
+  );
 }
+
+type PicturePreviewProps =
+  | {
+      readonly name: string;
+      readonly bytes: Uint8Array;
+      readonly before?: Uint8Array | undefined;
+      readonly naturalSize?: ArtifactPictureSize | undefined;
+      readonly pageCount?: number | undefined;
+      readonly cover?: PictureCover | undefined;
+    }
+  | {
+      readonly name: string;
+      readonly diagram: string;
+    };
 
 interface Pixel {
   readonly x: number;

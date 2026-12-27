@@ -37,6 +37,13 @@ export function ArtifactReader({
   );
   const close = useCallback(() => setRequest(undefined), []);
   if (request?.sessionId !== session.sessionId) return null;
+  if ("diagram" in request) {
+    return (
+      <FileReaderDialog key={request.visit} name={request.name} close={close}>
+        <PicturePreview name={request.name} diagram={request.diagram} />
+      </FileReaderDialog>
+    );
+  }
   return (
     <ReaderDialog
       key={"read" in request ? request.visit : request.artifactId}
@@ -54,6 +61,9 @@ interface ReaderProps {
   readonly bridge: PlatformBridge;
 }
 
+/** Only stored artifacts and Review pictures require a daemon read. */
+type ReadRequest = Exclude<ReaderRequest, { diagram: string }>;
+
 type Contents =
   | StoredPlan
   | {
@@ -67,7 +77,7 @@ type Contents =
 
 async function readContents(
   read: ArtifactReadCall,
-  request: ReaderRequest,
+  request: ReadRequest,
   signal: AbortSignal,
 ): Promise<DaemonReply<Contents>> {
   if ("read" in request) {
@@ -99,7 +109,7 @@ async function readContents(
 }
 
 interface DialogProps extends Pick<ReaderProps, "session" | "bridge"> {
-  readonly request: ReaderRequest;
+  readonly request: ReadRequest;
   readonly close: () => void;
 }
 

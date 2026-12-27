@@ -188,6 +188,15 @@ function conversationFiles({
   return {
     isProject,
     open,
+    openDiagram: canOpenPanes
+      ? (source, name) =>
+          panes.openArtifact({
+            sessionId,
+            name,
+            diagram: source,
+            visit: crypto.randomUUID(),
+          })
+      : undefined,
     openChanges:
       canOpenPanes && isProject
         ? (owner) => openReview(bridge, session, frameStore, owner, "changes")

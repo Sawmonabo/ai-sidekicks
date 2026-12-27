@@ -24,6 +24,8 @@ export interface WorkspaceFileLinks {
   readonly open:
     | ((file: CheckedFile | TranscriptFile, signal: AbortSignal) => Promise<Refusal | undefined>)
     | undefined;
+  /** Show a diagram in the conversation's picture reader when this view owns one. */
+  readonly openDiagram?: ((source: string, name: string) => void) | undefined;
   /** Review is available only in project conversations. */
   readonly openChanges: ((signal: AbortSignal) => Promise<Refusal | undefined>) | undefined;
 }

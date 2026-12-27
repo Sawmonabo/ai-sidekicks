@@ -5,10 +5,11 @@
 
 import "./DiagramBlock.css";
 
-import { useRef } from "react";
+import { useContext, useRef, useState } from "react";
 
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { BlockCopyOffer, BlockCopyRenderer } from "../block-copy-offer.js";
+import { WorkspaceFiles } from "../WorkspaceFile.js";
 import { encodeDiagramPng } from "./png/encoding.js";
 import { useDrawnDiagram, type DrawnDiagramView } from "./useDrawnDiagram.js";
 
@@ -25,12 +26,25 @@ export interface DiagramBlockProps {
 /** A diagram fence: its picture, its source while the picture is made, or why it has none. */
 export function DiagramBlock(props: DiagramBlockProps): React.JSX.Element {
   const frame = useRef<HTMLElement>(null);
+  const open = useContext(WorkspaceFiles)?.openDiagram;
+  const [sourceShown, showSource] = useState<string>();
+  const showingSource = sourceShown === props.source;
   const { drawing, pictureRef, drawCopyPicture } = useDrawnDiagram(
     props.source,
     props.isSettled,
     frame,
   );
   const ownerWindow = useOwnerWindow();
+  const picture = drawing.status === "drawn" ? drawing.picture : undefined;
+  const image = picture && (
+    <img
+      ref={pictureRef}
+      className="meridian-diagram__picture"
+      width={picture.width}
+      height={picture.height}
+      alt={picture.textAlternative}
+    />
+  );
   const source = (
     <pre className="meridian-diagram__source">
       <code>{props.source}</code>
@@ -45,29 +59,43 @@ export function DiagramBlock(props: DiagramBlockProps): React.JSX.Element {
         </>
       ) : (
         <div className="meridian-diagram__frame">
-          {drawing.status === "drawn" ? (
-            <img
-              ref={pictureRef}
-              className="meridian-diagram__picture"
-              width={drawing.picture.width}
-              height={drawing.picture.height}
-              alt={drawing.picture.textAlternative}
-            />
-          ) : (
+          {!picture || showingSource ? (
             source
+          ) : open ? (
+            <button
+              type="button"
+              className="meridian-diagram__open"
+              data-copy-as-text=""
+              aria-haspopup="dialog"
+              aria-label={`Open diagram · ${picture.textAlternative}`}
+              onClick={() => open(props.source, picture.textAlternative)}
+            >
+              {image}
+            </button>
+          ) : (
+            image
           )}
         </div>
       )}
-      {props.renderCopy === undefined ? null : (
-        <div className="meridian-diagram__actions">
+      {props.renderCopy !== undefined || picture ? (
+        <div className="meridian-diagram__actions" data-copy-excluded="">
+          {picture && (
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              onClick={() => showSource(showingSource ? undefined : props.source)}
+            >
+              {showingSource ? "Show diagram" : "Show source"}
+            </button>
+          )}
           {drawing.status === "drawn"
-            ? props.renderCopy(pictureCopy(drawCopyPicture, ownerWindow))
+            ? props.renderCopy?.(pictureCopy(drawCopyPicture, ownerWindow))
             : null}
           {props.source === ""
             ? null
-            : props.renderCopy({ label: "Copy source", content: () => ({ text: props.source }) })}
+            : props.renderCopy?.({ label: "Copy source", content: () => ({ text: props.source }) })}
         </div>
-      )}
+      ) : null}
     </figure>
   );
 }

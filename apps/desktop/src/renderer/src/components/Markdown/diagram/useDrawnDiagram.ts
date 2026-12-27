@@ -49,7 +49,7 @@ export function useDrawnDiagram(
   const pictures = useDiagramPictures();
   const palette = useDiagramPalette(ownerWindow);
   const [heard, setHeard] = useState<HeardOutcome | undefined>(undefined);
-  const shownPicture = useRef<DrawnDiagram | undefined>(undefined);
+  const shownPicture = useRef<{ source: string; picture: DrawnDiagram } | undefined>(undefined);
 
   const outcome = useMemo(
     () =>
@@ -78,9 +78,9 @@ export function useDrawnDiagram(
   // Written after commit and read only while a redraw is missing, so it never costs a render.
   useEffect(() => {
     if (outcome?.kind === "drawn") {
-      shownPicture.current = outcome;
+      shownPicture.current = { source, picture: outcome };
     }
-  }, [outcome]);
+  }, [outcome, source]);
 
   const drawCopyPicture = useCallback(async (): Promise<DrawnDiagram> => {
     const copied = await pictures.drawCopy(source, palette);
@@ -90,7 +90,11 @@ export function useDrawnDiagram(
     return copied;
   }, [pictures, source, palette]);
 
-  const drawing = drawingOf(outcome, isSettled, shownPicture.current);
+  const drawing = drawingOf(
+    outcome,
+    isSettled,
+    shownPicture.current?.source === source ? shownPicture.current.picture : undefined,
+  );
   const picture = drawing.status === "drawn" ? drawing.picture : undefined;
   const pictureRef = useCallback(
     (image: HTMLImageElement | null) => {

@@ -47,7 +47,16 @@ export interface PictureRequest {
 }
 
 /** Documents share a single quick look and the same focus and dismissal lifetime. */
-export type ReaderRequest = ArtifactRequest | PictureRequest;
+export type ReaderRequest =
+  | ArtifactRequest
+  | PictureRequest
+  | {
+      readonly sessionId: string;
+      readonly name: string;
+      readonly visit: string;
+      /** The same local source as the picture in the conversation, with no external address. */
+      readonly diagram: string;
+    };
 
 /** The provider answers these sections only when they open. */
 export type InspectorSection = "memory" | "hooks" | "rules";
