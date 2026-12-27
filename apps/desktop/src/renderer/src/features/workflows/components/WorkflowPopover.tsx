@@ -1,4 +1,6 @@
 import { Popover } from "@base-ui/react/popover";
+import { useContext } from "react";
+import { WorkflowServiceReadyContext } from "../service-ready.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
@@ -18,16 +20,17 @@ export function WorkflowPopover(props: {
   readonly children: React.ReactNode;
 }): React.JSX.Element {
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
+  const ready = useContext(WorkflowServiceReadyContext);
   return (
-    <Popover.Root open={props.open} onOpenChange={props.onOpenChange}>
+    <Popover.Root open={props.open} onOpenChange={ready ? props.onOpenChange : undefined}>
       <Popover.Trigger
-        disabled={props.disabled}
+        disabled={!ready || props.disabled}
         className={actionButtonClasses(props.primary ? "primary" : "outline", props.className)}
       >
         {props.glyph !== undefined && <Glyph name={props.glyph} />}
         {props.label}
       </Popover.Trigger>
-      <OverlayPopoverPopup className="meridian-workflow-popup">
+      <OverlayPopoverPopup className="meridian-workflow-popup" inert={!ready}>
         <div ref={scroll} className="meridian-workflow-popup__content">
           <Popover.Title>{props.title ?? props.label}</Popover.Title>
           {props.children}

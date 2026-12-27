@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { WorkflowServiceReadyContext } from "../service-ready.js";
 
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { readConflictingWorkflowRun } from "#renderer/services/daemon/wire/identifiers.js";
@@ -36,7 +37,8 @@ export function useWorkflowCall<TRequest, TResult>(
   const [state, setState] = useState<WorkflowCallState<TResult>>({ kind: "idle" });
   const isMounted = useRef(true);
   const isSending = useRef(false);
-  const latestSend = useLatestRef({ send, onExistingRun });
+  const ready = useContext(WorkflowServiceReadyContext);
+  const latestSend = useLatestRef({ send, onExistingRun, ready });
   const latestOnDone = useLatestRef(onDone);
   useEffect(() => {
     isMounted.current = true;
@@ -46,7 +48,7 @@ export function useWorkflowCall<TRequest, TResult>(
   }, []);
   const take = useCallback(
     (request: TRequest) => {
-      if (isSending.current) {
+      if (!isMounted.current || !latestSend.current.ready || isSending.current) {
         return;
       }
       isSending.current = true;
@@ -58,7 +60,7 @@ export function useWorkflowCall<TRequest, TResult>(
           return;
         }
         if (reply.status === "refused") {
-          if (call.onExistingRun !== undefined) {
+          if (latestSend.current.ready && call.onExistingRun !== undefined) {
             const run = readConflictingWorkflowRun(reply.refusal);
             if (run !== undefined) {
               setState({ kind: "idle" });

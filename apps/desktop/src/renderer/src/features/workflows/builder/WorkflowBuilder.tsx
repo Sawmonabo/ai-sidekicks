@@ -2,7 +2,8 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import "@xyflow/react/dist/base.css";
 import { ReactFlowProvider } from "@xyflow/react";
 import "./WorkflowBuilder.css";
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
+import { WorkflowServiceReadyContext } from "../service-ready.js";
 import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowDefinitionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
@@ -12,6 +13,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import {
+  abandonedReadRefusal,
   callDaemon,
   unwrapDaemonReply,
   type DaemonReply,
@@ -32,38 +34,36 @@ export function WorkflowBuilder(
   props: BuilderLocation & { readonly loading: React.JSX.Element | null },
 ): React.JSX.Element | null {
   const { bridge, clock } = props.sources;
-  const { hasServiceAnswered } = props;
+  const hasServiceAnswered = useContext(WorkflowServiceReadyContext);
   const definitionId = props.definitionId as WorkflowDefinitionId | undefined;
   const [copy] = useState(props.copy);
   const checks = useWorkflowChecks(hasServiceAnswered);
-  const catalog = useKindList(bridge, hasServiceAnswered);
+  const catalog = useKindList(bridge);
   const pinned = useRunDocument(
     bridge,
     copy?.definitionId,
     hasServiceAnswered ? copy?.workflowVersionId : undefined,
   );
-  const pinScope = useReadScope(bridge, `copy/${copy?.workflowRunId ?? ""}`);
-  const initial = useWorkflowQuery(
-    bridge,
-    hasServiceAnswered ? (definitionId ?? "new-workflow") : undefined,
-    async (signal) => {
-      const target = definitionId === undefined ? {} : { definitionId };
-      const [draft, version] = await Promise.all([
-        callDaemon(bridge, "workflow.draft.read", target, { signal }),
-        definitionId === undefined
-          ? undefined
-          : callDaemon(bridge, "workflow.definition.read", { definitionId }, { signal }),
-      ]);
-      const saved = version === undefined ? undefined : unwrapDaemonReply(version);
-      const held = unwrapDaemonReply(draft).draft;
-      return { saved, held };
-    },
-  );
+  const pinScope = useReadScope(bridge, hasServiceAnswered ? copy?.workflowRunId : undefined);
+  const initial = useWorkflowQuery(bridge, definitionId ?? "new-workflow", async (signal) => {
+    const target = definitionId === undefined ? {} : { definitionId };
+    const [draft, version] = await Promise.all([
+      callDaemon(bridge, "workflow.draft.read", target, { signal }),
+      definitionId === undefined
+        ? undefined
+        : callDaemon(bridge, "workflow.definition.read", { definitionId }, { signal }),
+    ]);
+    const saved = version === undefined ? undefined : unwrapDaemonReply(version);
+    const held = unwrapDaemonReply(draft).draft;
+    return { saved, held };
+  });
   const [opened, setOpened] = useState<EditorStart>();
   const [choice, choose] = useState<"draft" | "saved">();
   const pin = useWorkflowCall(
     async ({ saved, step, next }: CopyRun): Promise<DaemonReply<EditorStart>> => {
-      const read = await readPinnedItems(bridge, step, pinScope.openRound().signal);
+      const round = pinScope.openRound();
+      const read = await readPinnedItems(bridge, step, round.signal);
+      if (!round.isCurrent) return { status: "refused", refusal: abandonedReadRefusal() };
       if (read.status === "refused") return read;
       const pinData = { [step.nodeId]: read.value };
       if (next.restoredVersion !== saved.versionNumber) {

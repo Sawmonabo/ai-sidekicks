@@ -1,7 +1,8 @@
 import { EnabledSwitch } from "../../definitions/components/EnabledSwitch.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useId, useState } from "react";
+import { useContext, useId, useState } from "react";
+import { WorkflowServiceReadyContext } from "../../service-ready.js";
 import { Menu } from "@base-ui/react/menu";
 import type { PermissionLevel } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { WorkflowBackgroundBrowser } from "@ai-sidekicks/contracts/workflow/definition/builder";
@@ -20,6 +21,7 @@ import {
 } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { scheduledFire } from "../../definitions/rows.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { ActionButton } from "../../components/ActionButton.js";
 import { useWorkflowCall } from "../../hooks/useWorkflowCall.js";
 import type { BuilderLocation } from "../author.js";
@@ -40,7 +42,6 @@ export function DefinitionSettings(props: {
   const { bridge } = location.sources;
   const sections = useProviderSections();
   const providerFailure = useDraftProviderFailure();
-  const { settings } = useMachineSettings(bridge);
   const [tag, setTag] = useState("");
   const tagChoices = useId();
   const tags = document.tags ?? [];
@@ -89,7 +90,7 @@ export function DefinitionSettings(props: {
     setTag("");
   }
   const schedule = summary?.schedule;
-  const defaultBrowser = settings.sandboxBackgroundBrowser ? SANDBOXED : NOT_SANDBOXED;
+  const ready = useContext(WorkflowServiceReadyContext);
   return (
     <>
       {tags.map((value) => (
@@ -155,40 +156,37 @@ export function DefinitionSettings(props: {
           <EnabledSwitch bridge={bridge} definition={summary} refresh={location.refresh} /> Enabled
         </label>
       )}
-      <SettingPicker
-        name="Permission level"
-        glyph="lock"
-        disabled={saved === undefined || level.state.kind === "sending"}
-        value={saved?.permissionLevel ?? "yolo"}
-        choices={PERMISSION_ORDER.map((value) => ({ value, label: LEVEL_WORDS[value] }))}
-        change={level.take}
-      />
-      <SettingPicker<WorkflowBackgroundBrowser>
-        name="Browser"
-        showName
-        glyph="browser"
-        disabled={saved === undefined || browser.state.kind === "sending"}
-        value={saved?.backgroundBrowser ?? "settingsDefault"}
-        choices={[
-          { value: "settingsDefault", label: "Settings default", detail: defaultBrowser.label },
-          SANDBOXED,
-          NOT_SANDBOXED,
-        ]}
-        change={browser.take}
-      />
-      <SettingPicker
-        name="Provider"
-        glyph="plug"
-        disabled={
-          !!providerFailure ||
-          saved === undefined ||
-          provider.state.kind === "sending" ||
-          sections.length === 0
-        }
-        value={saved?.provider}
-        choices={sections.map(({ provider, name }) => ({ value: provider, label: name }))}
-        change={provider.take}
-      />
+      {ready && (
+        <>
+          <SettingPicker
+            name="Permission level"
+            glyph="lock"
+            disabled={saved === undefined || level.state.kind === "sending"}
+            value={saved?.permissionLevel ?? "yolo"}
+            choices={PERMISSION_ORDER.map((value) => ({ value, label: LEVEL_WORDS[value] }))}
+            change={level.take}
+          />
+          <BrowserPicker
+            bridge={bridge}
+            value={saved?.backgroundBrowser ?? "settingsDefault"}
+            disabled={saved === undefined || browser.state.kind === "sending"}
+            change={browser.take}
+          />
+          <SettingPicker
+            name="Provider"
+            glyph="plug"
+            disabled={
+              !!providerFailure ||
+              saved === undefined ||
+              provider.state.kind === "sending" ||
+              sections.length === 0
+            }
+            value={saved?.provider}
+            choices={sections.map(({ provider, name }) => ({ value: provider, label: name }))}
+            change={provider.take}
+          />
+        </>
+      )}
       {[level, browser, provider, changeTags].map(({ state }, index) =>
         state.kind === "refused" ? (
           <small key={index}>
@@ -202,6 +200,31 @@ export function DefinitionSettings(props: {
         ) : null,
       )}
     </>
+  );
+}
+
+function BrowserPicker(props: {
+  readonly bridge: PlatformBridge;
+  readonly value: WorkflowBackgroundBrowser;
+  readonly disabled: boolean;
+  readonly change: (value: WorkflowBackgroundBrowser) => void;
+}): React.JSX.Element {
+  const { settings } = useMachineSettings(props.bridge);
+  const defaultBrowser = settings.sandboxBackgroundBrowser ? SANDBOXED : NOT_SANDBOXED;
+  return (
+    <SettingPicker<WorkflowBackgroundBrowser>
+      name="Browser"
+      showName
+      glyph="browser"
+      disabled={props.disabled}
+      value={props.value}
+      choices={[
+        { value: "settingsDefault", label: "Settings default", detail: defaultBrowser.label },
+        SANDBOXED,
+        NOT_SANDBOXED,
+      ]}
+      change={props.change}
+    />
   );
 }
 

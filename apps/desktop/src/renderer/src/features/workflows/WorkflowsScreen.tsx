@@ -36,6 +36,7 @@ import { GoneSessionStepBackContext } from "./gone-session-step-back.js";
 import { useGoneSessionStepBack } from "./hooks/useGoneSessionStepBack.js";
 import { WorkflowCommandTargetsContext, type WorkflowCommandTargets } from "./command-target.js";
 import { useWorkflowsScreen } from "./hooks/useWorkflowsScreen.js";
+import { WorkflowServiceReadyContext } from "./service-ready.js";
 import { RunPage } from "./runs/page/RunPage.js";
 import { RunsTab } from "./runs/RunsTab.js";
 
@@ -57,7 +58,9 @@ export function WorkflowsScreen(props: {
       : undefined;
   const builderKey = useCatalogEditor(bridge, subject, hasServiceAnswered);
   return hasServiceAnswered || builderKey !== undefined ? (
-    <AnsweredWorkflowsScreen {...props} builderKey={builderKey} />
+    <WorkflowServiceReadyContext value={hasServiceAnswered}>
+      <AnsweredWorkflowsScreen {...props} builderKey={builderKey} />
+    </WorkflowServiceReadyContext>
   ) : (
     <WorkflowsDestination
       route={props.context.route}
@@ -187,7 +190,7 @@ function AnsweredWorkflowsScreen(props: {
       <WorkflowsDestination
         route={route}
         frameStore={props.context.frameStore}
-        actions={actions}
+        actions={props.context.hasServiceAnswered ? actions : undefined}
         followHeldStart={isPaused ? followHeldStart : undefined}
         definitionCount={screen.definitions?.length}
         runCount={runCountState.kind === "loaded" ? runCountState.value : undefined}
@@ -220,7 +223,6 @@ function AnsweredWorkflowsScreen(props: {
           <Suspense fallback={builderLoading}>
             <WorkflowBuilder
               key={props.builderKey}
-              hasServiceAnswered={props.context.hasServiceAnswered}
               loading={builderLoading}
               definitionId={route.definitionId}
               frameStore={frameStore}

@@ -192,7 +192,7 @@ function SessionRuns({
   );
   const sources = useMemo(() => ({ bridge, clock, feed }), [bridge, clock, feed]);
   const {
-    listRead,
+    readAgain: refresh,
     listAsk,
     listState: state,
     loadEarlier,
@@ -212,9 +212,6 @@ function SessionRuns({
     namesDays: history !== undefined && history.length > 0,
     isPartOfDayShown: false,
   });
-  const refresh = (): void => {
-    listRead.refresh("user-request");
-  };
   if (state.kind === "failed")
     return (
       <Nothing

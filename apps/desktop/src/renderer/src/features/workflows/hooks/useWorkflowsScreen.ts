@@ -143,14 +143,11 @@ export function useWorkflowsScreen(
   versionFilter: WorkflowVersionsHandoff | undefined,
   clearVersionFilter: () => void,
 ): WorkflowsScreenHold {
-  const { bridge, frameStore, uiStateStore, route, sessionStoreRegistry } = context;
+  const { bridge, frameStore, uiStateStore, route, sessionStoreRegistry, hasServiceAnswered } =
+    context;
   const clock = useClock();
   const isOnRunsTab = route.kind === "workflows" && route.tab === "runs";
-  const { feed, state: feedState } = useWorkflowNoticeFeed(
-    bridge,
-    clock,
-    context.hasServiceAnswered,
-  );
+  const { feed, state: feedState } = useWorkflowNoticeFeed(bridge, clock, hasServiceAnswered);
   const sources = useMemo(() => ({ bridge, clock, feed }), [bridge, clock, feed]);
   const filters = useRunFilters(
     uiStateStore,
@@ -158,14 +155,14 @@ export function useWorkflowsScreen(
     clearVersionFilter,
     isOnRunsTab ? route.definitionId : undefined,
   );
-  const { listRead, listAsk, listState, loadEarlier } = useRunList(sources, filters.filters);
+  const { readAgain, listAsk, listState, loadEarlier } = useRunList(sources, filters.filters);
   // The count of every run, apart from the filtered list, so the tab's count never moves under
   // the filters.
   const { state: runCountState } = useWindowTriggeredRead(
     bridge.transportReconnect,
     sources,
-    undefined,
-    () => createRunCountRead(sources),
+    hasServiceAnswered ? "count" : undefined,
+    () => (hasServiceAnswered ? createRunCountRead(sources) : undefined),
   );
   // Read only while the Runs tab draws them; the key moving opens or drops each one.
   const runsTabKey = isOnRunsTab ? RUNS_TAB_KEY : undefined;
@@ -175,8 +172,11 @@ export function useWorkflowsScreen(
     runsTabKey,
     () => (isOnRunsTab ? createAttentionRead(sources) : undefined),
   );
-  const library = useWindowTriggeredRead(bridge.transportReconnect, sources, undefined, () =>
-    createDefinitionListRead(sources),
+  const library = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    sources,
+    hasServiceAnswered ? "definitions" : undefined,
+    () => (hasServiceAnswered ? createDefinitionListRead(sources) : undefined),
   );
   const { state: accountsState, failure: accountFailure } = useProviderAccountRead(
     bridge,
@@ -329,16 +329,14 @@ export function useWorkflowsScreen(
     listAsk,
     listState,
     runCountState,
-    readListAgain: () => {
-      listRead.refresh("user-request");
-    },
+    readListAgain: readAgain,
     loadEarlierRuns: loadEarlier,
     attentionState,
     readAttentionAgain: () => {
       attentionRead?.refresh("user-request");
     },
     refreshDefinitions: () => {
-      library.read.refresh("user-request");
+      library.read?.refresh("user-request");
     },
     definitions,
     namingRefusal: {

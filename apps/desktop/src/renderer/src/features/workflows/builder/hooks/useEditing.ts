@@ -17,7 +17,8 @@ import {
   type AgentDefinitionReading,
 } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { WorkflowServiceReadyContext } from "../../service-ready.js";
 import type { WorkflowDraftUpdateRequest } from "@ai-sidekicks/contracts/workflow/definition/builder";
 import type {
   WorkflowDraftDocument,
@@ -34,9 +35,11 @@ import type {
 import type { WorkflowVersionReadResponse } from "@ai-sidekicks/contracts/workflow/definition/versions";
 import type { WorkflowGraphCheckInput } from "@ai-sidekicks/contracts/workflow/definition/refusals";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
+import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { answerLost, callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import type { BuilderLocation, BuilderReading, EditorStart } from "../author.js";
 import { matchingUpdate, type UnansweredUpdate } from "../recovery.js";
@@ -54,7 +57,7 @@ import {
   type WorkflowIssue,
 } from "../document.js";
 import { canPinNode } from "../../runs/page/step/pin.js";
-import { WorkflowDraftWriter } from "../drafts.js";
+import { interruptedWrite, WorkflowDraftWriter } from "../drafts.js";
 
 /** Document, selection and typed edits shared by the canvas, toolbar and inspector. */
 export interface WorkflowEditing {
@@ -142,8 +145,11 @@ export function useEditing(
     sources: { bridge, clock },
     frameStore,
     definitionId,
-    hasServiceAnswered,
   } = location;
+  const hasServiceAnswered = useContext(WorkflowServiceReadyContext);
+  const service = useReadScope(bridge, hasServiceAnswered ? "builder" : undefined);
+  const ready = useLatestRef(hasServiceAnswered);
+  const canContinue = () => ready.current && !service.isAbandoned;
   const announce = useAnnounce();
   const owner = useOwnerWindow();
   const [initial] = useState<Revision>(() => ({
@@ -218,13 +224,19 @@ export function useEditing(
   const [draftFailure, setDraftFailure] = useState<WorkflowEditing["draftFailure"]>();
   const writer = useMemo(
     () =>
-      new WorkflowDraftWriter(bridge, clock, start.held, (words, explicit) => {
-        setDraftFailure((previous) => {
-          if (words === undefined) return undefined;
-          return !explicit && previous?.words === words ? previous : { words };
-        });
-      }),
-    [bridge, clock, start.held],
+      new WorkflowDraftWriter(
+        bridge,
+        clock,
+        start.held,
+        () => ready.current,
+        (words, explicit) => {
+          setDraftFailure((previous) => {
+            if (words === undefined) return undefined;
+            return !explicit && previous?.words === words ? previous : { words };
+          });
+        },
+      ),
+    [bridge, clock, start.held, ready],
   );
   const promoted = useRef<string | undefined>(undefined);
   const handles = useMemo(() => new WorkflowHandles(), []);
@@ -473,11 +485,13 @@ export function useEditing(
     setSaving(true);
     try {
       await writer.flush();
-      const reply = await callDaemon(bridge, "workflow.pinData.update", {
-        definitionId: saved.id,
-        nodeId,
-        items,
-      });
+      const reply = canContinue()
+        ? await callDaemon(bridge, "workflow.pinData.update", {
+            definitionId: saved.id,
+            nodeId,
+            items,
+          })
+        : interruptedWrite();
       if (reply.status === "refused") {
         report(refusedActWords("save test data", reply.refusal));
         return false;
@@ -564,6 +578,7 @@ export function useEditing(
           ? undefined
           : "Couldn’t restore this version · Couldn’t keep the draft";
       }
+      if (!canContinue()) throw new RefusalError(interruptedWrite().refusal);
       const held = writer.lastWrite;
       let result: WorkflowDefinitionCreateResponse;
       if (saved === undefined) {
@@ -644,7 +659,7 @@ export function useEditing(
           : undefined;
       if (leave) leave("saved", promote);
       else promote?.();
-      then?.(result);
+      if (canContinue()) then?.(result);
       return undefined;
     } catch (error: unknown) {
       const refused = coerceToRefusal(error, "workflow-save");

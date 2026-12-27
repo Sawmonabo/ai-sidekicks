@@ -3,10 +3,10 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowQuery } from "./useWorkflowQuery.js";
 
 /** The service's available node kinds, including their handles, options and capabilities. */
-export function useKindList(bridge: PlatformBridge, enabled = true) {
+export function useKindList(bridge: PlatformBridge) {
   const { state, retry } = useWorkflowQuery(
     bridge,
-    enabled ? "workflow.kind.list" : undefined,
+    "workflow.kind.list",
     async (signal) =>
       unwrapDaemonReply(await callDaemon(bridge, "workflow.kind.list", {}, { signal })),
     { shouldRetryFailedReads: true },

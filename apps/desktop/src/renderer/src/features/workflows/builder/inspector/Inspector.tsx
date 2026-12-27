@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
+import { WorkflowServiceReadyContext } from "../../service-ready.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import type {
@@ -91,10 +92,11 @@ export function Inspector(props: Inspection): React.JSX.Element {
           choose: (path) => setChosen(path === undefined ? undefined : { source, path }),
         };
   const inspection = { ...props, inputField };
-  const bindings = useBindingCatalog(showsParams && kind?.category === "agent");
+  const ready = useContext(WorkflowServiceReadyContext);
+  const bindings = useBindingCatalog(ready && showsParams && kind?.category === "agent");
   const secrets = useWorkflowSecrets(
     props.location.sources.bridge,
-    showsParams ? kind?.params : undefined,
+    ready && showsParams ? kind?.params : undefined,
   );
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
   function edit(next: WorkflowTriggerNode, group?: string): void {
@@ -255,7 +257,8 @@ export function Inspector(props: Inspection): React.JSX.Element {
               editing.saved !== undefined && (
                 <KeptValues inspection={props} definitionId={editing.saved.id} />
               )}
-            {node.kind === "trigger.webhook" &&
+            {ready &&
+              node.kind === "trigger.webhook" &&
               (savedTrigger ? (
                 <Webhook
                   key={savedTrigger.workflowVersionId}

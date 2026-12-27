@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
+import { WorkflowServiceReadyContext } from "../../service-ready.js";
 import { Menu } from "@base-ui/react/menu";
 import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -27,7 +28,7 @@ export function Palette(props: {
 }): React.JSX.Element {
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
   const menuScroll = useDrawOverlayScrollbar<HTMLDivElement>();
-  const { menu } = props;
+  const menu = useContext(WorkflowServiceReadyContext) ? props.menu : undefined;
   const [query, setQuery] = useState("");
   const found = props.kinds.filter((kind) =>
     [kind.displayName, kind.description, ...(kind.aliases ?? [])].some((word) =>

@@ -1,3 +1,5 @@
+import { useContext } from "react";
+import { WorkflowServiceReadyContext } from "../service-ready.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { PushDrivenRead, type PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
@@ -17,8 +19,9 @@ export function useWorkflowQuery<T>(
   { shouldRetryFailedReads = false }: { readonly shouldRetryFailedReads?: boolean } = {},
 ): WorkflowQuery<T> {
   const clock = useClock();
-  const held = useWindowTriggeredRead(bridge.transportReconnect, bridge, key, () =>
-    key === undefined
+  const activeKey = useContext(WorkflowServiceReadyContext) ? key : undefined;
+  const held = useWindowTriggeredRead(bridge.transportReconnect, bridge, activeKey, () =>
+    activeKey === undefined
       ? undefined
       : new PushDrivenRead({
           origin: "workflows",

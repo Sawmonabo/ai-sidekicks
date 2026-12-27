@@ -1,4 +1,5 @@
-import { Fragment, useId, useRef, useState } from "react";
+import { Fragment, useContext, useId, useRef, useState } from "react";
+import { WorkflowServiceReadyContext } from "../../service-ready.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
@@ -22,6 +23,7 @@ import { isSecretField, type WorkflowSecrets } from "../hooks/useWorkflowSecrets
 /** Conditional parameters are checked against their current siblings, including nested rows. */
 export function Parameters(props: ParameterProps): React.JSX.Element {
   const { specs, params, update, inspection } = props;
+  const ready = useContext(WorkflowServiceReadyContext);
   return (
     <>
       {specs.map((field) => {
@@ -85,7 +87,7 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
           );
         }
         if (field.type === "agent")
-          return (
+          return ready ? (
             <AgentField
               reading={props.bindings}
               key={field.id}
@@ -94,7 +96,7 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
               update={update}
               params={params}
             />
-          );
+          ) : null;
         if (field.type === "callbackTool")
           return (
             <CallbackToolField
@@ -423,7 +425,8 @@ function RepositoryParameter(props: {
   readonly value: string;
   readonly set: (value: unknown) => void;
 }): React.JSX.Element {
-  const choices = useRepositoryChoices(props.inspection.location.sources.bridge);
+  const ready = useContext(WorkflowServiceReadyContext);
+  const choices = useRepositoryChoices(props.inspection.location.sources.bridge, ready);
   return (
     <RepositoryField
       controlId={props.controlId}

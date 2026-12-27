@@ -4,7 +4,8 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { WorkflowServiceReadyContext } from "../service-ready.js";
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import { useViewport } from "@xyflow/react";
@@ -61,7 +62,8 @@ export function WorkflowEditor(props: {
   const { location, start } = props;
   const folded = useWindowStore(location.frameStore, (state) => state.isFrameFolded);
   const behindList = useWindowStore(location.frameStore, isScreenBehindList);
-  const { sources, files, openRun, hasServiceAnswered } = location;
+  const { sources, files, openRun } = location;
+  const hasServiceAnswered = useContext(WorkflowServiceReadyContext);
   const { exportWorkflow } = files;
   const locale = useClockLocale();
   const editing = useEditing(start, location, props.reading);
@@ -358,15 +360,14 @@ export function WorkflowEditor(props: {
             bridge={sources.bridge}
           />
         ) : comparing ? null : saved !== undefined &&
-          unsaved === undefined &&
-          editing.issues.length === 0 ? (
+          (panel !== undefined || (unsaved === undefined && editing.issues.length === 0)) ? (
           <RunNow
             bridge={sources.bridge}
             definitionId={saved.id}
             saved={saved}
             repositoryParam={repositoryParam}
             start={launchRun}
-            disabled={!runnable}
+            disabled={!runnable || unsaved !== undefined}
             hasPreviousInput={run !== undefined}
           />
         ) : (

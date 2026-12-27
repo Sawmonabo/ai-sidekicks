@@ -15,6 +15,8 @@ import { overlayClassName } from "./overlay-class-name.js";
 export interface OverlayPopoverPopupProps {
   /** Where the popup portals. The frame's overlay root; `undefined` is its own window's body. */
   readonly container?: HTMLElement | null | undefined;
+  /** A retained form outside the frame follows the frame's interaction lock. */
+  readonly inert?: boolean;
   /** Preferred side of the anchor, subject to the room in the window. */
   readonly side?: Popover.Positioner.Props["side"];
   /** Distance from the anchor, in pixels, as the positioner takes it. */
@@ -31,7 +33,7 @@ export function OverlayPopoverPopup(props: OverlayPopoverPopupProps): React.JSX.
   const airspaceRef = useAirspaceRegistration();
   const finalFocus = useContext(OverlayFinalFocusContext);
   return (
-    <Popover.Portal container={props.container ?? ownerWindow.document.body}>
+    <Popover.Portal container={props.container ?? ownerWindow.document.body} inert={props.inert}>
       <Popover.Positioner
         collisionPadding={useCollisionPadding()}
         className={overlayClassName(undefined)}

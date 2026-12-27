@@ -1,6 +1,8 @@
 import { useFolderPicker } from "#renderer/services/daemon/hooks/useFolderPicker.js";
+import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
-import { useId, useState } from "react";
+import { useContext, useId, useState } from "react";
+import { WorkflowServiceReadyContext } from "../service-ready.js";
 import { deriveWorkflowHandles } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { useKindList } from "../hooks/useKindList.js";
 import { useWorkflowChecks } from "../param-form/hooks/useWorkflowChecks.js";
@@ -71,6 +73,7 @@ export function RunNow(props: StartProps): React.JSX.Element {
         <RunForm
           key={JSON.stringify([props.saved.workflowVersionId, execution?.nodeId, execution?.scope])}
           hasPreviousInput={props.hasPreviousInput === true}
+          disabled={props.disabled === true}
           definition={props.saved}
           repositoryParam={props.repositoryParam}
           bridge={bridge}
@@ -114,6 +117,7 @@ interface RunFormProps {
   readonly bridge: PlatformBridge;
   readonly execution: PartialExecution | undefined;
   readonly hasPreviousInput: boolean;
+  readonly disabled: boolean;
   readonly label: string;
   readonly start: WorkflowStart;
   readonly repositoryParam: string | undefined;
@@ -148,6 +152,7 @@ function LibraryRunForm(
       repositoryParam={repositoryParam}
       execution={undefined}
       hasPreviousInput={false}
+      disabled={false}
     />
   );
 }
@@ -155,10 +160,12 @@ function LibraryRunForm(
 function RunForm(props: RunFormProps): React.JSX.Element {
   const { definition, execution, bridge, start, repositoryParam } = props;
   const picker = useFolderPicker(bridge);
+  const ready = useContext(WorkflowServiceReadyContext);
+  const folders = useReadScope(bridge, ready ? "folder" : undefined);
   const trigger = definition.document.trigger;
   const fields = trigger.inputs ?? [];
   const asksRepository = execution === undefined || repositoryParam === undefined;
-  const repositories = useRepositoryChoices(bridge, asksRepository);
+  const repositories = useRepositoryChoices(bridge, ready && asksRepository);
   const canReuse = execution !== undefined && props.hasPreviousInput && fields.length > 0;
   const [reuse, setReuse] = useState(false);
   const refusedInputs =
@@ -178,6 +185,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
     return `${name} is needed before this can run.`;
   }
   function submit(): void {
+    if (busy) return;
     const errors = new Set<string>();
     const values = Object.fromEntries(
       (reuseInput ? [] : fields).map((field) => {
@@ -208,7 +216,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
       ...(reuseInput || fields.length === 0 ? {} : { input: [{ json: values }] }),
     });
   }
-  const busy = start.state.kind === "sending";
+  const busy = !ready || props.disabled || start.state.kind === "sending";
   return (
     <form
       className="meridian-workflow-fields"
@@ -266,7 +274,12 @@ function RunForm(props: RunFormProps): React.JSX.Element {
                   : undefined
               }
               isDisabled={busy}
-              pickFolder={picker.choose}
+              pickFolder={async () => {
+                if (busy || folders.isAbandoned) return null;
+                const round = folders.openRound();
+                const folder = await picker.choose();
+                return round.isCurrent ? folder : null;
+              }}
               onAnswerChange={(value) => {
                 setReuse(false);
                 start.reset();
@@ -288,7 +301,7 @@ function RunForm(props: RunFormProps): React.JSX.Element {
         />
       )}
       <div className="meridian-workflow-line">
-        <Popover.Close disabled={busy}>Cancel</Popover.Close>
+        <Popover.Close disabled={!ready || start.state.kind === "sending"}>Cancel</Popover.Close>
         <ActionButton tone="primary" type="submit" disabled={busy}>
           {props.label}
         </ActionButton>

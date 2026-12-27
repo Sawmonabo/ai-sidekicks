@@ -1,5 +1,7 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
+import { CONNECTION_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/jsonrpc/message";
+import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import type {
   WorkflowDraftUpdateRequest,
   WorkflowDraftUpdateResponse,
@@ -19,6 +21,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 export class WorkflowDraftWriter {
   readonly #bridge: PlatformBridge;
   readonly #clock: Clock;
+  readonly #canWrite: () => boolean;
   readonly #report: (failure: string | undefined, explicit: boolean) => void;
   #draft: WorkflowDraftUpdateRequest | undefined;
   #layout: { definitionId: WorkflowDefinitionId; layout: WorkflowLayout } | undefined;
@@ -32,10 +35,12 @@ export class WorkflowDraftWriter {
     bridge: PlatformBridge,
     clock: Clock,
     held: WorkflowDraft | null,
+    canWrite: () => boolean,
     report: (failure: string | undefined, explicit: boolean) => void,
   ) {
     this.#bridge = bridge;
     this.#clock = clock;
+    this.#canWrite = canWrite;
     this.#report = report;
     this.#lastWrite = held ?? undefined;
   }
@@ -114,7 +119,9 @@ export class WorkflowDraftWriter {
     const moved =
       layout === undefined || (recovery !== undefined && draft.status === "refused")
         ? undefined
-        : await callDaemon(this.#bridge, "workflow.layout.update", layout);
+        : this.#canWrite()
+          ? await callDaemon(this.#bridge, "workflow.layout.update", layout)
+          : interruptedWrite();
     // A later draft-only edit must also retry a refused layout, unless a newer one is waiting.
     if (moved?.status !== "served") this.#layout ??= layout;
     this.#failure =
@@ -132,6 +139,8 @@ export class WorkflowDraftWriter {
     request: WorkflowDraftUpdateRequest,
     recovering: boolean,
   ): Promise<DaemonReply<WorkflowDraftUpdateResponse>> {
+    // Use the normal failed-draft retry path. Reconnection alone never submits an edit.
+    if (!this.#canWrite()) return interruptedWrite();
     if (!recovering || request.definitionId === undefined)
       return callDaemon(this.#bridge, "workflow.draft.update", request);
     // Read after any previous write from this editor. The daemon checks this
@@ -140,6 +149,7 @@ export class WorkflowDraftWriter {
       definitionId: request.definitionId,
     });
     if (read.status === "refused") return read;
+    if (!this.#canWrite()) return interruptedWrite();
     const held = read.value.draft;
     if (
       held !== null &&
@@ -154,4 +164,12 @@ export class WorkflowDraftWriter {
     }
     return callDaemon(this.#bridge, "workflow.draft.update", { ...request, expectedDraft: held });
   }
+}
+
+/** An interrupted operation cannot submit its next write on a replacement connection. */
+export function interruptedWrite() {
+  return {
+    status: "refused",
+    refusal: refuse("workflows", CONNECTION_UNAVAILABLE_CODE, NOT_ANSWERING_MESSAGE),
+  } as const;
 }

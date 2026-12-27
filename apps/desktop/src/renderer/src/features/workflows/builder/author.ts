@@ -21,7 +21,6 @@ export interface PendingRun {
 /** The builder tab and its navigation to saved workflows and runs. */
 export interface BuilderLocation {
   readonly definitionId: string | undefined;
-  readonly hasServiceAnswered: boolean;
   readonly frameStore: WindowStore;
   readonly sources: WorkflowReadSources;
   readonly definitions: WorkflowsScreenHold["definitions"];

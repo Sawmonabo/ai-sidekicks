@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useContext, useMemo, useState } from "react";
+import { WorkflowServiceReadyContext } from "../../service-ready.js";
 import type { McpServerInventoryEntry, McpToolReading } from "@ai-sidekicks/contracts/mcp/server";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { WorkflowToolBinding } from "@ai-sidekicks/contracts/workflow/definition/document";
@@ -51,7 +52,7 @@ export function McpToolField(props: {
   const servers = inventory?.servers ?? [];
   const { providerSections, accounts, accountRead } = useMcpAccounts(bridge, clock, servers);
   const feed = projectListFeedFor(bridge);
-  const projects = useProjectList(feed);
+  const projects = useProjectList(feed, useContext(WorkflowServiceReadyContext));
   const [pending, select] = useState("");
   const value = props.value as WorkflowToolBinding | undefined;
   const key = value?.binding ? mcpBindingKeyOf(value.binding) : pending;
