@@ -21,7 +21,7 @@ use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, Callback
 
 pub(in crate::agent_tools::session) use super::directory::{Choice, unavailable, until_lost};
 use super::directory::{Computers, Owner};
-use super::{AgentToolError, Peers, SessionToolExecutor, ToolResult, check_caller, denied, list};
+use super::{AgentToolError, Peers, SessionToolExecutor, ToolResult, list, peer_result};
 use crate::agent_tools::session::{options, search};
 use crate::orchestration::session_directory::SessionDirectoryListing;
 
@@ -29,31 +29,18 @@ pub(super) fn register(
     builder: &mut MethodRegistryBuilder,
     peers: &Arc<Peers>,
 ) -> Result<(), RegistrationError> {
-    let catalog = Arc::clone(peers);
-    builder.register::<SessionPeerOptions, _>(move |_, context| {
-        let peers = Arc::clone(&catalog);
+    peers.method::<SessionPeerOptions>(builder, |call, _| {
         Box::pin(async move {
-            let (executor, grant) = peers.admit(&context).await?;
-            let result = options::local_options(&executor, None).await;
-            check_caller(&context, &grant)?;
-            result.map_err(|error| HandlerError::Internal(Box::new(error)))
+            options::local_options(&call.executor, None)
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))
         })
     })?;
-    let search = Arc::clone(peers);
-    builder.register::<SessionPeerSearch, _>(move |request, context| {
-        let peers = Arc::clone(&search);
+    peers.method::<SessionPeerSearch>(builder, |call, request| {
         Box::pin(async move {
-            let (executor, grant) = peers.admit(&context).await?;
-            let result = local_search(&executor, request).await;
-            check_caller(&context, &grant)?;
-            match result {
-                Ok(page) => Ok(page),
-                Err(AgentToolError::Refused(words)) => {
-                    Ok(SessionPeerSearchResponse::Refused { words })
-                }
-                Err(AgentToolError::Denied(_)) => Err(denied()),
-                Err(AgentToolError::Failed(error)) => Err(HandlerError::Internal(error)),
-            }
+            peer_result(local_search(&call.executor, request).await, |words| {
+                SessionPeerSearchResponse::Refused { words }
+            })
         })
     })
 }

@@ -39,6 +39,8 @@ pub(super) enum Admission {
 pub(crate) struct Endpoint {
     pub(crate) machine: MachineId,
     pub(crate) key: [u8; 32],
+    /// Own channel key from the very same verified reading, for scoped directory ids.
+    pub(crate) local_key: [u8; 32],
     pub(crate) pin: String,
     pub(crate) name: String,
     pub(crate) reachable: bool,
@@ -64,10 +66,12 @@ impl Endpoint {
             machine_id: machine.clone(),
         })?;
         let key = peer.channel_key();
-        let pin = digest(&(&grant.identity, local.channel_key(), machine, key)).ok()?;
+        let local_key = local.channel_key();
+        let pin = digest(&(&grant.identity, local_key, machine, key)).ok()?;
         Some(Self {
             machine: machine.clone(),
             key,
+            local_key,
             pin,
             name: peer.name().to_owned(),
             reachable: row.reachable,
@@ -87,8 +91,13 @@ impl Endpoint {
         self.machine == binding.machine && self.pin == binding.pin
     }
 
+    /// Refresh the signed name and reachability without changing either principal.
+    pub(crate) fn refreshed(&self, grant: &RemoteGrant) -> Option<Self> {
+        Self::verified(grant, &self.machine, self.key).filter(|now| now.pin == self.pin)
+    }
+
     pub(crate) fn current(&self, grant: &RemoteGrant) -> bool {
-        Self::of(grant, &self.machine).is_some_and(|now| now.pin == self.pin)
+        self.refreshed(grant).is_some()
     }
 }
 

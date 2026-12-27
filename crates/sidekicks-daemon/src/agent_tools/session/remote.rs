@@ -4,22 +4,26 @@
 
 use std::sync::{Arc, OnceLock, Weak};
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::method::Method;
+use sidekicks_contracts::session::peer::send::PeerReceipt;
 use sidekicks_contracts::session::peer::{
-    ReportedSession, SessionPeerAnswer, SessionPeerList, SessionPeerListRequest,
-    SessionPeerListResponse, SessionPeerRead, SessionPeerReadRequest, SessionPeerReceipt,
-    SessionPeerSend,
+    ReportedSession, SessionPeerAnswer, SessionPeerFileWrite, SessionPeerList,
+    SessionPeerListRequest, SessionPeerListResponse, SessionPeerRead, SessionPeerReadRequest,
+    SessionPeerReceipt, SessionPeerSend,
 };
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_ipc::registry::{
-    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
-};
+use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
+use sidekicks_store::events::log_service::admission::AppendCancellation;
+use tokio_util::sync::CancellationToken;
 
 use super::{AgentToolError, SessionMessageService, SessionToolExecutor, ToolResult, list, read};
 use crate::hosted_account::{HostedSignIn, RemoteGrant};
+use crate::orchestration::session_directory::SessionDirectoryListing;
 use crate::orchestration::session_messages::peers::Endpoint;
 use crate::remote::lifecycle::RemoteControl;
 
@@ -82,87 +86,57 @@ pub(crate) fn register(
     start::register(builder, &peers)?;
     stop::register(builder, &peers)?;
     wait::register(builder, &peers)?;
-    let directory = Arc::clone(&peers);
-    builder.register::<SessionPeerList, _>(move |request, context| {
-        let peers = Arc::clone(&directory);
-        Box::pin(async move {
-            let (executor, grant) = peers.admit(&context).await?;
-            let page = executor.local_sessions(request).await?;
-            check_caller(&context, &grant)?;
-            Ok(page)
-        })
+    peers.method::<SessionPeerList>(builder, |call, request| {
+        Box::pin(call.executor.local_sessions(request))
     })?;
-    let staging = Arc::clone(&peers);
-    builder.register::<sidekicks_contracts::session::peer::SessionPeerFileWrite, _>(
-        move |request, context| {
-            let peers = Arc::clone(&staging);
-            Box::pin(async move {
-                let (executor, grant) = peers.admit(&context).await?;
-                let endpoint = caller_endpoint(&context, &grant)?;
-                let result = executor
-                    .actions
-                    .messages
-                    .receive_peer_file(&grant, &endpoint, request, &context.cancellation)
-                    .await;
-                check_caller(&context, &grant)?;
-                result.map_err(|e| HandlerError::Internal(Box::new(e)))
-            })
-        },
-    )?;
-    let sending = Arc::clone(&peers);
-    builder.register::<SessionPeerSend, _>(move |request, context| {
-        let peers = Arc::clone(&sending);
+    peers.method::<SessionPeerFileWrite>(builder, |call, request| {
         Box::pin(async move {
-            let (executor, grant) = peers.admit(&context).await?;
-            let endpoint = caller_endpoint(&context, &grant)?;
-            let result = executor
+            call.executor
                 .actions
                 .messages
-                .receive_peer(&grant, endpoint, request, &context.cancellation)
-                .await;
-            check_caller(&context, &grant)?;
-            result.map_err(|e| HandlerError::Internal(Box::new(e)))
+                .receive_peer_file(&call.grant, &call.endpoint, request, call.guard())
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))
         })
     })?;
-    let receipts = Arc::clone(&peers);
-    builder.register::<SessionPeerReceipt, _>(move |request, context| {
-        let peers = Arc::clone(&receipts);
+    peers.method::<SessionPeerSend>(builder, |call, request| {
         Box::pin(async move {
-            let (executor, grant) = peers.admit(&context).await?;
-            let endpoint = caller_endpoint(&context, &grant)?;
-            while_authorized(&context, &grant, &endpoint, async {
-                let mut changes = peers.changes.subscribe();
-                loop {
-                    let result = executor
-                        .actions
-                        .messages
-                        .lookup_peer(&endpoint, request.route, None)
-                        .await
-                        .map_err(|e| HandlerError::Internal(Box::new(e)))?;
-                    if !matches!(&result,
-                        sidekicks_contracts::session::peer::send::PeerReceipt::Recorded {
-                            state, finished: false, ..
-                        } if Some(*state) == request.after
-                    ) {
-                        return Ok(result);
-                    }
-                    changes
-                        .changed()
-                        .await
-                        .map_err(|_| HandlerError::Canceled)?;
+            call.executor
+                .actions
+                .messages
+                .receive_peer(&call.endpoint, request, call.guard())
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))
+        })
+    })?;
+    let changed = peers.changes.clone();
+    peers.method::<SessionPeerReceipt>(builder, move |call, request| {
+        let mut changes = changed.subscribe();
+        Box::pin(call.while_authorized(async move {
+            loop {
+                let result = call
+                    .executor
+                    .actions
+                    .messages
+                    .lookup_peer(&call.endpoint, request.route, None)
+                    .await
+                    .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                if !matches!(
+                    &result,
+                    PeerReceipt::Recorded { state, finished: false, .. }
+                        if Some(*state) == request.after
+                ) {
+                    return Ok(result);
                 }
-            })
-            .await
-        })
+                changes
+                    .changed()
+                    .await
+                    .map_err(|_| HandlerError::Canceled)?;
+            }
+        }))
     })?;
-    builder.register::<SessionPeerRead, _>(move |request, context| {
-        let peers = Arc::clone(&peers);
-        Box::pin(async move {
-            let (executor, grant) = peers.admit(&context).await?;
-            let result = executor.read_local(request).await;
-            check_caller(&context, &grant)?;
-            answer(result)
-        })
+    peers.method::<SessionPeerRead>(builder, |call, request| {
+        Box::pin(async move { answer(call.executor.read_local(request).await) })
     })
 }
 
@@ -180,24 +154,105 @@ impl Peers {
         assert!(self.executor.set(Arc::downgrade(executor)).is_ok());
     }
 
-    async fn admit(
-        &self,
-        context: &HandlerContext,
-    ) -> Result<(Arc<SessionToolExecutor>, RemoteGrant), HandlerError> {
-        let grant = self
-            .account
-            .upgrade()
-            .ok_or_else(denied)?
-            .remote_grant()
-            .await
-            .ok_or_else(denied)?;
-        check_caller(context, &grant)?;
-        let executor = self
+    // Every entry point resolves the authenticated channel exactly once. The
+    // same grant and both original keys must still be valid on return.
+    fn method<M: Method + 'static>(
+        self: &Arc<Self>,
+        builder: &mut MethodRegistryBuilder,
+        run: impl for<'a> Fn(&'a PeerCall, M::Params) -> BoxFuture<'a, Result<M::Result, HandlerError>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<(), RegistrationError>
+    where
+        M::Params: Send + 'static,
+        M::Result: Send + 'static,
+    {
+        let peers = Arc::clone(self);
+        let run = Arc::new(run);
+        builder.register::<M, _>(move |request, context| {
+            let peers = Arc::clone(&peers);
+            let run = Arc::clone(&run);
+            Box::pin(async move {
+                let Some((PeerId::Machine { machine_id }, key)) = context.origin.remote_peer()
+                else {
+                    return Err(denied());
+                };
+                let grant = peers.grant().await.ok_or_else(denied)?;
+                if context.cancellation.is_cancelled() {
+                    return Err(HandlerError::Canceled);
+                }
+                let endpoint = Endpoint::verified(&grant, &machine_id, key).ok_or_else(denied)?;
+                let executor = peers
+                    .executor
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .ok_or_else(denied)?;
+                let call = PeerCall {
+                    executor,
+                    grant,
+                    endpoint,
+                    cancellation: context.cancellation,
+                };
+                let result = run(&call, request).await;
+                call.check()?;
+                result
+            })
+        })
+    }
+}
+
+struct PeerCall {
+    executor: Arc<SessionToolExecutor>,
+    grant: RemoteGrant,
+    endpoint: Endpoint,
+    cancellation: CancellationToken,
+}
+
+impl PeerCall {
+    fn check(&self) -> Result<(), HandlerError> {
+        if self.cancellation.is_cancelled() {
+            return Err(HandlerError::Canceled);
+        }
+        self.endpoint
+            .current(&self.grant)
+            .then_some(())
+            .ok_or_else(denied)
+    }
+
+    // Keep the same live check under the receiving writer's append lock.
+    fn guard(&self) -> AppendCancellation {
+        let endpoint = self.endpoint.clone();
+        let grant = self.grant.clone();
+        AppendCancellation::while_current(self.cancellation.clone(), move || {
+            endpoint.current(&grant)
+        })
+    }
+
+    async fn listing(&self) -> Result<SessionDirectoryListing, HandlerError> {
+        let listing = self
             .executor
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(denied)?;
-        Ok((executor, grant))
+            .directory
+            .read_entries()
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        self.check()?;
+        Ok(listing)
+    }
+
+    // Only reads and disposable copies can be abandoned this way. An
+    // already admitted write must settle even when its channel closes.
+    async fn while_authorized<T>(
+        &self,
+        read: impl Future<Output = Result<T, HandlerError>>,
+    ) -> Result<T, HandlerError> {
+        tokio::select! {
+            biased;
+            () = self.cancellation.cancelled() => Err(HandlerError::Canceled),
+            () = self.grant.stop.cancelled() => Err(denied()),
+            () = self.grant.until_disabled(&self.endpoint.machine) => Err(denied()),
+            result = read => result,
+        }
     }
 }
 
@@ -209,45 +264,22 @@ fn denied() -> HandlerError {
     .into()
 }
 
-fn caller_endpoint(
-    context: &HandlerContext,
-    grant: &RemoteGrant,
-) -> Result<Endpoint, HandlerError> {
-    if context.cancellation.is_cancelled() {
-        return Err(HandlerError::Canceled);
-    }
-    let Some((PeerId::Machine { machine_id }, key)) = context.origin.remote_peer() else {
-        return Err(denied());
-    };
-    Endpoint::verified(grant, &machine_id, key).ok_or_else(denied)
-}
-
-fn check_caller(context: &HandlerContext, grant: &RemoteGrant) -> Result<(), HandlerError> {
-    caller_endpoint(context, grant).map(drop)
-}
-
-// A peer can lose permission while a provider or the session log is still pending.
-async fn while_authorized<T>(
-    context: &HandlerContext,
-    grant: &RemoteGrant,
-    caller: &Endpoint,
-    read: impl Future<Output = Result<T, HandlerError>>,
-) -> Result<T, HandlerError> {
-    let result = tokio::select! {
-        biased;
-        () = context.cancellation.cancelled() => return Err(HandlerError::Canceled),
-        () = grant.stop.cancelled() => return Err(denied()),
-        () = grant.until_disabled(&caller.machine) => return Err(denied()),
-        result = read => result,
-    };
-    check_caller(context, grant)?;
-    result
-}
-
 fn answer(result: ToolResult) -> Result<SessionPeerAnswer, HandlerError> {
+    peer_result(
+        result.map(|words| SessionPeerAnswer::Answer { words }),
+        |words| SessionPeerAnswer::Refused { words },
+    )
+}
+
+// A tool refusal is an answer. Never expose a loss of authority or an internal
+// failure as text from the tool.
+fn peer_result<T>(
+    result: ToolResult<T>,
+    refused: impl FnOnce(String) -> T,
+) -> Result<T, HandlerError> {
     match result {
-        Ok(words) => Ok(SessionPeerAnswer::Answer { words }),
-        Err(AgentToolError::Refused(words)) => Ok(SessionPeerAnswer::Refused { words }),
+        Ok(value) => Ok(value),
+        Err(AgentToolError::Refused(words)) => Ok(refused(words)),
         Err(AgentToolError::Denied(_)) => Err(denied()),
         Err(AgentToolError::Failed(error)) => Err(HandlerError::Internal(error)),
     }

@@ -222,10 +222,7 @@ impl SessionForks {
             .await?;
         if let Some(caller_level) = caller_level {
             // The copy must already have the stricter level when its provider first opens it.
-            let level =
-                std::cmp::min_by_key(caller_level, source.session.permission_level, |level| {
-                    *level as u8
-                });
+            let level = caller_level.min(source.session.permission_level);
             let posture = compose_execution_posture(level, None);
             // An agent copy cannot inherit a suspended choice above its effective ceiling.
             source.requested_level = level;

@@ -109,6 +109,8 @@ pub struct SessionAcknowledgment {
     Debug,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     Serialize,
     Deserialize,

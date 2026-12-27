@@ -20,10 +20,9 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{
-    AppendCancellation, ArtifactIngestWriteResponse, CHUNK, CancellationToken, Endpoint,
-    FilesystemPath, Folder, PeerFile, PeerFileWrite, PeerRoute, RemoteGrant, SessionMessageService,
-    SessionSendError, TemporaryUploads, Upload, file_path, internal, new_key,
-    require_authorization,
+    AppendCancellation, ArtifactIngestWriteResponse, CHUNK, Endpoint, FilesystemPath, Folder,
+    PeerFile, PeerFileWrite, PeerRoute, RemoteGrant, SessionMessageService, SessionSendError,
+    TemporaryUploads, Upload, file_path, internal, new_key, require_authorization,
 };
 use crate::orchestration::session_directory::SessionDirectoryEntry;
 
@@ -151,15 +150,13 @@ impl SessionMessageService {
         grant: &RemoteGrant,
         endpoint: &Endpoint,
         request: PeerFileWrite,
-        cancellation: &CancellationToken,
+        cancel: AppendCancellation,
     ) -> Result<ArtifactIngestWriteResponse, SessionSendError> {
         let PeerFileWrite { route, file, part } = request;
         let incoming = &self.peers.get().ok_or(SessionSendError::Denied)?.files;
         let owner = route.target.session_id;
         let _hold = self.deliveries.acquire(owner).await;
-        if cancellation.is_cancelled() || !endpoint.current(grant) {
-            return Err(SessionSendError::Denied);
-        }
+        require_authorization(Some(&cancel))?;
         let mut batch = match incoming.take(endpoint, route)? {
             Some(batch) => batch,
             None => {
@@ -184,9 +181,7 @@ impl SessionMessageService {
                 return Err(SessionSendError::Denied);
             }
         }
-        if cancellation.is_cancelled() || !endpoint.current(grant) {
-            return Err(SessionSendError::Denied);
-        }
+        require_authorization(Some(&cancel))?;
         if !batch.files.contains_key(&file.key) {
             let name = file.file_name.as_str();
             batch.descriptor_bytes += json_utf8_byte_length(&file).map_err(internal)? + 1;
@@ -244,9 +239,7 @@ impl SessionMessageService {
         {
             return Err(SessionSendError::Denied);
         }
-        if cancellation.is_cancelled() {
-            return Err(SessionSendError::Denied);
-        }
+        require_authorization(Some(&cancel))?;
         incoming.put(batch, grant)?;
         Ok(ack)
     }
@@ -254,11 +247,10 @@ impl SessionMessageService {
     /// Called once under the existing delivery lock, after checking for a prior receipt.
     pub(in super::super) async fn accept_peer_files(
         &self,
-        grant: &RemoteGrant,
         endpoint: &Endpoint,
         message: &PeerMessage,
         target: &SessionDirectoryEntry,
-        cancellation: &CancellationToken,
+        cancel: &AppendCancellation,
     ) -> Result<AcceptedFiles, SessionSendError> {
         let incoming = &self.peers.get().ok_or(SessionSendError::Denied)?.files;
         let Some(mut batch) = incoming.take(endpoint, message.route)? else {
@@ -269,12 +261,7 @@ impl SessionMessageService {
             };
         };
         let local = target.recipient().ok_or(SessionSendError::Denied)?;
-        let grant = grant.clone();
-        let endpoint = endpoint.clone();
-        let cancel = AppendCancellation::while_current(cancellation.clone(), move || {
-            endpoint.current(&grant)
-        });
-        require_authorization(Some(&cancel))?;
+        require_authorization(Some(cancel))?;
         if batch.files.len() != message.files.len() {
             return Err(SessionSendError::Denied);
         }
@@ -299,10 +286,10 @@ impl SessionMessageService {
         }
         if !target.origin.is_typed_in_terminal() {
             accepted.paths = self
-                .stage_received_files(target, local, &accepted.paths, Some(&cancel))
+                .stage_received_files(target, local, &accepted.paths, Some(cancel))
                 .await?;
         }
-        require_authorization(Some(&cancel))?;
+        require_authorization(Some(cancel))?;
         Ok(accepted)
     }
 }

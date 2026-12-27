@@ -4,26 +4,20 @@
 use std::sync::Arc;
 
 use sidekicks_agent::tools::session::SessionReference;
-use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::peer::organize::{SessionGroupArguments, SessionUpdateArguments};
 use sidekicks_contracts::session::peer::{
     PeerTarget, SessionPeerAnswer, SessionPeerGroup, SessionPeerUpdate,
 };
-use sidekicks_ipc::registry::{
-    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
-};
+use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::driver::callback_tool::{
     CallbackToolInvocation, CallbackToolStanding, CallbackWrite,
 };
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::directory::{Choice, Reports, unavailable};
-use super::{
-    AgentToolError, Peers, RemoteGrant, SessionToolExecutor, ToolResult, answer, caller_endpoint,
-    check_caller, denied,
-};
+use super::{AgentToolError, PeerCall, Peers, SessionToolExecutor, ToolResult, answer};
 use crate::agent_tools::session::{
     CallerReference, SessionDirectoryEntry, SessionDirectoryListing, acting_level,
 };
@@ -59,39 +53,34 @@ pub(super) fn register(
     builder: &mut MethodRegistryBuilder,
     peers: &Arc<Peers>,
 ) -> Result<(), RegistrationError> {
-    let updates = Arc::clone(peers);
-    builder.register::<SessionPeerUpdate, _>(move |request, context| {
-        let peers = Arc::clone(&updates);
-        Box::pin(async move { peers.organize(context, Operation::Update(request)).await })
+    peers.method::<SessionPeerUpdate>(builder, |call, request| {
+        Box::pin(call.organize(Operation::Update(request)))
     })?;
-    let groups = Arc::clone(peers);
-    builder.register::<SessionPeerGroup, _>(move |request, context| {
-        let peers = Arc::clone(&groups);
-        Box::pin(async move { peers.organize(context, Operation::Group(request)).await })
+    peers.method::<SessionPeerGroup>(builder, |call, request| {
+        Box::pin(call.organize(Operation::Group(request)))
     })
 }
 
-impl Peers {
+impl PeerCall {
     async fn organize(
         &self,
-        context: HandlerContext,
         request: Operation<PeerTarget>,
     ) -> Result<SessionPeerAnswer, HandlerError> {
-        let (executor, grant) = self.admit(&context).await?;
-        let authority = Authority::peer(&context, &grant)?;
-        let listing = executor
-            .directory
-            .read_entries()
-            .await
-            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-        check_caller(&context, &grant)?;
+        let authority = self.authority();
+        let listing = self.listing().await?;
         let selected = request.resolve(|target| listing.selected(target).ok_or_else(unavailable));
-        let result = match selected {
-            Ok(selected) => executor.apply_organization(&authority, selected).await,
+        answer(match selected {
+            Ok(selected) => self.executor.apply_organization(&authority, selected).await,
             Err(error) => Err(error),
-        };
-        check_caller(&context, &grant)?;
-        answer(result)
+        })
+    }
+
+    pub(super) fn authority(&self) -> Authority<'static> {
+        Authority::Peer {
+            guard: self.guard(),
+            machine: self.grant.identity.machine_id.clone(),
+            key: self.endpoint.local_key,
+        }
     }
 }
 
@@ -212,32 +201,6 @@ impl SessionToolExecutor {
 }
 
 impl Authority<'_> {
-    /// Capture the authenticated caller and both channel keys before a lookup.
-    pub(in crate::agent_tools::session) fn peer(
-        context: &HandlerContext,
-        grant: &RemoteGrant,
-    ) -> Result<Self, HandlerError> {
-        let endpoint = caller_endpoint(context, grant)?;
-        let machine = grant.identity.machine_id.clone();
-        let key = grant
-            .peers()
-            .borrow()
-            .get(&PeerId::Machine {
-                machine_id: machine.clone(),
-            })
-            .ok_or_else(denied)?
-            .channel_key();
-        let grant = grant.clone();
-        let guard = AppendCancellation::while_current(context.cancellation.clone(), move || {
-            endpoint.current(&grant)
-        });
-        Ok(Self::Peer {
-            guard,
-            machine,
-            key,
-        })
-    }
-
     /// A result on another computer uses the same scoped id as its directory line.
     pub(in crate::agent_tools::session) fn display_id(&self, id: SessionId) -> SessionId {
         match self {

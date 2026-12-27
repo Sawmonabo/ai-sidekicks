@@ -6,11 +6,11 @@ use std::sync::Arc;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::peer::SessionPeerStop;
 use sidekicks_contracts::session::peer::stop::SessionPeerStopRequest;
-use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
+use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 
 use super::directory::{Choice, unavailable};
-use super::{Authority, Peers, ToolResult, answer, caller_endpoint, check_caller};
+use super::{Peers, ToolResult, answer};
 use crate::agent_tools::session::{acting_level, send::send_error};
 use crate::orchestration::session_messages::states::StopOrigins;
 
@@ -38,34 +38,28 @@ pub(super) fn register(
     builder: &mut MethodRegistryBuilder,
     peers: &Arc<Peers>,
 ) -> Result<(), RegistrationError> {
-    let peers = Arc::clone(peers);
-    builder.register::<SessionPeerStop, _>(move |request, context| {
-        let peers = Arc::clone(&peers);
+    peers.method::<SessionPeerStop>(builder, |call, request| {
         Box::pin(async move {
-            let (executor, grant) = peers.admit(&context).await?;
-            let endpoint = caller_endpoint(&context, &grant)?;
-            let authority = Authority::peer(&context, &grant)?;
-            let listing = executor
-                .directory
-                .read_entries()
-                .await
-                .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-            check_caller(&context, &grant)?;
+            let authority = call.authority();
+            let listing = call.listing().await?;
             let Some(target) = listing.selected(request.target) else {
                 return answer(Err(unavailable()));
             };
-            let origins = match executor
+            let origins = match call
+                .executor
                 .actions
                 .messages
-                .peer_stop_origins(&endpoint, &request)
+                .peer_stop_origins(&call.endpoint, &request)
                 .await
             {
                 Ok(origins) => origins,
                 Err(error) => return answer(Err(send_error(error))),
             };
-            let result = executor.stop_selected(&authority, target, origins).await;
-            check_caller(&context, &grant)?;
-            answer(result)
+            answer(
+                call.executor
+                    .stop_selected(&authority, target, origins)
+                    .await,
+            )
         })
     })
 }

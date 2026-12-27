@@ -11,29 +11,22 @@ use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_session::messaging::waits::{PeerWait, WaitTarget};
 
 use super::directory::Choice;
-use super::{AgentToolError, Peers, ToolResult, caller_endpoint, while_authorized};
+use super::{AgentToolError, Peers, ToolResult};
 
 pub(super) fn register(
     builder: &mut MethodRegistryBuilder,
     peers: &Arc<Peers>,
 ) -> Result<(), RegistrationError> {
-    let peers = Arc::clone(peers);
-    builder.register::<SessionPeerWait, _>(move |request, context| {
-        let peers = Arc::clone(&peers);
-        Box::pin(async move {
-            let (executor, grant) = peers.admit(&context).await?;
-            let caller = caller_endpoint(&context, &grant)?;
-            while_authorized(&context, &grant, &caller, async {
-                executor
-                    .actions
-                    .messages
-                    .read_peer_wait(request)
-                    .await
-                    .map_err(|error| HandlerError::Internal(Box::new(error)))?
-                    .ok_or(HandlerError::Canceled)
-            })
-            .await
-        })
+    peers.method::<SessionPeerWait>(builder, |call, request| {
+        Box::pin(call.while_authorized(async move {
+            call.executor
+                .actions
+                .messages
+                .read_peer_wait(request)
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))?
+                .ok_or(HandlerError::Canceled)
+        }))
     })
 }
 

@@ -18,7 +18,7 @@ use sidekicks_contracts::session::peer::start::{
 };
 use sidekicks_contracts::session::peer::{PeerTarget, SessionPeerStart};
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
+use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -27,8 +27,7 @@ use sidekicks_store::machine::local::read_local_machine;
 use super::directory::{Computers, Owner, unavailable, until_lost};
 use super::send::{PeerPrompt, alias, message_id};
 use super::{
-    AgentToolError, Authority, Endpoint, Peers, SessionToolExecutor, ToolResult, caller_endpoint,
-    check_caller, denied,
+    AgentToolError, Authority, Endpoint, Peers, SessionToolExecutor, ToolResult, peer_result,
 };
 use crate::agent_tools::session::{
     SessionDirectoryListing, acting_level, send::send_error, start::Creation, tool_error,
@@ -45,27 +44,17 @@ pub(super) fn register(
     builder: &mut MethodRegistryBuilder,
     peers: &Arc<Peers>,
 ) -> Result<(), RegistrationError> {
-    let peers = Arc::clone(peers);
     let starts = Arc::new(KeyedLock::new());
-    builder.register::<SessionPeerStart, _>(move |request, context| {
-        let peers = Arc::clone(&peers);
+    peers.method::<SessionPeerStart>(builder, move |call, request| {
         let starts = Arc::clone(&starts);
         Box::pin(async move {
-            let (executor, grant) = peers.admit(&context).await?;
-            let authority = Authority::peer(&context, &grant)?;
-            let endpoint = caller_endpoint(&context, &grant)?;
-            let key = creation_key(&endpoint, request.source, request.message_id);
+            let authority = call.authority();
+            let key = creation_key(&call.endpoint, request.source, request.message_id);
             let _hold = starts.acquire(key.clone()).await;
-            let result = executor.start_here(&authority, key, request).await;
-            check_caller(&context, &grant)?;
-            match result {
-                Ok(result) => Ok(result),
-                Err(AgentToolError::Refused(words)) => {
-                    Ok(SessionPeerStartResponse::Refused { words })
-                }
-                Err(AgentToolError::Denied(_)) => Err(denied()),
-                Err(AgentToolError::Failed(error)) => Err(HandlerError::Internal(error)),
-            }
+            peer_result(
+                call.executor.start_here(&authority, key, request).await,
+                |words| SessionPeerStartResponse::Refused { words },
+            )
         })
     })
 }
@@ -194,7 +183,7 @@ impl SessionToolExecutor {
                 (target, started, *opening)
             }
         };
-        if opening.level as u8 > level as u8 {
+        if opening.level > level {
             return Err(AgentToolError::Refused(format!(
                 "Session {} created with a different permission level. First message not sent.",
                 started.id
@@ -202,10 +191,10 @@ impl SessionToolExecutor {
         }
         // Keep the exact registration even when the computer goes offline
         // between answering the create and admitting the first message.
-        let endpoint =
-            Endpoint::verified(&owner.grant, &owner.endpoint.machine, owner.endpoint.key)
-                .filter(|current| current.pin == owner.endpoint.pin)
-                .ok_or_else(unavailable)?;
+        let endpoint = owner
+            .endpoint
+            .refreshed(&owner.grant)
+            .ok_or_else(unavailable)?;
         let wait = request.wait.unwrap_or_default();
         let answer = self
             .send_to_peer(
@@ -433,7 +422,7 @@ impl Peers {
             .get()
             .and_then(Weak::upgrade)
             .ok_or(SessionSendError::Denied)?;
-        if executor.actions.messages.level(session).await? as u8 > opening.level as u8 {
+        if executor.actions.messages.level(session).await? > opening.level {
             return Err(SessionSendError::Refused(
                 "The new session's permission level changed. First message not sent.".into(),
             ));

@@ -6,14 +6,13 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionMessageTarget,
 };
 use sidekicks_store::events::log_service::admission::AppendCancellation;
-use tokio_util::sync::CancellationToken;
 
 use super::super::paused::{Progress, payload_of};
-use super::super::send::ToolSender;
+use super::super::send::{ToolSender, require_authorization};
 use super::super::states::SendMove;
 use super::{
-    Binding, Delivery, Endpoint, MessageSource, PeerReceipt, RemoteGrant, SendContext,
-    SessionMessageService, SessionSendError, State, digest, encode, failed, peers, scoped_id,
+    Binding, Delivery, Endpoint, MessageSource, PeerReceipt, SendContext, SessionMessageService,
+    SessionSendError, State, digest, encode, failed, peers, scoped_id,
 };
 
 impl SessionMessageService {
@@ -21,14 +20,13 @@ impl SessionMessageService {
     /// has moved. It cannot choose another recipient or change the contents.
     pub(crate) async fn receive_peer(
         &self,
-        grant: &RemoteGrant,
-        endpoint: Endpoint,
+        endpoint: &Endpoint,
         message: PeerMessage,
-        cancellation: &CancellationToken,
+        cancel: AppendCancellation,
     ) -> Result<PeerReceipt, SessionSendError> {
         let route = message.route;
         let hash = digest(&message)?;
-        let prior = self.lookup_peer(&endpoint, route, Some(&hash)).await?;
+        let prior = self.lookup_peer(endpoint, route, Some(&hash)).await?;
         if !matches!(prior, PeerReceipt::Missing) {
             return Ok(prior);
         }
@@ -45,7 +43,7 @@ impl SessionMessageService {
             .deliveries
             .acquire_all([local, route.target.session_id])
             .await;
-        let prior = self.lookup_peer(&endpoint, route, Some(&hash)).await?;
+        let prior = self.lookup_peer(endpoint, route, Some(&hash)).await?;
         if !matches!(prior, PeerReceipt::Missing) {
             return Ok(prior);
         }
@@ -62,12 +60,12 @@ impl SessionMessageService {
         if let Some(opening) = &message.opening
             && (terminal
                 || local != route.target.session_id
-                || opening.level as u8 > message.mode as u8
+                || opening.level > message.mode
                 || !self
                     .peers
                     .get()
                     .ok_or(SessionSendError::Denied)?
-                    .created_for(&endpoint, route)
+                    .created_for(endpoint, route)
                     .await?)
         {
             return Ok(failed(
@@ -75,7 +73,7 @@ impl SessionMessageService {
             ));
         }
         let mut accepted = self
-            .accept_peer_files(grant, &endpoint, &message, target, cancellation)
+            .accept_peer_files(endpoint, &message, target, &cancel)
             .await?;
         let context = SendContext {
             source: MessageSource::Remote(scoped_id(&endpoint.machine, endpoint.key, route.source)),
@@ -127,13 +125,7 @@ impl SessionMessageService {
             },
         );
         record.owner = route.target.session_id;
-        let grant = grant.clone();
-        let cancel = AppendCancellation::while_current(cancellation.clone(), move || {
-            endpoint.current(&grant)
-        });
-        if cancel.is_canceled() {
-            return Err(SessionSendError::Denied);
-        }
+        require_authorization(Some(&cancel))?;
         let reserve = record.reserve().map_err(encode)?;
         if !terminal {
             if !self.accepting(local).await? || self.require_writer(local).await.is_err() {
