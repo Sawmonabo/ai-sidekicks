@@ -4,7 +4,6 @@
 //! uploads have yet to write. A release only lowers those totals, so one landing during an
 //! admission only makes it more careful.
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -12,6 +11,7 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::writer::repack::VolumeFreeBytesReader;
 use tokio::io::AsyncWriteExt as _;
 
@@ -23,7 +23,7 @@ type OpenUploads = Arc<Mutex<Vec<Arc<AtomicU64>>>>;
 
 /// The admission ledger over every open upload a client sent.
 pub struct UploadAdmission {
-    spool_folder: PathBuf,
+    pub(crate) spool: StoredTree,
     read_volume_free_bytes: VolumeFreeBytesReader,
     ledger: KeyedLock<()>,
     open_uploads: OpenUploads,
@@ -40,22 +40,17 @@ pub(crate) struct AdmittedUpload {
 }
 
 impl UploadAdmission {
-    /// An admission over the spools written in `spool_folder`, created at the first admission,
+    /// An admission over the selected private spool folder,
     /// reading the volume's free room with `read_volume_free_bytes`.
-    pub fn new(spool_folder: PathBuf, read_volume_free_bytes: VolumeFreeBytesReader) -> Self {
+    pub fn new(spool: StoredTree, read_volume_free_bytes: VolumeFreeBytesReader) -> Self {
         Self {
-            spool_folder,
+            spool,
             read_volume_free_bytes,
             ledger: KeyedLock::new(),
             open_uploads: Arc::default(),
             #[cfg(test)]
             pause: PausePoint::default(),
         }
-    }
-
-    /// The folder the spools are written in.
-    pub(crate) fn spool_folder(&self) -> &Path {
-        &self.spool_folder
     }
 
     /// Admits an upload of `declared_size_bytes`, reserving that room until the returned upload
@@ -112,11 +107,11 @@ impl UploadAdmission {
         file_name: Option<&str>,
         is_new: bool,
     ) -> Result<(), ArtifactError> {
-        let spool_folder = self.spool_folder.clone();
+        let spool = self.spool.clone();
         let read_volume_free_bytes = self.read_volume_free_bytes;
         let available_bytes = tokio::task::spawn_blocking(move || {
-            sidekicks_platforms::create_private_folder(&spool_folder)?;
-            read_volume_free_bytes(&spool_folder)
+            spool.verify()?;
+            read_volume_free_bytes(spool.path())
         })
         .await??;
         if declared_size_bytes > available_bytes {
@@ -253,6 +248,8 @@ mod tests {
 
     /// An admission over a fresh folder whose volume always has [`FREE_BYTES`] free.
     fn test_admission(folder: &tempfile::TempDir) -> UploadAdmission {
-        UploadAdmission::new(folder.path().join("spool"), |_folder| Ok(FREE_BYTES))
+        UploadAdmission::new(crate::test_store::test_spool(folder.path()), |_folder| {
+            Ok(FREE_BYTES)
+        })
     }
 }

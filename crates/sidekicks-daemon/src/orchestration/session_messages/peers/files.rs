@@ -123,8 +123,9 @@ impl Drop for Folder {
 // Both directions use exactly the ingest writer's admission, ordered chunks and
 // checksum. The file is published under its final name only after completion.
 struct Upload {
-    folder: Folder,
+    // Close any in-progress upload before scheduling its folder's removal.
     writer: TemporaryUploads,
+    folder: Folder,
     progress: ArtifactIngestWriteResponse,
 }
 

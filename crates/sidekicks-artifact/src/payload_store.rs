@@ -19,7 +19,7 @@ use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use rusqlite::OptionalExtension as _;
 use sha2::{Digest as _, Sha256};
@@ -35,6 +35,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 
 use crate::refusals::ArtifactError;
+use crate::spool::Spool;
 
 // The digest's algorithm, the key's prefix and the store's top folder.
 const CONTENT_HASH_ALGORITHM: &str = "sha256";
@@ -74,7 +75,7 @@ pub struct NotAContentHash;
 
 // A disk task must keep the key even if its async caller is canceled. Keying by the
 // complete path also excludes other holders of this same store.
-static OBJECTS: LazyLock<KeyedLock<PathBuf>> = LazyLock::new(KeyedLock::new);
+pub(crate) static OBJECTS: LazyLock<KeyedLock<PathBuf>> = LazyLock::new(KeyedLock::new);
 
 /// The content-addressed payload store under one folder.
 #[derive(Clone)]
@@ -93,15 +94,16 @@ impl PayloadStore {
         Ok(Self { data, objects })
     }
 
-    /// Stores the file at `source_path` under `content_hash`, moving it in place, or deleting it
+    /// Stores the selected spool under `content_hash`, moving it in place, or deleting it
     /// when the same bytes are already stored, then awaits `record_reference` while still holding
-    /// the key, and returns what it answers. `source_path` must lie under the same data root. Fails
+    /// the key, and returns what it answers. The spool must lie under the same data root. Fails
     /// with the file system's failure or `record_reference`'s; a failed record deletes the bytes
     /// this call moved in, and bytes stored before it stay for the references they have.
-    pub async fn admit<Recorded>(
+    pub(crate) async fn admit<Recorded>(
         &self,
-        source_path: PathBuf,
+        spool: Arc<Spool>,
         content_hash: &ContentHash,
+        size: u64,
         record_reference: impl Future<Output = Result<Recorded, ArtifactError>>,
     ) -> Result<Recorded, ArtifactError> {
         let hold = OBJECTS.acquire(self.object_path_of(content_hash)).await;
@@ -109,7 +111,7 @@ impl PayloadStore {
         let hash = content_hash.clone();
         let (hold, moved) = tokio::task::spawn_blocking(move || {
             store
-                .move_into_store(&source_path, &hash)
+                .move_into_store(&spool, &hash, size)
                 .map(|moved| (hold, moved))
         })
         .await??;
@@ -275,13 +277,17 @@ impl PayloadStore {
         &self,
         hash: &ContentHash,
         size: u64,
-        spool: Option<&Path>,
+        spool: Option<&Arc<Spool>>,
     ) -> io::Result<File> {
         let store = self.clone();
-        let path = spool.map_or_else(|| self.object_path_of(hash), Path::to_owned);
-        run_on_blocking_thread(move || store.open_entry(&path, Some(size)))
-            .await
-            .map_err(io::Error::from)
+        let hash = hash.clone();
+        let spool = spool.cloned();
+        run_on_blocking_thread(move || match spool {
+            Some(spool) => spool.read(size),
+            None => store.open(&hash, Some(size)),
+        })
+        .await
+        .map_err(io::Error::from)
     }
 
     /// Stream a stored payload into an unpublished destination. Return false
@@ -316,11 +322,8 @@ impl PayloadStore {
     /// Block to open the isolated object under its original data folder. Fail on
     /// absence, redirection or a mismatch with any supplied manifest length.
     pub(crate) fn open(&self, hash: &ContentHash, size: Option<u64>) -> io::Result<File> {
-        self.open_entry(&self.object_path_of(hash), size)
-    }
-
-    fn open_entry(&self, path: &Path, size: Option<u64>) -> io::Result<File> {
-        let (parent, folder, name) = self.parent(path)?;
+        let path = self.object_path_of(hash);
+        let (parent, folder, name) = self.parent(&path)?;
         let (file, facts) = parent
             .open_isolated_file(folder, name)?
             .ok_or(io::ErrorKind::NotFound)?;
@@ -472,12 +475,17 @@ impl PayloadStore {
     }
 
     // Keep a handle for rollback only when this move claimed the destination.
-    fn move_into_store(&self, source: &Path, hash: &ContentHash) -> io::Result<Option<File>> {
+    fn move_into_store(
+        &self,
+        spool: &Spool,
+        hash: &ContentHash,
+        size: u64,
+    ) -> io::Result<Option<File>> {
+        let source = spool.path();
         let object = self.object_path_of(hash);
         let (parent, folder, name) = self.parent(source)?;
-        let (file, facts) = parent
-            .open_isolated_file(folder, name)?
-            .ok_or(io::ErrorKind::NotFound)?;
+        let file = spool.read(size)?;
+        let facts = sidekicks_platforms::file_facts_of(&file)?;
         if let Some(stored) = self.open(hash, Some(facts.size)).none_if_missing()? {
             if sidekicks_platforms::open_file_identity(&stored)? == facts.identity {
                 return Err(io::ErrorKind::InvalidInput.into());
@@ -486,6 +494,7 @@ impl PayloadStore {
             parent.remove_regular_file_while(folder, name, &file, || {
                 self.objects.verify().map(|()| true)
             })?;
+            spool.keep();
             return Ok(None);
         }
         let fan_out = object.parent().expect("a payload has a fan-out folder");
@@ -501,6 +510,7 @@ impl PayloadStore {
         selected.verify()?;
         parent.flush_regular_file(folder, name, facts.identity)?;
         sidekicks_platforms::rename_without_replacing(source, &object)?;
+        spool.keep();
         let destination = selected.held()?;
         let (_, published) = destination
             .open_isolated_file(fan_out, Path::new(hash.hex()))?
@@ -558,7 +568,7 @@ mod tests {
             let session_id = store.session_id;
             async move {
                 payloads
-                    .admit(spool, &admitted.clone(), async move {
+                    .admit_test_file(spool, &admitted.clone(), async move {
                         reached.send(()).expect("the test waits for the key's hold");
                         released.await.expect("the test releases the admit");
                         write_payload_reference(&writer, session_id, &admitted).await;
@@ -627,7 +637,7 @@ mod tests {
         let source = folder.path().join("first");
         std::fs::write(&source, b"kept").expect("the test writes a spool");
         store
-            .admit(source.clone(), &stored_hash, async { Ok(()) })
+            .admit_test_file(source.clone(), &stored_hash, async { Ok(()) })
             .await
             .expect("the first admit records");
         let stored = store.object_path_of(&stored_hash);
@@ -637,7 +647,7 @@ mod tests {
         let second = folder.path().join("second");
         std::fs::write(&second, b"kept").expect("the test writes a spool");
         let refused = store
-            .admit(second.clone(), &stored_hash, async {
+            .admit_test_file(second.clone(), &stored_hash, async {
                 Err::<(), _>(ArtifactError::Disk(std::io::Error::other("refused")))
             })
             .await;
@@ -653,7 +663,7 @@ mod tests {
         let third = folder.path().join("third");
         std::fs::write(&third, b"new").expect("the test writes a spool");
         let refused = store
-            .admit(third, &new_hash, async {
+            .admit_test_file(third, &new_hash, async {
                 Err::<(), _>(ArtifactError::Disk(std::io::Error::other("refused")))
             })
             .await;

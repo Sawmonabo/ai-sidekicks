@@ -1,0 +1,268 @@
+//! The creating handle stays with the writer. Keep an independent read handle and
+//! a claim on its name through validation, publication and the last preview read.
+//! Only abandoned names are eligible for the age-based sweep.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::SystemTime;
+
+use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
+use sidekicks_platforms::{HeldFolder, HeldTemporary, open_file_identity};
+use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
+
+use crate::admission::UploadAdmission;
+use crate::payload_store::{OBJECTS, changed_payload};
+use crate::refusals::ArtifactError;
+
+/// A single-name spool, held from creation through handoff or verified removal.
+pub(crate) struct Spool {
+    folder: StoredTree,
+    path: PathBuf,
+    original: File,
+    cleanup: AtomicBool,
+    _claim: KeyHold<'static, PathBuf>,
+}
+
+impl UploadAdmission {
+    /// Create the writer and its reader together on the blocking pool.
+    pub(crate) async fn open_spool(&self) -> io::Result<(Arc<Spool>, File)> {
+        let folder = self.spool.clone();
+        tokio::task::spawn_blocking(move || Spool::create(folder))
+            .await
+            .map_err(io::Error::other)?
+    }
+}
+
+impl Spool {
+    /// A chooser or peer transfer already owns this private directory and its cleanup.
+    pub(crate) fn temporary(folder: &Path) -> io::Result<(Arc<Self>, File)> {
+        let root = RemovalRoot::open(folder.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let (spool, writer) = Self::create(root.select(folder)?)?;
+        spool.keep();
+        Ok((spool, writer))
+    }
+
+    /// Create an exclusive child. Unlock only after the independent reader selects
+    /// the very same file. Close the writer before rename or removal on Windows.
+    pub(crate) fn create(folder: StoredTree) -> io::Result<(Arc<Self>, File)> {
+        let name = PathBuf::from(mint_uuid_v7().to_string());
+        let path = folder.path().join(&name);
+        let claim = OBJECTS
+            .try_acquire(path.clone())
+            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        let parent = folder.held()?;
+        let stage = HeldTemporary::create_private(parent, folder.path(), || name.clone())
+            .map_err(io::Error::other)?;
+        let (original, facts) = parent
+            .open_isolated_file(folder.path(), &name)?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if open_file_identity(stage.file())? != facts.identity || facts.size != 0 {
+            return Err(changed_payload());
+        }
+        let writer = stage.file().try_clone()?;
+        folder.verify()?;
+        stage.keep();
+        Ok((
+            Arc::new(Self {
+                folder,
+                path,
+                original,
+                cleanup: AtomicBool::new(true),
+                _claim: claim,
+            }),
+            writer,
+        ))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn name(&self) -> &Path {
+        Path::new(self.path.file_name().expect("a spool is a child entry"))
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        self.name().to_str().expect("a minted spool name is text")
+    }
+
+    /// Reopen a reader at byte zero, refusing a replaced, linked or resized spool.
+    pub(crate) fn read(&self, size: u64) -> io::Result<File> {
+        let (file, facts) = self
+            .folder
+            .held()?
+            .open_isolated_file(self.folder.path(), self.name())?
+            .ok_or(io::ErrorKind::NotFound)?;
+        if facts.identity != open_file_identity(&self.original)? || size != facts.size {
+            return Err(changed_payload());
+        }
+        Ok(file)
+    }
+
+    /// The same selection for a streaming reader.
+    pub(crate) async fn reader(self: &Arc<Self>, size: u64) -> io::Result<tokio::fs::File> {
+        let spool = Arc::clone(self);
+        let file = tokio::task::spawn_blocking(move || spool.read(size))
+            .await
+            .map_err(io::Error::other)??;
+        Ok(tokio::fs::File::from_std(file))
+    }
+
+    /// Keep the writer and its deletion together on the copying task.
+    pub(crate) fn copy<T>(
+        folder: StoredTree,
+        write: impl FnOnce(&mut File) -> io::Result<T>,
+    ) -> io::Result<(Arc<Self>, T)> {
+        let (spool, mut file) = Self::create(folder)?;
+        let result = write(&mut file);
+        drop(file);
+        match result {
+            Ok(value) => Ok((spool, value)),
+            Err(failure) => match spool.remove_last() {
+                Ok(()) => Err(failure),
+                Err(error) => Err(io::Error::other(sidekicks_platforms::AtomicWriteError {
+                    failure,
+                    removal_failure: Some(error),
+                })),
+            },
+        }
+    }
+
+    /// The store or a temporary selection now owns the file.
+    pub(crate) fn keep(&self) {
+        self.cleanup.store(false, Ordering::Relaxed);
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        if !self.cleanup.swap(false, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let parent = self.folder.held()?;
+        parent
+            .remove_regular_file_while(self.folder.path(), self.name(), &self.original, || {
+                self.folder.verify()?;
+                if sidekicks_platforms::file_facts_of(&self.original)?.link_count != 1 {
+                    return Err(changed_payload());
+                }
+                Ok(true)
+            })
+            .none_if_missing()?;
+        Ok(())
+    }
+
+    /// A dropped blocking writer may still own a copy. The last holder then cleans up.
+    pub(crate) fn remove_last(self: Arc<Self>) -> io::Result<()> {
+        Arc::into_inner(self).map_or(Ok(()), |spool| spool.remove())
+    }
+
+    pub(crate) async fn discard(self: Arc<Self>) -> io::Result<()> {
+        tokio::task::spawn_blocking(move || self.remove_last())
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// Preserve the original error and any cleanup error together.
+    pub(crate) async fn failed(self: Arc<Self>, failure: ArtifactError) -> ArtifactError {
+        let failures = self.discard().await.err().into_iter().collect();
+        failure.with_cleanup_failures(failures, "removing the artifact spool")
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) {
+        if let Err(error) = self.remove() {
+            tracing::warn!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "failed to clean up an abandoned artifact spool"
+            );
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl crate::payload_store::PayloadStore {
+    /// Admit a fixture's existing file using the same identity and size checks as a live spool.
+    pub async fn admit_test_file<T>(
+        &self,
+        path: PathBuf,
+        hash: &crate::payload_store::ContentHash,
+        record: impl Future<Output = Result<T, ArtifactError>>,
+    ) -> Result<T, ArtifactError> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let folder = RemovalRoot::open(parent.parent().ok_or(io::ErrorKind::InvalidInput)?)?
+            .select(parent)?;
+        let claim = OBJECTS
+            .try_acquire(path.clone())
+            .map_err(|_| io::ErrorKind::AlreadyExists)?;
+        let (original, facts) = folder
+            .held()?
+            .open_isolated_file(
+                parent,
+                Path::new(path.file_name().ok_or(io::ErrorKind::InvalidInput)?),
+            )?
+            .ok_or(io::ErrorKind::NotFound)?;
+        let spool = Arc::new(Spool {
+            folder,
+            path,
+            original,
+            cleanup: AtomicBool::new(true),
+            _claim: claim,
+        });
+        self.admit(spool, hash, facts.size, record).await
+    }
+}
+
+/// Count each listed spool and record every failure. Never wait for an active
+/// writer, reader or publication and never follow a stale directory entry.
+pub(crate) fn reap(folder: &StoredTree, before: SystemTime) -> (u64, Vec<io::Error>) {
+    let entries = folder
+        .verify()
+        .and_then(|()| HeldFolder::open_stored(folder.path(), folder.path()))
+        .and_then(HeldFolder::entry_names);
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(error) => return (0, vec![error]),
+    };
+    let mut examined = 0;
+    let mut failures = Vec::new();
+    for entry in entries {
+        examined += 1;
+        let removal = entry.and_then(|name| {
+            let Some(text) = name.to_str() else {
+                return Ok(());
+            };
+            if !UuidTextForm::new(text)
+                .is_ok_and(|id| id.version() == 7 && id.text().as_str() == text)
+            {
+                return Ok(());
+            }
+            let Ok(_claim) = OBJECTS.try_acquire(folder.path().join(&name)) else {
+                return Ok(());
+            };
+            let parent = folder.held()?;
+            let name = Path::new(&name);
+            let Some((file, _)) = parent.open_isolated_file(folder.path(), name)? else {
+                return Ok(());
+            };
+            if file.metadata()?.modified()? < before {
+                parent.remove_regular_file_while(folder.path(), name, &file, || {
+                    folder.verify()?;
+                    Ok(sidekicks_platforms::file_facts_of(&file)?.link_count == 1
+                        && file.metadata()?.modified()? < before)
+                })?;
+            }
+            Ok(())
+        });
+        if let Err(error) = removal.none_if_missing() {
+            failures.push(error);
+        }
+    }
+    (examined, failures)
+}

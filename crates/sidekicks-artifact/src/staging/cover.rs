@@ -137,52 +137,48 @@ impl StagedAttachmentStore {
             created_at: manifest_created_at(self.ingest.clock.as_ref()),
         };
         pipeline
-            .store(
-                Some(covered.spool.to_path_buf()),
-                manifest,
-                |manifest| async {
-                    let mut write = published_manifest_write(manifest);
-                    let now = &write.manifest.created_at;
-                    write.statements.push(WriteStatement {
-                        sql: Cow::Borrowed(
-                            "UPDATE session_staged_attachments
+            .store(Some(covered.spool), manifest, |manifest| async {
+                let mut write = published_manifest_write(manifest);
+                let now = &write.manifest.created_at;
+                write.statements.push(WriteStatement {
+                    sql: Cow::Borrowed(
+                        "UPDATE session_staged_attachments
                     SET artifact_id = @next, staged_at = @now
                     WHERE session_id = @session AND artifact_id = @previous",
-                        ),
-                        bindings: StatementBindings::Named(vec![
-                            text_binding("@session", session.text().as_str()),
-                            text_binding("@previous", previous.text().as_str()),
-                            text_binding("@next", next.text().as_str()),
-                            text_binding("@now", now.as_str()),
-                        ]),
+                    ),
+                    bindings: StatementBindings::Named(vec![
+                        text_binding("@session", session.text().as_str()),
+                        text_binding("@previous", previous.text().as_str()),
+                        text_binding("@next", next.text().as_str()),
+                        text_binding("@now", now.as_str()),
+                    ]),
+                    expected_row_count: Some(1),
+                });
+                write
+                    .statements
+                    .push(replace_attachment_statement(session, previous, next, now));
+                for sql in [
+                    "DELETE FROM artifact_payload_refs WHERE manifest_id = @previous",
+                    "DELETE FROM artifact_manifests WHERE id = @previous",
+                ] {
+                    write.statements.push(WriteStatement {
+                        sql: Cow::Borrowed(sql),
+                        bindings: StatementBindings::Named(vec![text_binding(
+                            "@previous",
+                            previous.text().as_str(),
+                        )]),
                         expected_row_count: Some(1),
                     });
-                    write
-                        .statements
-                        .push(replace_attachment_statement(session, previous, next, now));
-                    for sql in [
-                        "DELETE FROM artifact_payload_refs WHERE manifest_id = @previous",
-                        "DELETE FROM artifact_manifests WHERE id = @previous",
-                    ] {
-                        write.statements.push(WriteStatement {
-                            sql: Cow::Borrowed(sql),
-                            bindings: StatementBindings::Named(vec![text_binding(
-                                "@previous",
-                                previous.text().as_str(),
-                            )]),
-                            expected_row_count: Some(1),
-                        });
+                }
+                match write.append(&self.ingest.appender, None).await {
+                    Err(ArtifactError::Append(error))
+                        if error.refused_statement_index().is_some() =>
+                    {
+                        Err(artifact_not_found(previous, None).into())
                     }
-                    match write.append(&self.ingest.appender, None).await {
-                        Err(ArtifactError::Append(error))
-                            if error.refused_statement_index().is_some() =>
-                        {
-                            Err(artifact_not_found(previous, None).into())
-                        }
-                        result => result,
-                    }
-                },
-            )
+                    result => result,
+                }
+            })
             .await?;
         pipeline
             .payloads

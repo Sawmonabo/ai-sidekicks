@@ -552,7 +552,7 @@ async fn store_file(
     let content_hash = ContentHash::of_sha256(&Sha256::digest(bytes));
     fs::write(spool, bytes).expect("the spool is written");
     payloads
-        .admit(spool.to_path_buf(), &content_hash, async { Ok(()) })
+        .admit_test_file(spool.to_path_buf(), &content_hash, async { Ok(()) })
         .await
         .expect("the bytes are stored");
     log.session_log

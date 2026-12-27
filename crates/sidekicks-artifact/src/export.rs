@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 use rusqlite::{Connection, OptionalExtension as _};
 use sidekicks_contracts::artifacts::operations::{ArtifactExportRequest, ArtifactExportResponse};
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::{CopyAccess, HeldFolder, PathRules, file_mode_of};
+use sidekicks_platforms::{CopyAccess, HeldFolder, PathRules, file_mode_of, real_path};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_std::file::clone_open_file::clone_bytes;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -125,10 +125,14 @@ fn publish(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let folder = HeldFolder::open(directory)?;
-    let selected = directory.canonicalize()?.join(name);
-    if PathRules::NATIVE.is_within(&data_folder.canonicalize()?, &selected) {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
+    let check_destination = || {
+        let selected = real_path(directory)?.join(name);
+        if PathRules::NATIVE.is_within(&real_path(data_folder)?, &selected) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        folder.require_named_entry(directory)
+    };
+    check_destination()?;
     let existing = folder.open_isolated_file(directory, Path::new(name))?;
     let replacing = existing.as_ref().map(|(file, _)| file);
     let mode = match replacing {
@@ -149,7 +153,10 @@ fn publish(
             None,
             clone_bytes,
             |file, _| write(file),
-            check,
+            || {
+                check()?;
+                check_destination()
+            },
         )
         .map_err(io::Error::other)?
         .ok_or(io::ErrorKind::AlreadyExists)?;

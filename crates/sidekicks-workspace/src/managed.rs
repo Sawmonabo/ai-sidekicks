@@ -114,6 +114,11 @@ impl ManagedFile {
         let RegularFileOpen::Opened(file) = open_regular_file(parent, &path)? else {
             return Ok(None);
         };
+        Self::from_open(file)
+    }
+
+    /// Check an already selected file. Skip a shared entry and propagate any read error.
+    pub fn from_open(file: File) -> io::Result<Option<Self>> {
         let Some(facts) = Self::checked_facts(&file)? else {
             return Ok(None);
         };

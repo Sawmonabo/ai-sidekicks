@@ -22,8 +22,9 @@ use crate::pages::Refusal;
 use crate::screencast::Viewer;
 
 pub(super) struct Uploads {
-    folder: Scratch,
+    // Close any in-progress upload before scheduling its folder's removal.
     pub(super) files: TemporaryUploads,
+    folder: Scratch,
 }
 
 impl<L: PageLink + 'static> Browser<L> {

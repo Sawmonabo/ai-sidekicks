@@ -3,7 +3,6 @@
 //! for the spool and the stored payloads.
 
 use std::borrow::Cow;
-#[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -37,6 +36,13 @@ use crate::publish::ArtifactPublishService;
 use crate::refusals::ArtifactError;
 use crate::schema::ARTIFACT_STATEMENT_CAPACITY;
 use crate::validation::ArtifactPipeline;
+
+/// A private sibling of the test store’s objects.
+pub fn test_spool(folder: &Path) -> sidekicks_store::data_folder::removal::StoredTree {
+    sidekicks_store::data_folder::removal::RemovalRoot::open(folder)
+        .and_then(|root| root.ensure_private_folder(&folder.join("spool")))
+        .expect("the test opens the spool folder")
+}
 
 /// Free room the test volume reports: far more than any test writes.
 const TEST_VOLUME_FREE_BYTES: u64 = 1 << 40;
@@ -102,10 +108,9 @@ impl ArtifactTestStore {
                 )
                 .expect("the test makes the payload store"),
             ),
-            admission: Arc::new(UploadAdmission::new(
-                folder.path().join("spool"),
-                |_folder| Ok(TEST_VOLUME_FREE_BYTES),
-            )),
+            admission: Arc::new(UploadAdmission::new(test_spool(folder.path()), |_folder| {
+                Ok(TEST_VOLUME_FREE_BYTES)
+            })),
             session_id,
             run_id,
             database,
@@ -143,10 +148,9 @@ impl ArtifactTestStore {
         use sha2::{Digest as _, Sha256};
         let content_hash = ContentHash::of_sha256(&Sha256::digest(bytes));
         let spool = self.spool_folder().join(name);
-        std::fs::create_dir_all(self.spool_folder()).expect("the test makes the spool folder");
         std::fs::write(&spool, bytes).expect("the test writes a spool");
         self.payloads
-            .admit(spool, &content_hash, async { Ok(()) })
+            .admit_test_file(spool, &content_hash, async { Ok(()) })
             .await
             .expect("the bytes are stored");
         content_hash
@@ -155,7 +159,7 @@ impl ArtifactTestStore {
     /// The folder the admission spools into.
     #[cfg(test)]
     pub(crate) fn spool_folder(&self) -> &Path {
-        self.admission.spool_folder()
+        self.admission.spool.path()
     }
 
     /// How many rows `table` holds, read on a connection of the test's own.

@@ -178,16 +178,18 @@ pub(crate) async fn register_artifact_methods(
     let store_folder = deps.data_folder.path().join(ARTIFACTS_FOLDER_NAME);
     let spool_folder = store_folder.join("spool");
     let data_folder = deps.data_folder.path().to_owned();
-    let payloads = Arc::new(
-        tokio::task::spawn_blocking(move || PayloadStore::new(deps.data_folder, &store_folder))
-            .await
-            .map_err(ArtifactMethodsError::Interrupted)?
-            .map_err(ArtifactMethodsError::PayloadStore)?,
-    );
+    let (payloads, spool) = tokio::task::spawn_blocking(move || {
+        let spool = deps.data_folder.ensure_private_folder(&spool_folder)?;
+        let payloads = PayloadStore::new(deps.data_folder, &store_folder)?;
+        Ok::<_, std::io::Error>((Arc::new(payloads), spool))
+    })
+    .await
+    .map_err(ArtifactMethodsError::Interrupted)?
+    .map_err(ArtifactMethodsError::PayloadStore)?;
     let memory_gate = memory_gate();
     let pipeline = Arc::new(ArtifactPipeline::new(
         Arc::clone(&payloads),
-        Arc::new(UploadAdmission::new(spool_folder, volume_free_bytes)),
+        Arc::new(UploadAdmission::new(spool, volume_free_bytes)),
         IngestWorker::new(
             deps.spawner,
             deps.daemon_program,
@@ -318,7 +320,7 @@ mod tests {
             std::fs::write(&spool, bytes).expect("the spool is written");
             methods
                 .payloads
-                .admit(spool, &content_hash, async { Ok(()) })
+                .admit_test_file(spool, &content_hash, async { Ok(()) })
                 .await
                 .expect("the bytes are stored");
             stored.push(content_hash);

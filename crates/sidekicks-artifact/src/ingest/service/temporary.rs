@@ -11,15 +11,14 @@ use sidekicks_contracts::artifacts::ingest::{
     ArtifactIngestStartResponse, ArtifactIngestWriteRequest, ArtifactIngestWriteResponse,
 };
 use sidekicks_contracts::artifacts::operations::IngestStreamInvalidReason;
-use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::id::ClientUuid;
 
-use super::{
-    MAX_INGEST_STREAM_LIFETIME, SPOOL_FILE_MODE, StreamProgress, ingest_id_text, write_chunk,
-};
+use super::{MAX_INGEST_STREAM_LIFETIME, StreamProgress, ingest_id_text, write_chunk};
 use crate::admission::AdmittedUpload;
 use crate::id::mint_artifact_id;
 use crate::payload_store::ContentHash;
 use crate::refusals::{ingest_start_idempotency_conflict, ingest_stream_invalid};
+use crate::spool::Spool;
 use crate::validation::ArtifactPipeline;
 
 pub use crate::refusals::ArtifactError;
@@ -72,22 +71,19 @@ impl TemporaryUploads {
             .admit(declared.saturating_add(reserve), Some(name))
             .await?;
         upload.set_remaining_bytes(declared);
-        let id = mint_uuid_v7().to_string();
-        let path = folder.join(&id);
-        let create = path.clone();
-        tokio::task::spawn_blocking(move || {
-            sidekicks_platforms::create_new_file(&create, SPOOL_FILE_MODE).map(drop)
-        })
-        .await??;
+        let folder = folder.to_owned();
+        let (spool, writer) =
+            tokio::task::spawn_blocking(move || Spool::temporary(&folder)).await??;
+        let id = spool.id().to_owned();
         self.0.insert(
             id.clone(),
             File {
                 key,
                 name: name.to_owned(),
-                path,
+                path: spool.path().to_owned(),
                 declared,
                 opened: Instant::now(),
-                state: State::Writing(upload, Box::default()),
+                state: State::Writing(upload, Box::new(StreamProgress::new(writer, spool))),
             },
         );
         Ok(ArtifactIngestStartResponse {
@@ -132,14 +128,12 @@ impl TemporaryUploads {
         else {
             return Err(ArtifactError::StreamWriteDropped);
         };
-        let path = file.path.clone();
         let declared = file.declared;
         let sequence = request.sequence_number.get();
         let chunk = request.chunk.into_bytes();
-        let (progress, outcome) = tokio::task::spawn_blocking(move || {
-            write_chunk(*progress, &path, declared, sequence, &chunk)
-        })
-        .await?;
+        let (progress, outcome) =
+            tokio::task::spawn_blocking(move || write_chunk(*progress, declared, sequence, &chunk))
+                .await?;
         let reply = outcome.reply(
             request.ingest_id,
             progress.received_bytes,

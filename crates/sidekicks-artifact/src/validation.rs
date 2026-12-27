@@ -14,7 +14,6 @@
 
 use std::error::Error;
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use file_format::FileFormat;
@@ -37,6 +36,7 @@ use crate::manifest_write::{PublishedManifest, published_manifest_write};
 use crate::payload_store::PayloadStore;
 use crate::picture_size::{PictureFormat, read_picture_size};
 use crate::refusals::ArtifactError;
+use crate::spool::Spool;
 
 // The media type recorded for bytes that are neither a known signature nor UTF-8 text.
 const UNKNOWN_MEDIA_TYPE: &str = "application/octet-stream";
@@ -106,7 +106,7 @@ pub struct ArtifactPipeline {
 /// A spooled file with the format and text classification read as it was written.
 pub(crate) struct SpooledPayload {
     /// The spool file, on the store's volume.
-    pub(crate) spool_path: PathBuf,
+    pub(crate) spool: Arc<Spool>,
     /// The payload's signature, if recognized.
     pub(crate) format: Option<FileFormat>,
     /// Whether the whole payload is valid UTF-8.
@@ -152,11 +152,13 @@ impl ArtifactPipeline {
         staging: Option<WriteStatement>,
     ) -> Result<ArtifactManifest, ArtifactError> {
         if let Some(picture) = payload.format.and_then(PictureFormat::from_file_format) {
-            let path = payload.spool_path.clone();
+            let spool = Arc::clone(&payload.spool);
+            let size = manifest.size_bytes.get();
             manifest.natural_size =
-                tokio::task::spawn_blocking(move || read_picture_size(&path, picture)).await??;
+                tokio::task::spawn_blocking(move || read_picture_size(spool.read(size)?, picture))
+                    .await??;
         }
-        self.store(Some(payload.spool_path), manifest, |manifest| {
+        self.store(Some(payload.spool), manifest, |manifest| {
             let mut write = published_manifest_write(manifest);
             write.statements.extend(staging);
             write.append(appender, cancel_before_queue)
@@ -168,7 +170,7 @@ impl ArtifactPipeline {
     /// keys of both the original and its page. Fails on a storage or publication error.
     pub(crate) async fn store<Recorded, Recording>(
         &self,
-        spool: Option<PathBuf>,
+        spool: Option<Arc<Spool>>,
         manifest: PublishedManifest,
         record: impl FnOnce(PublishedManifest) -> Recording,
     ) -> Result<Recorded, ArtifactError>
@@ -179,7 +181,7 @@ impl ArtifactPipeline {
         let bytes = manifest.size_bytes.get();
         // Never hold a storage key while waiting for admission or running a child.
         let page = if manifest.media_type == FileFormat::PortableDocumentFormat.media_type() {
-            let source = self.payloads.open_file(&hash, bytes, spool.as_deref());
+            let source = self.payloads.open_file(&hash, bytes, spool.as_ref());
             self.worker
                 .first_page(source, bytes, Arc::clone(&self.admission))
                 .await
@@ -189,7 +191,7 @@ impl ArtifactPipeline {
         // Keep the nested preview and manifest write out of each producer's future.
         let writing = Box::pin(self.record_with_preview(manifest, page, record));
         match spool {
-            Some(path) => self.payloads.admit(path, &hash, writing).await,
+            Some(spool) => self.payloads.admit(spool, &hash, bytes, writing).await,
             None => self.payloads.reference(&hash, bytes, writing).await,
         }
     }
@@ -203,21 +205,24 @@ impl ArtifactPipeline {
     where
         Recording: Future<Output = Result<Recorded, ArtifactError>>,
     {
-        let Some(mut page) = page else {
+        let Some(page) = page else {
             return record(manifest).await;
         };
         // The only nested acquisition is PDF then PNG. A generated PNG is never itself a PDF.
         let hash = page.content_hash.clone();
-        let path = page.spool.to_path_buf();
         let mut pending = Some((manifest, record));
         let stored = self
             .payloads
-            .admit(path, &hash, async {
-                let (mut manifest, record) = pending.take().expect("the store records once");
-                page.spool.disable_cleanup(true);
-                manifest.preview = Some(page);
-                record(manifest).await
-            })
+            .admit(
+                Arc::clone(&page.spool),
+                &hash,
+                page.size_bytes.get(),
+                async {
+                    let (mut manifest, record) = pending.take().expect("the store records once");
+                    manifest.preview = Some(page);
+                    record(manifest).await
+                },
+            )
             .await;
         match (pending, stored) {
             // A failure moving the PNG leaves the producer's single write available.

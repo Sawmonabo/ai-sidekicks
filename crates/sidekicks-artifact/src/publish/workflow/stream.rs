@@ -20,7 +20,6 @@ use sidekicks_std::utf8_stream::Utf8Check;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workflow::engine::ports::artifacts::{ArtifactSource, ArtifactStream, StepArtifact};
-use tempfile::TempPath;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _, ReadBuf};
 use tokio_util::sync::CancellationToken;
@@ -30,11 +29,10 @@ use crate::id::mint_artifact_id;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
 use crate::manifest_write::{check_artifact_owner, published_manifest_write};
 use crate::payload_store::{ContentHash, changed_payload};
-use crate::publish::{
-    ArtifactPublishService, DaemonPayload, open_spool, produced_media_type, remove_spool,
-};
+use crate::publish::{ArtifactPublishService, DaemonPayload, produced_media_type};
 use crate::read::read_step_attachment;
 use crate::refusals::ArtifactError;
+use crate::spool::Spool;
 use crate::validation::{FILE_NAME_MEMBER, keep_leading_bytes, normalize_file_name};
 
 struct CheckedPayload {
@@ -166,36 +164,27 @@ impl ArtifactPublishService {
         let pipeline = Arc::clone(&self.pipeline);
         tokio::spawn(async move {
             let result = pipeline
-                .store(
-                    spool.as_ref().map(|path| path.to_path_buf()),
-                    manifest,
-                    |manifest| {
-                        let mut publication = published_manifest_write(manifest);
-                        if is_tab {
-                            // A deletion may have committed while the tab was being spooled.
-                            publication.statements.push(WriteStatement {
-                                sql: Cow::Borrowed(
-                                    "SELECT 1 FROM workflow_runs WHERE id = ?1 AND session_id = ?2",
-                                ),
-                                bindings: StatementBindings::Positional(vec![
-                                    run_id.to_string().into(),
-                                    session_id.to_string().into(),
-                                ]),
-                                expected_row_count: Some(1),
-                            });
-                        }
-                        publication.append(&appender, Some(cancel.clone().into()))
-                    },
-                )
+                .store(spool.clone(), manifest, |manifest| {
+                    let mut publication = published_manifest_write(manifest);
+                    if is_tab {
+                        // A deletion may have committed while the tab was being spooled.
+                        publication.statements.push(WriteStatement {
+                            sql: Cow::Borrowed(
+                                "SELECT 1 FROM workflow_runs WHERE id = ?1 AND session_id = ?2",
+                            ),
+                            bindings: StatementBindings::Positional(vec![
+                                run_id.to_string().into(),
+                                session_id.to_string().into(),
+                            ]),
+                            expected_row_count: Some(1),
+                        });
+                    }
+                    publication.append(&appender, Some(cancel.clone().into()))
+                })
                 .await;
-            let result = if let Some(mut path) = spool {
-                path.disable_cleanup(true);
-                match result {
-                    Err(failure) => Err(remove_spool(path.to_path_buf(), failure).await),
-                    success => success,
-                }
-            } else {
-                result
+            let result = match (spool, result) {
+                (Some(spool), Err(failure)) => Err(spool.failed(failure).await),
+                (_, result) => result,
             };
             if cancel.is_cancelled()
                 && let Err(error @ ArtifactError::WithCleanup(_)) = &result
@@ -222,13 +211,14 @@ impl ArtifactPublishService {
         expected: Option<u64>,
         name: &str,
         mime_type: &str,
-    ) -> Result<(ContentHash, SafeInt<0>, Option<TempPath>, NonEmptyText), PortError> {
+    ) -> Result<(ContentHash, SafeInt<0>, Option<Arc<Spool>>, NonEmptyText), PortError> {
         let upload = self
             .pipeline
             .admission
             .admit(expected.unwrap_or_default(), Some(name))
             .await?;
-        let (path, mut file) = open_spool(self.pipeline.admission.spool_folder()).await?;
+        let (spool, writer) = self.pipeline.admission.open_spool().await?;
+        let mut file = File::from_std(writer);
         let mut hash = Sha256::new();
         let mut utf8 = mime_type
             .ends_with("charset=utf-8")
@@ -284,7 +274,7 @@ impl ArtifactPublishService {
         Ok((
             ContentHash::of_sha256(&hash.finalize()),
             size,
-            Some(path),
+            Some(spool),
             media_type,
         ))
     }

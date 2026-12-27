@@ -201,7 +201,7 @@ async fn each_refused_file_carries_its_own_cause() {
     let small_volume = staging_store(
         &store,
         Arc::new(UploadAdmission::new(
-            folder.path().join("small-spool"),
+            crate::test_store::test_spool(folder.path()),
             |_folder| Ok(SMALL_VOLUME_FREE_BYTES),
         )),
     );

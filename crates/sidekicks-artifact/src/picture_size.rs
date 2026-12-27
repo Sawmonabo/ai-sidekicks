@@ -22,7 +22,6 @@
 
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek};
-use std::path::Path;
 
 use file_format::FileFormat;
 use image::metadata::Orientation;
@@ -106,14 +105,14 @@ pub(crate) struct WebpAnimation {
     loops: image_webp::LoopCount,
 }
 
-/// The size of the `format` picture stored at `path`, or `None` when its header cannot be read
+/// The size of the `format` picture in the selected file, or `None` when its header cannot be read
 /// within [`PICTURE_METADATA_MAX_BYTES`]. Blocks while it reads the file; fails only when the file
 /// cannot be opened or read.
 pub(crate) fn read_picture_size(
-    path: &Path,
+    file: File,
     format: PictureFormat,
 ) -> io::Result<Option<ArtifactPictureSize>> {
-    Ok(read_picture_header(File::open(path)?, format)?.map(|header| header.size))
+    Ok(read_picture_header(file, format)?.map(|header| header.size))
 }
 
 /// Reads the header once, including the animation data needed by the cover worker.
@@ -186,8 +185,8 @@ fn png_decoder<Input: io::BufRead + io::Seek>(input: Input) -> png::Decoder<Inpu
 
 /// Checks the worker's still PNG through its end chunk without decoding pixels in the daemon.
 /// Returns no size for a malformed answer and fails if the spool cannot be opened.
-pub(crate) fn read_generated_png(path: &Path) -> io::Result<Option<ArtifactPictureSize>> {
-    let mut file = BufReader::new(File::open(path)?);
+pub(crate) fn read_generated_png(file: File) -> io::Result<Option<ArtifactPictureSize>> {
+    let mut file = BufReader::new(file);
     let Ok(mut reader) = png_decoder(&mut file).read_info() else {
         return Ok(None);
     };
@@ -511,8 +510,11 @@ mod tests {
         let path = folder.path().join("picture");
         std::fs::write(&path, bytes).expect("the test writes the picture");
         let format = PictureFormat::from_file_format(detect_media_type(bytes)?)?;
-        read_picture_size(&path, format)
-            .expect("the test's file opens")
-            .map(|size| (size.width.get(), size.height.get()))
+        read_picture_size(
+            std::fs::File::open(&path).expect("the test opens the picture"),
+            format,
+        )
+        .expect("the test's file opens")
+        .map(|size| (size.width.get(), size.height.get()))
     }
 }

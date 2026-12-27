@@ -278,7 +278,7 @@ async fn store_version(
     let spool = fixture.home.path().join(format!("spool-{version_number}"));
     std::fs::write(&spool, bytes).expect("the spool is written");
     payloads
-        .admit(spool, &content_hash, async { Ok(()) })
+        .admit_test_file(spool, &content_hash, async { Ok(()) })
         .await
         .expect("the bytes are stored");
     let manifest_id = mint_uuid_v7().to_string();

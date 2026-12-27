@@ -334,9 +334,10 @@ async fn fixture() -> Fixture {
     let memory_gate = test_memory_gate();
     let pipeline = Arc::new(ArtifactPipeline::new(
         payloads,
-        Arc::new(UploadAdmission::new(home.path().join("spool"), |_folder| {
-            Ok(1 << 30)
-        })),
+        Arc::new(UploadAdmission::new(
+            sidekicks_artifact::test_store::test_spool(home.path()),
+            |_folder| Ok(1 << 30),
+        )),
         IngestWorker::new(
             spawner.clone(),
             daemon_program.clone(),

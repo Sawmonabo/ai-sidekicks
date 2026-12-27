@@ -17,7 +17,6 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
-use tempfile::TempPath;
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
 use super::{StagedAttachmentStore, open_file};
@@ -25,13 +24,13 @@ use crate::admission::AdmittedUpload;
 use crate::detection::detect_media_type;
 use crate::ingest::service::in_process::{Spooled, copy_source};
 use crate::picture_size::{PictureFormat, read_picture_size};
-use crate::publish::open_spool;
 use crate::refusals::ArtifactError;
+use crate::spool::Spool;
 use crate::validation::SpooledPayload;
 
 struct Preview {
     reader: tokio::fs::File,
-    _path: TempPath,
+    _spool: Arc<Spool>,
     _upload: AdmittedUpload,
     remaining: Option<u64>,
     size_bytes: SafeInt<0>,
@@ -60,8 +59,7 @@ impl StagedAttachmentStore {
             .map_err(|cause| refused().with_detail(cause))?;
         let pipeline = &self.ingest.pipeline;
         let upload = pipeline.admission.admit(source.size_bytes, None).await?;
-        let (spool, file) = open_spool(pipeline.admission.spool_folder()).await?;
-        let mut file = file.into_std().await;
+        let (spool, mut file) = pipeline.admission.open_spool().await?;
         let (mut spool, copy) = tokio::task::spawn_blocking(move || {
             let copy = copy_source(source.reader, &mut file, source.size_bytes, None);
             (spool, copy)
@@ -81,13 +79,16 @@ impl StagedAttachmentStore {
         let format = detect_media_type(&leading_bytes);
         let mut natural_size =
             if let Some(picture) = format.and_then(PictureFormat::from_file_format) {
-                let path = spool.to_path_buf();
-                tokio::task::spawn_blocking(move || read_picture_size(&path, picture)).await??
+                let selected = Arc::clone(&spool);
+                tokio::task::spawn_blocking(move || {
+                    read_picture_size(selected.read(size_bytes)?, picture)
+                })
+                .await??
             } else {
                 None
             };
         let mime_type = SpooledPayload {
-            spool_path: spool.to_path_buf(),
+            spool: Arc::clone(&spool),
             format,
             is_utf8,
             declared_media_type: None,
@@ -131,11 +132,13 @@ impl StagedAttachmentStore {
                 content_hash = page.content_hash;
                 size_bytes = page.size_bytes.get();
                 spool = page.spool;
-            } else {
-                size_bytes = 0;
             }
         }
-        let mut reader = tokio::fs::File::open(&spool).await?;
+        let mut reader = spool.reader(size_bytes).await?;
+        if mime_type == "application/pdf" && page_count.is_none() {
+            // No preview was drawn. Do not send the original PDF as its preview.
+            size_bytes = 0;
+        }
         let remaining = if natural_size.is_some() || mime_type == "application/pdf" {
             size_bytes
         } else {
@@ -147,7 +150,7 @@ impl StagedAttachmentStore {
         };
         Ok(Box::new(Preview {
             reader,
-            _path: spool,
+            _spool: spool,
             _upload: upload,
             remaining: Some(remaining),
             size_bytes: SafeInt::new(size_bytes).ok_or_else(refused)?,

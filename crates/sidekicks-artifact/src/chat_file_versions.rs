@@ -51,6 +51,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_std::utf8_stream::Utf8Check;
+use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::appender::SessionEventAppender;
@@ -67,8 +68,8 @@ use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::manifest_write::{ChatFolderPath, PublishedManifest, manifest_created_at};
 use crate::payload_store::{ContentHash, PayloadStore, copy_checked};
-use crate::publish::{SPOOL_FILE_MODE, new_spool_path, remove_spool};
 use crate::refusals::ArtifactError;
+use crate::spool::Spool;
 use crate::validation::{ArtifactPipeline, SpooledPayload, file_name_metadata, keep_leading_bytes};
 
 use self::folder::ChatFolder;
@@ -191,14 +192,6 @@ enum ResolvedClaim {
 struct SpooledFile {
     payload: SpooledPayload,
     content_hash: ContentHash,
-    size_bytes: SafeInt<0>,
-}
-
-/// What a copy into the spool counted as it went.
-struct SpoolCopy {
-    content_hash: ContentHash,
-    leading_bytes: Vec<u8>,
-    is_utf8: bool,
     size_bytes: SafeInt<0>,
 }
 
@@ -406,16 +399,13 @@ impl ChatFileVersions {
         } else {
             None
         };
-        let spool_path = guest.as_ref().map_or_else(
-            || new_spool_path(self.pipeline.admission.spool_folder()),
-            |file| file.payload.spool_path.clone(),
-        );
-        let checked_path = spool_path.clone();
+        let folder = self.pipeline.admission.spool.clone();
         let root = key.0.root.clone();
         let relative = PathBuf::from(key.1.as_str());
-        let checked = tokio::task::spawn_blocking(move || {
+        let (version, copy) = tokio::task::spawn_blocking(move || {
             if let Some(copy) = guest {
-                let file = open_guest_spool(&checked_path)?;
+                let original = copy.payload.spool.read(copy.size_bytes.get())?;
+                let file = ManagedFile::from_open(original)?.ok_or(io::ErrorKind::InvalidData)?;
                 let version = claimed_version(text, file, is_explained, compare_only)?;
                 return Ok::<_, io::Error>((version, Some(copy)));
             }
@@ -424,19 +414,12 @@ impl ChatFileVersions {
             };
             let mut copy = None;
             let version = claimed_version(text, file, is_explained, |input| {
-                let copied = copy_into_spool(input, &checked_path)?;
-                copy = Some(copied.at(checked_path));
+                copy = Some(copy_into_spool(input, folder)?);
                 Ok(())
             })?;
             Ok((version, copy))
         })
-        .await
-        .map_err(ArtifactError::from)
-        .and_then(|result| result.map_err(ArtifactError::from));
-        let (version, copy) = match checked {
-            Ok(result) => result,
-            Err(error) => return Err(remove_spool(spool_path, error).await),
-        };
+        .await??;
         let write = match version {
             ClaimedVersion::Disk => {
                 let copy = copy.expect("a matching file was copied");
@@ -445,8 +428,8 @@ impl ChatFileVersions {
             ClaimedVersion::Rebuilt(reader) => Some(PathWrite::ToolResult(reader)),
             ClaimedVersion::Nothing => None,
         };
-        if copy.is_some() {
-            remove_unneeded_spool(spool_path).await?;
+        if let Some(copy) = copy {
+            copy.payload.spool.discard().await?;
         }
         Ok(write)
     }
@@ -498,7 +481,7 @@ impl ChatFileVersions {
             Ok(version) => version,
             Err(error) => {
                 return Err(match write {
-                    PathWrite::Spooled(file) => remove_spool(file.payload.spool_path, error).await,
+                    PathWrite::Spooled(file) => file.payload.spool.failed(error).await,
                     _ => error,
                 });
             }
@@ -533,9 +516,10 @@ impl ChatFileVersions {
             && matches!(newest, Some((hash, ManagedWorkspaceWriteKind::File))
                 if hash == spooled.content_hash)
         {
-            return remove_unneeded_spool(spooled.payload.spool_path).await;
+            spooled.payload.spool.discard().await?;
+            return Ok(());
         }
-        let spool_path = spooled.payload.spool_path.clone();
+        let spool = Arc::clone(&spooled.payload.spool);
         let manifest = PublishedManifest {
             artifact_id: mint_artifact_id(),
             session_id,
@@ -568,7 +552,7 @@ impl ChatFileVersions {
                 }
                 Ok(())
             }
-            Err(failure) => Err(remove_spool(spool_path, failure).await),
+            Err(failure) => Err(spool.failed(failure).await),
         }
     }
 
@@ -608,15 +592,8 @@ impl ChatFileVersions {
         &self,
         source: impl Read + Send + 'static,
     ) -> Result<SpooledFile, ArtifactError> {
-        let spool_path = new_spool_path(self.pipeline.admission.spool_folder());
-        let written_path = spool_path.clone();
-        let copied =
-            tokio::task::spawn_blocking(move || copy_into_spool(source, &written_path)).await;
-        match copied {
-            Ok(Ok(spooled)) => Ok(spooled.at(spool_path)),
-            Ok(Err(failure)) => Err(remove_spool(spool_path, failure.into()).await),
-            Err(interrupted) => Err(remove_spool(spool_path, interrupted.into()).await),
-        }
+        let folder = self.pipeline.admission.spool.clone();
+        Ok(tokio::task::spawn_blocking(move || copy_into_spool(source, folder)).await??)
     }
 
     // The chat a write only the watch reports is recorded on: the folder's earliest live holder,
@@ -730,58 +707,32 @@ impl ResolvedClaim {
     }
 }
 
-impl SpoolCopy {
-    fn at(self, spool_path: PathBuf) -> SpooledFile {
-        SpooledFile {
-            payload: SpooledPayload {
-                spool_path,
-                format: detect_media_type(&self.leading_bytes),
-                is_utf8: self.is_utf8,
-                declared_media_type: None,
-            },
-            content_hash: self.content_hash,
-            size_bytes: self.size_bytes,
-        }
-    }
-}
-
-// The spool supplied this name. Losing its bytes is a storage error.
-fn open_guest_spool(path: &Path) -> io::Result<ManagedFile> {
-    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-    ManagedFile::open(folder, Path::new(name))?.ok_or_else(|| io::ErrorKind::NotFound.into())
-}
-
-// Copies `source` into a new private file at `spool_path`, hashing it, keeping its leading bytes
-// and checking it is UTF-8 as each chunk lands.
-fn copy_into_spool(mut source: impl Read, spool_path: &Path) -> io::Result<SpoolCopy> {
-    sidekicks_platforms::create_private_folder(
-        spool_path
-            .parent()
-            .expect("a spool file sits in the spool folder"),
-    )?;
-    let mut spool = sidekicks_platforms::create_new_file(spool_path, SPOOL_FILE_MODE)?;
+// Count, hash and classify the exact bytes copied from a version or tool claim.
+fn copy_into_spool(mut source: impl Read, folder: StoredTree) -> io::Result<SpooledFile> {
     let mut utf8 = Utf8Check::default();
     let mut leading_bytes = Vec::new();
-    let mut size_bytes: u64 = 0;
-    let digest = copy_with_sha256(&mut source, &mut spool, |chunk| {
-        utf8.feed(chunk);
-        keep_leading_bytes(&mut leading_bytes, chunk);
-        size_bytes += u64::try_from(chunk.len()).expect("a chunk's length fits a u64");
+    let mut size_bytes = 0_u64;
+    let (spool, (digest, size_bytes)) = Spool::copy(folder, |file| {
+        let digest = copy_with_sha256(&mut source, file, |chunk| {
+            utf8.feed(chunk);
+            keep_leading_bytes(&mut leading_bytes, chunk);
+            size_bytes += u64::try_from(chunk.len()).expect("a chunk's length fits a u64");
+        })?;
+        file.sync_all()?;
+        let size = SafeInt::new(size_bytes)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::FileTooLarge, "a file past 2^53 bytes"))?;
+        Ok((digest, size))
     })?;
-    spool.sync_all()?;
-    Ok(SpoolCopy {
+    Ok(SpooledFile {
+        payload: SpooledPayload {
+            spool,
+            format: detect_media_type(&leading_bytes),
+            is_utf8: utf8.is_utf8(),
+            declared_media_type: None,
+        },
         content_hash: ContentHash::of_sha256(&digest),
-        leading_bytes,
-        is_utf8: utf8.is_utf8(),
-        size_bytes: SafeInt::new(size_bytes)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::FileTooLarge, "a file past 2^53 bytes"))?,
+        size_bytes,
     })
-}
-
-// Discard a mismatching tool copy or a duplicate of the newest version.
-async fn remove_unneeded_spool(spool_path: PathBuf) -> Result<(), ArtifactError> {
-    Ok(tokio::task::spawn_blocking(move || std::fs::remove_file(spool_path)).await??)
 }
 
 #[cfg(test)]

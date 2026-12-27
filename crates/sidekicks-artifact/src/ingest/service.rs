@@ -18,9 +18,8 @@
 //!   by their lifetime and a count, past which the oldest is let go. A stream dies with the daemon,
 //!   and its spool is reaped once unwritten for long enough.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
@@ -35,13 +34,12 @@ use sidekicks_contracts::artifacts::operations::IngestStreamInvalidReason;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
 use sidekicks_ipc::registry::CallOrigin;
 use sidekicks_platforms::WallClock;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
@@ -62,11 +60,11 @@ use crate::ingest::limits::{
 };
 use crate::manifest_write::{PublishedManifest, check_artifact_owner, manifest_created_at};
 use crate::payload_store::ContentHash;
-use crate::publish::SPOOL_FILE_MODE;
 use crate::refusals::{
     ArtifactError, artifact_too_large_past_declared, ingest_start_idempotency_conflict,
     ingest_stream_invalid,
 };
+use crate::spool::Spool;
 use crate::validation::{
     ArtifactPipeline, SpooledPayload, attachment_metadata, keep_leading_bytes, normalize_file_name,
 };
@@ -91,8 +89,10 @@ struct StartRecord {
 }
 
 /// What a stream has written so far; taken out while a chunk is written on the blocking pool.
-#[derive(Default)]
 struct StreamProgress {
+    writer: std::fs::File,
+    // A canceled chunk keeps its claim until this writer closes.
+    spool: Arc<Spool>,
     content_hash: Sha256,
     utf8: Utf8Check,
     leading_bytes: Vec<u8>,
@@ -100,6 +100,21 @@ struct StreamProgress {
     received_bytes: u64,
     /// The SHA-256 of the last chunk appended, which a resend is compared against.
     last_chunk_digest: Option<[u8; 32]>,
+}
+
+impl StreamProgress {
+    fn new(writer: std::fs::File, spool: Arc<Spool>) -> Self {
+        Self {
+            writer,
+            spool,
+            content_hash: Sha256::new(),
+            utf8: Utf8Check::default(),
+            leading_bytes: Vec::new(),
+            next_sequence_number: 0,
+            received_bytes: 0,
+            last_chunk_digest: None,
+        }
+    }
 }
 
 /// A stream taking chunks.
@@ -115,10 +130,9 @@ struct OpenStream {
     /// The stream's place among the open uploads and the room it has yet to write.
     upload: AdmittedUpload,
     opened_at: SystemTime,
-    spool_path: PathBuf,
-    /// `None` while a call holding the stream writes a chunk, and for good once such a call was
-    /// dropped before it put the progress back.
+    /// Taken by a write or completion. Close the writer before releasing the spool.
     progress: Option<StreamProgress>,
+    spool: Arc<Spool>,
 }
 
 /// A stream whose completion committed, held only to answer a resent completion.
@@ -245,13 +259,8 @@ impl ArtifactIngestService {
             .admission
             .admit(declared_size_bytes, Some(file_name.as_str()))
             .await?;
-        let ingest_id = mint_uuid_v7().to_string();
-        let spool_path = self.pipeline.admission.spool_folder().join(&ingest_id);
-        let created_path = spool_path.clone();
-        tokio::task::spawn_blocking(move || {
-            sidekicks_platforms::create_new_file(&created_path, SPOOL_FILE_MODE).map(drop)
-        })
-        .await??;
+        let (spool, writer) = self.pipeline.admission.open_spool().await?;
+        let ingest_id = spool.id().to_owned();
         let mut registry = self.lock_registry();
         registry.start_keys.insert(
             start_key.clone(),
@@ -275,8 +284,8 @@ impl ArtifactIngestService {
                 declared_size_bytes,
                 upload,
                 opened_at: self.clock.now(),
-                spool_path,
-                progress: Some(StreamProgress::default()),
+                progress: Some(StreamProgress::new(writer, Arc::clone(&spool))),
+                spool,
             })),
         );
         Ok(ArtifactIngestStartResponse {
@@ -311,7 +320,6 @@ impl ArtifactIngestService {
                 Ok(IngestStream::Open(stream)) => match stream.progress.take() {
                     Some(progress) => Ok((
                         progress,
-                        stream.spool_path.clone(),
                         stream.declared_size_bytes,
                         stream.file_name.clone(),
                     )),
@@ -319,7 +327,7 @@ impl ArtifactIngestService {
                 },
             }
         };
-        let (progress, spool_path, declared_size_bytes, file_name) = match taken {
+        let (progress, declared_size_bytes, file_name) = match taken {
             Ok(taken) => taken,
             Err(gone) => return Err(self.refuse_gone(&ingest_id, gone).await),
         };
@@ -328,13 +336,7 @@ impl ArtifactIngestService {
         let sequence_number = request.sequence_number.get();
         let chunk = request.chunk.into_bytes();
         let written = tokio::task::spawn_blocking(move || {
-            write_chunk(
-                progress,
-                &spool_path,
-                declared_size_bytes,
-                sequence_number,
-                &chunk,
-            )
+            write_chunk(progress, declared_size_bytes, sequence_number, &chunk)
         })
         .await;
         let (progress, outcome) = match written {
@@ -440,12 +442,12 @@ impl ArtifactIngestService {
                         let content_hash =
                             ContentHash::of_sha256(&progress.content_hash.clone().finalize());
                         let payload = SpooledPayload {
-                            spool_path: stream.spool_path.clone(),
+                            spool: Arc::clone(&stream.spool),
                             format: detect_media_type(&progress.leading_bytes),
                             is_utf8: progress.utf8.is_utf8(),
                             declared_media_type: stream.declared_media_type.clone(),
                         };
-                        Ok(Some((
+                        let completion = (
                             PublishedManifest {
                                 artifact_id: mint_artifact_id(),
                                 session_id: stream.session_id,
@@ -466,7 +468,10 @@ impl ArtifactIngestService {
                             },
                             payload,
                             stream.file_name.clone(),
-                        )))
+                        );
+                        // No further appends. Windows requires the writer closed before rename.
+                        stream.progress = None;
+                        Ok(Some(completion))
                     }
                 },
             }
@@ -489,6 +494,7 @@ impl ArtifactIngestService {
         let staging = match accept(&manifest) {
             Ok(staging) => staging,
             Err(refusal) => {
+                drop(payload);
                 let removed = self.lock_registry().remove(&ingest_id);
                 if let Some(stream) = removed {
                     delete_spool_of(stream).await?;
@@ -608,8 +614,8 @@ impl ArtifactIngestService {
                     None
                 }
             };
-            if let Some(spool_path) = removed.and_then(spool_of) {
-                let deleted = run_blocking(move || remove_spool(&spool_path)).await;
+            if let Some(spool) = removed.and_then(spool_of) {
+                let deleted = run_blocking(move || spool.remove_last()).await;
                 outcomes.push(
                     deleted
                         .map_err(io::Error::other)
@@ -679,12 +685,11 @@ impl ArtifactIngestService {
     // Deletes every spool no stream holds that has gone unwritten past its time to live, and
     // answers the spool folder's entries it examined and each failure it met.
     async fn reap_abandoned_spools(&self) -> Result<(u64, Vec<io::Error>), JoinError> {
-        let held_ids: HashSet<String> = self.lock_registry().streams.keys().cloned().collect();
-        let spool_folder = self.pipeline.admission.spool_folder().to_owned();
+        let folder = self.pipeline.admission.spool.clone();
         let Some(reap_before) = self.clock.now().checked_sub(ABANDONED_SPOOL_TTL) else {
             return Ok((0, Vec::new()));
         };
-        run_blocking(move || remove_abandoned_spools(&spool_folder, &held_ids, reap_before)).await
+        run_blocking(move || crate::spool::reap(&folder, reap_before)).await
     }
 
     fn lock_registry(&self) -> MutexGuard<'_, Registry> {
@@ -750,7 +755,6 @@ impl ChunkOutcome {
 // Decides what one chunk does to its stream and, when it extends it, appends, hashes and checks it.
 fn write_chunk(
     mut progress: StreamProgress,
-    spool_path: &Path,
     declared_size_bytes: u64,
     sequence_number: u64,
     chunk: &ByteBuffer,
@@ -768,10 +772,10 @@ fn write_chunk(
     if progress.received_bytes + chunk_bytes > declared_size_bytes {
         return (progress, ChunkOutcome::PastDeclared);
     }
-    let appended = std::fs::OpenOptions::new()
-        .append(true)
-        .open(spool_path)
-        .and_then(|mut spool| spool.write_all(chunk));
+    let appended = progress
+        .spool
+        .read(progress.received_bytes)
+        .and_then(|_| progress.writer.write_all(chunk));
     if let Err(failure) = appended {
         return (progress, ChunkOutcome::Failed(failure));
     }
@@ -811,57 +815,18 @@ fn hold_completed(registry: &mut Registry, ingest_id: String) {
 
 // Deletes an ended stream's spool, once its place and reservation are given back.
 async fn delete_spool_of(stream: IngestStream) -> Result<(), io::Error> {
-    let Some(spool_path) = spool_of(stream) else {
+    let Some(spool) = spool_of(stream) else {
         return Ok(());
     };
-    tokio::task::spawn_blocking(move || remove_spool(&spool_path))
-        .await
-        .map_err(io::Error::other)?
+    spool.discard().await
 }
 
-// The spool an ended stream leaves behind; a completed stream's spool moved into the store.
-fn spool_of(stream: IngestStream) -> Option<PathBuf> {
+// A completed stream's spool already moved into the store.
+fn spool_of(stream: IngestStream) -> Option<Arc<Spool>> {
     match stream {
-        IngestStream::Open(stream) => Some(stream.spool_path),
+        IngestStream::Open(stream) => Some(stream.spool),
         IngestStream::Completed(_) => None,
     }
-}
-
-// Deletes a spool, one already gone counting as deleted.
-fn remove_spool(spool_path: &Path) -> io::Result<()> {
-    std::fs::remove_file(spool_path).none_if_missing().map(drop)
-}
-
-// Removes each spool in `spool_folder` that `held_ids` does not name and that was last written
-// before `reap_before`, and answers the entries it examined and each failure; one its stream
-// removed while this pass looked is skipped.
-fn remove_abandoned_spools(
-    spool_folder: &Path,
-    held_ids: &HashSet<String>,
-    reap_before: SystemTime,
-) -> (u64, Vec<io::Error>) {
-    let entries = match std::fs::read_dir(spool_folder).none_if_missing() {
-        Ok(Some(entries)) => entries,
-        Ok(None) => return (0, Vec::new()),
-        Err(failure) => return (0, vec![failure]),
-    };
-    let mut examined = 0_u64;
-    let mut failures = Vec::new();
-    for entry in entries {
-        examined += 1;
-        let removal = entry.and_then(|entry| {
-            if held_ids.contains(entry.file_name().to_string_lossy().as_ref())
-                || entry.metadata()?.modified()? >= reap_before
-            {
-                return Ok(());
-            }
-            std::fs::remove_file(entry.path())
-        });
-        if let Err(failure) = removal.none_if_missing() {
-            failures.push(failure);
-        }
-    }
-    (examined, failures)
 }
 
 // An ingest id as the wire carries it.

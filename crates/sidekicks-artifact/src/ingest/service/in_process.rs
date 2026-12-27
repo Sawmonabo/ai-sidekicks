@@ -3,7 +3,7 @@
 //! a spool rather than sent in chunks.
 
 use std::io::{self, Read, Write as _};
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::artifacts::id::ArtifactId;
@@ -18,14 +18,14 @@ use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::appender::SessionEventAppendError;
 
-use super::{ArtifactIngestService, SPOOL_FILE_MODE, remove_spool};
+use super::ArtifactIngestService;
 use crate::detection::detect_media_type;
 use crate::id::mint_artifact_id;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
 use crate::manifest_write::{PublishedManifest, check_artifact_owner, manifest_created_at};
 use crate::payload_store::ContentHash;
-use crate::publish::new_spool_path;
 use crate::refusals::ArtifactError;
+use crate::spool::Spool;
 use crate::validation::{
     SpooledPayload, attachment_metadata, keep_leading_bytes, normalize_file_name,
 };
@@ -132,10 +132,9 @@ impl ArtifactIngestService {
             .admission
             .admit(size_bytes, Some(file_name.as_str()))
             .await?;
-        let spool_path = new_spool_path(self.pipeline.admission.spool_folder());
-        let copied_path = spool_path.clone();
+        let folder = self.pipeline.admission.spool.clone();
         let before_copy = cancel_before_queue.clone();
-        let spooled = tokio::task::spawn_blocking(move || {
+        let (spool, spooled) = tokio::task::spawn_blocking(move || {
             if before_copy
                 .as_ref()
                 .is_some_and(AppendCancellation::is_canceled)
@@ -144,39 +143,40 @@ impl ArtifactIngestService {
                     EventAppendError::Canceled,
                 )));
             }
-            spool_source(source, &copied_path, size_bytes, before_copy.as_ref())
+            let (spool, mut writer) = Spool::create(folder)?;
+            let written = copy_source(source, &mut writer, size_bytes, before_copy.as_ref());
+            Ok((spool, written))
         })
-        .await;
+        .await??;
         let (content_hash, leading_bytes, is_utf8, copied_bytes) = match spooled {
-            Ok(Ok(Spooled::Whole {
+            Ok(Spooled::Whole {
                 content_hash,
                 leading_bytes,
                 is_utf8,
                 size_bytes,
-            })) => (content_hash, leading_bytes, is_utf8, size_bytes),
-            Ok(Ok(Spooled::SourceFailed(failure))) => {
-                return discard_spool(spool_path, InProcessIngest::SourceFailed(failure)).await;
+            }) => (content_hash, leading_bytes, is_utf8, size_bytes),
+            Ok(Spooled::SourceFailed(failure)) => {
+                spool.discard().await?;
+                return Ok(InProcessIngest::SourceFailed(failure));
             }
-            Ok(Ok(Spooled::SourceChanged)) => {
-                return discard_spool(spool_path, InProcessIngest::SourceChanged).await;
+            Ok(Spooled::SourceChanged) => {
+                spool.discard().await?;
+                return Ok(InProcessIngest::SourceChanged);
             }
-            Ok(Err(failure)) => {
-                return Err(fail_with_spool_discarded(spool_path, failure).await);
-            }
-            Err(interrupted) => {
-                return Err(fail_with_spool_discarded(spool_path, interrupted.into()).await);
-            }
+            Err(error) => return Err(spool.failed(error).await),
         };
         upload.set_remaining_bytes(0);
         let payload = SpooledPayload {
-            spool_path: spool_path.clone(),
+            spool: Arc::clone(&spool),
             format: detect_media_type(&leading_bytes),
             is_utf8,
             declared_media_type: None,
         };
         let media_type = payload.media_type();
         if let Some(refusal) = refuse(&media_type, copied_bytes) {
-            return discard_spool(spool_path, InProcessIngest::Refused(refusal)).await;
+            drop(payload);
+            spool.discard().await?;
+            return Ok(InProcessIngest::Refused(refusal));
         }
         let artifact_id = mint_artifact_id();
         let manifest = PublishedManifest {
@@ -208,7 +208,7 @@ impl ArtifactIngestService {
             )
             .await
         {
-            return Err(fail_with_spool_discarded(spool_path, failure).await);
+            return Err(spool.failed(failure).await);
         }
         Ok(InProcessIngest::Stored(IngestedCopy {
             artifact_id,
@@ -217,18 +217,6 @@ impl ArtifactIngestService {
             size_bytes: copied_bytes,
         }))
     }
-}
-
-// Copies `source` into a new spool at `spool_path`, hashing, checking and keeping the leading
-// bytes of each read as the stream's chunks are. Fails only as the spool's own writes do.
-fn spool_source(
-    source: Box<dyn Read + Send>,
-    spool_path: &Path,
-    size_bytes: u64,
-    cancellation: Option<&AppendCancellation>,
-) -> Result<Spooled, ArtifactError> {
-    let mut spool = sidekicks_platforms::create_new_file(spool_path, SPOOL_FILE_MODE)?;
-    copy_source(source, &mut spool, size_bytes, cancellation)
 }
 
 /// Copy, type and hash a local pick into an already opened private spool.
@@ -274,24 +262,4 @@ pub(crate) fn copy_source(
         is_utf8: utf8.is_utf8(),
         size_bytes: copied_bytes,
     })
-}
-
-// Deletes a spool nothing will store and answers `outcome`, or the deletion's failure.
-async fn discard_spool<Outcome>(
-    spool_path: PathBuf,
-    outcome: Outcome,
-) -> Result<Outcome, ArtifactError> {
-    tokio::task::spawn_blocking(move || remove_spool(&spool_path)).await??;
-    Ok(outcome)
-}
-
-// `failure`, with the failure of deleting its spool beside it when that failed too.
-async fn fail_with_spool_discarded(spool_path: PathBuf, failure: ArtifactError) -> ArtifactError {
-    let removal = tokio::task::spawn_blocking(move || remove_spool(&spool_path)).await;
-    let cleanup_failures = match removal {
-        Ok(Ok(())) => Vec::new(),
-        Ok(Err(removal_failure)) => vec![removal_failure],
-        Err(interrupted) => vec![io::Error::other(interrupted)],
-    };
-    failure.with_cleanup_failures(cleanup_failures, "copying into the artifact store")
 }

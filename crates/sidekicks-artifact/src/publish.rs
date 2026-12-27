@@ -15,8 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
+use std::io::Write as _;
 use std::sync::Arc;
 
 use bytes::Bytes as ByteBuffer;
@@ -30,15 +29,12 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_platforms::WallClock;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::session::appender::SessionEventAppender;
-use tempfile::TempPath;
 
 use crate::detection::{DETECTION_PREFIX_BYTES, detect_media_type};
 use crate::id::mint_artifact_id;
@@ -48,12 +44,10 @@ use crate::manifest_write::{
 };
 use crate::payload_store::{ContentHash, PayloadStore};
 use crate::refusals::{ArtifactError, file_publish_refused, publish_idempotency_conflict};
+use crate::spool::Spool;
 use crate::validation::{ArtifactPipeline, SpooledPayload, normalize_metadata_file_name};
 
 pub mod workflow;
-
-/// The mode of a spool file: its owner's alone.
-pub(crate) const SPOOL_FILE_MODE: u32 = 0o600;
 
 /// Where a publish came from: a client's request, made by the device the gateway stamped on it, or
 /// the daemon's own code, which crossed no boundary.
@@ -168,10 +162,10 @@ impl ArtifactPublishService {
             .admission
             .admit(size_bytes.get(), None)
             .await?;
-        let spool_path = self.spool(payload).await?;
+        let spool = self.spool(payload).await?;
         upload.set_remaining_bytes(0);
         let spooled = SpooledPayload {
-            spool_path: spool_path.clone(),
+            spool: Arc::clone(&spool),
             format: detect_media_type(&reading.leading_bytes),
             is_utf8: reading.is_utf8,
             declared_media_type: Some(request.media_type.as_str().to_owned()),
@@ -201,7 +195,7 @@ impl ArtifactPublishService {
             .await
         {
             Ok(manifest) => Ok(ArtifactPublishResponse { manifest }),
-            Err(failure) => Err(remove_spool(spool_path, failure).await),
+            Err(failure) => Err(spool.failed(failure).await),
         }
     }
 
@@ -243,17 +237,17 @@ impl ArtifactPublishService {
         check_artifact_owner(&self.reads, payload.session_id, payload.run_id).await?;
         let reading = read_payload(payload.payload.clone()).await?;
         let size_bytes = payload_size(&payload.payload);
-        let spool_path = self.spool(payload.payload.clone()).await?;
+        let spool = self.spool(payload.payload.clone()).await?;
         let mut manifest = self.daemon_manifest(payload, &reading.content_hash, size_bytes);
         let format = detect_media_type(&reading.leading_bytes);
         manifest.media_type = produced_media_type(format, manifest.media_type);
         match self
             .pipeline
-            .store(Some(spool_path.clone()), manifest, record)
+            .store(Some(Arc::clone(&spool)), manifest, record)
             .await
         {
             Ok(recorded) => Ok(recorded),
-            Err(failure) => Err(remove_spool(spool_path, failure).await),
+            Err(failure) => Err(spool.failed(failure).await),
         }
     }
 
@@ -300,26 +294,14 @@ impl ArtifactPublishService {
             .await
     }
 
-    // Writes `payload` to a new private spool file on the blocking pool and answers its path; a
-    // write that fails deletes what it began.
-    async fn spool(&self, payload: ByteBuffer) -> Result<PathBuf, ArtifactError> {
-        let spool_path = new_spool_path(self.pipeline.admission.spool_folder());
-        let written_path = spool_path.clone();
-        let written = tokio::task::spawn_blocking(move || {
-            sidekicks_platforms::create_private_folder(
-                written_path
-                    .parent()
-                    .expect("a spool file sits in the spool folder"),
-            )?;
-            sidekicks_platforms::create_new_file(&written_path, SPOOL_FILE_MODE)?
-                .write_all(&payload)
+    // Keep deletion with the writer if this call is canceled during the copy.
+    async fn spool(&self, payload: ByteBuffer) -> Result<Arc<Spool>, ArtifactError> {
+        let folder = self.pipeline.admission.spool.clone();
+        let (spool, ()) = tokio::task::spawn_blocking(move || {
+            Spool::copy(folder, |file| file.write_all(&payload))
         })
-        .await;
-        match written {
-            Ok(Ok(())) => Ok(spool_path),
-            Ok(Err(failure)) => Err(remove_spool(spool_path, failure.into()).await),
-            Err(interrupted) => Err(remove_spool(spool_path, interrupted.into()).await),
-        }
+        .await??;
+        Ok(spool)
     }
 }
 
@@ -362,40 +344,6 @@ fn payload_size(payload: &[u8]) -> SafeInt<0> {
 /// The metadata of an artifact with no producer-supplied fields.
 pub(crate) fn empty_metadata() -> JsonRecord {
     JsonRecord::new(BTreeMap::new()).expect("an empty record holds no __proto__")
-}
-
-/// A new spool file's path in `spool_folder`, under a fresh name.
-pub(crate) fn new_spool_path(spool_folder: &Path) -> PathBuf {
-    spool_folder.join(mint_uuid_v7().to_string())
-}
-
-/// Opens a private spool that is removed if the stream fails or the caller is canceled.
-pub(crate) async fn open_spool(folder: &Path) -> io::Result<(TempPath, tokio::fs::File)> {
-    let path = new_spool_path(folder);
-    tokio::task::spawn_blocking(move || {
-        sidekicks_platforms::create_private_folder(path.parent().expect("a spool has a folder"))?;
-        let file = sidekicks_platforms::create_new_file(&path, SPOOL_FILE_MODE)?;
-        Ok((
-            TempPath::try_from_path(path)?,
-            tokio::fs::File::from_std(file),
-        ))
-    })
-    .await
-    .map_err(io::Error::other)?
-}
-
-/// Deletes a spool the store did not take, whole or part-written, and answers `failure` with any
-/// failure of that deletion beside it.
-pub(crate) async fn remove_spool(spool_path: PathBuf, failure: ArtifactError) -> ArtifactError {
-    let removal =
-        tokio::task::spawn_blocking(move || std::fs::remove_file(&spool_path).none_if_missing())
-            .await;
-    let cleanup_failures = match removal {
-        Ok(Ok(_removed)) => Vec::new(),
-        Ok(Err(removal_failure)) => vec![removal_failure],
-        Err(interrupted) => vec![std::io::Error::other(interrupted)],
-    };
-    failure.with_cleanup_failures(cleanup_failures, "publishing the artifact")
 }
 
 #[cfg(test)]
