@@ -1,3 +1,4 @@
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
@@ -60,7 +61,7 @@ export function SkillEditor({
           (entry) => entry.path === refusedPath || entry.originalPath === refusedPath,
         );
   const saveHeld =
-    !!editor.providerRetry ||
+    !!editor.providerFailure ||
     editor.isSaving ||
     preview.isReading ||
     editor.isStale ||
@@ -104,9 +105,7 @@ export function SkillEditor({
         className="meridian-skills-scroll"
         inert={editor.isLeaving || editor.isSaving}
       >
-        {editor.providerRetry && (
-          <CatalogFailure words="Couldn't load providers" retry={editor.providerRetry} />
-        )}
+        {editor.providerFailure && <InlineRefusal isQuiet {...editor.providerFailure} />}
         {unavailable &&
           (state.status === "reading" ? (
             <LoadingNotice clock={clock} title="Loading…" />
@@ -275,8 +274,8 @@ export function SkillEditor({
             <SkillAvailability
               skill={skill}
               {...(editor.isDirty ? { draft } : {})}
-              isPending={!!editor.providerRetry}
-              scansVisible={!editor.providerRetry && !editor.isStale && !unavailable}
+              isPending={!!editor.providerFailure}
+              scansVisible={!editor.providerFailure && !editor.isStale && !unavailable}
               name={draft.name}
               availability={editor.availability}
               forms={preview.forms}

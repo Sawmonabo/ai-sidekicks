@@ -9,7 +9,7 @@ import { folderPathInput, type FolderSelection } from "#renderer/services/daemon
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import {
-  useDraftProviderRetry,
+  useDraftProviderFailure,
   useProviderSections,
 } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { PluginRefusal } from "../components/PluginRefusal.js";
@@ -27,7 +27,7 @@ export function AddMarketplace({
   const bridge = usePlatformBridge();
   const picker = useFolderPicker(bridge);
   const sections = useProviderSections();
-  const paused = useDraftProviderRetry() !== undefined;
+  const paused = useDraftProviderFailure() !== undefined;
   const [provider, setProvider] = useState(sections[0]?.provider);
   const address = useRef<HTMLInputElement>(null);
   const [hasAddress, setHasAddress] = useState(false);

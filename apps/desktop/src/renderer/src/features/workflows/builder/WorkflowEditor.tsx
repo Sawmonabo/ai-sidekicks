@@ -1,5 +1,5 @@
-import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { useDraftProviderFailure } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
@@ -131,7 +131,7 @@ export function WorkflowEditor(props: {
   const { panel, setPanel } = launchRun;
   const starting = launchRun.state.kind === "sending";
   const hasPackageWarnings = saved !== undefined && saved.packageWarnings.length > 0;
-  const providerRetry = useDraftProviderRetry();
+  const providerFailure = useDraftProviderFailure();
   const runnable =
     trigger !== undefined &&
     !starting &&
@@ -245,7 +245,7 @@ export function WorkflowEditor(props: {
   }
   const failures = (
     <>
-      {providerRetry && <CatalogFailure words="Couldn't load providers" retry={providerRetry} />}
+      {providerFailure && <InlineRefusal isQuiet {...providerFailure} />}
       {editing.failure !== undefined && (
         <strong>
           <AnnouncedLine element="span" politeness="assertive" words={editing.failure} />

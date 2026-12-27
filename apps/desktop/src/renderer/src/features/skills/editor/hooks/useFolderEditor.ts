@@ -12,7 +12,7 @@ import { skillRoute } from "#renderer/routing/readers.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import {
-  useDraftProviderRetry,
+  useDraftProviderFailure,
   useProviderSections,
 } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
@@ -34,7 +34,7 @@ export function useFolderEditor(
 ): FolderEditor {
   const bridge = usePlatformBridge();
   const sections = useProviderSections();
-  const providerRetry = useDraftProviderRetry();
+  const providerFailure = useDraftProviderFailure();
   const [held, setHeld] = useState<FolderDraft>();
   const [newPath, setNewPath] = useState(SKILL_ENTRY_PATH);
   const [failure, setFailure] = useState<ExtendedRefusal>();
@@ -139,7 +139,7 @@ export function useFolderEditor(
 
   async function save(): Promise<void> {
     if (
-      providerRetry ||
+      providerFailure ||
       isSaving ||
       isReadOnly ||
       preview.isReading ||
@@ -207,7 +207,7 @@ export function useFolderEditor(
     isSaving,
     isStale,
     preview,
-    providerRetry,
+    providerFailure,
     availability,
     setAvailability,
     nameError,
@@ -235,7 +235,7 @@ interface FolderEditor {
   readonly isReadOnly: boolean;
   readonly isSaving: boolean;
   readonly isStale: boolean;
-  readonly providerRetry: (() => void) | undefined;
+  readonly providerFailure: ReturnType<typeof useDraftProviderFailure>;
   readonly preview: ReturnType<typeof useNamePreview>;
   readonly availability: readonly SkillProviderAvailability[];
   readonly setAvailability: (choice: SkillProviderAvailability) => void;

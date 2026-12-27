@@ -154,7 +154,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       answered = true;
       this.#stopReadingAgain = undefined;
       redraw();
-    });
+    }, automatic);
     if (!answered) {
       this.#stopReadingAgain = stop;
     }

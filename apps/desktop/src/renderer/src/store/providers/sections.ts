@@ -7,6 +7,8 @@ import type { WslPlace } from "@ai-sidekicks/contracts/place";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
 import type { Unsubscribe } from "#shared/preload-api.js";
+import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 
 import { SharedFeed, type Feed, type FeedFold } from "../shared-feed.js";
 
@@ -17,16 +19,17 @@ import { SharedFeed, type Feed, type FeedFold } from "../shared-feed.js";
 export type ProviderSectionsState =
   | { readonly status: "reading" }
   | ServedProviders
-  | { readonly status: "failed"; readonly last?: ServedProviders };
+  | ({ readonly status: "failed"; readonly last?: ServedProviders } & FailedProviders);
 
 /**
  * One delivery on the provider feed: the whole list, one provider's whole section as it now
  * stands, or word that the feed could not be read and nothing it holds is to be trusted.
  */
 export type ProviderSectionsFrame =
+  | { readonly kind: "opening" }
   | ({ readonly kind: "list"; readonly sections: readonly ProviderSection[] } & ProviderPlaces)
   | ({ readonly kind: "section"; readonly section: ProviderSection } & ProviderPlaces)
-  | { readonly kind: "lost" };
+  | ({ readonly kind: "lost" } & FailedProviders);
 
 /** Open the service's provider feed, handing each frame on, until the handle releases it. */
 export type ProviderSectionsFeed = Feed<ProviderSectionsFrame>;
@@ -41,17 +44,28 @@ export class ProviderSectionsStore extends SharedFeed<
   }
 
   /**
-   * Open the feed afresh and call `onAnswered` at the state's next move, the fresh list or a
-   * failure. The handle stops the wait, and the wait's hold on the feed, before it answers.
+   * Join the feed's own retries. Only a press after they are spent opens a new feed.
+   * A boundary redraw must never race a read or start another round of retries.
    */
-  public readAgain(onAnswered: () => void): Unsubscribe {
+  public readAgain(onAnswered: () => void, automatic: boolean): Unsubscribe {
+    const waiting = () => this.state.status === "failed" && this.state.retryStanding === "retrying";
+    if (this.state.status !== "failed" || (automatic && !waiting())) {
+      onAnswered();
+      return () => undefined;
+    }
     const release = this.watch(() => {
+      if (waiting()) return;
       release();
       onAnswered();
     });
-    this.reread();
+    if (!waiting()) this.reread();
     return release;
   }
+}
+
+interface FailedProviders {
+  readonly refusal: Refusal;
+  readonly retryStanding: RetryStanding;
 }
 
 interface ServedProviders extends ProviderPlaces {
@@ -68,11 +82,23 @@ function stateAfter(
   state: ProviderSectionsState,
   frame: ProviderSectionsFrame,
 ): ProviderSectionsState {
+  // A press in another window can reopen the same feed. Leave the refusal in place
+  // and withdraw every retry action until the list or the subscription answers.
+  if (frame.kind === "opening") {
+    return state.status === "failed" && state.retryStanding === "spent"
+      ? { ...state, retryStanding: "retrying" }
+      : state;
+  }
   if (frame.kind === "lost") {
     // Keep labels only for a mounted editor. A new bridge starts with a new fold.
     const last =
       state.status === "served" ? state : state.status === "failed" ? state.last : undefined;
-    return last ? { status: "failed", last } : { status: "failed" };
+    return {
+      status: "failed",
+      refusal: frame.refusal,
+      retryStanding: frame.retryStanding,
+      ...(last && { last }),
+    };
   }
   const places =
     frame.stoppedDistributions === undefined

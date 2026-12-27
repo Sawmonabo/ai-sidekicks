@@ -7,7 +7,7 @@ import { createContext, useContext, type Context } from "react";
 import type { WslPlace } from "@ai-sidekicks/contracts/place";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
-import { RereadableRefusalError, refuse } from "#renderer/lib/refusal/contract.js";
+import { RereadableRefusalError } from "#renderer/lib/refusal/contract.js";
 import type { ProviderSectionsState } from "../sections.js";
 import type { ProviderSectionsReading } from "./useProviderSectionsState.js";
 
@@ -17,13 +17,19 @@ export const ProviderSectionsContext: Context<ScreenReading | undefined> = creat
 >(undefined);
 
 /** Drafts can keep displaying labels during a refusal, but cannot use them for new actions. */
-export function useDraftProviderRetry(): (() => void) | undefined {
+export function useDraftProviderFailure() {
   const reading = useContext(ProviderSectionsContext);
   if (!reading?.editing || reading.state.status !== "failed") return undefined;
-  return () => {
+  const { refusal, retryStanding } = reading.state;
+  const retry = (): void => {
     // The screen already follows the feed. Release the one-answer watch immediately.
-    const release = reading.readAgain(() => undefined);
+    const release = reading.readAgain(() => undefined, false);
     release();
+  };
+  return {
+    ...refusal,
+    attempt: refusal,
+    onTryAgain: retryStanding === "spent" ? retry : undefined,
   };
 }
 
@@ -50,10 +56,7 @@ function servedSections(
   }
   if (reading.state.status === "failed") {
     if (reading.editing && reading.state.last) return reading.state.last;
-    throw new RereadableRefusalError(
-      refuse("provider-list", "provider-list-unread", "Couldn't load providers"),
-      reading.readAgain,
-    );
+    throw new RereadableRefusalError(reading.state.refusal, reading.readAgain);
   }
   return reading.state;
 }

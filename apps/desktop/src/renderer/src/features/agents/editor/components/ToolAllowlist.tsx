@@ -13,7 +13,7 @@ import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTri
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import {
-  useDraftProviderRetry,
+  useDraftProviderFailure,
   useProviderSections,
 } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { CallbackTools } from "../../definitions/callback-tools/components/CallbackTools.js";
@@ -24,7 +24,7 @@ export function ToolAllowlist(props: {
   readonly onChange: ((names: string[] | null) => void) | undefined;
 }): React.JSX.Element {
   const { value } = props;
-  const onChange = useDraftProviderRetry() ? undefined : props.onChange;
+  const onChange = useDraftProviderFailure() ? undefined : props.onChange;
   const [choosing, setChoosing] = useState(false);
   const exact = value !== null && (choosing || value.length > 0);
   const selected = value ?? [];

@@ -44,9 +44,9 @@ export class RefusalError extends Error {
  * again, and its handle stops the wait.
  */
 export class RereadableRefusalError extends RefusalError {
-  public readonly readAgain: (onAnswered: () => void) => () => void;
+  public readonly readAgain: (onAnswered: () => void, automatic: boolean) => () => void;
 
-  public constructor(refusal: Refusal, readAgain: (onAnswered: () => void) => () => void) {
+  public constructor(refusal: Refusal, readAgain: RereadableRefusalError["readAgain"]) {
     super(refusal);
     this.name = "RereadableRefusalError";
     this.readAgain = readAgain;

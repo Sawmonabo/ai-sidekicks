@@ -1,6 +1,6 @@
 import type { LeaveDecision } from "#renderer/routing/leave-guard.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
-import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { useDraftProviderFailure } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { FieldSample } from "../fields.js";
 import { clearMissingAgents } from "../agents.js";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
@@ -469,8 +469,8 @@ export function useEditing(
       setSaving(false);
     }
   }
-  const providerRetry = useDraftProviderRetry();
-  const complete = !(hasAgent && providerRetry) && !saving && unfinished.size === 0;
+  const providerFailure = useDraftProviderFailure();
+  const complete = !(hasAgent && providerFailure) && !saving && unfinished.size === 0;
   const canSave = complete && unsaved !== undefined;
   const canRetryPackages =
     complete &&

@@ -1,5 +1,6 @@
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { LeaveDecision } from "#renderer/routing/leave-guard.js";
-import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { useDraftProviderFailure } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { foldName } from "@ai-sidekicks/contracts/name-fold";
@@ -46,7 +47,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
-  const providerRetry = useDraftProviderRetry();
+  const providerFailure = useDraftProviderFailure();
   const providers = useBindingCatalog();
   const onlyProvider =
     providers.sections.length === 1 ? providers.sections[0]?.provider : undefined;
@@ -83,7 +84,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const leaving = leave !== undefined;
   const dirty = changes.length !== 0;
   const canSave =
-    !providerRetry && !busy && !unavailable && !readOnly && !stale && dirty && !deleting;
+    !providerFailure && !busy && !unavailable && !readOnly && !stale && dirty && !deleting;
   const status = useLatestRef({ busy, dirty, draft });
   const committed = useRef(false);
   const interrupt = useRef<(() => void) | undefined>(undefined);
@@ -239,7 +240,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
           onBusy={setBusy}
         />
       )}
-      {providerRetry && <CatalogFailure words="Couldn't load providers" retry={providerRetry} />}
+      {providerFailure && <InlineRefusal isQuiet {...providerFailure} />}
       {failure !== undefined && <CatalogFailure words={failure} />}
       {state.status === "failed" && (
         <CatalogFailure
@@ -312,7 +313,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
                 bindings={draft.bindings}
                 nativeProvider={nativeProviderOf(saved)}
                 onChange={
-                  readOnly || providerRetry ? undefined : (bindings) => change({ bindings })
+                  readOnly || providerFailure ? undefined : (bindings) => change({ bindings })
                 }
               />
             </div>

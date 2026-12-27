@@ -5,7 +5,7 @@ import {
   useWindowTriggeredRead,
   type WindowTriggeredReadHold,
 } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
-import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { useDraftProviderFailure } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 
 /** Recheck the terminal's installations or the browser's app links on focus and reconnect. */
@@ -17,7 +17,7 @@ export function usePluginList<Value>(
   const bridge = usePlatformBridge();
   const clock = useClock();
   // A retained provider label cannot authorize a change. Reopen with a fresh inventory.
-  const paused = useDraftProviderRetry() !== undefined;
+  const paused = useDraftProviderFailure() !== undefined;
   return useWindowTriggeredRead(bridge.transportReconnect, bridge, paused ? undefined : key, () => {
     if (paused) return undefined;
     let forceRefetch = false;

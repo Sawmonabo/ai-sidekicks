@@ -1,5 +1,5 @@
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
-import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { useDraftProviderFailure } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useState } from "react";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
@@ -36,7 +36,7 @@ export function TryIt(props: {
   const { definition, reading, context } = props;
   const { bridge, frameStore, sessionStoreRegistry } = context;
   const controls = scratchControls.renderer();
-  const sections = useDraftProviderRetry() ? undefined : reading.sections;
+  const sections = useDraftProviderFailure() ? undefined : reading.sections;
   const live = useLatestRef(sections);
   const [content, setContent] = useState("");
   const [busy, setBusy] = useState(false);

@@ -14,7 +14,7 @@ import { OverlayMenuPopup } from "#renderer/components/OverlayPopups/OverlayMenu
 import type { GlyphName } from "#renderer/styles/glyphs.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import {
-  useDraftProviderRetry,
+  useDraftProviderFailure,
   useProviderSections,
 } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { scheduledFire } from "../../definitions/rows.js";
@@ -38,7 +38,7 @@ export function DefinitionSettings(props: {
   const { saved, document, change, setting } = editing;
   const { bridge } = location.sources;
   const sections = useProviderSections();
-  const providerRetry = useDraftProviderRetry();
+  const providerFailure = useDraftProviderFailure();
   const { settings } = useMachineSettings(bridge);
   const [tag, setTag] = useState("");
   const tagChoices = useId();
@@ -179,7 +179,7 @@ export function DefinitionSettings(props: {
         name="Provider"
         glyph="plug"
         disabled={
-          !!providerRetry ||
+          !!providerFailure ||
           saved === undefined ||
           provider.state.kind === "sending" ||
           sections.length === 0

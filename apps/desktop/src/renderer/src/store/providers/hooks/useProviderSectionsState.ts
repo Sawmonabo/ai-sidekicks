@@ -14,8 +14,8 @@ import {
 /** The providers' sections as read, and a way to read them again after a failure. */
 export interface ProviderSectionsReading {
   readonly state: ProviderSectionsState;
-  /** Open the feed afresh, calling `onAnswered` once it has answered; the handle stops the wait. */
-  readonly readAgain: (onAnswered: () => void) => Unsubscribe;
+  /** Join automatic retries or ask again on a press. The handle stops the wait. */
+  readonly readAgain: ProviderSectionsStore["readAgain"];
 }
 
 /**
@@ -30,8 +30,8 @@ export function useProviderSectionsState(
     [feed],
   );
   const state = useSharedFeedState(store, NOT_OPENED);
-  const readAgain = useCallback(
-    (onAnswered: () => void) => store?.readAgain(onAnswered) ?? NOTHING_TO_STOP,
+  const readAgain = useCallback<ProviderSectionsReading["readAgain"]>(
+    (onAnswered, automatic) => store?.readAgain(onAnswered, automatic) ?? NOTHING_TO_STOP,
     [store],
   );
   return useMemo(() => ({ state, readAgain }), [state, readAgain]);
