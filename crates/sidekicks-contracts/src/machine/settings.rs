@@ -263,7 +263,7 @@ pub struct NotificationKindSwitches {
 
 impl NotificationKindSwitches {
     /// Every kind on.
-    const ALL_ON: Self = Self {
+    pub const ALL_ON: Self = Self {
         waiting_on_you: true,
         finished: true,
         failed: true,

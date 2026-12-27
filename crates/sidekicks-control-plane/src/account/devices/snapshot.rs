@@ -15,6 +15,7 @@ use sidekicks_contracts::trust_statement::{
 use sidekicks_contracts::wire::instant::WireInstant;
 
 use crate::account::records::{read_devices, read_machines};
+use crate::account::user_record::read_user;
 use crate::account_store::{AccountStore, AccountStoreError, SqlValue, map_chain};
 use crate::rate_limit::limiter::Clock;
 use crate::relay::Connection;
@@ -352,6 +353,11 @@ pub(super) fn read_snapshot(
         });
     }
     Ok(DeviceListSnapshot {
+        user_handle: read_user(store, user)?
+            .ok_or_else(|| {
+                AccountStoreError::Row(serde::de::Error::custom("missing device list owner"))
+            })?
+            .identity_ref,
         statement_head: list.head,
         machines,
         devices,

@@ -39,7 +39,7 @@ pub use delivery::{
     AttentionWebAddressSecretRotateResponse, AttentionWebAddressUpdateRequest,
     AttentionWebAddressUpdateResponse, MailDomain,
 };
-pub use projection::{AttentionProjection, BannerDelivery};
+pub use projection::{AttentionProjection, BannerDelivery, DeviceBanner};
 
 /// Windows history survives both the desktop and the daemon. Notify banners never withdraw.
 pub const NOTIFY_MOMENT_PREFIX: &str = "notify:";
@@ -661,8 +661,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AttentionWebAddressState>(),
         Definition::read::<AttentionProviderBuild>(),
         Definition::read::<AttentionItem>(),
-        Definition::read::<PushNotice>(),
+        Definition::read::<PushNotice>().checked(),
         Definition::read::<BannerDelivery>(),
+        Definition::read::<DeviceBanner>(),
         Definition::read::<AttentionProjection>(),
         Definition::read::<AttentionSubscribeScope>(),
         Definition::read::<AttentionSubscribeRequest>(),

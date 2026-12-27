@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension as _, Row};
-use sidekicks_contracts::attention::{AttentionTrigger, PushNotice};
+use sidekicks_contracts::attention::PushNotice;
 use sidekicks_contracts::device::DeviceNotificationSettingsUpdateRequest;
 use sidekicks_contracts::machine::settings::{NotificationKind, RemoteControlOwner};
 use sidekicks_contracts::trust_statement::{DeviceId, TrustStatementHash};
@@ -14,13 +14,14 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::text_binding;
 use sidekicks_store::database::stored_column::{StoredJsonFault, closed_word, text_column};
 
-use super::{AttentionService, AttentionServiceError, UndecidedEntry};
+use super::{AttentionService, AttentionServiceError, UndecidedEntry, priority};
 use crate::attention::changes::{MACHINE_SCOPE_KEY, scope_version};
 use crate::attention::gate::allowed_kind;
+use crate::attention::moment::AttentionSubject;
 use crate::attention::projection::statement;
 use crate::attention::retention::ENTRY_SEQUENCE;
 
-mod notices;
+pub(in crate::attention) mod notices;
 mod receipts;
 
 /// Scope cursor, batch, recipients, current decision, count and resolved wait.
@@ -83,35 +84,82 @@ impl Batch {
         Ok(Some(Self { version, entries }))
     }
 
-    // Merge within this device's enabled kinds. A Notify step always stands alone.
     fn selected(
         &self,
         settings: &DeviceNotificationSettingsUpdateRequest,
-    ) -> Vec<(&UndecidedEntry, NotificationKind)> {
-        let mut picked = HashMap::new();
-        let mut selected = Vec::new();
+    ) -> impl Iterator<Item = (&UndecidedEntry, NotificationKind)> {
+        let mut windows = Windows::default();
         for entry in &self.entries {
-            let Some(kind) = allowed_kind(
+            if let Some(kind) = allowed_kind(
                 settings.notify_outside_the_app,
                 settings.kinds,
                 entry.trigger,
                 entry.muted_at.is_some(),
                 entry.is_resolved,
                 false,
-            ) else {
-                continue;
-            };
-            if entry.trigger == AttentionTrigger::WorkflowNotify {
-                selected.push((entry, kind));
-            } else {
-                let best = picked.entry(entry.subject).or_insert((entry, kind));
-                if entry.priority() > best.0.priority() {
-                    *best = (entry, kind);
-                }
+            ) {
+                windows.add(
+                    self.version,
+                    entry.subject,
+                    kind,
+                    priority(entry.severity, entry.sequence, &entry.id),
+                    (entry, kind),
+                );
             }
         }
-        selected.extend(picked.into_values());
-        selected
+        windows
+            .ranked()
+            .filter_map(|window| window.into_iter().next())
+    }
+}
+
+/// Both device paths use one decision per subject and batch. The machine can
+/// apply a push recipient's switches now. A live device applies its own.
+pub(in crate::attention) struct Windows<'a, T> {
+    subjects: HashMap<(u64, AttentionSubject), usize>,
+    windows: Vec<Vec<Ranked<'a, T>>>,
+}
+
+struct Ranked<'a, T> {
+    priority: (bool, Option<i64>, &'a str),
+    item: T,
+}
+
+impl<T> Default for Windows<'_, T> {
+    fn default() -> Self {
+        Self {
+            subjects: HashMap::new(),
+            windows: Vec::new(),
+        }
+    }
+}
+
+impl<'a, T> Windows<'a, T> {
+    pub(in crate::attention) fn add(
+        &mut self,
+        version: u64,
+        subject: AttentionSubject,
+        kind: NotificationKind,
+        priority: (bool, Option<i64>, &'a str),
+        item: T,
+    ) {
+        let index = self.windows.len();
+        let window = if kind == NotificationKind::NotifyStep {
+            index
+        } else {
+            *self.subjects.entry((version, subject)).or_insert(index)
+        };
+        if window == index {
+            self.windows.push(Vec::new());
+        }
+        self.windows[window].push(Ranked { priority, item });
+    }
+
+    pub(in crate::attention) fn ranked(self) -> impl Iterator<Item = Vec<T>> {
+        self.windows.into_iter().map(|mut window| {
+            window.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.priority));
+            window.into_iter().map(|entry| entry.item).collect()
+        })
     }
 }
 

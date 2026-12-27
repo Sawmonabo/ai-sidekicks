@@ -23,6 +23,7 @@ use crate::trust_statement::{
 };
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
+use crate::webauthn::ceremony::UserHandle;
 use crate::wire::base64::{Base64Array, Base64UrlText};
 use crate::wire::instant::WireInstant;
 use crate::wire::list::BoundedVec;
@@ -147,6 +148,8 @@ pub struct PasskeyEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeviceListSnapshot {
+    /// The signed-in user’s WebAuthn handle, for the authenticator’s credential list.
+    pub user_handle: UserHandle,
     /// The latest statement reflected in these rows, `null` only before the chain opens.
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<TrustStatementHash>")]
@@ -693,16 +696,16 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<MachineEntry>(),
         Definition::read::<DeviceEntry>(),
         Definition::read::<PasskeyEntry>(),
-        Definition::read::<DeviceListSnapshot>(),
+        Definition::read::<DeviceListSnapshot>().checked(),
         Definition::read::<DeviceStatementEvent>(),
         Definition::read::<DeviceListRowEvent>(),
-        Definition::read::<DeviceListEvent>(),
+        Definition::read::<DeviceListEvent>().checked(),
         Definition::read::<LinkHost>(),
         Definition::read::<LinkStatement>(),
         Definition::read::<DeviceLinkReadRequest>(),
-        Definition::read::<DeviceLinkPending>(),
+        Definition::read::<DeviceLinkPending>().checked(),
         Definition::read::<DeviceLinkClaimRequest>(),
-        Definition::read::<DeviceLinkClaimResponse>(),
+        Definition::read::<DeviceLinkClaimResponse>().checked(),
         Definition::read::<LinkAddress>(),
         Definition::read::<LinkDigits>(),
         Definition::read::<LinkComparison>(),
@@ -713,16 +716,16 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RenameDevice>(),
         Definition::read::<RenameMachine>(),
         Definition::read::<RevokeDevice>(),
-        Definition::read::<DeviceLinkStartResponse>(),
+        Definition::read::<DeviceLinkStartResponse>().checked(),
         Definition::read::<TrustedMachineKey>(),
-        Definition::read::<DeviceLinkRedeemResponse>(),
+        Definition::read::<DeviceLinkRedeemResponse>().checked(),
         Definition::read::<DeviceLinkConfirmRequest>(),
         Definition::read::<DeviceLinkCancelRequest>(),
         Definition::read::<DeviceRenameRequest>(),
         Definition::read::<DeviceRevokeRequest>(),
         Definition::read::<DeviceForgetRequest>(),
         Definition::read::<DeviceStatementListRequest>(),
-        Definition::read::<DeviceStatementListResponse>(),
+        Definition::read::<DeviceStatementListResponse>().checked(),
         Definition::read::<DeviceStatementApplyRequest>(),
         Definition::read::<TrustedDevice>(),
         Definition::read::<DeviceTrustedListResponse>(),

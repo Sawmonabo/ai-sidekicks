@@ -126,7 +126,7 @@ async fn named_session_log() -> AttentionTestLog {
 
 fn read(log: &AttentionTestLog, request: &AttentionSubscribeRequest) -> AttentionProjection {
     let find_descriptor: ProviderDescriptorLookup = Arc::new(stand_in_descriptor_of);
-    read_attention_projection(&log.database.reader(), request, &find_descriptor)
+    read_attention_projection(&log.database.reader(), request, &find_descriptor, None)
         .expect("the projection reads")
 }
 

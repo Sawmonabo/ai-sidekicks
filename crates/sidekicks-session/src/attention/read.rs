@@ -19,13 +19,15 @@ use sidekicks_contracts::app_link::AppLinkTarget;
 use sidekicks_contracts::attention::{
     AttentionBannerState, AttentionId, AttentionItem, AttentionMomentItem, AttentionMomentTrigger,
     AttentionNotifyItem, AttentionProjection, AttentionSeverity, AttentionSubscribeRequest,
-    AttentionSubscribeScope, AttentionTrigger, AttentionWebAddressState, InformationalSeverity,
-    WorkflowNotifyTrigger,
+    AttentionSubscribeScope, AttentionTrigger, AttentionWebAddressState, DeviceBanner,
+    InformationalSeverity, WorkflowNotifyTrigger,
 };
+use sidekicks_contracts::machine::settings::NotificationKindSwitches;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{
     SessionShape, UNTITLED_CHAT_NAME, UNTITLED_PROJECT_NAME,
 };
+use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -42,9 +44,12 @@ use sidekicks_store::database::stored_column::{
 };
 
 use crate::attention::aggregate::{AttentionContributor, derive_session_aggregate};
-use crate::attention::moment::AttentionMoment;
+use crate::attention::gate::allowed_kind;
+use crate::attention::moment::{AttentionMoment, AttentionSubject};
 use crate::attention::provider_build::provider_build_items;
 use crate::attention::retention::seen_entry_sql;
+use crate::attention::service::priority;
+use crate::attention::service::push::{Windows, notices::collapse_id};
 
 /// The statements the projection read prepares: a session's name, the entries, one entry by its
 /// id, a workflow run's name and the provider builds the record lists.
@@ -78,7 +83,8 @@ fn entries_sql(filter: &str) -> String {
     entry.source_event_id, entry.created_at, entry.resolved_at, delivery.banner_state,
     delivery.web_address_state, delivery.web_address_attempt_count,
     {seen},
-    session_row.name, session_row.shape
+    session_row.name, session_row.shape, delivery.push_version, source.sequence,
+    COALESCE(delivery.muted_at_decision, session_row.muted_at) IS NOT NULL
   FROM attention_entries AS entry
   JOIN session_events AS source ON source.id = entry.source_event_id
   JOIN sessions AS session_row ON session_row.id = entry.session_id
@@ -165,6 +171,7 @@ pub fn read_attention_projection(
     reader: &Connection,
     request: &AttentionSubscribeRequest,
     find_descriptor: &ProviderDescriptorLookup,
+    machine: Option<&DeviceId>,
 ) -> Result<AttentionProjection, AttentionReadError> {
     let snapshot = reader.unchecked_transaction()?;
     let session_name = request
@@ -181,6 +188,10 @@ pub fn read_attention_projection(
         request.session_id.as_ref(),
         request.run_id.as_ref(),
     )?;
+    let device_banners = match machine {
+        Some(machine) => device_banners(&entries, machine)?,
+        None => Vec::new(),
+    };
     let mut items = Vec::new();
     if let Some((session_id, name)) = &session_name
         && request.scope != Some(AttentionSubscribeScope::Run)
@@ -204,6 +215,7 @@ pub fn read_attention_projection(
     snapshot.commit()?;
     Ok(AttentionProjection {
         items,
+        device_banners,
         has_banner_poster: None,
         banner_delivery: None,
     })
@@ -284,6 +296,9 @@ struct StoredEntry {
     web_address_attempt_count: Option<SafeInt<0>>,
     is_seen: bool,
     session_name: SessionName,
+    push_version: Option<u64>,
+    sequence: i64,
+    is_muted: bool,
 }
 
 impl StoredEntry {
@@ -314,6 +329,9 @@ impl StoredEntry {
             },
             is_seen: row.get(15)?,
             session_name: SessionName::of_row(row, 16)?,
+            push_version: row.get(18)?,
+            sequence: row.get(19)?,
+            is_muted: row.get(20)?,
         })
     }
 
@@ -343,6 +361,47 @@ impl StoredEntry {
             AttentionTrigger::WorkflowNotify | AttentionTrigger::ProviderBuild => None,
         }
     }
+}
+
+// A quiet decision has no push version. Read the same decisions for a live
+// device from this projection's snapshot, without reading another device's
+// switches or inheriting this computer's desktop banner settings.
+fn device_banners(
+    entries: &[StoredEntry],
+    machine: &DeviceId,
+) -> Result<Vec<Vec<DeviceBanner>>, AttentionReadError> {
+    let mut windows = Windows::default();
+    for entry in entries.iter().rev() {
+        let Some(version) = entry.push_version else {
+            continue;
+        };
+        let Some(kind) = allowed_kind(
+            true,
+            NotificationKindSwitches::ALL_ON,
+            entry.trigger,
+            entry.is_muted,
+            entry.resolved_at.is_some(),
+            false,
+        ) else {
+            continue;
+        };
+        let subject = entry.workflow_run()?.map_or(
+            AttentionSubject::Session(entry.session_id),
+            AttentionSubject::WorkflowRun,
+        );
+        windows.add(
+            version,
+            subject,
+            kind,
+            priority(entry.severity, Some(entry.sequence), entry.id.as_str()),
+            DeviceBanner {
+                entry_id: entry.id.clone(),
+                collapse_id: collapse_id(machine.as_str(), &entry.moment_id),
+                kind,
+            },
+        );
+    }
+    Ok(windows.ranked().collect())
 }
 
 /// An entry's place among the aggregate's contributors, as the session-level choice reads it.

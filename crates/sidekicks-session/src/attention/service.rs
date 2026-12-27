@@ -29,7 +29,7 @@ use sidekicks_contracts::attention::{
     AttentionBannerSettledState, AttentionBannerState, AttentionId, AttentionProjection,
     AttentionSeenSubject, AttentionSeverity, AttentionSubscribeRequest, AttentionTrigger,
 };
-use sidekicks_contracts::machine::settings::NotificationSettings;
+use sidekicks_contracts::machine::settings::{NotificationKind, NotificationSettings};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -247,6 +247,15 @@ struct UndecidedEntry {
     muted_at: Option<String>,
 }
 
+/// Within a subject's window prefer an open wait, then the newest source event.
+pub(super) fn priority(
+    severity: AttentionSeverity,
+    sequence: Option<i64>,
+    id: &str,
+) -> (bool, Option<i64>, &str) {
+    (severity == AttentionSeverity::Actionable, sequence, id)
+}
+
 impl UndecidedEntry {
     /// A row of [`UNDECIDED_ENTRIES_SQL`].
     fn of_row(row: &Row<'_>) -> rusqlite::Result<Self> {
@@ -265,15 +274,6 @@ impl UndecidedEntry {
             sequence: row.get(6)?,
             muted_at: row.get(7)?,
         })
-    }
-
-    // Among allowed entries in the same merge window, prefer the newest open wait.
-    fn priority(&self) -> (bool, Option<i64>, &str) {
-        (
-            self.severity == AttentionSeverity::Actionable,
-            self.sequence,
-            self.id.as_str(),
-        )
     }
 
     /// The gate's decision for this entry, as the settings and presence read now say.
@@ -418,15 +418,28 @@ impl AttentionService {
     pub async fn read(
         &self,
         request: &AttentionSubscribeRequest,
+        for_device: bool,
     ) -> Result<AttentionProjection, AttentionServiceError> {
         let request = request.clone();
         let find_descriptor = Arc::clone(&self.find_descriptor);
-        Ok(self
+        let machine =
+            (for_device && request.session_id.is_none()).then(|| self.machine_device_id.clone());
+        let mut projection = self
             .pool
             .read(ReadLength::Short, move |connection| {
-                read_attention_projection(connection, &request, &find_descriptor)
+                read_attention_projection(connection, &request, &find_descriptor, machine.as_ref())
             })
-            .await?)
+            .await?;
+        // As for a sealed push, a window that came to the front while the
+        // projection was being read suppresses delivery except Notify steps.
+        if for_device && self.presence.is_app_visible_on_any_device() {
+            projection.device_banners.retain(|window| {
+                window
+                    .first()
+                    .is_some_and(|banner| banner.kind == NotificationKind::NotifyStep)
+            });
+        }
+        Ok(projection)
     }
 
     /// Whether `device_id` is this machine's device, whose app posts its banners.
@@ -608,7 +621,7 @@ fn merged_decisions(
     let picked = decided
         .iter()
         .filter(|(_, decision)| decision.banner_state == AttentionBannerState::Pending)
-        .max_by_key(|(entry, _)| entry.priority())
+        .max_by_key(|(entry, _)| priority(entry.severity, entry.sequence, &entry.id))
         .map(|(entry, _)| entry.id.clone());
     decided
         .into_iter()

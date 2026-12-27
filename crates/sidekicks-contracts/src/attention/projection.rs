@@ -3,7 +3,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::AttentionItem;
+use super::{AttentionId, AttentionItem};
+use crate::machine::settings::NotificationKind;
+use crate::push::PushCollapseId;
 
 /// The whole projection, as every emission of `attention.subscribe` carries it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -12,6 +14,11 @@ pub struct AttentionProjection {
     /// Every entry.
     #[garde(dive)]
     pub items: Vec<AttentionItem>,
+    /// Decisions for a connected device's whole-machine subscription. Each window
+    /// lists its candidates in priority order. Only the first enabled kind posts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[garde(dive)]
+    pub device_banners: Vec<Vec<DeviceBanner>>,
     /// Whether a desktop on this machine is handling banners, for the login task.
     #[serde(
         default,
@@ -30,6 +37,19 @@ pub struct AttentionProjection {
     #[schemars(with = "BannerDelivery")]
     #[garde(skip)]
     pub banner_delivery: Option<BannerDelivery>,
+}
+
+/// A banner that passed the shared quiet and mute rules, before device switches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct DeviceBanner {
+    /// The entry carrying the words and destination.
+    pub entry_id: AttentionId,
+    /// The same platform tag as a push from this machine.
+    pub collapse_id: PushCollapseId,
+    /// The switch to apply on the device.
+    pub kind: NotificationKind,
 }
 
 /// Where the desktop sends an eligible banner.

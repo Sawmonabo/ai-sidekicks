@@ -148,7 +148,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<PushUrgency>(),
         Definition::read::<PushDelivery>(),
-        Definition::read::<DevicePushKeyReadResponse>(),
+        Definition::read::<DevicePushKeyReadResponse>().checked(),
         Definition::read::<PushCollapseId>(),
         Definition::read::<DevicePushSendRequest>(),
     ],

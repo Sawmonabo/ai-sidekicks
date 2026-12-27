@@ -90,7 +90,7 @@ impl AttentionService {
                 }) {
                     return Ok(None);
                 }
-                let collapse_id = collapse_id(&owner, &moment_id);
+                let collapse_id = collapse_id(owner.machine_id.as_str(), &moment_id);
                 Ok(Some(DevicePush {
                     device_id: device,
                     settings,
@@ -134,8 +134,8 @@ pub(super) fn waiting_count(
 
 // A topic belongs to one machine and one stable moment, independent of its
 // state or its mutable display name. Web Push allows 32 base64url characters.
-fn collapse_id(owner: &RemoteControlOwner, moment: &AttentionId) -> PushCollapseId {
-    let key = serde_json::to_vec(&(&owner.machine_id, moment)).expect("ids serialize");
+pub(in crate::attention) fn collapse_id(machine: &str, moment: &AttentionId) -> PushCollapseId {
+    let key = serde_json::to_vec(&(machine, moment)).expect("ids serialize");
     let hash = blake3::hash(&key);
     let topic = Base64UrlText::<32, 32>::encode(&hash.as_bytes()[..24])
         .expect("24 bytes encode as 32 characters");

@@ -11,7 +11,7 @@ use sidekicks_contracts::attention::{
 };
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_ipc::registry::{
-    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
+    CallOrigin, HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::{LatestValueFeed, LatestValueOutlet};
@@ -34,8 +34,9 @@ pub(super) fn register_attention_subscribe(
                 // This machine's app following every entry posts the banners itself.
                 let is_local_app = request.session_id.is_none()
                     && attention.is_this_machine(context.origin.local_device());
+                let for_device = matches!(context.origin, CallOrigin::ForwardedDevice { .. });
                 let feed = LatestValueFeed::open(|outlet| {
-                    follow_projection(attention, request, is_local_app, outlet)
+                    follow_projection(attention, request, is_local_app, for_device, outlet)
                 })
                 .await?;
                 let feed: Box<dyn Feed<Emission = AttentionProjection>> = Box::new(feed);
@@ -52,12 +53,14 @@ async fn follow_projection(
     attention: Arc<AttentionService>,
     request: AttentionSubscribeRequest,
     is_local_app: bool,
+    for_device: bool,
     outlet: LatestValueOutlet<AttentionProjection>,
 ) -> Result<impl FnOnce() + Send, HandlerError> {
     let mut count = attention.follow(request.session_id);
     let mut reader = ProjectionReader {
         poster: is_local_app.then(|| attention.launcher().follow_poster()),
         elected: None,
+        for_device,
         attention,
         request,
     };
@@ -82,6 +85,7 @@ async fn follow_projection(
 }
 
 struct ProjectionReader {
+    for_device: bool,
     poster: Option<watch::Receiver<bool>>,
     elected: Option<(LocalSubscriptionHold, BannerDelivery)>,
     attention: Arc<AttentionService>,
@@ -112,7 +116,7 @@ impl ProjectionReader {
                 poster.mark_unchanged();
             }
         }
-        let mut projection = self.attention.read(&self.request).await?;
+        let mut projection = self.attention.read(&self.request, self.for_device).await?;
         projection.has_banner_poster = self.poster.as_ref().map(|poster| *poster.borrow());
         projection.banner_delivery = self.elected.as_ref().map(|(_, delivery)| *delivery);
         Ok(projection)

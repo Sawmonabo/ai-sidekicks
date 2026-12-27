@@ -22,6 +22,16 @@ interface AttentionSubscribeRequest {
 // One emission of the stream: the whole projection.
 interface AttentionProjection {
   items: AttentionItem[];
+  // On a linked device's whole projection only. One group per decision window,
+  // strongest first. Apply the device's own switches and post the first enabled
+  // candidate when the decision is new. A fresh subscription is a baseline.
+  // The machine applies mute and quiet rules, each Notify step stands alone.
+  // collapseId is the same tag as the corresponding sealed push.
+  deviceBanners?: {
+    entryId: string;
+    collapseId: string;
+    kind: "waitingOnYou" | "finished" | "failed" | "notifyStep";
+  }[][];
   // Local machine-wide reads tell the login task whether the desktop is handling banners.
   hasBannerPoster?: boolean;
   // Only the elected desktop gets a delivery route. A standby takes over on disconnect.
