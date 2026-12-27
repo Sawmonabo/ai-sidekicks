@@ -88,10 +88,7 @@ export function RetentionBlock({ children }: { readonly children?: ReactNode }):
         {preview && canPreview && (
           <DeleteConfirm
             verb="Delete"
-            words={confirmWords(
-              preview.archivedSessionCount,
-              preferences.settings.backup.automatic,
-            )}
+            words={confirmWords(preview.archivedSessionCount)}
             onConfirm={() => void retention.purge()}
             onCancel={retention.cancel}
           />
@@ -104,13 +101,11 @@ export function RetentionBlock({ children }: { readonly children?: ReactNode }):
   );
 }
 
-function confirmWords(count: number, automaticBackups: boolean): string {
+function confirmWords(count: number): string {
   const sessions = count === 1 ? "session and its logs" : "sessions and their logs";
   return (
     `Delete ${formatCount(count)} archived ${sessions}? ` +
-    "Each chat's session workspace goes too; files in project folders stay. This cannot be undone." +
-    (automaticBackups
-      ? " Backups taken before this delete keep these sessions for up to four weeks."
-      : "")
+    "Each chat's session workspace goes too. Files in project folders stay. This cannot be undone. " +
+    "The next backup removes deleted sessions from the mirror. Earlier database copies can keep them for up to four weeks, longer if backups stop."
   );
 }
