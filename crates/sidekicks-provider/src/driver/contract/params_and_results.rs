@@ -269,6 +269,8 @@ pub struct CompactContextParams {
 /// the driver and account the daemon resolved it to and its one live run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListProviderCommandsParams {
+    /// The agent whose separate conversation owns this binding, if any.
+    pub independent_agent: Option<AgentId>,
     /// The session.
     pub session_id: SessionId,
     /// The binding.

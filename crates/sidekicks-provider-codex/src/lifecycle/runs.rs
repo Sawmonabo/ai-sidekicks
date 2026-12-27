@@ -5,7 +5,9 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -85,7 +87,8 @@ impl CodexDriver {
             .await
     }
 
-    /// Runs `read` with `session_id`'s command source: the live session's own, else one at rest
+    /// Independent agents use only their own live source. For the lead, run `read` with
+    /// the live session's own source, else one at rest
     /// over the folder the session's runs work in, Codex's own default where the session names
     /// none yet, with no run, on a service on the home of `provider_account_id`, the account the
     /// session's runs are admitted against, held as the registry's `read_on_account_home` holds
@@ -95,11 +98,34 @@ impl CodexDriver {
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
+        independent: Option<(AgentId, &RuntimeBindingId)>,
         read: impl FnOnce(CodexCommandSource, Arc<CodexProviderCommandCache>, bool) -> Reading,
     ) -> Result<Answer, DriverError>
     where
         Reading: Future<Output = Result<Answer, DriverError>>,
     {
+        if let Some((agent, binding)) = independent {
+            let current = || self.agents.command_writer(session_id, agent, binding);
+            let unavailable = || session_process_unavailable(session_id);
+            let parts = current().ok_or_else(unavailable)?;
+            let writer = parts
+                .views
+                .writer(session_id)
+                .filter(|view| view.source.provider_account_id == provider_account_id)
+                .ok_or_else(unavailable)?;
+            let result = read(
+                writer.source.clone(),
+                Arc::clone(&parts.provider_commands),
+                true,
+            )
+            .await;
+            if !parts.views.still_writing(&writer)
+                || !current().is_some_and(|now| Arc::ptr_eq(&parts, &now))
+            {
+                return Err(unavailable().into());
+            }
+            return result;
+        }
         if let Some(source) = self.sessions.views.command_source(session_id)
             && source.provider_account_id == provider_account_id
         {
@@ -143,6 +169,7 @@ impl CodexDriver {
             .read_with_command_source(
                 session_id,
                 provider_account_id,
+                None,
                 |source, cache, live| async move {
                     let (pack, listing) = cache.resolve_skills(&source, live).await?;
                     Ok::<_, DriverError>((pack, listing.skill_files))

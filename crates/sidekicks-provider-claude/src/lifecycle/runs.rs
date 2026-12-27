@@ -194,21 +194,38 @@ impl ClaudeDriver {
         &self,
         params: ListProviderCommandsParams,
     ) -> Result<ProviderCommandBindingGroup, DriverError> {
-        let parts = self.parts()?;
+        let current = || match params.independent_agent {
+            Some(agent) => self
+                .agents
+                .command_writer(params.session_id, agent, &params.binding_id)
+                .ok_or_else(|| DriverError::from(session_process_unavailable(params.session_id))),
+            None => self.parts().cloned(),
+        };
+        let parts = current()?;
         let mut resting = None;
         loop {
             if let Some((live, admission)) = listing_process(
-                parts,
+                &parts,
                 params.session_id,
                 &params.binding.provider_account_id,
             )
             .await
             {
                 let group =
-                    live.command_group(params.run_id, Some(&params.binding.provider_account_id))?;
-                if parts.run_start.is_live(&live) && admission.strong_count() > 0 {
-                    return Ok(group);
+                    live.command_group(params.run_id, Some(&params.binding.provider_account_id));
+                if parts.run_start.is_live(&live)
+                    && admission.strong_count() > 0
+                    && params
+                        .independent_agent
+                        .is_none_or(|agent| live.agent_id == agent)
+                    && Arc::ptr_eq(&parts, &current()?)
+                {
+                    return Ok(group?);
                 }
+            }
+            // The resting reader opens a lead's palette in the session folder.
+            if params.independent_agent.is_some() {
+                return Err(session_process_unavailable(params.session_id).into());
             }
             // Recheck the live slot after the short read, even when that read failed.
             if let Some(read) = resting {
@@ -232,19 +249,21 @@ impl ClaudeDriver {
         let mut known = ProviderKnownNames::from_definitions(params.subagent_definitions);
         let session_id = params.session_id;
         let account = &params.binding.provider_account_id;
-        let parts = match params.independent_agent {
+        let current_parts = || match params.independent_agent {
             Some(agent) => self
                 .agents
-                .live(agent)
-                .filter(|(id, _)| *id == session_id)
-                .map(|(_, parts)| parts),
+                .command_writer(session_id, agent, &params.writer_binding),
             None => self.composed_parts().cloned(),
         };
-        let Some(parts) = parts else {
+        let Some(parts) = current_parts() else {
             return Ok(known);
         };
         let reads = &parts.establishment.inspector_reads;
         let process = listing_process(&parts, session_id, account).await;
+        let still_writing = || current_parts().is_some_and(|now| Arc::ptr_eq(&now, &parts));
+        if !still_writing() {
+            return Ok(known);
+        }
         if let Some((live, admission)) = &process {
             if params
                 .independent_agent
@@ -254,7 +273,8 @@ impl ClaudeDriver {
                 return Ok(known);
             }
             let _turn = live.compaction_changes.lock().await;
-            let current = || parts.run_start.is_live(live) && admission.strong_count() > 0;
+            let current =
+                || still_writing() && parts.run_start.is_live(live) && admission.strong_count() > 0;
             if !current() {
                 return Ok(known);
             }

@@ -739,6 +739,22 @@ impl<Parts> AgentRuns<Parts> {
         (&binding.binding_id == binding_id).then(|| Arc::clone(&binding.handle))
     }
 
+    /// A command listing belongs to one independent conversation even between turns.
+    /// Sessions and live bindings must agree before and after a provider read.
+    pub fn command_writer(
+        &self,
+        session: SessionId,
+        agent: AgentId,
+        binding: &RuntimeBindingId,
+    ) -> Option<Arc<Parts>> {
+        let (owner, parts) = self.live(agent)?;
+        (owner == session
+            && self
+                .for_binding(binding)
+                .is_some_and(|writer| Arc::ptr_eq(&writer, &parts)))
+        .then_some(parts)
+    }
+
     /// Command control arrives by binding even after a different agent started in this session.
     pub fn for_binding(&self, binding_id: &RuntimeBindingId) -> Option<Arc<Parts>> {
         let routes = lock(&self.routes);

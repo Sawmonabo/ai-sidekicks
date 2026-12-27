@@ -21,6 +21,8 @@ pub const LIVE_RUN_BINDINGS_STATEMENT_CAPACITY: usize = 4;
 /// live run of the agent, `None` when several are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentBinding {
+    /// The separate conversation owning this binding, including for its native helpers.
+    pub independent_agent: Option<AgentId>,
     /// The binding.
     pub binding_id: RuntimeBindingId,
     /// The provider it runs on.
@@ -72,6 +74,8 @@ pub fn resolve_agent_bindings(
             continue;
         };
         bindings.push(AgentBinding {
+            // A native helper is queued on its parent's agent, including below another helper.
+            independent_agent: bound.independent_owner.map(|_| *agent_id),
             binding_id: bound.binding_id,
             provider_name: bound.provider,
             provider_account_id: binding.spawn_config.provider_account_id,

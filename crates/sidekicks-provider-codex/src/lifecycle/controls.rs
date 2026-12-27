@@ -636,6 +636,7 @@ impl CodexDriver {
             .read_with_command_source(
                 params.session_id,
                 params.binding.provider_account_id.clone(),
+                params.independent_agent.map(|agent| (agent, &params.binding_id)),
                 |source, cache, live| async move {
                     Ok(cache.command_entries(&source, live).await?)
                 },
@@ -677,17 +678,14 @@ impl CodexDriver {
                 name,
                 description: Some(description),
             }));
-        let parts = match params.independent_agent {
-            Some(agent) => self
-                .agents
-                .live(agent)
-                .filter(|(id, parts)| {
-                    *id == params.session_id && parts.independent_agent == Some(agent)
-                })
-                .map(|(_, parts)| parts),
+        let current_parts = || match params.independent_agent {
+            Some(agent) => {
+                self.agents
+                    .command_writer(params.session_id, agent, &params.writer_binding)
+            }
             None => self.parts.get().cloned(),
         };
-        let Some(parts) = parts else {
+        let Some(parts) = current_parts() else {
             return Ok(known);
         };
         let Some(writer) = parts
@@ -714,7 +712,8 @@ impl CodexDriver {
             .and_then(|proxy| proxy.upgrade());
         let registration = proxy.as_ref().and_then(|proxy| proxy.binding_id());
         let current = || {
-            parts.views.still_writing(&writer)
+            current_parts().is_some_and(|now| Arc::ptr_eq(&parts, &now))
+                && parts.views.still_writing(&writer)
                 && !payment.is_cancelled()
                 && service.serves_account_on(account, &connection)
                 && (writer.source.proxy.is_none()

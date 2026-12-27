@@ -443,6 +443,7 @@ async fn list_provider_commands(
         driver
             .list_provider_commands(ListProviderCommandsParams {
                 session_id,
+                independent_agent: binding.independent_agent,
                 binding_id: binding.binding_id,
                 binding: ProviderCommandBinding {
                     provider_name: binding.provider_name,
