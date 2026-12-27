@@ -17,7 +17,7 @@ use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::{
     StatementBindings, StatementResult, WriteStatement, text_binding,
 };
-use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::database::writer::{CommitHook, DatabaseWriter, WriteError};
 
 /// The states of a session that has ended, closed or being purged, as a SQL list of quoted words
 /// for a `state IN (…)` condition: such a session takes no message, ask or rule.
@@ -133,10 +133,23 @@ pub async fn write_while_session_exists(
     session_id: &SessionId,
     change: WriteStatement,
 ) -> Result<StatementResult, SessionWriteError> {
-    match writer
-        .write(vec![session_exists_statement(session_id), change])
-        .await
-    {
+    write_session_change(writer, session_id, change, None).await
+}
+
+/// Checks the session and writes as [`write_while_session_exists`] does. The optional hook
+/// runs on commit even if the caller has stopped waiting. Returns the same write errors.
+pub(crate) async fn write_session_change(
+    writer: &DatabaseWriter,
+    session_id: &SessionId,
+    change: WriteStatement,
+    on_commit: Option<CommitHook>,
+) -> Result<StatementResult, SessionWriteError> {
+    let statements = vec![session_exists_statement(session_id), change];
+    let result = match on_commit {
+        Some(hook) => writer.write_then(statements, hook).await,
+        None => writer.write(statements).await,
+    };
+    match result {
         Ok(mut results) => Ok(results.swap_remove(SESSION_CHANGE_STATEMENT_INDEX)),
         Err(WriteError::Refused {
             statement_index: SESSION_CHECK_STATEMENT_INDEX,

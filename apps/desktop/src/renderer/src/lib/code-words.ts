@@ -28,6 +28,7 @@ import {
   PROVIDER_ACCOUNT_SIGN_IN_IN_FLIGHT_CODE,
 } from "@ai-sidekicks/contracts/provider/account/methods";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
+import { SESSION_TAG_LIMIT_REACHED_CODE } from "@ai-sidekicks/contracts/session/tags";
 import type { SessionAutoMemoryFailure } from "@ai-sidekicks/contracts/session/inspector";
 import {
   AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE,
@@ -79,6 +80,8 @@ export function missingWorkingFolderRefusal(): Refusal {
 
 /** The codes that read as their own label rather than as their words. */
 const CODE_LABELS: Readonly<Record<string, string>> = {
+  [SESSION_TAG_LIMIT_REACHED_CODE]:
+    "The tags would exceed the byte limit. Remove a tag or try a shorter one.",
   [WORKFLOW_DEFINITION_NOT_FOUND_CODE]: "Workflow not found",
   [WORKFLOW_WEBHOOK_TOKEN_STALE_CODE]: "The workflow or token changed",
   [WORKFLOW_VERSION_NOT_FOUND_CODE]: "Version not found",

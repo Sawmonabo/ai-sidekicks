@@ -152,7 +152,12 @@ function repairBaseStateOf(
 }
 
 function identityOf({ session }: SessionReadResponse): SessionBaseState["identity"] {
-  return { addresses: session.addresses, createdAt: session.createdAt, muted: session.muted };
+  return {
+    addresses: session.addresses,
+    createdAt: session.createdAt,
+    muted: session.muted,
+    tags: session.tags,
+  };
 }
 
 /** The record's live runs as run entities, their facts holding through its newest position. */

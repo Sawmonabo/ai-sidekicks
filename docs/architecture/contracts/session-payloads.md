@@ -839,18 +839,18 @@ interface SessionLinkRequest {
   targetSessionId: SessionId;
 }
 
-// session.tag.add / session.tag.remove — the `Tags` line on the inspector's Identity: `Add tag` and
-// a chip's remove control. A tag is matched ignoring case and nests with `/`; `tag` follows the one
-// tag rule (the `Tag` newtype in `crates/sidekicks-contracts/src/tag.rs`: never empty, no
-// whitespace, no empty level around a `/`), so a tag it refuses is refused as invalid params with
-// nothing written.
+// session.tag.add / session.tag.remove — Identity chips. Tags fold case and nest with /.
+// Empty levels or whitespace fail validation. Only an add can hit session.tag.limitReached.
 interface SessionTagRequest {
   sessionId: SessionId;
   tag: string;
 }
-// session.tag.list — the tags in use across every session, which `Add tag` suggests.
+interface SessionTagListRequest {
+  afterTag?: string; // Omit first, then pass the last tag of the previous page.
+}
 interface SessionTagListResponse {
-  tags: string[];
+  tags: string[]; // One spelling per case fold, ordered by fold, within the page budget.
+  hasMore: boolean;
 }
 ```
 
@@ -887,7 +887,7 @@ The console's `session.*` operations beyond the [Plan-005](../../plans/005-local
 | `session.link.remove` | `mutation` | `SessionLinkRequest` | `EmptyPayload` |
 | `session.tag.add` | `mutation` | `SessionTagRequest` | `EmptyPayload` |
 | `session.tag.remove` | `mutation` | `SessionTagRequest` | `EmptyPayload` |
-| `session.tag.list` | `query` | `EmptyPayload` | `SessionTagListResponse` |
+| `session.tag.list` | `query` | `SessionTagListRequest` | `SessionTagListResponse` |
 
 `session.recovery.continue` (`Continue from here`) acts only on a session whose history is damaged, and `session.recovery.delete` (`Delete session`) on one whose history is damaged or whose create never finished; their event and refusals are in [persistence-payloads.md §Plan-012](./persistence-payloads.md#plan-012--persistence-and-recovery).
 
@@ -895,6 +895,6 @@ The console's `session.*` operations beyond the [Plan-005](../../plans/005-local
 
 **Every search read goes over one index.** The palette's search box and a session's own find box are answered by ONE daemon search over session titles, message text, tool calls, session group names and tags, so the find box counts tool rows through it: `session.search`, the cross-session form, returns hits grouped by session, each hit carrying its own message anchor, in the index's own ranked order with no cap; `transcript.search`, the single-session form, pages that session's hits in either direction and counts matching rows inside the requested bounds, so the find box counts the whole session and loads the history a hit sits in only when the person steps to it. The single-session form includes reasoning and persisted system messages. Before counting and paging, the daemon checks interruption text against the live agent tree and writes counts in the reader's number locale. It uses ICU decimal formatting for the same grouping as the desktop and uses the same Unicode mark classes for indexing and highlighting so that marks that spell sounds stay in their words. A streamed reply counts once, at its first readable piece. Both shapes are in the §Plan-001 block above. `transcript.search` sits in the `transcript` namespace with the session's other row reads and is registered in [§Transcript Method-Name Registry](./transcript-payloads.md#transcript-method-name-registry). The renderer walks no rows it does not hold, which is the whole reason the read is daemon-side. The index behind both is the daemon's own full-text index on Tantivy over session titles, message text, tool calls, session group names and tags, fed from the daemon's SQLite database through an outbox ([ADR-041](../../decisions/041-session-search-on-tantivy.md), [Session Search Index Tables §Session Search Index](../schemas/local-sqlite-session-search-tables.md#session-search-index)).
 
-**The inspector follows the session's addresses.** `SessionRecord.addresses` supplies the first list for `Copy address`. On each open, `session.context.subscribe` sends the current list as `{addresses}`, even if the provider has yet to report context usage. A listener that starts, fails or stops changes that list. An empty list or the end of the stream clears the addresses. The daemon serves the messaging tools to providers as described in [orchestration payloads](./orchestration-payloads.md).
+**The inspector follows the session’s tags and addresses.** `SessionRecord.tags` supplies the first list. On open and after tag changes, `session.context.subscribe` sends the complete list as `{tags}`. The list keeps the first spelling of each tag for that session, in case-fold order. An empty list clears the chips. `session.tag.list` suggests tags across all sessions. `SessionRecord.addresses` supplies the first list for `Copy address`. On each open, `session.context.subscribe` sends the current list as `{addresses}`, even if the provider has yet to report context usage. A listener that starts, fails or stops changes that list. An empty list or the end of the stream clears the addresses. The daemon serves the messaging tools to providers as described in [orchestration payloads](./orchestration-payloads.md).
 
 **`Copy link` and `sidekicks open <address>` mint no method.** A session's link is `sidekicks://session/<id>`, one form with one function that composes it and one that parses it in `crates/sidekicks-contracts/js`, and three places share it: the session's `Copy link` copies it as one plain line, main's link handler routes it, and `sidekicks open <address>` on the CLI hands it to the running app through the platform's own registered link type, so it adds no second path into the app and carries nothing the address does not. The link handler is in the main process ([Spec-021 §Main Process Responsibilities](../../specs/021-desktop-app-and-renderer.md#main-process-responsibilities)): it parses the link, drops a malformed one, and hands the renderer only the parsed `SessionId` through `window.subscribeToNavigationRequest`. No daemon wire surface is involved.

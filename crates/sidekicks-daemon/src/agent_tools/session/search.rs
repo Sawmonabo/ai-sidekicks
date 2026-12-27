@@ -248,7 +248,8 @@ pub(crate) async fn search_sessions(
     .to_string())
 }
 
-// The ids of the sessions holding the tag whose fold is `tag_folded`.
+// A tag and its descendants. In the index's binary order '0' immediately follows '/',
+// so this range covers the literal slash prefix even when the tag contains % or _.
 async fn read_tagged_sessions(
     directory: &SessionDirectory,
     tag_folded: &str,
@@ -258,7 +259,11 @@ async fn read_tagged_sessions(
         .pool
         .read(ReadLength::Short, move |reader| {
             reader
-                .prepare_cached("SELECT session_id FROM session_tags WHERE tag_folded = ?1")?
+                .prepare_cached(
+                    "SELECT session_id FROM session_tags
+                       WHERE tag_folded = ?1
+                          OR (tag_folded >= ?1 || '/' AND tag_folded < ?1 || '0')",
+                )?
                 .query_map(params![tag_folded], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<HashSet<_>>>()
                 .map_err(AgentToolError::from)

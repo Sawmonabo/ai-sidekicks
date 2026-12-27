@@ -26,7 +26,7 @@ use sidekicks_contracts::session::methods::{
     SessionState, SessionTranscriptCursors,
 };
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
-use sidekicks_contracts::tag::{Tag, TagList};
+use sidekicks_contracts::tag::TagList;
 use sidekicks_contracts::transcript::content::{
     TranscriptBodyReadResponse, TranscriptPatchListRequest, TranscriptPatchListResponse,
 };
@@ -37,7 +37,6 @@ use sidekicks_contracts::transcript::operations::{
 use sidekicks_contracts::transcript::run_facts::{FoldedThroughSequence, TranscriptRunFacts};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -58,7 +57,7 @@ use crate::permission_level::{SessionPermission, read_session_permission};
 use crate::projector::{SessionRebuildError, rebuild_session};
 use crate::records::DaemonSessionRecord;
 use crate::run::read::{SessionLiveRunRow, read_session_live_runs};
-use crate::tags::NotATag;
+use crate::tags::read_session_tags;
 use crate::transcript::block_cut::MARKDOWN_PARSE;
 use crate::transcript::body::starts_cache::BlockCuts;
 use crate::transcript::body::{BodyReadError, is_body_cut_into_blocks, read_row_body};
@@ -83,9 +82,6 @@ const SELECT_ROW_SQL: &str = "SELECT state, shape, name, muted_at, pending_worki
        created_at, updated_at, place, waiting_changes, added_folders, workflow_definition_id
   FROM sessions
  WHERE id = ?";
-
-const SELECT_TAGS_SQL: &str =
-    "SELECT tag FROM session_tags WHERE session_id = ? ORDER BY tag_folded";
 
 // The sequences of the session's standing events. The shells' lease changes, the events that
 // brought an agent in and each agent's newest binding switch read the type index. `UNION ALL`,
@@ -582,12 +578,6 @@ pub(crate) fn read_session_record_and_permission(
     else {
         return Ok(None);
     };
-    let tags = reader
-        .prepare_cached(SELECT_TAGS_SQL)?
-        .query_map([session_id.text().as_str()], |tag_row| {
-            text_column(tag_row, 0, |text| Tag::new(text).ok_or(NotATag))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let permission = read_session_permission(reader, session_id)?;
     let record = SessionReadRecord {
         workflow_definition_id: row.workflow_definition_id,
@@ -607,7 +597,7 @@ pub(crate) fn read_session_record_and_permission(
         session_mode: read_session_mode(reader, session_id)?,
         waiting_changes: row.waiting_changes,
         added_folders: row.added_folders,
-        tags: TagList(UniqueList::new(tags).expect("a tag list has no count bound")),
+        tags: read_session_tags(reader, session_id)?,
     };
     Ok(Some((record, permission)))
 }

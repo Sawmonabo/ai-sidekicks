@@ -663,6 +663,8 @@ refusal_codes! {
     /// The model refused a `session.sideQuestion.ask` question, so no answer lands (`data.fields`:
     /// `sessionId`, `sideQuestionId`, `cause`, the refusal as the provider gave it).
     SessionSideQuestionRefused = "session.sideQuestion.refused" (FailedPrecondition, 409);
+    /// Adding the tag would put the session's tags over their response byte limit.
+    SessionTagLimitReached = "session.tag.limitReached" (ResourceExhausted, 413);
     /// An `agent.queueItem.create` send to a session whose project folder now holds another
     /// repository, nothing being written (`data.fields`:
     /// `SessionWorkingFolderIdentityMismatchDetails`).

@@ -399,6 +399,7 @@ pub(crate) fn register_method_tables(
         builder,
         Arc::clone(&services.context_readings),
         services.inbox_addresses,
+        Arc::clone(&services.tags),
     )?;
     register_session_restart(
         builder,

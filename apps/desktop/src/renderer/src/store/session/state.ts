@@ -170,7 +170,7 @@ export interface SessionBaseState {
   /** Whether the session is a chat or a project, as the session's record says. */
   readonly shape: SessionShape;
   readonly workflowDefinitionId?: SessionRecord["workflowDefinitionId"];
-  readonly identity?: Pick<SessionRecord, "addresses" | "createdAt" | "muted"> | undefined;
+  readonly identity?: Pick<SessionRecord, "addresses" | "createdAt" | "muted" | "tags"> | undefined;
   readonly maxStepsPerTurn?: number | undefined;
   /** The pending working-folder move the session's record carried. */
   readonly pendingWorkingFolderRead?: PendingWorkingFolderRead;

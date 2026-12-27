@@ -1,6 +1,7 @@
-// The ring and Inspector share one stream. A listener can change while the provider is silent,
-// and a usage report leaves the list of reachable inboxes alone.
+// The ring and Inspector share one stream. Tags and reachable inboxes can change while
+// the provider is silent. A usage report leaves both lists alone.
 
+import type { Tag } from "@ai-sidekicks/contracts/tag";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
   SessionContextReading,
@@ -25,6 +26,7 @@ export type SessionContextFrame =
   | { readonly kind: "lost" };
 
 interface SessionContextState {
+  readonly tags?: readonly Tag[];
   readonly frame?: SessionContextFrame;
   readonly addresses?: readonly SessionAddress[];
 }
@@ -47,15 +49,18 @@ export function sessionContextFeed(
         {
           initial: undefined,
           open: () => (state, update) => {
-            if (update === "disconnected") return { frame: { kind: "empty" }, addresses: [] };
-            if (update === "refused") return { frame: { kind: "lost" }, addresses: [] };
+            if (update === "disconnected")
+              return { ...state, frame: { kind: "empty" }, addresses: [] };
+            if (update === "refused") return { ...state, frame: { kind: "lost" }, addresses: [] };
             if (update === "other-provider") return { ...state, frame: { kind: "empty" } };
+            if ("tags" in update) return { ...state, tags: update.tags };
             if ("reading" in update) {
               return { ...state, frame: { kind: "read", reading: update.reading } };
             }
             // A session can be reachable before it has any measured usage.
             const frame = state?.frame;
             return {
+              ...state,
               frame: frame === undefined || frame.kind === "lost" ? { kind: "empty" } : frame,
               addresses: update.addresses,
             };

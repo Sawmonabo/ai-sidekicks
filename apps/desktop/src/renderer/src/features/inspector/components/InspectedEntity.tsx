@@ -18,6 +18,7 @@ import { useSharedFeedState } from "#renderer/store/hooks/useSharedFeedState.js"
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { useInspectedWorkspace } from "../hooks/useInspectedWorkspace.js";
+import { SessionTags } from "./SessionTags.js";
 import { useInspectorHeading } from "../hooks/useInspectorHeading.js";
 
 const HEALTH = {
@@ -57,6 +58,7 @@ export function InspectedEntity({
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
   const identity = useSessionStore(session, (state) => state.identity);
   const feed = sessionContextFeed(usePlatformBridge(), session, sessionId);
+  const liveTags = useSharedFeedState(feed, undefined, (state) => state?.tags);
   const liveAddresses = useSharedFeedState(feed, undefined, (state) => state?.addresses);
   const addresses = liveAddresses ?? identity?.addresses ?? [];
   const { read, state } = repository;
@@ -144,6 +146,14 @@ export function InspectedEntity({
               showPlace={addresses.length > 1}
             />
           ))}
+          <Fact label="Tags">
+            <SessionTags
+              key={sessionId}
+              session={session}
+              sessionId={sessionId}
+              tags={liveTags ?? identity.tags}
+            />
+          </Fact>
         </>
       ) : null}
     </section>

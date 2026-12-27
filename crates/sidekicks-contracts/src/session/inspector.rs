@@ -1,16 +1,18 @@
-//! The inspector's live context readings and inbox addresses, memory paths, and provider hooks.
+//! The inspector's live context readings, tags and inbox addresses, memory paths, and provider hooks.
 //! The context reading also feeds the composer's ring.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::free_form_string::FilesystemPath;
+use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use crate::method::methods;
 use crate::provider::id::ProviderId;
 use crate::session::controls::methods::SessionAddressedRequest;
 use crate::session::id::SessionId;
 use crate::session::methods::SessionAddresses;
+use crate::tag::TagList;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::Never;
 use crate::wire::integer::SafeInt;
@@ -199,6 +201,12 @@ pub enum SessionContextUpdate {
     Reading(#[garde(dive)] SessionContextReading),
     /// The inboxes answering now, including an empty list when the last listener ends.
     Addresses(#[garde(dive)] SessionAddresses),
+    /// The session's complete tags at open and after edits.
+    Tags(
+        #[garde(dive, custom(fits_one_page))]
+        #[schemars(extend("maxJsonBytes" = PAGE_MAX_BYTES))]
+        TagList,
+    ),
 }
 
 mod memory;
@@ -645,7 +653,7 @@ session_hook_list_response! {
 methods! {
     /// The inspector methods' wire contract: name, procedure type and types.
     pub const SESSION_INSPECTOR_METHOD_DESCRIPTORS = [
-        /// Streams the session's context readings and live inbox addresses.
+        /// Streams the session's context readings, tags and live inbox addresses.
         SessionContextSubscribe = subscription "session.context.subscribe" {
             mutating: false,
             params: SessionAddressedRequest,

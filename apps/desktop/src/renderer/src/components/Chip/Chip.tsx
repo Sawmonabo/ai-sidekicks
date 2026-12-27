@@ -3,6 +3,7 @@
 import "./Chip.css";
 
 import type { GlyphName } from "#renderer/styles/glyphs.js";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { formatWireString } from "#renderer/lib/wire/figures.js";
 
@@ -24,6 +25,8 @@ export interface ChipProps {
   readonly mono?: boolean;
   /** A decorative glyph before the label. */
   readonly glyph?: GlyphName;
+  /** A separate control beside the label, for example a tag's remove button. */
+  readonly action?: React.JSX.Element;
 }
 
 /** A single-fact chip; `mono` renders `label` verbatim as a wire string. */
@@ -34,12 +37,22 @@ export function Chip(props: ChipProps): React.JSX.Element {
     .filter((part) => part !== "")
     .join(" ");
 
+  const label = (
+    <span className="meridian-chip__label">
+      {isMono ? formatWireString(props.label) : props.label}
+    </span>
+  );
   return (
     <span className={className}>
       {props.glyph !== undefined ? <Glyph name={props.glyph} /> : null}
-      <span className="meridian-chip__label">
-        {isMono ? formatWireString(props.label) : props.label}
-      </span>
+      {props.action ? (
+        <HoverLabel text={props.label} textRole="visible-text">
+          {label}
+        </HoverLabel>
+      ) : (
+        label
+      )}
+      {props.action}
     </span>
   );
 }

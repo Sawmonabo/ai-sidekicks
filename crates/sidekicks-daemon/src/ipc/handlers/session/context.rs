@@ -1,5 +1,5 @@
-//! The session's latest context reading and its reachable inboxes change independently.
-//! Only the reading survives a daemon restart.
+//! The session's context reading, inboxes and tags change independently. Reopening the
+//! stream replaces the lists even if the provider has no usage to report.
 
 use std::sync::Arc;
 
@@ -20,6 +20,7 @@ use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_session::addresses::SessionInboxAddresses;
 use sidekicks_session::readings::context::ContextReadings;
+use sidekicks_session::tags::{SessionTagFollow, SessionTagService};
 
 /// Registers `session.context.subscribe`, refusing missing sessions before following inboxes.
 /// Fails startup if the method is already registered.
@@ -27,6 +28,7 @@ pub(crate) fn register_context_subscribe(
     registry: &mut MethodRegistryBuilder,
     readings: Arc<ContextReadings>,
     addresses: Arc<SessionInboxAddresses>,
+    tags: Arc<SessionTagService>,
 ) -> Result<(), RegistrationError> {
     registry.register_subscription::<SessionContextSubscribe, _>(
         move |request: SessionAddressedRequest,
@@ -34,6 +36,7 @@ pub(crate) fn register_context_subscribe(
               subscription_id: SubscriptionId| {
             let readings = Arc::clone(&readings);
             let addresses = Arc::clone(&addresses);
+            let tags = Arc::clone(&tags);
             async move {
                 let session_id = request.session_id;
                 let context = LatestValueFeed::open(|outlet| async move {
@@ -46,6 +49,8 @@ pub(crate) fn register_context_subscribe(
                     changes: addresses.changes(session_id),
                     addresses,
                     previous: None,
+                    tags: tags.follow(session_id),
+                    needs_tags: true,
                     is_opening: true,
                 };
                 let feed: Box<dyn Feed<Emission = SessionContextUpdate>> = Box::new(feed);
@@ -63,6 +68,8 @@ struct SessionContextFeed<Detach: FnOnce() + Send> {
     addresses: Arc<SessionInboxAddresses>,
     previous: Option<SessionAddresses>,
     is_opening: bool,
+    tags: SessionTagFollow,
+    needs_tags: bool,
 }
 
 impl<Detach: FnOnce() + Send> Feed for SessionContextFeed<Detach> {
@@ -85,8 +92,14 @@ impl<Detach: FnOnce() + Send> Feed for SessionContextFeed<Detach> {
                 } else if self.previous.is_none() {
                     // Even a continuously busy provider must yield the initial snapshot.
                     None
+                } else if self.needs_tags {
+                    self.needs_tags = false;
+                    return Ok(Some(SessionContextUpdate::Tags(self.tags.read().await?)));
                 } else {
                     tokio::select! {
+                        () = self.tags.changed() => {
+                            return Ok(Some(SessionContextUpdate::Tags(self.tags.read().await?)));
+                        },
                         value = reading => Some(value),
                         Some(()) = self.changes.next() => None,
                     }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::tags::{
-    SessionTagAdd, SessionTagList, SessionTagRemove, SessionTagRequest,
+    SessionTagAdd, SessionTagList, SessionTagListRequest, SessionTagRemove, SessionTagRequest,
 };
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_session::tags::SessionTagService;
@@ -40,9 +40,9 @@ pub(crate) fn register_session_tags(
         },
     )?;
     registry.register::<SessionTagList, _>(
-        move |_request: EmptyPayload, _context: HandlerContext| {
+        move |request: SessionTagListRequest, _context: HandlerContext| {
             let tags = Arc::clone(&tags);
-            async move { Ok(tags.list().await?) }.boxed()
+            async move { Ok(tags.list(request).await?) }.boxed()
         },
     )
 }
