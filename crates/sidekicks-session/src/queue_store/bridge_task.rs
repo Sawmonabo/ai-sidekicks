@@ -70,8 +70,6 @@ pub struct BridgeTask {
     /// The tool registrations approved for this opening and any restart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grant: Option<Box<BridgeGrant>>,
-    /// A previous task on the same conversation which must finish first.
-    pub after_run_id: Option<RunId>,
 }
 
 impl BridgeTask {

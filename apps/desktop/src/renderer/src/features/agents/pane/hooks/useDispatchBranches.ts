@@ -33,7 +33,7 @@ class DispatchBranches {
   ): readonly ChildRunTreeRow[] {
     let index = this.#indices.get(links);
     if (index === undefined) {
-      const rows = childRunTreeRows(links);
+      const rows = childRunTreeRows(links, "run");
       const byRun = new Map<string, number>();
       rows.forEach(({ link }, position) => byRun.set(link.childRunId, position));
       index = { rows, byRun };
@@ -45,19 +45,18 @@ class DispatchBranches {
       const position = byRun.get(id);
       if (position !== undefined) positions.push(position);
     }
-    const group: ChildRunTreeRow[] = [];
+    const group: ChildRunLink[] = [];
     let end = 0;
     for (const start of positions.sort((left, right) => left - right)) {
       if (start < end) continue;
       const depth = rows[start]!.depth;
       end = start;
       do {
-        const row = rows[end]!;
-        group.push(depth === 0 ? row : { ...row, depth: row.depth - depth });
+        group.push(rows[end]!.link);
         end += 1;
       } while (end < rows.length && rows[end]!.depth > depth);
     }
-    return group;
+    return childRunTreeRows(group, "agent");
   }
 }
 

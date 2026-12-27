@@ -422,26 +422,19 @@ impl QueueAdmission {
         parent: RunId,
         dispatch: Option<Dispatch>,
     ) -> Result<(), QueueError> {
-        let task = self
+        let (agent, task) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).bridge_task(&session_id, &run_id)?)
+                Ok::<_, QueueError>((
+                    RunAgentReader::new(reader).read_agent(&session_id, &run_id)?,
+                    QueueItemReader::new(reader).bridge_task(&session_id, &run_id)?,
+                ))
             })
             .await?;
-        if task
-            .as_ref()
-            .is_some_and(|task| task.after_run_id.is_some())
+        // Device sends and successors after a token stop share the conversation's
+        // order even when no agent supplied a task.
         {
-            let agent = self
-                .deps
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    Ok::<_, QueueError>(
-                        RunAgentReader::new(reader).read_agent(&session_id, &run_id)?,
-                    )
-                })
-                .await?;
             let mut changes = self.run_changes.follow(session_id);
             let mut messages = self.deps.signals.change_count(&QueueKey {
                 session_id,

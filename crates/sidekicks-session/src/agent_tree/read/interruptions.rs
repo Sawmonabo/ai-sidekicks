@@ -1,7 +1,7 @@
 //! The live descendants of interrupted turns. A branch belongs to the turn that dispatched
 //! its first run, even if that run has ended or the lead has started another turn.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
@@ -21,10 +21,11 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::events::session::read::readable_event_sql;
 
 use crate::queue_store::QueueItemReader;
+use crate::run::agent::RunAgentReader;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 use crate::transcript::tool::{Display, display_sql};
 
-use super::{AgentTreeReadError, LinkDraft, SessionTree};
+use super::{AgentTreeReadError, LinkDraft, LinkSubject, SessionTree};
 
 /// A sweep may include interrupted runs. In a person's list only a provider helper can
 /// remain held past its interruption for a final stop.
@@ -35,26 +36,34 @@ pub(in crate::agent_tree) fn can_stop(state: RunState, include_interrupted: bool
 // The badge counts live agents. The confirmation names every run a stop could reach.
 pub(super) fn child_counts(children: &[ChildRunLink]) -> (ChildRunCounts, Vec<RunId>) {
     let mut stop_targets = Vec::new();
-    let mut live = 0;
-    let mut waiting = 0;
+    let mut total = HashSet::new();
+    let mut live = HashSet::new();
+    let mut waiting = HashSet::new();
     for child in children {
-        let (run, state) = match child {
+        let (run, handle, state) = match child {
             ChildRunLink::Run {
                 child_run_id,
+                child_handle,
                 state,
                 ..
             }
             | ChildRunLink::ProviderChild {
                 child_run_id,
+                child_handle,
                 state,
                 ..
-            } => (*child_run_id, *state),
+            } => (*child_run_id, child_handle, *state),
         };
         if can_stop(state, matches!(child, ChildRunLink::ProviderChild { .. })) {
             stop_targets.push(run);
         }
-        live += usize::from(!state.is_terminal());
-        waiting += usize::from(state == RunState::WaitingForApproval);
+        total.insert(handle);
+        if !state.is_terminal() {
+            live.insert(handle);
+        }
+        if state == RunState::WaitingForApproval {
+            waiting.insert(handle);
+        }
     }
     let count = |value: usize| {
         u64::try_from(value)
@@ -63,9 +72,9 @@ pub(super) fn child_counts(children: &[ChildRunLink]) -> (ChildRunCounts, Vec<Ru
             .expect("a count of links held in memory is a safe integer")
     };
     let counts = ChildRunCounts {
-        live: count(live),
-        total: count(children.len()),
-        waiting: count(waiting),
+        live: count(live.len()),
+        total: count(total.len()),
+        waiting: count(waiting.len()),
     };
     (counts, stop_targets)
 }
@@ -204,29 +213,45 @@ impl SessionTree {
             .optional()
     }
 
-    /// Count only the newest own run of each helper, walking through every historical parent.
+    /// Each child counts once per interrupted turn, including when it has queued follow-ups.
     pub(super) fn interrupted_turns(
         &self,
         reader: &Connection,
         read_bound: i64,
         links: &[LinkDraft],
     ) -> Result<BTreeMap<u64, InterruptedTurnCount>, AgentTreeReadError> {
+        let agents = RunAgentReader::new(reader);
         let mut branches = HashMap::new();
+        let mut conversations = HashMap::new();
         for link in links
             .iter()
             .filter(|link| !link.subject.state().is_terminal())
         {
+            // Use one representative run per conversation. A native helper already has one.
+            let child = match link.subject {
+                LinkSubject::Run { .. } => {
+                    let agent = agents.read_agent(&self.session_id, &link.head_run)?;
+                    *conversations.entry(agent).or_insert(link.head_run)
+                }
+                LinkSubject::Node { .. } => link.head_run,
+            };
             let mut run = self.run(link.head_run)?;
             while let Some(parent) = run.parent_run_id {
+                if self.workflow_roots.contains(&parent) {
+                    break;
+                }
                 if let Some(sequence) = run.queued_sequence {
-                    *branches.entry((parent, sequence)).or_insert(0_u64) += 1;
+                    branches
+                        .entry((parent, sequence))
+                        .or_insert_with(Vec::new)
+                        .push(child);
                 }
                 run = self.run(parent)?;
             }
         }
         let mut counts = BTreeMap::new();
         let mut statement = reader.prepare_cached(&INTERRUPTIONS_SQL)?;
-        for ((parent, sequence), live) in branches {
+        for ((parent, sequence), children) in branches {
             let rows = statement.query_map(
                 named_params! {
                     "@session_id": self.session_id.text().as_str(),
@@ -243,7 +268,11 @@ impl SessionTree {
             )?;
             for row in rows {
                 let (key, row_id) = row?;
-                counts.entry(key).or_insert((row_id, 0_u64)).1 += live;
+                counts
+                    .entry(key)
+                    .or_insert_with(|| (row_id, HashSet::<RunId>::new()))
+                    .1
+                    .extend(children.iter().copied());
             }
         }
         Ok(counts
@@ -253,7 +282,9 @@ impl SessionTree {
                     key,
                     InterruptedTurnCount {
                         row_id,
-                        live: SafeInt::new(live)
+                        live: u64::try_from(live.len())
+                            .ok()
+                            .and_then(SafeInt::new)
                             .expect("a nonempty subset of the tree fits a safe integer"),
                     },
                 )

@@ -235,10 +235,9 @@ pub fn resolve_child(
 /// depth, oldest first, each with its head; the badge's figures; and the refused creates that name
 /// a parent run. What the log reports is read from its events before `read_bound` outside its
 /// skipped ranges. A run shows its provider's reports before the choices admitted for that run.
-/// A provider helper's model and effort are its own where its start named
-/// them, else those of the nearest helper above it whose start did, the model it ran on coming
-/// before both and each helper's reported effort, none included, before its named one, and its
-/// name is its node's role, its nickname kept apart, and its ask its node's; each head's spend is
+/// Each helper inherits missing model and effort from its nearest parent through the carrying
+/// invocation. A report of no effort overrides the requested effort. A helper's name is its node's
+/// role, its nickname kept apart, and its ask its node's; each head's spend is
 /// its member's own in `agent_spend`, 0 where the list names none; its tool calls, end, activity,
 /// failure and result are its own run's, a node's newest own run's.
 /// Fails as a run's agent read does, with [`AgentTreeReadError::RunMissing`] when a run the tree
@@ -256,7 +255,7 @@ pub fn read_agent_tree(
         .into_values()
         .collect();
 
-    let mut invocations = Invocations::read(reader, &tree, read_bound, &drafts)?;
+    let invocations = Invocations::read(reader, &tree, read_bound, &drafts)?;
     let head_runs: Vec<RunId> = drafts.iter().map(|draft| draft.head_run).collect();
     let token_counts = read_token_counts(reader, session_id, read_bound, &head_runs)?;
     let ended_runs: Vec<RunId> = drafts
@@ -539,11 +538,6 @@ impl SessionTree {
             node_of_run,
             backgrounded_runs,
         })
-    }
-
-    // The node at `place`, then each node above it, nearest first; none for no place.
-    fn lineage(&self, place: Option<usize>) -> impl Iterator<Item = &AgentTreeNode> {
-        self.lineage_places(place).map(|place| &self.nodes[place])
     }
 
     // The place of the node at `place`, then of each node above it, nearest first.

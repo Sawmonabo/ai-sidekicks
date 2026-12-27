@@ -291,7 +291,6 @@ impl AgentBridge {
                 effort: request.effort.filter(|_| peer.is_some()),
                 output_schema: request.output_schema,
                 grant: None,
-                after_run_id: None,
             },
         );
         let key = standing.native_request_key.unwrap_or_else(mint_client_key);

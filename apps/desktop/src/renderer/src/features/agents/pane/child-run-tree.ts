@@ -1,23 +1,55 @@
-// The pane keeps a provider helper's place across turns, including the runs it dispatched.
+// Conversation rows keep their place across turns. A transcript still addresses the exact run.
 
 import type { AgentTreeMember } from "@ai-sidekicks/contracts/agent/tree";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import { RUN_INITIAL_STATE } from "@ai-sidekicks/contracts/run/state";
+import { isRunSettled } from "#renderer/lib/run-state.js";
 
 /** One child as the tree draws it: the link, its stable key and how deep it sits. */
 export interface ChildRunTreeRow {
   readonly key: string;
+  readonly parentKey: string;
   readonly link: ChildRunLink;
   /** 0 for a root, one more for each ancestor in the tree. */
   readonly depth: number;
 }
 
-/** The children in tree order, each after its parent and its parent's earlier children. */
-export function childRunTreeRows(children: readonly ChildRunLink[]): readonly ChildRunTreeRow[] {
-  const keys = new Set(children.map(keyOf));
+/** Keep every run for navigation, or one row per conversation for the pane and a dispatch. */
+export function childRunTreeRows(
+  children: readonly ChildRunLink[],
+  by: "agent" | "run",
+  failures?: ReadonlyMap<string, string>,
+): readonly ChildRunTreeRow[] {
+  const aliases = new Map<string, string>();
+  const entries = new Map<string, ChildRunLink>();
+  for (const child of children) {
+    const run = keyOf(child);
+    const key = by === "run" ? run : child.childHandle;
+    aliases.set(run, key);
+    const previous = entries.get(key);
+    // Keep a working run ahead of its queued successors and a canceled later task.
+    // Once the conversation rests, show its last result in the original position.
+    if (
+      previous === undefined ||
+      isRunSettled(previous.state) ||
+      (!isRunSettled(child.state) &&
+        (failures?.has(child.childRunId) ||
+          (previous.state === RUN_INITIAL_STATE &&
+            child.state !== RUN_INITIAL_STATE &&
+            !failures?.has(previous.childRunId))))
+    ) {
+      entries.set(key, child);
+    }
+  }
+  const keys = new Set(entries.keys());
   const childrenByParentKey = new Map<string, ChildRunLink[]>();
   const roots: ChildRunLink[] = [];
-  for (const child of children) {
-    const parentKey = parentKeyOf(child);
+  const parentOf = (child: ChildRunLink): string => {
+    const parent = parentKeyOf(child);
+    return aliases.get(parent) ?? parent;
+  };
+  for (const child of entries.values()) {
+    const parentKey = parentOf(child);
     if (!keys.has(parentKey)) {
       roots.push(child);
       continue;
@@ -31,9 +63,9 @@ export function childRunTreeRows(children: readonly ChildRunLink[]): readonly Ch
     const pending = [{ link: root, depth: 0 }];
     while (pending.length > 0) {
       const { link, depth } = pending.pop()!;
-      const key = keyOf(link);
+      const key = aliases.get(keyOf(link))!;
       if (!keys.delete(key)) continue;
-      rows.push({ key, link, depth });
+      rows.push({ key, link, depth, parentKey: parentOf(link) });
       const siblings = childrenByParentKey.get(key);
       if (siblings === undefined) continue;
       for (let index = siblings.length - 1; index >= 0; index -= 1) {
@@ -43,26 +75,8 @@ export function childRunTreeRows(children: readonly ChildRunLink[]): readonly Ch
   }
   for (const root of roots) draw(root);
   // A helper can resume under one of its own past children. Draw that branch once.
-  if (keys.size > 0) {
-    for (const child of children) {
-      if (keys.has(keyOf(child))) draw(child);
-    }
-  }
+  for (const key of keys) draw(entries.get(key)!);
   return rows;
-}
-
-/** The key of the run or helper that dispatched this child. */
-export function parentKeyOf(link: ChildRunLink): string {
-  if (link.kind === "run") {
-    // The run id alone cannot identify a helper after it has taken another turn.
-    const parent = link.head.ancestry.at(-1);
-    return parent?.kind === "providerChild"
-      ? helperKey(parent.childHandle)
-      : runKey(link.parentRunId);
-  }
-  return link.parentChildHandle === undefined
-    ? runKey(link.runId)
-    : helperKey(link.parentChildHandle);
 }
 
 /** A tree member's key: an agent by its id, a provider's helper by its run and handle. */
@@ -75,6 +89,19 @@ export function memberKeyOf(member: AgentTreeMember): string {
 /** The member key of the child a link draws, matching `memberKeyOf`. */
 export function linkMemberKeyOf(link: ChildRunLink): string {
   return link.kind === "run" ? `agent:${link.agentId}` : `helper:${link.runId}:${link.childHandle}`;
+}
+
+function parentKeyOf(link: ChildRunLink): string {
+  if (link.kind === "run") {
+    // The run id alone cannot identify a helper after it has taken another turn.
+    const parent = link.head.ancestry.at(-1);
+    return parent?.kind === "providerChild"
+      ? helperKey(parent.childHandle)
+      : runKey(link.parentRunId);
+  }
+  return link.parentChildHandle === undefined
+    ? runKey(link.runId)
+    : helperKey(link.parentChildHandle);
 }
 
 // The service mints a stable handle for each native helper, even when its carrying run changes.

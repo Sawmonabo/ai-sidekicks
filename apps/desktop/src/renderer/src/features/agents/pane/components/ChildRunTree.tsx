@@ -1,5 +1,5 @@
 // The Sidekicks pane's list view: a bar with `Stop all running` while anything is live and the
-// `Hide finished` toggle, then one tree of every child run and provider helper in the order the
+// `Hide finished` toggle, then one tree of every agent and provider helper in the order the
 // work happened. Each row starts with the agent's mark, its name and its task, keeps its model and
 // effort beside them, says under that what it is doing or what it came back with, and ends with
 // its figures. The tree is one read of the daemon's child-run links, held by the session's models
@@ -51,7 +51,7 @@ import { ApprovalSession } from "#renderer/store/session/approval.js";
 import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
 import { stopsFor } from "#renderer/store/session/stops.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
-import { childRunTreeRows, parentKeyOf, type ChildRunTreeRow } from "../child-run-tree.js";
+import { childRunTreeRows, type ChildRunTreeRow } from "../child-run-tree.js";
 import { type AgentsPaneModels } from "../models.js";
 
 /** What the list reads from and acts through: the session's models, its bridge and the stop. */
@@ -113,7 +113,29 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
       response && shownTree ? stopFailuresOf(response, shownTree.stopTargets) : NO_STOP_FAILURES,
     [response, shownTree],
   );
-  const tree = useMemo(() => childRunTreeRows(links), [links]);
+  const agents = useMemo(
+    () => childRunTreeRows(links, "agent", stopFailures),
+    [links, stopFailures],
+  );
+  const selectedRun =
+    selected?.kind === "agent"
+      ? agents.find(({ link }) => link.kind === "run" && link.agentId === selected.id)?.link
+          .childRunId
+      : (selected?.id ?? selectedId);
+  // A transcript, approval or history link opens its exact run with its original ancestry.
+  const tree = useMemo(
+    () =>
+      selectedRun !== undefined && links.some((link) => link.childRunId === selectedRun)
+        ? childRunTreeRows(links, "run")
+        : agents,
+    [agents, links, selectedRun],
+  );
+  const targetCount = useMemo(() => {
+    const targets = new Set(current?.stopTargets);
+    return new Set(
+      links.filter((link) => targets.has(link.childRunId)).map((link) => link.childHandle),
+    ).size;
+  }, [links, current]);
   const { rows, markOf } = useChildRows(props.bridge, sessionId, tree);
   // A finished dispatcher stays on the path to any live descendant, at its original depth.
   const shownRows = useMemo(() => {
@@ -127,15 +149,11 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
         stopFailures.has(row.link.childRunId)
       ) {
         shown.add(row.key);
-        shown.add(parentKeyOf(row.link));
+        shown.add(row.parentKey);
       }
     }
     return rows.filter((row) => shown.has(row.key));
   }, [isFinishedHidden, rows, stopFailures]);
-  const selectedRun =
-    selected?.kind === "agent"
-      ? links.findLast((link) => link.kind === "run" && link.agentId === selected.id)?.childRunId
-      : (selected?.id ?? selectedId);
   const previous = previouslyShown.current;
   const shown =
     rows.find(({ link }) => link.childRunId === selectedRun) ??
@@ -184,10 +202,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
         disclosure={disclosure}
         row={shown}
         stopFailure={stopFailures.get(shown.link.childRunId)}
-        isLatestRun={
-          links.findLast((link) => link.childHandle === shown.link.childHandle)?.childRunId ===
-          shown.link.childRunId
-        }
+        runs={links.filter((link) => link.childHandle === shown.link.childHandle)}
         rows={rows}
         definition={markOf(shown.link)}
         hueTokenName={hueTokenNameOf(props.models.subject.sessionStore, shown.link)}
@@ -200,6 +215,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
         <ChildRunBar
           live={current?.counts.live}
           targets={current?.stopTargets}
+          targetCount={targetCount}
           summary={turn === undefined ? summary : undefined}
           dismiss={stops.dismiss}
           isStopping={busy}
@@ -233,7 +249,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
       heading={name == null || failed ? undefined : `${title} › ${name}`}
       actions={
         shown === undefined || failed ? null : (
-          <SiblingNavigation row={shown} rows={rows} onOpen={open} />
+          <SiblingNavigation row={shown} rows={agents} onOpen={open} />
         )
       }
     >
@@ -270,9 +286,9 @@ function SiblingNavigation(props: {
   readonly onOpen: (link?: ChildRunLink) => void;
 }): React.JSX.Element {
   const { row, rows, onOpen } = props;
-  const parent = parentKeyOf(row.link);
-  const siblings = rows.filter(({ link }) => parentKeyOf(link) === parent);
-  const place = siblings.indexOf(row);
+  const selected = rows.find(({ link }) => link.childHandle === row.link.childHandle)!;
+  const siblings = rows.filter((sibling) => sibling.parentKey === selected.parentKey);
+  const place = siblings.indexOf(selected);
   const before = siblings[place - 1];
   const after = siblings[place + 1];
   return (
@@ -338,6 +354,7 @@ function useChildRunLinksLease(models: AgentsPaneModels): ChildRunLinksRead | un
 function ChildRunBar(props: {
   readonly live: number | undefined;
   readonly targets: readonly RunId[] | undefined;
+  readonly targetCount: number;
   readonly summary: string | undefined;
   readonly dismiss: () => void;
   readonly isStopping: boolean;
@@ -371,8 +388,8 @@ function ChildRunBar(props: {
     <div className="meridian-child-runs__bar">
       {confirming ? (
         <StopAllQuestion
-          count={targets.length}
-          allRunning={live === targets.length}
+          count={props.targetCount}
+          allRunning={live === props.targetCount}
           onStop={pressStopAll}
           onCancel={close}
         />

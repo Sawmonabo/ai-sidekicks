@@ -12,6 +12,7 @@ import { dateTimeFormatFor } from "#renderer/lib/intl-formatter-cache.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
 import {
   formatCompactCount,
+  formatCount,
   formatUsdMicros,
   formatZonedDateTime,
 } from "#renderer/lib/wire/figures.js";
@@ -21,12 +22,7 @@ import { useProviderName } from "#renderer/store/providers/hooks/useProviderName
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ChildRunDisclosure } from "../child-run-expansion.js";
-import {
-  linkMemberKeyOf,
-  memberKeyOf,
-  parentKeyOf,
-  type ChildRunTreeRow,
-} from "../child-run-tree.js";
+import { linkMemberKeyOf, memberKeyOf, type ChildRunTreeRow } from "../child-run-tree.js";
 import { useChildTranscript } from "../hooks/useChildTranscript.js";
 import { openAgentsPane } from "../navigation.js";
 import { HelperMoveFailure } from "./ChildRunList.js";
@@ -38,7 +34,7 @@ export function ChildRunView(props: {
   readonly parentStore: SessionStore;
   readonly disclosure: ChildRunDisclosure;
   readonly row: ChildRunTreeRow;
-  readonly isLatestRun: boolean;
+  readonly runs: readonly ChildRunLink[];
   readonly stopFailure: string | undefined;
   readonly rows: readonly ChildRunTreeRow[];
   readonly hueTokenName: string | undefined;
@@ -48,19 +44,23 @@ export function ChildRunView(props: {
   const { row, rows, onOpen, disclosure, context } = props;
   const child = row.link;
   const { head, childRunId } = child;
+  const turn = props.runs.findIndex((link) => link.childRunId === childRunId);
+  const previousRun = props.runs[turn - 1];
+  const nextRun = props.runs[turn + 1];
   const name = head.agentName;
   const ancestors = new Map<number, ChildRunLink>();
   let position = head.ancestry.length - 1;
-  let parent = parentKeyOf(child);
+  let parent = row.parentKey;
   const selectedIndex = rows.indexOf(row);
-  let liveChildren = 0;
+  const liveChildren = new Set<string>();
   if (child.state === "interrupted") {
     for (
       let index = selectedIndex + 1;
       index < rows.length && rows[index]!.depth > row.depth;
       index += 1
     ) {
-      if (!isRunSettled(rows[index]!.link.state)) liveChildren += 1;
+      const descendant = rows[index]!.link;
+      if (!isRunSettled(descendant.state)) liveChildren.add(descendant.childHandle);
     }
   }
   for (let index = selectedIndex - 1; index >= 0; index -= 1) {
@@ -71,7 +71,7 @@ export function ChildRunView(props: {
     if (position < 0) break;
     ancestors.set(position, candidate.link);
     position -= 1;
-    parent = parentKeyOf(candidate.link);
+    parent = candidate.parentKey;
   }
   const clock = useClock();
   const locale = useClockLocale();
@@ -84,7 +84,7 @@ export function ChildRunView(props: {
     child,
     disclosure,
     page,
-    props.isLatestRun,
+    nextRun === undefined,
   );
   const live = !isRunSettled(child.state);
   const [isFollowing, setFollowing] = useState(live);
@@ -119,7 +119,7 @@ export function ChildRunView(props: {
   const followSteer =
     context?.entity?.kind === "run" &&
     child.kind === "run" &&
-    (isRunSettled(child.state) || !props.isLatestRun)
+    (isRunSettled(child.state) || nextRun !== undefined)
       ? () => {
           if (root.current !== null) {
             openAgentsPane(context.frameStore, sessionStore.sessionId, {
@@ -205,6 +205,23 @@ export function ChildRunView(props: {
             );
           })}
         </nav>
+        {props.runs.length > 1 && (
+          <nav aria-label="Runs" className="meridian-child-runs__bar">
+            <span>
+              Run {formatCount(turn + 1, locale)} of {formatCount(props.runs.length, locale)}
+            </span>
+            {previousRun && (
+              <button type="button" onClick={() => onOpen(previousRun)}>
+                Previous run
+              </button>
+            )}
+            {nextRun && (
+              <button type="button" onClick={() => onOpen(nextRun)}>
+                Next run
+              </button>
+            )}
+          </nav>
+        )}
       </header>
       {refusal === undefined ? null : (
         <div className="meridian-child-runs__failed">
@@ -252,7 +269,11 @@ export function ChildRunView(props: {
       )}
       {conversation === undefined
         ? null
-        : childControls.renderer()?.({ ...conversation, liveChildren, onSteerQueued: followSteer })}
+        : childControls.renderer()?.({
+            ...conversation,
+            liveChildren: liveChildren.size,
+            onSteerQueued: followSteer,
+          })}
     </div>
   );
 }

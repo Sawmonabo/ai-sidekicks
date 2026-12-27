@@ -1,6 +1,6 @@
 //! The model, effort and provider a child actually used, shared by session starts and child heads.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
@@ -8,6 +8,7 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, text_column,
@@ -18,7 +19,7 @@ use super::head::run_ids_json;
 use super::{AgentTreeReadError, LinkDraft, LinkSubject, SessionTree};
 use crate::agents::projection::AgentRow;
 use crate::queue_store::QueueItemReader;
-use crate::run::agent::RunAgentReader;
+use crate::run::agent::{RunAgentReader, queued_run_agent_sql};
 use crate::run::read::read_run_provider;
 
 // Each listed run's newest readable usage row that names a model, with its place in the log; the
@@ -61,9 +62,9 @@ static SELECT_REPORTED_EFFORTS_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_INVOCATIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT CASE WHEN e.type = '{queued}' THEN e.run_id END,
-                COALESCE(json_extract(e.payload, '$.agentId'),
-                         json_extract(e.payload, '$.resolvedAgent.agentId'),
-                         json_extract(e.payload, '$.mainAgent.agentId')),
+                CASE WHEN e.type = '{queued}' THEN {queued_agent}
+                     ELSE COALESCE(json_extract(e.payload, '$.agentId'),
+                                   json_extract(e.payload, '$.mainAgent.agentId')) END,
                 COALESCE(json_extract(e.payload, '$.resolvedAgent.binding'),
                          json_extract(e.payload, '$.mainAgent.binding'),
                          json_extract(e.payload, '$.to'))
@@ -76,6 +77,7 @@ static SELECT_INVOCATIONS_SQL: LazyLock<String> = LazyLock::new(|| {
             AND {readable}
           ORDER BY e.sequence",
         queued = SessionEventType::AgentRunQueued.as_str(),
+        queued_agent = queued_run_agent_sql("e"),
         changed = SessionEventType::AgentProviderBindingChanged.as_str(),
         created = SessionEventType::SessionCreated.as_str(),
         readable = readable_event_sql("e"),
@@ -113,7 +115,8 @@ pub(super) struct Invocations {
     bindings: HashMap<RunId, Option<AgentProviderBinding>>,
     newest_models: Readings,
     reported_efforts: Readings,
-    node_reported_efforts: HashMap<usize, Option<ProviderToken>>,
+    node_models: HashMap<usize, Option<ProviderToken>>,
+    node_efforts: HashMap<usize, Option<ProviderToken>>,
 }
 
 impl Invocations {
@@ -125,37 +128,55 @@ impl Invocations {
         drafts: &[LinkDraft],
     ) -> rusqlite::Result<Self> {
         let session_id = &tree.session_id;
-        let own_runs: Vec<RunId> = drafts
-            .iter()
-            .flat_map(|draft| draft.own_runs.iter().copied())
-            .collect();
-        let read_newest =
-            |sql: &str| read_newest_readings(reader, sql, session_id, read_bound, &own_runs);
-        let newest_models = read_newest(SELECT_NEWEST_MODELS_SQL.as_str())?;
-        let reported_efforts = read_newest(SELECT_REPORTED_EFFORTS_SQL.as_str())?;
-        // Each node's newest reported effort by its place, a report of none included.
-        let node_reported_efforts: HashMap<usize, Option<ProviderToken>> = drafts
-            .iter()
-            .filter_map(|draft| match draft.subject {
-                LinkSubject::Node { place, .. } => {
-                    let (_, effort) = newest_of(&draft.own_runs, &reported_efforts)?;
-                    Some((place, effort.clone()))
-                }
-                LinkSubject::Run { .. } => None,
-            })
-            .collect();
         let admitted_runs: Vec<RunId> = drafts
             .iter()
             .filter(|draft| matches!(draft.subject, LinkSubject::Run { .. }))
             .map(|draft| draft.head_run)
             .collect();
-        let mut bindings = HashMap::with_capacity(admitted_runs.len());
-        if !admitted_runs.is_empty() {
+        let mut carriers = admitted_runs.clone();
+        // Include lead turns carrying helpers, even when the lead has since switched.
+        let lead_runs: HashSet<_> = tree
+            .runs
+            .values()
+            .filter(|run| run.reached_by == Some(ChildRunProvenance::ProviderSubagent))
+            .filter_map(|run| run.parent_run_id)
+            .filter(|id| {
+                tree.runs
+                    .get(id)
+                    .is_some_and(|run| run.parent_run_id.is_none())
+            })
+            .collect();
+        carriers.extend(lead_runs);
+        let own_runs: Vec<_> = carriers
+            .iter()
+            .chain(tree.node_of_run.keys())
+            .copied()
+            .collect();
+        let read_newest =
+            |sql: &str| read_newest_readings(reader, sql, session_id, read_bound, &own_runs);
+        let newest_models = read_newest(SELECT_NEWEST_MODELS_SQL.as_str())?;
+        let reported_efforts = read_newest(SELECT_REPORTED_EFFORTS_SQL.as_str())?;
+        let node_readings = |readings: &Readings| {
+            drafts
+                .iter()
+                .filter_map(|draft| match draft.subject {
+                    LinkSubject::Node { place, .. } => {
+                        let (_, value) = newest_of(&draft.own_runs, readings)?;
+                        Some((place, value.clone()))
+                    }
+                    LinkSubject::Run { .. } => None,
+                })
+                .collect()
+        };
+        let node_models = node_readings(&newest_models);
+        let node_efforts = node_readings(&reported_efforts);
+        let mut bindings = HashMap::with_capacity(carriers.len());
+        if !carriers.is_empty() {
             let mut agents = HashMap::new();
             let mut statement = reader.prepare_cached(&SELECT_INVOCATIONS_SQL)?;
             let mut rows = statement.query(named_params! {
                 "@session_id": session_id.text().as_str(),
-                "@run_ids": run_ids_json(&admitted_runs),
+                "@run_ids": run_ids_json(&carriers),
                 "@read_bound": read_bound,
             })?;
             while let Some(row) = rows.next()? {
@@ -176,13 +197,14 @@ impl Invocations {
             bindings,
             newest_models,
             reported_efforts,
-            node_reported_efforts,
+            node_models,
+            node_efforts,
         })
     }
 
     /// Resolve this child's effective settings without reading its messages or tool history.
     pub(super) fn agent(
-        &mut self,
+        &self,
         reader: &Connection,
         tree: &SessionTree,
         draft: &LinkDraft,
@@ -190,63 +212,61 @@ impl Invocations {
     ) -> Result<AgentRow, AgentTreeReadError> {
         let session_id = &tree.session_id;
         let mut run_agent = agents.read_agent_binding(session_id, &draft.head_run)?;
-        // A provider helper runs under its parent's agent, so the model and effort its own start
-        // named, else the ones the nearest helper above it started on, which it inherited, come
-        // before that agent's binding; the model it ran on comes first, and each helper's
-        // reported effort, a report of none included, before the effort its start named.
-        let place = match &draft.subject {
-            LinkSubject::Node { place, .. } => {
-                run_agent
-                    .binding
-                    .provider_name
-                    .clone_from(&tree.nodes[*place].provider_name);
-                Some(*place)
-            }
-            LinkSubject::Run { .. } => {
-                self.apply_invocation(reader, session_id, draft.head_run, &mut run_agent.binding)?;
-                if let Some((_, effort)) = self.reported_efforts.get(&draft.head_run) {
-                    run_agent.binding.effort.clone_from(effort);
-                }
-                None
-            }
-        };
-        run_agent.binding.model_id = newest_of(&draft.own_runs, &self.newest_models)
-            .and_then(|(_, model)| model.clone())
-            .or_else(|| tree.lineage(place).find_map(|node| node.model_id.clone()))
-            .unwrap_or(run_agent.binding.model_id);
-        run_agent.binding.effort = tree
-            .lineage_places(place)
-            .find_map(|ancestor| {
-                self.node_reported_efforts
-                    .get(&ancestor)
-                    .cloned()
-                    .or_else(|| tree.nodes[ancestor].effort.clone().map(Some))
-            })
-            .unwrap_or(run_agent.binding.effort);
-        Ok(run_agent)
-    }
-
-    /// Restores one readable run's opening and its overrides. A runtime binding names the
-    /// provider that actually took the run. Fails on an unreadable queue item or runtime row.
-    fn apply_invocation(
-        &mut self,
-        reader: &Connection,
-        session_id: &SessionId,
-        run_id: RunId,
-        binding: &mut AgentProviderBinding,
-    ) -> rusqlite::Result<()> {
-        if let Some(admitted) = self.bindings.remove(&run_id) {
+        // Follow the actual run chain to the process that carried this turn. A parent
+        // helper can have moved to a newer turn since dispatch.
+        let mut carrier = draft.head_run;
+        while tree.run(carrier)?.reached_by == Some(ChildRunProvenance::ProviderSubagent) {
+            carrier = super::own_run_parent(tree.run(carrier)?.parent_run_id)?;
+        }
+        let binding = &mut run_agent.binding;
+        if let Some(admitted) = self.bindings.get(&carrier) {
             if let Some(admitted) = admitted {
-                *binding = admitted;
+                binding.clone_from(admitted);
             }
-            if let Some(task) = QueueItemReader::new(reader).bridge_task(session_id, &run_id)? {
+            if tree.run(carrier)?.reached_by == Some(ChildRunProvenance::BridgeRun)
+                && let Some(task) =
+                    QueueItemReader::new(reader).bridge_task(session_id, &carrier)?
+            {
                 task.apply_to(binding);
             }
         }
-        if let Some(owner) = read_run_provider(reader, &run_id)? {
-            binding.provider_name = owner.provider;
+        if let Some((_, Some(model))) = self.newest_models.get(&carrier) {
+            binding.model_id.clone_from(model);
         }
-        Ok(())
+        if let Some((_, effort)) = self.reported_efforts.get(&carrier) {
+            binding.effort.clone_from(effort);
+        }
+        match draft.subject {
+            LinkSubject::Run { .. } => {
+                if let Some(owner) = read_run_provider(reader, &carrier)? {
+                    binding.provider_name = owner.provider;
+                }
+            }
+            LinkSubject::Node { place, .. } => {
+                binding
+                    .provider_name
+                    .clone_from(&tree.nodes[place].provider_name);
+                // Resolve each axis separately. A provider report of no effort is final.
+                if let Some(model) = tree.lineage_places(Some(place)).find_map(|ancestor| {
+                    self.node_models
+                        .get(&ancestor)
+                        .cloned()
+                        .flatten()
+                        .or_else(|| tree.nodes[ancestor].model_id.clone())
+                }) {
+                    binding.model_id = model;
+                }
+                if let Some(effort) = tree.lineage_places(Some(place)).find_map(|ancestor| {
+                    self.node_efforts
+                        .get(&ancestor)
+                        .cloned()
+                        .or_else(|| tree.nodes[ancestor].effort.clone().map(Some))
+                }) {
+                    binding.effort = effort;
+                }
+            }
+        }
+        Ok(run_agent)
     }
 }
 

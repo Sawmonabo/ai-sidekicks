@@ -37,7 +37,7 @@ use sidekicks_session::agent_tree::discussion::{Discussion, Participant};
 use sidekicks_session::agent_tree::lookup::read_helper_by_subagent_id;
 use sidekicks_session::agent_tree::read::resolve_child;
 use sidekicks_session::agent_tree::{
-    agent_queue_handle, can_steer_native, child_queue_agent, latest_child_run, live_bridge_runs,
+    agent_queue_handle, can_steer_native, child_queue_agent, latest_child_run,
 };
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::agents::projection::read_agent_row;
@@ -597,19 +597,6 @@ impl RunQueue {
                 admitted_provider_account_id,
             }))
         };
-        if let (Some(agent_id), Some(task)) = (target, task.as_mut()) {
-            let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
-            task.after_run_id = self
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    Ok::<_, QueueError>(
-                        live_bridge_runs(reader, session_id, agent_id, bound)?
-                            .into_iter()
-                            .next(),
-                    )
-                })
-                .await?;
-        }
         let (helper, replaces, release) = followup.map_or((None, None, None), |followup| {
             (followup.helper, followup.replaces, followup.release)
         });

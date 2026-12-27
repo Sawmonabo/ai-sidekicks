@@ -45,7 +45,11 @@ class SessionStops {
     let next: StopReading = { busy: false };
     try {
       const response = await dispatch();
-      const failures = response.children.filter((child) => child.outcome === "failed").length;
+      const failures = new Set(
+        response.children
+          .filter((outcome) => outcome.outcome === "failed")
+          .map(({ child }) => (child.kind === "agent" ? child.agentId : child.childHandle)),
+      ).size;
       const words: string[] = [];
       if (failures > 0) words.push(`Couldn't stop ${quantity(failures, "sidekick")}`);
       switch (response.childrenFailure) {
