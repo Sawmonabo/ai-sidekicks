@@ -1,6 +1,5 @@
-//! The ceremony fence: every challenge is chosen here, stored with a five-minute expiry and the
-//! transaction id its caller quotes back, and consumed once by a `DELETE … RETURNING`, so two
-//! verifies of one challenge never both pass. Every expiry reads the router's one clock.
+//! A server-selected challenge lives for five minutes. Verification consumes it by
+//! deletion or by moving it to a pending activation that no verifier can read again.
 
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -56,8 +55,11 @@ pub(crate) enum ChallengeError {
 pub(crate) enum ChallengeOwner<'a> {
     /// A pushed sign-in, never redeemable at the token-issuing passkey route.
     Page(&'a OAuthRequestUri),
-    /// The user adding a passkey.
-    User(&'a str),
+    /// The user and sign-in family adding a passkey.
+    User {
+        user_id: &'a str,
+        family_id: &'a str,
+    },
     /// A standalone sign-in.
     Authentication,
 }
@@ -87,7 +89,7 @@ pub(crate) fn issue_challenge<S: AccountStore>(
         Some(ChallengeBinding::Statement(hash)) => passkey_challenge(&random, hash),
         Some(ChallengeBinding::FirstPasskey(code)) => bound_challenge(&random, &code.decode()),
     };
-    let [user, request] = owner.parameters();
+    let [user, request, family] = owner.parameters();
     let transaction_id =
         WebAuthnTransactionId::try_from(mint_uuid_v7()).expect("a version 7 UUID is a UUID id");
 
@@ -97,7 +99,7 @@ pub(crate) fn issue_challenge<S: AccountStore>(
     )?;
     store.execute(
         "INSERT INTO webauthn_challenges (challenge, transaction_id, user_id, ceremony, \
-         expires_at, created_at, request_uri) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         expires_at, created_at, request_uri, family_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT(request_uri, ceremony) DO UPDATE SET challenge = excluded.challenge, \
          transaction_id = excluded.transaction_id, expires_at = excluded.expires_at, \
          created_at = excluded.created_at",
@@ -109,6 +111,7 @@ pub(crate) fn issue_challenge<S: AccountStore>(
             SqlValue::Integer(now.as_second() + CHALLENGE_LIFETIME_SECONDS),
             SqlValue::Integer(now.as_second()),
             request,
+            family,
         ],
     )?;
     Ok(IssuedChallenge {
@@ -129,7 +132,7 @@ pub(crate) fn read_challenge<S: AccountStore>(
     Ok(store
         .query::<StoredChallenge>(
             "SELECT challenge FROM webauthn_challenges WHERE transaction_id = ?1 \
-             AND ceremony = ?2 AND user_id IS ?3 AND request_uri IS ?4 AND expires_at > ?5",
+             AND ceremony = ?2 AND user_id IS ?3 AND request_uri IS ?4 AND family_id IS ?5 AND expires_at > ?6",
             &challenge_key(transaction_id, ceremony, owner, now),
         )?
         .pop()
@@ -146,12 +149,34 @@ pub(crate) fn consume_challenge<S: AccountStore>(
     owner: ChallengeOwner<'_>,
     now: Timestamp,
 ) -> Result<bool, AccountStoreError> {
+    spend_challenge(store, challenge, transaction_id, ceremony, owner, now, None)
+}
+
+/// A verified registration on an open chain leaves only its attested public material
+/// for signed activation. Neither transition permits a second verification.
+pub(super) fn spend_challenge<S: AccountStore>(
+    store: &S,
+    challenge: &str,
+    transaction_id: &WebAuthnTransactionId,
+    ceremony: Ceremony,
+    owner: ChallengeOwner<'_>,
+    now: Timestamp,
+    pending: Option<String>,
+) -> Result<bool, AccountStoreError> {
     let mut parameters = challenge_key(transaction_id, ceremony, owner, now).to_vec();
     parameters.push(SqlValue::Text(challenge.to_owned()));
+    let operation = if let Some(pending) = pending {
+        parameters.push(SqlValue::Text(pending));
+        "UPDATE webauthn_challenges SET ceremony = 'activation', pending_credential = ?8"
+    } else {
+        "DELETE FROM webauthn_challenges"
+    };
     let consumed: Vec<StoredChallenge> = store.query(
-        "DELETE FROM webauthn_challenges WHERE transaction_id = ?1 AND ceremony = ?2 \
-         AND user_id IS ?3 AND request_uri IS ?4 AND expires_at > ?5 \
-         AND challenge = ?6 RETURNING challenge",
+        &format!(
+            "{operation} WHERE transaction_id = ?1 AND ceremony = ?2 \
+         AND user_id IS ?3 AND request_uri IS ?4 AND family_id IS ?5 AND expires_at > ?6 \
+         AND challenge = ?7 RETURNING challenge"
+        ),
         &parameters,
     )?;
     Ok(!consumed.is_empty())
@@ -171,23 +196,32 @@ fn challenge_key(
     ceremony: Ceremony,
     owner: ChallengeOwner<'_>,
     now: Timestamp,
-) -> [SqlValue; 5] {
-    let [user, request] = owner.parameters();
+) -> [SqlValue; 6] {
+    let [user, request, family] = owner.parameters();
     [
         SqlValue::Text(transaction_id.text().as_str().to_owned()),
         SqlValue::Text(ceremony.as_str().to_owned()),
         user,
         request,
+        family,
         SqlValue::Integer(now.as_second()),
     ]
 }
 
 impl ChallengeOwner<'_> {
-    fn parameters(self) -> [SqlValue; 2] {
+    fn parameters(self) -> [SqlValue; 3] {
         match self {
-            Self::Page(uri) => [SqlValue::Null, SqlValue::Text(uri.as_str().to_owned())],
-            Self::User(user) => [SqlValue::Text(user.to_owned()), SqlValue::Null],
-            Self::Authentication => [SqlValue::Null, SqlValue::Null],
+            Self::Page(uri) => [
+                SqlValue::Null,
+                SqlValue::Text(uri.as_str().to_owned()),
+                SqlValue::Null,
+            ],
+            Self::User { user_id, family_id } => [
+                SqlValue::Text(user_id.to_owned()),
+                SqlValue::Null,
+                SqlValue::Text(family_id.to_owned()),
+            ],
+            Self::Authentication => [SqlValue::Null, SqlValue::Null, SqlValue::Null],
         }
     }
 }
@@ -291,7 +325,10 @@ mod tests {
         store
             .run_script(
                 "INSERT INTO users (id, display_name, identity_ref) VALUES \
-                 ('first', 'Sam', 'one'), ('second', 'Kim', 'two')",
+                 ('first', 'Sam', 'one'), ('second', 'Kim', 'two'); \
+                 INSERT INTO refresh_token_families (family_id, user_id, cnf_jkt, current_jti) \
+                 VALUES ('one', 'first', 'first-key', 'first-token'), \
+                        ('two', 'second', 'second-key', 'second-token')",
             )
             .unwrap();
         let issued = store
@@ -299,7 +336,10 @@ mod tests {
                 issue_challenge(
                     step,
                     Ceremony::Registration,
-                    ChallengeOwner::User("first"),
+                    ChallengeOwner::User {
+                        user_id: "first",
+                        family_id: "one",
+                    },
                     None,
                     at(1_000),
                 )
@@ -313,7 +353,10 @@ mod tests {
                         issued.challenge.as_str(),
                         &issued.transaction_id,
                         Ceremony::Registration,
-                        ChallengeOwner::User(user_id),
+                        ChallengeOwner::User {
+                            user_id,
+                            family_id: "one",
+                        },
                         at(1_000),
                     )
                 })

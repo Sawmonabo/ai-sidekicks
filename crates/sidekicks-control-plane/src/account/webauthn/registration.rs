@@ -18,19 +18,20 @@ use sidekicks_contracts::webauthn::ceremony::{
 use sidekicks_contracts::wire::BoolLiteral;
 use strum::VariantArray as _;
 
+use super::activation::{PendingCredential, has_chain};
 use crate::account::oauth::pending::start_creation;
 use crate::account::settings::AccountSettings;
 use crate::account::user_record::read_user;
 use crate::account::webauthn::authenticator_list::{AuthenticatorList, read_provider_name};
 use crate::account::webauthn::challenge::{
-    Ceremony, ChallengeOwner, consume_challenge, issue_challenge, read_challenge,
+    Ceremony, ChallengeOwner, issue_challenge, read_challenge, spend_challenge,
 };
-use crate::account::webauthn::credential::{insert_credential, list_credentials};
+use crate::account::webauthn::credential::{insert_credential, list_credentials, read_credential};
 use crate::account::webauthn::verifier::{
     PasskeyVerifier, RegisteredPasskey, RelyingParty, check_registration,
 };
 use crate::account::{AccountRoutes, RouteOutcome, settle};
-use crate::account_store::{AccountStoreError, SharedAccountStore};
+use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
 use crate::server::received_json::ReceivedJson;
 use crate::server::router::{
     AuthenticationFault, ControlPlaneRefusal, RequestId, SignedInCheck, SignedInUser,
@@ -73,8 +74,8 @@ where
     settle(request_id.as_ref(), outcome).map(Json)
 }
 
-/// Verifies the signed-in caller's new passkey under its registration challenge and adds it to
-/// the account, answering its id, key, AAGUID and the provider name the authenticator list gives.
+/// Verify the signed-in caller's registration and return the attested key for signing.
+/// On an open chain the credential becomes usable only after signed activation.
 pub(crate) async fn verify_registration<S, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
@@ -160,7 +161,10 @@ where
                 }
 
                 (
-                    ChallengeOwner::User(&caller.claims.user_id),
+                    ChallengeOwner::User {
+                        user_id: &caller.claims.user_id,
+                        family_id: &caller.claims.family_id,
+                    },
                     UserEntity {
                         id: user.identity_ref,
                         name: user.display_name.clone(),
@@ -223,7 +227,10 @@ where
                 store,
                 &transaction_id,
                 Ceremony::Registration,
-                ChallengeOwner::User(&caller.claims.user_id),
+                ChallengeOwner::User {
+                    user_id: &caller.claims.user_id,
+                    family_id: &caller.claims.family_id,
+                },
                 now,
             )?))
         })
@@ -244,29 +251,66 @@ where
     .await?
     // The attestation must name the credential the response says it made.
     .filter(|passkey| passkey.credential_id == request.response.id);
-    // Read after the verifier's wait, so a challenge that expired during it is not consumed.
-    let now = (routes.clock)()?;
+    let clock = routes.clock;
     let transports = request.response.response.transports;
-    let step = move |store: &S::Store, caller: &SignedInUser| -> RouteOutcome<RegisteredPasskey> {
-        let user_id = &caller.claims.user_id;
-        let is_consumed = consume_challenge(
-            store,
-            &challenge,
-            &transaction_id,
-            Ceremony::Registration,
-            ChallengeOwner::User(user_id),
-            now,
-        )?;
-        if !is_consumed {
-            return Ok(Err(ControlPlaneRefusal::refuse_passkey_challenge()));
-        }
-        let Some(passkey) = verdict else {
-            return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
-        };
-        if !insert_credential(store, user_id, &passkey, transports.as_ref(), None, now)? {
-            return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
-        }
-        Ok(Ok(passkey))
-    };
-    caller.run_step(&routes.store, step).await
+    caller
+        .run_step(&routes.store, move |store, caller| {
+            let now = clock()?;
+            let user_id = &caller.claims.user_id;
+            // While the first machine still owes its opening, a second credential
+            // must wait for the opening before it can publish its own signed addition.
+            let deferred = has_chain(store, user_id)?
+                || !store
+                    .query::<serde_json::Value>(
+                        "SELECT 1 FROM machines WHERE user_id = ?1 UNION ALL \
+                 SELECT 1 FROM authorization_requests WHERE approved_user_id = ?1 \
+                 AND first_passkey_proof IS NOT NULL LIMIT 1",
+                        &[SqlValue::Text(user_id.clone())],
+                    )?
+                    .is_empty();
+            let verdict = match verdict {
+                Some(key) if read_credential(store, key.credential_id.as_str())?.is_none() => {
+                    Some(key)
+                }
+                _ => None,
+            };
+            let pending = if deferred {
+                verdict
+                    .as_ref()
+                    .map(|passkey| {
+                        serde_json::to_string(&PendingCredential {
+                            passkey: passkey.clone(),
+                            transports: transports.clone(),
+                        })
+                    })
+                    .transpose()
+                    .map_err(AccountStoreError::from)?
+            } else {
+                None
+            };
+            if !spend_challenge(
+                store,
+                &challenge,
+                &transaction_id,
+                Ceremony::Registration,
+                ChallengeOwner::User {
+                    user_id,
+                    family_id: &caller.claims.family_id,
+                },
+                now,
+                pending,
+            )? {
+                return Ok(Err(ControlPlaneRefusal::refuse_passkey_challenge()));
+            }
+            let Some(passkey) = verdict else {
+                return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
+            };
+            if !deferred
+                && !insert_credential(store, user_id, &passkey, transports.as_ref(), None, now)?
+            {
+                return Ok(Err(ControlPlaneRefusal::refuse_passkey_verification()));
+            }
+            Ok(Ok(passkey))
+        })
+        .await
 }

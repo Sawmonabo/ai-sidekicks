@@ -290,7 +290,7 @@ async fn approve<S: SharedAccountStore, V: PasskeyVerifier, L: AuthenticatorList
                 return refused();
             }
             let user = &approval.user_id;
-            match &decision {
+            let credential_id = match &decision {
                 Decision::Create(request) => {
                     let (Some(handle), Some(name), Some(proof)) = (
                         &current.pending_identity_ref,
@@ -330,6 +330,7 @@ async fn approve<S: SharedAccountStore, V: PasskeyVerifier, L: AuthenticatorList
                         )?;
                         return refused();
                     }
+                    &proof.passkey_id
                 }
                 Decision::Approve(request) => {
                     let Some(key) = checked_key else {
@@ -345,14 +346,16 @@ async fn approve<S: SharedAccountStore, V: PasskeyVerifier, L: AuthenticatorList
                     )? {
                         return refused();
                     }
+                    &request.response.id
                 }
                 Decision::Decline(_) => unreachable!("declines never start verification"),
-            }
+            };
             let code = OAuth32ByteValue::encode(&read_random_bytes()?)
                 .expect("32 bytes are 43 characters");
             store.execute(
                 "UPDATE authorization_requests SET approved_user_id = ?2, authorization_code = ?3, \
                  code_expires_at = ?4, first_passkey_proof = ?5, machine_added = ?6, \
+                 approved_credential_id = ?7, \
                  approved_prior_key = (SELECT public_key FROM machines \
                      WHERE machine_id = authorization_requests.machine_id AND user_id = ?2), \
                  pending_identity_ref = NULL, pending_display_name = NULL, \
@@ -376,6 +379,7 @@ async fn approve<S: SharedAccountStore, V: PasskeyVerifier, L: AuthenticatorList
                         .transpose()
                         .map_err(AccountStoreError::from)?
                         .map_or(SqlValue::Null, SqlValue::Text),
+                    SqlValue::Text(credential_id.as_str().to_owned()),
                 ],
             )?;
             let target = current.redirect(issuer.as_str(), Some(code.as_str()));

@@ -10,7 +10,7 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust::canonical::statement_hash;
 use sidekicks_contracts::trust::chain::{check_chain, passkey_checks};
 use sidekicks_contracts::trust_statement::{
-    MachineIdentityKey, TrustStatement, TrustStatementHash,
+    ChannelPublicKey, MachineIdentityKey, TrustStatement, TrustStatementHash,
 };
 
 use crate::account::settings::AccountSettings;
@@ -44,6 +44,9 @@ where
     let user_id = caller.claims.user_id.clone();
     let passkey = request.passkey_added;
     let MachineIdentityKey::Ed25519 { public_key } = &machine.identity_key;
+    let ChannelPublicKey::X25519 {
+        public_key: channel,
+    } = &machine.channel_key;
     let parameters = [
         SqlValue::Text(user_id.clone()),
         SqlValue::Text(machine.machine_id.as_str().to_owned()),
@@ -51,6 +54,8 @@ where
         SqlValue::Text(passkey.passkey_id.as_str().to_owned()),
         SqlValue::Blob(passkey.public_key.cose_key.decode()),
         SqlValue::Integer(passkey.public_key.cose_algorithm.number()),
+        SqlValue::Text(caller.claims.family_id.clone()),
+        SqlValue::Blob(channel.as_bytes().to_vec()),
     ];
     let statements: [TrustStatement; 2] = [machine.into(), passkey.into()];
     let verified = verify_chain(&routes.verifier, &settings, &statements)
@@ -72,10 +77,15 @@ where
                 if !verified
                     || store
                         .query::<serde_json::Value>(
-                            "SELECT m.machine_id FROM machines m JOIN webauthn_credentials c \
-                         ON m.user_id = c.user_id WHERE m.user_id = ?1 AND m.machine_id = ?2 \
-                         AND m.public_key = ?3 AND c.credential_id = ?4 \
-                         AND c.public_key = ?5 AND c.cose_algorithm = ?6",
+                            "SELECT m.machine_id FROM machines m \
+                             JOIN webauthn_credentials c ON m.user_id = c.user_id \
+                             JOIN authorization_requests r ON r.approved_user_id = m.user_id \
+                               AND r.machine_id = m.machine_id AND r.issued_family_id = ?7 \
+                               AND r.approved_credential_id = c.credential_id \
+                             WHERE m.user_id = ?1 AND m.machine_id = ?2 AND m.public_key = ?3 \
+                               AND c.credential_id = ?4 AND c.public_key = ?5 AND c.cose_algorithm = ?6 \
+                               AND r.first_passkey_proof IS NOT NULL \
+                               AND r.identity_public_key = ?3 AND r.channel_public_key = ?8",
                             &parameters,
                         )?
                         .is_empty()

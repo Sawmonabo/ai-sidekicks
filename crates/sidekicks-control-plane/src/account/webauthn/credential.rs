@@ -2,21 +2,14 @@
 //! new registration excludes, the insert that keeps the first holder of a credential id, the
 //! counter's compare-and-set and the revoke.
 
-use axum::Json;
-use axum::extract::{Extension, State};
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_with::serde_as;
-use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust_statement::{CoseAlgorithm, PasskeyId, PlatformDescription};
 use sidekicks_contracts::webauthn::ceremony::{Aaguid, Transports};
-use sidekicks_contracts::webauthn::credential::WebAuthnCredentialRevokeRequest;
 
 use crate::account::webauthn::verifier::RegisteredPasskey;
-use crate::account::{AccountRoutes, settle};
-use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore, SqlValue};
-use crate::server::received_json::ReceivedJson;
-use crate::server::router::{ControlPlaneRefusal, RequestId, SignedInUser};
+use crate::account_store::{AccountStore, AccountStoreError, SqlValue};
 
 /// One stored passkey as a sign-in reads it.
 #[serde_as]
@@ -133,39 +126,26 @@ pub(crate) fn advance_counter<S: AccountStore>(
     Ok(!advanced.is_empty())
 }
 
-/// Revokes one of the signed-in caller's passkeys. A passkey another account holds, or none,
-/// is answered the same and left as it is; the account's last passkey may go.
-pub(crate) async fn revoke_passkey<S, V, L>(
-    State(routes): State<AccountRoutes<S, V, L>>,
-    request_id: Option<Extension<RequestId>>,
-    caller: SignedInUser,
-    ReceivedJson(request): ReceivedJson<WebAuthnCredentialRevokeRequest>,
-) -> Result<Json<EmptyPayload>, ControlPlaneRefusal>
-where
-    S: SharedAccountStore,
-{
-    let outcome = caller
-        .run_step(&routes.store, move |store, caller| {
-            revoke_credential(store, request.passkey_id.as_str(), &caller.claims.user_id)?;
-            Ok(Ok(()))
-        })
-        .await;
-    settle(request_id.as_deref(), outcome)?;
-    Ok(Json(EmptyPayload {}))
-}
-
 /// Deletes `credential_id` when `user_id` holds it; one another user holds, or none, is left.
-fn revoke_credential<S: AccountStore>(
+pub(super) fn revoke_credential<S: AccountStore>(
     store: &S,
     credential_id: &str,
     user_id: &str,
 ) -> Result<(), AccountStoreError> {
+    let key = [
+        SqlValue::Text(credential_id.to_owned()),
+        SqlValue::Text(user_id.to_owned()),
+    ];
+    // A code waiting for redemption must die with its approving passkey. Keep spent
+    // codes so a replay still ends the family issued for the original presentation.
+    store.execute(
+        "DELETE FROM authorization_requests WHERE approved_credential_id = ?1 \
+         AND approved_user_id = ?2 AND issued_family_id IS NULL",
+        &key,
+    )?;
     store.execute(
         "DELETE FROM webauthn_credentials WHERE credential_id = ?1 AND user_id = ?2",
-        &[
-            SqlValue::Text(credential_id.to_owned()),
-            SqlValue::Text(user_id.to_owned()),
-        ],
+        &key,
     )
 }
 

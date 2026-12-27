@@ -18,7 +18,9 @@ use sidekicks_contracts::webauthn::ceremony::{
     WebAuthnAuthenticationOptionsIssue, WebAuthnAuthenticationVerify,
     WebAuthnRegistrationOptionsIssue, WebAuthnRegistrationVerify,
 };
-use sidekicks_contracts::webauthn::credential::WebAuthnCredentialRevoke;
+use sidekicks_contracts::webauthn::credential::{
+    WebAuthnCredentialActivate, WebAuthnCredentialRevoke,
+};
 
 use crate::account::aasa::{APPLE_APP_IDENTIFIER, build_app_site_association_router};
 use crate::account::client_metadata::build_client_metadata_router;
@@ -30,7 +32,7 @@ use crate::account::token::issuer::TokenIssueError;
 use crate::account::webauthn::authenticator_list::AuthenticatorList;
 use crate::account::webauthn::challenge::ChallengeError;
 use crate::account::webauthn::verifier::{PasskeyVerifier, VerifierError};
-use crate::account::webauthn::{authentication, credential, registration};
+use crate::account::webauthn::{activation, authentication, registration};
 use crate::account_store::{AccountStoreError, SharedAccountStore};
 use crate::rate_limit::enforcement_pipeline::AdmissionCheck;
 use crate::rate_limit::layer::{CountedRoute, rate_limit};
@@ -133,6 +135,7 @@ where
         (_, registration_verify),
         (_, authentication_options),
         (_, authentication_verify),
+        (_, credential_activate),
         (_, credential_revoke),
         (_, pushed_request),
         (_, token_request),
@@ -163,8 +166,12 @@ where
             post(authentication::verify_authentication::<S, V, L>).route_layer(count()),
         )
         .route(
+            &credential_activate,
+            post(activation::activate_passkey::<S, V, L>),
+        )
+        .route(
             &credential_revoke,
-            post(credential::revoke_passkey::<S, V, L>),
+            post(activation::revoke_passkey::<S, V, L>),
         )
         .route(
             &pushed_request,
@@ -211,7 +218,7 @@ pub fn build_stateless_routers(read: impl Fn(&'static str) -> Option<String>) ->
 }
 
 /// The methods and path of each account route, in the order [`build_account_router`] serves them.
-pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 15] {
+pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 16] {
     [
         (
             MethodFilter::POST,
@@ -228,6 +235,10 @@ pub(crate) fn list_account_route_paths() -> [(MethodFilter, String); 15] {
         (
             MethodFilter::POST,
             route_path::<WebAuthnAuthenticationVerify>(),
+        ),
+        (
+            MethodFilter::POST,
+            route_path::<WebAuthnCredentialActivate>(),
         ),
         (MethodFilter::POST, route_path::<WebAuthnCredentialRevoke>()),
         (MethodFilter::POST, OAUTH_PAR_PATH.to_owned()),

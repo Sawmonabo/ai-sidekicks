@@ -44,12 +44,17 @@ CREATE TABLE webauthn_challenges (
   transaction_id  TEXT NOT NULL UNIQUE,
   user_id         TEXT REFERENCES users(id),
   request_uri     TEXT REFERENCES authorization_requests(request_uri) ON DELETE CASCADE,
-  ceremony        TEXT NOT NULL CHECK (ceremony IN ('registration','authentication')),
+  family_id       TEXT REFERENCES refresh_token_families(family_id) ON DELETE CASCADE,
+  ceremony        TEXT NOT NULL CHECK (ceremony IN ('registration','authentication','activation')),
+  pending_credential TEXT,
   expires_at      INTEGER NOT NULL,
   created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
+  CHECK ((ceremony = 'activation') = (pending_credential IS NOT NULL)),
+  CHECK ((user_id IS NULL) = (family_id IS NULL)),
   UNIQUE(request_uri, ceremony)
 ) STRICT;
 
+CREATE INDEX idx_webauthn_challenges_family ON webauthn_challenges(family_id);
 CREATE INDEX idx_webauthn_challenges_expires ON webauthn_challenges(expires_at);
 
 CREATE TABLE revoked_jtis (
@@ -115,6 +120,7 @@ CREATE TABLE authorization_requests (
   service_version      TEXT NOT NULL,
   expires_at           INTEGER NOT NULL,
   approved_user_id     TEXT REFERENCES users(id) ON DELETE CASCADE,
+  approved_credential_id TEXT,
   approved_prior_key   BLOB,
   authorization_code   TEXT UNIQUE,
   code_expires_at      INTEGER,

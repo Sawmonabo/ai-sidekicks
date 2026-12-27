@@ -34,7 +34,7 @@ pub(crate) struct RelyingParty<'a> {
 }
 
 /// A passkey the registration checks passed, as the verifier names it.
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RegisteredPasskey {
     /// The credential id the attestation names.

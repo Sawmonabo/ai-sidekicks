@@ -81,16 +81,23 @@ CREATE TABLE webauthn_challenges (
   transaction_id  TEXT NOT NULL UNIQUE,     -- a UUID; the correlator an unauthenticated caller quotes back
   user_id         TEXT REFERENCES users(id),  -- the signed-in user adding a passkey; NULL for a sign-in, whose user is known only from the verified response, and for account creation
   request_uri     TEXT REFERENCES authorization_requests(request_uri) ON DELETE CASCADE,
-  ceremony        TEXT NOT NULL CHECK (ceremony IN ('registration','authentication')),
+  family_id       TEXT REFERENCES refresh_token_families(family_id) ON DELETE CASCADE,
+  ceremony        TEXT NOT NULL CHECK (ceremony IN ('registration','authentication','activation')),
+  pending_credential TEXT,
   expires_at      INTEGER NOT NULL,
   created_at      INTEGER NOT NULL DEFAULT (unixepoch()),
+  CHECK ((ceremony = 'activation') = (pending_credential IS NOT NULL)),
+  CHECK ((user_id IS NULL) = (family_id IS NULL)),
   UNIQUE(request_uri, ceremony)
 ) STRICT;
 
+CREATE INDEX idx_webauthn_challenges_family ON webauthn_challenges(family_id);
 CREATE INDEX idx_webauthn_challenges_expires ON webauthn_challenges(expires_at);
 ```
 
-**`webauthn_challenges` is the single-use fence, and consuming a challenge is deleting its row (Plan-015 T6.4 / I-015-6).** Consumption is one statement — `DELETE FROM webauthn_challenges WHERE transaction_id = ?1 AND ceremony = ?2 AND user_id IS ?3 AND request_uri IS ?4 AND expires_at > ?5 AND challenge = ?6 RETURNING challenge`, the router's clock bound as a parameter, the same clock the issue leg wrote `expires_at` from — so two verifications of one challenge cannot both find a row, and an expired row is never returned even before the issue leg's delete reaches it. Only a sign-in page challenge carries a `request_uri`, with at most one challenge per ceremony on that request. Each issue first deletes the rows whose `expires_at` has passed, in the same transaction, on the `expires_at` index, so no timer runs and the table holds at most the challenges of the last five minutes; that delete is hygiene, not the correctness mechanism. A sealed stateless challenge was considered and rejected: single-use is the property that matters, and a self-contained token stays replayable until it expires unless a durable fence records its consumption, so the stateless design does not remove the write — it adds a second signing secret to rotate beside a write it still has to perform.
+**Each challenge is single-use.** The verifier matches the challenge, transaction id, ceremony, user, sign-in family, pushed request and original expiry on the account writer. It consumes a match by deletion or, for a verified passkey awaiting its signed addition, by changing the ceremony to `activation` and storing the attested public material. A verifier can no longer select that row. The pending key cannot authenticate. Activation requires the issuing family and original deadline. It consumes the pending row in the transaction that inserts the credential and appends the signed statement. Ending the family also removes its challenges and pending keys.
+
+Each issue deletes expired rows using the expiry index. Only a sign-in page challenge carries a `request_uri`, with at most one challenge per ceremony on that request.
 
 **The verification reads and advances the signature counter in the transaction that consumed the challenge (Plan-015 I-015-8).** The advance is a read and a conditional write with nothing awaited between them, on the database's one writer ([§Transactions On One Writer](#transactions-on-one-writer)), so two replays of a cloned authenticator run one after the other: the second reads the first's advance and is refused. A read and a write split by an await would be defeated by the exact adversary the counter exists to detect: both replays would read the old value and each find the presented counter greater.
 
@@ -173,6 +180,7 @@ CREATE TABLE authorization_requests (
   service_version      TEXT NOT NULL,             -- the service's semver version
   expires_at           INTEGER NOT NULL,          -- the whole sign-in attempt's bound
   approved_user_id     TEXT REFERENCES users(id) ON DELETE CASCADE, -- set when the sign-in page approves the request
+  approved_credential_id TEXT,                   -- removing this credential cancels its unredeemed approvals
   approved_prior_key   BLOB,                      -- enrollment seen at approval, checked again at replacement
   authorization_code   TEXT UNIQUE,               -- set at approval; redeemed once at the token route
   code_expires_at      INTEGER,                   -- the authorization code's own, shorter bound
@@ -297,8 +305,9 @@ The database has one writer. On the Workers relay it is the account object, a Du
 
 | Transaction | What it reads and writes in one step |
 | --- | --- |
-| WebAuthn ceremony verification (Plan-015 I-015-8) | The assertion is checked first, since the verifier awaits, against the challenge and the stored counter read without consuming either. Then one step consumes the challenge with its single `DELETE … RETURNING` (the single-use fence) and writes the counter's advance with an update that matches only while the passkey is still its user's and the stored value is below the presented one, or both are 0. Two replays of a cloned authenticator commit one after the other, so the second's update meets the first's advance and is refused |
-| Sign-in approval (Plan-015 T5.4) | Checks the passkey as the authentication verify leg does, consuming the challenge and advancing the counter, then records the approved user, prior machine key, authorization code and any signed statement or first passkey proof on the `authorization_requests` row. `Create an account`'s arm refuses when `users` already holds a row, consumes both its challenges, the registration's and the first passkey's assertion's, inserts the user record and its first `webauthn_credentials` row, and then updates the same `authorization_requests` row. The first-passkey arm of the authentication options issue reads the request's row, records its challenge and writes the nonce to that row in one step |
+| WebAuthn ceremony verification (Plan-015 I-015-8) | The assertion is checked first, since the verifier awaits, against the challenge and the stored counter read without consuming either. Then one step consumes the challenge with a conditional delete or transition to pending activation and writes the counter's advance with an update that matches only while the passkey is still its user's and the stored value is below the presented one, or both are 0. Two replays of a cloned authenticator commit one after the other, so the second's update meets the first's advance and is refused |
+| Sign-in approval (Plan-015 T5.4) | Checks the passkey as the authentication verify leg does, consuming the challenge and advancing the counter, then records the approved user, approving credential id, prior machine key, authorization code and any signed statement or first passkey proof on the `authorization_requests` row. `Create an account`'s arm refuses when `users` already holds a row, consumes both its challenges, the registration's and the first passkey's assertion's, inserts the user record and its first `webauthn_credentials` row, and then updates the same `authorization_requests` row. The first-passkey arm of the authentication options issue reads the request's row, records its challenge and writes the nonce to that row in one step |
 | Token route (Plan-015 T5.4) | Reads the request's row by its authorization code. When the row's `issued_family_id` is set, the code is presented again: it refuses with `invalid_grant` and revokes that family, deleting its `refresh_token_families` row and writing its `revoked_token_families` row. Otherwise it checks the PKCE verifier and the DPoP proof, checks enrollment and any signed addition against the current chain head, appends that addition, ends the machine's earlier families on key replacement, writes the new `refresh_token_families` row and sets the request's row's `issued_family_id`, keeping the row until its `code_expires_at` passes |
+| Signed passkey changes | Rechecks the family, chain head and credential. Publishes the signed statement and credential change together. A removal deletes that credential's unredeemed approvals, leaving spent codes in place for replay detection. |
 | Chain opening (Plan-015 T5.4) | Checks the enrolled machine and passkey still match the verified opening statements and writes both statements only while the chain remains empty |
 | Refresh trade (Plan-015 T5.4) | Reads the family's revoked row, then its live row; a gone account with neither answers `accountDeleted`; a family untraded for over 90 days is revoked as `unusedExpiry`; the presented `current_jti` moves to `previous_jti` with `rotated_at` and `last_traded_at` stamped; the presented `previous_jti` within 30 seconds of `rotated_at` gets a copy of the current token, nothing moved; any other presentation is reuse, which deletes the family's row and writes its `revoked_token_families` row |
