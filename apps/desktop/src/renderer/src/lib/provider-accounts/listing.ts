@@ -5,6 +5,7 @@
 import type { AgentProviderBinding } from "@ai-sidekicks/contracts/agent/definition";
 import { accountLabel } from "@ai-sidekicks/contracts/provider/account/label";
 import type {
+  BillingMode,
   CredentialGeneration,
   ProviderAccount,
   ProviderAccountId,
@@ -14,6 +15,13 @@ import type {
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 import { SWITCH_REMOVED_ACCOUNT_LABEL } from "@ai-sidekicks/contracts/transcript/search";
+
+/** How a cost was paid, beside the account figure and each share of the total. */
+export const SPEND_MODE_WORDS: Readonly<Record<BillingMode, string>> = {
+  subscription: "on the plan",
+  metered: "metered",
+  unknown: "billing not set",
+};
 
 /** A provider account as a view lists it, with the label every surface names it by. */
 export type ListedProviderAccount = ProviderAccount & { readonly label: string };

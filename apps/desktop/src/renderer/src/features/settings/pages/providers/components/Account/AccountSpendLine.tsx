@@ -2,20 +2,13 @@ import type {
   ProviderAccountUsageGrouping,
   ProviderAccountUsageSummary,
 } from "@ai-sidekicks/contracts/provider/account/methods";
-import type { BillingMode } from "@ai-sidekicks/contracts/provider/account/record";
+import { SPEND_MODE_WORDS } from "#renderer/lib/provider-accounts/listing.js";
 import { useState, type ReactNode } from "react";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { formatCompactCount, formatCount, formatUsdMicros } from "#renderer/lib/wire/figures.js";
 import { useAccountUsage } from "../../hooks/useAccountUsage.js";
-
-/** How a cost was paid, beside the account figure and each share of the total. */
-export const SPEND_MODE_WORDS: Readonly<Record<BillingMode, string>> = {
-  subscription: "on the plan",
-  metered: "metered",
-  unknown: "billing not set",
-};
 
 /** A compact token count with the full count on hover. */
 export function TokenCount({ tokens }: { readonly tokens: number }): ReactNode {

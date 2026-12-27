@@ -9,7 +9,10 @@ import { WirePercentFigure } from "#renderer/components/WireFigure/WirePercentFi
 import { useDeadlineWake } from "#renderer/hooks/useDeadlineWake.js";
 import { useRelativeTimesNow } from "#renderer/hooks/useRelativeTimesNow.js";
 import { MILLISECONDS_PER_MINUTE, parseInstant } from "#renderer/lib/instant.js";
-import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
+import {
+  type ListedProviderAccount,
+  SPEND_MODE_WORDS,
+} from "#renderer/lib/provider-accounts/listing.js";
 import { PROVIDER_READINESS_STATE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import {
@@ -23,12 +26,7 @@ import { useAccountUsage } from "../hooks/useAccountUsage.js";
 import type { ReadAccountList } from "../account-readout.js";
 import { accountQuotaRowsFrom } from "../quota-rows.js";
 import { AccountRow, accountRowTimes } from "./Account/AccountRow.js";
-import {
-  AccountSpendLine,
-  SPEND_MODE_WORDS,
-  TokenCount,
-  UsageFailure,
-} from "./Account/AccountSpendLine.js";
+import { AccountSpendLine, TokenCount, UsageFailure } from "./Account/AccountSpendLine.js";
 import { QuotaTable } from "./QuotaTable.js";
 
 /** One provider read covers every account. The registry still owns the live quota readings. */
