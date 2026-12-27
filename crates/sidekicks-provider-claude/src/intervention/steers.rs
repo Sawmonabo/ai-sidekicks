@@ -187,13 +187,13 @@ impl ClaudeInterventions {
             .message_taken
             .require_port()
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        let grants = messages
+        let hands = messages
             .iter()
-            .map(|message| queue.helper_grant(session_id, run_id, message.id))
+            .map(|message| Arc::clone(queue).helper_hand(session_id, run_id, message.id))
             .collect::<Result<Vec<_>, _>>()?;
-        let recipient = grants
+        let recipient = hands
             .iter()
-            .any(Option::is_some)
+            .any(|hand| hand.grant.is_some())
             .then(|| Arc::new(live.bridge_recipient()));
         let order = self.steer_order_for(session_id);
         let (_place, messages) = futures::join!(
@@ -203,14 +203,12 @@ impl ClaudeInterventions {
             }))
         );
         let mut messages = messages?;
-        if let Some(recipient) = recipient {
-            for (message, grant) in messages.iter_mut().zip(grants) {
-                if let Some(grant) = grant {
-                    let recipient = Arc::clone(&recipient);
-                    let current = Arc::clone(&current);
-                    message.require_current(grant, move |grant| current() && recipient(grant));
-                }
-            }
+        for (message, hand) in messages.iter_mut().zip(hands) {
+            let recipient = recipient.clone();
+            let current = Arc::clone(&current);
+            message.bind_hand(hand, move |grant| {
+                current() && recipient.as_ref().is_some_and(|check| check(grant))
+            });
         }
         let (resumed, waiting) = {
             let mut pauses = lock(&self.pauses);
@@ -223,7 +221,7 @@ impl ClaudeInterventions {
             let waiting = if resumed.released.is_empty() {
                 None
             } else {
-                steers.take(session_id, agent_id)
+                steers.claim(session_id, agent_id)
             };
             (resumed, waiting)
         };
@@ -233,16 +231,14 @@ impl ClaudeInterventions {
             let stream = start.streams.get(session_id);
             // Only the first released callback carries the steer. Never acknowledge or retry
             // the words on the strength of another tool's denial.
-            let mut reached = false;
             for callback in resumed.released {
                 if let Some(stream) = &stream {
                     stream.forget_helper_call_of_request(&callback.request_id.wire);
                 }
                 let delivered = if let Some(messages) = waiting.take() {
-                    reached = ClaudeHelperHook::Held
-                        .write(&live, callback.request_id, messages, Some(queue.as_ref()))
-                        .await;
-                    reached
+                    ClaudeHelperHook::Held
+                        .write(&live, callback.request_id, messages)
+                        .await
                 } else {
                     answer_claude_request(
                         &*live.channel,
@@ -254,9 +250,6 @@ impl ClaudeInterventions {
                     .await
                 };
                 lost |= !delivered;
-            }
-            if !reached {
-                return Err(no_live_run(run_id).into());
             }
         }
         Ok(ResumeRunOutcome { is_hold_lost: lost })

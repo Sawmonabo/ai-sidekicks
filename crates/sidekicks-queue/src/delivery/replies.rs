@@ -15,7 +15,7 @@ use sidekicks_contracts::run::queue::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::native_helpers::HelperGrant;
+use sidekicks_provider::driver::native_helpers::HelperHand;
 use sidekicks_provider::driver::ports::{
     MessageDispatch, MessageGivenBackListener, MessageReceipt, MessageRefusedListener,
     MessageTakenListener, PreparedMessage,
@@ -481,13 +481,13 @@ impl MessageTakenListener for QueueDelivery {
         self.push_reply(session_id, item_id, HandReply::Taken(run_id));
     }
 
-    fn helper_grant(
-        &self,
+    fn helper_hand(
+        self: Arc<Self>,
         session_id: SessionId,
         run_id: RunId,
         item_id: QueueItemId,
-    ) -> Result<Option<HelperGrant>, DriverError> {
-        let mut state = self.lock_state();
+    ) -> Result<HelperHand, DriverError> {
+        let state = self.lock_state();
         let hand = state
             .hand_of(&item_id)
             .filter(|hand| {
@@ -497,15 +497,24 @@ impl MessageTakenListener for QueueDelivery {
                     && !hand.is_confirmed()
             })
             .ok_or_else(|| DriverError::Internal("the message's hand has changed".into()))?;
-        let Some(grant) = hand.grant.clone() else {
-            return Ok(None);
-        };
         let number = hand.hand_number;
         let shared = Arc::downgrade(&self.shared);
-        Ok(Some(HelperGrant {
-            grant,
-            released: state.follow_hand_end(item_id),
-            refuse: Box::new(move || {
+        let owner = shared.clone();
+        let mut released: Option<tokio::sync::watch::Receiver<()>> = None;
+        Ok(HelperHand {
+            grant: hand.grant.clone(),
+            claim: Box::new(move || {
+                if let Some(end) = &released {
+                    return matches!(end.has_changed(), Ok(false));
+                }
+                released = owner.upgrade().and_then(|shared| {
+                    QueueDelivery { shared }
+                        .lock_state()
+                        .claim_helper(item_id, number)
+                });
+                released.is_some()
+            }),
+            settle: Box::new(move |receipt| {
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
@@ -520,7 +529,16 @@ impl MessageTakenListener for QueueDelivery {
                 else {
                     return;
                 };
-                let reply = refused_hand(hand.route);
+                let reply = match receipt {
+                    MessageReceipt::Taken(_) => HandReply::Taken(run_id),
+                    MessageReceipt::Returned => HandReply::GivenBack,
+                    MessageReceipt::Refused => refused_hand(hand.route),
+                    // The provider stores no hook id to check after a partial write.
+                    MessageReceipt::Unanswered { .. } => HandReply::Refused(failed_delivery(
+                        QueueItemDeliveryFailureCause::ProviderRecordUnreadable,
+                        None,
+                    )),
+                };
                 delivery.push_job(
                     &mut state,
                     session_id,
@@ -532,7 +550,7 @@ impl MessageTakenListener for QueueDelivery {
                     },
                 );
             }),
-        }))
+        })
     }
 
     fn prepare_message(

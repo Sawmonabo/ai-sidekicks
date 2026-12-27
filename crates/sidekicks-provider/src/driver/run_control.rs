@@ -310,8 +310,7 @@ pub struct WithdrawQueuedMessageParams {
     pub client_idempotency_key: QueueItemId,
 }
 
-/// What a withdraw did: taken back before the provider read the message, or already delivered
-/// when the message is no longer the driver's to take back.
+/// Whether the provider gave this message back or a receipt must settle it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WithdrawQueuedMessageResult {
     /// Taken back before the provider read it.
@@ -319,6 +318,8 @@ pub enum WithdrawQueuedMessageResult {
     /// The provider took it into the turn, or the driver had already sent it on, so nothing was
     /// taken back.
     AlreadyDelivered {},
+    /// A hook claimed the message. Only its write can establish delivery.
+    AwaitingReceipt {},
 }
 
 /// Params of `override_denial`: `Allow once` on a block by the provider's own reviewer, addressed

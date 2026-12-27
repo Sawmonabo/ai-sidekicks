@@ -533,13 +533,21 @@ impl MessageTakenListener for RecordedQueue {
         self.changed.notify_one();
     }
 
-    fn helper_grant(
-        &self,
-        _session_id: SessionId,
+    fn helper_hand(
+        self: Arc<Self>,
+        session_id: SessionId,
         _run_id: RunId,
-        _item_id: QueueItemId,
-    ) -> Result<Option<crate::driver::native_helpers::HelperGrant>, DriverError> {
-        Ok(None)
+        item_id: QueueItemId,
+    ) -> Result<crate::driver::native_helpers::HelperHand, DriverError> {
+        Ok(crate::driver::native_helpers::HelperHand {
+            grant: None,
+            claim: Box::new(|| true),
+            settle: Box::new(move |receipt| {
+                if let MessageReceipt::Taken(run_id) = receipt {
+                    self.message_taken(session_id, &item_id.to_string(), run_id);
+                }
+            }),
+        })
     }
 
     fn prepare_message(

@@ -577,13 +577,7 @@ impl ClaudeSessionTask {
                 hook,
                 messages,
             } => {
-                let queue = services
-                    .sources
-                    .ports
-                    .message_taken
-                    .port()
-                    .map(AsRef::as_ref);
-                hook.write(live, request_id, messages, queue).await;
+                hook.write(live, request_id, messages).await;
             }
             ClaudeRequestRoute::Answer { request_id, answer } => {
                 answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)

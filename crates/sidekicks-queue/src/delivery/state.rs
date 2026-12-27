@@ -87,6 +87,8 @@ impl<Id: Copy + Eq + Hash> PendingChecks<Id> {
 /// What still needs settling before a hand can be released.
 #[derive(Clone, Debug)]
 pub(super) enum PendingReceipt {
+    /// A claimed hook has no provider echo. Wait for its own write outcome.
+    HelperHook,
     Unanswered,
     /// Only another run in this session may take a message. A failed owner
     /// read preserves the order of distinct claims and the first direct reply.
@@ -140,6 +142,7 @@ impl HandedMessage {
     /// check may still be outstanding when the driver returns a final answer.
     pub(super) fn needs_record(&self) -> bool {
         !self.is_confirmed()
+            && !matches!(self.receipt, Some(PendingReceipt::HelperHook))
             && (matches!(self.route, HandRoute::Continue { is_kept: true, .. })
                 || matches!(
                     self.receipt,
@@ -295,6 +298,21 @@ impl DeliveryState {
         }
     }
 
+    /// Only one hook may claim the original hand. A blocked writer can follow
+    /// its release without acquiring the queue lock on every wake.
+    pub(super) fn claim_helper(
+        &mut self,
+        item: QueueItemId,
+        number: u64,
+    ) -> Option<watch::Receiver<()>> {
+        let hand = self.handed.get_mut(&item)?;
+        if hand.hand_number != number || self.receipts_closed || hand.receipt.is_some() {
+            return None;
+        }
+        hand.receipt = Some(PendingReceipt::HelperHook);
+        Some(self.follow_hand_end(item))
+    }
+
     /// A priority write without an answer may still arrive first.
     pub(super) fn keep_unanswered(&mut self, item_id: QueueItemId, priority: bool) {
         let Some(hand) = self.handed.get_mut(&item_id) else {
@@ -338,6 +356,7 @@ impl DeliveryState {
             _ => None,
         };
         match &mut hand.receipt {
+            Some(PendingReceipt::HelperHook) if transfer.is_some() => {}
             Some(PendingReceipt::Checking {
                 runs, following, ..
             }) if following.is_none() => {

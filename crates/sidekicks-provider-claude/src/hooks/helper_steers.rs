@@ -8,7 +8,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::native_helpers::{HelperMessage, HelperMessages};
-use sidekicks_provider::driver::ports::MessageTakenListener;
+use sidekicks_provider::driver::ports::MessageReceipt;
 use sidekicks_provider::driver::run_control::{HelperStopReason, SteerRank};
 use sidekicks_std::mutex_lock::lock;
 
@@ -37,9 +37,18 @@ pub(crate) enum ClaudeHelperHook {
     Stop,
 }
 
-struct PendingAnswer {
+/// A hook owns each claimed hand until its answer leaves or fails.
+#[derive(Debug)]
+pub(crate) struct PendingAnswer {
     messages: HelperMessages,
     changed: bool,
+    receipt: MessageReceipt,
+}
+
+impl Drop for PendingAnswer {
+    fn drop(&mut self) {
+        self.messages.settle(self.receipt);
+    }
 }
 
 impl ClaudeHelperSteers {
@@ -77,7 +86,7 @@ impl ClaudeHelperSteers {
         pauses: &ClaudeRunPauses,
         session_id: SessionId,
         agent_id: &str,
-    ) -> Option<HelperMessages> {
+    ) -> Option<PendingAnswer> {
         if pauses.is_helper_held(&session_id, agent_id)
             || matches!(
                 pauses.helper_stop_reason(&session_id, agent_id),
@@ -86,10 +95,21 @@ impl ClaudeHelperSteers {
         {
             return None;
         }
-        self.take(session_id, agent_id)
+        self.claim(session_id, agent_id)
     }
 
-    /// Takes the messages a hook is about to answer with.
+    /// Mark the hands pending before a withdrawal can see an empty waiting list.
+    pub(crate) fn claim(&mut self, session_id: SessionId, agent_id: &str) -> Option<PendingAnswer> {
+        let mut messages = self.take(session_id, agent_id)?;
+        messages.claim();
+        Some(PendingAnswer {
+            messages,
+            changed: false,
+            receipt: MessageReceipt::Returned,
+        })
+    }
+
+    /// Remove the waiting list for a hook or a finished helper.
     pub(crate) fn take(&mut self, session_id: SessionId, agent_id: &str) -> Option<HelperMessages> {
         self.waiting.remove(&(session_id, agent_id.to_owned()))
     }
@@ -108,18 +128,16 @@ impl ClaudeHelperHook {
         self,
         live: &LiveClaudeSession,
         request: ClaudeInboundRequestId,
-        messages: HelperMessages,
-        listener: Option<&dyn MessageTakenListener>,
+        messages: PendingAnswer,
     ) -> bool {
-        let pending = Arc::new(Mutex::new(PendingAnswer {
-            messages,
-            changed: false,
-        }));
+        let pending = Arc::new(Mutex::new(messages));
         let account = live.admitted_provider_account_id();
         let attempt = loop {
             let answer = {
                 let mut pending = lock(&pending);
                 pending.changed = false;
+                // Dropping the caller after dispatch can leave a partial frame.
+                pending.receipt = MessageReceipt::Unanswered { priority: false };
                 self.answer(pending.messages.words())
             };
             let mut guarded = request.clone();
@@ -141,11 +159,17 @@ impl ClaudeHelperHook {
                 delivery: ClaudeWriteDelivery::Unsent,
                 cause,
             } = &attempt
-                && cause.kind() == std::io::ErrorKind::Interrupted
-                && !request.withdrawn.is_cancelled()
-                && lock(&pending).changed
             {
-                continue;
+                // A substitute tool denial never includes these words, even if
+                // the denial itself is cut short.
+                let mut pending = lock(&pending);
+                pending.receipt = MessageReceipt::Returned;
+                if cause.kind() == std::io::ErrorKind::Interrupted
+                    && !request.withdrawn.is_cancelled()
+                    && pending.changed
+                {
+                    continue;
+                }
             }
             break attempt;
         };
@@ -153,9 +177,12 @@ impl ClaudeHelperHook {
             finish_claude_answer(&*live.channel, &live.session_id, &account, request, attempt)
                 .await
                 == Ok(true);
-        if sent && let Some(listener) = listener {
-            lock(&pending).messages.report_taken(listener);
+        let mut pending = lock(&pending);
+        if sent {
+            pending.receipt = MessageReceipt::Taken(pending.messages.run_id);
         }
+        let receipt = pending.receipt;
+        pending.messages.settle(receipt);
         sent
     }
 

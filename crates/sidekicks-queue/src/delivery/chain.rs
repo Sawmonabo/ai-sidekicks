@@ -640,7 +640,7 @@ impl QueueDelivery {
                         (hand.hand_number, id)
                     }
                     Some(PendingReceipt::Confirmed(reply)) => break (hand.run_id, reply.clone()),
-                    Some(PendingReceipt::Unanswered) | None => {
+                    Some(PendingReceipt::Unanswered | PendingReceipt::HelperHook) | None => {
                         return Ok(false);
                     }
                 }

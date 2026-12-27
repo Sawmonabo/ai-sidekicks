@@ -550,7 +550,7 @@ impl ClaudeRunControls {
                 {
                     WithdrawQueuedMessageResult::Withdrawn {}
                 } else {
-                    WithdrawQueuedMessageResult::AlreadyDelivered {}
+                    WithdrawQueuedMessageResult::AwaitingReceipt {}
                 },
             );
         }

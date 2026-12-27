@@ -15,7 +15,6 @@ use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_comm
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, bound_diagnostic_token, emit_driver_diagnostic,
 };
-use sidekicks_provider::driver::native_helpers::HelperMessages;
 use sidekicks_provider::lenient_json::{LenientElement, read_is_non_empty_text, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::edit_checkpoint::EditCaller;
@@ -27,7 +26,7 @@ use crate::hooks::command_capture::{
     read_claude_command_target,
 };
 use crate::hooks::edit_checkpoint::{ClaudeEdit, read_claude_edit};
-use crate::hooks::helper_steers::{ClaudeHelperHook, ClaudeHelperSteers};
+use crate::hooks::helper_steers::{ClaudeHelperHook, ClaudeHelperSteers, PendingAnswer};
 use crate::hooks::pause::{ClaudeHookAnswer, ClaudePauseAnswer, ClaudeRunPauses};
 use crate::hooks::plan_resupply::ClaudePlanRequest;
 use crate::hooks::registration::{
@@ -76,7 +75,7 @@ pub(crate) enum ClaudeRequestRoute {
         /// The hook determines how Claude Code reads the remaining words.
         hook: ClaudeHelperHook,
         /// The queued messages to mark as taken once the write succeeds.
-        messages: HelperMessages,
+        messages: PendingAnswer,
     },
     /// Leave it unanswered until the caller continues.
     Held {

@@ -416,14 +416,14 @@ pub fn side_question_denial(helper: &AgentTreeHelper) -> Option<String> {
     .then(|| "The person stopped this agent. Do not restart it from a side question.".to_owned())
 }
 
-/// A scoped message has no echo id on the hook. Its refusal belongs to the original hand.
-pub struct HelperGrant {
-    /// The recipient and tools approved at admission.
-    pub grant: BridgeGrant,
-    /// Changes if the queue releases this hand before its hook can answer.
-    pub released: tokio::sync::watch::Receiver<()>,
-    /// Refuse this item alone if its registration changes before delivery.
-    pub refuse: Box<dyn FnOnce() + Send + Sync>,
+/// A helper hook has no echo id. Keep the original queue hand through the write.
+pub struct HelperHand {
+    /// Only scoped messages need a recipient and tool check.
+    pub grant: Option<BridgeGrant>,
+    /// Claim this hand for a hook and check it again before the first byte.
+    pub claim: Box<dyn FnMut() -> bool + Send + Sync>,
+    /// The outcome of this hand alone, even if another hand now holds its id.
+    pub settle: Box<dyn FnOnce(MessageReceipt) + Send + Sync>,
 }
 
 /// One message awaiting a hook answer. A driver's own narration has no queue item.
@@ -434,8 +434,8 @@ pub struct HelperMessage {
 }
 
 struct HelperCheck {
-    current: Box<dyn Fn() -> bool + Send + Sync>,
-    refuse: Box<dyn FnOnce() + Send + Sync>,
+    recipient: Box<dyn Fn(&BridgeGrant) -> bool + Send + Sync>,
+    hand: HelperHand,
 }
 
 impl HelperMessage {
@@ -474,17 +474,15 @@ impl HelperMessage {
         }
     }
 
-    /// Keep the original recipient check with the words until the hook writes them.
-    pub fn require_current(
+    /// Bind the queue hand and the recipient approved for it.
+    pub fn bind_hand(
         &mut self,
-        grant: HelperGrant,
+        hand: HelperHand,
         recipient: impl Fn(&BridgeGrant) -> bool + Send + Sync + 'static,
     ) {
         self.check = Some(HelperCheck {
-            current: Box::new(move || {
-                matches!(grant.released.has_changed(), Ok(false)) && recipient(&grant.grant)
-            }),
-            refuse: grant.refuse,
+            recipient: Box::new(recipient),
+            hand,
         });
     }
 }
@@ -543,12 +541,38 @@ impl HelperMessages {
         true
     }
 
+    /// Claim each original hand before releasing the waiting list.
+    pub fn claim(&mut self) {
+        self.messages.retain_mut(|message| {
+            message
+                .check
+                .as_mut()
+                .is_none_or(|check| (check.hand.claim)())
+        });
+    }
+
+    /// Resolve only messages left after individual refusals.
+    pub fn settle(&mut self, receipt: MessageReceipt) {
+        for message in &mut self.messages {
+            if let Some(check) = message.check.take() {
+                (check.hand.settle)(receipt);
+            }
+        }
+    }
+
     /// Refuse stale grants individually. A changed batch needs a new answer before writing.
     pub fn remove_stale(&mut self) -> bool {
         let before = self.messages.len();
         self.messages.retain_mut(|message| {
-            if let Some(check) = message.check.take_if(|check| !(check.current)()) {
-                (check.refuse)();
+            if let Some(check) = message.check.take_if(|check| {
+                !(check.hand.claim)()
+                    || check
+                        .hand
+                        .grant
+                        .as_ref()
+                        .is_some_and(|grant| !(check.recipient)(grant))
+            }) {
+                (check.hand.settle)(MessageReceipt::Refused);
                 return false;
             }
             true

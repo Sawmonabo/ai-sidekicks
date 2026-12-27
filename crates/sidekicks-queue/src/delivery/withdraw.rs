@@ -352,6 +352,10 @@ impl QueueDelivery {
                 self.forget_hand(item.id);
                 Ok(QueueWithdrawal::Unreturned(UnreturnedReason::NotDelivered))
             }
+            // A hook can claim the message during the driver lookup.
+            Some(Ok(WithdrawQueuedMessageResult::AwaitingReceipt {})) => {
+                Ok(QueueWithdrawal::Unreturned(UnreturnedReason::Taken))
+            }
             Some(Ok(WithdrawQueuedMessageResult::AlreadyDelivered {})) => {
                 let reply = HandReply::Taken(handed.run_id);
                 self.settle_reply(
@@ -385,6 +389,7 @@ impl QueueDelivery {
                 HandReply::Taken(late.handed_run_id)
             }
             Some(WithdrawQueuedMessageResult::Withdrawn {}) => HandReply::GivenBack,
+            Some(WithdrawQueuedMessageResult::AwaitingReceipt {}) => return Ok(()),
             None => {
                 let mut state = self.lock_state();
                 let Some(hand) = state.hand_of(&late.item.id) else {
