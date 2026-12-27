@@ -57,7 +57,7 @@ pub struct HeldTemporary {
 enum Cleanup {
     Temporary,
     EmptyCopy {
-        facts: FileFacts,
+        facts: Option<FileFacts>,
         #[cfg(unix)]
         destination: HeldFolder,
     },
@@ -197,10 +197,12 @@ impl HeldTemporary {
             use nix::sys::stat::Mode;
 
             let stage = parent.create_held_private_child(folder, name.as_ref())?;
-            stage.lock_copy_stage(&path)?;
             let contents = Path::new(crate::regular_write::STAGE_CONTENTS);
             let file = stage
-                .create_file(contents, OFlag::O_RDWR, Mode::S_IRUSR | Mode::S_IWUSR)
+                .lock_copy_stage(&path)
+                .and_then(|()| {
+                    stage.create_file(contents, OFlag::O_RDWR, Mode::S_IRUSR | Mode::S_IWUSR)
+                })
                 .map_err(
                     |failure| match stage.remove_copy_stage(&destination, &path) {
                         Ok(()) => failure,
@@ -217,11 +219,8 @@ impl HeldTemporary {
             destination,
             parent.create_temporary(folder, Path::new(&name), access, true)?,
         );
-        file.try_lock().map_err(io::Error::from)?;
-        let facts = crate::file_facts_of(&file)?;
-        if facts.size != 0 || facts.link_count != 1 {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        // Even a failed first stat can leave a provably empty entry to retire.
+        let facts = crate::file_facts_of(&file);
         let copy = Self {
             file,
             parent,
@@ -229,12 +228,17 @@ impl HeldTemporary {
             access,
             sweep: LeftoverSweep::Swept,
             cleanup: Cleanup::EmptyCopy {
-                facts,
+                facts: facts.as_ref().ok().copied(),
                 #[cfg(unix)]
                 destination,
             },
         };
-        copy.verify()?;
+        if let Err(failure) = facts
+            .and_then(|_| copy.file.try_lock().map_err(io::Error::from))
+            .and_then(|()| copy.verify())
+        {
+            return Err(io::Error::new(failure.kind(), copy.failed(failure)));
+        }
         Ok(copy)
     }
 
@@ -369,6 +373,10 @@ impl HeldTemporary {
 
     /// Reject a displaced name or folder, an extra link or unsafe private access.
     pub fn verify(&self) -> io::Result<()> {
+        self.verified_facts().map(|_| ())
+    }
+
+    fn verified_facts(&self) -> io::Result<FileFacts> {
         let folder = self.folder();
         self.parent.require_named_entry(folder)?;
         require_named_entry(&self.path, &self.file)?;
@@ -382,7 +390,7 @@ impl HeldTemporary {
             destination,
         } = &self.cleanup
         {
-            if current != *facts {
+            if current.size != 0 || facts.is_some_and(|initial| current != initial) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             #[cfg(unix)]
@@ -400,7 +408,7 @@ impl HeldTemporary {
             #[cfg(target_os = "windows")]
             FolderSecurity::check_private_file(&self.file)?;
         }
-        Ok(())
+        Ok(current)
     }
 
     /// Move to a fresh direct name. Retain ownership for rollback until
@@ -496,14 +504,14 @@ impl HeldTemporary {
 
     fn remove(&self) -> io::Result<()> {
         #[cfg(unix)]
-        if let Cleanup::EmptyCopy { facts, destination } = &self.cleanup {
-            self.verify()?;
+        if let Cleanup::EmptyCopy { destination, .. } = &self.cleanup {
+            let facts = self.verified_facts()?;
             self.parent.retire_copy_payload(
                 destination,
                 self.folder(),
                 self.name(),
                 &self.file,
-                *facts,
+                facts,
             )?;
             return self.parent.remove_copy_stage(destination, self.folder());
         }
