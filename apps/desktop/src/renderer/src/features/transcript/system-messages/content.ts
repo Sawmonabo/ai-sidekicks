@@ -19,6 +19,8 @@ export const SEND_FAILED_ROW_TYPE = "send-failed";
 
 /** The words and actions of a single system message. */
 export interface SystemMessageContent {
+  /** A partial result can have the same event kind as a successful one. */
+  readonly failed?: boolean;
   readonly lowerCredit?: Extract<
     SessionNoticePostedPayload,
     { kind: "lowerCreditModelOffered" }

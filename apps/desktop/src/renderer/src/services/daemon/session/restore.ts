@@ -7,11 +7,12 @@ import type {
   SessionRestoreOutcome,
   SessionRestorePreviewRequest,
   SessionRestorePreviewResponse,
-  SessionRestoreReceiptResponse,
   SessionRestoreRequest,
   SessionRestoreResend,
 } from "@ai-sidekicks/contracts/session/restore";
 import { Emitter } from "#renderer/lib/emitter.js";
+import { ReadScope } from "#renderer/lib/reads/scope.js";
+import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
@@ -22,12 +23,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
 import { answerLost, callDaemon, type DaemonReply } from "../reply.js";
 
-import {
-  undoFailureWords,
-  type RestorePoint,
-  type RestoreQuestion,
-  type RestoreReading,
-} from "#renderer/lib/restore.js";
+import type { RestorePoint, RestoreQuestion, RestoreReading } from "#renderer/lib/restore.js";
 
 /** Holds consent and the exact retry key. The service saves draft returns with the undo. */
 export class SessionRestore {
@@ -193,23 +189,23 @@ export class SessionRestore {
       this.#publish(undefined);
       return;
     }
-    const settleEdit = sent.resend === undefined ? undefined : edited?.beginResend(sent.resend);
+    let settleEdit = sent.resend === undefined ? undefined : edited?.beginResend(sent.resend);
+    const acceptEdit = (): void => {
+      if (!settleEdit) return;
+      settleEdit(true);
+      settleEdit = undefined;
+      if (composer.editSnapshot()?.held === edited?.held) composer.publishEdit(undefined);
+    };
     const reply = question.recovery
       ? await this.#resolveRecovery(reading.location, question.recovery, sent)
-      : await this.#submit(sent, busy);
-    if (reply === "pending") {
-      settleEdit?.(true);
-      if (settleEdit && composer.editSnapshot()?.held === edited?.held)
-        composer.publishEdit(undefined);
-      this.#retry = undefined;
-      this.#publish(undefined);
-      return;
-    }
-    const state =
-      reply?.status === "served" && reply.value.outcome === "restoreFinished"
-        ? reply.value.resend
-        : undefined;
-    settleEdit?.(state !== undefined);
+      : await this.#submit(sent, busy, acceptEdit);
+    if (
+      reply?.status === "served" &&
+      reply.value.outcome === "restoreFinished" &&
+      reply.value.resend !== undefined
+    )
+      acceptEdit();
+    else settleEdit?.(false);
     if (reply === undefined) return;
     const leftEdit = reading.edit && composer.editSnapshot()?.held !== edited?.held;
     if (reply.status === "refused") {
@@ -244,13 +240,10 @@ export class SessionRestore {
       });
       return;
     }
-    if (result.restored === "nothing") {
-      if (state !== undefined && !leftEdit) composer.publishEdit(undefined);
-      this.#publish({
-        ...busy,
-        phase: reading.edit && !leftEdit && state === undefined ? "editing" : "failed",
-        failure: undoFailureWords(result.failures),
-      });
+    // The durable completion owns even a total failure. Keep an unclaimed edit open without
+    // duplicating the same failure beside the action or replaying the earlier submission.
+    if (result.restored === "nothing" && reading.edit && !leftEdit) {
+      this.#publish({ ...reading, phase: "editing" });
       return;
     }
     // Ordinary cuts and claimed edits arrive on the draft stream. A replay only reports the
@@ -305,54 +298,89 @@ export class SessionRestore {
   async #submit(
     request: SessionRestoreRequest,
     busy: RestoreReading,
-  ): Promise<DaemonReply<SessionRestoreOutcome> | "pending"> {
+    acceptEdit: () => void,
+  ): Promise<DaemonReply<SessionRestoreOutcome> | undefined> {
     const submission = callDaemon(this.#bridge, "session.restore", request);
-    let settled = false;
+    const { lifetime } = this.#sessionStore.composerRequests;
+    const scope = new ReadScope();
+    let claimed = false;
+    let interrupted = false;
     let disconnect: (() => void) | undefined;
-    let checking: Promise<void> | undefined;
-    const receipt = Promise.withResolvers<SessionRestoreReceiptResponse>();
-    const check = (): Promise<void> => {
-      if (settled) return Promise.resolve();
-      checking ??= callDaemon(this.#bridge, "session.restore.receipt", request).then((reply) => {
-        checking = undefined;
-        if (reply.status === "refused") {
-          this.#publish({
-            ...busy,
-            failure: answerLost(reply)
-              ? "Undo not confirmed"
-              : failureOf(reply.refusal, "Undo not confirmed"),
-            checkReceipt: () => void check(),
-          });
+    let stopFollowing: (() => void) | undefined;
+    const receipt = Promise.withResolvers<DaemonReply<SessionRestoreOutcome> | undefined>();
+    const dispose = (): void => receipt.resolve(undefined);
+    const refresh = (): void => void check();
+    const check = async (): Promise<void> => {
+      if (scope.isAbandoned || lifetime.aborted) return;
+      // A reconnect or completion supersedes an older outstanding lookup immediately.
+      const round = scope.openRound();
+      const reply = await callDaemon(this.#bridge, "session.restore.receipt", request, {
+        signal: round.signal,
+      });
+      if (!round.isCurrent || lifetime.aborted) return;
+      if (reply.status === "refused") {
+        if (reply.refusal.code === "session.notFound") {
+          receipt.resolve(reply);
           return;
         }
-        receipt.resolve(reply.value);
-      });
-      return checking;
+        this.#publish({
+          ...busy,
+          failure: "Undo not confirmed",
+          checkReceipt: refresh,
+        });
+      } else if (reply.value.kind === "pending") {
+        claimed = true;
+        acceptEdit();
+        release?.();
+        this.#publish({
+          ...busy,
+          ...(interrupted ? { failure: "Undo interrupted · Couldn't confirm the result" } : {}),
+          checkReceipt: refresh,
+        });
+      } else if (claimed && reply.value.kind === "absent") {
+        // A later missing read cannot relinquish an edit the service already claimed.
+        this.#publish({ ...busy, failure: "Undo not confirmed", checkReceipt: refresh });
+      } else {
+        receipt.resolve(
+          reply.value.kind === "absent"
+            ? submission
+            : { status: "served", value: reply.value.result },
+        );
+      }
     };
     const release =
-      request.resend &&
-      pendingSaves.register(async () => {
-        await submission;
-        if (!settled) await check();
-        if (!settled) throw new UnsavedDraft("Undo not confirmed");
-      });
+      request.resend === undefined
+        ? undefined
+        : pendingSaves.register(async () => {
+            await submission;
+            if (!claimed) await check();
+            if (!scope.isAbandoned && !claimed && !lifetime.aborted)
+              throw new UnsavedDraft("Undo not confirmed");
+          });
     try {
       const reply = await submission;
+      if (lifetime.aborted) return undefined;
       if (
         reply.status === "served" ||
-        (!answerLost(reply) && (!request.resend || reply.refusal.code !== "session.restore.failed"))
+        (!answerLost(reply) && reply.refusal.code !== "session.restore.failed")
       ) {
         return reply;
       }
-      disconnect = this.#bridge.transportReconnect.subscribe(() => void check());
-      void check();
-      const saved = await receipt.promise;
-      if (saved.kind === "absent") return reply;
-      if (saved.kind === "pending") return "pending";
-      return { status: "served", value: saved.result };
+      interrupted = reply.refusal.code === "session.restore.failed";
+      lifetime.addEventListener("abort", dispose, { once: true });
+      disconnect = this.#bridge.transportReconnect.subscribe(refresh);
+      stopFollowing = subscribeToSessionEventKinds(
+        this.#sessionStore,
+        ["session.restore.completed"],
+        refresh,
+      );
+      refresh();
+      return await receipt.promise;
     } finally {
-      settled = true;
+      scope.abandon();
+      lifetime.removeEventListener("abort", dispose);
       disconnect?.();
+      stopFollowing?.();
       release?.();
     }
   }
@@ -500,10 +528,10 @@ export function returnedDraft(
   };
 }
 
-function failureOf(refusal: ExtendedRefusal, label = "Undo failed"): string {
+function failureOf(refusal: ExtendedRefusal): string {
   const { code, reason, detail } = refusal;
   const cause = code.startsWith("session.restore.") ? detail : refusalCause(code, reason, detail);
-  return `${label} · ${cause}`;
+  return `Undo failed · ${cause}`;
 }
 
 function needsAgreement({ preview, request }: RestoreQuestion): boolean {

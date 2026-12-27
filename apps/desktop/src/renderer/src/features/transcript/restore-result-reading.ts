@@ -1,18 +1,26 @@
 import type { SessionRestoreCompletedPayload } from "@ai-sidekicks/contracts/session/restore";
 import { skippedFileWords } from "#renderer/components/RestorePrompt/preview.js";
+import { undoFailureWords } from "#renderer/lib/restore.js";
 import { formatCount, quantity } from "#renderer/lib/wire/figures.js";
 import type { SystemMessageContent } from "./system-messages/content.js";
 
-/** The fold shows the cut. The original action shows a refusal where nothing moved. */
+/** The fold shows the cut. Every unresolved outcome stays on its durable completion row. */
 export function readRestoreResult({
   result,
   snapshotName,
 }: Pick<SessionRestoreCompletedPayload, "result" | "snapshotName">):
   | SystemMessageContent
   | undefined {
-  if (result.outcome !== "restoreFinished" || result.restored === "nothing") return undefined;
+  if (result.outcome !== "restoreFinished") return undefined;
 
   const { failures, files, resend, restored } = result;
+  if (restored === "nothing") {
+    const label = undoFailureWords(failures);
+    return {
+      label: resend === "returned" ? `${label} · Edited message returned to draft` : label,
+      failed: true,
+    };
+  }
   const parts: string[] = [];
   const skipped = files?.skipped ?? [];
   const incomplete = failures?.files !== undefined || skipped.length > 0;
@@ -53,6 +61,7 @@ export function readRestoreResult({
   if (!parts.length) return undefined;
   return {
     label: parts.join(" · "),
+    failed: Boolean(failures?.conversation || failures?.files || failures?.resend),
     summary: skipped.length > 0 ? skipped.map(skippedFileWords).join("\n") : undefined,
   };
 }

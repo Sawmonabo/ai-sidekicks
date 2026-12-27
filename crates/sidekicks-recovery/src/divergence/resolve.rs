@@ -16,6 +16,7 @@ use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
 use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
+use sidekicks_session::queue_store::current_interrupted_lead_run_statement;
 use sidekicks_session::run::engine::undo::{RollbackCheckError, RollbackCompanions};
 use sidekicks_session::run::read::{LiveRun, RunStateReader, read_run_through, safe_run_version};
 use sidekicks_session::run::recovery::RecoveryRequest;
@@ -93,6 +94,16 @@ impl RecoveryDecisions {
                             RunRecoveryChoice::UndoToAgreed | RunRecoveryChoice::HandOver
                         ) =>
                     {
+                        if choice == RunRecoveryChoice::UndoToAgreed
+                            && run_statement(
+                                reader,
+                                &current_interrupted_lead_run_statement(&run_id),
+                            )?
+                            .row_count
+                                != 1
+                        {
+                            return Err(RecoveryDecisionError::Stale);
+                        }
                         None
                     }
                     _ => return Err(RecoveryDecisionError::Stale),
@@ -187,16 +198,24 @@ impl RunRecoveryAnswer<'_> {
 
     /// The settlement and its preflight check for the provider's own cut.
     pub fn rollback(&self) -> Result<RollbackCompanions, RecoveryDecisionError> {
-        let write = self.settlement()?;
-        let guard = write.statements[0].clone();
+        let mut write = self.settlement()?;
+        if self.live.is_none() {
+            write
+                .statements
+                .push(current_interrupted_lead_run_statement(
+                    &self.question.payload.run_id,
+                ));
+        }
+        let guards = write.statements.clone();
         Ok(RollbackCompanions {
             write,
             check: Arc::new(move |reader| {
-                if run_statement(reader, &guard)?.row_count == 1 {
-                    Ok(())
-                } else {
-                    Err(RollbackCheckError::CompanionRefused { companion_index: 0 })
+                for (companion_index, guard) in guards.iter().enumerate() {
+                    if run_statement(reader, guard)?.row_count != 1 {
+                        return Err(RollbackCheckError::CompanionRefused { companion_index });
+                    }
                 }
+                Ok(())
             }),
         })
     }

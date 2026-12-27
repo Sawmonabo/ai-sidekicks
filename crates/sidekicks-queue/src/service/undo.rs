@@ -9,15 +9,19 @@
 use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::event::envelope::SourcePosition;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::event_cursor::SessionEventCursorUnresolvable;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::restore::{SessionRestoreResend, SessionRestoreTarget};
+use sidekicks_contracts::session::restore::{
+    SessionRestoreFailure, SessionRestoreResend, SessionRestoreTarget,
+};
 use sidekicks_contracts::transcript::turn_attribution::RUN_START_POSITION;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::rewind::{
     ForkedBinding, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
@@ -29,7 +33,7 @@ use sidekicks_provider::runtime_binding::store::{
     RuntimeBinding, RuntimeBindingRelaunch, RuntimeBindingStoreError, compose_relaunch_statements,
 };
 use sidekicks_session::checkpoints::resends::{compose_resend_statement, returned_draft};
-use sidekicks_session::checkpoints::restore_cuts::record_cut_statement;
+use sidekicks_session::checkpoints::restore_cuts::{record_cursor_statement, record_cut_statement};
 use sidekicks_session::checkpoints::store::kept::{CheckpointReadError, read_checkpoint};
 use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
 use sidekicks_session::run::binding_cursors::RunBindingCursorError;
@@ -557,16 +561,37 @@ impl RunQueue {
                 return Err(ConversationCutError::Unrecorded(error));
             }
         };
-        if fork.is_some() {
+        let fenced = if fork.is_some() {
             fence.send_replace(true);
+            Ok(())
         } else {
-            binding_cursors
-                .fence_cut(ConfirmedCut::InPlace {
-                    binding_id: source_binding_id,
-                    point: cut_reach.binding_point,
-                })
-                .map_err(ConversationCutError::Fence)?;
+            binding_cursors.fence_cut(ConfirmedCut::InPlace {
+                binding_id: source_binding_id,
+                point: cut_reach.binding_point,
+            })
+        };
+        // Rollback is already durable. Losing this second acknowledgement can
+        // only return the edit to the draft, never authorize it on recovery.
+        let mut resend = resend;
+        if let Some(key) = undo_key
+            && resend.is_some()
+        {
+            let result = fenced
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| SessionRestoreFailure {
+                    code: RefusalCode::SessionRestoreFailed,
+                    reason: NonEmptyText::new(error.to_string())
+                        .expect("a cursor error names its cause"),
+                });
+            let write = record_cursor_statement(session_id, key, &result);
+            if let Err(error) = self.save_restore(write).await {
+                tracing::warn!(%session_id, error = &error as &(dyn std::error::Error + 'static),
+                    "could not record the conversation cursor for the edited message");
+                resend = None;
+            }
         }
+        fenced.map_err(ConversationCutError::Fence)?;
         Ok(ConversationCut::Applied {
             rollbacks,
             reach: Box::new(cut_reach_messages),

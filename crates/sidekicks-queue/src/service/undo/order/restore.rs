@@ -89,7 +89,7 @@ impl UndoFiles for RestoreFiles<'_> {
                 code: RefusalCode::SessionRestoreFailed,
                 reason: reason_of(error),
             };
-            timeout(UNDO_STOP_END_BOUND, self.files.capture_after(point))
+            let complete = timeout(UNDO_STOP_END_BOUND, self.files.capture_after(point))
                 .await
                 .map_err(|error| failed(&error))?
                 .map_err(|error| failed(&error))?;
@@ -111,6 +111,9 @@ impl UndoFiles for RestoreFiles<'_> {
                 )
                 .await
                 .map_err(|error| failed(&error))?;
+            if !complete {
+                plan.mark_incomplete();
+            }
             let freeze = identity
                 .freeze_files(point, &plan)
                 .map_err(|error| failed(&error))?;

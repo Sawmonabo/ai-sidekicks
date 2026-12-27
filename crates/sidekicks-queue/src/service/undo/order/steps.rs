@@ -16,16 +16,13 @@ use sidekicks_contracts::session::restore::{
 };
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_session::checkpoints::resends::{
-    is_resend_returned, read_staged_resend, return_staged_resend_statements,
-    stage_resend_statement, unstage_resend_statement,
+    is_resend_returned, read_staged_resend, stage_resend_statement, unstage_resend_statement,
 };
 use sidekicks_session::checkpoints::restore_cuts::{
     FilesPutBack, RecordedCut, read_recorded_cut, record_files_statement,
-    retire_bring_back_statement, retire_cut_statements,
 };
 use sidekicks_session::checkpoints::snapshot_name;
 use sidekicks_session::checkpoints::store::restores::{RestoreIdentity, RestoreReceipt};
@@ -33,13 +30,11 @@ use sidekicks_session::interventions::service::InterventionError;
 use sidekicks_session::queue_store::{CurrentLeadRun, QueueItemReader};
 use sidekicks_session::run::engine::undo::RollbackCompanions;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::events::session::appender::SessionEventDraft;
 use sidekicks_store::events::session::read::SessionEventReads;
 
 use super::{UndoError, UndoPoint, UndoService};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
-use crate::recorder::QueueRecordError;
 use crate::service::undo::reach::ReachRead;
 use crate::service::undo::{ConversationCut, ConversationCutError, ProviderCut, UndoHold};
 use crate::undo::{UndoStopError, UndoStopSet};
@@ -62,7 +57,7 @@ pub(super) trait UndoSteps: Sync {
         target: SessionRestoreTarget,
         sequence: i64,
         outcome: &'a mut SessionRestoreOutcome,
-        resend_failure: Option<QueueError>,
+        resend_failure: Option<SessionRestoreFailure>,
     ) -> BoxFuture<'a, Result<(), QueueError>>;
 
     fn may_restart(reach: &Self::Reach) -> bool;
@@ -209,7 +204,8 @@ impl UndoSteps for UndoService {
                     RefusalCode::SessionRestoreFailed,
                 )
                 .into()),
-                RestoreReceipt::Proceed | RestoreReceipt::Reserved | RestoreReceipt::Pending => {
+                RestoreReceipt::Pending => Ok(None),
+                RestoreReceipt::Proceed | RestoreReceipt::Reserved => {
                     self.queue.refuse_unchangeable(session_id).await?;
                     Ok(None)
                 }
@@ -224,7 +220,7 @@ impl UndoSteps for UndoService {
         target: SessionRestoreTarget,
         sequence: i64,
         outcome: &'a mut SessionRestoreOutcome,
-        resend_failure: Option<QueueError>,
+        resend_failure: Option<SessionRestoreFailure>,
     ) -> BoxFuture<'a, Result<(), QueueError>> {
         async move {
             let session_id = identity.session_id;
@@ -285,21 +281,28 @@ impl UndoSteps for UndoService {
                             return Err(QueueError::from(unreadable()));
                         }
                     };
-                    let pending = proof
-                        .pending_files(reader)?
-                        .is_some_and(|work| work.plan.requires_retry());
+                    let pending = proof.pending_files(reader)?.is_some();
+
                     let returned = is_resend_returned(reader, session_id, &key)?;
                     let staged = read_staged_resend(reader, session_id, &key)?;
                     // An admission can survive a failed post-send read or a
                     // restart. Only a still-unsent edit can be reported failed.
-                    let failed = match resend_failure {
-                        Some(error) => match &staged {
-                            Some(edit) if !edit.is_sent => Some(error),
-                            Some(_) => None,
-                            None if returned => None,
-                            None => return Err(error),
-                        },
-                        None => None,
+                    let failed = if staged.as_ref().is_some_and(|edit| !edit.is_sent) {
+                        let cursor = read_recorded_cut(reader, session_id, &key)?
+                            .and_then(|cut| cut.cursor_result);
+                        match cursor {
+                            Some(Err(failure)) => Some(failure),
+                            None if pending => Some(SessionRestoreFailure {
+                                code: RefusalCode::SessionRestoreFailed,
+                                reason: NonEmptyText::new(
+                                    "The conversation position couldn't be confirmed".to_owned(),
+                                )
+                                .expect("a fixed cause"),
+                            }),
+                            _ => resend_failure.or_else(|| staged.as_ref()?.refusal.clone()),
+                        }
+                    } else {
+                        None
                     };
                     Ok::<_, QueueError>((target, name, staged, returned, failed, pending))
                 })
@@ -313,12 +316,8 @@ impl UndoSteps for UndoService {
                 } else {
                     staged.as_ref().map(|_| SessionRestoreResendState::Sent)
                 };
-                if let Some(error) = failed {
-                    failures.get_or_insert_with(Default::default).resend =
-                        Some(SessionRestoreFailure {
-                            code: super::outcome::queue_refusal(&error),
-                            reason: super::reason_of(&error),
-                        });
+                if let Some(failure) = failed {
+                    failures.get_or_insert_with(Default::default).resend = Some(failure);
                 }
             }
             let receipt = SessionRestoreCompletedPayload {
@@ -327,39 +326,17 @@ impl UndoSteps for UndoService {
                 snapshot_name,
                 result: outcome.clone(),
             };
-            let mut statements = vec![if pending {
+            let unresolved = matches!(outcome, SessionRestoreOutcome::RestoreFinished {
+                failures: Some(failures), ..
+            } if failures.files.is_some());
+            let record = if pending && unresolved {
                 identity.unresolved(outcome)
             } else {
                 identity.record(Some(outcome))
-            }];
-            // Completion and the edit's disposition must survive or roll back
-            // together. Even an unapplied resend still belongs to the person.
-            if let Some(staged) = staged {
-                statements.extend(return_staged_resend_statements(
-                    &staged,
-                    &WireInstant::now(),
-                ));
-            }
-            if matches!(
-                receipt.result,
-                SessionRestoreOutcome::RestoreFinished {
-                    requested: SessionRestoreScope::Files,
-                    ..
-                }
-            ) {
-                statements.extend(retire_bring_back_statement(&receipt));
-            } else {
-                statements.extend(retire_cut_statements(session_id, &identity.key));
-            }
-            let event = SessionEvent::SessionRestoreCompleted(receipt);
-            let draft = SessionEventDraft::of_session(session_id, &event)
-                .map_err(QueueRecordError::from)?;
+            };
             self.queue
-                .recorder
-                .append_all(vec![draft], statements)
+                .complete_restore(&identity.key, receipt, record, staged.as_ref())
                 .await
-                .map_err(QueueRecordError::from)?;
-            Ok(())
         }
         .boxed()
     }
@@ -565,8 +542,7 @@ impl UndoSteps for UndoService {
     ) -> BoxFuture<'_, Result<(), QueueError>> {
         async move {
             self.queue
-                .writer
-                .write(vec![record_files_statement(session_id, &undo_key, &files)])
+                .save_restore(record_files_statement(session_id, &undo_key, &files))
                 .await?;
             Ok(())
         }

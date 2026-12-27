@@ -4,9 +4,14 @@ use std::fs::File;
 use std::io;
 use std::path::Path;
 
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_READ_ATTRIBUTES,
+};
+
 use super::{StageAccess, discard_open_file, hold_parents, rename_open_file};
 use crate::held_file::TemporaryAccess;
 use crate::regular_write::verify_parent;
+use crate::windows::entry_identity::open_entry_with_access;
 use crate::windows::folder_security::FolderSecurity;
 use crate::{HeldFolder, HeldTemporary, RegularFileChange};
 
@@ -31,6 +36,25 @@ impl HeldTemporary {
 }
 
 impl HeldFolder {
+    pub(crate) fn require_copy_access(
+        &self,
+        folder: &Path,
+        original: Option<(&Path, &File)>,
+        needs_directory: bool,
+    ) -> io::Result<()> {
+        let access = if needs_directory {
+            FILE_ADD_SUBDIRECTORY
+        } else {
+            FILE_ADD_FILE
+        };
+        let opened = open_entry_with_access(folder, access | FILE_READ_ATTRIBUTES)?;
+        verify_parent(Some(self), folder, &opened)?;
+        if let Some((name, file)) = original {
+            drop(super::pin_for_removal(&folder.join(name), file)?);
+        }
+        Ok(())
+    }
+
     /// Pin a new payload against deletion. Inherit on creation or preserve
     /// the original DACL under an exclusive handle for replacement.
     pub(crate) fn create_copy_child(

@@ -1,11 +1,5 @@
-//! Writes an item to a session's lead under the queue's session lock. A person's message goes
-//! into a live run, continues one resting interrupted or starts the next one. Delivery decides
-//! whether the driver can take a build instruction into a turn or a review behind it. A fresh
-//! session opens with its seed. Compaction waits for the turn to end.
-//!
-//! An edit replaces a waiting message in place. A retry supersedes an undelivered item and
-//! sends its original contents again in one write. A message sent into a paused or pausing run
-//! answers the run to resume once the caller lets go of the lock.
+//! Writes a lead send, edit or retry under the session lock. Delivery can start
+//! or continue a run. A paused run resumes only after releasing the lock.
 
 use std::sync::Arc;
 
@@ -165,6 +159,8 @@ pub(crate) struct QueueSendsDeps {
 
 /// The specific destination or prior delivery a send depends on.
 pub(crate) enum SendTarget {
+    /// Only Undo can take the first waiting place under the original restore key.
+    Undo,
     /// The original caller must still have authority when the message is written.
     Guarded(AppendCancellation),
     /// A hand-off can withdraw its seed until this send starts writing.
@@ -204,13 +200,8 @@ impl QueueSends {
         }
     }
 
-    /// A new item: a message into the lead run that is live, the current one resting interrupted,
-    /// or as the opening of the next one. Delivery can hand a build instruction into the turn or
-    /// a review behind it. A compaction and a fresh session's seed always wait for their own turn.
-    /// A retry names a not-delivered message it sends again, which reads superseded in the same
-    /// write. Called under `hold`; refuses a session closed or being purged, a retry whose message
-    /// left meanwhile, a key spent meanwhile answers the item it saved, and a lead run that changed
-    /// under every attempt refuses `agent.queueItem.runChanged`.
+    /// Route an item to the live lead, an interrupted run or the opening of a new run.
+    /// Retries supersede their original item atomically. A repeated key returns its receipt.
     pub(crate) async fn send(
         &self,
         hold: &KeyHold<'_, SessionId>,
@@ -220,8 +211,10 @@ impl QueueSends {
         let session_id = *hold.key();
         let (mut retries, mut limit, mut first_send, mut canceled, mut retry_turn) =
             (None, None, None, None, None);
+        let mut is_resend = false;
         let mut cancel_before_queue = None;
         match target {
+            Some(SendTarget::Undo) => is_resend = true,
             Some(SendTarget::Guarded(cancel)) => cancel_before_queue = Some(cancel),
             Some(SendTarget::Plan(cancel)) => canceled = Some(cancel),
             Some(SendTarget::Retry(item)) => retries = Some(*item),
@@ -298,6 +291,7 @@ impl QueueSends {
             let continues = matches!(route, SendRoute::InterruptedRun);
             let reached = self.deps.admission.reached_limit(session_id).await?;
             let send = RecordedSend {
+                is_resend,
                 cancel_before_queue: cancel_before_queue.clone(),
                 first_send: first_send.clone(),
                 release: limit.clone(),
@@ -624,6 +618,7 @@ impl QueueSends {
             None
         };
         let send = RecordedSend {
+            is_resend: false,
             cancel_before_queue,
             first_send: None,
             release,
@@ -682,6 +677,7 @@ impl QueueSends {
             return Err(unreturned_refusal(replaces.id, reason).into());
         }
         let send = RecordedSend {
+            is_resend: false,
             cancel_before_queue: None,
             first_send: None,
             release: None,
@@ -723,6 +719,7 @@ impl QueueSends {
         let device = send.item.device_id.clone();
         let child = send.item.child_handle.clone();
         let retry = send.retries.as_ref().map(|item| item.id);
+        let resend = send.is_resend;
         let write = self.deps.recorder.record_send(send);
         let result = if let Some(id) = retry {
             self.deps
@@ -752,8 +749,17 @@ impl QueueSends {
                 Box::new(self.refuse_closed_session(session_id).await),
             )),
             Err(RecordSendError::Refused(SendRefusal::KeySpent)) => {
-                let unavailable =
-                    || SendFailure::Error(Box::new(persistence_unavailable(None).into()));
+                let unavailable = || {
+                    let refusal = if resend {
+                        DomainError::new(
+                            "The session changed before the edit could be sent",
+                            RefusalCode::SessionChangeRefused,
+                        )
+                    } else {
+                        persistence_unavailable(None)
+                    };
+                    SendFailure::Error(Box::new(refusal.into()))
+                };
                 let item = key
                     .ok_or_else(unavailable)?
                     .read_for(&self.deps.pool, session_id, child.is_some())

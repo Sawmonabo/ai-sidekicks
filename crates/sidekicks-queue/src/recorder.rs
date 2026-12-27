@@ -61,9 +61,7 @@ use crate::delivery::run_end::{handed_back_event, stop_message_ends};
 /// Index of a send's session guard (the session takes messages), after its insert at 0.
 pub(crate) const SEND_SESSION_GUARD_STATEMENT_INDEX: usize = 1;
 
-/// Index of a send's route guard: no lead run is live for a send that starts one, the run is still
-/// live for a send into it, the run still reads interrupted and current for a send that continues
-/// it, and the item an edit replaces is still waiting.
+/// The route guard checks the selected run or the waiting item being edited.
 pub(crate) const SEND_GUARD_STATEMENT_INDEX: usize = 2;
 
 /// Index of a retry's guard, spliced in right after the route's: the message it sends again still
@@ -103,11 +101,10 @@ pub(crate) enum SendRoute {
 /// The planning session's event and guarded write committed with a plan message.
 pub type PlanVerdictWrite = (SessionEventDraft, SessionEventLinkage);
 
-/// One send as it is recorded: the new row, where it goes, for a retry the not-delivered message
-/// it sends again, which then reads superseded, and for a message of files alone what its files
-/// are. A message's row names the device that sent it, and a plan message's the device whose
-/// verdict it carries out, the message's actor.
+/// A queue insertion and the effects that commit with it.
 pub(crate) struct RecordedSend {
+    /// An edited send requires the matching cut and takes the first waiting position.
+    pub(crate) is_resend: bool,
     /// The bridge caller must still own its action when the writer takes it.
     pub(crate) cancel_before_queue: Option<AppendCancellation>,
     /// The controls confirmed for the message that started the session.
@@ -263,6 +260,7 @@ impl QueueRecorder {
         send: RecordedSend,
     ) -> Result<QueueItemRecord, RecordSendError> {
         let RecordedSend {
+            is_resend,
             cancel_before_queue,
             first_send,
             release,
@@ -274,10 +272,13 @@ impl QueueRecorder {
             retries,
             attachments,
         } = send;
-        let mut statements = vec![
-            insert_queue_item_statement(&item),
-            session_takes_messages_statement(&item.session_id),
-        ];
+        let (insert, shift) = if is_resend {
+            let (insert, shift) = item.resend_statements();
+            (insert, Some(shift))
+        } else {
+            (insert_queue_item_statement(&item), None)
+        };
+        let mut statements = vec![insert, session_takes_messages_statement(&item.session_id)];
         let mut preceding_events = Vec::new();
         let mut is_child = false;
         let edit_replaces = match route {
@@ -351,7 +352,7 @@ impl QueueRecorder {
             ));
             index
         });
-        // Last, after every guard, so no guard's index moves.
+        statements.extend(shift);
         statements.extend(take_sent_attachments_statement(&item));
         let created = SessionEvent::AgentQueueItemCreated(AgentQueueItemCreatedPayload {
             session_id: item.session_id,
@@ -476,7 +477,7 @@ impl QueueRecorder {
                     session_id: item.session_id,
                     child_handle: item.child_handle.clone(),
                 },
-                false,
+                is_resend,
             );
         }
         Ok(item)

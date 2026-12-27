@@ -497,7 +497,7 @@ fn git(event: &Value) -> Option<String> {
 // index a folded message's words, the returned draft, or a refusal shown only at the action.
 fn restore(event: &Value, numbers: &LocalNumberFormat) -> Option<String> {
     let result = &event["result"];
-    if result["outcome"] != "restoreFinished" || result["restored"] == "nothing" {
+    if result["outcome"] != "restoreFinished" {
         return None;
     }
     let restored = result["restored"].as_str()?;
@@ -505,6 +505,20 @@ fn restore(event: &Value, numbers: &LocalNumberFormat) -> Option<String> {
     let count = files["restoredFileCount"].as_u64().unwrap_or_default();
     let skipped = files["skipped"].as_array().map_or(&[][..], Vec::as_slice);
     let failures = &result["failures"];
+    if restored == "nothing" {
+        let mut parts = vec!["Undo failed"];
+        for part in ["conversation", "files", "resend"] {
+            if let Some(reason) = failures[part]["reason"].as_str()
+                && !parts[1..].contains(&reason)
+            {
+                parts.push(reason);
+            }
+        }
+        if result["resend"] == "returned" {
+            parts.push("Edited message returned to draft");
+        }
+        return Some(parts.join(" · "));
+    }
     let failure = failures["files"]["reason"].as_str();
     let incomplete = failure.is_some() || !skipped.is_empty();
     let mut parts = Vec::new();

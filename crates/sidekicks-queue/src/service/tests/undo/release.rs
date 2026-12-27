@@ -15,13 +15,23 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{AgentQueueItemReorderRequest, MessageText, QueueItemId};
 use sidekicks_contracts::session::methods::SessionState;
-use sidekicks_contracts::session::restore::SessionRestoreResend;
-use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::session::restore::{
+    SessionRestoreFileOutcome, SessionRestoreRequest, SessionRestoreResend, SessionRestoreScope,
+    SessionRestoreStops, SessionRestoreTarget, SnapshotId,
+};
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::ports::MessageGivenBackListener;
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
+use sidekicks_session::checkpoints::resends::stage_resend_statement;
+use sidekicks_session::checkpoints::restore_cuts::{
+    FilesPutBack, record_cursor_statement, record_cut_statement, record_files_statement,
+};
+use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
+use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::undo::RollbackCompanions;
 use tokio::time::{sleep, timeout};
@@ -29,7 +39,8 @@ use tokio::time::{sleep, timeout};
 use super::super::{DriverCalls, HELD_WATCH, WAIT, client_key, fixture, recording_driver};
 use super::{Fixture, applied_in_place, applied_on_fork, device, scene};
 use crate::error::QueueError;
-use crate::service::undo::ProviderCut;
+use crate::service::undo::reach::ReachRead;
+use crate::service::undo::{ProviderCut, UndoHold};
 
 /// What was under way when the undo held the session.
 #[derive(Clone, Copy, Debug)]
@@ -90,17 +101,14 @@ async fn a_send_during_an_undo_waits_and_follows_the_edit(#[case] route: HeldRou
         .expect("the held send waits for a run");
     let is_starting_while_held = fixture.queue.admission.is_starting(held_run_id);
     let reach = scene.reach().await;
-    fixture
-        .queue
-        .cut_conversation(
-            &hold,
-            &reach,
-            RollbackCompanions::default(),
-            ProviderCut::ToMake,
-            None,
-        )
-        .await
-        .expect("the cut applies");
+    let edit = resend_of(
+        fixture,
+        &key,
+        scene.run_id,
+        Some((&hold, &reach)),
+        "Look closer",
+    )
+    .await;
     if matches!(route, HeldRoute::RefusedResend) {
         fixture
             .database
@@ -121,7 +129,7 @@ async fn a_send_during_an_undo_waits_and_follows_the_edit(#[case] route: HeldRou
 
     let released = fixture
         .queue
-        .release_undo_hold(hold, Some(resend_of("Look closer")), device())
+        .release_undo_hold(hold, Some(edit.clone()), device())
         .await;
     timeout(WAIT, fixture.queue.stop())
         .await
@@ -168,7 +176,7 @@ async fn a_send_during_an_undo_waits_and_follows_the_edit(#[case] route: HeldRou
             .await;
         fixture
             .queue
-            .release_undo_hold(again, Some(resend_of("Look closer")), device())
+            .release_undo_hold(again, Some(edit), device())
             .await
             .expect("a repeated release answers the first edit");
         fixture.queue.delivery.settle(fixture.session_id).await;
@@ -267,6 +275,7 @@ async fn a_run_ended_before_it_reads_its_reserved_edit_never_admits_it() {
         .await
         .expect("a send during the undo answers")
         .expect("a send during the undo is taken");
+    let edit = resend_of(&fixture, &key, run_id, None, "Look closer").await;
     let resume = fixture.queue.resume_pause.arm();
     let ending = async {
         resume.reached.await.expect("the release's resume is held");
@@ -287,9 +296,7 @@ async fn a_run_ended_before_it_reads_its_reserved_edit_never_admits_it() {
 
     let (released, ()) = timeout(WAIT, async {
         tokio::join!(
-            fixture
-                .queue
-                .release_undo_hold(hold, Some(resend_of("Look closer")), device()),
+            fixture.queue.release_undo_hold(hold, Some(edit), device()),
             ending
         )
     })
@@ -331,13 +338,14 @@ async fn back_to_back_undos_resume_a_paused_run_once_with_the_newer_edit_first()
         .await
         .expect("a send during the undo answers")
         .expect("a send during the undo is taken");
+    let edit = resend_of(fixture, &first_key, run_id, None, "Look closer").await;
     let first_resume = fixture.queue.resume_pause.arm();
     let second_resume = fixture.queue.resume_pause.arm();
 
     let queue = Arc::clone(&fixture.queue);
     let first_release = tokio::spawn(async move {
         queue
-            .release_undo_hold(first_hold, Some(resend_of("Look closer")), device())
+            .release_undo_hold(first_hold, Some(edit), device())
             .await
     });
     timeout(WAIT, first_resume.reached)
@@ -350,21 +358,18 @@ async fn back_to_back_undos_resume_a_paused_run_once_with_the_newer_edit_first()
         .hold_for_undo(fixture.session_id, second_key.clone())
         .await;
     let reach = scene.reach().await;
-    fixture
-        .queue
-        .cut_conversation(
-            &second_hold,
-            &reach,
-            RollbackCompanions::default(),
-            ProviderCut::ToMake,
-            None,
-        )
-        .await
-        .expect("the second cut applies");
+    let edit = resend_of(
+        fixture,
+        &second_key,
+        run_id,
+        Some((&second_hold, &reach)),
+        "Look once more",
+    )
+    .await;
     let queue = Arc::clone(&fixture.queue);
     let second_release = tokio::spawn(async move {
         queue
-            .release_undo_hold(second_hold, Some(resend_of("Look once more")), device())
+            .release_undo_hold(second_hold, Some(edit), device())
             .await
     });
     timeout(WAIT, second_resume.reached)
@@ -496,10 +501,11 @@ async fn an_opening_read_under_way_waits_out_the_undo(#[case] under_way: UnderWa
     head_read.release.send(()).expect("the opening read waits");
     sleep(HELD_WATCH).await;
     let starts_while_held = calls.starts();
+    let edit = resend_of(&fixture, &key, run_id, None, "Look closer").await;
 
     fixture
         .queue
-        .release_undo_hold(hold, Some(resend_of("Look closer")), device())
+        .release_undo_hold(hold, Some(edit), device())
         .await
         .expect("the release sends the edit");
     timeout(WAIT, fixture.queue.stop())
@@ -511,15 +517,117 @@ async fn an_opening_read_under_way_waits_out_the_undo(#[case] under_way: UnderWa
     assert_eq!(calls.starts(), [(run_id, resent.id)]);
     assert_eq!(calls.steers(), [(earlier_send, false)]);
 }
-/// The edited message an undo sends again, saying `text`.
-fn resend_of(text: &str) -> SessionRestoreResend {
-    SessionRestoreResend {
+/// The unmodified checkout used by the queue fixtures. Freeze it with the cut
+/// so release sees the same authorization as a restore with no paths to change.
+pub(super) fn accepted_edit(identity: &RestoreIdentity, point: &Checkpoint) -> RollbackCompanions {
+    let plan = serde_json::from_value(serde_json::json!({
+        "point": point, "included": [], "compared": [],
+        "batch": {"paths": [], "head": null, "incomplete": false},
+        "plan": {
+            "session_id": point.session_id, "sources": [], "origins": {}, "versions": [],
+            "incomplete_anchor": false, "anchor_paths": [], "after_images": {}, "shadows": {},
+            "volumes": [], "is_git": false, "bring_back": false, "head_moves": [],
+            "unmerged": [], "branch_moved": [], "also_changed_by": [],
+            "commands_ran_after_point": false, "ignored_folders": [], "uncovered": []
+        }
+    }))
+    .expect("an empty file selection");
+    let mut companions = RollbackCompanions::default();
+    companions.write.statements.extend([
+        identity.record(None),
+        identity
+            .freeze_files(point, &plan)
+            .expect("the plan serializes"),
+    ]);
+    companions
+}
+
+/// The verified result that permits admission of the edit.
+pub(super) fn verified_files() -> FilesPutBack {
+    FilesPutBack::Restored(SessionRestoreFileOutcome {
+        restored_file_count: SafeInt::ZERO,
+        restored_line_count: SafeInt::ZERO,
+        skipped: Vec::new(),
+    })
+}
+
+/// Record the edit under its original key. Release-only cases start at an applied cut.
+async fn resend_of(
+    fixture: &Fixture,
+    key: &ClientUuid,
+    run_id: RunId,
+    cut: Option<(&UndoHold, &ReachRead)>,
+    text: &str,
+) -> SessionRestoreResend {
+    let edit = SessionRestoreResend {
         content: MessageText::new(text.to_owned()).expect("a test message"),
         attachments: None,
         skills: None,
         file_mentions: Vec::new(),
         output_speed_for_turn: None,
+    };
+    let session_id = fixture.session_id;
+    let point = cut
+        .map(|(_, reach)| reach.reach.checkpoint.clone())
+        .unwrap_or_else(|| Checkpoint {
+            boundary: CheckpointBoundary::BeforeMessage,
+            checkpoint_id: SnapshotId::new(mint_uuid_v7().to_string()).expect("a snapshot id"),
+            session_id,
+            message_sequence: SafeInt::new(1).expect("a message sequence"),
+            run_id,
+            turn_number: SafeInt::new(1).expect("the first turn"),
+            turn: super::epoch_position(0, 1),
+        });
+    let identity = RestoreIdentity::new(
+        &SessionRestoreRequest {
+            session_id,
+            client_idempotency_key: key.clone(),
+            target: SessionRestoreTarget::Snapshot {
+                snapshot_id: point.checkpoint_id.clone(),
+            },
+            scope: SessionRestoreScope::ConversationAndFiles,
+            stops: SessionRestoreStops::default(),
+            include_also_changed: Vec::new(),
+            compared_files: Vec::new(),
+            restart_agreed: None,
+            resend: Some(edit.clone()),
+        },
+        &device(),
+        None,
+    );
+    let queue = &fixture.queue;
+    queue
+        .writer
+        .write(vec![stage_resend_statement(&identity, &edit)])
+        .await
+        .expect("the edit is kept");
+    let mut accepted = accepted_edit(&identity, &point);
+    if let Some((hold, reach)) = cut {
+        queue
+            .cut_conversation(hold, reach, accepted, ProviderCut::ToMake, Some(&edit))
+            .await
+            .expect("the cut applies");
+    } else {
+        accepted.write.statements.extend([
+            record_cut_statement(session_id, key, &point, &[], Some(&edit)),
+            record_cursor_statement(session_id, key, &Ok(())),
+        ]);
+        queue
+            .writer
+            .write(accepted.write.statements)
+            .await
+            .expect("the cut is recorded");
     }
+    queue
+        .writer
+        .write(vec![record_files_statement(
+            session_id,
+            key,
+            &verified_files(),
+        )])
+        .await
+        .expect("the files are verified");
+    edit
 }
 
 impl Fixture {

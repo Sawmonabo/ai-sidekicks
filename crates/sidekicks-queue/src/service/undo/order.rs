@@ -17,6 +17,7 @@ use sidekicks_contracts::session::restore::{
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_session::checkpoints::put_back::PutBackError;
 use sidekicks_session::checkpoints::restore_cuts::FilesPutBack;
 use sidekicks_session::checkpoints::store::Checkpoint;
 use sidekicks_session::checkpoints::store::restores::{AcceptedRestore, RestoreIdentity};
@@ -24,7 +25,8 @@ use sidekicks_session::interventions::service::{InterventionError, InterventionS
 use sidekicks_session::queue_store::CurrentLeadRun;
 use sidekicks_session::run::engine::undo::RollbackCompanions;
 use sidekicks_std::keyed_lock::KeyedLock;
-use tokio::time::timeout;
+use sidekicks_std::retry::waits::RETRY_WAITS;
+use tokio::time::{sleep, timeout};
 
 use super::{ConversationCut, ConversationCutError, ProviderCut};
 use crate::error::QueueError;
@@ -86,8 +88,8 @@ impl<'files> UndoScope<'files> {
     }
 }
 
-/// Why an undo moved nothing and reports nothing, each a failure before anything was stopped: the
-/// session's hold is let go before this answers.
+/// A failed request or an interrupted restore whose final result is still unknown.
+/// The session's hold is let go before this answers.
 #[derive(Debug, thiserror::Error)]
 pub enum UndoError {
     /// A cloud checkpoint has no conversation or message to resend.
@@ -96,9 +98,12 @@ pub enum UndoError {
     /// A files-only undo cannot take over a conversation cut awaiting completion.
     #[error("This request belongs to an unfinished conversation restore")]
     PendingCut,
+    /// The accepted plan remains authoritative until its completion can be saved.
+    #[error("Undo was interrupted before its result could be confirmed")]
+    Unfinished(#[source] Box<QueueError>),
     /// The preview could not read its files or coverage.
     #[error(transparent)]
-    Files(Box<sidekicks_session::checkpoints::put_back::PutBackError>),
+    Files(Box<PutBackError>),
     /// The restore task ended without an answer.
     #[error("Interrupted by a restart")]
     Interrupted(#[from] tokio::task::JoinError),
@@ -145,6 +150,7 @@ impl UndoError {
             Self::Superseded => RefusalCode::SessionCheckpointSuperseded,
             Self::BringBackScope
             | Self::PendingCut
+            | Self::Unfinished(_)
             | Self::Files(_)
             | Self::Interrupted(_)
             | Self::Session(_)
@@ -262,6 +268,8 @@ async fn run_undo<Steps: UndoSteps>(
     {
         return Err(UndoError::BringBackScope);
     }
+    let answering_question = matches!(source, UndoSource::Control(Some(_)));
+    let interrupted = matches!(source, UndoSource::Interrupted(_));
     let (identity, mut companions) = match source {
         UndoSource::Control(recovery) => {
             let consent = recovery
@@ -298,9 +306,24 @@ async fn run_undo<Steps: UndoSteps>(
     let mut progress = RestoreProgress {
         identity: &identity,
         selected: None,
+        committed: interrupted,
         staged: false,
     };
-    let held = run_held(steps, &mut hold, request, scope, companions, &mut progress).await;
+    let mut held = run_held(steps, &mut hold, request, scope, companions, &mut progress).await;
+    // Reconcile an unconfirmed publication once, from the last durable progress.
+    // No new stops, cut, selection, or retry of a settled file failure.
+    if progress.committed
+        && let Err(UndoError::Record(QueueError::Refused(refused))) = &held
+        && refused.source.as_deref().is_some_and(|error| {
+            matches!(
+                error.downcast_ref::<PutBackError>(),
+                Some(PutBackError::Unconfirmed(_))
+            )
+        })
+    {
+        sleep(RETRY_WAITS[0]).await;
+        held = run_held(steps, &mut hold, request, scope, None, &mut progress).await;
+    }
     let resend = match &held {
         Ok(held) => held.resend.clone(),
         Err(_) => None,
@@ -312,6 +335,7 @@ async fn run_undo<Steps: UndoSteps>(
     if progress.staged {
         let keep = match &held {
             Ok(held) => matches!(held.outcome, SessionRestoreOutcome::RestoreFinished { .. }),
+            Err(_) if progress.committed => true,
             Err(
                 UndoError::Record(_)
                 | UndoError::RecordedCut(_)
@@ -325,27 +349,63 @@ async fn run_undo<Steps: UndoSteps>(
         }
     }
     let selected = progress.selected;
-    let mut outcome = held?.outcome;
+    let mut outcome = match held {
+        Ok(held) => held.outcome,
+        Err(UndoError::Record(error)) if progress.committed => {
+            return Err(UndoError::Unfinished(Box::new(error)));
+        }
+        Err(error) => return Err(error),
+    };
     let resend_failure = match released {
         Ok(()) => None,
-        Err(error) if is_resent => Some(error),
+        Err(error) if is_resent => Some(resend_failure(&error)),
         Err(error) => {
             tracing::error!(%session_id, %error, "opening the lead's next turn after an undo failed");
             None
         }
     };
-    if matches!(outcome, SessionRestoreOutcome::RestoreFinished { .. }) {
-        steps
-            .finish(
-                identity,
-                request.target.clone(),
-                selected.expect("a completed restore read its point"),
-                &mut outcome,
-                resend_failure,
-            )
-            .await?;
+    if let SessionRestoreOutcome::RestoreFinished { restored, .. } = &outcome {
+        // The unanswered question keeps its id. Its next answer reviews the current
+        // preview and may require different consent after the original stops.
+        if answering_question && !restored.has_conversation() {
+            return Ok(outcome);
+        }
+        let sequence = selected.expect("a completed restore read its point");
+        let mut waits = RETRY_WAITS.into_iter().take(3);
+        loop {
+            let attempt = steps
+                .finish(
+                    identity.clone(),
+                    request.target.clone(),
+                    sequence,
+                    &mut outcome,
+                    resend_failure.clone(),
+                )
+                .await;
+            let Err(error) = attempt else { break };
+            if let Ok(Some(saved)) = steps.read_outcome(identity.clone()).await {
+                return Ok(saved);
+            }
+            if let Some(delay) = waits.next().filter(|_| recovery::database_busy(&error)) {
+                sleep(delay).await;
+                continue;
+            }
+            return Err(if progress.committed || progress.staged {
+                UndoError::Unfinished(Box::new(error))
+            } else {
+                error.into()
+            });
+        }
     }
     Ok(outcome)
+}
+
+/// Preserve the same refusal when an edit returns immediately or after a restart.
+pub(super) fn resend_failure(error: &QueueError) -> SessionRestoreFailure {
+    SessionRestoreFailure {
+        code: outcome::queue_refusal(error),
+        reason: reason_of(error),
+    }
 }
 
 fn live_turn(lead: Option<&CurrentLeadRun>) -> Option<RunId> {
@@ -364,6 +424,7 @@ fn live_turn(lead: Option<&CurrentLeadRun>) -> Option<RunId> {
 struct RestoreProgress<'a> {
     identity: &'a RestoreIdentity,
     selected: Option<i64>,
+    committed: bool,
     staged: bool,
 }
 
@@ -386,12 +447,14 @@ async fn run_held<Steps: UndoSteps>(
     } else {
         None
     };
+    progress.committed |= recorded.is_some();
     // A committed request consumes only its preserved selection. It cannot
     // stop new work, prepare another file plan or visit the provider again.
     if let Some(files) = scope.files()
         && (recorded.is_some() || !has_conversation)
         && let Some(resumed) = files.resume(progress.identity, recorded.as_ref()).await?
     {
+        progress.committed = true;
         progress.selected = Some(resumed.sequence);
         let result = if resumed.changed {
             recorded_files_answer(resumed.result)
@@ -558,6 +621,7 @@ async fn run_held<Steps: UndoSteps>(
     held_after_stops(
         steps,
         hold,
+        &mut progress.committed,
         HeldAfterStops {
             session_id,
             scope,
@@ -577,6 +641,7 @@ async fn run_held<Steps: UndoSteps>(
 async fn held_after_stops<Steps: UndoSteps>(
     steps: &Steps,
     hold: &mut Steps::Hold,
+    committed: &mut bool,
     held: HeldAfterStops<'_, Steps::Reach>,
 ) -> Result<HeldUndo, UndoError> {
     let HeldAfterStops {
@@ -724,6 +789,8 @@ async fn held_after_stops<Steps: UndoSteps>(
             }),
         });
     }
+    *committed =
+        matches!(conversation, Some(Ok(_))) || conversation.is_none() && prepared.is_some();
     let put_back = match (prepared, &conversation) {
         (Some(_), Some(Err(reason))) => Some(FilesPutBack::Failed(reason.clone())),
         (Some(apply), _) => Some(apply.await?),
@@ -731,10 +798,12 @@ async fn held_after_stops<Steps: UndoSteps>(
     };
     if matches!(conversation, Some(Ok(_)))
         && let Some(files) = &put_back
-    {
-        steps
+        && let Err(error) = steps
             .record_files(session_id, undo_key, files.clone())
-            .await?;
+            .await
+    {
+        tracing::warn!(%session_id, %error, "saving the file result with the final receipt");
+        resend = None;
     }
     if put_back
         .as_ref()

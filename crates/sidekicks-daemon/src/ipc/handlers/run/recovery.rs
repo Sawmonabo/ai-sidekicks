@@ -18,7 +18,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_queue::admission::QueueAdmission;
 use sidekicks_queue::provider_session::hand_over::RecoveryHandOver;
-use sidekicks_queue::service::undo::order::{RecoveryUndo, UndoService};
+use sidekicks_queue::service::undo::order::{RecoveryUndo, UndoError, UndoService};
 use sidekicks_recovery::divergence::resolve::RunRecoveryAnswer;
 use sidekicks_recovery::divergence::{RecoveryDecisionError, RecoveryDecisions};
 use sidekicks_session::checkpoints::put_back::CheckpointFiles;
@@ -140,7 +140,7 @@ impl RunRecovery {
                         }),
                     )
                     .await
-                    .map_err(failed)?;
+                    .map_err(undo_failure)?;
                 return Ok(AgentRunRecoveryResolveResponse::Undo {
                     result: Box::new(result),
                 });
@@ -307,7 +307,12 @@ impl RunRecovery {
                 }),
             )
             .await
-            .map_err(failed)?;
+            .map_err(|error| {
+                if matches!(error, UndoError::Unfinished(_)) {
+                    answer.committed();
+                }
+                undo_failure(error)
+            })?;
         if !restarting && matches!(result, SessionRestoreOutcome::StopsChanged { .. }) {
             // A stop appeared after our review. Show the whole current preview again,
             // so the next answer agrees to the same stops that it displays.
@@ -345,6 +350,14 @@ fn refusal(error: RecoveryDecisionError) -> DomainError {
         | RecoveryDecisionError::Approvals(_) => return failed(error),
     };
     DomainError::new(error.to_string(), code).with_source(error)
+}
+
+fn undo_failure(error: UndoError) -> DomainError {
+    if matches!(error, UndoError::Unfinished(_)) {
+        DomainError::new(error.to_string(), RefusalCode::AgentRunRecoveryFailed).with_source(error)
+    } else {
+        failed(error)
+    }
 }
 
 fn failed(error: impl Into<Box<dyn Error + Send + Sync>>) -> DomainError {

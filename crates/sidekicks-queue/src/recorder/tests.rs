@@ -278,6 +278,7 @@ fn new_item(fixture: &Fixture) -> NewQueueItem {
 /// Sends `item` into the fixture's live run, retrying `retries` when it is given.
 fn live_send(item: NewQueueItem, retries: Option<QueueItemRecord>) -> RecordedSend {
     RecordedSend {
+        is_resend: false,
         cancel_before_queue: None,
         first_send: None,
         release: None,

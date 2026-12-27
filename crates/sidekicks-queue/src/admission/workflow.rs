@@ -223,6 +223,7 @@ impl RunQueue {
                 now: WireInstant::now(),
             };
             let send = RecordedSend {
+                is_resend: false,
                 cancel_before_queue: cancel.clone(),
                 first_send: None,
                 release: None,

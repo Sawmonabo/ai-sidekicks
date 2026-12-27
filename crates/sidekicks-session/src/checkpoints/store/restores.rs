@@ -67,7 +67,8 @@ pub struct RestoreIdentity {
     resends: bool,
     scope: SessionRestoreScope,
     recovery_request: Option<Arc<str>>,
-    accepted: Option<Arc<str>>,
+    /// The original grant retained for resuming a committed selection.
+    pub(in crate::checkpoints) accepted: Option<Arc<str>>,
 }
 
 /// Whether the caller can proceed, replay a result or do neither.
@@ -294,7 +295,7 @@ const PENDING: &str = "session_id = @sessionId AND client_idempotency_key = @key
 
 /// A later turn, intervention, destination change or restore withdraws the
 /// authorization to publish more paths or resend. Verified results still stand.
-pub(in crate::checkpoints) static SUPERSEDED: LazyLock<String> = LazyLock::new(|| {
+pub(crate) static SUPERSEDED: LazyLock<String> = LazyLock::new(|| {
     let events = [
         SessionEventType::AgentTurnStarted,
         SessionEventType::AgentInterventionAccepted,

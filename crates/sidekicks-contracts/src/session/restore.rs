@@ -747,9 +747,9 @@ impl SessionRestoreOutcome {
 #[garde(allow_unvalidated)]
 pub enum SessionRestoreReceiptResponse {
     /// No matching undo was accepted.
-    Absent,
+    Absent {},
     /// The service owns the accepted request, including any submitted edit.
-    Pending,
+    Pending {},
     /// The service settled every part of the request.
     Finished {
         /// The saved outcome, including any unresolved failures.

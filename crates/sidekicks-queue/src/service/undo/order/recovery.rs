@@ -5,25 +5,50 @@ use std::error::Error;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::restore::{
-    SessionRestoreFailure, SessionRestoreReceiptResponse, SessionRestoreRequest,
+    SessionRestoreCompletedPayload, SessionRestoreFailure, SessionRestoreOutcome,
+    SessionRestoreReceiptResponse, SessionRestoreRequest, SessionRestoreResendState,
     SessionRestoreScope,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_session::checkpoints::put_back::{CheckpointFiles, FileProgress, PreparedFiles};
-use sidekicks_session::checkpoints::resends::read_staged_resend;
-use sidekicks_session::checkpoints::restore_cuts::{FilesPutBack, RecordedCut};
+use sidekicks_session::checkpoints::resends::{
+    StagedResend, interrupted_receipt_statement, read_staged_resend,
+    return_staged_resend_statements,
+};
+use sidekicks_session::checkpoints::restore_cuts::{
+    FilesPutBack, RecordedCut, retire_bring_back_statement, retire_cut_statements,
+};
 use sidekicks_session::checkpoints::store::Checkpoint;
 use sidekicks_session::checkpoints::store::restores::{
     AcceptedRestore, RestoreIdentity, RestoreReceipt, recoverable_restores,
 };
+use sidekicks_std::retry::waits::RETRY_WAITS;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::writer::{WriteError, sqlite_error_code};
+use sidekicks_store::events::session::appender::SessionEventDraft;
 
-use super::outcome::{queue_refusal, reason_of};
+use super::outcome::{queue_refusal, reason_of, restore_outcome};
 use super::{UndoError, UndoService, UndoSteps, live_turn};
 use crate::error::QueueError;
+use crate::recorder::QueueRecordError;
+use crate::service::RunQueue;
 use crate::undo::UndoStopSet;
+
+/// Retry only transient database contention. A guard refusal, cancellation,
+/// full disk or closed writer cannot be cured by repeating the write.
+pub(super) fn database_busy(error: &(dyn Error + 'static)) -> bool {
+    matches!(
+        sqlite_error_code(error),
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
 
 /// Only a completed checkout can receive the edited turn.
 pub(super) fn ready_to_resend(files: &FilesPutBack) -> bool {
@@ -58,8 +83,7 @@ impl FileProgress for SaveProgress<'_> {
             // The checkout is locked. The writer checks for newer work in the
             // same transaction, without calling a provider while holding it.
             queue
-                .writer
-                .write(vec![self.identity.save_files(files, index)?])
+                .save_restore(self.identity.save_files(files, index)?)
                 .await?;
             Ok::<_, Box<dyn Error + Send + Sync>>(())
         }
@@ -85,12 +109,12 @@ impl UndoService {
             })
             .await?;
         match receipt {
-            RestoreReceipt::Proceed => Ok(SessionRestoreReceiptResponse::Absent),
+            RestoreReceipt::Proceed => Ok(SessionRestoreReceiptResponse::Absent {}),
             RestoreReceipt::Finished(result) => {
                 Ok(SessionRestoreReceiptResponse::Finished { result })
             }
             RestoreReceipt::Reserved | RestoreReceipt::Pending => {
-                Ok(SessionRestoreReceiptResponse::Pending)
+                Ok(SessionRestoreReceiptResponse::Pending {})
             }
             RestoreReceipt::Conflict => Err(QueueError::from(
                 sidekicks_ipc::domain_error::DomainError::new(
@@ -120,12 +144,25 @@ impl UndoService {
         plan: &mut PreparedFiles,
         files_only: bool,
     ) -> Result<FilesPutBack, QueueError> {
+        if self.queue.releases.is_closed() {
+            return Err(QueueError::Stopped);
+        }
         let progress = SaveProgress {
             service: self,
             identity,
         };
         let result = match self.queue.refuse_unchangeable(point.session_id).await {
-            Ok(()) => files.apply_files(point, plan, &progress).await,
+            Ok(()) => files
+                .apply_files(point, plan, &progress)
+                .await
+                .map_err(|error| {
+                    // An unconfirmed write still owns its accepted receipt and draft.
+                    sidekicks_ipc::domain_error::DomainError::new(
+                        error.to_string(),
+                        RefusalCode::SessionRestoreFailed,
+                    )
+                    .with_source(error)
+                })?,
             Err(error) => {
                 let failure = SessionRestoreFailure {
                     code: queue_refusal(&error),
@@ -139,11 +176,13 @@ impl UndoService {
                 }
             }
         };
-        if files_only {
-            self.queue
-                .writer
-                .write(vec![identity.record_files(&result)])
-                .await?;
+        if files_only
+            && let Err(error) = self
+                .queue
+                .save_restore(identity.record_files(&result))
+                .await
+        {
+            tracing::warn!(session_id = %identity.session_id, %error, "saving the file result with the final receipt");
         }
         Ok(result)
     }
@@ -195,24 +234,38 @@ impl UndoService {
         // one during the interruption, so do not start an edit against them.
         let had_completed = pending.plan.has_completed();
         let prior = cut.and_then(|saved| saved.files.clone()).or(pending.result);
-        let result = if changed || !pending.plan.requires_retry() {
-            // Prefer newer verified progress over a report written before a crash.
-            let current = pending.plan.outcome();
-            match (prior, current) {
-                (Some(previous @ FilesPutBack::Failed(_)), FilesPutBack::Failed(_)) => previous,
-                (
-                    Some(FilesPutBack::Partial { outcome, failure }),
-                    FilesPutBack::Partial { outcome: now, .. },
-                ) if outcome == now => FilesPutBack::Partial { outcome, failure },
-                (_, current) => current,
+        let mut confirmed = true;
+        // A completed path list cannot prove the checkout passed final verification.
+        // A saved aggregate is authoritative unless a retry can still improve it.
+        let result = if let Some(result) =
+            prior.filter(|_| changed || !pending.plan.requires_retry())
+        {
+            result
+        } else if changed {
+            match pending.plan.outcome() {
+                FilesPutBack::Restored(outcome) => FilesPutBack::Partial {
+                    outcome,
+                    failure: SessionRestoreFailure {
+                        code: RefusalCode::SessionRestoreFailed,
+                        reason: NonEmptyText::new(
+                            "The restored files could not be verified".to_owned(),
+                        )
+                        .expect("a fixed cause"),
+                    },
+                },
+                incomplete => incomplete,
             }
         } else {
             let result = self
                 .apply_files(files, identity, point, &mut pending.plan, files_only)
                 .await?;
-            if !files_only {
-                self.record_files(session, key.clone(), result.clone())
-                    .await?;
+            if !files_only
+                && let Err(error) = self
+                    .record_files(session, key.clone(), result.clone())
+                    .await
+            {
+                tracing::warn!(%session, %error, "saving the file result with the final receipt");
+                confirmed = false;
             }
             result
         };
@@ -225,7 +278,12 @@ impl UndoService {
                     Ok::<_, QueueError>(read_staged_resend(reader, session, &id)?)
                 })
                 .await?;
-            !had_completed && staged.is_some_and(|kept| !kept.is_sent && kept.resend == *edit)
+            confirmed
+                && !had_completed
+                && cut.is_some_and(|saved| matches!(saved.cursor_result, Some(Ok(()))))
+                && staged.is_some_and(|kept| {
+                    !kept.is_sent && kept.refusal.is_none() && kept.resend == *edit
+                })
         } else {
             false
         };
@@ -235,5 +293,109 @@ impl UndoService {
             changed,
             may_resend,
         }))
+    }
+}
+
+impl RunQueue {
+    /// Retry only the same receipt write, never the file or provider operation.
+    pub(in crate::service::undo) async fn save_restore(
+        &self,
+        statement: WriteStatement,
+    ) -> Result<(), WriteError> {
+        let mut waits = RETRY_WAITS.into_iter().take(3);
+        loop {
+            let Err(error) = self.writer.write(vec![statement.clone()]).await else {
+                return Ok(());
+            };
+            let Some(wait) = waits
+                .next()
+                .filter(|_| !self.releases.is_closed() && database_busy(&error))
+            else {
+                return Err(error);
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// A restart before rollback leaves only the reserved edit. Return it with a final
+    /// receipt and notification so a repeated press can neither cut nor send it.
+    pub(in crate::service) async fn return_interrupted_edit(
+        &self,
+        staged: &StagedResend,
+    ) -> Result<(), QueueError> {
+        let session_id = staged.session_id;
+        let failure = SessionRestoreFailure {
+            code: RefusalCode::SessionRestoreFailed,
+            reason: NonEmptyText::new(
+                "Undo was interrupted before the conversation changed".to_owned(),
+            )
+            .expect("a fixed cause"),
+        };
+        let mut result = restore_outcome(
+            SessionRestoreScope::ConversationAndFiles,
+            Some(Err(failure.clone())),
+            Some(FilesPutBack::Failed(failure)),
+        );
+        if let SessionRestoreOutcome::RestoreFinished { resend, .. } = &mut result {
+            *resend = Some(SessionRestoreResendState::Returned);
+        }
+        let receipt = SessionRestoreCompletedPayload {
+            session_id,
+            target: staged.target.clone(),
+            snapshot_name: NonEmptyText::new("Before the edited message".to_owned())
+                .expect("a fixed name"),
+            result,
+        };
+        let mut waits = RETRY_WAITS.into_iter().take(3);
+        loop {
+            let attempt = self
+                .complete_restore(
+                    &staged.undo_key,
+                    receipt.clone(),
+                    interrupted_receipt_statement(staged, &receipt.result),
+                    Some(staged),
+                )
+                .await;
+            let Err(error) = attempt else { return Ok(()) };
+            let Some(wait) = waits.next().filter(|_| database_busy(&error)) else {
+                return Err(error);
+            };
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// The final receipt, its event, the edit's disposition and retirement of
+    /// obsolete versions must always survive or roll back together.
+    pub(in crate::service) async fn complete_restore(
+        &self,
+        key: &ClientUuid,
+        receipt: SessionRestoreCompletedPayload,
+        record: WriteStatement,
+        staged: Option<&StagedResend>,
+    ) -> Result<(), QueueError> {
+        let session_id = receipt.session_id;
+        let mut statements = vec![record];
+        if let Some(staged) = staged {
+            statements.extend(return_staged_resend_statements(staged, &WireInstant::now()));
+        }
+        if matches!(
+            receipt.result,
+            SessionRestoreOutcome::RestoreFinished {
+                requested: SessionRestoreScope::Files,
+                ..
+            }
+        ) {
+            statements.extend(retire_bring_back_statement(&receipt));
+        } else {
+            statements.extend(retire_cut_statements(session_id, key));
+        }
+        let event = SessionEvent::SessionRestoreCompleted(receipt);
+        let draft =
+            SessionEventDraft::of_session(session_id, &event).map_err(QueueRecordError::from)?;
+        self.recorder
+            .append_all(vec![draft], statements)
+            .await
+            .map_err(QueueRecordError::from)?;
+        Ok(())
     }
 }

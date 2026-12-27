@@ -218,7 +218,9 @@ export class ComposerRequests {
 
   readonly #handlers: ComposerRequestHandlers[] = [];
   #draft: SessionDraftOwner | undefined;
-  #disposed = false;
+  readonly #lifetime = new AbortController();
+  /** One owner for the session's draft and pending receipt, across individual view closes. */
+  public readonly lifetime = this.#lifetime.signal;
 
   #edit: DraftEdit | undefined = undefined;
 
@@ -237,13 +239,13 @@ export class ComposerRequests {
 
   /** Keep the regular draft available when a late send settles after the view has gone. */
   public holdDraft(draft: SessionDraftOwner): void {
-    if (this.#disposed) draft.dispose();
+    if (this.lifetime.aborted) draft.dispose();
     else this.#draft = draft;
   }
 
   /** The session disappeared or its registry shut down. A view close alone never calls this. */
   public dispose(): void {
-    this.#disposed = true;
+    this.#lifetime.abort();
     this.discardReview();
     this.#draft?.dispose();
     this.#draft = undefined;
@@ -255,7 +257,7 @@ export class ComposerRequests {
   public review(changes: ReviewDestination): void {
     this.discardReview();
     if (typeof changes === "object" && "value" in changes) {
-      if (this.#disposed) {
+      if (this.lifetime.aborted) {
         changes.value.release();
         return;
       }
@@ -310,7 +312,7 @@ export class ComposerRequests {
    * A mounted composer can also set the caret. A late reply still saves through its own draft.
    */
   public async returnToDraft(handBack: DraftHandBack): Promise<ExtendedRefusal | undefined> {
-    if (this.#disposed) return SESSION_GONE;
+    if (this.lifetime.aborted) return SESSION_GONE;
     const handlers = this.#handlers.at(-1);
     if (handlers !== undefined) {
       return await handlers.returnToDraft(handBack);

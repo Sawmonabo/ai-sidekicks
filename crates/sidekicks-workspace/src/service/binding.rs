@@ -19,7 +19,6 @@ use super::{
     WorkspaceServiceError, new_workspace_id, prelude, root_mismatch,
 };
 use crate::event_emitter::{EmitWorkspaceEventInput, preparing_draft};
-use crate::git::turn_snapshot::capture_steps::CaptureStepError;
 use crate::git::turn_snapshot::source::CheckoutSource;
 use crate::git::worktree::occupancy::FolderWriteHold;
 use crate::repo::errors::RepoRefusal;
@@ -68,12 +67,10 @@ impl WorkspaceService {
             .verify_bound(&self.resolver.git, place)
             .await
             .map_err(|error| {
-                match error
-                    .get_ref()
-                    .and_then(|cause| cause.downcast_ref::<CaptureStepError>())
-                {
-                    Some(CaptureStepError::CheckoutMismatch) => root_mismatch().into(),
-                    _ => WorkspaceServiceError::Folder(error),
+                if CheckoutSource::is_mismatch(&error) {
+                    root_mismatch().into()
+                } else {
+                    WorkspaceServiceError::Folder(error)
                 }
             })
     }

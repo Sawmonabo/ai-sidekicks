@@ -222,6 +222,7 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
         draft: vec![edited()],
         resend: Some(edited()),
         files: recorded_files,
+        cursor_result: Some(Ok(())),
         is_lead_turn_started_since,
     });
     let files = RecordingFiles { steps: &steps };
@@ -396,7 +397,7 @@ impl UndoSteps for RecordingSteps {
         _target: SessionRestoreTarget,
         _sequence: i64,
         outcome: &'a mut SessionRestoreOutcome,
-        _resend_failure: Option<QueueError>,
+        _resend_failure: Option<SessionRestoreFailure>,
     ) -> BoxFuture<'a, Result<(), QueueError>> {
         async move {
             self.take(Step::Unstage);

@@ -16,22 +16,30 @@ use rusqlite::params;
 use sidekicks_contracts::run::events::CutGroupStart;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::restore::{
-    SessionRestoreRequest, SessionRestoreResend, SessionRestoreScope, SessionRestoreStops,
+    SessionRestoreCompletedPayload, SessionRestoreOutcome, SessionRestoreRequest,
+    SessionRestoreResend, SessionRestoreResendState, SessionRestoreScope, SessionRestoreStops,
+    SessionRestoredScope,
 };
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::rewind::{
     RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
 use sidekicks_provider::driver::session_control::SessionCloseCause;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
-use sidekicks_session::checkpoints::resends::{is_resend_returned, stage_resend_statement};
-use sidekicks_session::checkpoints::restore_cuts::read_recorded_cut;
-use sidekicks_session::checkpoints::store::restores::RestoreIdentity;
+use sidekicks_session::checkpoints::resends::{
+    is_resend_returned, read_staged_resend, stage_resend_statement,
+};
+use sidekicks_session::checkpoints::restore_cuts::{
+    FilesPutBack, read_recorded_cut, record_files_statement,
+};
+use sidekicks_session::checkpoints::store::restores::{RestoreIdentity, RestoreReceipt};
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::engine::undo::RollbackCompanions;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 
 use super::super::client_key;
+use super::release::{accepted_edit, verified_files};
 use super::{
     Fixture, OPENING_WORDS, ProcessClose, SECOND_STEER_POSITION, SteerLanding, TARGET_TURN_NUMBER,
     applied_in_place, applied_on_fork, device, scene, steer_scene,
@@ -182,7 +190,7 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
                     .write(vec![stage_resend_statement(identity, edit)])
                     .await
                     .expect("the original edit is reserved");
-                companions.write.statements.push(identity.record(None));
+                companions = accepted_edit(identity, &reach.reach.checkpoint);
             }
             fixture
                 .queue
@@ -283,6 +291,16 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
         }
         FirstAttempt::ReplyLost => {
             cut_once(Some(&*EDITED)).await.expect("the cut applies");
+            fixture
+                .queue
+                .writer
+                .write(vec![record_files_statement(
+                    fixture.session_id,
+                    &undo_key,
+                    &verified_files(),
+                )])
+                .await
+                .expect("files verified before the lost reply");
             // The first attempt's resend is never sent: its reply was lost with the process.
             fixture
                 .queue
@@ -472,10 +490,39 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
                 .write(vec![stage_resend_statement(&identity, &EDITED)])
                 .await
                 .expect("the resend is kept");
+            // After a committed cut it is the original plan's owner that settles the
+            // unsent edit. The queue alone can only return a pre-cut reservation.
             if is_cut_first {
                 cut_once(Some(&*EDITED)).await.expect("the cut applies");
+                let kept =
+                    read_staged_resend(&fixture.database.reader(), fixture.session_id, &undo_key)
+                        .expect("the reservation reads")
+                        .expect("the cut still owns the edit");
+                let FilesPutBack::Restored(files) = verified_files() else {
+                    unreachable!()
+                };
+                let result = SessionRestoreOutcome::RestoreFinished {
+                    draft: Vec::new(),
+                    draft_files: Vec::new(),
+                    requested: SessionRestoreScope::ConversationAndFiles,
+                    restored: SessionRestoredScope::ConversationAndFiles,
+                    files: Some(files),
+                    failures: None,
+                    resend: Some(SessionRestoreResendState::Returned),
+                };
+                let record = identity.record(Some(&result));
+                let receipt = SessionRestoreCompletedPayload {
+                    session_id: fixture.session_id,
+                    target: scene.target.clone(),
+                    snapshot_name: NonEmptyText::new(OPENING_WORDS.to_owned()).expect("a name"),
+                    result,
+                };
+                fixture
+                    .queue
+                    .complete_restore(&undo_key, receipt, record, Some(&kept))
+                    .await
+                    .expect("the edit was returned");
             }
-            // The stop dropped the hold with the process; a second start finds nothing more.
             for _ in 0..2 {
                 let failures = fixture
                     .queue
@@ -483,23 +530,18 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
                     .await
                     .expect("the start's reads run");
                 assert!(failures.is_empty(), "{failures:?}");
+                let RestoreReceipt::Finished(result) = identity
+                    .read(&fixture.database.reader())
+                    .expect("the receipt reads")
+                else {
+                    panic!("the returned edit must be final");
+                };
+                assert!(matches!(*result,SessionRestoreOutcome::RestoreFinished {
+                    resend: Some(SessionRestoreResendState::Returned),restored, ..
+                } if restored.has_conversation() == is_cut_first));
             }
             returned_draft();
-            let resend = if is_cut_first {
-                read_recorded_cut(&fixture.database.reader(), fixture.session_id, &undo_key)
-                    .expect("the key's record reads")
-                    .expect("the key recorded its cut")
-                    .resend
-            } else {
-                let ConversationCut::Applied { resend, .. } = cut_once(Some(&*EDITED))
-                    .await
-                    .expect("the retry cuts as a first attempt")
-                else {
-                    panic!("the cut applies in place");
-                };
-                resend
-            };
-            assert!(resend.is_some());
+            let resend = Some(EDITED.clone());
             fixture
                 .queue
                 .release_undo_hold(hold, resend, device())
@@ -513,7 +555,10 @@ async fn a_retried_undo_ends_applied(#[case] first_attempt: FirstAttempt) {
                     .is_none()
             );
             returned_draft();
-            assert_eq!(scene.rewinds.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                scene.rewinds.load(Ordering::SeqCst),
+                usize::from(is_cut_first)
+            );
         }
     }
 }

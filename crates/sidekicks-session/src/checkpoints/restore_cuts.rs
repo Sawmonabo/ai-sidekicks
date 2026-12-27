@@ -41,7 +41,7 @@ const RECORD_FILES_SQL: &str = "UPDATE session_restore_cuts SET files_outcome = 
 // A turn of a lead run that started after the cut's write; a child run's turn leaves the files.
 static RECORDED_CUT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT checkpoint, resend, files_outcome, draft,
+        "SELECT checkpoint, resend, files_outcome, draft, cursor_result,
     EXISTS (SELECT 1 FROM session_events AS started JOIN runs ON runs.run_id = started.run_id
       WHERE started.session_id = cut.session_id AND started.sequence > cut.cut_sequence
         AND started.type = '{turn_started}' AND runs.parent_run_id IS NULL)
@@ -79,6 +79,8 @@ pub struct RecordedCut {
     pub resend: Option<SessionRestoreResend>,
     /// What the files' put-back did, `None` until one ran.
     pub files: Option<FilesPutBack>,
+    /// Absent until the provider cursor is confirmed or refused after recording the cut.
+    pub cursor_result: Option<Result<(), SessionRestoreFailure>>,
     /// Whether a lead turn started after the cut was recorded, so the files a retry would finish
     /// may hold that turn's work.
     pub is_lead_turn_started_since: bool,
@@ -114,6 +116,30 @@ pub fn record_cut_statement(
     }
 }
 
+/// Only the operation that fenced this cut may authorize its edited send.
+pub fn record_cursor_statement(
+    session_id: SessionId,
+    key: &ClientUuid,
+    result: &Result<(), SessionRestoreFailure>,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE session_restore_cuts SET cursor_result = @result
+             WHERE session_id = @session AND client_idempotency_key = @key
+               AND resend IS NOT NULL AND cursor_result IS NULL",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@session", session_id.text().as_str()),
+            text_binding("@key", key.as_str()),
+            text_binding(
+                "@result",
+                &serde_json::to_string(result).expect("a cursor result is JSON"),
+            ),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
 /// The statement that records `files`, what the put-back of the files of `session_id`'s undo
 /// `undo_key` did, beside the cut it recorded, in place of what an earlier put-back recorded;
 /// refused where the key recorded no cut.
@@ -142,7 +168,7 @@ pub fn read_recorded_cut(
     session_id: SessionId,
     undo_key: &ClientUuid,
 ) -> rusqlite::Result<Option<RecordedCut>> {
-    let Some((checkpoint, resend, files, draft, is_lead_turn_started_since)) = connection
+    let Some((checkpoint, resend, files, draft, cursor, is_lead_turn_started_since)) = connection
         .prepare_cached(RECORDED_CUT_SQL.as_str())?
         .query_row(
             named_params! {
@@ -155,7 +181,8 @@ pub fn read_recorded_cut(
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, String>(3)?,
-                    row.get::<_, bool>(4)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         )
@@ -181,6 +208,10 @@ pub fn read_recorded_cut(
         draft: serde_json::from_str(&draft).map_err(|error| conversion(3, error.into()))?,
         resend,
         files,
+        cursor_result: cursor
+            .map(|cursor| serde_json::from_str(&cursor))
+            .transpose()
+            .map_err(|error| conversion(4, error.into()))?,
         is_lead_turn_started_since,
     }))
 }
@@ -208,7 +239,8 @@ pub fn retire_bring_back_statement(
 }
 
 // The cut's own reach, bounded by the log at the rollback so a turn opened by the release cannot
-// lose its captures. A retryable earlier cut still owns any versions it might need.
+// lose its captures. Frozen plans pin their own copies and shadows independently.
+// Keeping a retired version here would authorize its stale after-image for an earlier Undo.
 const RETIRED_CHECKPOINTS: &str = "SELECT checkpoints.checkpoint_id
     FROM session_restore_cuts AS cut
     JOIN session_checkpoints AS point ON point.checkpoint_id = json_extract(cut.checkpoint, '$.checkpoint_id')
@@ -219,12 +251,6 @@ const RETIRED_CHECKPOINTS: &str = "SELECT checkpoints.checkpoint_id
         >= (point.run_id, point.epoch, point.position)
       AND checkpoints.run_id <> checkpoints.checkpoint_id
       AND checkpoints.message_sequence <= cut.cut_sequence
-      AND NOT EXISTS (SELECT 1 FROM session_restore_cuts AS pending
-        WHERE pending.session_id = cut.session_id AND pending.client_idempotency_key <> @key)
-      AND NOT EXISTS (SELECT 1 FROM session_restores AS files,
-                        json_each(files.files_plan, '$.plan.versions') AS saved
-        WHERE files.session_id = cut.session_id AND files.files_plan IS NOT NULL
-          AND json_extract(saved.value, '$.checkpoint_id') = checkpoints.checkpoint_id)
       AND NOT EXISTS (SELECT 1 FROM checkpoint_commands AS running
         WHERE running.checkpoint_id = checkpoints.checkpoint_id AND running.ended_at IS NULL)";
 

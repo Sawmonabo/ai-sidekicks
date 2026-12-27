@@ -73,7 +73,10 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
         />
       )}
       <div className="meridian-system-message__line">
-        <div className="meridian-system-message" data-tone={binding.tone}>
+        <div
+          className="meridian-system-message"
+          data-tone={systemMessage.failed ? "caution" : binding.tone}
+        >
           {systemMessage.block !== undefined ? (
             <ReviewerDecision block={systemMessage.block} />
           ) : systemMessage.parent !== undefined ? (

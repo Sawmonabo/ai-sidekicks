@@ -97,18 +97,37 @@ pub(super) struct PathWork<'a> {
 // Bound both the number of attempts for a locked path and the total
 // additional waiting for a checkout containing many locked files.
 pub(super) const RETRY_BUDGET: Duration = Duration::from_secs(2);
+pub(super) const DELAYS: [u64; 3] = [50, 150, 350];
+
+pub(super) fn retry_delay(
+    error: &io::Error,
+    budget: &mut Duration,
+    delay: u64,
+) -> Option<Duration> {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = cause {
+        if let Some(error) = current.downcast_ref::<io::Error>()
+            && (is_resource_busy(error) || error.kind() == io::ErrorKind::WouldBlock)
+        {
+            let wait = Duration::from_millis(delay);
+            *budget = budget.checked_sub(wait)?;
+            return Some(wait);
+        }
+        cause = current.source();
+    }
+    None
+}
+
 pub(super) fn retry_busy<T>(
     budget: &mut Duration,
     mut attempt: impl FnMut() -> io::Result<T>,
 ) -> io::Result<T> {
-    for delay in [50, 150, 350] {
+    for delay in DELAYS {
         match attempt() {
-            Err(error) if is_resource_busy(&error) || error.kind() == io::ErrorKind::WouldBlock => {
-                let wait = Duration::from_millis(delay);
-                let Some(remaining) = budget.checked_sub(wait) else {
+            Err(error) => {
+                let Some(wait) = retry_delay(&error, budget, delay) else {
                     return Err(error);
                 };
-                *budget = remaining;
                 std::thread::sleep(wait);
             }
             result => return result,
@@ -336,18 +355,25 @@ impl PathWork<'_> {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         };
-        if saved.is_some() && original.is_some() && !eligible.satisfied {
-            let folder = HeldFolder::open_stored(self.target, &self.folder)?;
-            folder.require_identity(&self.folder, eligible.parent)?;
-            let (file, _) = folder
-                .open_isolated_file(&self.folder, self.name)?
-                .ok_or(io::ErrorKind::NotFound)?;
-            if Some(Proof::read(&file)?) != original {
-                return Ok(PathState::Skipped(Skip::ChangedSinceCapture));
-            }
-            if folder.replacement_access(&file)?.is_none() {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
+        if !eligible.satisfied && (saved.is_some() || original.is_some()) {
+            let (path, folder) = self.selected_parent(&eligible)?;
+            let file = if let Some(expected) = original {
+                let (file, _) = folder
+                    .open_isolated_file(path, self.name)?
+                    .ok_or(io::ErrorKind::NotFound)?;
+                if Proof::read(&file)? != expected {
+                    return Ok(PathState::Skipped(Skip::ChangedSinceCapture));
+                }
+                Some(file)
+            } else {
+                None
+            };
+            folder.check_copy_access(
+                path,
+                file.as_ref().map(|file| (self.name, file)),
+                missing != 0,
+            )?;
+            folder.require_identity(path, eligible.parent)?;
         }
         eligible.saved = saved;
         eligible.lines = lines;
@@ -403,16 +429,21 @@ impl PathWork<'_> {
         Err(io::ErrorKind::NotFound.into())
     }
 
-    pub(super) fn destination(&self, eligible: &Eligible) -> io::Result<HeldFolder> {
-        let mut path = self
+    pub(super) fn selected_parent(&self, eligible: &Eligible) -> io::Result<(&Path, HeldFolder)> {
+        let path = self
             .folder
             .ancestors()
             .nth(eligible.missing)
             .filter(|path| path.starts_with(self.target))
-            .ok_or(io::ErrorKind::InvalidData)?
-            .to_owned();
-        let mut parent = HeldFolder::open_stored(self.target, &path)?;
-        parent.require_identity(&path, eligible.parent)?;
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let parent = HeldFolder::open_stored(self.target, path)?;
+        parent.require_identity(path, eligible.parent)?;
+        Ok((path, parent))
+    }
+
+    pub(super) fn destination(&self, eligible: &Eligible) -> io::Result<HeldFolder> {
+        let (path, mut parent) = self.selected_parent(eligible)?;
+        let mut path = path.to_owned();
         let remaining = self.folder.strip_prefix(&path).map_err(io::Error::other)?;
         for name in remaining {
             self.require_original()?;
@@ -447,13 +478,22 @@ impl PathWork<'_> {
             RegularFileOpen::Opened(file) => file,
             _ => return Ok(false),
         };
+        self.matches_file(eligible, &file, moved)
+    }
+
+    pub(super) fn matches_file(
+        &self,
+        eligible: &Eligible,
+        file: &File,
+        moved: bool,
+    ) -> io::Result<bool> {
         let Some(previous) = eligible.original else {
             return Ok(false);
         };
-        if file_facts_of(&file)?.link_count != 1 {
+        if file_facts_of(file)?.link_count != 1 {
             return Ok(false);
         }
-        let proof = Proof::read(&file)?;
+        let proof = Proof::read(file)?;
         if !(if moved {
             previous.moved(proof)
         } else {
@@ -462,24 +502,24 @@ impl PathWork<'_> {
             return Ok(false);
         }
         let matches = match &eligible.expected {
-            AfterImage::Regular { .. } => AfterImage::of(&file)? == eligible.expected,
+            AfterImage::Regular { .. } => AfterImage::of(file)? == eligible.expected,
             AfterImage::Large {
                 facts,
                 mode,
                 shadow: Some(id),
             } if self.fork.is_none()
                 && *facts == previous.facts
-                && *mode == file_mode_of(&file)? =>
+                && *mode == file_mode_of(file)? =>
             {
                 let clone = self.plan.open_clone(self.data, *id)?;
                 let same = Some(Proof::read(&clone.file)?) == eligible.after_clone
-                    && same_contents(&file, &clone.file)?;
+                    && same_contents(file, &clone.file)?;
                 clone.verify()?;
                 same
             }
             _ => false,
         };
-        Ok(matches && Proof::read(&file)? == proof)
+        Ok(matches && Proof::read(file)? == proof)
     }
 }
 

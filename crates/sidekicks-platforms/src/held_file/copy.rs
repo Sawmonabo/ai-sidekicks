@@ -155,28 +155,138 @@ impl HeldTemporary {
 }
 
 impl HeldFolder {
-    /// Move an existing regular file to a unique, reserved sibling before
-    /// publishing its replacement. Refuse a collision or changed selection.
-    /// A competing entry may return only into the original, still-vacant name.
+    /// Check the nearest existing parent's permissions without writing. Refuse
+    /// a displaced original or known failure to retain its access on publication.
+    pub fn check_copy_access(
+        &self,
+        folder: &Path,
+        original: Option<(&Path, &File)>,
+        needs_directory: bool,
+    ) -> io::Result<()> {
+        self.require_named_entry(folder)?;
+        if let Some((name, file)) = original {
+            check_child_name(name.as_os_str())?;
+            crate::entry_identity::require_named_entry(&folder.join(name), file)?;
+            if self.replacement_access(file)?.is_none() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        }
+        self.require_copy_access(folder, original, needs_directory)?;
+        self.require_named_entry(folder)
+    }
+
+    /// Reserve the location of a displaced original. POSIX uses one private
+    /// folder through retirement. Windows renames and deletes by pinned handle.
+    /// Refuse an ambiguous stage before moving any user file.
+    pub fn reserve_claim(
+        &self,
+        folder: &Path,
+        name: &Path,
+    ) -> io::Result<Option<DirectoryIdentity>> {
+        check_child_name(name.as_os_str())?;
+        self.require_named_entry(folder)?;
+        #[cfg(unix)]
+        {
+            let stage = self.create_held_private_child(folder, name.as_os_str())?;
+            let path = folder.join(name);
+            let result = stage
+                .lock_copy_stage(&path)
+                .and_then(|()| DirectoryIdentity::from_open_directory(&stage.folder))
+                .and_then(|identity| {
+                    if identity.is_ambiguous() {
+                        return Err(io::ErrorKind::Unsupported.into());
+                    }
+                    Ok(Some(identity))
+                });
+            if result.is_err() {
+                stage.remove_copy_stage(self, &path)?;
+            }
+            result
+        }
+        #[cfg(target_os = "windows")]
+        Ok(None)
+    }
+
+    /// Open only the recorded claim, including an interrupted retirement.
+    /// A missing claim has no original to return. Refuse a changed folder.
+    pub fn claimed_file(
+        &self,
+        folder: &Path,
+        name: &Path,
+        directory: Option<DirectoryIdentity>,
+    ) -> io::Result<Option<File>> {
+        check_child_name(name.as_os_str())?;
+        self.require_named_entry(folder)?;
+        #[cfg(unix)]
+        {
+            let path = folder.join(name);
+            let stage = match self.claim_stage(folder, name, directory) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                result => result?,
+            };
+            Ok(stage.copy_payload(&path)?.map(|(_, file, _)| file))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if directory.is_some() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(self.open_isolated_file(folder, name)?.map(|(file, _)| file))
+        }
+    }
+
+    /// Move an existing regular file into its reserved location. Refuse a
+    /// collision or changed selection. Never replace an occupied name.
     pub fn claim_regular_file_while(
         &self,
         folder: &Path,
         name: &Path,
         file: &File,
         claim: &Path,
+        directory: Option<DirectoryIdentity>,
         check: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
         #[cfg(unix)]
         {
             check_child_name(name.as_os_str())?;
-            check_child_name(claim.as_os_str())?;
             if !file.metadata()?.is_file() {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            self.claim_selected_file(folder, name, file, claim, check)
+            self.claim_selected_file(folder, name, file, claim, directory, check)
         }
-        // The Windows operation pins the original by handle before the check.
         #[cfg(target_os = "windows")]
-        self.rename_regular_file_while(folder, name, file, claim, check)
+        {
+            if directory.is_some() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            self.rename_regular_file_while(folder, name, file, claim, check)
+        }
+    }
+
+    /// Return an unpublished claim exclusively to its original name. Fail on a
+    /// different file, changed reservation or a later occupant of that name.
+    pub fn return_claim_while(
+        &self,
+        folder: &Path,
+        claim: &Path,
+        directory: Option<DirectoryIdentity>,
+        file: &File,
+        target: &Path,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            check_child_name(target.as_os_str())?;
+            let stage = self.claim_stage(folder, claim, directory)?;
+            check()?;
+            stage.publish_copy_payload(&folder.join(claim), file, self, target)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            if directory.is_some() {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            self.rename_regular_file_while(folder, claim, file, target, check)
+        }
     }
 }

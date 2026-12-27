@@ -266,22 +266,25 @@ impl CommandWindows {
     pub(super) async fn wait_for_closes(
         &self,
         point: &super::store::Checkpoint,
-    ) -> Result<(), CommandWindowSettleError> {
+    ) -> Result<bool, CommandWindowSettleError> {
+        let session_id = point.session_id;
         let mut unowned = None;
         loop {
             let closed = self.recorder.closed.notified();
-            let point = point.clone();
-            let pending = self
+            let selected = point.clone();
+            let (pending, complete) = self
                 .recorder
                 .pool
                 .read(ReadLength::Short, move |reader| {
-                    Ok::<_, CommandWindowSettleError>(super::store::files::first_open_window(
-                        reader, &point,
+                    Ok::<_, CommandWindowSettleError>(super::store::files::capture_status(
+                        reader, &selected,
                     )?)
                 })
                 .await?;
             let Some(id) = pending else {
-                return Ok(());
+                return Ok(
+                    complete && (point.is_bring_back() || !self.has_failed_capture(session_id))
+                );
             };
             if self.owns_window(&id) {
                 unowned = None;

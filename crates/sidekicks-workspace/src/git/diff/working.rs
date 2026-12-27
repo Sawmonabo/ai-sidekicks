@@ -481,7 +481,7 @@ async fn compare<T: Send + 'static>(
             &["ls-files", "-z", "--others", "--exclude-standard"],
         ));
         let others = git.spool(place, list).await?.finish().await?;
-        for path in unmerged_paths(git, place, root).await? {
+        for path in unmerged_paths(git, place, root, None).await? {
             excludes.push(&path)?;
         }
         live.verify().await?;
@@ -627,13 +627,22 @@ async fn compare<T: Send + 'static>(
 }
 
 /// Paths with unmerged entries in the live index, relative to the checkout.
+/// Limit the listing to a literal relative path when rechecking one file.
 /// Both Review and Undo use Git's own stage listing. Git and decoding errors propagate.
 pub async fn unmerged_paths(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
+    path: Option<&Path>,
 ) -> Result<Vec<String>, DiffError> {
-    let call = GitCall::read(background_read(root, &["ls-files", "--unmerged", "-z"]));
+    let mut args = background_read(
+        root,
+        &["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--"],
+    );
+    if let Some(path) = path {
+        args.push(path.as_os_str().to_owned());
+    }
+    let call = GitCall::read(args);
     let conflicts = git.run(place, call).await?;
     let mut paths: Vec<String> = Vec::new();
     for row in conflicts

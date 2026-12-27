@@ -195,6 +195,7 @@ impl WorkflowTurn {
         Ok(deps
             .recorder
             .record_send(RecordedSend {
+                is_resend: false,
                 cancel_before_queue: None,
                 first_send: None,
                 release: None,

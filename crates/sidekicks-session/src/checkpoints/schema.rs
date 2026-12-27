@@ -372,6 +372,7 @@ CREATE TABLE session_restore_cuts (
   checkpoint              TEXT NOT NULL,        -- JSON: the exact point and turn boundary
   draft                   TEXT NOT NULL,        -- JSON: the pressed message and its group
   resend                  TEXT,                 -- JSON: the message the undo resends
+  cursor_result           TEXT,                 -- positive fence or refusal for the edited send
   files_outcome           TEXT,                 -- JSON: what the files' put-back did, once it ended
   cut_sequence            INTEGER NOT NULL,     -- the session's last log sequence at the cut
   created_at              TEXT NOT NULL,
@@ -385,9 +386,11 @@ CREATE TABLE session_restore_resends (
   session_id              TEXT NOT NULL,
   client_idempotency_key  TEXT COLLATE NOCASE NOT NULL,
   resend                  TEXT NOT NULL,        -- JSON: the edited message as the wire carries it
+  target                  TEXT NOT NULL,        -- original target even before the rollback
   restore_digest          TEXT NOT NULL,        -- original restore, edit, target and device
   device_id               TEXT NOT NULL,        -- writer that reserved the edit before the first stop
   request_digest          TEXT,                 -- the actual composed undo send, including its origin
+  refusal                 TEXT,                 -- why the release could not send the edit
   created_at              TEXT NOT NULL,
   returned_at             TEXT,                 -- when a start put it back into the draft
   PRIMARY KEY (session_id, client_idempotency_key)

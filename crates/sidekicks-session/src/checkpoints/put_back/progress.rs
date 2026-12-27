@@ -3,6 +3,7 @@
 
 use std::error::Error;
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -74,6 +75,8 @@ pub(in crate::checkpoints) struct Change {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum Step {
     Reserved(Box<Stage>),
+    Ready(Option<Proof>),
+    Withdrawing,
     Released(Option<Proof>),
     Restored,
     Skipped(SessionRestoreSkipReason),
@@ -86,6 +89,16 @@ impl PathState {
         };
         match step {
             Step::Reserved(value) if stage.is_none() => *stage = Some(value),
+            Step::Ready(proof) => stage
+                .as_mut()
+                .ok_or(io::ErrorKind::InvalidData)?
+                .ready(proof)?,
+            Step::Withdrawing => {
+                stage
+                    .as_mut()
+                    .ok_or(io::ErrorKind::InvalidData)?
+                    .withdrawing = true
+            }
             Step::Released(original) if stage.is_some() => {
                 eligible.returned(original)?;
                 *stage = None;
@@ -146,6 +159,11 @@ impl Batch {
 }
 
 impl PreparedFiles {
+    /// Retain a missing command capture alongside the files we can still verify.
+    pub fn mark_incomplete(&mut self) {
+        self.batch.incomplete = true;
+    }
+
     /// Check the complete selection before accepting a durable receipt on retry.
     pub fn matches(
         &self,
@@ -180,7 +198,12 @@ impl PreparedFiles {
             .iter()
             .zip(&self.batch.paths)
             .filter(|(_, state)| matches!(state, PathState::Pending(..)))
-            .map(|(stored, _)| format!("Could not verify {:?}.", stored.version.path.as_str()))
+            .map(|(stored, state)| {
+                state.failure_at(
+                    Path::new(stored.version.path.as_str()),
+                    &"Could not verify the file",
+                )
+            })
             .collect();
         self.batch.outcome(&self.plan, unresolved)
     }
@@ -254,17 +277,30 @@ impl CheckpointFiles {
     }
 
     /// Apply only the unacknowledged paths of an accepted restore, keeping prior successes.
+    /// Leave the accepted request pending if a write or its progress remains unconfirmed.
     pub async fn apply_files(
         &self,
         point: &Checkpoint,
         files: &mut PreparedFiles,
         progress: &dyn FileProgress,
-    ) -> FilesPutBack {
-        let failures = self
-            .resume(point, files, progress)
-            .await
-            .unwrap_or_else(|error| vec![error.to_string()]);
-        files.batch.outcome(&files.plan, failures)
+    ) -> Result<FilesPutBack, PutBackError> {
+        let failures = match self.resume(point, files, progress).await {
+            Ok(failures) => failures,
+            Err(error @ PutBackError::Unconfirmed(_)) => return Err(error),
+            Err(error) => {
+                let mut failures = vec![error.to_string()];
+                for (stored, state) in files.plan.versions.iter().zip(&files.batch.paths) {
+                    if matches!(state, PathState::Pending(_, Some(_))) {
+                        failures.push(state.failure_at(
+                            Path::new(stored.version.path.as_str()),
+                            &"Could not verify the file",
+                        ));
+                    }
+                }
+                failures
+            }
+        };
+        Ok(files.batch.outcome(&files.plan, failures))
     }
 
     async fn resume(
@@ -276,7 +312,7 @@ impl CheckpointFiles {
         if !files.matches(point, &files.included, &files.compared) {
             return Err(PutBackError::NoCheckout);
         }
-        if !files.requires_retry() {
+        if files.plan.is_empty() {
             return Ok(Vec::new());
         }
         let selected = self.working_folder(point).await?;
@@ -308,29 +344,65 @@ impl CheckpointFiles {
             fresh.apply_consent(point, &files.compared, &files.included);
             plan.limit_to_frozen_writes(fresh);
         }
+        // Keep the same checkout hold and frozen selection across a lost
+        // acknowledgment. A second pass only visits unverified paths and
+        // performs final storage verification, even if the last path was saved.
+        let result = self.publish_batch(git, &plan, files, progress).await;
+        if !matches!(result, Err(PutBackError::InterruptedReply(_)))
+            || !files.batch.paths.iter().any(|state| {
+                matches!(
+                    state,
+                    PathState::Pending(_, Some(_)) | PathState::Restored(_)
+                )
+            })
+        {
+            return result;
+        }
+        if self.working_folder(point).await? != selected {
+            return Err(PutBackError::NoCheckout);
+        }
+        match self.publish_batch(git, &plan, files, progress).await {
+            Err(PutBackError::InterruptedReply(error)) => Err(PutBackError::Unconfirmed(error)),
+            result => result,
+        }
+    }
+
+    async fn publish_batch(
+        &self,
+        git: &GitRunner,
+        plan: &FilePlan,
+        files: &mut PreparedFiles,
+        progress: &dyn FileProgress,
+    ) -> Result<Vec<String>, PutBackError> {
         let (tx, mut rx) = mpsc::channel(1);
         let reporter = Reporter(tx);
         let batch = files.batch.clone();
         let applying = async move {
             if let Some(place) = distribution_place(plan.place.as_ref()) {
-                return distribution::apply(git, place, &plan, &batch, reporter)
-                    .await
-                    .map_err(PutBackError::from);
+                return distribution::apply(git, place, plan, &batch, reporter).await;
             }
+            let mut plan = plan.clone();
             let data = self.capture_root();
             plan.verify_pending(git, &batch, &self.folder_work).await?;
+            let git = git.clone();
             self.folder_work
                 .run_blocking(move || {
                     let mut batch = batch;
-                    plan.publish(&data, None, &mut batch, |change| {
-                        if tokio::runtime::Handle::current()
-                            .block_on(reporter.clone().confirm(change))
-                        {
-                            Ok(())
-                        } else {
-                            Err(io::ErrorKind::Interrupted.into())
-                        }
-                    })
+                    plan.publish(
+                        &git,
+                        &data,
+                        None,
+                        &mut batch,
+                        Some(&mut |change| {
+                            if tokio::runtime::Handle::current()
+                                .block_on(reporter.clone().confirm(change))
+                            {
+                                Ok(())
+                            } else {
+                                Err(io::ErrorKind::Interrupted.into())
+                            }
+                        }),
+                    )
                 })
                 .await?
                 .map_err(PutBackError::from)
@@ -340,7 +412,7 @@ impl CheckpointFiles {
         loop {
             tokio::select! {
                 result = &mut applying => return match failed {
-                    Some(error) => Err(PutBackError::Checkout(error)),
+                    Some(error) => Err(PutBackError::Unconfirmed(error)),
                     None => result,
                 },
                 Some((change, reply)) = rx.recv() => {

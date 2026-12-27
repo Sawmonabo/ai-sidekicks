@@ -26,6 +26,7 @@ use super::command_windows::inspection::{Inspection, Report};
 use super::command_windows::large::{ShadowUpdate, UpdatedShadows, register_volume};
 use super::copies::{CopyStore, FileCopyOutcome};
 use super::fork::originals::{CloneOriginal, Reservations};
+use super::put_back::PutBackError;
 use super::put_back::progress::{Batch, Change, Reporter};
 use super::restore_cuts::FilesPutBack;
 use super::shadows::{CaptureRoot, ShadowPlaces};
@@ -277,19 +278,31 @@ pub(super) async fn apply(
     plan: &FilePlan,
     batch: &Batch,
     reporter: Reporter,
-) -> io::Result<Vec<String>> {
+) -> Result<Vec<String>, PutBackError> {
     let owner = session_storage_folder(Path::new(""), &plan.session_id);
-    wsl::confirm_writes(git.spawner(), Some(&owner)).await?;
-    wsl::write_with_checks(
+    wsl::confirm_writes(git.spawner(), Some(&owner))
+        .await
+        .map_err(PutBackError::Unconfirmed)?;
+    let reply: io::Result<Result<Vec<String>, String>> = wsl::write_with_checks(
         git.spawner(),
         place,
         &owner,
         &Request(Work::Apply),
         (&(plan, batch), None),
-        wsl::WritePolicy::AllowBoot,
+        wsl::WritePolicy::Publish,
         move |change: Change| reporter.clone().confirm(change),
     )
-    .await
+    .await;
+    match reply {
+        Ok(Ok(failures)) => Ok(failures),
+        Ok(Err(error)) => Err(io::Error::other(error).into()),
+        Err(error) => {
+            wsl::confirm_writes(git.spawner(), Some(&owner))
+                .await
+                .map_err(PutBackError::Unconfirmed)?;
+            Err(PutBackError::InterruptedReply(error))
+        }
+    }
 }
 
 /// A fork targets a new worktree and has no session restore receipt.
@@ -305,7 +318,7 @@ pub(super) async fn restore_fork(
         &session_storage_folder(Path::new(""), &plan.session_id),
         &Request(Work::RestoreFork),
         Some(&(plan, fork)),
-        wsl::WritePolicy::AllowBoot,
+        wsl::WritePolicy::Publish,
     )
     .await
 }
@@ -415,29 +428,43 @@ pub async fn serve(
             let work = OwnerFolderWork::default();
             if let Err(error) = plan.verify_pending(git, &batch, &work).await {
                 return stream
-                    .finish_write::<Change, Vec<String>>(Err(io::Error::other(error)))
+                    .finish_write::<Change, Result<Vec<String>, String>>(Ok(Err(error.to_string())))
                     .await;
             }
+            let git = git.clone();
             let (mut stream, result) = work
                 .run_blocking(move || {
                     let mut lost = false;
-                    let result = plan.publish(&data, None, &mut batch, |change| {
-                        lost = true;
-                        let allowed = tokio::runtime::Handle::current().block_on(async {
-                            tokio::time::timeout(wsl::CALL_DEADLINE, async {
-                                stream
-                                    .reply(&WriteStep::<_, Vec<String>>::Check(change))
-                                    .await?;
-                                stream.read_reply::<bool>().await
-                            })
-                            .await?
-                        })?;
-                        lost = false;
-                        if !allowed {
-                            return Err(io::ErrorKind::Interrupted.into());
-                        }
-                        Ok(())
-                    });
+                    let result = plan.publish(
+                        &git,
+                        &data,
+                        None,
+                        &mut batch,
+                        Some(&mut |change| {
+                            lost = true;
+                            let allowed = tokio::runtime::Handle::current().block_on(async {
+                                tokio::time::timeout(
+                                    wsl::CALL_DEADLINE,
+                                    stream.reply(
+                                        &WriteStep::<_, Result<Vec<String>, String>>::Check(change),
+                                    ),
+                                )
+                                .await??;
+                                // A complete outbound check can still be followed
+                                // by a terminal failure even if its answer is lost.
+                                lost = false;
+                                tokio::time::timeout(
+                                    wsl::CALL_DEADLINE,
+                                    stream.read_reply::<bool>(),
+                                )
+                                .await?
+                            })?;
+                            if !allowed {
+                                return Err(io::ErrorKind::Interrupted.into());
+                            }
+                            Ok(())
+                        }),
+                    );
                     // A lost check may have written only part of a frame.
                     if lost {
                         return Err(io::ErrorKind::BrokenPipe.into());
@@ -445,7 +472,9 @@ pub async fn serve(
                     Ok::<_, io::Error>((stream, result))
                 })
                 .await??;
-            stream.finish_write::<Change, _>(result).await
+            stream
+                .finish_write::<Change, _>(Ok(result.map_err(|error| error.to_string())))
+                .await
         }
         Work::RestoreFork => {
             let (plan, fork): (FilePlan, ForkRestore) = stream.read_reply().await?;

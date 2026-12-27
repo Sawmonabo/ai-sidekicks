@@ -8,12 +8,13 @@ use std::path::Path;
 
 use nix::fcntl::{OFlag, renameat};
 use nix::sys::stat::Mode;
+use nix::unistd::{AccessFlags, access, geteuid};
 
 use super::{StagingFolder, rename_exclusive, require_entry};
 use crate::held_file::TemporaryAccess;
 use crate::posix::private_folder::verify_private_parent;
 use crate::regular_write::STAGE_CONTENTS;
-use crate::{HeldFolder, HeldTemporary, RegularFileChange};
+use crate::{DirectoryIdentity, HeldFolder, HeldTemporary, RegularFileChange};
 
 impl HeldTemporary {
     pub(crate) fn set_copy_permissions(
@@ -22,18 +23,44 @@ impl HeldTemporary {
         original: Option<&File>,
     ) -> io::Result<()> {
         if let Some(original) = original {
-            let before = original.metadata()?;
             let staged = self.file().metadata()?;
-            if (before.uid(), before.gid()) != (staged.uid(), staged.gid()) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
+            check_owner(original, staged.uid(), staged.gid())?;
         }
         self.file()
             .set_permissions(std::fs::Permissions::from_mode(bits))
     }
 }
 
+fn check_owner(file: &File, user: u32, group: u32) -> io::Result<()> {
+    let before = file.metadata()?;
+    if (before.uid(), before.gid()) != (user, group) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 impl HeldFolder {
+    pub(crate) fn require_copy_access(
+        &self,
+        folder: &Path,
+        original: Option<(&Path, &File)>,
+        _needs_directory: bool,
+    ) -> io::Result<()> {
+        access(folder, AccessFlags::W_OK | AccessFlags::X_OK)?;
+        if let Some((_, file)) = original {
+            let parent = self.folder.metadata()?;
+            // Darwin inherits the parent group. Linux normally uses the
+            // process group, except beneath a setgid directory.
+            let group = if cfg!(target_os = "macos") || parent.mode() & 0o2000 != 0 {
+                parent.gid()
+            } else {
+                nix::unistd::getegid().as_raw()
+            };
+            check_owner(file, geteuid().as_raw(), group)?;
+        }
+        Ok(())
+    }
+
     /// Pin a private copy stage before creating or reclaiming its contents.
     /// Refuse an active, exposed or displaced directory.
     pub(crate) fn lock_copy_stage(&self, path: &Path) -> io::Result<()> {
@@ -112,29 +139,53 @@ impl HeldFolder {
         Ok(true)
     }
 
-    /// The destination is a unique reservation, never the final user path.
-    /// Return a displaced entry only if the original name is still vacant.
+    pub(crate) fn claim_stage(
+        &self,
+        folder: &Path,
+        name: &Path,
+        directory: Option<DirectoryIdentity>,
+    ) -> io::Result<Self> {
+        crate::held_folder::check_child_name(name.as_os_str())?;
+        let identity = directory
+            .filter(|id| !id.is_ambiguous())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        self.require_named_entry(folder)?;
+        let path = folder.join(name);
+        let stage = Self::open_stored(folder, &path)?;
+        stage.require_identity(&path, identity)?;
+        stage.lock_copy_stage(&path)?;
+        require_entry(&self.folder, name, &stage.folder)?;
+        Ok(stage)
+    }
+
+    /// Move directly into the recorded private stage. An interrupted unlink
+    /// still leaves the original inside this exact directory.
     pub(crate) fn claim_selected_file(
         &self,
         folder: &Path,
         name: &Path,
         file: &File,
         claim: &Path,
+        directory: Option<DirectoryIdentity>,
         check: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<()> {
-        self.publish_temporary(folder, name, file, claim, || {
-            check()?;
-            self.require_named_entry(folder)?;
-            if crate::file_facts_of(file)?.link_count != 1 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok(RegularFileChange::Create)
-        })?;
-        if let Err(error) = require_entry(&self.folder, claim, file) {
-            let descriptor = self.folder.as_raw_fd();
-            rename_exclusive(descriptor, claim, descriptor, name)?;
+        let stage = self.claim_stage(folder, claim, directory)?;
+        let source = self.folder.as_raw_fd();
+        let target = stage.folder.as_raw_fd();
+        let contents = Path::new(STAGE_CONTENTS);
+        check()?;
+        self.require_named_entry(folder)?;
+        stage.verify_copy_stage(&folder.join(claim))?;
+        if crate::file_facts_of(file)?.link_count != 1 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        require_entry(&self.folder, name, file)?;
+        rename_exclusive(source, name, target, contents)?;
+        if let Err(error) = require_entry(&stage.folder, contents, file) {
+            rename_exclusive(target, contents, source, name)?;
             return Err(error);
         }
+        stage.flush(&folder.join(claim))?;
         self.require_named_entry(folder)
     }
 

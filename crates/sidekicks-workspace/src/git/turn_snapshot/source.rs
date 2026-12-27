@@ -631,6 +631,17 @@ impl CheckoutSource {
         Ok(Some(self))
     }
 
+    /// Whether verification proved a different checkout. An unreadable
+    /// checkout or a failed Git command leaves the binding unresolved.
+    pub fn is_mismatch(error: &io::Error) -> bool {
+        matches!(
+            error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<CaptureStepError>()),
+            Some(CaptureStepError::CheckoutMismatch)
+        )
+    }
+
     /// Check the bound admission once on its own disk. A path alone never
     /// authorizes a file edit or restore. Fails on any missing or changed evidence.
     pub async fn verify_bound(&self, git: &GitRunner, place: Option<&Place>) -> io::Result<()> {

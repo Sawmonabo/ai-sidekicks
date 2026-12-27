@@ -3,11 +3,13 @@
 //! attempting another copy, so a lost reply cannot turn a subsequent edit into a target.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::session::restore::SessionRestoreSkipReason as Skip;
 use sidekicks_platforms::{
     DirectoryIdentity, HeldFolder, HeldTemporary, entry_identity, file_mode_of,
@@ -16,6 +18,9 @@ use sidekicks_platforms::{
 use sidekicks_std::file::{checked_file_digest, same_contents, same_prefix};
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::random_hex::random_hex;
+use sidekicks_workspace::git::diff::checkout_head;
+use sidekicks_workspace::git::diff::working::{committed_paths, unmerged_paths};
+use sidekicks_workspace::git::process::GitRunner;
 
 use super::preparation::{Eligible, PathWork, Proof, RETRY_BUDGET, retry_busy};
 use super::progress::{Batch, Change, PathState, Step};
@@ -27,7 +32,10 @@ const CLAIM_PREFIX: &str = ".sidekicks-undo-";
 pub(super) struct Stage {
     parent: DirectoryIdentity,
     claim: Option<String>,
+    claim_directory: Option<DirectoryIdentity>,
     copy: Option<Payload>,
+    admitted: bool,
+    pub(super) withdrawing: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -35,15 +43,58 @@ struct Payload {
     name: String,
     directory: Option<DirectoryIdentity>,
     initial: Proof,
+    prepared: Option<Proof>,
+}
+
+// Compare a newly observed commit only once, and keep all paths it protects.
+// An index conflict can appear without a commit, so read the exact path again.
+struct GitCheck<'a> {
+    git: &'a GitRunner,
+    head: Option<GitObjectId>,
+    protected: HashSet<PathBuf>,
+}
+
+impl GitCheck<'_> {
+    fn check(&mut self, work: &PathWork<'_>) -> io::Result<()> {
+        if !work.plan.is_git {
+            return Ok(());
+        }
+        tokio::runtime::Handle::current().block_on(async {
+            let root = work.target;
+            let head = checkout_head(self.git, None, root)
+                .await
+                .map_err(io::Error::other)?;
+            if head != self.head {
+                let paths =
+                    committed_paths(self.git, None, root, self.head.as_ref(), head.as_ref())
+                        .await
+                        .map_err(io::Error::other)?;
+                self.protected.extend(paths.into_iter().map(PathBuf::from));
+                self.head = head;
+            }
+            if self.protected.contains(work.relative) {
+                return Err(io::Error::other(Skip::BranchMovedByCommand.label()));
+            }
+            if !unmerged_paths(self.git, None, root, Some(work.relative))
+                .await
+                .map_err(io::Error::other)?
+                .is_empty()
+            {
+                return Err(io::Error::other(Skip::Unmerged.label()));
+            }
+            Ok(())
+        })
+    }
 }
 
 impl FilePlan {
     pub(in crate::checkpoints) fn publish(
         &self,
+        git: &GitRunner,
         data: &CaptureRoot,
         fork: Option<&(ForkRestore, ForkChanges)>,
         batch: &mut Batch,
-        mut record: impl FnMut(Change) -> io::Result<()>,
+        mut record: Option<&mut dyn FnMut(Change) -> io::Result<()>>,
     ) -> io::Result<Vec<String>> {
         if self.versions.len() != batch.paths.len() {
             return Err(io::ErrorKind::InvalidData.into());
@@ -52,22 +103,32 @@ impl FilePlan {
         let mut failures = Vec::new();
         let excluded = self.excluded_paths();
         let mut budget = RETRY_BUDGET;
+        let mut git = GitCheck {
+            git,
+            head: batch.head.clone(),
+            protected: HashSet::new(),
+        };
         for (index, (stored, state)) in self.versions.iter().zip(&mut batch.paths).enumerate() {
             if !matches!(state, PathState::Pending(..)) {
                 continue;
             }
             let refused = Cell::new(false);
             let mut update = |state: &mut PathState, step: Step| {
-                if let Err(error) = record(Change {
-                    index,
-                    step: step.clone(),
-                }) {
+                if let Some(record) = &mut record
+                    && let Err(error) = record(Change {
+                        index,
+                        step: step.clone(),
+                    })
+                {
                     refused.set(true);
                     return Err(io::Error::other(error));
                 }
                 state.advance(step)
             };
             let result = retry_busy(&mut budget, || {
+                if refused.get() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 let PathState::Pending(eligible, pending) = state else {
                     return Err(io::ErrorKind::InvalidData.into());
                 };
@@ -76,8 +137,9 @@ impl FilePlan {
                     Err(reason) if pending.is_none() => return Ok(Step::Skipped(reason)),
                     Err(reason) => return Err(io::Error::other(reason.label())),
                 };
-                if let Some(stage) = pending {
-                    match work.reconcile(eligible, stage)? {
+                if let Some(stage) = pending.clone() {
+                    let previous = eligible.clone();
+                    match work.reconcile(&previous, &stage, || update(state, Step::Withdrawing))? {
                         release @ Step::Released(_) => update(state, release)?,
                         final_step => return Ok(final_step),
                     }
@@ -86,16 +148,15 @@ impl FilePlan {
                     return Err(io::ErrorKind::InvalidData.into());
                 };
                 let eligible = eligible.clone();
-                let result = work.replace(&eligible, |stage| {
-                    update(state, Step::Reserved(Box::new(stage)))
-                });
+                let result = work.replace(&eligible, &mut git, |step| update(state, step));
                 // On a failed write return a claimed file now, even when there
                 // will be no retry. A lost completion can already be a success.
                 if result.is_err()
                     && !refused.get()
                     && let PathState::Pending(_, Some(stage)) = state
                 {
-                    match work.reconcile(&eligible, stage)? {
+                    let stage = stage.clone();
+                    match work.reconcile(&eligible, &stage, || update(state, Step::Withdrawing))? {
                         release @ Step::Released(_) => update(state, release)?,
                         final_step => return Ok(final_step),
                     }
@@ -106,12 +167,71 @@ impl FilePlan {
                 Ok(step) => update(state, step)?,
                 Err(error) if refused.get() => return Err(error),
                 Err(error) => {
-                    failures.push(format!("{:?} ({error})", stored.version.path.as_str()))
+                    let path = Path::new(stored.version.path.as_str());
+                    let path = fork
+                        .and_then(|(fork, _)| {
+                            path.strip_prefix(self.checkout_root.as_ref()?)
+                                .ok()
+                                .map(|relative| fork.folder().join(relative))
+                        })
+                        .unwrap_or_else(|| path.to_owned());
+                    failures.push(state.failure_at(&path, &error));
                 }
             }
         }
-        data.verify()?;
+        if let Err(error) = self.verify_result(data, fork, batch) {
+            failures.push(error.to_string());
+        }
         Ok(failures)
+    }
+
+    // A lost aggregate reply can follow the last durable path. Verify its
+    // bindings again without opening any completed target a second time.
+    fn verify_result(
+        &self,
+        data: &CaptureRoot,
+        fork: Option<&(ForkRestore, ForkChanges)>,
+        batch: &Batch,
+    ) -> io::Result<()> {
+        let mut checked = HashSet::new();
+        for (stored, state) in self.versions.iter().zip(&batch.paths) {
+            if !matches!(state, PathState::Restored(_)) {
+                continue;
+            }
+            let origins = self
+                .origins
+                .get(&stored.version.path)
+                .filter(|origins| !origins.is_empty())
+                .ok_or_else(|| io::Error::other(Skip::DirectoryMoved.label()))?;
+            for index in origins {
+                if checked.insert(*index) {
+                    self.sources
+                        .get(*index)
+                        .ok_or(io::ErrorKind::InvalidData)?
+                        .source
+                        .require_original()?;
+                }
+            }
+        }
+        if let Some((fork, _)) = fork {
+            fork.require_original()?;
+        }
+        data.verify()
+    }
+}
+
+impl PathState {
+    pub(super) fn failure_at(&self, path: &Path, error: &dyn std::fmt::Display) -> String {
+        if let Self::Pending(_, Some(stage)) = self
+            && stage.admitted
+            && let Some(name) = stage.claim.as_deref()
+        {
+            return format!(
+                "{path:?} ({error}). Check for the original at {:?}.",
+                path.with_file_name(name)
+            );
+        }
+        format!("{path:?} ({error})")
     }
 }
 
@@ -119,17 +239,20 @@ impl PathWork<'_> {
     fn replace(
         &self,
         eligible: &Eligible,
-        reserve: impl FnOnce(Stage) -> io::Result<()>,
+        git: &mut GitCheck<'_>,
+        mut record: impl FnMut(Step) -> io::Result<()>,
     ) -> io::Result<Step> {
         if !self.matches_original(eligible, self.name, false)? {
             return Ok(Step::Skipped(Skip::ChangedSinceCapture));
         }
         if eligible.saved.is_none() && eligible.original.is_none() {
+            git.check(self)?;
             self.require_original()?;
             return Ok(Step::Restored);
         }
         let parent = self.destination(eligible)?;
         if eligible.satisfied {
+            git.check(self)?;
             self.verify_published(&parent, eligible, None)?;
             return Ok(Step::Restored);
         }
@@ -143,16 +266,25 @@ impl PathWork<'_> {
             .saved
             .map(|_| HeldTemporary::create_copy(&parent, &self.folder, original))
             .transpose()?;
-        let stage = Stage {
+        let mut stage = Stage {
             parent: DirectoryIdentity::read(&self.folder)?,
             claim: original
                 .map(|_| random_hex(16).map(|id| format!("{CLAIM_PREFIX}{id}")))
                 .transpose()
                 .map_err(io::Error::other)?,
+            claim_directory: None,
             copy: copy.as_ref().map(Payload::new).transpose()?,
+            admitted: false,
+            withdrawing: false,
         };
         stage.verify(self, &parent, eligible)?;
-        reserve(stage.clone())?;
+        if let Some(name) = &stage.claim {
+            stage.claim_directory = parent.reserve_claim(&self.folder, Path::new(name))?;
+        }
+        if let Err(error) = record(Step::Reserved(Box::new(stage.clone()))) {
+            stage.discard_empty_claim(self, &parent)?;
+            return Err(error);
+        }
         let mut ready = None;
         if let Some(copy) = &mut copy {
             let mut writer = copy.begin_copy()?;
@@ -173,6 +305,8 @@ impl PathWork<'_> {
             ready = Some((held, proof));
         }
         parent.flush(&self.folder)?;
+        let prepared = ready.as_ref().map(|(_, proof)| *proof);
+        stage.ready(prepared)?;
         let check = || {
             self.require_original()?;
             parent.require_identity(&self.folder, stage.parent)?;
@@ -193,12 +327,15 @@ impl PathWork<'_> {
         if !self.matches_original(eligible, self.name, false)? {
             return Err(io::Error::other(Skip::ChangedSinceCapture.label()));
         }
+        record(Step::Ready(prepared))?;
+        git.check(self)?;
         if let (Some(file), Some(claim)) = (original, stage.claim.as_deref()) {
             parent.claim_regular_file_while(
                 &self.folder,
                 self.name,
                 file,
                 Path::new(claim),
+                stage.claim_directory,
                 || {
                     check()?;
                     if Proof::read(file)? != eligible.original.ok_or(io::ErrorKind::InvalidData)? {
@@ -212,7 +349,7 @@ impl PathWork<'_> {
         if let Some(copy) = copy {
             copy.publish_copy_while(&parent, self.name, || {
                 check()?;
-                stage.check_claim(self, eligible)
+                stage.check_claim(self, &parent, eligible)
             })?;
         }
         drop(ready);
@@ -291,54 +428,63 @@ impl PathWork<'_> {
         stage: &Stage,
     ) -> io::Result<Step> {
         self.verify_published(parent, eligible, stage.copy.as_ref())?;
-        if let Some(claim) = stage.claim.as_deref() {
-            let claim = Path::new(claim);
-            if let Some((file, facts)) = parent.open_isolated_file(&self.folder, claim)? {
-                if !parent.remove_regular_file_while(&self.folder, claim, &file, || {
+        if let Some(name) = stage.claim.as_deref()
+            && entry_identity(&self.folder.join(name))
+                .none_if_missing()?
+                .is_some()
+        {
+            parent.retire_copy_while(
+                &self.folder,
+                Path::new(name),
+                stage.claim_directory,
+                |file, facts| {
                     self.require_original()?;
-                    stage.check_claim(self, eligible)?;
-                    Ok(Proof::read(&file)?.facts == facts)
-                })? {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                drop(file);
-            }
+                    if !self.matches_file(eligible, file, true)?
+                        || Proof::read(file)?.facts != facts
+                    {
+                        return Err(stage.conflict());
+                    }
+                    Ok(())
+                },
+            )?;
         }
         self.verify_published(parent, eligible, stage.copy.as_ref())?;
         Ok(Step::Restored)
     }
 
-    fn reconcile(&self, eligible: &Eligible, stage: &Stage) -> io::Result<Step> {
+    fn reconcile(
+        &self,
+        eligible: &Eligible,
+        stage: &Stage,
+        withdraw: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Step> {
+        let _selected = self.selected_parent(eligible)?;
         let parent = HeldFolder::open_stored(self.target, &self.folder)?;
         stage.verify(self, &parent, eligible)?;
         let target = parent.open_isolated_file(&self.folder, self.name)?;
-        let published = match (&stage.copy, &target) {
-            (None, None) => true,
-            (Some(copy), Some((file, _))) => copy.owns(Proof::read(file)?),
-            _ => false,
-        };
-        let claimed = if let Some(name) = &stage.claim {
-            parent
-                .open_isolated_file(&self.folder, Path::new(name))?
-                .is_some()
-        } else {
-            false
-        };
+        let published = stage.admitted
+            && !stage.withdrawing
+            && match (&stage.copy, &target) {
+                (None, None) => true,
+                (Some(copy), Some((file, _))) => copy.owns(Proof::read(file)?),
+                _ => false,
+            };
         if published {
-            stage.retire_payload(self, &parent, eligible, false)?;
+            stage.retire_payload(self, &parent, eligible, None, withdraw)?;
             return self.complete(&parent, eligible, stage);
         }
-        // Never recreate a file the user removed after publication. Only an
-        // unpublished payload can authorize returning the claim to a vacant name.
-        if claimed && target.is_some() {
+        let claimed = stage.original(self, &parent)?;
+        if claimed.is_some() && target.is_some() {
             return Err(stage.conflict());
         }
-        let payload = stage.retire_payload(self, &parent, eligible, claimed)?;
-        if claimed && !payload {
+        let payload = stage.retire_payload(self, &parent, eligible, claimed.as_ref(), withdraw)?;
+        if claimed.is_some() && !payload {
+            // A missing payload may have been published and then deleted.
             return Err(stage.conflict());
         }
+        stage.discard_empty_claim(self, &parent)?;
         parent.flush(&self.folder)?;
-        if (eligible.original.is_none() && !payload)
+        if (eligible.original.is_none() && stage.admitted && !stage.withdrawing && !payload)
             || !self.matches_original(eligible, self.name, true)?
         {
             return Ok(Step::Skipped(Skip::ChangedSinceCapture));
@@ -352,6 +498,39 @@ impl PathWork<'_> {
 }
 
 impl Stage {
+    pub(super) fn ready(&mut self, proof: Option<Proof>) -> io::Result<()> {
+        if self.admitted || self.withdrawing {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        match (&mut self.copy, proof) {
+            (Some(copy), Some(proof)) if copy.owns(proof) => copy.prepared = Some(proof),
+            (None, None) => {}
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }
+        self.admitted = true;
+        Ok(())
+    }
+
+    fn original(&self, work: &PathWork<'_>, parent: &HeldFolder) -> io::Result<Option<File>> {
+        if let Some(name) = self.claim.as_deref() {
+            return parent.claimed_file(&work.folder, Path::new(name), self.claim_directory);
+        }
+        Ok(None)
+    }
+
+    fn discard_empty_claim(&self, work: &PathWork<'_>, parent: &HeldFolder) -> io::Result<()> {
+        if let (Some(name), Some(id)) = (self.claim.as_deref(), self.claim_directory)
+            && entry_identity(&work.folder.join(name))
+                .none_if_missing()?
+                .is_some()
+        {
+            parent.retire_copy_while(&work.folder, Path::new(name), Some(id), |_, _| {
+                Err(self.conflict())
+            })?;
+        }
+        Ok(())
+    }
+
     fn verify(
         &self,
         work: &PathWork<'_>,
@@ -377,17 +556,22 @@ impl Stage {
     }
 
     fn conflict(&self) -> io::Error {
-        io::Error::other(format!(
-            "The file changed. Check {:?} before continuing.",
-            self.claim.as_deref().unwrap_or_default()
-        ))
+        io::Error::other("The original file or its replacement changed.")
     }
 
-    fn check_claim(&self, work: &PathWork<'_>, eligible: &Eligible) -> io::Result<()> {
-        if let Some(name) = &self.claim
-            && !work.matches_original(eligible, Path::new(name), true)?
-        {
-            return Err(self.conflict());
+    fn check_claim(
+        &self,
+        work: &PathWork<'_>,
+        parent: &HeldFolder,
+        eligible: &Eligible,
+    ) -> io::Result<()> {
+        if self.claim.is_some() {
+            let file = self
+                .original(work, parent)?
+                .ok_or_else(|| self.conflict())?;
+            if !work.matches_file(eligible, &file, true)? {
+                return Err(self.conflict());
+            }
         }
         Ok(())
     }
@@ -397,7 +581,8 @@ impl Stage {
         work: &PathWork<'_>,
         parent: &HeldFolder,
         eligible: &Eligible,
-        return_claim: bool,
+        original: Option<&File>,
+        withdraw: impl FnOnce() -> io::Result<()>,
     ) -> io::Result<bool> {
         let Some(copy) = &self.copy else {
             return Ok(false);
@@ -410,8 +595,6 @@ impl Stage {
             != copy
                 .directory
                 .map_or(copy.initial.facts.identity, |id| id.identity)
-            || self.parent.is_ambiguous()
-            || copy.initial.created.is_none()
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -419,41 +602,65 @@ impl Stage {
         parent.retire_copy_while(&work.folder, name, copy.directory, |file, facts| {
             work.require_original()?;
             let proof = Proof::read(file)?;
-            if !copy.owns(proof) || proof.facts != facts {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let source = work.saved(eligible)?;
-            if facts.size > eligible.saved.ok_or(io::ErrorKind::InvalidData)?.facts.size
-                || !same_prefix(&source, file, facts.size)?
-                || Proof::read(file)? != proof
-                || Some(Proof::read(&source)?) != eligible.saved
+            if !copy.owns(proof)
+                || proof.facts != facts
+                || (copy.directory.is_none()
+                    && copy.initial.created.is_none()
+                    && copy.prepared.is_none()
+                    && proof != copy.initial)
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            if return_claim {
+            if let Some(prepared) = copy.prepared {
+                // A completed stage has its own durable proof. Its saved source
+                // may have gone offline after the original moved.
+                if prepared != proof && !(self.withdrawing && prepared.moved(proof)) {
+                    return Err(self.conflict());
+                }
+            } else if proof != copy.initial {
+                let source = work.saved(eligible)?;
+                if facts.size > eligible.saved.ok_or(io::ErrorKind::InvalidData)?.facts.size
+                    || !same_prefix(&source, file, facts.size)?
+                    || Proof::read(file)? != proof
+                    || Some(Proof::read(&source)?) != eligible.saved
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            if let Some(original) = original {
+                if copy.prepared.is_none() {
+                    return Err(self.conflict());
+                }
                 let claim = Path::new(self.claim.as_deref().ok_or(io::ErrorKind::InvalidData)?);
-                let (original, _) = parent
-                    .open_isolated_file(&work.folder, claim)?
-                    .ok_or_else(|| self.conflict())?;
-                parent.rename_regular_file_while(
+                parent.return_claim_while(
                     &work.folder,
                     claim,
-                    &original,
+                    self.claim_directory,
+                    original,
                     work.name,
                     || {
                         work.require_original()?;
-                        // Return even an in-place edit to the exact claimed file.
-                        // A later replacement at either name cannot be moved.
+                        parent.require_identity(&work.folder, self.parent)?;
                         let expected = eligible.original.ok_or(io::ErrorKind::InvalidData)?;
-                        let current = Proof::read(&original)?;
-                        if expected.facts.identity != current.facts.identity
-                            || expected.created != current.created
+                        let current = Proof::read(original)?;
+                        // A persistent creation time can prove an in-place edit.
+                        // Otherwise require the complete pre-rename facts.
+                        if !expected.moved(current)
+                            && !(expected.created.is_some()
+                                && expected.created == current.created
+                                && expected.facts.identity == current.facts.identity)
                         {
                             return Err(self.conflict());
                         }
                         Ok(())
                     },
                 )?;
+                parent.flush(&work.folder)?;
+            }
+            // Record withdrawal while the unpublished payload is still locked.
+            // Once it is gone, absence alone cannot distinguish a later deletion.
+            if self.admitted && !self.withdrawing {
+                withdraw()?;
             }
             found = true;
             Ok(())
@@ -473,10 +680,14 @@ impl Payload {
             name: name.to_owned(),
             directory,
             initial: Proof::read(copy.file())?,
+            prepared: None,
         })
     }
 
     fn owns(&self, proof: Proof) -> bool {
-        proof.facts.identity == self.initial.facts.identity && proof.created == self.initial.created
+        proof.facts.identity == self.initial.facts.identity
+            && proof.created == self.initial.created
+            && (proof.created.is_some()
+                || self.prepared.is_none_or(|prepared| prepared.moved(proof)))
     }
 }

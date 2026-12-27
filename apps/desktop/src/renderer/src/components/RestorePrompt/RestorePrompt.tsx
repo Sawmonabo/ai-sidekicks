@@ -38,7 +38,7 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
   if (reading.checkReceipt !== undefined) {
     return (
       <div className="meridian-restore__actions">
-        {failed}
+        {failed ?? <AnnouncedLine element="div" politeness="polite" words="Undo in progress" />}
         <button
           type="button"
           className="meridian-disclosure-trigger"

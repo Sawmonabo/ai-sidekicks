@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::queue::QueueItemState;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, UuidText};
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -17,15 +18,58 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::returned_integer;
 
 use super::{DELIVERY_TARGET_SQL, NewQueueItem, QueueItemRecord, RecordedQueueItemState};
+use crate::checkpoints::store::restores::SUPERSEDED;
 
 // A repeated send key changes no row and refuses the whole write.
-static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
+static INSERT_SQL: LazyLock<String> = LazyLock::new(|| insertion(false));
+static RESEND_SQL: LazyLock<String> = LazyLock::new(|| insertion(true));
+
+fn insertion(resend: bool) -> String {
+    let queued = <&'static str>::from(QueueItemState::Queued);
+    let (first, guard) = if resend {
+        // Only this exact release can use its digest. The cutoff and the file result
+        // are checked here, after skills and any other slow admission work.
+        let active = <&'static str>::from(SessionState::Active);
+        let confirmed = serde_json::to_string(&Ok::<(), ()>(())).expect("a cursor result is JSON");
+        (
+            format!(
+                "(SELECT MIN(position) FROM queue_items
+                  WHERE session_id = @session_id AND {} AND state = '{queued}'),",
+                *DELIVERY_TARGET_SQL
+            ),
+            format!(
+                "EXISTS (SELECT 1 FROM session_restore_resends AS kept
+                  JOIN session_restores AS pending USING (session_id, client_idempotency_key)
+                  JOIN session_restore_cuts AS cut USING (session_id, client_idempotency_key)
+                  JOIN sessions ON sessions.id = kept.session_id
+                 WHERE kept.session_id = @session_id
+                   AND kept.client_idempotency_key = @client_idempotency_key
+                   AND kept.device_id = @device_id AND @child_handle IS NULL
+                   AND kept.request_digest = @request_digest AND kept.returned_at IS NULL
+                   AND kept.refusal IS NULL AND kept.restore_digest = pending.request_digest
+                   AND pending.accepted IS NOT NULL AND pending.outcome IS NULL
+                   AND pending.files_plan IS NOT NULL AND pending.files_sequence IS NOT NULL
+                   AND cut.resend = kept.resend AND cut.cursor_result = '{confirmed}'
+                   AND json_extract(cut.files_outcome, '$.restored.skipped') = '[]'
+                   AND sessions.state = '{active}' AND NOT ({}))",
+                *SUPERSEDED
+            ),
+        )
+    } else {
+        (
+            String::new(),
+            "NOT EXISTS (SELECT 1 FROM session_restore_resends
+           WHERE session_id = @session_id AND client_idempotency_key = @client_idempotency_key)"
+                .to_owned(),
+        )
+    };
     format!(
         "INSERT INTO queue_items
     (id, session_id, state, payload, target_run_id, device_id, child_handle, position,
      client_idempotency_key, request_digest, continue_at_version, created_at, updated_at)
-  SELECT @id, @session_id, '{}', @payload, @target_run_id, @device_id, @child_handle,
+  SELECT @id, @session_id, '{queued}', @payload, @target_run_id, @device_id, @child_handle,
     COALESCE(
+      {first}
       (SELECT position FROM queue_items WHERE id = @replaces_id),
       (SELECT MAX(position) + 1 FROM queue_items
         WHERE session_id = @session_id AND {}),
@@ -34,23 +78,22 @@ static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
         WHERE id = @replaces_id AND target_run_id = @target_run_id), @now, @now
   WHERE NOT EXISTS (SELECT 1 FROM session_local_receipts
       WHERE message_id = @client_idempotency_key AND source_session_id = @session_id)
-    AND NOT EXISTS (SELECT 1 FROM session_restore_resends
-      WHERE session_id = @session_id AND client_idempotency_key = @client_idempotency_key
-        AND (returned_at IS NOT NULL OR request_digest IS NULL
-          OR request_digest IS NOT @request_digest OR device_id IS NOT @device_id
-          OR @child_handle IS NOT NULL))
+    AND {guard}
   ON CONFLICT (session_id, client_idempotency_key) DO NOTHING RETURNING position",
-        <&'static str>::from(QueueItemState::Queued),
         *DELIVERY_TARGET_SQL
     )
-});
+}
 
 /// Inserts `item` as `queued` and returns its position. Refused if its key was already spent.
 pub fn insert_queue_item_statement(item: &NewQueueItem) -> WriteStatement {
+    insert(item, &INSERT_SQL)
+}
+
+fn insert(item: &NewQueueItem, sql: &'static str) -> WriteStatement {
     let payload =
         serde_json::to_string(&item.body).expect("a body of typed members serializes to JSON");
     WriteStatement {
-        sql: Cow::Borrowed(INSERT_SQL.as_str()),
+        sql: Cow::Borrowed(sql),
         bindings: StatementBindings::Named(vec![
             text_binding("@id", item.id.text().as_str()),
             text_binding("@session_id", item.session_id.text().as_str()),
@@ -83,6 +126,27 @@ pub fn insert_queue_item_statement(item: &NewQueueItem) -> WriteStatement {
 }
 
 impl NewQueueItem {
+    /// Reserve the first waiting position and move held sends together with the insertion.
+    /// The caller keeps the admission guard and both statements in one transaction.
+    pub fn resend_statements(&self) -> (WriteStatement, WriteStatement) {
+        let shift = WriteStatement {
+            sql: Cow::Owned(format!(
+                "UPDATE queue_items SET position = position + 1, updated_at = @now
+                 WHERE session_id = @session AND {} AND state = @queued AND id <> @id",
+                *DELIVERY_TARGET_SQL,
+            )),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@session", self.session_id.text().as_str()),
+                nullable_text_binding("@child_handle", None),
+                text_binding("@queued", <&'static str>::from(QueueItemState::Queued)),
+                text_binding("@now", self.now.as_str()),
+                text_binding("@id", self.id.text().as_str()),
+            ]),
+            expected_row_count: None,
+        };
+        (insert(self, &RESEND_SQL), shift)
+    }
+
     /// The committed insertion, using the writer's position from [`insert_queue_item_statement`].
     pub fn committed(self, insert: &StatementResult) -> QueueItemRecord {
         let position = returned_integer(&insert.rows[0], 0)

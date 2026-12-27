@@ -388,11 +388,14 @@ impl FilePlan {
     }
 }
 
-/// The oldest capture this undo still needs to see closed, if any.
-pub(in crate::checkpoints) fn first_open_window(
+/// Wait for the live captures first. A failed close must not disappear just because its
+/// window stopped being open while Undo was waiting for Stop.
+pub(in crate::checkpoints) fn capture_status(
     reader: &Connection,
     point: &Checkpoint,
-) -> rusqlite::Result<Option<super::CommandWindowId>> {
+) -> rusqlite::Result<(Option<super::CommandWindowId>, bool)> {
+    let snapshot = reader.unchecked_transaction()?;
+    let reader = &snapshot;
     let later = point.later_runs(reader)?;
     let bindings = ReachedBindings::new(point.session_id, point, &later);
     let mut statement = reader.prepare_cached(concat!(
@@ -402,11 +405,25 @@ pub(in crate::checkpoints) fn first_open_window(
         reached_checkpoints!(),
         " ORDER BY commands.rowid LIMIT 1"
     ))?;
-    statement
+    let open = statement
         .query_row(bindings.params().as_slice(), |row| {
             text_column(row, 0, |text| super::CommandWindowId::parse(&text))
         })
-        .optional()
+        .optional()?;
+    let complete = open.is_none()
+        && !reader
+            .prepare_cached(concat!(
+                "SELECT 1 FROM checkpoint_commands AS commands
+             JOIN session_checkpoints AS checkpoints
+               ON checkpoints.checkpoint_id = commands.checkpoint_id
+             WHERE commands.covered IS NOT 1 AND ",
+                reached_checkpoints!(),
+            ))?
+            .exists(bindings.params().as_slice())?
+        && !reader
+            .prepare_cached(&super::FAILED_EDITS_SQL)?
+            .exists(bindings.params().as_slice())?;
+    Ok((open, complete))
 }
 
 /// Special cases for reading stored versions. A fork can use only the

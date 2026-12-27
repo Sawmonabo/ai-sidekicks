@@ -8,13 +8,12 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SessionRestoreResend;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_session::checkpoints::resends::is_resend_returned;
-use sidekicks_session::queue_store::{QueueItemRecord, placement_statements};
+use sidekicks_session::checkpoints::resends::{is_resend_returned, refuse_resend_statement};
+use sidekicks_session::queue_store::{QueueItemRecord, RecordedQueueItemState};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::UndoHold;
-use crate::delivery::{LeadHoldId, reordered_of};
+use crate::delivery::LeadHoldId;
 use crate::error::QueueError;
 use crate::read;
 use crate::service::RunQueue;
@@ -33,7 +32,7 @@ impl RunQueue {
     /// once, in the order the resumes came, at its version read then, while it is still pausing or
     /// paused; one the undo moved on is dropped. The hold is let go and the turn opened whatever
     /// the resend answered, on a task of the queue's own, so a caller that goes away meanwhile
-    /// still lets it go. A later placement or lead failure cannot undo an admitted send.
+    /// still lets it go. A later lead failure cannot undo an admitted send.
     pub async fn release_undo_hold(
         &self,
         hold: UndoHold,
@@ -127,18 +126,27 @@ impl RunQueue {
                         queued = Some((queue_item_id, device_id));
                     }
                 }
-                Err(error) => first_failure = Some(error),
+                Err(error) => {
+                    let failure = super::order::resend_failure(&error);
+                    if let Err(write) = self
+                        .save_restore(refuse_resend_statement(session_id, &undo_key, &failure))
+                        .await
+                    {
+                        tracing::warn!(%session_id, %write, "saving the resend refusal with the final receipt");
+                    }
+                    first_failure = Some(error);
+                }
             }
         }
         let queue_hold = self.session_lock.hold_session(session_id).await;
         let mut resent = None;
-        // A dropped hold or an edit returned to the draft has no send to promote.
+        // A dropped hold or an edit returned to the draft has no opening to reserve.
         if let Some((item_id, device)) = queued {
             match self
-                .place_resend_first(session_id, &undo_key, item_id, &device)
+                .resend_opening(session_id, &undo_key, item_id, &device)
                 .await
             {
-                Ok(placed) => resent = placed,
+                Ok(opening) => resent = opening,
                 Err(error) => first_failure = Some(error),
             }
         }
@@ -151,10 +159,9 @@ impl RunQueue {
         result
     }
 
-    // Puts the message sent under `undo_key` first among the unhanded lead messages waiting for
-    // its run, in one write, and answers it; one no longer waiting or handed, a repeated undo's,
-    // stays where it is and is answered `None`. Called under the session's queue lock.
-    async fn place_resend_first(
+    // The send transaction put the edit first. Only reserve a later opening if the
+    // same message still waits under this hold, including on a lost-reply retry.
+    async fn resend_opening(
         &self,
         session_id: SessionId,
         undo_key: &ClientUuid,
@@ -176,21 +183,9 @@ impl RunQueue {
         {
             return Err(crate::refusals::queue_item_not_found(item_id).into());
         }
-        let Some(run_id) = resent.target_run_id else {
-            return Ok(None);
-        };
-        let waiting: Vec<_> = read::public_waiting::<QueueError>(&self.pool, run_id)
-            .await?
-            .into_iter()
-            .filter(|item| item.child_handle.is_none() && !self.delivery.is_handed(&item.id))
-            .collect();
-        let Some(ordered) = reordered_of(&waiting, Some(resent.id)) else {
-            return Ok(None);
-        };
-        self.writer
-            .write(placement_statements(&ordered, &WireInstant::now()))
-            .await?;
-        self.recorder.raise_committed(&ordered, true);
-        Ok(Some(resent))
+        Ok((resent.state == RecordedQueueItemState::Queued
+            && resent.target_run_id.is_some()
+            && !self.delivery.is_handed(&resent.id))
+        .then_some(resent))
     }
 }

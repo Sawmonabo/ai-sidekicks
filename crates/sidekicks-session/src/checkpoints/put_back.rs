@@ -25,6 +25,7 @@ use sidekicks_workspace::git::is_checkout_path;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
 use sidekicks_workspace::git::turn_snapshot::service::recovery::TurnComparison;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::git::worktree::creation::fork::{ForkChanges, ForkRestore, ForkWorktree};
 use sidekicks_workspace::trust_envelope::is_contained_at;
 use sidekicks_workspace::working_folder::{
@@ -137,6 +138,12 @@ pub enum PutBackError {
     /// The file work was interrupted.
     #[error(transparent)]
     Interrupted(#[from] tokio::task::JoinError),
+    /// The accepted operation still owns a write or receipt with no durable reply.
+    #[error("The file restore could not be confirmed. {0}")]
+    Unconfirmed(#[source] io::Error),
+    /// A settled operation lost the response needed to reconcile its files.
+    #[error("The file restore reply was interrupted. {0}")]
+    InterruptedReply(#[source] io::Error),
     /// The checkout could not be opened.
     #[error(transparent)]
     Checkout(#[from] io::Error),
@@ -210,9 +217,9 @@ impl CheckpointFiles {
     }
 
     /// Waits for the database writes of stopped command windows in the undo's reach.
-    pub async fn capture_after(&self, point: &Checkpoint) -> Result<(), PutBackError> {
-        self.windows.wait_for_closes(point).await?;
-        Ok(())
+    /// Return whether all of those captures completed successfully.
+    pub async fn capture_after(&self, point: &Checkpoint) -> Result<bool, PutBackError> {
+        Ok(self.windows.wait_for_closes(point).await?)
     }
 
     /// Put a held fork anchor into its new worktree. A fork has no undo receipt.
@@ -379,12 +386,17 @@ impl FilePlan {
         if self.is_empty() {
             return Ok(FilesPutBack::Restored(Counts::default().outcome()));
         }
+        let head = sidekicks_workspace::git::diff::checkout_head(git, None, fork.folder()).await?;
         let destination = self.verify_here(git, Some(fork), work).await?;
+        let git = git.clone();
         let plan = self;
         Ok(work
             .run_blocking(move || {
                 let mut batch = plan.prepare_here(&data, destination.as_ref())?;
-                let failures = plan.publish(&data, destination.as_ref(), &mut batch, |_| Ok(()))?;
+                batch.head = head;
+                let failures = plan
+                    .publish(&git, &data, destination.as_ref(), &mut batch, None)
+                    .unwrap_or_else(|error| vec![error.to_string()]);
                 Ok::<_, io::Error>(batch.outcome(&plan, failures))
             })
             .await??)
@@ -412,18 +424,29 @@ impl FilePlan {
             .filter(|root| root.is_absolute())
             .ok_or(PutBackError::NoCheckout)?;
         let mut verified = HashSet::new();
+        let mut budget = preparation::RETRY_BUDGET;
         for (index, checkout) in self.sources.iter().enumerate() {
             if checkout.place != self.place || checkout.source.checkout_root != root {
                 continue;
             }
-            match checkout.source.verify_bound(git, None).await {
-                Ok(()) => {
-                    verified.insert(index);
+            let mut delays = preparation::DELAYS.into_iter();
+            loop {
+                match checkout.source.verify_bound(git, None).await {
+                    Ok(()) => {
+                        verified.insert(index);
+                        break;
+                    }
+                    Err(error) if CheckoutSource::is_mismatch(&error) => break,
+                    Err(error) => {
+                        let Some(delay) = delays
+                            .next()
+                            .and_then(|ms| preparation::retry_delay(&error, &mut budget, ms))
+                        else {
+                            return Err(error.into());
+                        };
+                        tokio::time::sleep(delay).await;
+                    }
                 }
-                Err(error) => tracing::warn!(
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "a file's original checkout is no longer available"
-                ),
             }
         }
         self.origins.retain(|_, origins| {
@@ -443,7 +466,7 @@ impl FilePlan {
             Some((fork, changes))
         } else {
             if self.is_git && !self.origins.is_empty() {
-                for path in unmerged_paths(git, None, &root).await? {
+                for path in unmerged_paths(git, None, &root, None).await? {
                     self.unmerged.insert(
                         checkout_path(None, &root, Path::new(&path))
                             .ok_or(DiffError::Incomplete)?,

@@ -21,6 +21,9 @@ use crate::wsl::{CALL_DEADLINE, Operation, WslSender, WslStream};
 pub enum WritePolicy {
     /// A foreground action may start the distribution.
     AllowBoot,
+    /// A foreground publisher holds its checkout until this exact operation
+    /// finishes or its server retires. Each admission check has its own bound.
+    Publish,
     /// Maintenance uses only the current live channel.
     RunningOnly,
     /// No later writer can use an owner while a rename is still outstanding.
@@ -241,8 +244,8 @@ pub enum WriteStep<Q, T> {
 }
 
 /// Send a control frame and its optional bounded binary body before any host checks.
-/// After the call deadline refuse new checks and keep observing the terminal reply
-/// under the original receipt. A partial send discards the stream.
+/// After a caller deadline refuse new checks and keep observing the terminal reply.
+/// A publisher keeps its admission until settlement. A partial send discards the stream.
 pub async fn write_with_checks<T, Q, Answer>(
     spawner: &Spawner,
     place: &WslPlace,
@@ -266,6 +269,7 @@ where
         policy,
         move |stream, deadline| async move {
             let (mut reader, mut sender) = stream.split();
+            let mut failed_answer = None;
             loop {
                 let mut received = false;
                 match reader
@@ -273,15 +277,31 @@ where
                     .await
                 {
                     Ok(WriteStep::Check(question)) => {
+                        if failed_answer.is_some() {
+                            // Never append to a partial answer. The guest bounds
+                            // its wait and can still send a terminal receipt.
+                            continue;
+                        }
+                        let deadline = if policy == WritePolicy::Publish {
+                            Instant::now() + CALL_DEADLINE
+                        } else {
+                            deadline
+                        };
                         let allowed = Instant::now() < deadline
                             && tokio::time::timeout_at(deadline, check(question))
                                 .await
                                 .unwrap_or(false);
                         if let Err(error) = answer_check(&mut sender, allowed, deadline).await {
-                            return (false, Err(error));
+                            if policy != WritePolicy::Publish {
+                                return (false, Err(error));
+                            }
+                            failed_answer = Some(error);
                         }
                     }
                     Ok(WriteStep::Finished(result)) => {
+                        if let Some(error) = failed_answer {
+                            return (true, Err(error));
+                        }
                         return (true, result.map_err(io::Error::other));
                     }
                     // A failure frame can precede the first check. A malformed frame
@@ -331,7 +351,7 @@ where
     T: Send + 'static,
     Read: Future<Output = (bool, io::Result<T>)> + Send + 'static,
 {
-    let observing = policy != WritePolicy::AllowBoot;
+    let observing = matches!(policy, WritePolicy::Relocate | WritePolicy::RunningOnly);
     let channel = if observing {
         live_channel(spawner, place).ok_or(io::ErrorKind::NotConnected)?
     } else {
@@ -354,14 +374,55 @@ where
     // The final frame was handed straight to h2. Continue reading that same
     // stream past any caller deadline, including through a long pack or fold.
     receipt.sent = true;
-    let reply = tokio::spawn(async move {
+    let mut reply = tokio::spawn(async move {
         let (received, result) = tokio::select! {
             result = read(stream, deadline) => result,
             () = receipt.retired.cancelled() => (false, Err(io::ErrorKind::BrokenPipe.into())),
         };
         receipt.sent = !received;
         drop(receipt);
-        result
+        (received, result)
     });
-    channel.checked(deadline, async { reply.await? }).await
+    if policy != WritePolicy::Publish {
+        return channel.checked(deadline, async { reply.await?.1 }).await;
+    }
+    // A call deadline can expire in a single blocking file operation. Keep
+    // polling the same reader and checking transport health, never dispatch
+    // another publication or let the caller release its checkout in between.
+    let mut bound = deadline;
+    let result = loop {
+        match channel
+            .checked(bound, async { Ok((&mut reply).await?) })
+            .await
+        {
+            Ok((true, result)) => return result,
+            Ok((false, result)) => break result,
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                bound = Instant::now() + CALL_DEADLINE;
+            }
+            Err(error) => break Err(error),
+        }
+    };
+    let shutdown = &host(spawner)?.shutdown;
+    // A reset on a live stream must never stop unrelated guest work. Only
+    // attempt retirement after this exact transport has disconnected.
+    if channel.is_live() {
+        let disconnected = channel.disconnect_token();
+        tokio::select! {
+            () = disconnected.cancelled() => {}
+            () = channel.retired.cancelled() => return result,
+            () = shutdown.cancelled() => return Err(stopping()),
+        }
+    }
+    if has_pending(spawner, &channel, Some(owner))
+        && let Err(error) = confirm_writes(spawner, Some(owner)).await
+        && has_pending(spawner, &channel, Some(owner))
+    {
+        tracing::warn!(%error, "waiting for the WSL publisher to retire");
+        tokio::select! {
+            () = channel.retired.cancelled() => {}
+            () = shutdown.cancelled() => return Err(stopping()),
+        }
+    }
+    result
 }

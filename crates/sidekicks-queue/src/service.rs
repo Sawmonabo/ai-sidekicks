@@ -25,7 +25,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
@@ -37,9 +36,7 @@ use sidekicks_provider::driver::session_control::PermissionCheck;
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_provider::process_identity::ProviderProcessIds;
 use sidekicks_session::changes::refuse_unchangeable_session;
-use sidekicks_session::checkpoints::resends::{
-    bind_resend_statement, read_staged_resends, return_staged_resend_statements,
-};
+use sidekicks_session::checkpoints::resends::{bind_resend_statement, read_staged_resends};
 use sidekicks_session::interventions::store::read_sessions_with_unreleased_interrupts;
 use sidekicks_session::queue_store::plan_message::PlanPrompt;
 use sidekicks_session::queue_store::{
@@ -544,7 +541,8 @@ impl RunQueue {
                     let target = request
                         .first_send
                         .map(SendTarget::First)
-                        .or_else(|| request.retry_turn.map(SendTarget::Turn));
+                        .or_else(|| request.retry_turn.map(SendTarget::Turn))
+                        .or_else(|| staged_edit.map(|_| SendTarget::Undo));
                     match self.sends.send(&hold, item, target).await {
                         Ok(written) => written,
                         Err(error) => {
@@ -699,9 +697,9 @@ impl RunQueue {
     /// Reads every session's waiting messages again from the record, once the daemon has started
     /// and its recovery has settled the runs it found live: an interrupt's release left unsettled
     /// before the restart is settled again, a run the messages wait for that ended before the
-    /// restart is ended as at its end, and a queued run is started. An undo's edited message the
-    /// stop left kept goes back into its session's draft first, since the undo it served ended
-    /// with the process, and the messages of a turn too long for the context window that a failed
+    /// restart is ended as at its end, and a queued run is started. Return any edit interrupted
+    /// before its cut. A committed restore owns its edit through completion. The messages
+    /// of a turn too long for the context window that a failed
     /// run's end did not hand back since its session's last completed lead turn are handed back
     /// before the messages are read. Answers each session whose settle, return, hand-back or read
     /// failed, with why, every session tried; fails as the read of the sessions fails.
@@ -729,9 +727,8 @@ impl RunQueue {
             .await?;
         let mut failures = Vec::new();
         for staged in staged {
-            let returned = return_staged_resend_statements(&staged, &WireInstant::now());
-            if let Err(error) = self.writer.write(returned).await {
-                failures.push((staged.session_id, error.into()));
+            if let Err(error) = self.return_interrupted_edit(&staged).await {
+                failures.push((staged.session_id, error));
             }
         }
         for session_id in unreleased {
