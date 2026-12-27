@@ -16,7 +16,7 @@ import type {
 } from "@ai-sidekicks/contracts/machine/settings";
 
 import { DEFAULT_APPEARANCE_RECORD, type AppearanceRecord } from "#shared/appearance.js";
-import { appearanceRecordSchema } from "#shared/device-preferences.js";
+import { appearanceRecordSchema } from "../bridge/device-preferences.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { isMissingPath } from "../services/missing-path.js";

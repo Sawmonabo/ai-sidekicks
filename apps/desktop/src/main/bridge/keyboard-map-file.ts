@@ -18,7 +18,7 @@ import type {
 } from "@ai-sidekicks/contracts/machine/settings";
 
 import type { KeyboardMap, KeyboardMapReading } from "#shared/preload-api.js";
-import { keyboardMapSchema } from "#shared/device-preferences.js";
+import { keyboardMapSchema } from "./device-preferences.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import { readOwnedPath } from "../operating-system/ownership.js";
 import { describeFailure } from "#shared/failure-message.js";

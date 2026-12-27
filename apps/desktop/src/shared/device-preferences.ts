@@ -1,52 +1,48 @@
-// Desktop files and browser preferences accept the same appearance and shortcuts.
+// The desktop IPC and file schemas and the browser's stored choices share these exact checks.
+// Both receive values from JSON or structured clone, never a class instance.
 import type { KeyboardMap } from "#shared/preload-api.js";
 import { KEYBOARD_MAP_TEXT_MAX_LEN } from "#shared/chord.js";
-import * as z from "zod/mini";
-
-import { HEX_COLOR_PATTERN } from "@ai-sidekicks/contracts/color";
-
 import {
   TEXT_SIZES,
   TRANSCRIPT_WIDTH_CEILING,
   TRANSCRIPT_WIDTH_FLOOR,
   type AppearanceChoice,
-  type AppearanceGrounds,
-  type AppearanceRecord,
 } from "#shared/appearance.js";
 import { COLOR_SCHEMES, SYSTEM_SCHEME_PREFERENCE } from "#shared/color-scheme.js";
 import { APPEARANCE_THEMES } from "#shared/theme/registry.js";
-/** A ground as the platform paints it: `#rrggbb`. */
-const groundSchema = z.string().check(z.regex(new RegExp(HEX_COLOR_PATTERN)));
 
-const appearanceChoiceShape = {
-  theme: z.enum(APPEARANCE_THEMES),
-  scheme: z.enum([...COLOR_SCHEMES, SYSTEM_SCHEME_PREFERENCE]),
-  textSize: z.literal(TEXT_SIZES),
-  transcriptWidth: z.number().check(z.gte(TRANSCRIPT_WIDTH_FLOOR), z.lte(TRANSCRIPT_WIDTH_CEILING)),
-};
+/** A saved choice includes no caller-supplied colors, only a registered theme and layout. */
+export function isAppearanceChoice(value: unknown): value is AppearanceChoice {
+  if (
+    typeof value !== "object" ||
+    !value ||
+    Array.isArray(value) ||
+    Object.keys(value).length !== 4 ||
+    !("theme" in value && "scheme" in value && "textSize" in value && "transcriptWidth" in value)
+  )
+    return false;
+  return (
+    APPEARANCE_THEMES.some((theme) => value.theme === theme) &&
+    (value.scheme === SYSTEM_SCHEME_PREFERENCE ||
+      COLOR_SCHEMES.some((scheme) => value.scheme === scheme)) &&
+    TEXT_SIZES.some((size) => value.textSize === size) &&
+    typeof value.transcriptWidth === "number" &&
+    value.transcriptWidth >= TRANSCRIPT_WIDTH_FLOOR &&
+    value.transcriptWidth <= TRANSCRIPT_WIDTH_CEILING
+  );
+}
 
-/** Parses the choice the renderer sends; throws on anything that is not one. */
-export const appearanceChoiceSchema: z.ZodMiniType<AppearanceChoice> =
-  z.strictObject(appearanceChoiceShape);
+function keyboardText(value: unknown): boolean {
+  return typeof value === "string" && value.length > 0 && value.length <= KEYBOARD_MAP_TEXT_MAX_LEN;
+}
 
-/** Parses the grounds the renderer sends; throws on anything that is not two `#rrggbb` colors. */
-export const appearanceGroundsSchema: z.ZodMiniType<AppearanceGrounds> = z.strictObject({
-  light: groundSchema,
-  dark: groundSchema,
-});
-
-/** Validates a complete painted record before restoring it. */
-export const appearanceRecordSchema: z.ZodMiniType<AppearanceRecord> = z.strictObject({
-  ...appearanceChoiceShape,
-  grounds: appearanceGroundsSchema,
-});
-
-const keyboardMapTextSchema = z
-  .string()
-  .check(z.minLength(1), z.maxLength(KEYBOARD_MAP_TEXT_MAX_LEN));
-
-/** Only command IDs and their chosen chords may enter the device map. */
-export const keyboardMapSchema: z.ZodMiniType<KeyboardMap> = z.record(
-  keyboardMapTextSchema,
-  z.nullable(keyboardMapTextSchema),
-);
+/** Matches the map file. Command registration and shortcut conflict checks run on hydration. */
+export function isKeyboardMap(value: unknown): value is KeyboardMap {
+  if (typeof value !== "object" || !value || Array.isArray(value)) return false;
+  if (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)
+    return false;
+  return Object.entries(value).every(
+    ([id, chord]) =>
+      keyboardText(id) && id !== "__proto__" && (chord === null || keyboardText(chord)),
+  );
+}

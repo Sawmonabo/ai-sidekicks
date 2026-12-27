@@ -49,7 +49,7 @@ import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import type { AppDiagnosticRelay } from "../services/app-diagnostic/relay.js";
 import { MainTopics } from "./daemon.js";
 import { artifactSelection, type FileOpening, type FilePathRefs } from "./file-path/refs.js";
-import { keyboardMapSchema } from "#shared/device-preferences.js";
+import { keyboardMapSchema } from "./device-preferences.js";
 import { KEYBOARD_MAP_FILE_NAME, KeyboardMapFile } from "./keyboard-map-file.js";
 import { ClipboardCopies, ClipboardCopyReleased } from "./native/clipboard/copies.js";
 import { clipboardHostsOn } from "./native/clipboard/host.js";
