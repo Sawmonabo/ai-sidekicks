@@ -17,6 +17,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
     SessionMessageTarget,
@@ -356,7 +357,12 @@ impl SessionMessageService {
         }
         admit_sender(sender).await?;
         let id = delivery.message_id;
-        let result = driver.deliver_session_message(delivery).await?;
+        let result = match driver.deliver_session_message(delivery).await {
+            // The message left the sender. Transfer it out of the dispatch queue
+            // and keep the very same receipt ready for a late echo or recovery.
+            Err(DriverError::Unanswered(_)) => SessionMessageSent::Sent,
+            result => result?,
+        };
         if result == SessionMessageSent::Sent {
             self.states.accepted(&id.to_string());
             if task_changed.is_some() {

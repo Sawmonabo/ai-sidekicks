@@ -47,6 +47,7 @@ pub(crate) async fn terminal_receipt(
     thread: &str,
     reference: sidekicks_contracts::session::id::SessionId,
     message: &str,
+    sent: Option<(&str, bool)>,
 ) -> Result<sidekicks_provider::driver::session_messages::SessionMessageReceipt, CodexError> {
     use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, TerminalTurn};
     let mut sought = HashMap::from([(message.to_owned(), None)]);
@@ -58,6 +59,15 @@ pub(crate) async fn terminal_receipt(
             SessionMessageReceipt::Unconfirmed
         });
     };
+    let record = || TerminalTurn::record(crate::DESCRIPTOR.provider_id(), reference, thread, &turn);
+    if let Some((expected, opened)) = sent {
+        if expected != turn {
+            return Ok(SessionMessageReceipt::Unconfirmed);
+        }
+        return Ok(SessionMessageReceipt::Delivered {
+            turn_record: opened.then(record),
+        });
+    }
     let page = read_items_page(connection, thread, &turn, None, ItemReading::Full).await;
     let opened = page
         .inspect_err(|error| {
@@ -71,14 +81,18 @@ pub(crate) async fn terminal_receipt(
                 return None;
             }
             let item = read_codex_object::<ListedUserMessage>(entry.item?.get())?;
-            (item.item_type.as_deref() == Some(USER_MESSAGE_ITEM_TYPE)
-                && item.client_id.as_deref() == Some(message))
-            .then_some(turn)
+            if item.item_type.as_deref() != Some(USER_MESSAGE_ITEM_TYPE) {
+                return None;
+            }
+            Some(item.client_id.filter(|id| !id.is_empty())? == message)
         });
-    Ok(SessionMessageReceipt::Delivered {
-        turn_record: opened.map(|turn| {
-            TerminalTurn::record(crate::DESCRIPTOR.provider_id(), reference, thread, &turn)
-        }),
+    Ok(match opened {
+        Some(opened) => SessionMessageReceipt::Delivered {
+            turn_record: opened.then(record),
+        },
+        None => SessionMessageReceipt::OpeningUnconfirmed {
+            turn_record: record(),
+        },
     })
 }
 

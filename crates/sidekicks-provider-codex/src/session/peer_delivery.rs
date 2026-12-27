@@ -258,9 +258,14 @@ impl CodexPeerDelivery {
                 sent.track(session_id, run_id, Arc::clone(&message), false);
                 let steered = delivery.deliver_to_run(run_id, &message).await;
                 let Err(error) = steered else {
+                    sent.acknowledged(session_id, message.message_id);
                     continue;
                 };
-                sent.settle(session_id, message.message_id);
+                if matches!(error, DriverError::Unanswered(_))
+                    || !sent.settle(session_id, message.message_id)
+                {
+                    continue;
+                }
                 if matches!(error, DriverError::SteerTurnEnded(_)) {
                     held.push_front(message);
                     delivery.hold(session_id, held, HeldPlace::First);
@@ -443,6 +448,9 @@ impl CodexPeerDelivery {
     // Reads a held message the conversation could not be handed: refused with the provider's
     // words where it refused it, else not delivered.
     fn publish_unhanded(&self, message_id: QueueItemId, error: DriverError) {
+        if matches!(error, DriverError::Unanswered(_)) {
+            return;
+        }
         if CallerChanged::caused(&error) {
             self.publish(SessionMessageReading::GivenBack {
                 message_id: message_id.to_string(),
@@ -633,10 +641,12 @@ impl CodexPeerDelivery {
                                     guard,
                                 )
                                 .await
-                                .inspect_err(|_| {
-                                    sent.settle(session_id, message.message_id);
-                                })
-                                .map_err(DriverError::from)?;
+                                .map_err(DriverError::from)
+                                .inspect_err(|error| {
+                                    if !matches!(error, DriverError::Unanswered(_)) {
+                                        sent.settle(session_id, message.message_id);
+                                    }
+                                })?;
                         }
                     }
                     Ok(binding

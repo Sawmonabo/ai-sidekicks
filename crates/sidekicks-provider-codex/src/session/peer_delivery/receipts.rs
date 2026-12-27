@@ -29,7 +29,17 @@ pub(crate) struct CodexPeerMessages {
 struct HandedMessage {
     run_id: RunId,
     message: Arc<SessionMessageDelivery>,
-    opens_turn: bool,
+    hand: Hand,
+}
+
+// A pause can return a steer before its RPC answers. A lost answer leaves
+// delivery to the exact echo or the original conversation's receipt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hand {
+    Opening,
+    Steering,
+    Acknowledged,
+    Returned,
 }
 
 struct Reply {
@@ -62,12 +72,48 @@ impl CodexPeerMessages {
             HandedMessage {
                 run_id,
                 message,
-                opens_turn,
+                hand: if opens_turn {
+                    Hand::Opening
+                } else {
+                    Hand::Steering
+                },
             },
         );
     }
 
-    /// Takes a refusal or give-back out of the messages awaiting an echo.
+    /// A pause or model retry may give back only a steer the RPC acknowledged.
+    pub(crate) fn return_steer(&self, session: SessionId, id: QueueItemId) -> bool {
+        let mut sent = lock(&self.sent);
+        let Some(message) = sent.get_mut(&(session, id)) else {
+            return false;
+        };
+        if message.hand != Hand::Acknowledged {
+            message.hand = Hand::Returned;
+            return true;
+        }
+        sent.remove(&(session, id));
+        drop(sent);
+        self.publish(SessionMessageReading::GivenBack {
+            message_id: id.to_string(),
+        });
+        true
+    }
+
+    /// Finish a deferred give-back only after a successful steer.
+    pub(super) fn acknowledged(&self, session: SessionId, id: QueueItemId) {
+        let mut sent = lock(&self.sent);
+        let Some(message) = sent.get_mut(&(session, id)) else {
+            return;
+        };
+        let returned = message.hand == Hand::Returned;
+        message.hand = Hand::Acknowledged;
+        drop(sent);
+        if returned {
+            self.return_steer(session, id);
+        }
+    }
+
+    /// Takes a definitive refusal out of the messages awaiting an echo.
     pub(crate) fn settle(&self, session_id: SessionId, message_id: QueueItemId) -> bool {
         lock(&self.sent).remove(&(session_id, message_id)).is_some()
     }
@@ -83,11 +129,12 @@ impl CodexPeerMessages {
         let Some(HandedMessage {
             run_id,
             message,
-            opens_turn,
+            hand,
         }) = lock(&self.sent).remove(&(session_id, message_id))
         else {
             return false;
         };
+        let opens_turn = hand == Hand::Opening;
         let peer_turn_number = record
             .delivery
             .turn_opening_by_turn_id
@@ -178,17 +225,10 @@ impl CodexPeerMessages {
     }
 
     fn take_reply(&self, session_id: SessionId, run_id: RunId) -> Option<Reply> {
-        let missed = lock(&self.sent)
-            .extract_if(|(owner, _), sent| {
-                *owner == session_id && sent.opens_turn && sent.run_id == run_id
-            })
-            .map(|((_, id), _)| id)
-            .collect::<Vec<_>>();
-        for message_id in missed {
-            self.publish(SessionMessageReading::NotDelivered {
-                message_id: message_id.to_string(),
-            });
-        }
+        // An end alone cannot establish whether an unseen opening reached Codex.
+        lock(&self.sent).retain(|(owner, _), sent| {
+            *owner != session_id || sent.hand != Hand::Opening || sent.run_id != run_id
+        });
         lock(&self.turns).remove(&(session_id, run_id))
     }
 
@@ -219,18 +259,10 @@ impl CodexPeerMessages {
         }
     }
 
-    /// A session closing cannot take any of its unacknowledged messages.
+    /// A lost connection retires the live observers. History owns unresolved receipts.
     pub(super) fn forget_session(&self, session_id: SessionId) {
         lock(&self.turns).retain(|(owner, _), _| *owner != session_id);
-        let missed: Vec<_> = lock(&self.sent)
-            .extract_if(|(owner, _), _| *owner == session_id)
-            .map(|((_, id), _)| id)
-            .collect();
-        for message_id in missed {
-            self.publish(SessionMessageReading::NotDelivered {
-                message_id: message_id.to_string(),
-            });
-        }
+        lock(&self.sent).retain(|(owner, _), _| *owner != session_id);
     }
 
     fn publish(&self, reading: SessionMessageReading) {

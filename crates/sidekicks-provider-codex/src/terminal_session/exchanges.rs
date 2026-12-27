@@ -317,10 +317,10 @@ async fn write_message(
                     &[admission, &overflow],
                 )
                 .await?;
-            Ok(TerminalWrite::Started(read_turn_id(
-                &reply,
-                TURN_START_METHOD,
-            )?))
+            let turn = read_turn_id(&reply, TURN_START_METHOD).map_err(|_| {
+                crate::session::establishment::continuation::receipt::unconfirmed(TURN_START_METHOD)
+            })?;
+            Ok(TerminalWrite::Started(turn))
         }
         Some(running) => {
             let reply = seat
@@ -473,7 +473,7 @@ async fn read_turn_end(
         if method == ITEM_COMPLETED_METHOD
             && let Some(frame) = read_codex_object::<CompletedItem>(params.get())
         {
-            if frame.turn_id.as_deref().is_some_and(|id| id != turn_id) {
+            if frame.turn_id.as_deref() != Some(turn_id) {
                 continue;
             }
             if item_type(&frame.item) == Some(USER_MESSAGE_ITEM_TYPE)

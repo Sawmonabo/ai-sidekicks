@@ -99,7 +99,7 @@ async fn an_unread_turn_end_past_the_window_is_answered_from_the_stored_turn() {
 
     assert!(while_away.is_empty(), "the wait stays open: {while_away:?}");
     assert_eq!(
-        *lock(&recorded.readings),
+        recorded_turns(&recorded, &scripted.service),
         [SessionMessageReading::Answered {
             message_id: MESSAGE.to_owned(),
             turn_record: TURN.to_owned(),
@@ -198,6 +198,26 @@ fn recorded_readings() -> (Arc<RecordedQueue>, TerminalReadings) {
     (recorded, readings)
 }
 
+// Check the full recovered route before comparing each native turn id.
+fn recorded_turns(recorded: &RecordedQueue, service: &CodexService) -> Vec<SessionMessageReading> {
+    let mut readings = lock(&recorded.readings).clone();
+    for reading in &mut readings {
+        if let SessionMessageReading::Answered { turn_record, .. }
+        | SessionMessageReading::Failed { turn_record, .. } = reading
+        {
+            let turn: super::TerminalTurn =
+                serde_json::from_str(turn_record).expect("a terminal receipt");
+            assert!(turn.belongs_to(
+                service.conversation_reference(THREAD),
+                &crate::DESCRIPTOR.provider_id()
+            ));
+            assert_eq!(turn.conversation, THREAD);
+            *turn_record = turn.turn;
+        }
+    }
+    readings
+}
+
 // Publishes the end of the turn `message` opened, whose seat's connection ended before it did,
 // on `followed`, the wait resolving the home's service again in `registry`.
 fn publish_unread_turn_end(
@@ -214,7 +234,7 @@ fn publish_unread_turn_end(
         THREAD.to_owned(),
         TURN.to_owned(),
         message.to_owned(),
-        ended,
+        Some(ended),
         Arc::clone(readings),
     ))
 }
@@ -371,7 +391,7 @@ async fn read_unread_turn_end(row: ServiceWhileWaiting) -> Vec<SessionMessageRea
         asked.is_none(),
         "nothing more reaches the service: {asked:?}"
     );
-    lock(&recorded.readings).clone()
+    recorded_turns(&recorded, &followed.service)
 }
 
 // The person's own Codex folder under `folder`, with a `codex` there that starts the stand-in,
@@ -455,7 +475,7 @@ async fn read_past_a_silent_joined_service() -> (Vec<Vec<SessionMessageReading>>
     let mut readings = Vec::new();
     for (recorded, publishing) in waits {
         await_publishing(publishing).await;
-        readings.push(lock(&recorded.readings).clone());
+        readings.push(recorded_turns(&recorded, &joined));
     }
     let asked = joined_script.next_sent_within(QUIET).await;
     assert!(

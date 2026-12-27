@@ -47,6 +47,13 @@ pub enum SessionMessageReading {
         /// The terminal turn it opened, absent for an absorbed message or a receipt alone.
         turn_record: Option<String>,
     },
+    /// An exact terminal item without proof of which message opened its turn.
+    OpeningUnconfirmed {
+        /// The message's id.
+        message_id: String,
+        /// Keep this turn for later verification without claiming its answer.
+        turn_record: String,
+    },
     /// The receiver, or a guard on the way, refused the message.
     Refused {
         /// The message's id.

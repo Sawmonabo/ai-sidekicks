@@ -433,7 +433,7 @@ impl ClaudeRunStart {
                             .into()
                         }
                         Ok(binding) => daemon_turn_binding_failure(binding),
-                        Err(error) => DriverError::Internal(error),
+                        Err(error) => DriverError::from_daemon_turn(error),
                     }
                 }
             })

@@ -245,6 +245,16 @@ impl SessionMessageService {
                 message_id,
                 turn_record: turn_record.filter(|_| message),
             },
+            SessionMessageReceipt::OpeningUnconfirmed { turn_record } if message => {
+                SessionMessageReading::OpeningUnconfirmed {
+                    message_id,
+                    turn_record,
+                }
+            }
+            SessionMessageReceipt::OpeningUnconfirmed { .. } => SessionMessageReading::Delivered {
+                message_id,
+                turn_record: None,
+            },
             SessionMessageReceipt::Absent => SessionMessageReading::NotDelivered { message_id },
             SessionMessageReceipt::Unconfirmed => return Ok(()),
         };

@@ -5,7 +5,7 @@ use super::{Progress, SessionMessageService, SessionSendError, initial_state};
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
-use sidekicks_provider::driver::contract::error::{DriverError, is_session_turn_in_flight};
+use sidekicks_provider::driver::contract::error::is_session_turn_in_flight;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt, SessionMessageSender,
     SessionMessageSent, SessionMessageTarget,
@@ -197,10 +197,6 @@ impl SessionMessageService {
                     break;
                 }
                 Ok(result) => (send.state, send.reason) = initial_state(&result),
-                Err(SessionSendError::Driver(DriverError::Unanswered(_))) => {
-                    self.states.queued(&send.message_id);
-                    continue;
-                }
                 Err(error) => {
                     send.state = SessionMessageState::NotDelivered;
                     send.reason = Some(if webhook {

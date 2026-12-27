@@ -311,7 +311,7 @@ impl CodexError {
         }
         match error.downcast::<DaemonTurnBindingError>() {
             Ok(binding) => Self::from_daemon_turn_binding(*binding),
-            Err(error) => Self::Driver(DriverError::Internal(error)),
+            Err(error) => Self::Driver(DriverError::from_daemon_turn(error)),
         }
     }
 

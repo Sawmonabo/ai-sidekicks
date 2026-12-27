@@ -161,14 +161,9 @@ pub(crate) async fn apply_codex_routed_frames(
             let give_backs = intake.ports.message_given_back.port();
             for message_id in steers.dropped {
                 // The daemon's own message goes back for the paused session's queue, never lost.
-                if intake.peer_messages.settle(session_id, message_id) {
-                    publish_reading(
-                        intake,
-                        SessionMessageReading::GivenBack {
-                            message_id: message_id.to_string(),
-                        },
-                    );
-                } else if let Some(listener) = give_backs {
+                if !intake.peer_messages.return_steer(session_id, message_id)
+                    && let Some(listener) = give_backs
+                {
                     listener.message_given_back(session_id, &message_id.to_string());
                 }
             }

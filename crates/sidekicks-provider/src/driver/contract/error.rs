@@ -166,6 +166,29 @@ const _: () = assert!(size_of::<DriverError>() <= 64);
 struct SharedDriverFailure(Arc<DriverError>);
 
 impl DriverError {
+    /// Preserve an unanswered write across the run engine's start and cleanup errors.
+    pub fn from_daemon_turn(error: Box<dyn Error + Send + Sync>) -> Self {
+        let source = error.as_ref() as &(dyn Error + 'static);
+        let unanswered =
+            std::iter::successors(Some(source), |&cause| cause.source()).find_map(|cause| {
+                match cause.downcast_ref::<Self>()? {
+                    Self::Unanswered(request) => Some(&request.refusal),
+                    _ => None,
+                }
+            });
+        let Some(refusal) = unanswered else {
+            return Self::Internal(error);
+        };
+        Self::from(RequestUnanswered {
+            refusal: DomainError {
+                message: refusal.message.clone(),
+                code: refusal.code,
+                detail: refusal.detail.clone(),
+                source: Some(error),
+            },
+        })
+    }
+
     /// A copy of this failure, built by reference, that a handler answers as it answers the failure
     /// itself: every failure answered by a refusal as that refusal, under the same code, words and
     /// detail, a command that names no runnable build and a running turn as themselves, and any

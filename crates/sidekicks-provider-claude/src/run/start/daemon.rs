@@ -134,7 +134,8 @@ impl ClaudeRunStart {
                         &frame,
                     )
                     .await
-                    .inspect_err(|_| self.routes.unbind_run(run_id))?;
+                    .inspect_err(|_| self.routes.unbind_run(run_id))
+                    .map_err(crate::inbox::deliver::ClaudeInboxDeliveryError::into_driver)?;
                 }
                 return Ok(sent);
             }

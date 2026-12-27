@@ -532,6 +532,13 @@ impl SendStates {
         let mut end = None;
         let mut turn = None;
         let (message_id, mut state) = match reading {
+            Reading::OpeningUnconfirmed {
+                message_id,
+                turn_record,
+            } => {
+                turn = Some(turn_record.clone());
+                (message_id, State::Sent)
+            }
             Reading::Held { message_id } => (message_id, State::Held),
             Reading::GivenBack { message_id } => (message_id, State::Queued),
             Reading::Delivered {
@@ -627,7 +634,17 @@ impl SendStates {
             // A late echo, idle notification or refusal cannot undo a receipt.
             return None;
         }
-        if entry.state == Some(state) {
+        let pending_opening = matches!(reading, Reading::OpeningUnconfirmed { .. });
+        if entry.context.is_terminal_target
+            && entry.state == Some(State::Sent)
+            && entry.turn_record.is_some()
+        {
+            // A subsequent incomplete listing or missing item cannot undo
+            // a confirmed client id or transfer its answer to another turn.
+            if state != State::Delivered || (turn.is_some() && turn != entry.turn_record) {
+                return None;
+            }
+        } else if entry.state == Some(state) && !pending_opening {
             return None;
         }
         entry.state = Some(state);
@@ -644,11 +661,11 @@ impl SendStates {
             entry.run_id = turn.as_deref().and_then(|id| RunId::new(id).ok());
         }
         let starts_turn = if entry.context.is_terminal_target {
-            turn.is_some()
+            turn.is_some() && !pending_opening
         } else {
             entry.run_id.is_some()
         };
-        if state == State::Delivered {
+        if state == State::Delivered || pending_opening {
             entry.turn_record.clone_from(&turn);
         } else if entry.run_id.is_some() {
             turn.clone_from(&entry.turn_record);
@@ -672,7 +689,8 @@ impl SendStates {
         }
         if end.is_some() {
             for other in open.values_mut().filter(|other| {
-                other.turn_record == turn
+                other.state == Some(State::Delivered)
+                    && other.turn_record == turn
                     && other.peer_turn_number == peer_turn_number
                     && other.context.source == context.source
                     && other.context.target_session_id == context.target_session_id

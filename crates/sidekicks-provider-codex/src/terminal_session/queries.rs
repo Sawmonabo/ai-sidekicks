@@ -131,7 +131,10 @@ impl TerminalSessionQueries for CodexDriver {
         async move {
             let (service, thread) = terminal_service(self, &reference.to_string(), None).await?;
             let connection = service.connection()?;
-            Ok(terminal_receipt(&connection, &thread, reference, &message.to_string()).await?)
+            Ok(
+                terminal_receipt(&connection, &thread, reference, &message.to_string(), None)
+                    .await?,
+            )
         }
         .boxed()
     }

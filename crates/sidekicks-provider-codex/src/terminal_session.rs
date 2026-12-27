@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSent, TerminalTurn,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt, SessionMessageSent,
+    TerminalTurn,
 };
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
@@ -270,54 +271,96 @@ async fn deliver_and_publish(
     readings: &TerminalReadings,
     tasks: &TaskTracker,
 ) -> Result<SessionMessageSent, DriverError> {
-    let delivered = match deliver_to_terminal_session(service, dispatch, thread_id, message).await {
-        Ok(delivered) => delivered,
-        Err(refusal @ CodexTerminalExchangeError::GivenUp { .. }) => {
-            return Ok(SessionMessageSent::Refused {
-                words: refusal.to_string(),
-            });
-        }
-        Err(CodexTerminalExchangeError::Codex(error)) => return Err(error.into()),
-    };
     let message_id = message.message_id.to_string();
-    let echoed = match delivered.echoed.await {
-        Ok(echoed) => echoed,
-        Err(_) => {
-            // The seat may have gone away after Codex took the message. Only its item proves it.
-            use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
-            let sought = CodexSoughtMessage {
-                message_id: &message_id,
-                opener_id: None,
-                turn_id: None,
-            };
+    let reference = service.conversation_reference(thread_id);
+    let prompt = matches!(message.kind, SessionMessageKind::Message { .. });
+    let (known, ended, echoed) =
+        match deliver_to_terminal_session(service, dispatch, thread_id, message).await {
+            Ok(delivered) => (
+                Some(delivered.turn_id),
+                delivered.ended,
+                delivered.echoed.await.unwrap_or(false),
+            ),
+            Err(refusal @ CodexTerminalExchangeError::GivenUp { .. }) => {
+                return Ok(SessionMessageSent::Refused {
+                    words: refusal.to_string(),
+                });
+            }
+            Err(CodexTerminalExchangeError::Codex(CodexError::Unanswered { method, .. }))
+                if matches!(
+                    method.as_str(),
+                    crate::app_server_protocol::TURN_START_METHOD
+                        | crate::app_server_protocol::TURN_STEER_METHOD
+                ) =>
+            {
+                (None, None, false)
+            }
+            Err(CodexTerminalExchangeError::Codex(error)) => return Err(error.into()),
+        };
+    let turn = if echoed {
+        known.filter(|_| prompt && ended.is_some())
+    } else {
+        // A broken seat or a missing notification is not a refusal. Read the
+        // original conversation once and keep inconclusive evidence pending.
+        let receipt = async {
             let connection = service.connection()?;
-            let listing = find_codex_turn(&connection, thread_id, sought).await?;
-            matches!(listing, CodexTurnListing::Listed { turn_id } if turn_id == delivered.turn_id)
+            crate::session::history::terminal_receipt(
+                &connection,
+                thread_id,
+                reference,
+                &message_id,
+                known.as_deref().map(|id| (id, ended.is_some())),
+            )
+            .await
+        }
+        .await;
+        match receipt {
+            Ok(SessionMessageReceipt::Absent) => {
+                publish_terminal_reading(
+                    readings,
+                    SessionMessageReading::NotDelivered { message_id },
+                );
+                return Ok(SessionMessageSent::Sent);
+            }
+            Ok(SessionMessageReceipt::Unconfirmed) => return Ok(SessionMessageSent::Sent),
+            Err(error) => {
+                tracing::warn!(%error, thread_id, "could not verify a terminal message");
+                return Ok(SessionMessageSent::Sent);
+            }
+            Ok(SessionMessageReceipt::OpeningUnconfirmed { turn_record }) if prompt => {
+                publish_terminal_reading(
+                    readings,
+                    SessionMessageReading::OpeningUnconfirmed {
+                        message_id,
+                        turn_record,
+                    },
+                );
+                return Ok(SessionMessageSent::Sent);
+            }
+            Ok(SessionMessageReceipt::Delivered {
+                turn_record: Some(record),
+            }) if prompt => {
+                let Ok(record) = serde_json::from_str::<TerminalTurn>(&record) else {
+                    return Ok(SessionMessageSent::Sent);
+                };
+                Some(record.turn)
+            }
+            Ok(
+                SessionMessageReceipt::Delivered { .. }
+                | SessionMessageReceipt::OpeningUnconfirmed { .. },
+            ) => None,
         }
     };
-    if !echoed {
-        publish_terminal_reading(readings, SessionMessageReading::NotDelivered { message_id });
-        return Ok(SessionMessageSent::Sent);
-    }
-    let reply = delivered
-        .ended
-        .filter(|_| matches!(message.kind, SessionMessageKind::Message { .. }));
     publish_terminal_reading(
         readings,
         SessionMessageReading::Delivered {
             message_id: message_id.clone(),
-            turn_record: reply.as_ref().map(|_| {
-                TerminalTurn::record(
-                    crate::DESCRIPTOR.provider_id(),
-                    service.conversation_reference(thread_id),
-                    thread_id,
-                    &delivered.turn_id,
-                )
+            turn_record: turn.as_ref().map(|turn| {
+                TerminalTurn::record(crate::DESCRIPTOR.provider_id(), reference, thread_id, turn)
             }),
         },
     );
-    if let Some(ended) = reply {
-        let turn_id = delivered.turn_id;
+    if let Some(turn_id) = turn {
         tasks.spawn(publish_turn_end(
             Arc::clone(registry),
             Arc::clone(service),
@@ -341,14 +384,18 @@ async fn publish_turn_end(
     thread_id: String,
     turn_id: String,
     message_id: String,
-    ended: oneshot::Receiver<CodexTerminalTurnEnd>,
+    ended: Option<oneshot::Receiver<CodexTerminalTurnEnd>>,
     readings: TerminalReadings,
 ) {
     let reference = service.conversation_reference(&thread_id);
-    let end = match ended.await {
-        Ok(end) => end,
+    let end = match ended {
+        Some(ended) => ended.await.ok(),
+        None => None,
+    };
+    let end = match end {
+        Some(end) => end,
         // A seat whose connection ended before the turn did leaves the turn's end unread.
-        Err(_unread) => {
+        None => {
             match await_turn_end_again(&registry, service, &thread_id, &turn_id).await {
                 TurnEndReread::Ended(end) => end,
                 // The stored turn is read at the daemon's next start.

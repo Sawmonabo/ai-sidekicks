@@ -3,7 +3,6 @@
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSent, SessionWaitEnd,
 };
@@ -103,10 +102,6 @@ impl SessionMessageService {
         let prompt = matches!(delivery.kind, SessionMessageKind::Message { .. });
         let result = match self.hand_over(delivery, context, None, prompt).await {
             Ok(result) => result,
-            Err(SessionSendError::Driver(DriverError::Unanswered(_))) => {
-                // The provider may still echo this id. Never resend an unconfirmed write.
-                return Ok(SessionMessageSent::Queued);
-            }
             Err(error) => SessionMessageSent::Refused {
                 words: error.to_string(),
             },

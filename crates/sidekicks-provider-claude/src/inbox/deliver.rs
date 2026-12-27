@@ -108,6 +108,16 @@ pub(crate) enum ClaudeInboxDeliveryError {
     Unconfirmed(#[source] io::Error),
 }
 
+impl ClaudeInboxDeliveryError {
+    /// The complete frame left the sender. The original id still owns any late receipt.
+    pub(crate) fn into_driver(self) -> DriverError {
+        match self {
+            Self::Unconfirmed(_) => crate::run::prompts::unanswered_message(self),
+            other => DriverError::Internal(Box::new(other)),
+        }
+    }
+}
+
 /// Delivers `delivery`, another session's message, into a Claude Code session from the daemon's
 /// inbox: a hosted session's to its own inbox, after the relaunch its process owes
 /// where it is due, a terminal session's to the socket its registry file names, found in the
@@ -235,7 +245,11 @@ pub(crate) async fn deliver_claude_session_message(
                 start
                     .start_daemon_turn(*session_id, opening)
                     .await
-                    .inspect_err(|_| inboxes.hosted.forget(&delivery.message_id.to_string()))?;
+                    .inspect_err(|error| {
+                        if !matches!(error, DriverError::Unanswered(_)) {
+                            inboxes.hosted.forget(&delivery.message_id.to_string());
+                        }
+                    })?;
                 return Ok(SessionMessageSent::Sent);
             };
             let receiver = ClaudeInboxReceiver::Hosted {
@@ -245,7 +259,11 @@ pub(crate) async fn deliver_claude_session_message(
             };
             deliver_claude_peer_message(daemon_inbox.as_str(), peer_replies, receiver, &message)
                 .await
-                .inspect_err(|_| inboxes.hosted.forget(&delivery.message_id.to_string()))
+                .inspect_err(|error| {
+                    if !matches!(error, ClaudeInboxDeliveryError::Unconfirmed(_)) {
+                        inboxes.hosted.forget(&delivery.message_id.to_string());
+                    }
+                })
         }
         SessionMessageTarget::Terminal(_) => match terminal {
             Some(session) => {
@@ -279,7 +297,7 @@ pub(crate) async fn deliver_claude_session_message(
         Err(refusal @ ClaudeInboxDeliveryError::Refused(_)) => Ok(SessionMessageSent::Refused {
             words: refusal.to_string(),
         }),
-        Err(error) => Err(DriverError::Internal(Box::new(error))),
+        Err(error) => Err(error.into_driver()),
     }
 }
 
@@ -335,8 +353,11 @@ pub(crate) async fn deliver_claude_peer_message(
                 )
                 .await
                 .map_err(ClaudeInboxDeliveryError::ReplyUnawaited)?;
-            write_frame(&receiver, &frame).await?;
-            // The message is in, so the delivery stands; only the wait for its reply is lost.
+            let written = match write_frame(&receiver, &frame).await {
+                result @ (Ok(()) | Err(ClaudeInboxDeliveryError::Unconfirmed(_))) => result,
+                Err(error) => return Err(error),
+            };
+            // A lost acknowledgment can still be followed by the exact transcript item.
             if let Err(error) = request_idle_notice(
                 session,
                 daemon_inbox,
@@ -350,7 +371,12 @@ pub(crate) async fn deliver_claude_peer_message(
                     "a terminal session's idle notice could not be asked for, so its reply to a \
                      message is not awaited"
                 );
+                written?;
                 return Ok(ClaudeInboxSent { reply_wait: None });
+            }
+            if let Err(error) = written {
+                peer_replies.keep_until_idle(reply_wait);
+                return Err(error);
             }
             Ok(ClaudeInboxSent {
                 reply_wait: Some(reply_wait),

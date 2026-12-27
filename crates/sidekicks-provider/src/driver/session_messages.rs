@@ -225,6 +225,12 @@ pub enum SessionMessageReceipt {
         /// Opaque terminal turn or the exact hosted run.
         turn_record: Option<String>,
     },
+    /// The message arrived. The opening item still cannot be verified, so
+    /// neither claim the turn's answer nor finish as an absorbed steer.
+    OpeningUnconfirmed {
+        /// The original turn containing this exact message id.
+        turn_record: String,
+    },
     /// Complete idle history omits this message.
     Absent,
     /// The receiver cannot yet prove either result.
