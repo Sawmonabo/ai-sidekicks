@@ -1,3 +1,4 @@
+import type { LeaveDecision } from "#renderer/routing/leave-guard.js";
 import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -50,7 +51,10 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const onlyProvider =
     providers.sections.length === 1 ? providers.sections[0]?.provider : undefined;
   const entries = state.status === "served" ? state.definitions : undefined;
-  const current = entries?.find((entry) => entry.definitionId === definitionId);
+  const current =
+    entries && props.committed?.definitionId === definitionId
+      ? props.committed
+      : entries?.find((entry) => entry.definitionId === definitionId);
   const listed = current?.orphaned === true ? undefined : current;
   const [edit, setEdit] = useState<Edit | undefined>(() =>
     source?.copyName === undefined
@@ -75,7 +79,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   const [busy, setBusy] = useState(false);
   const [deleteEntry, setDeleteEntry] = useState<AgentDefinitionListEntry>();
   const deleting = deleteEntry !== undefined;
-  const [leave, setLeave] = useState<(allowed: boolean) => void>();
+  const [leave, setLeave] = useState<(allowed: LeaveDecision) => void>();
   const leaving = leave !== undefined;
   const dirty = changes.length !== 0;
   const canSave =
@@ -103,7 +107,7 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
         ask: () => {
           if (status.current.busy) return Promise.resolve(false);
           setDeleteEntry(undefined);
-          return new Promise<boolean>((resolve) => setLeave(() => resolve));
+          return new Promise<LeaveDecision>((resolve) => setLeave(() => resolve));
         },
       }),
     [frameStore, status, definitionId],
@@ -127,8 +131,15 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
   function finish(id?: string): void {
     committed.current = true;
     props.onReturn(id, id !== undefined);
-    if (leaving) leave(true);
-    else frameStore.navigate({ kind: "sidekicks" });
+    if (leaving) {
+      setLeave(undefined);
+      leave(
+        id !== undefined && definitionId === undefined
+          ? () =>
+              frameStore.replaceRoute({ kind: "sidekicks", definition: "saved", definitionId: id })
+          : true,
+      );
+    } else frameStore.navigate({ kind: "sidekicks" });
   }
   async function save(): Promise<void> {
     if (!canSave) return;
@@ -153,6 +164,8 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
       return;
     }
     const entry = result.value.definition;
+    props.onSaved(entry);
+    setEdit(undefined);
     frameStore.showToast({
       title: `Saved ${entry.name}`,
       ink: "settled",
@@ -319,6 +332,8 @@ export function AgentEditor(props: EditorProps): React.JSX.Element {
 }
 
 interface EditorProps {
+  readonly committed: AgentDefinitionListEntry | undefined;
+  readonly onSaved: (entry: AgentDefinitionListEntry) => void;
   readonly reading: AgentDefinitionReading;
   readonly frameStore: WindowStore;
   readonly context: ScreenContext;

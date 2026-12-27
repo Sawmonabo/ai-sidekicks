@@ -5,13 +5,16 @@
 
 import type { AppRoute } from "./routes.js";
 
+/** A successful creation can also replace the new editor's address with the saved one. */
+export type LeaveDecision = boolean | (() => void);
+
 /**
  * What a screen holding unsaved edits registers: its ask, resolving `true` to leave and drop the
  * edits or `false` to stay with them, and which routes it stays mounted on with those edits
  * (another file of the same skill folder), so a move between them asks nothing.
  */
 export interface LeaveGuardRegistration {
-  readonly ask: () => Promise<boolean>;
+  readonly ask: () => Promise<LeaveDecision>;
   /** Identity of the edit an answer covers when several windows must agree. */
   readonly edit?: () => unknown;
   readonly isStayingOn: (route: AppRoute) => boolean;
@@ -62,7 +65,10 @@ export class LeaveGuard {
   }
 
   /** A later edit, a replacement screen or another question invalidates this answer. */
-  public async approve(to: AppRoute): Promise<(() => boolean) | undefined> {
+  public async approve(
+    to: AppRoute,
+    onPromotion?: (replace: () => void) => void,
+  ): Promise<(() => boolean) | undefined> {
     const registration = this.#registration;
     const edit = registration?.edit?.();
     const accepted = await new Promise<boolean>((resolve) => {
@@ -70,6 +76,7 @@ export class LeaveGuard {
         to,
         () => resolve(true),
         () => resolve(false),
+        onPromotion,
       );
     });
     if (!accepted) return undefined;
@@ -86,7 +93,12 @@ export class LeaveGuard {
    * registered one stays on `to`, after a yes otherwise, never on a no, never for a move made
    * while an ask is in flight, which is dropped, and never once the asking screen unregistered.
    */
-  public leave(to: AppRoute, commit: () => void, cancel?: () => void): boolean {
+  public leave(
+    to: AppRoute,
+    commit: () => void,
+    cancel?: () => void,
+    onPromotion?: (replace: () => void) => void,
+  ): boolean {
     if (this.canLeaveNow(to)) {
       commit();
       return true;
@@ -96,7 +108,7 @@ export class LeaveGuard {
       cancel?.();
       return false;
     }
-    let answer: Promise<boolean>;
+    let answer: Promise<LeaveDecision>;
     try {
       answer = registration.ask();
     } catch (failure: unknown) {
@@ -109,8 +121,23 @@ export class LeaveGuard {
     void answer.then(
       (isLeaving) => {
         if (!this.#settleAsk(registration)) return;
-        if (isLeaving) commit();
-        else cancel?.();
+        if (!isLeaving) {
+          cancel?.();
+          return;
+        }
+        // A normal route replacement during the prompt would be refused as
+        // another move. Promote the saved identity before any other window asks.
+        if (typeof isLeaving === "function") {
+          try {
+            if (onPromotion) onPromotion(isLeaving);
+            else isLeaving();
+          } catch (failure) {
+            this.#reportAskFailure(failure);
+            cancel?.();
+            return;
+          }
+        }
+        commit();
       },
       (failure: unknown) => {
         if (this.#settleAsk(registration)) cancel?.();

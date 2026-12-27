@@ -196,7 +196,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   });
   useEffect(() => {
     if (!sizesReady) return undefined;
-    let approval: { id: string; current: () => boolean } | undefined;
+    let approval: { id: string; since: number; current: () => boolean } | undefined;
     return bridge.window.subscribeToWindowAction?.(async (action) => {
       try {
         if (action === "new") windowStores.newWindow();
@@ -206,14 +206,15 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
             windowStores.closeWindow(action.closeWindow);
           } else if ("prepareClose" in action) {
             approval = undefined;
+            const since = pendingSaves.failures;
             const current = await windowStores.approveLeaving();
             if (!current || !current()) throw new Error("Closing was canceled.");
-            approval = { id: action.prepareClose, current };
+            approval = { id: action.prepareClose, current, since };
           } else {
             const held = approval;
             if (held?.id !== action.finishClose) throw new Error("The console changed.");
             approval = undefined;
-            await pendingSaves.flush("flush");
+            await pendingSaves.flush("flush", held.since);
             if (
               !held.current() ||
               (action.forUpdate && hasTemporaryInput(draftStore, sessionStoreRegistry))

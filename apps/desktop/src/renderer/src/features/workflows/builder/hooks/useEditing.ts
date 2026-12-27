@@ -1,3 +1,4 @@
+import type { LeaveDecision } from "#renderer/routing/leave-guard.js";
 import { useDraftProviderRetry } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { FieldSample } from "../fields.js";
 import { clearMissingAgents } from "../agents.js";
@@ -99,7 +100,7 @@ export interface WorkflowEditing {
   readonly save: (then?: (version: SavedVersion) => void) => void;
   readonly restore: (version: WorkflowVersionReadResponse) => Promise<string | undefined>;
 }
-type ResolveLeave = (choice: "stay" | "draft" | "saved") => void;
+type ResolveLeave = (choice: "stay" | "draft" | "saved", promote?: () => void) => void;
 
 type SavedVersion = Pick<WorkflowDefinitionUpdateResponse, "workflowVersionId" | "packageWarnings">;
 
@@ -276,22 +277,24 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
               (promoted.current !== undefined && next.definitionId === promoted.current))),
         ask: () => {
           if (status.current.saving) return Promise.resolve(false);
-          return new Promise<boolean>((resolve) => {
-            setLeave(() => (choice: Parameters<ResolveLeave>[0]) => {
-              if (choice !== "draft") {
-                setLeave(undefined);
-                resolve(choice === "saved");
-                return;
-              }
-              const { saved, revision, draftFailure } = status.current;
-              if (draftFailure !== undefined) {
-                writer.schedule(draftRequest(saved, revision), true);
-              }
-              void writer.flush().then((kept) => {
-                setLeave(undefined);
-                resolve(kept);
-              });
-            });
+          return new Promise<LeaveDecision>((resolve) => {
+            setLeave(
+              (): ResolveLeave => (choice, promote) => {
+                if (choice !== "draft") {
+                  setLeave(undefined);
+                  resolve(choice === "saved" ? (promote ?? true) : false);
+                  return;
+                }
+                const { saved, revision, draftFailure } = status.current;
+                if (draftFailure !== undefined) {
+                  writer.schedule(draftRequest(saved, revision), true);
+                }
+                void writer.flush().then((kept) => {
+                  setLeave(undefined);
+                  resolve(kept);
+                });
+              },
+            );
           });
         },
       }),
@@ -494,14 +497,19 @@ export function useEditing(start: EditorStart, location: BuilderLocation): Workf
           ? `Saved version ${result.versionNumber}`
           : `Restored version ${restored} as version ${result.versionNumber}`,
       );
-      if (saved === undefined && leave === undefined) {
-        promoted.current = result.definitionId;
-        frameStore.replaceRoute({
-          kind: "workflows",
-          tab: "builder",
-          definitionId: result.definitionId,
-        });
-      }
+      const promote =
+        saved === undefined
+          ? (): void => {
+              promoted.current = result.definitionId;
+              frameStore.replaceRoute({
+                kind: "workflows",
+                tab: "builder",
+                definitionId: result.definitionId,
+              });
+            }
+          : undefined;
+      if (leave) leave("saved", promote);
+      else promote?.();
       then?.(result);
       return undefined;
     } catch (error: unknown) {

@@ -1,3 +1,4 @@
+import type { LeaveDecision } from "#renderer/routing/leave-guard.js";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/contracts/skill";
 
@@ -38,7 +39,7 @@ export function useFolderEditor(
   const [newPath, setNewPath] = useState(SKILL_ENTRY_PATH);
   const [failure, setFailure] = useState<ExtendedRefusal>();
   const [isSaving, setSaving] = useState(false);
-  const [leave, setLeave] = useState<(decision: boolean) => void>();
+  const [leave, setLeave] = useState<(decision: LeaveDecision) => void>();
   const [hasTried, setTried] = useState(false);
   const createKey = useRef<string | undefined>(undefined);
   const savedId = useRef<string | undefined>(undefined);
@@ -98,13 +99,13 @@ export function useFolderEditor(
         ask: () => {
           if (status.current.isSaving) return Promise.resolve(false);
           askFile(undefined);
-          return new Promise<boolean>((resolve) => setLeave(() => resolve));
+          return new Promise<LeaveDecision>((resolve) => setLeave(() => resolve));
         },
       }),
     [askFile, frameStore, skillId, status],
   );
 
-  function answer(decision: boolean): void {
+  function answer(decision: LeaveDecision): void {
     leave?.(decision);
     setLeave(undefined);
   }
@@ -172,16 +173,15 @@ export function useFolderEditor(
       ink: "settled",
       leaving: { kind: "fade" },
     });
-    if (leave !== undefined) {
-      answer(true);
-      return;
-    }
     setHeld(undefined);
     setTried(false);
+    createKey.current = undefined;
     if (base === undefined) {
       savedId.current = saved.skillId;
-      frameStore.replaceRoute(skillRoute(saved.skillId, openPath));
-    }
+      const promote = (): void => frameStore.replaceRoute(skillRoute(saved.skillId, openPath));
+      if (leave) answer(promote);
+      else promote();
+    } else if (leave) answer(true);
   }
 
   useDestinationKeys(frameStore, (event) => {

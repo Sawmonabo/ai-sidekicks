@@ -1,3 +1,4 @@
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { Activity, lazy, Suspense, useState } from "react";
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import { CatalogHeader } from "#renderer/components/CatalogHeader/CatalogHeader.js";
@@ -22,6 +23,12 @@ export function Body(context: ScreenContext): React.JSX.Element {
   const [copy, setCopy] = useState<AgentDefinitionListEntry>();
   const [returnTo, setReturnTo] = useState<string>();
   const reading = useAgentDefinitions(agentDefinitionFeedFor(bridge), hasServiceAnswered);
+  // A save can be acknowledged before the list catches up. The next list wins.
+  const committed = useSubjectScopedState<AgentDefinitionListEntry | undefined>(
+    reading.state,
+    undefined,
+    () => undefined,
+  );
   if (route.kind !== "sidekicks" && route.kind !== "sidekicks-plugins")
     throw new Error("The Sidekicks screen requires a Sidekicks address.");
   if (!hasServiceAnswered)
@@ -59,6 +66,8 @@ export function Body(context: ScreenContext): React.JSX.Element {
               key={route.definition === "new" ? "new" : route.definitionId}
               frameStore={frameStore}
               reading={reading}
+              committed={committed.value}
+              onSaved={committed.publish}
               definitionId={route.definition === "saved" ? route.definitionId : undefined}
               source={route.definition === "new" ? copy : undefined}
               onReturn={(id, saved) => {

@@ -18,7 +18,7 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
-import { pendingSaves } from "#renderer/store/persistence/flush.js";
+import { pendingSaves, UnsavedDraft } from "#renderer/store/persistence/flush.js";
 import type { SessionDraftFrame } from "#renderer/services/daemon/session-draft.js";
 import type { DraftEntry, DraftStore } from "#renderer/store/drafts.js";
 import type { UnansweredSend } from "#renderer/store/session/sent-messages.js";
@@ -611,7 +611,7 @@ export class ComposerHeldDraft {
         this.#closing = undefined;
         this.#releaseIdle();
       }
-      if (refusal) throw new Error(refusal.code);
+      if (refusal) throw new UnsavedDraft(refusal.code);
     });
     if (this.#views === 0) this.#closing = saving;
     return saving;

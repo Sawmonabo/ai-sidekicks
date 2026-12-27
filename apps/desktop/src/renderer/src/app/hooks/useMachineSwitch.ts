@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { OpenWindows } from "#renderer/services/window/open-windows.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
-import { pendingSaves } from "#renderer/store/persistence/flush.js";
+import { pendingSaves, UnsavedDraft } from "#renderer/store/persistence/flush.js";
 import type { SessionStoreRegistry } from "#renderer/store/session/registry.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import type { DesktopSelection } from "../window/machines.js";
@@ -33,12 +33,19 @@ export function useMachineSwitch(
       const guarding = pending !== undefined;
       pending = commit;
       if (guarding) return;
+      const since = pendingSaves.failures;
       let approved: (() => boolean) | undefined;
       const cancel = (): void => {
         pending = undefined;
       };
+      const refused = (): void => {
+        if (!active()) return;
+        cancel();
+        windows.commandWindow()?.store.showFailure("Couldn’t save changes · Try switching again");
+      };
       const finish = (): void => {
         if (!active()) return;
+        if (pendingSaves.failures !== since) return refused();
         const move = pending;
         pending = undefined;
         if (!approved?.()) return;
@@ -80,7 +87,10 @@ export function useMachineSwitch(
         }
         approved = check;
         // A failed draft stays with its composer. Recheck the live state after the flush.
-        void pendingSaves.flush("flush").then(saved, saved);
+        void pendingSaves.flush("flush", since).then(saved, (failure: unknown) => {
+          if (failure instanceof UnsavedDraft && hasTemporaryInput(drafts, sessions)) saved();
+          else refused();
+        });
       }, cancel);
     };
     const release = selection?.bind(windows, guard) ?? bridge.web?.guardSwitch(guard);

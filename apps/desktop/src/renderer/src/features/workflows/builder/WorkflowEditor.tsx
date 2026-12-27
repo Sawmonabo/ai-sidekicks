@@ -540,9 +540,7 @@ export function WorkflowEditor(props: {
                 tone="primary"
                 disabled={!canSave}
                 onClick={() => {
-                  save(() => {
-                    editing.leave?.("saved");
-                  });
+                  save();
                 }}
               >
                 Save

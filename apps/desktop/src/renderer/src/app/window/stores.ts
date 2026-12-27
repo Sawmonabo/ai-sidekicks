@@ -262,6 +262,7 @@ export class WindowStores {
     }
     this.#drag = undefined;
     const before = destination.getState();
+    const targetRoute = this.#watchRoute(destination, before);
     const discard = (): void => {
       if (id === drag.floating) this.#discardFloating(id, before, view);
     };
@@ -269,7 +270,7 @@ export class WindowStores {
     destination.leaveGuard.leave(
       view.route,
       () => {
-        if (!sourceIsCurrent() || !this.#stillShowing(destination, before)) {
+        if (!sourceIsCurrent() || !targetRoute.current()) {
           discard();
           return;
         }
@@ -280,6 +281,7 @@ export class WindowStores {
         }
       },
       discard,
+      targetRoute.promote,
     );
   }
 
@@ -321,14 +323,23 @@ export class WindowStores {
       return;
     }
     const { store } = current;
-    const before = store.getState();
+    const since = pendingSaves.failures;
     this.#closing.add(id);
     void (async () => {
       try {
         const approved = await this.approveLeaving(current);
-        if (!approved) return;
-        await pendingSaves.flush("flush");
-        if (approved() && this.#stillShowing(store, before)) this.#windows.close(id);
+        if (!approved?.()) return;
+        const body = current.openWindow.window.document.body;
+        const inert = body.inert;
+        // Start the blur writes before suspending input on this window.
+        const saving = pendingSaves.flush("flush", since);
+        body.inert = true;
+        try {
+          await saving;
+          if (approved()) this.#windows.close(id);
+        } finally {
+          body.inert = inert;
+        }
       } catch (failure) {
         recordRejectedRequest("app/window", "window-save-failed", failure);
         store.showFailure("Couldn’t save changes · Try closing again");
@@ -343,13 +354,21 @@ export class WindowStores {
     const approved = new Map<WindowStore, () => boolean>();
     const affected = () => (only ? [only] : this.list());
     for (const { store, openWindow } of affected()) {
-      if (store.leaveGuard.canLeaveNow(DEFAULT_ROUTE)) continue;
+      const target = this.#watchRoute(store, store.getState());
+      if (store.leaveGuard.canLeaveNow(DEFAULT_ROUTE)) {
+        if (only)
+          approved.set(
+            store,
+            () => target.current() && store.leaveGuard.canLeaveNow(DEFAULT_ROUTE),
+          );
+        continue;
+      }
       if (openWindow.window.closed || !this.list().some((entry) => entry.store === store))
         return undefined;
       this.#windows.open(openWindow.windowId);
-      const check = await store.leaveGuard.approve(DEFAULT_ROUTE);
-      if (!check) return undefined;
-      approved.set(store, check);
+      const check = await store.leaveGuard.approve(DEFAULT_ROUTE, target.promote);
+      if (!check || !target.current()) return undefined;
+      approved.set(store, () => target.current() && check());
     }
     return () =>
       !this.drag &&
@@ -525,6 +544,25 @@ export class WindowStores {
       // The window now owns another screen. Only the provisional copy belongs to us.
       store.removeView(view.id);
     }
+  }
+
+  /** A create can change the editor's own route. No other move inherits that answer. */
+  #watchRoute(
+    store: WindowStore,
+    initial: WindowStoreState,
+  ): { current: () => boolean; promote: (replace: () => void) => void } {
+    let before = initial;
+    const current = () => this.#stillShowing(store, before);
+    return {
+      current,
+      promote: (replace: () => void) => {
+        const unchanged = current();
+        if (store.getState().route !== before.route) return;
+        replace();
+        const saved = store.getState();
+        if (unchanged && saved.routeWriteCount === before.routeWriteCount + 1) before = saved;
+      },
+    };
   }
 
   #stillShowing(store: WindowStore, before: WindowStoreState): boolean {

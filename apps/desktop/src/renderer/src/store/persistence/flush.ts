@@ -1,11 +1,21 @@
 import type { Unsubscribe, WindowSaveAction } from "#shared/preload-api.js";
 
+/** The switch prompt alone can explicitly discard a draft still held in its composer. */
+export class UnsavedDraft extends Error {}
+
 type Save = (action: WindowSaveAction) => Promise<unknown> | void;
 
 /** A quit includes views still mounted and writes finishing after a view moved or closed. */
 class PendingSaves {
   readonly #owners = new Map<Save, (() => boolean) | undefined>();
   readonly #writes = new Map<Promise<unknown>, string | undefined>();
+
+  #failures = 0;
+
+  /** Capture before focusing a prompt. A blur write may end before the final flush starts. */
+  public get failures(): number {
+    return this.#failures;
+  }
 
   public register(save: Save, isSaved?: () => boolean): Unsubscribe {
     this.#owners.set(save, isSaved);
@@ -17,7 +27,12 @@ class PendingSaves {
   public async writing<T>(write: Promise<T>, layoutPartition?: string): Promise<T> {
     this.#writes.set(write, layoutPartition);
     try {
-      return await write;
+      const value = await write;
+      if (value === REFUSED) this.#failures += 1;
+      return value;
+    } catch (failure) {
+      if (!(failure instanceof UnsavedDraft)) this.#failures += 1;
+      throw failure;
     } finally {
       this.#writes.delete(write);
     }
@@ -37,7 +52,7 @@ class PendingSaves {
     if (pending.length) await Promise.all(pending);
   }
 
-  public async flush(action: WindowSaveAction): Promise<void> {
+  public async flush(action: WindowSaveAction, since = this.#failures): Promise<void> {
     const results = await Promise.allSettled([
       ...[...this.#owners.keys()].map((save) => save(action)),
       ...this.#writes.keys(),
@@ -45,10 +60,11 @@ class PendingSaves {
     while (this.#writes.size > 0) {
       results.push(...(await Promise.allSettled(this.#writes.keys())));
     }
-    const failure = results.find((result) => result.status === "rejected");
+    const failures = results.filter((result) => result.status === "rejected");
+    const failure = failures.find((result) => !(result.reason instanceof UnsavedDraft));
     if (failure) throw failure.reason;
-    if (results.some((result) => result.status === "fulfilled" && result.value === REFUSED))
-      throw new Error("A setting could not be saved.");
+    if (this.#failures !== since) throw new Error("A change could not be saved.");
+    if (failures[0]) throw failures[0].reason;
     // An earlier write can succeed while another owner is still saving newer edits.
     if (import.meta.env.DEV && action === "flushForReload") {
       for (const isSaved of this.#owners.values()) {
