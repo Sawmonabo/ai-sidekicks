@@ -251,7 +251,7 @@ impl ClaudeInboundRequests {
     /// Returns a delivery error or [`ProviderRuleNotKeptError`] after a failed save.
     pub(crate) async fn respond(
         &self,
-        live: &LiveClaudeSession,
+        live: &Arc<LiveClaudeSession>,
         run_id: RunId,
         key: &str,
         response: ProviderRequestAnswer,
@@ -278,11 +278,20 @@ impl ClaudeInboundRequests {
             (HeldRequest::Ask(ask), ProviderRequestAnswer::Permission(answer)) => {
                 let answer = ask.native_answer(answer);
                 if let ProviderPermissionAnswer::Allow {
-                    agent_notes: Some(grant),
+                    agent_notes,
+                    made_rule,
                     ..
                 } = &answer
                 {
-                    unsent = UnsentAnswer::AgentNote(Arc::clone(grant));
+                    if let Some(grant) = agent_notes {
+                        unsent = UnsentAnswer::AgentNote(Arc::clone(grant));
+                    } else if let Some(grant) = &ask.mcp_grant {
+                        let saving = made_rule.is_some();
+                        unsent = UnsentAnswer::Mcp {
+                            current: grant.answer_guard(live, saving).await,
+                            saving,
+                        };
+                    }
                 }
                 let composed = compose_claude_ask_answer(
                     ask,
@@ -516,7 +525,8 @@ impl ClaudeInboundRequests {
                 }
                 let answer = session
                     .live
-                    .mcp_tool_check(server, source, call_id, agent_id, delivered, mode);
+                    .mcp_tool_check(server, source, call_id, agent_id, delivered, mode)
+                    .await;
                 self.answer(session, request_id, &answer).await;
             }
             Some(RegisteredHook::QuestionBridge) => {

@@ -13,17 +13,18 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::diagnostics::bound_diagnostic_token;
-use sidekicks_provider::port::permission_ask::AgentNoteGrant;
+use sidekicks_provider::port::permission_ask::{AgentNoteGrant, ProviderRuleNotKeptError};
 use sidekicks_provider::port::plan::PlanRegistration;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use super::answers::compose_claude_ask_deny;
 use super::tool_server_form::ClaudeHeldForm;
 use super::{ClaudeHeldAsk, ClaudeHeldQuestion, ClaudeRequestAnswerError};
 use crate::session::errors::ClaudeSessionError;
-use crate::session::transport::channel::ClaudeProcessChannel;
+use crate::session::transport::channel::{ClaudeControlGuard, ClaudeProcessChannel};
 use crate::session::transport::inbound::ClaudeInboundRequestId;
 use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 
@@ -77,6 +78,13 @@ pub(super) enum UnsentAnswer {
     KeepPending,
     /// Keep the ask pending for intake's refusal if the grant expires before writing.
     AgentNote(Arc<AgentNoteGrant>),
+    /// Deny on the same request if its tool changed before the first byte.
+    Mcp {
+        /// Whether this approval still belongs to the original call.
+        current: ClaudeControlGuard,
+        /// A substituted answer cannot commit a standing rule.
+        saving: bool,
+    },
     /// A failed hand-off left nobody to retry the refusal.
     StopProcess,
 }
@@ -173,11 +181,7 @@ impl RequestTables {
             })
             .map(|(id, request)| {
                 (
-                    ClaudeInboundRequestId {
-                        wire: id.clone(),
-                        agent_notes: None,
-                        withdrawn: request.let_go.clone(),
-                    },
+                    ClaudeInboundRequestId::held(id.clone(), request.let_go.clone()),
                     request.held.clone(),
                     admission,
                 )
@@ -391,29 +395,23 @@ pub(super) async fn write_answer(
             Some(plan.answer().await.ok_or_else(|| not_held(false))?)
         }
         (None, UnsentAnswer::KeepPending)
-        | (_, UnsentAnswer::StopProcess | UnsentAnswer::AgentNote(_)) => None,
+        | (_, UnsentAnswer::StopProcess | UnsentAnswer::AgentNote(_) | UnsentAnswer::Mcp { .. }) => {
+            None
+        }
     };
     if withdrawn.is_cancelled() || !lock(tables).is_pending(session_id, request_id, admission) {
         return Err(not_held(false));
     }
-    let attempt = match *state {
+    let mut attempt = match *state {
         AnswerState::Ready => {
-            let answer = serde_json::value::to_raw_value(answer)
-                .expect("an answer the daemon composes always serializes");
+            let mut id = ClaudeInboundRequestId::held(request_id.to_owned(), withdrawn.clone());
+            match &unsent {
+                UnsentAnswer::AgentNote(grant) => id.agent_notes = Some(Arc::clone(grant)),
+                UnsentAnswer::Mcp { current, .. } => id.tool = Some(Arc::clone(current)),
+                UnsentAnswer::KeepPending | UnsentAnswer::StopProcess => {}
+            }
             *state = AnswerState::Unconfirmed;
-            channel
-                .answer_inbound_request(
-                    ClaudeInboundRequestId {
-                        wire: request_id.to_owned(),
-                        agent_notes: match &unsent {
-                            UnsentAnswer::AgentNote(grant) => Some(Arc::clone(grant)),
-                            UnsentAnswer::KeepPending | UnsentAnswer::StopProcess => None,
-                        },
-                        withdrawn: withdrawn.clone(),
-                    },
-                    answer,
-                )
-                .await
+            channel.answer_inbound_request(id, raw_answer(answer)).await
         }
         AnswerState::Unconfirmed => ClaudeWriteAttempt::Failed {
             delivery: ClaudeWriteDelivery::Indeterminate,
@@ -424,6 +422,26 @@ pub(super) async fn write_answer(
         },
     };
     drop(verdict);
+    // A tool guard can interrupt an unsent approval. Resolve Claude's original
+    // request with a refusal while still holding the one answer slot. A partial
+    // reply or a provider withdrawal never takes this path.
+    let mut withheld = None;
+    if let UnsentAnswer::Mcp { saving, .. } = &unsent
+        && let ClaudeWriteAttempt::Failed {
+            delivery: ClaudeWriteDelivery::Unsent,
+            cause,
+        } = &attempt
+        && cause.kind() == io::ErrorKind::Interrupted
+        && !withdrawn.is_cancelled()
+        && lock(tables).is_pending(session_id, request_id, admission)
+    {
+        let reason = "Could not confirm this tool's current permissions.";
+        withheld = saving.then_some(reason);
+        let id = ClaudeInboundRequestId::held(request_id.to_owned(), withdrawn.clone());
+        attempt = channel
+            .answer_inbound_request(id, raw_answer(&compose_claude_ask_deny(reason)))
+            .await;
+    }
     match attempt {
         ClaudeWriteAttempt::Written => {}
         ClaudeWriteAttempt::Failed {
@@ -434,9 +452,9 @@ pub(super) async fn write_answer(
                 return Err(not_held(false));
             }
             match unsent {
-                UnsentAnswer::KeepPending | UnsentAnswer::AgentNote(_) => {
-                    *state = AnswerState::Ready
-                }
+                UnsentAnswer::KeepPending
+                | UnsentAnswer::AgentNote(_)
+                | UnsentAnswer::Mcp { .. } => *state = AnswerState::Ready,
                 UnsentAnswer::StopProcess => {
                     if close_recording(tables, session_id, request_id, admission) {
                         channel.terminate().await;
@@ -457,7 +475,15 @@ pub(super) async fn write_answer(
     if !close_recording(tables, session_id, request_id, admission) {
         return Err(not_held(true));
     }
+    if let Some(reason) = withheld {
+        return Err(ProviderRuleNotKeptError::Failed(Box::new(io::Error::other(reason))).into());
+    }
     Ok(())
+}
+
+fn raw_answer(answer: &Value) -> Box<serde_json::value::RawValue> {
+    serde_json::value::to_raw_value(answer)
+        .expect("an answer the daemon composes always serializes")
 }
 
 // Closes the recording `admission` of `request_id`, if it is the one still pending.

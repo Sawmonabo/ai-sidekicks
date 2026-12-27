@@ -41,7 +41,7 @@ use crate::tools::normalize_claude_mcp_status_reply;
 mod routes;
 mod tool_calls;
 
-pub(crate) use tool_calls::{ClaudeCallbackAtRead, ClaudeMcpCallName};
+pub(crate) use tool_calls::{ClaudeCallbackAtRead, ClaudeMcpCallName, ClaudeMcpGrant};
 
 // Each invalidation has its own identity even before effective settings are available.
 type ClaudeMcpDeclarations = Arc<Option<ClaudeMcpRestrictions>>;

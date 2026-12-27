@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::DESCRIPTOR;
 use crate::event_normalizer::CLAUDE_PLAN_EXIT_TOOL_NAME;
 use crate::session::process::account::ClaudeProcessAccount;
+use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudePermissionMode;
 
 /// What arrives on a process's request stream: a request, or Claude Code withdrawing one. It
@@ -38,7 +39,7 @@ pub(crate) enum ClaudeInboundRequestEvent {
 }
 
 /// One occurrence of a wire id. Clones share the reader's withdrawal signal through delivery.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct ClaudeInboundRequestId {
     /// The unchanged id the process expects back.
     pub(crate) wire: String,
@@ -46,15 +47,47 @@ pub(crate) struct ClaudeInboundRequestId {
     pub(crate) withdrawn: CancellationToken,
     /// Set only for an automatic answer to a note request.
     pub(crate) agent_notes: Option<Arc<AgentNoteGrant>>,
+    /// A held tool approval can expire while its reply waits for stdin.
+    pub(crate) tool: Option<ClaudeControlGuard>,
+}
+
+impl PartialEq for ClaudeInboundRequestId {
+    fn eq(&self, other: &Self) -> bool {
+        self.wire == other.wire
+            && self.withdrawn == other.withdrawn
+            && self.agent_notes == other.agent_notes
+            && match (&self.tool, &other.tool) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ClaudeInboundRequestId {}
+
+impl std::fmt::Debug for ClaudeInboundRequestId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClaudeInboundRequestId")
+            .field("wire", &self.wire)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ClaudeInboundRequestId {
     /// Starts tracking one request at the point it is read.
     pub(crate) fn new(wire: String) -> Self {
+        Self::held(wire, CancellationToken::new())
+    }
+
+    /// Answers an existing admission under its original withdrawal token.
+    pub(crate) fn held(wire: String, withdrawn: CancellationToken) -> Self {
         Self {
             wire,
-            withdrawn: CancellationToken::new(),
+            withdrawn,
             agent_notes: None,
+            tool: None,
         }
     }
 }

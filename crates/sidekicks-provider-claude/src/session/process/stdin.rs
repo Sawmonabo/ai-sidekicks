@@ -35,7 +35,7 @@ pub(super) enum LineGuard {
     /// A guarded turn message can be withdrawn until the pipe accepts it.
     Continue(ClaudeContinueWrite, tokio::time::Instant),
     /// The provider withdrew its control request. Even a partial reply must stop.
-    Inbound(CancellationToken),
+    Inbound(CancellationToken, Option<ClaudeControlGuard>),
     /// A private model check needs the original actor until its prompt is sent.
     Hook(HookDispatch),
 }
@@ -50,7 +50,7 @@ impl LineGuard {
             Self::Control(current, token) => {
                 (token.is_cancelled() || !current()).then(|| io::ErrorKind::Interrupted.into())
             }
-            Self::Inbound(token) => token.is_cancelled().then(input_closed),
+            Self::Inbound(token, _) => token.is_cancelled().then(input_closed),
             Self::Hook(dispatch) => dispatch.check().err().map(io::Error::other),
         }
     }
@@ -253,7 +253,7 @@ async fn write_lines<Input>(
         let mut accepted = 0;
         let lost = async {
             match guard {
-                Some(LineGuard::Inbound(token) | LineGuard::Control(_, token)) => {
+                Some(LineGuard::Inbound(token, _) | LineGuard::Control(_, token)) => {
                     token.cancelled().await
                 }
                 Some(LineGuard::Hook(dispatch)) => tokio::select! {
@@ -336,6 +336,16 @@ where
             }
             if let Some(cause) = guard.and_then(LineGuard::refusal) {
                 return Poll::Ready(Some(Err(LineFailure::Withdrawn(cause))));
+            }
+            // A policy change may withhold an unsent approval. Once Claude
+            // has a prefix of this reply only its own withdrawal may cut it.
+            if *written == 0
+                && let Some(LineGuard::Inbound(_, Some(current))) = guard
+                && !current()
+            {
+                return Poll::Ready(Some(Err(LineFailure::Withdrawn(
+                    io::ErrorKind::Interrupted.into(),
+                ))));
             }
             match Pin::new(&mut *input).poll_write(context, &bytes[*written..]) {
                 Poll::Pending => {

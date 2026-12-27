@@ -31,6 +31,7 @@ use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
 
 use crate::hooks::pause::ClaudeHookAnswer;
+use crate::session::mcp_server_readings::ClaudeMcpGrant;
 use crate::session::permissions::{
     ClaudePermissionsError, hold_claude_permission_sends, keep_claude_rule_in_flag_settings,
     read_claude_session_rules,
@@ -68,6 +69,8 @@ pub(crate) struct ClaudeHeldQuestion {
 /// A tool ask the approval pipeline answers, with the input an allow hands back.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudeHeldAsk {
+    /// The original tool selection before waiting for admission and an answer.
+    pub(super) mcp_grant: Option<Arc<ClaudeMcpGrant>>,
     /// The call's input as Claude Code sent it.
     pub(crate) input: Map<String, Value>,
     /// Command allows as proposed on this call, including any grouping.
@@ -429,6 +432,7 @@ mod tests {
     #[test]
     fn a_decline_with_no_reason_carries_words() {
         let ask = ClaudeHeldAsk {
+            mcp_grant: None,
             suggestions: Vec::new(),
             input: Map::new(),
             editable_member: Some("command"),

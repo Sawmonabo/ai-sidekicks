@@ -1,16 +1,20 @@
 //! Matches calls to the server and tool Claude Code reports separately from its delivered name.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::{Value, json};
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_policy::tool_call_approval::ASKING_TOOL_REFUSAL;
 use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
-use sidekicks_provider::driver::mcp_server::status::{McpBindingLifetime, McpServerReading};
+use sidekicks_provider::driver::mcp_server::status::{
+    McpBindingLifetime, McpServerReading, McpToolAnnotations, McpToolOverrides,
+};
 use sidekicks_provider::port::permission_ask::{
     DISABLED_TOOL_REFUSAL, McpToolAsk, McpToolDecision,
 };
+use sidekicks_provider::port::tool_server_route::FrontedConnection;
 use sidekicks_provider::thread_frame_router::SubagentLifecycleEventType;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
@@ -21,12 +25,14 @@ use super::ClaudeMcpServerReadings;
 use crate::delivery::requests::answers::compose_pre_tool_use_allow;
 use crate::frame_routing::ClaudeCallRegistration;
 use crate::hooks::pause::ClaudeHookAnswer;
+use crate::mcp::loads::ClaudeMcpRestrictions;
 use crate::run::start::ClaudeRunStart;
 use crate::session::arrivals::ClaudeRoutedFrame;
 use crate::session::permission_level::claude_level_of_mode;
 use crate::session::state::{
     CLAUDE_THREAD_FRAME_ROUTER_CONFIG, ClaudeToolCallThread, LiveClaudeSession,
 };
+use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::declarations::ClaudeMcpTool;
 
@@ -40,6 +46,17 @@ pub(super) struct ClaudeMcpOpening {
     tool: Option<ClaudeMcpTool>,
     conflicted: bool,
     registration: ClaudeCallRegistration,
+}
+
+/// A held answer belongs to this opening and the connection that served the tool.
+/// The provider may report its native copy and an SDK copy under the same name.
+#[derive(Clone, Debug)]
+pub(crate) struct ClaudeMcpGrant {
+    /// The approval decision's original inputs.
+    pub(crate) tool: McpToolAsk,
+    opening: Option<McpBindingLifetime>,
+    declarations: Weak<Option<ClaudeMcpRestrictions>>,
+    front: Option<Weak<dyn FrontedConnection>>,
 }
 
 /// The original frame and the router's held copy share a single helper registration.
@@ -373,20 +390,20 @@ impl LiveClaudeSession {
 
     /// Reads the tool on its original binding. A missing own name leaves all matching
     /// overrides unresolved, so the person decides even when a standing allow exists.
-    pub(crate) fn mcp_tool_ask(
+    fn capture_mcp_tool(
         &self,
         server: Option<&str>,
         source: Option<&str>,
         call_id: Option<&str>,
         agent_id: Option<&str>,
         delivered: Option<&str>,
-    ) -> Option<McpToolAsk> {
+    ) -> Option<(ClaudeMcpGrant, bool)> {
         let name =
             server.filter(|name| *name != DAEMON_TOOL_SERVER_NAME || source != Some("sdk"))?;
         let server_name = McpServerName::new(name.to_owned()).ok()?;
         let mut readings = lock(&self.mcp_server_readings);
         readings.prune_pending_calls();
-        let tool_name = call_id.and_then(|id| {
+        let opening = call_id.and_then(|id| {
             let calls = match agent_id {
                 Some(helper) => readings
                     .calls
@@ -406,58 +423,70 @@ impl LiveClaudeSession {
                     calls
                 }
             };
-            let tool = calls.get(id)?.tool.as_ref()?;
+            calls.get(id)
+        });
+        let tool_name = opening.and_then(|call| {
+            let tool = call.tool.as_ref()?;
             (tool.delivered.as_str() == delivered?).then(|| tool.name.clone())
         });
         let binding = readings.bindings.get(&server_name).cloned();
-        let overrides = readings
-            .overrides
-            .as_ref()
-            .and_then(|rows| rows.get(&server_name));
-        let setting = overrides.and_then(|rows| {
-            rows.iter()
-                .find(|row| Some(&row.tool_name) == tool_name.as_ref())
-        });
-        let fronted = self.fronted_status(&readings, &server_name);
-        // Never let the native copy answer for the signed-in one or a retired SDK copy run.
-        let wrong_source = (source == Some("sdk")) != fronted.is_some();
-        let switched_off = readings.blocked_for_runs.contains(&server_name)
-            || readings.last_readings.get(name) == Some(&McpServerReading::SwitchedOff);
-        let tools = match &fronted {
-            Some(status) => status.tools.as_ref(),
-            None => readings.tools.get(&server_name),
+        let front = self.fronted_connection(&readings, &server_name);
+        let wrong_source = (source == Some("sdk")) != front.is_some();
+        let mut grant = ClaudeMcpGrant {
+            opening: opening.map(ClaudeMcpOpening::lifetime),
+            declarations: Arc::downgrade(&readings.declarations),
+            front: front.as_ref().map(Arc::downgrade),
+            tool: McpToolAsk {
+                lifetime: readings.lifetimes.get(&server_name).cloned(),
+                binding,
+                server_name,
+                tool_name,
+                enabled: None,
+                approval_mode: None,
+                annotations: McpToolAnnotations::default(),
+            },
         };
-        let annotations = tools
-            .and_then(|tools| {
-                tools
-                    .iter()
-                    .find(|tool| Some(&tool.name) == tool_name.as_ref())
-            })
-            .map_or_default(|tool| tool.annotations);
-        let unresolved =
-            readings.overrides.is_none() || (tool_name.is_none() && overrides.is_some());
-        Some(McpToolAsk {
-            lifetime: readings.lifetimes.get(&server_name).cloned(),
-            binding,
-            server_name,
-            tool_name,
-            enabled: if wrong_source || switched_off {
-                Some(false)
-            } else {
-                setting.and_then(|row| row.enabled)
-            },
-            approval_mode: if unresolved {
-                Some(McpApprovalMode::Prompt)
-            } else {
-                setting.and_then(|row| row.approval_mode)
-            },
-            annotations,
-        })
+        grant.read_annotations(&readings, front.as_deref());
+        if wrong_source || !grant.on_leg(&readings) {
+            grant.tool.enabled = Some(false);
+        } else if let Some(settings) = &readings.overrides {
+            grant.apply(settings);
+        } else {
+            grant.tool.approval_mode = Some(McpApprovalMode::Prompt);
+        }
+        Some((grant, readings.overrides.is_none()))
+    }
+
+    /// Missing status cannot turn an off switch into a one-time approval. A read for
+    /// this call never publishes settings for other tools or authorizes a stale leg.
+    pub(crate) async fn mcp_tool_ask(
+        &self,
+        server: Option<&str>,
+        source: Option<&str>,
+        call_id: Option<&str>,
+        agent_id: Option<&str>,
+        delivered: Option<&str>,
+    ) -> Option<ClaudeMcpGrant> {
+        let (mut grant, unresolved) =
+            self.capture_mcp_tool(server, source, call_id, agent_id, delivered)?;
+        // Until status confirms the new settings, the previous binding can
+        // narrow this decision but cannot authorize a fresh automatic allow.
+        if unresolved
+            && grant.tool.binding.is_some()
+            && grant.tool.enabled != Some(false)
+            && grant
+                .checked(self)
+                .await
+                .is_none_or(|tool| tool.enabled == Some(false))
+        {
+            grant.tool.enabled = Some(false);
+        }
+        Some(grant)
     }
 
     /// Answers an override before the never-ask mode can refuse it. Other modes route the
     /// override through the approval gate even when a native allow would skip it.
-    pub(crate) fn mcp_tool_check(
+    pub(crate) async fn mcp_tool_check(
         &self,
         server: Option<&str>,
         source: Option<&str>,
@@ -466,7 +495,10 @@ impl LiveClaudeSession {
         delivered: Option<&str>,
         mode: ClaudePermissionMode,
     ) -> Value {
-        let Some(tool) = self.mcp_tool_ask(server, source, call_id, agent_id, delivered) else {
+        let Some(ClaudeMcpGrant { tool, .. }) = self
+            .mcp_tool_ask(server, source, call_id, agent_id, delivered)
+            .await
+        else {
             return json!({});
         };
         let mut decision = tool.decision();
@@ -499,5 +531,147 @@ impl LiveClaudeSession {
             reason: refusal.to_owned(),
         })
         .expect("a hook refusal of strings always serializes")
+    }
+}
+
+impl ClaudeMcpGrant {
+    fn on_leg(&self, readings: &ClaudeMcpServerReadings) -> bool {
+        let name = &self.tool.server_name;
+        !readings.is_ended
+            && self.tool.is_current()
+            // A changed declaration needs a confirmed reading of the same
+            // binding before it can accept an outstanding answer.
+            && (readings.overrides.is_some()
+                || self.declarations.ptr_eq(&Arc::downgrade(&readings.declarations)))
+            && self
+                .opening
+                .as_ref()
+                .is_none_or(McpBindingLifetime::is_current)
+            && readings.bindings.get(name) == self.tool.binding.as_ref()
+            && readings.lifetimes.get(name) == self.tool.lifetime.as_ref()
+            && !readings.blocked_for_runs.contains(name)
+            && readings.last_readings.get(name.as_str()) != Some(&McpServerReading::SwitchedOff)
+    }
+
+    fn read_annotations(
+        &mut self,
+        readings: &ClaudeMcpServerReadings,
+        front: Option<&dyn FrontedConnection>,
+    ) {
+        let fronted = front.map(FrontedConnection::status);
+        let tools = match &fronted {
+            Some(status) => status.tools.as_ref(),
+            None => readings.tools.get(&self.tool.server_name),
+        };
+        self.tool.annotations = tools
+            .and_then(|tools| {
+                tools
+                    .iter()
+                    .find(|tool| Some(&tool.name) == self.tool.tool_name.as_ref())
+            })
+            .map_or_default(|tool| tool.annotations);
+    }
+
+    fn apply(&mut self, settings: &McpToolOverrides) {
+        let overrides = settings.get(&self.tool.server_name);
+        let setting = overrides.and_then(|rows| {
+            rows.iter()
+                .find(|row| Some(&row.tool_name) == self.tool.tool_name.as_ref())
+        });
+        self.tool.enabled = setting.and_then(|row| row.enabled);
+        self.tool.approval_mode = if self.tool.tool_name.is_none() && overrides.is_some() {
+            Some(McpApprovalMode::Prompt)
+        } else {
+            setting.and_then(|row| row.approval_mode)
+        };
+    }
+
+    // A tool edit does not take the rule writer. Read the original binding again at
+    // approval, even when a cached status still reports the earlier override.
+    async fn checked(&self, live: &LiveClaudeSession) -> Option<McpToolAsk> {
+        let name = &self.tool.server_name;
+        let mut current = self.clone();
+        let declarations = Arc::clone(&lock(&live.mcp_server_readings).declarations);
+        if let Some(binding) = &self.tool.binding {
+            let sink = live.spawn_bound_legs.on_mcp_server_status.as_ref()?;
+            let settings = sink
+                .read_tool_overrides(HashMap::from([(name.clone(), binding.clone())]))
+                .await
+                .ok()?;
+            if settings.lifetimes.get(name) != self.tool.lifetime.as_ref() {
+                return None;
+            }
+            current.apply(&settings.overrides);
+        }
+        let readings = lock(&live.mcp_server_readings);
+        if !readings.is_current(&declarations) {
+            // Only an equivalent, confirmed reading can supersede the one we began with.
+            let mut refreshed = self.clone();
+            refreshed.apply(readings.overrides.as_ref()?);
+            if refreshed.tool != current.tool {
+                return None;
+            }
+        }
+        current.confirm(live, &readings)
+    }
+
+    fn confirm(
+        mut self,
+        live: &LiveClaudeSession,
+        readings: &ClaudeMcpServerReadings,
+    ) -> Option<McpToolAsk> {
+        if !self.on_leg(readings) {
+            return None;
+        }
+        let front = live.fronted_connection(readings, &self.tool.server_name);
+        match (&self.front, &front) {
+            (Some(expected), Some(front)) if expected.ptr_eq(&Arc::downgrade(front)) => {}
+            (None, None) => {}
+            _ => return None,
+        }
+        self.read_annotations(readings, front.as_deref());
+        Some(self.tool)
+    }
+
+    fn permits(&self, current: &McpToolAsk, saving: bool) -> bool {
+        let decision = current.decision();
+        decision != McpToolDecision::Disabled
+            && (!saving || current.can_remember())
+            && (decision == self.tool.decision()
+                || decision == McpToolDecision::Allow
+                || self.tool.decision() == McpToolDecision::Ask)
+    }
+
+    /// Check the stored decision once after the card wait. The stdin writer also
+    /// checks any live change before the first byte, without a store or provider read.
+    pub(crate) async fn answer_guard(
+        self: &Arc<Self>,
+        live: &Arc<LiveClaudeSession>,
+        saving: bool,
+    ) -> ClaudeControlGuard {
+        if self
+            .checked(live)
+            .await
+            .is_none_or(|tool| !self.permits(&tool, saving))
+        {
+            return Arc::new(|| false);
+        }
+        let grant = Arc::clone(self);
+        let live = Arc::downgrade(live);
+        Arc::new(move || {
+            let Some(live) = live.upgrade() else {
+                return false;
+            };
+            let readings = lock(&live.mcp_server_readings);
+            let mut current = (*grant).clone();
+            if let Some(settings) = &readings.overrides {
+                current.apply(settings);
+            } else {
+                current.tool.approval_mode = Some(McpApprovalMode::Prompt);
+            }
+            current
+                .confirm(&live, &readings)
+                .is_some_and(|tool| grant.permits(&tool, saving))
+        })
     }
 }

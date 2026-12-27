@@ -295,6 +295,15 @@ impl ClaudeProcessChannel for ScriptedChannel {
             }
             .boxed();
         }
+        if request_id.tool.is_some_and(|current| !current()) {
+            return async {
+                ClaudeWriteAttempt::Failed {
+                    delivery: ClaudeWriteDelivery::Unsent,
+                    cause: io::ErrorKind::Interrupted.into(),
+                }
+            }
+            .boxed();
+        }
         let answer = serde_json::from_str(answer.get()).expect("an answer is JSON");
         self.record(ScriptedWrite::Answer {
             request_id: request_id.wire,

@@ -97,7 +97,23 @@ impl ClaudeInboundRequests {
         };
         let edit_follow_up = (reading.action.command_syntax() == Some(CommandSyntax::PowerShell))
             .then_some(ApprovalEditFollowUp::CheckAgain);
+        let mcp_grant = session
+            .live
+            .mcp_tool_ask(
+                ask.mcp_server
+                    .as_ref()
+                    .and_then(|server| server.name.as_deref()),
+                ask.mcp_server
+                    .as_ref()
+                    .and_then(|server| server.source.as_deref()),
+                tool_call_id.as_deref(),
+                ask.agent_id.as_deref(),
+                Some(&tool_name),
+            )
+            .await;
+        let mcp_tool = mcp_grant.as_ref().map(|grant| grant.tool.clone());
         let held = HeldRequest::Ask(ClaudeHeldAsk {
+            mcp_grant: mcp_grant.map(Arc::new),
             edit_follow_up,
             suggestions,
             input: input.clone(),
@@ -138,17 +154,6 @@ impl ClaudeInboundRequests {
             Err(AdmitRefusal::LetGo) => return,
         };
         let port = self.dependencies.permission_asks.require_port().cloned();
-        let mcp_tool = session.live.mcp_tool_ask(
-            ask.mcp_server
-                .as_ref()
-                .and_then(|server| server.name.as_deref()),
-            ask.mcp_server
-                .as_ref()
-                .and_then(|server| server.source.as_deref()),
-            tool_call_id.as_deref(),
-            ask.agent_id.as_deref(),
-            Some(&tool_name),
-        );
         let cannot_remember = mcp_tool.as_ref().is_some_and(|tool| !tool.can_remember())
             || ((tool_name == CLAUDE_SHELL_TOOL_NAME || reading.action.command_line().is_some())
                 && command_rule.is_none());
