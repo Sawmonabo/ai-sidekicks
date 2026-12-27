@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useState, useSyncExternalStore } from "react";
 
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -17,6 +18,7 @@ export function DeliveredMessage({
   ...card
 }: MessageRowProps & { readonly session: SessionStore }): React.JSX.Element {
   const { row } = card;
+  const locked = useConversationLock() !== undefined;
   const restore = sessionRestore(session, usePlatformBridge());
   const prompt = useRestorePrompt(session, row.cursor);
   const [fork, setFork] = useState(false);
@@ -77,12 +79,22 @@ export function DeliveredMessage({
             Fork
           </button>
           {cloud === undefined ? (
-            <button type="button" className="meridian-icon-action" onClick={() => begin(true)}>
+            <button
+              type="button"
+              className="meridian-icon-action"
+              disabled={locked}
+              onClick={() => begin(true)}
+            >
               <Glyph name="pencil" />
               Edit
             </button>
           ) : null}
-          <button type="button" className="meridian-icon-action" onClick={() => begin(false)}>
+          <button
+            type="button"
+            className="meridian-icon-action"
+            disabled={locked}
+            onClick={() => begin(false)}
+          >
             <Glyph name="undo" />
             Undo
           </button>

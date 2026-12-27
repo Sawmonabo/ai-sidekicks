@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import type { SessionRestorePreviewResponse } from "@ai-sidekicks/contracts/session/restore";
 import type { RestoreReading } from "#renderer/lib/restore.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
@@ -20,6 +21,7 @@ export interface RestorePromptProps {
 /** In-place undo, edit and restart agreement. No files or processes change on dismissal. */
 export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | null {
   const { reading, onCancel, onConfirm } = props;
+  const locked = useConversationLock() !== undefined;
   const { question, phase, failure } = reading;
   const failed =
     failure === undefined ? null : (
@@ -109,7 +111,7 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
           <label>
             <input
               type="checkbox"
-              disabled={busy}
+              disabled={busy || locked}
               checked={request.includeAlsoChanged.length > 0}
               onChange={(event) => props.onInclude(event.currentTarget.checked)}
             />
@@ -135,7 +137,7 @@ export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | nu
           </button>
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || locked}
             className={`meridian-action-button meridian-action-button--compact ${props.isOnMessage ? "meridian-accent-fill" : "meridian-action-button--raised"}`}
             onClick={onConfirm}
           >

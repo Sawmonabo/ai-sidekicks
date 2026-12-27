@@ -3,6 +3,9 @@
 // cause again, so no read is coming. A failed first read says the session could not load.
 // `Try again` retries the session and its failed dependent reads together.
 
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
+import { terminalStatus } from "#renderer/lib/conversation-status.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
@@ -35,6 +38,7 @@ export interface SessionCatchUpLineProps {
  */
 export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.Element | null {
   const clock = useClock();
+  const lock = useConversationLock();
   const isInitialized = useSessionInitialized(props.sessionStore);
   const degradedCause = useSessionDegradedCause(props.sessionStore);
   const isReplaying = useSessionStore(props.sessionStore, readIsReplaying);
@@ -55,7 +59,23 @@ export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.El
     clock,
   );
   if (words === undefined) {
-    return null;
+    if (lock?.writer !== "unverified") return null;
+    const reason = terminalStatus(lock);
+    return (
+      <AnnouncedLine
+        element="div"
+        className="meridian-session-screen__status"
+        words={reason}
+        politeness="polite"
+      >
+        <Glyph name="lock" />
+        <span>{reason}</span>
+        <TryAgainButton
+          disabled={isRetrying}
+          onPress={() => props.onTryAgain(props.sessionStore.sessionId)}
+        />
+      </AnnouncedLine>
+    );
   }
   const failureWords = FAILURE_WORDS[words];
   const isFailed = failureWords !== undefined;

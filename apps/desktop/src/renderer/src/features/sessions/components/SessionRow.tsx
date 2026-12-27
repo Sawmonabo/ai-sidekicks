@@ -1,3 +1,4 @@
+import { terminalStatus } from "#renderer/lib/conversation-status.js";
 import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
 import { SessionPositions } from "../hooks/useSessionPositions.js";
 import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
@@ -55,7 +56,13 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
       ...target
     } = props;
     const unseen = activity === "done" && hasUnseenCompletion;
-    const { sessionId, state } = row;
+    const { sessionId, state, conversation } = row;
+    const terminal =
+      conversation === undefined || conversation.writer === "available"
+        ? undefined
+        : conversation.writer === "external"
+          ? `Claude in the terminal · ${terminalStatus(conversation)}`
+          : terminalStatus(conversation);
     const position = useContext(SessionPositions)?.get(sessionId);
     const { perform, dragging, setEdit, isDirectoryCurrent } = useSessionActions();
     const menu = useRowMenu(sessionRowKey(sessionId), isDirectoryCurrent);
@@ -155,9 +162,16 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                   {text}
                 </span>
               </HoverLabel>
+              {terminal === undefined ? null : (
+                <HoverLabel text={terminal} textRole="spoken">
+                  <span className="meridian-session-row__indicator">
+                    <Glyph name="lock" />
+                  </span>
+                </HoverLabel>
+              )}
               {row.muted ? (
                 <HoverLabel text="Notifications muted" textRole="spoken">
-                  <span className="meridian-session-row__muted">
+                  <span className="meridian-session-row__indicator">
                     <Glyph name="bell-off" />
                   </span>
                 </HoverLabel>
@@ -167,6 +181,7 @@ export const SessionRow: MemoExoticComponent<(props: SessionRowProps) => React.J
                 {isBeside ? "On screen in another view, " : ""}
                 {unseen ? "Unseen, " : ""}
                 {STATUS_DOT_WORDS[activity]}
+                {terminal === undefined ? "" : `, ${terminal}`}
                 {row.muted ? ", notifications muted" : ""}
               </span>
             </button>

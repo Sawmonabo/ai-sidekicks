@@ -4,6 +4,7 @@
 // with no history, so the write happens only into a blank line and otherwise waits for an explicit
 // decision. Blankness is decided by trimming; the text itself is never trimmed.
 
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useCallback, useMemo, useState } from "react";
 
 import { useRegisterCommands } from "#renderer/registries/commands/hooks/useRegisterCommands.js";
@@ -56,6 +57,7 @@ export function useWorkflowStartPrefill(options: {
   readonly draftKey: string;
 }): WorkflowStartPrefillPrompt {
   const { draftStore, draftKey } = options;
+  const locked = useConversationLock() !== undefined;
   const [displacedText, setDisplacedText] = useState<string | undefined>(undefined);
 
   const writePrefill = useCallback(() => {
@@ -64,24 +66,27 @@ export function useWorkflowStartPrefill(options: {
   }, [draftStore, draftKey]);
 
   const commands = useMemo<readonly CommandDefinition[]>(
-    () => [
-      {
-        id: WORKFLOW_COMMAND_ROOT,
-        title: WORKFLOW_COMMAND_TITLE,
-        group: WORKFLOW_START_COMMAND_GROUP,
-        when: WHEN_SESSION_ACTIVE,
-        keywords: ["workflow", "start", "run"],
-        run: () => {
-          const decision = decideWorkflowStartPrefill(draftStore.read(draftKey)?.text ?? "");
-          if (decision.status === "prefill") {
-            writePrefill();
-            return;
-          }
-          setDisplacedText(decision.displacedText);
-        },
-      },
-    ],
-    [draftStore, draftKey, writePrefill],
+    () =>
+      locked
+        ? []
+        : [
+            {
+              id: WORKFLOW_COMMAND_ROOT,
+              title: WORKFLOW_COMMAND_TITLE,
+              group: WORKFLOW_START_COMMAND_GROUP,
+              when: WHEN_SESSION_ACTIVE,
+              keywords: ["workflow", "start", "run"],
+              run: () => {
+                const decision = decideWorkflowStartPrefill(draftStore.read(draftKey)?.text ?? "");
+                if (decision.status === "prefill") {
+                  writePrefill();
+                  return;
+                }
+                setDisplacedText(decision.displacedText);
+              },
+            },
+          ],
+    [draftStore, draftKey, writePrefill, locked],
   );
   useRegisterCommands(WORKFLOW_START_COMMAND_OWNER, commands);
 

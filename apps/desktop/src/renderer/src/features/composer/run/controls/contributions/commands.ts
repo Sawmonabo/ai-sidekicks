@@ -41,6 +41,8 @@ export interface RunControlCommandRun {
 export interface RunControlCommandInput {
   /** The run the palette acts on, once the live stream has described it. */
   readonly run: RunControlCommandRun | undefined;
+  /** Resume must wait while the conversation is open in a terminal. */
+  readonly locked?: boolean;
   /** The one dispatcher and its in-flight latch. */
   readonly dispatchState: RunControlDispatchState;
   /** Inline buttons own a local line. The palette takes its refusal through the command sink. */
@@ -50,11 +52,12 @@ export interface RunControlCommandInput {
 /** One row per control the run offers, in the row's own order; none with no run. */
 export function runControlCommandRows(
   run: RunControlCommandRun | undefined,
+  locked = false,
 ): readonly RunControlCommandRow[] {
   if (run === undefined) {
     return [];
   }
-  return offeredRunControls(run.state).map((control) => ({
+  return offeredRunControls(run.state, locked).map((control) => ({
     runId: run.runId,
     control,
     title: RUN_CONTROL_PRESENTATION[control].title,
@@ -75,7 +78,7 @@ export async function dispatchRunControlCommand(
   if (
     run === undefined ||
     run.runId !== row.runId ||
-    !offeredRunControls(run.state).includes(row.control)
+    !offeredRunControls(run.state, input.locked).includes(row.control)
   ) {
     return;
   }

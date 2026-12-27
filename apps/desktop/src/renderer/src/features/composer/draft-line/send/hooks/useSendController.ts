@@ -22,6 +22,8 @@
 // earlier session does not find a latch held by a parked call. The history walk is held here, and
 // the unsent body lives only in the supplied `DraftStore`.
 
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useCallback, useContext, useMemo } from "react";
 
 import type { AgentQueueItemCreateRequest, QueueItemId } from "@ai-sidekicks/contracts/run/queue";
@@ -71,6 +73,11 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     recognizeConsoleCommand,
   } = dependencies;
   const answering = useQuestionForMessage();
+  const lock = useLatestRef(useConversationLock());
+  const isBlocked = useCallback(
+    () => lock.current !== undefined || leadChangeFor(sessionStore).snapshot().isWriting,
+    [lock, sessionStore],
+  );
   const sections = useContext(ProviderSectionsContext)?.state;
   const router = useMemo(
     () =>
@@ -261,7 +268,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
               draftStore.read(draftKey) !== line ||
               heldDraft.snapshot().extras !== picks ||
               sessionStore.composerRequests.editSnapshot() !== undefined ||
-              leadChangeFor(sessionStore).snapshot().isWriting ||
+              isBlocked() ||
               staging?.picking !== undefined
             ) {
               return;
@@ -294,6 +301,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     [
       bridge,
       router,
+      isBlocked,
       draftKey,
       visit,
       draftStore,
@@ -314,7 +322,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
   );
 
   const send = useCallback(async () => {
-    if (leadChangeFor(sessionStore).snapshot().isWriting) {
+    if (isBlocked()) {
       return;
     }
     if (staging?.picking !== undefined) {
@@ -324,7 +332,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         !(await staging.picking) ||
         draftStore.read(draftKey) !== before ||
         sessionStore.composerRequests.editSnapshot() !== editing ||
-        leadChangeFor(sessionStore).snapshot().isWriting
+        isBlocked()
       ) {
         return;
       }
@@ -361,11 +369,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         sessionStore.sentMessages.confirm(
           reportedMessages(selectTranscript(sessionStore.snapshot()), reply.value.items),
         );
-        if (
-          !unchanged ||
-          leadChangeFor(sessionStore).snapshot().isWriting ||
-          staging?.picking !== undefined
-        ) {
+        if (!unchanged || isBlocked() || staging?.picking !== undefined) {
           return;
         }
       } finally {
@@ -400,7 +404,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       if (copies.length > 0) {
         const results = await Promise.all(copies.map((copy) => copy.copy));
         if (
-          leadChangeFor(sessionStore).snapshot().isWriting ||
+          isBlocked() ||
           results.some(
             (result) => !result?.length || result.some((part) => part.status !== "staged"),
           ) ||
@@ -459,6 +463,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     }
   }, [
     answering,
+    isBlocked,
     bridge,
     draftKey,
     draftStore,

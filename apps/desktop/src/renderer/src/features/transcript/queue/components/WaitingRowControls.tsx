@@ -7,6 +7,7 @@
 // under it. A refused act reads `Couldn't <act>` under the row. A send the service has not
 // answered yet has no item to act on, so it carries none of them.
 
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useContext } from "react";
 import { Menu } from "@base-ui/react/menu";
 import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
@@ -200,6 +201,7 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
 }
 
 function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | null {
+  const locked = useConversationLock() !== undefined;
   const { rowKey } = props;
   const { item } = props.waitingRow;
   const { queue, composerRequests, refusal, runAct } = props.waitingRows;
@@ -253,14 +255,14 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
     <>
       <p className="meridian-waiting-row__notice">
         <span className="meridian-waiting-row__not-delivered">{NOT_DELIVERED_WORDS}</span> ·{" "}
-        <TryAgainButton word="Retry" disabled={isPending || offline} onPress={retry} />
+        <TryAgainButton word="Retry" disabled={locked || isPending || offline} onPress={retry} />
         {edit === undefined ? null : (
           <>
             {" · "}
             <button
               type="button"
               className="meridian-clickable-word"
-              disabled={isPending || (offline && failed === undefined)}
+              disabled={locked || isPending || (offline && failed === undefined)}
               onClick={edit}
             >
               Edit
@@ -286,11 +288,12 @@ function WaitingRowAction(props: {
   readonly isPending: boolean;
   readonly onPress: () => void;
 }): React.JSX.Element {
+  const locked = useConversationLock() !== undefined;
   return (
     <button
       type="button"
       className="meridian-icon-action meridian-waiting-row__action"
-      disabled={props.isPending}
+      disabled={props.isPending || (locked && (props.word === "Send now" || props.word === "Edit"))}
       aria-busy={props.isPending}
       onClick={props.onPress}
     >

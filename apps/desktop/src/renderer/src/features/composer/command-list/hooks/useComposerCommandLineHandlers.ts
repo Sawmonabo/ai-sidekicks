@@ -3,6 +3,7 @@
 // line through them, and the command list sends a picked row through Send when its command is one
 // of them.
 
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useCallback, useContext, useMemo, useState } from "react";
 import type { SessionCommandAnswer } from "@ai-sidekicks/contracts/session/controls/methods";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -50,9 +51,10 @@ export function useComposerCommandLineHandlers(
   const dismissAnswer = useCallback(() => setAnswer(undefined), []);
   const { bridge, workflowStartOperations, sessionContext } = input;
   const sessionId = readSessionId(input.sessionId);
+  const locked = useConversationLock() !== undefined;
   const commands = useMemo(
-    () => (sessionId === undefined ? [] : [compactCommandDefinition(bridge, sessionId)]),
-    [bridge, sessionId],
+    () => (locked || sessionId === undefined ? [] : [compactCommandDefinition(bridge, sessionId)]),
+    [bridge, locked, sessionId],
   );
   useRegisterCommands("composer-compaction", commands);
   const destinations = useContext(SessionDestinationsContext);

@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { Fragment, type ReactNode } from "react";
 import type { ProviderUsageAccount } from "@ai-sidekicks/contracts/provider/account/methods";
 import type { UsageLimitAction } from "@ai-sidekicks/contracts/session/controls/events";
@@ -17,6 +18,7 @@ export function UsageActions({
   readonly event: NonNullable<SystemMessageContent["usage"]>;
 }): ReactNode {
   const bridge = usePlatformBridge();
+  const locked = useConversationLock() !== undefined;
   const { account, card, occurrence } = event.notice;
   if (!card || (!card.canContinue && card.actions.length === 0)) return null;
   return (
@@ -31,6 +33,7 @@ export function UsageActions({
         <LimitButton
           first={card.actions.length === 0}
           label="Continue with Luna Reserve"
+          disabled={locked}
           act={async () => {
             const reply = await callDaemon(bridge, "session.usage.respond", {
               sessionId: event.sessionId,

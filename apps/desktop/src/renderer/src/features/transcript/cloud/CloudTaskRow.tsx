@@ -1,6 +1,7 @@
 import { useContext, useState } from "react";
 import type { CloudTaskLink, CloudWork } from "@ai-sidekicks/contracts/cloud";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -43,6 +44,7 @@ export function CloudTaskRow({
   const task = tasks.get(taskId);
   const location = `bringBack:${taskId}`;
   const prompt = useRestorePrompt(session, location);
+  const locked = useConversationLock() !== undefined;
   const [attempt, setAttempt] = useState(1);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
@@ -168,6 +170,7 @@ export function CloudTaskRow({
           <button
             type="button"
             className="meridian-clickable-word"
+            disabled={locked}
             onClick={() => {
               void sessionRestore(session, bridge).begin({
                 location,

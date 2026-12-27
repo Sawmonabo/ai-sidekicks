@@ -14,10 +14,11 @@ export type PaletteRunControl = Exclude<RunControl, "steer" | "fasterModelRetry"
  * The controls a run in `state` offers, decided in one place so the palette and the row cannot
  * disagree. A pending pause can be released before the current step finishes.
  */
-export function offeredRunControls(state: RunState): readonly PaletteRunControl[] {
+export function offeredRunControls(state: RunState, locked = false): readonly PaletteRunControl[] {
   if (!isLiveRunState(state)) {
     return [];
   }
-  if (state === "paused" || state === "pausing") return ["resume", "interrupt"];
+  if (state === "paused" || state === "pausing")
+    return locked ? ["interrupt"] : ["resume", "interrupt"];
   return state === "running" ? ["pause", "interrupt"] : ["interrupt"];
 }

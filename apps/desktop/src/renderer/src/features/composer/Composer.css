@@ -12,6 +12,20 @@
   border-radius: inherit;
 }
 
+.meridian-composer[inert] {
+  opacity: 0.55;
+}
+
+.meridian-composer__owner {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-3) var(--meridian-space-4);
+  border-block-end: 1px solid var(--meridian-edge);
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
+}
+
 .meridian-composer__sent-match {
   max-height: calc(var(--meridian-space-8) * 3);
   overflow: auto;

@@ -1,3 +1,5 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useState, useSyncExternalStore } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -25,6 +27,8 @@ export function TurnRetry({
   readonly waiting: WaitingRowsChannel;
 }): React.JSX.Element | null {
   const bridge = usePlatformBridge();
+  const locked = useConversationLock() !== undefined;
+  const lock = useLatestRef(locked);
   const { turn, cause } = retry;
   const { runId } = turn;
   const queue = useSyncExternalStore(waiting.subscribe, waiting.retryQueue);
@@ -51,12 +55,13 @@ export function TurnRetry({
   };
   const canRetry = useSessionStore(session, current);
   if (!canRetry || !queue || accepted) return null;
-  const busy = queue.pendingItemIds.has(runId);
+  const busy = locked || queue.pendingItemIds.has(runId);
   const send = (speed?: string): void => {
     setFailure(undefined);
     void queue
       .actOnItem(runId, async () => {
         const input = await readTurnInput(bridge, session, turn);
+        if (lock.current) return;
         if (!input || !current(session.snapshot()) || waiting.retryQueue() === undefined) {
           setFailure("This turn can no longer be retried.");
           return;

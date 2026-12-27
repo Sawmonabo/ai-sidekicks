@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
 
 import {
@@ -62,6 +63,7 @@ export function SessionLeadProvider(
   },
 ): React.JSX.Element {
   const { bridge, sessionId } = props;
+  const locked = useConversationLock() !== undefined;
   const clock = useClock();
   const sections = useProviderSections();
   const feed = agentListFeedFor(bridge);
@@ -134,7 +136,7 @@ export function SessionLeadProvider(
     act: string,
     request: Omit<AgentConfigUpdateRequest, "agentId">,
   ): Promise<boolean> => {
-    if (lead === undefined) return Promise.resolve(false);
+    if (locked || lead === undefined) return Promise.resolve(false);
     return changes.write(act, () =>
       callDaemon(bridge, "agent.config.update", { agentId: lead.agentId, ...request }),
     );
@@ -148,13 +150,14 @@ export function SessionLeadProvider(
       : {
           name: providerNameOf(sections, target),
           isWriting: change.isWriting,
-          interrupt: pending.interruptRequested
-            ? undefined
-            : () =>
-                void configure("interrupt and switch", {
-                  ...pending.pendingAxes,
-                  interruptAndSwitch: true,
-                }),
+          interrupt:
+            locked || pending.interruptRequested
+              ? undefined
+              : () =>
+                  void configure("interrupt and switch", {
+                    ...pending.pendingAxes,
+                    interruptAndSwitch: true,
+                  }),
         };
   return (
     <ComposerLeadContext
@@ -168,6 +171,7 @@ export function SessionLeadProvider(
 /** Show only the live binding, including the provider's observed effort and speed after a change. */
 export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Element {
   const { bridge, sessionId, heldDraft } = props;
+  const locked = useConversationLock() !== undefined;
   const held = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
   const { lead, controls, agents, feed, change, configure } = useComposerLead();
   const binding = lead?.binding;
@@ -218,7 +222,7 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
       sessionMode={controls.resolved?.sessionMode}
       permissionLevel={controls.resolved?.permissionLevel}
       resolved={controls.resolved}
-      disabled={lead === undefined || change.isWriting}
+      disabled={locked || lead === undefined || change.isWriting}
       hasFailed={controls.failure !== undefined}
       sectionOf={controls.sectionOf}
       catalog={controls.catalog}

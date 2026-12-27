@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useContext, useMemo, useSyncExternalStore } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -87,7 +88,8 @@ export function LeadWorkingLine(
       ),
   );
   const providerSwitch = useContext(ComposerLeadContext)?.providerSwitch;
-  const controls = runControlCommandRows(run);
+  const locked = useConversationLock() !== undefined;
+  const controls = runControlCommandRows(run, locked);
   const compacting = useSyncExternalStore(
     sessionContext.subscribe,
     sessionContext.readNewest,
@@ -126,7 +128,7 @@ export function LeadWorkingLine(
     sessionStore,
     dispatchState,
     run: live,
-    hold: providerSwitch === undefined ? hold : undefined,
+    hold: !locked && providerSwitch === undefined ? hold : undefined,
     beginFeedback,
   });
   const retrying = useProviderRetry(sessionStore, live?.runId);
@@ -275,7 +277,7 @@ export function LeadWorkingLine(
               (providerSwitch.interrupt === undefined || providerSwitch.isWriting)) ||
             dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control)),
           press: () => {
-            void dispatchRunControlCommand(row, { run, dispatchState, beginFeedback });
+            void dispatchRunControlCommand(row, { run, locked, dispatchState, beginFeedback });
           },
         }))}
       >

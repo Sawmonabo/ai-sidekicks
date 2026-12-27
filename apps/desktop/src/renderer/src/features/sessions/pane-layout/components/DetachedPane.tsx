@@ -1,3 +1,4 @@
+import { ConversationLockContext } from "#renderer/hooks/useConversationLock.js";
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { PaneEdgeDragContext } from "#renderer/components/PaneEdge/drag-context.js";
 import { usePaneEdgeDrag } from "#renderer/components/PaneEdge/hooks/usePaneEdgeDrag.js";
@@ -97,23 +98,28 @@ export function DetachedPane({
           }}
         >
           <ViewDismissalsContext value={dismissals.view}>
-            <RunningCommands bridge={bridge} sessionStore={showCommands ? sessionStore : undefined}>
-              <PaneBody
-                descriptor={descriptor}
-                context={{
-                  ...address,
-                  paneId: windowId,
-                  isPassive,
-                  restoredReview,
-                  bridge,
-                  frameStore,
-                  sessionStore,
-                  uiStateStore,
-                  draftStore,
-                }}
-                isSessionOpen={sessionStore !== undefined}
-              />
-            </RunningCommands>
+            <ConversationLockContext value={entry?.conversation}>
+              <RunningCommands
+                bridge={bridge}
+                sessionStore={showCommands ? sessionStore : undefined}
+              >
+                <PaneBody
+                  descriptor={descriptor}
+                  context={{
+                    ...address,
+                    paneId: windowId,
+                    isPassive,
+                    restoredReview,
+                    bridge,
+                    frameStore,
+                    sessionStore,
+                    uiStateStore,
+                    draftStore,
+                  }}
+                  isSessionOpen={sessionStore !== undefined}
+                />
+              </RunningCommands>
+            </ConversationLockContext>
             {address.kind === "diff" && sessionStore && (
               <ArtifactReader
                 key={sessionStore.sessionId}

@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useState } from "react";
 import type { LowerCreditChoice } from "@ai-sidekicks/contracts/session/controls/events";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -15,6 +16,7 @@ export function LowerCreditActions({
   readonly offer: NonNullable<SystemMessageContent["lowerCredit"]>;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
+  const locked = useConversationLock() !== undefined;
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<string>();
   const answer = async (choice: LowerCreditChoice) => {
@@ -45,7 +47,7 @@ export function LowerCreditActions({
           <button
             className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
             type="button"
-            disabled={pending || offer.applying}
+            disabled={locked || pending || offer.applying}
             onClick={() => void answer("switch")}
           >
             Switch to {offer.displayName}

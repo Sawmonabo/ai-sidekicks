@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import type { SessionSnapshotListResponse } from "@ai-sidekicks/contracts/session/restore";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
@@ -45,6 +46,7 @@ function SnapshotList({ session }: { readonly session: SessionStore }): React.JS
   const clock = useClock();
   const bridge = usePlatformBridge();
   const prompt = useRestorePrompt(session, SNAPSHOTS);
+  const locked = useConversationLock() !== undefined;
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,
     session,
@@ -115,6 +117,7 @@ function SnapshotList({ session }: { readonly session: SessionStore }): React.JS
             <button
               type="button"
               className="meridian-clickable-word"
+              disabled={locked}
               onClick={() => {
                 void sessionRestore(session, bridge).begin({
                   location: SNAPSHOTS,

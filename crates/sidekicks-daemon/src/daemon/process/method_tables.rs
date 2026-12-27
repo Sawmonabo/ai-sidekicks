@@ -361,13 +361,14 @@ pub(crate) fn register_method_tables(
         Arc::clone(&services.session_search.index),
     )?;
     register_import_methods(builder, services.imports)?;
-    register_session_list(builder, services.list_feed)?;
+    register_session_list(builder, Arc::clone(&services.list_feed))?;
     register_mcp_methods(builder, services.mcp_methods)?;
     register_session_event_subscribe(builder, services.event_log)?;
     register_session_draft(builder, Arc::clone(&services.drafts))?;
     register_session_read(
         builder,
         services.sessions,
+        services.list_feed,
         Arc::clone(&services.drafts),
         Arc::clone(&services.staged_attachments) as Arc<dyn StagedAttachments>,
         Arc::clone(&services.inbox_addresses),

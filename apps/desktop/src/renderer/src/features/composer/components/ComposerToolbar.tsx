@@ -1,6 +1,7 @@
 // The composer's toolbar: the chips and Attach its host hands in, and the context ring, drawn from
 // the session's one context reading the composer follows, whether or not a run is addressed.
 
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 import { useSyncExternalStore } from "react";
 import { leadChangeFor } from "../chips/lead-change.js";
@@ -21,6 +22,7 @@ export type ComposerToolbarProps = ComposerProps & {
 /** The composer's toolbar: its chips, Attach, and how full the conversation is. */
 export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element {
   const { sessionContext } = props;
+  const locked = useConversationLock() !== undefined;
   const changes = leadChangeFor(props.sessionStore);
   const { isWriting } = useSyncExternalStore(changes.subscribe, changes.snapshot);
   const contextReading = useSyncExternalStore(
@@ -35,7 +37,7 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
       compaction={props.compaction}
       contextReading={contextReading}
       onBoundChange={
-        contextReading === undefined || windowTokens === undefined || isWriting
+        locked || contextReading === undefined || windowTokens === undefined || isWriting
           ? undefined
           : (percent) =>
               void changes.write("change compaction", () =>

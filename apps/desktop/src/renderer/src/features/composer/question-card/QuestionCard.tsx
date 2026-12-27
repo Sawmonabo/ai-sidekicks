@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useEffect, useRef, useState } from "react";
 import { isHTMLElement } from "@floating-ui/utils/dom";
 import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
@@ -124,6 +125,8 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
   const form = useRef<HTMLFormElement>(null);
   const drafts = useQuestionDrafts(questions, delivery.status);
   const requested = props.onDismiss !== undefined;
+  const locked = useConversationLock() !== undefined;
+  const disabled = props.isWaitingForRun === true || (locked && requested && !isTool);
   const opener = useRef<HTMLElement | undefined>(undefined);
   const dismissQuestion = useViewDismissal("question", () => {
     const root = form.current;
@@ -138,7 +141,7 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
   });
   useEffect(() => {
     const root = form.current;
-    if (root === null || props.isWaitingForRun === true) return;
+    if (root === null || disabled) return;
     const active = root.ownerDocument.activeElement;
     if (requested && isHTMLElement(active) && !root.contains(active)) opener.current ??= active;
     if (
@@ -150,14 +153,14 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
         .querySelector<HTMLElement>("section button,section input,section textarea")
         ?.focus({ preventScroll: true });
     }
-  }, [page, requested, props.isWaitingForRun]);
+  }, [page, requested, disabled]);
   if (delivery.status === "delivering" || delivery.status === "accepted") return null;
   const current = questions[page] ?? questions[0];
   const isLast = page === questions.length - 1;
   const canSkip = !isTool && current.required !== true;
   const canContinue = isTool || drafts.answers[page] !== undefined;
   const advance = (skip: boolean): void => {
-    if (props.isWaitingForRun === true || (!skip && !canContinue)) return;
+    if (disabled || (!skip && !canContinue)) return;
     const invalid = form.current?.querySelector<HTMLInputElement>("input[data-number-issue]");
     if (!skip && invalid) {
       setAttempted(true);
@@ -182,13 +185,7 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
     }
   };
   const keyDown = (event: React.KeyboardEvent<HTMLFormElement>): void => {
-    if (
-      props.isWaitingForRun === true ||
-      event.nativeEvent.isComposing ||
-      event.altKey ||
-      event.ctrlKey ||
-      event.metaKey
-    )
+    if (disabled || event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey)
       return;
     dismissQuestion?.(event);
     if (event.defaultPrevented) return;
@@ -253,7 +250,7 @@ function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
       {props.isWaitingForRun === true ? (
         <p className="meridian-input-ask__heading">Waiting for the run</p>
       ) : null}
-      <fieldset className="meridian-input-ask__fields" disabled={props.isWaitingForRun}>
+      <fieldset className="meridian-input-ask__fields" disabled={disabled}>
         {questions.map((prompt, index) => {
           const draft = drafts.drafts[index];
           if (draft === undefined || (!isTool && index !== page)) return null;

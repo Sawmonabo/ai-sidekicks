@@ -13,6 +13,7 @@ use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_session::addresses::SessionInboxAddresses;
+use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::draft_store::SessionDraftStore;
 use sidekicks_session::service::{SessionLogRead, SessionReadRecord, SessionService};
 use sidekicks_session::staged_attachments::StagedAttachments;
@@ -20,6 +21,7 @@ use sidekicks_session::staged_attachments::StagedAttachments;
 // What `session.read` composes its answer from.
 struct SessionReadSources {
     sessions: Arc<SessionService>,
+    list: Arc<SessionListFeed>,
     drafts: Arc<SessionDraftStore>,
     attachments: Arc<dyn StagedAttachments>,
     addresses: Arc<SessionInboxAddresses>,
@@ -30,12 +32,14 @@ struct SessionReadSources {
 pub(crate) fn register_session_read(
     registry: &mut MethodRegistryBuilder,
     sessions: Arc<SessionService>,
+    list: Arc<SessionListFeed>,
     drafts: Arc<SessionDraftStore>,
     attachments: Arc<dyn StagedAttachments>,
     addresses: Arc<SessionInboxAddresses>,
 ) -> Result<(), RegistrationError> {
     let sources = Arc::new(SessionReadSources {
         sessions,
+        list,
         drafts,
         attachments,
         addresses,
@@ -59,6 +63,7 @@ async fn read_session(
         live_runs,
         standing_events,
     } = sources.sessions.read_session(request).await?;
+    sources.list.retry_conversation(session_id);
     let mut held_draft = sources.drafts.read(session_id).await?;
     let named = held_draft
         .draft
@@ -142,6 +147,7 @@ mod tests {
     use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
     use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
     use sidekicks_session::addresses::SessionInboxAddresses;
+    use sidekicks_session::directory::list_feed::SessionListFeed;
     use sidekicks_session::draft_store::{
         SESSION_DRAFT_STORE_STATEMENT_CAPACITY, SessionDraftStore,
     };
@@ -277,6 +283,7 @@ mod tests {
                 reads,
                 Arc::new(|_session_id: &SessionId| None),
             )),
+            SessionListFeed::for_test(database, &log.followers),
             drafts,
             Arc::new(NoStagedAttachments),
             Arc::new(

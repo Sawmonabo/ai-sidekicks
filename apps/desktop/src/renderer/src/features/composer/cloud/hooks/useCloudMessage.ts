@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CloudTaskAvailability, CloudWorkKind } from "@ai-sidekicks/contracts/cloud";
 import { refusalCause } from "#renderer/lib/code-words.js";
@@ -42,6 +43,7 @@ export function useCloudMessage(
   recognizeConsoleCommand: ConsoleCommandPredicate,
 ): CloudSubmission {
   const clock = useClock();
+  const locked = useConversationLock() !== undefined;
   const { sessionId, composerRequests } = sessionStore;
   const { state } = useWindowTriggeredRead(
     bridge.transportReconnect,
@@ -74,7 +76,7 @@ export function useCloudMessage(
   const [busy, setBusy] = useState(false);
   const sending = useRef(false);
   const commands = useMemo((): readonly CommandDefinition[] => {
-    if (edit !== undefined || state.kind !== "loaded" || state.value.state === "absent") {
+    if (locked || edit !== undefined || state.kind !== "loaded" || state.value.state === "absent") {
       return [];
     }
     const available = state.value;
@@ -102,11 +104,16 @@ export function useCloudMessage(
         },
       },
     ];
-  }, [edit, state]);
+  }, [locked, edit, state]);
   useRegisterCommands("session-cloud", commands);
 
   const send = useCallback(async (): Promise<void> => {
-    if (options === undefined || sending.current || composerRequests.editSnapshot() !== undefined) {
+    if (
+      locked ||
+      options === undefined ||
+      sending.current ||
+      composerRequests.editSnapshot() !== undefined
+    ) {
       return;
     }
     const key = composerDraftKey(sessionId);
@@ -151,7 +158,7 @@ export function useCloudMessage(
       draftStore.write(key, "");
     }
     setOptions(undefined);
-  }, [bridge, composerRequests, draftStore, sessionId, options, recognizeConsoleCommand]);
+  }, [locked, bridge, composerRequests, draftStore, sessionId, options, recognizeConsoleCommand]);
 
   return {
     options: edit === undefined ? options : undefined,

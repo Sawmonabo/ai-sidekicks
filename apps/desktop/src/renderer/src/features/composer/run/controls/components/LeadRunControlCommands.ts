@@ -2,6 +2,7 @@
 // the composer is addressed and the session's runs, so an event the store takes re-renders this and
 // not the composer around it; it draws nothing on screen.
 
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useMemo } from "react";
 
 import { useComposerAddress } from "#renderer/features/composer/hooks/useComposerAddress.js";
@@ -21,7 +22,8 @@ export function LeadRunControlCommands(props: {
   const target = useComposerAddress(props.sessionStore);
   const runs = useSessionPartition(props.sessionStore, "run");
   const run = useMemo(() => leadRunOf(target, runs), [target, runs]);
-  const interrupt = useRunControlCommands({ run, dispatchState: props.dispatchState });
+  const locked = useConversationLock() !== undefined;
+  const interrupt = useRunControlCommands({ run, locked, dispatchState: props.dispatchState });
   useInterruptKeybinding("lead", props.sessionStore, interrupt);
   return null;
 }

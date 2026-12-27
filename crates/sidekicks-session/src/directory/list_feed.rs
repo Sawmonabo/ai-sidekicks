@@ -31,6 +31,7 @@ use sidekicks_contracts::session::directory::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::session::ownership::ConversationWriter;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
@@ -103,6 +104,7 @@ pub struct SessionListFeed {
     row_sql: Arc<ListRowSql>,
     scheduler: Arc<Scheduler>,
     pending: Arc<PendingSessions>,
+    writer_changes: Arc<PendingSessions>,
     refreshes: tokio::sync::watch::Sender<()>,
     // Set from the opening read's start until the list is dropped, so sessions are collected only
     // while a list is read or held.
@@ -154,6 +156,7 @@ impl SessionListFeed {
             row_sql: Arc::new(ListRowSql::new(plan_holds, history_damage)),
             scheduler,
             pending,
+            writer_changes: Arc::default(),
             refreshes: tokio::sync::watch::Sender::new(()),
             is_listening,
             opening: tokio::sync::Mutex::new(()),
@@ -225,6 +228,22 @@ impl SessionListFeed {
             _tasks: tasks,
         });
         Ok(self.join_open_list().expect("the list just stored is open"))
+    }
+
+    /// The pending binding reads, coalescing session events with explicit retries.
+    pub fn writer_changes(&self) -> Arc<PendingSessions> {
+        Arc::clone(&self.writer_changes)
+    }
+
+    /// Opening or re-reading a session can rearm a failed home watch without
+    /// restarting a healthy watch or running any provider command on the reader.
+    pub fn retry_conversation(&self, id: SessionId) {
+        if lock(&self.row_sql.conversations)
+            .get(&id)
+            .is_some_and(|entry| entry.writer == ConversationWriter::Unverified)
+        {
+            self.writer_changes.add(id);
+        }
     }
 
     /// Publish a change in the independent client's hold to every open window.

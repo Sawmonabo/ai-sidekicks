@@ -1,6 +1,7 @@
 // The open session owns its saved panes. Their read and save failures go to diagnostics while
 // the pane layout keeps the arrangement on screen, including unsaved changes.
 
+import { ConversationLockContext } from "#renderer/hooks/useConversationLock.js";
 import { createElement, useCallback, useMemo, useSyncExternalStore } from "react";
 
 import {
@@ -334,17 +335,21 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       {frame}
     </ChatArtifactList>
   );
-  return isReadOnly || composer === undefined || wireSessionId === undefined ? (
-    screen
-  ) : (
-    <RunningCommands key={wireSessionId} bridge={props.bridge} sessionStore={sessionStore}>
-      {createElement(composer.approvals, {
-        bridge: props.bridge,
-        frameStore: props.frameStore,
-        sessionStore,
-        children: screen,
-      })}
-    </RunningCommands>
+  const content =
+    isReadOnly || composer === undefined || wireSessionId === undefined ? (
+      screen
+    ) : (
+      <RunningCommands key={wireSessionId} bridge={props.bridge} sessionStore={sessionStore}>
+        {createElement(composer.approvals, {
+          bridge: props.bridge,
+          frameStore: props.frameStore,
+          sessionStore,
+          children: screen,
+        })}
+      </RunningCommands>
+    );
+  return (
+    <ConversationLockContext value={lastEntry?.conversation}>{content}</ConversationLockContext>
   );
 }
 

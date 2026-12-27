@@ -26,7 +26,7 @@ const RUN_CONTROL_COMMAND_GROUP = "Run";
 
 /** Contribute the run controls and give the live Interrupt action to the message box. */
 export function useRunControlCommands(input: RunControlCommandInput): (() => void) | undefined {
-  const rows = runControlCommandRows(input.run);
+  const rows = runControlCommandRows(input.run, input.locked);
   // Refreshed by every committed render, never in the render body: a write during a render
   // React discards would leave a row on screen dispatching through that pass's run and latch.
   const inputRef = useLatestRef(input);

@@ -16,7 +16,6 @@ use sidekicks_session::idle_sleep::SessionIdleSleep;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::followers::SessionEventFollowers;
-use sidekicks_store::events::session::pending::PendingSessions;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -45,6 +44,7 @@ struct FollowedHome {
 struct Members {
     bindings: HashMap<SessionId, Binding>,
     snapshot: WriterSnapshot,
+    failed: bool,
 }
 
 fn status_for(snapshot: &WriterSnapshot, binding: &Binding) -> Option<ConversationStatus> {
@@ -104,16 +104,26 @@ impl Watches {
         if self.by_session.get(&id) != Some(&home) {
             self.forget(id);
         }
-        if !self.by_home.contains_key(&home) {
+        let prior = self.by_home.get(&home).and_then(|watch| {
+            let mut members = lock(&watch.current);
+            members
+                .failed
+                .then(|| std::mem::take(&mut members.bindings))
+        });
+        if prior.is_some() || !self.by_home.contains_key(&home) {
             let Ok(driver) = directory.providers.lookup(&home.provider) else {
                 publication.show(id, Some(UNVERIFIED), None);
                 return;
             };
-            let current = Arc::new(Mutex::new(Members::default()));
+            let current = Arc::new(Mutex::new(Members {
+                bindings: prior.unwrap_or_default(),
+                ..Members::default()
+            }));
             let changed = Arc::clone(&current);
             let output = Arc::clone(publication);
             let publish = Arc::new(move |snapshot: WriterSnapshot| {
                 let mut members = lock(&changed);
+                members.failed = snapshot.is_none();
                 if members.snapshot == snapshot {
                     return;
                 }
@@ -158,7 +168,7 @@ impl SessionDirectory {
         followers: &Arc<SessionEventFollowers>,
         stop: CancellationToken,
     ) {
-        let pending = Arc::new(PendingSessions::default());
+        let pending = service.list_feed.writer_changes();
         let changed = Arc::clone(&pending);
         let following = followers.follow_all(move |event| {
             if matches!(

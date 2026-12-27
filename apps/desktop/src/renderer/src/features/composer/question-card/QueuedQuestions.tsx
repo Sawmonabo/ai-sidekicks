@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { createContext, useContext, useMemo, useRef, useState } from "react";
 
 import type {
@@ -57,6 +58,7 @@ export function QueuedQuestionsProvider(props: {
   readonly children: React.ReactNode;
 }): React.JSX.Element {
   const { sessionStore, bridge } = props;
+  const locked = useConversationLock() !== undefined;
   const clock = useClock();
   const router = useMemo(() => new ComposerSendRouter({ calls: sendCallsOver(bridge) }), [bridge]);
   const [open, setOpen] = useState(false);
@@ -67,7 +69,7 @@ export function QueuedQuestionsProvider(props: {
   const selected = pending.find((asked) => asked.questionId === target) ?? pending[0];
   const send = (asked: QuestionAskedPayload, text: string): void => {
     const id = asked.questionId;
-    if (sessionStore === undefined || inFlight.current.has(id)) return;
+    if (locked || sessionStore === undefined || inFlight.current.has(id)) return;
     const message = router.resolveAsTyped(
       text,
       { kind: "session", sessionId: sessionStore.sessionId },
@@ -163,6 +165,7 @@ export function QuestionOptions({
 }): React.JSX.Element {
   const questions = useContext(Questions);
   const active =
+    useConversationLock() === undefined &&
     questions?.pending.some((current) => current.questionId === asked.questionId) === true;
   const prompt = asked.questions[0];
   return (

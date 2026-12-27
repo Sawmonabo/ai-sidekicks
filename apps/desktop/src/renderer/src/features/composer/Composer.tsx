@@ -1,5 +1,7 @@
 // Send, the command list and the draft share one controller for the addressed session.
 
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
+import { terminalStatus } from "#renderer/lib/conversation-status.js";
 import { isElement } from "@floating-ui/utils/dom";
 import { useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
@@ -166,6 +168,12 @@ function ComposerBody({
   readonly lineCaret: ReturnType<typeof draftLineCaretIn>;
   readonly leadRunControls: LeadRunControls;
 }): React.JSX.Element {
+  const lock = useConversationLock();
+  const locked = lock !== undefined;
+  const notice =
+    lock?.writer === "external"
+      ? `Exit Claude in the terminal to resume here · ${terminalStatus(lock)}`
+      : undefined;
   const draftScrollerRef = useRef<HTMLDivElement | null>(null);
   const composing = useRef<EventTarget | null>(null);
   const mayFocusApproval = useCallback(() => {
@@ -234,7 +242,7 @@ function ComposerBody({
     />
   );
   const composer = (
-    <ComposerControlsContext value={controls}>
+    <ComposerControlsContext value={locked ? undefined : controls}>
       <WorktreeSetupLine {...props} />
       {wireSessionId === undefined ? (
         working
@@ -252,7 +260,19 @@ function ComposerBody({
       )}
       <SessionPrompts mayFocusApproval={mayFocusApproval} />
       {editor === undefined && cloud.options === undefined ? <QueuedAnswer /> : null}
+      {notice === undefined ? null : (
+        <AnnouncedLine
+          className="meridian-composer__owner"
+          element="div"
+          words={notice}
+          politeness="polite"
+        >
+          <Glyph name="lock" />
+          <span>{notice}</span>
+        </AnnouncedLine>
+      )}
       <section
+        inert={locked}
         className="meridian-composer"
         onPointerDown={focusFromPadding}
         aria-label="Message composer"
@@ -308,7 +328,7 @@ function ComposerBody({
         {cloud.failure === undefined ? null : (
           <AnnouncedLine element="div" words={cloud.failure} politeness="assertive" />
         )}
-        {cloud.options === undefined ? (
+        {!locked && cloud.options === undefined ? (
           <CommandList
             {...props}
             draftStore={draftStore}
