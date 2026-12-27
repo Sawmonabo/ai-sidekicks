@@ -8,7 +8,6 @@ use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::agent::definition::AgentResolvedConfiguration;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -38,11 +37,36 @@ use sidekicks_store::database::statement::{
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_workspace::run_setup_gates::execution_root::context::{
     archive_run_workspace_statement, release_run_context_statement,
 };
 
 use crate::runs::spent_account::SpentAccountColumns;
+
+/// The queue openings of first-class workflow steps. An attached helper can carry the
+/// very same step key, but its parent is an agent. Only a workflow parent identifies
+/// the opening whose configuration and descendants belong to this execution.
+pub fn queued_steps_sql() -> String {
+    format!(
+        "SELECT workflow.id AS workflow_run_id, workflow.session_id, agent.run_id,
+                step.node_id, step.attempt, step.execution_index, queued.sequence, queued.payload
+           FROM workflow_runs AS workflow
+           JOIN runs AS agent ON agent.parent_run_id = workflow.id
+                             AND agent.session_id = workflow.session_id
+           JOIN session_events AS queued ON queued.session_id = agent.session_id
+                             AND queued.run_id = agent.run_id
+                             AND queued.type = 'agent.run.queued'
+                             AND json_extract(queued.payload, '$.workflow.step.workflowRunId') IS NOT NULL
+                             AND json_extract(queued.payload, '$.workflow.step.workflowRunId') = workflow.id
+           JOIN workflow_steps AS step ON step.workflow_run_id = workflow.id
+                             AND step.node_id = json_extract(queued.payload, '$.workflow.step.nodeId')
+                             AND step.attempt = json_extract(queued.payload, '$.workflow.step.attempt')
+                             AND step.execution_index = json_extract(queued.payload, '$.workflow.step.executionIndex')
+          WHERE {}",
+        outside_skipped_ranges_sql("queued"),
+    )
+}
 
 /// The current snapshot epoch of `workflow_runs AS run`, zero until its first resume.
 pub(crate) const RUN_EPOCH_SQL: &str = "COALESCE((
@@ -472,8 +496,7 @@ pub(crate) const STEP_COLUMNS: &str = "step.node_id AS step_node_id,
   step.wait_account_id AS step_wait_account_id, step.wait_deadline_at AS step_wait_deadline_at,
   step.started_at AS step_started_at, step.finished_at AS step_finished_at,
   step.input_ref AS step_input_ref, step.output_ref AS step_output_ref,
-  step.log_ref AS step_log_ref, step.cost_usd_micros AS step_cost_usd_micros,
-  step.cost_account_id AS step_cost_account_id, step.error_json AS step_error_json,
+  step.log_ref AS step_log_ref, step.error_json AS step_error_json,
   step.advisories_json AS step_advisories_json, step.output_item_counts_json,
   step.total_memory_wait_ms, step.process_exit_json, step.declined_at, step.decline_reason";
 
@@ -483,20 +506,8 @@ pub(crate) const STEP_COLUMNS: &str = "step.node_id AS step_node_id,
 pub(crate) fn stored_step_from_row(
     workflow_run_id: WorkflowRunId,
     row: &Row<'_>,
+    cost: Option<WorkflowCost>,
 ) -> rusqlite::Result<StoredWorkflowStep> {
-    let cost_usd_micros = column(row, "step_cost_usd_micros")?;
-    // The table pairs the amount with the account that paid it, so either column decides.
-    let cost = match row.get::<_, Option<i64>>(cost_usd_micros)? {
-        None => None,
-        Some(_) => Some(WorkflowCost {
-            usd_micros: UsdMicros(safe_int_column(row, cost_usd_micros)?),
-            provider_account_id: text_column(
-                row,
-                column(row, "step_cost_account_id")?,
-                closed_word,
-            )?,
-        }),
-    };
     Ok(StoredWorkflowStep {
         workflow_run_id,
         node_id: text_column(row, column(row, "step_node_id")?, closed_word)?,

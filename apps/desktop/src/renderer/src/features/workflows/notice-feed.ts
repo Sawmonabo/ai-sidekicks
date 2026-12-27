@@ -52,7 +52,7 @@ export type SubscribeWorkflowNotices = (
 export class WorkflowNoticeFeed {
   readonly #subscribe: SubscribeWorkflowNotices;
   readonly #changes = new Emitter<void>("workflow notice feed");
-  readonly #runSignals = new Emitter<WorkflowRunSignal>("workflow run signal");
+  readonly #runSignals = new Emitter<WorkflowRunSignal | "billing">("workflow run signal");
   readonly #webhookSignals = new Emitter<WorkflowDefinitionId | undefined>("workflow webhook");
   #state: WorkflowNoticeFeedState = { kind: "opening" };
   #release: Unsubscribe | undefined;
@@ -78,9 +78,20 @@ export class WorkflowNoticeFeed {
     return this.#changes.subscribe(listener);
   }
 
-  /** Be told which runs each frame moved. */
-  public onRunSignal(listener: (signal: WorkflowRunSignal) => void): Unsubscribe {
-    return this.#runSignals.subscribe(listener);
+  /** Be told which runs each frame moved. Only receipts need billing corrections. */
+  public onRunSignal(
+    listener: (signal: WorkflowRunSignal) => void,
+    options?: { readonly includesCost: boolean },
+  ): Unsubscribe {
+    return this.#runSignals.subscribe((signal) => {
+      if (signal !== "billing") listener(signal);
+      else if (options?.includesCost === true) listener({ scope: "all" });
+    });
+  }
+
+  /** A payer was removed or its declared billing changed while these runs were open. */
+  public billingChanged(): void {
+    this.#runSignals.emit("billing");
   }
 
   /** Refresh one workflow when its details change or the shared listener moves. */

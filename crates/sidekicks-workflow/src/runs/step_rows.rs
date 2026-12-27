@@ -108,7 +108,6 @@ static SUCCEED_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE workflow_steps
   SET status = '{succeeded}', finished_at = @finished_at, output_ref = @output_ref,
       output_item_counts_json = @output_item_counts_json, log_ref = @log_ref,
-      cost_usd_micros = @cost_usd_micros, cost_account_id = @cost_account_id,
       advisories_json = @advisories, run_variables_ref = @run_variables_ref,
       {CLEAR_WAIT_COLUMNS_SQL}
   WHERE {STEP_KEY_SQL}"
@@ -321,13 +320,12 @@ pub(crate) fn resume_step(
     )
 }
 
-/// Stores the completed step's data and cost, clearing its wait.
+/// Stores the completed step's output and clears its wait. Its receipt stays on the event.
 pub(crate) fn succeed_step(
     step: &WorkflowStepKey,
     finished_at: &WireInstant,
     completed: &WorkflowStepCompletedPayload,
 ) -> WriteStatement {
-    let cost = completed.cost.as_ref();
     keyed_statement(
         &SUCCEED_STEP_SQL,
         step,
@@ -343,10 +341,6 @@ pub(crate) fn succeed_step(
             ),
             (Cow::Borrowed("@log_ref"), payload_value(&completed.log_ref)),
             run_variables_binding(completed.run_variables_ref.as_ref()),
-            (
-                Cow::Borrowed("@cost_usd_micros"),
-                cost.map_or(Value::Null, |cost| safe_integer(cost.usd_micros.0.get())),
-            ),
             nullable_text_binding(
                 "@advisories",
                 completed
@@ -354,10 +348,6 @@ pub(crate) fn succeed_step(
                     .as_deref()
                     .map(|values| serde_json::to_string(values).expect("advisories hold only text"))
                     .as_deref(),
-            ),
-            nullable_text_binding(
-                "@cost_account_id",
-                cost.map(|cost| cost.provider_account_id.as_str()),
             ),
         ],
     )

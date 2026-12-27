@@ -22,6 +22,20 @@ named_scalar! {
     UsdMicros(SafeInt<0>), Copy
 }
 
+// Command-line and tool output retain every micro-dollar. The desktop rounds the
+// same wire amount only when drawing a figure.
+impl std::fmt::Display for UsdMicros {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let micros = self.0.get();
+        write!(
+            formatter,
+            "${}.{:06}",
+            micros / 1_000_000,
+            micros % 1_000_000
+        )
+    }
+}
+
 named_scalar! {
     /// A `Tokens per run` limit: input and output tokens together, for one run; at least one.
     TokensPerRun(SafeInt<1>), Copy

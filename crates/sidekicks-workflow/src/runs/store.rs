@@ -1,11 +1,9 @@
 //! Reading runs: one run with its chain's first run and every step, and the runs list with its
-//! filters, its version scope and its paging. Each read is one statement, so it sees one committed
-//! state of the database.
+//! filters, its version scope and its paging. The run and its request receipts share one SQLite snapshot.
 
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
-use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -29,11 +27,12 @@ use sidekicks_store::database::stored_column::{
 
 use crate::not_found::WorkflowNotFound;
 use crate::runs::attention::WAIT_ORDER_SQL;
+use crate::runs::cost::{execution_cost, run_costs, run_totals};
 use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnresolvable};
 use crate::runs::record::{
     RUN_COLUMNS, RUN_EPOCH_SQL, STEP_COLUMNS, StoredInstantBound, StoredWorkflowRun,
-    StoredWorkflowStep, chain_question_waiting_condition, column, stored_instant_bound,
-    stored_run_from_row, stored_step_from_row,
+    StoredWorkflowStep, chain_question_waiting_condition, column, queued_steps_sql,
+    stored_instant_bound, stored_run_from_row, stored_step_from_row,
 };
 use crate::runs::spent_account::spent_account_columns;
 
@@ -47,11 +46,9 @@ pub use self::methods::register_run_reads;
 pub(crate) use methods::{ProviderWords, ReadError};
 
 /// Prepared reads for the run page, runs list, output summaries and individual live rows.
-pub const WORKFLOW_RUN_STORE_STATEMENT_CAPACITY: usize = 7;
+pub const WORKFLOW_RUN_STORE_STATEMENT_CAPACITY: usize = 9;
 
-// Read the live step and cost the same way in the list and on the run page. The first
-// billed step identifies the account on a run whose steps used several.
-const RUN_TOTALS: &str = "live.execution_index AS live_index,
+const LIVE_STEP_COLUMNS: &str = "live.execution_index AS live_index,
     CASE WHEN live.node_id IS NOT NULL THEN
       1 + json_array_length(version.definition_body, '$.nodes') END AS node_count,
     CASE WHEN live.node_id = json_extract(version.definition_body, '$.trigger.id')
@@ -60,12 +57,7 @@ const RUN_TOTALS: &str = "live.execution_index AS live_index,
         (SELECT json_extract(node.value, '$.name')
            FROM json_each(version.definition_body, '$.nodes') AS node
           WHERE json_extract(node.value, '$.id') = live.node_id)
-    END AS live_name,
-    (SELECT SUM(cost_usd_micros) FROM workflow_steps
-      WHERE workflow_run_id = run.id) AS run_cost,
-    (SELECT cost_account_id FROM workflow_steps
-      WHERE workflow_run_id = run.id AND cost_account_id IS NOT NULL
-      ORDER BY execution_index LIMIT 1) AS cost_account";
+    END AS live_name";
 
 static LIVE_STEP: LazyLock<String> = LazyLock::new(|| {
     let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
@@ -96,7 +88,7 @@ const FIX_SENT: &str = "EXISTS (
 
 static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     let selected = format!(
-        r#"SELECT {RUN_COLUMNS}, {RUN_TOTALS}, {RUN_EPOCH_SQL} AS epoch,
+        r#"SELECT {RUN_COLUMNS}, {LIVE_STEP_COLUMNS}, {RUN_EPOCH_SQL} AS epoch,
         json_extract(version.definition_body, '$.edges') AS edges,
         root.id AS root_run_id, root_version.definition_id AS root_definition_id,
         json_extract(root_version.definition_body, '$.name') AS root_workflow_name,
@@ -154,15 +146,11 @@ fn step_rows(selected: &str, join: &str, position: &str) -> String {
         AND json_extract(question.payload, '$.outcome') = 'answered'
       WHERE gate.type IS NOT NULL OR question.type IS NOT NULL
     ), agents AS MATERIALIZED (
-      SELECT json_extract(queued.payload, '$.workflow.step.executionIndex') AS position,
-        json_extract(queued.payload, '$.workflow.step.nodeId') AS node,
-        json_extract(queued.payload, '$.workflow.step.attempt') AS attempt,
-        json_extract(queued.payload, '$.resolvedAgent.resolvedConfiguration') AS configuration
+      SELECT opening.execution_index AS position,
+        json_extract(opening.payload, '$.resolvedAgent.resolvedConfiguration') AS configuration,
+        ROW_NUMBER() OVER (PARTITION BY opening.execution_index ORDER BY opening.sequence DESC) AS place
       FROM selected
-      JOIN session_events AS queued ON queued.session_id = selected.run_session_id
-        AND queued.type = 'agent.run.queued'
-        AND json_extract(queued.payload, '$.workflow.step.workflowRunId') IS NOT NULL
-        AND json_extract(queued.payload, '$.workflow.step.workflowRunId') = selected.run_id
+      JOIN ({openings}) AS opening ON opening.workflow_run_id = selected.run_id
     )
   SELECT selected.*, context.run_id IS NOT NULL AS execution_context_captured,
     context.point_capture_error,
@@ -205,10 +193,10 @@ fn step_rows(selected: &str, join: &str, position: &str) -> String {
     AND json_extract(child.parent_step_json, '$.nodeId') = step.node_id
     AND json_extract(child.parent_step_json, '$.attempt') = step.attempt
     AND json_extract(child.parent_step_json, '$.executionIndex') = step.execution_index
-  LEFT JOIN agents ON agents.position = step.execution_index AND agents.node = step.node_id
-    AND agents.attempt = step.attempt
+  LEFT JOIN agents ON agents.position = step.execution_index AND agents.place = 1
   LEFT JOIN answers ON answers.position = step.execution_index
   ORDER BY step.execution_index"#,
+        openings = queued_steps_sql(),
         account_columns = spent_account_columns("account"),
     )
 }
@@ -216,7 +204,7 @@ fn step_rows(selected: &str, join: &str, position: &str) -> String {
 static SUMMARY_COLUMNS: LazyLock<String> = LazyLock::new(|| {
     format!(
   "(SELECT COUNT(*) FROM workflow_steps AS step WHERE step.workflow_run_id = run.id)
-   AS step_count, {RUN_TOTALS}, live.wait_cause AS waiting_cause, live.resume_at AS waiting_resume_at"
+   AS step_count, {LIVE_STEP_COLUMNS}, live.wait_cause AS waiting_cause, live.resume_at AS waiting_resume_at"
 )
 });
 
@@ -394,10 +382,17 @@ impl<'connection> WorkflowRunStore<'connection> {
         self.reader
             .prepare_cached(&RUN_SUMMARY_SQL)
             .and_then(|mut statement| {
-                statement.query_row(named_params!{
-                "@run_id": run.text().as_str(),
-                "@definition_id": definition.map(|id| id.text()).as_ref().map(UuidText::as_str),
-            }, list_entry_from_row).optional()
+                statement.query_row(
+                    named_params! {
+                        "@run_id": run.text().as_str(),
+                        "@definition_id": definition.map(|id| id.text()).as_ref().map(UuidText::as_str),
+                    },
+                    |row| {
+                        let mut entry = list_entry_from_row(row)?;
+                        entry.cost = run_totals(self.reader, &[run])?.remove(&run);
+                        Ok(entry)
+                    },
+                ).optional()
             })
             .map_err(WorkflowRunStoreError::from)?
             .map(responses::summary)
@@ -413,11 +408,17 @@ impl<'connection> WorkflowRunStore<'connection> {
         words: &ProviderWords,
     ) -> Result<Option<WorkflowStep>, ReadError> {
         self.reader.prepare_cached(&READ_STEP_SQL)
-            .and_then(|mut statement| statement.query_row(named_params!{
-                "@run_id": run.text().as_str(),
-                "@definition_id": definition.map(|id| id.text()).as_ref().map(UuidText::as_str),
-                "@execution_index": i64::try_from(execution_index).expect("step positions are safe integers"),
-            }, |row| stored_step_from_row(run,row)).optional())
+            .and_then(|mut statement| statement.query_row(
+                named_params! {
+                    "@run_id": run.text().as_str(),
+                    "@definition_id": definition.map(|id| id.text()).as_ref().map(UuidText::as_str),
+                    "@execution_index": i64::try_from(execution_index).expect("step positions are safe integers"),
+                },
+                |row| {
+                    let index = safe_int_column(row, column(row, "step_execution_index")?)?;
+                    stored_step_from_row(run, row, execution_cost(self.reader, run, index)?)
+                },
+            ).optional())
             .map_err(WorkflowRunStoreError::from)?
             .map(|step| responses::step_response(step,words)).transpose()
     }
@@ -524,16 +525,19 @@ impl<'connection> WorkflowRunStore<'connection> {
             SessionId::new(&id)
         })?;
         let live_step = live_step_from_row(first)?;
-        let cost = cost_from_row(first)?;
+        let mut costs = run_costs(self.reader, workflow_run_id)?;
         let mut steps = Vec::new();
         let mut row = Some(first);
         while let Some(step_row) = row {
             // A run with no step yet reads as one row whose step columns are all null.
-            if step_row
-                .get::<_, Option<i64>>(column(step_row, "step_execution_index")?)?
-                .is_some()
+            if let Some(index) =
+                optional_safe_int_column(step_row, column(step_row, "step_execution_index")?)?
             {
-                steps.push(stored_step_from_row(workflow_run_id, step_row)?);
+                steps.push(stored_step_from_row(
+                    workflow_run_id,
+                    step_row,
+                    costs.steps.remove(&index),
+                )?);
             }
             row = rows.next()?;
         }
@@ -546,7 +550,7 @@ impl<'connection> WorkflowRunStore<'connection> {
             chain_question,
             edges,
             live_step,
-            cost,
+            cost: costs.total,
             steps,
         })
     }
@@ -582,6 +586,13 @@ impl<'connection> WorkflowRunStore<'connection> {
         let page_size = usize::try_from(i64::from(page_size))
             .expect("a safe integer page size fits the platform's sizes");
         let page_row_limit = i64::from(page_size_plus_one(page_size));
+        // A fully consumed page releases its cursor before we read prices. Keep the same
+        // snapshot through both reads, including when a caller already holds a transaction.
+        let _snapshot = self
+            .reader
+            .is_autocommit()
+            .then(|| self.reader.unchecked_transaction())
+            .transpose()?;
         let mut statement = self.reader.prepare_cached(&LIST_RUNS_SQL)?;
         let mut rows = statement.query(named_params! {
             "@session_id": request.session_id.map(|id| id.text()).as_ref().map(UuidText::as_str),
@@ -637,6 +648,11 @@ impl<'connection> WorkflowRunStore<'connection> {
                 UnresolvableCursorReason::PastEnd,
             )
             .into());
+        }
+        let ids: Vec<_> = runs.iter().map(|entry| entry.run.workflow_run_id).collect();
+        let mut costs = run_totals(self.reader, &ids)?;
+        for entry in &mut runs {
+            entry.cost = costs.remove(&entry.run.workflow_run_id);
         }
         let next_cursor = if has_more {
             runs.last().map(|last: &StoredWorkflowRunListEntry| {
@@ -748,21 +764,11 @@ fn live_step_from_row(row: &Row<'_>) -> rusqlite::Result<Option<WorkflowLiveStep
     }))
 }
 
-fn cost_from_row(row: &Row<'_>) -> rusqlite::Result<Option<WorkflowCost>> {
-    let Some(amount) = optional_safe_int_column(row, column(row, "run_cost")?)? else {
-        return Ok(None);
-    };
-    Ok(Some(WorkflowCost {
-        usd_micros: UsdMicros(amount),
-        provider_account_id: text_column(row, column(row, "cost_account")?, closed_word)?,
-    }))
-}
-
 fn list_entry_from_row(row: &Row<'_>) -> rusqlite::Result<StoredWorkflowRunListEntry> {
     Ok(StoredWorkflowRunListEntry {
         run: stored_run_from_row(row)?,
         definition_name: text_column(row, column(row, "definition_name")?, closed_word)?,
-        cost: cost_from_row(row)?,
+        cost: None,
         live_step: live_step_from_row(row)?,
         step_count: safe_int_column(row, column(row, "step_count")?)?,
         wait_cause: optional_text_column(row, column(row, "waiting_cause")?, closed_word)?,

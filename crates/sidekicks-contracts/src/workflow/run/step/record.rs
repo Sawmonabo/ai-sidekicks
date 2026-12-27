@@ -15,7 +15,6 @@ use crate::provider::id::ProviderId;
 use crate::question::QuestionId;
 use crate::run::control::{ProcessExitWithCode, ProcessExitWithSignal};
 use crate::session::controls::methods::PermissionLevel;
-use crate::session::cost::UsdMicros;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
 use crate::wire::id::UuidTextForm;
@@ -81,16 +80,9 @@ pub enum WorkflowPayloadRef {
     },
 }
 
-/// What a step or a run cost, in whole micro-dollars, and the account that paid. Present only where
-/// a provider was billed; a step that spent nothing carries none.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WorkflowCost {
-    /// The cost.
-    pub usd_micros: UsdMicros,
-    /// The account that paid.
-    pub provider_account_id: ProviderAccountId,
-}
+mod cost;
+
+pub use cost::{WorkflowCost, WorkflowModeCost, WorkflowPayerCost, WorkflowSpend};
 
 /// A wait names its account by provider and label while the account is still registered.
 /// Its id groups waits even when the account has since been removed.
@@ -375,7 +367,7 @@ macro_rules! workflow_step {
                 /// Its log.
                 #[garde(dive)]
                 pub log_ref: WorkflowPayloadRef,
-                /// What it cost; absent where no provider was billed.
+                /// What its requests cost, including partial work and later prices.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",
@@ -877,6 +869,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           and the key that addresses it.",
     definitions: &[
         Definition::read::<WorkflowPayloadRef>(),
+        Definition::read::<WorkflowSpend>(),
+        Definition::read::<WorkflowPayerCost>(),
+        Definition::read::<WorkflowModeCost>(),
         Definition::read::<WorkflowCost>(),
         Definition::read::<WorkflowSpentAccount>(),
         Definition::read::<WorkflowStepSource>(),

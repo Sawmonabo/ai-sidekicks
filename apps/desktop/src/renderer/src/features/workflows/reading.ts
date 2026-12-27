@@ -103,7 +103,7 @@ export function createRunListRead(
         pageCount: drawn?.pageCount ?? 1,
       };
     },
-    subscribe: (onChange) => feed.onRunSignal(onChange),
+    subscribe: (onChange) => feed.onRunSignal(onChange, { includesCost: true }),
   });
   return listRead;
 }
@@ -170,11 +170,14 @@ export function createRunRead(
         await callDaemon(bridge, "workflow.run.read", { workflowRunId }, { signal }),
       ),
     subscribe: (onChange) =>
-      feed.onRunSignal((runSignal) => {
-        if (runSignal.scope === "all" || runSignal.workflowRunId === workflowRunId) {
-          onChange();
-        }
-      }),
+      feed.onRunSignal(
+        (runSignal) => {
+          if (runSignal.scope === "all" || runSignal.workflowRunId === workflowRunId) {
+            onChange();
+          }
+        },
+        { includesCost: true },
+      ),
   });
 }
 

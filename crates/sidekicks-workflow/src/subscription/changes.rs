@@ -5,9 +5,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::runs::cost::ChargeSource;
 use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::streaming::{STREAM_BEHIND_MAX_BYTES, STREAM_BEHIND_MAX_EVENTS};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowNodeId};
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -35,6 +37,8 @@ pub(super) enum Row {
     RemovedRun(WorkflowRunId),
     /// One execution in the run's graph.
     Step(WorkflowRunId, u64),
+    /// A charge whose step and workflow are resolved by the reader.
+    Charge(SessionId, ChargeSource),
     /// Steps that settled without individual events.
     CanceledSteps(WorkflowRunId),
 }
@@ -135,6 +139,25 @@ impl Listener {
             return Ok(());
         }
         let kind = envelope.event_type();
+        if matches!(
+            kind,
+            SessionEventType::UsageTokenCountRecorded
+                | SessionEventType::UsageCostUpdated
+                | SessionEventType::AgentRunParentCorrected
+        ) {
+            if let Some(run) = envelope.run() {
+                self.row(Row::Charge(
+                    envelope.session_id(),
+                    ChargeSource::Run(run.run_id),
+                ));
+            } else if kind == SessionEventType::UsageCostUpdated {
+                self.row(Row::Charge(
+                    envelope.session_id(),
+                    ChargeSource::Price(event.sequence),
+                ));
+            }
+            return Ok(());
+        }
         let payload = envelope.payload();
         let run = if let Some(id) = envelope.workflow_run_id() {
             WorkflowRunId::new(id.as_str())?

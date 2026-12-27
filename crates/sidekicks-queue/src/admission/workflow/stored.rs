@@ -4,7 +4,6 @@ use std::sync::{Arc, LazyLock};
 
 use rusqlite::{OptionalExtension as _, named_params};
 use serde_json::Value;
-use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::events::{AgentRunFailedPayload, AgentRunInterruptedPayload};
 use sidekicks_contracts::run::queued::RunQueuedResolvedAgentPayload;
@@ -13,11 +12,10 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
-use sidekicks_contracts::workflow::run::step::record::{WorkflowCost, WorkflowStepKey};
+use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_session::agent_tree::read::head::{
     read_run_final_message, read_run_structured_output,
 };
-use sidekicks_session::budget::spend::read_session_spend;
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -26,6 +24,8 @@ use sidekicks_workflow::engine::ports::attached::AgentStepScope;
 use sidekicks_workflow::engine::ports::{
     AgentStepOutcome, PortError, WorkflowNodeKey, uncoded_step_error,
 };
+use sidekicks_workflow::runs::cost::execution_cost;
+use sidekicks_workflow::runs::record::queued_steps_sql;
 
 use super::{QueueAdmission, WorkflowTurn};
 
@@ -36,17 +36,11 @@ const READ_WORKFLOW: &str = "SELECT workflow.session_id, version.definition_id
 
 static READ_OPENING: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT queued.payload
-         FROM runs AS child
-         JOIN session_events AS queued
-           ON queued.session_id = child.session_id AND queued.run_id = child.run_id
-         WHERE child.parent_run_id = @workflow AND child.session_id = @session_id
-           AND queued.type = '{}' AND {}
-           AND json_extract(queued.payload, '$.workflow.step.nodeId') = @node
-           AND json_extract(queued.payload, '$.workflow.step.attempt') = @attempt
-           AND json_extract(queued.payload, '$.workflow.step.executionIndex') = @execution",
-        SessionEventType::AgentRunQueued.as_str(),
-        readable_event_sql("queued")
+        "SELECT payload FROM ({})
+         WHERE workflow_run_id = @workflow AND session_id = @session_id
+           AND sequence < @read_bound AND node_id = @node AND attempt = @attempt
+           AND execution_index = @execution ORDER BY sequence DESC LIMIT 1",
+        queued_steps_sql(),
     )
 });
 
@@ -156,8 +150,11 @@ impl WorkflowTurn {
         let deps = &self.admission.deps;
         let session_id = self.session_id;
         let run_id = self.run_id;
-        let agent_id = self.agent.agent_id;
-        let provider_account_id = self.account.clone();
+        // A nested tool returns only its output. Its requests join the owning step once.
+        let step = self.scope.caller.is_none().then_some((
+            self.opening.step.workflow_run_id,
+            self.opening.step.execution_index,
+        ));
         let structured = self.opening.output_schema.is_some();
         let read_bound =
             session_read_bound(deps.read_damaged_from_sequence.as_ref(), &session_id, None);
@@ -197,15 +194,12 @@ impl WorkflowTurn {
                                     .ok_or("the completed agent run has no answer")?;
                             Value::String(text)
                         };
-                        let spend = read_session_spend(reader, &session_id)?;
-                        let cost = spend
-                            .agent_spend
-                            .into_iter()
-                            .find(|spend| spend.agent == AgentTreeMember::Agent { agent_id })
-                            .map(|spend| WorkflowCost {
-                                usd_micros: spend.subtree_usd_micros,
-                                provider_account_id,
-                            });
+                        let cost = match step {
+                            Some((workflow, position)) => {
+                                execution_cost(reader, workflow, position)?
+                            }
+                            None => None,
+                        };
                         return Ok(AgentStepOutcome::Completed {
                             items: vec![WorkflowItem {
                                 json: AnyValue(json),

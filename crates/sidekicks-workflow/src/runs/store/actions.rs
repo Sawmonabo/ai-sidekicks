@@ -146,7 +146,15 @@ impl WorkflowRunStore<'_> {
             session_id: text_column(row, column(row, "run_session_id")?, |id| {
                 SessionId::new(&id)
             })?,
-            step: stored_step_from_row(workflow_run_id, row)?,
+            step: stored_step_from_row(
+                workflow_run_id,
+                row,
+                crate::runs::cost::execution_cost(
+                    self.reader,
+                    workflow_run_id,
+                    key.execution_index,
+                )?,
+            )?,
             workflow_name: row.get("workflow_name")?,
             node_name: row.get("node_name")?,
             provider: optional_text_column(row, column(row, "provider")?, closed_word)?,

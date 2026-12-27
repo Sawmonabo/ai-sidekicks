@@ -158,7 +158,7 @@ macro_rules! workflow_run_summary {
             pub started_at: WireInstant,
             /// How many steps it has run.
             pub step_count: SafeInt<0>,
-            /// What it cost, with the account that paid; absent where no provider was billed.
+            /// What the run cost, by payer. Absent when nothing was spent.
             #[serde(
                 default,
                 skip_serializing_if = "Option::is_none",

@@ -5,7 +5,7 @@ use serde_json::json;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::run::list::WorkflowRunListRequest;
 use sidekicks_contracts::workflow::run::step::methods::WorkflowStepReadRequest;
-use sidekicks_contracts::workflow::run::step::record::WorkflowCost;
+use sidekicks_contracts::workflow::run::step::record::{WorkflowCost, WorkflowSpend};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use std::collections::HashMap;
@@ -74,12 +74,32 @@ fn header(run: &StoredWorkflowRun, name: &str, steps: u64, cost: Option<&Workflo
         date(&run.started_at),
         duration(&run.started_at, run.finished_at.as_ref())
     );
-    if let Some(cost) = cost {
-        let micros = cost.usd_micros.0.get();
-        write!(line, " · ${}.{:06}", micros / 1_000_000, micros % 1_000_000)
-            .expect("writing to a string");
-    }
+    append_cost(&mut line, cost);
     line
+}
+
+// Keep account names private in tool output. Each mode still travels with its exact share.
+fn append_cost(line: &mut String, cost: Option<&WorkflowCost>) {
+    let Some(cost) = cost else {
+        line.push_str(" · $0.00");
+        return;
+    };
+    if cost.modes.len() > 1 {
+        append_spend(line, cost.total);
+    }
+    for mode in &cost.modes {
+        append_spend(line, mode.total);
+        write!(line, " {}", <&str>::from(mode.billing_mode)).expect("writing to a string");
+    }
+}
+
+fn append_spend(line: &mut String, spend: WorkflowSpend) {
+    if let Some(amount) = spend.usd_micros {
+        write!(line, " · {amount}").expect("writing to a string");
+    }
+    if let Some(tokens) = spend.unpriced_tokens {
+        write!(line, " · {} tokens", tokens.get()).expect("writing to a string");
+    }
 }
 
 impl WorkflowTools {
@@ -187,6 +207,7 @@ impl WorkflowTools {
                         <&str>::from(step.status),
                         duration(&step.started_at, step.finished_at.as_ref())
                     );
+                    append_cost(&mut line, step.cost.as_ref());
                     if let Some(cause) = &step.wait_cause {
                         write!(line, " · waiting for {}", json!(cause))
                             .expect("writing to a string");

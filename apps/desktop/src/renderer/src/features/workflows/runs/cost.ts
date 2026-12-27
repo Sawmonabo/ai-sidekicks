@@ -1,34 +1,52 @@
-// A run's or a step's cost as the screen reads it: the cost itself in the one money format, and
-// the account that paid. A run or step that spent nothing reads `$0.00` and names no account. The
-// daemon sums a run's cost from its steps' stored amounts; nothing here adds figures. A cost the
-// daemon sent is a wire figure; the `$0.00` of a run nothing was billed for is the app's own,
-// since the daemon sends no cost for it.
+// The daemon sums the original amounts for each payer, each billing mode and the whole
+// receipt. A request contributes either its price or its exact tokens until a price arrives.
 
-import type { WorkflowCost } from "@ai-sidekicks/contracts/workflow/run/step/record";
+import type { WorkflowCost, WorkflowSpend } from "@ai-sidekicks/contracts/workflow/run/step/record";
 
-import { payerWords, type PayerReading } from "#renderer/lib/provider-accounts/listing.js";
-import { formatUsdMicros } from "#renderer/lib/wire/figures.js";
+import {
+  payerWords,
+  SPEND_MODE_WORDS,
+  type PayerReading,
+} from "#renderer/lib/provider-accounts/listing.js";
+import { BILLING_MODE_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
+import { formatCount, formatUsdMicros } from "#renderer/lib/wire/figures.js";
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 
-/** The cost alone, `$0.1865` or `$7.30`; a plain `$0.00` where nothing was spent. */
-export function costFigure(cost: WorkflowCost | undefined): FigureSentencePart {
-  const amount = formatUsdMicros(cost?.usdMicros ?? 0);
-  return cost === undefined ? amount : { wire: amount };
+/** The total so far, with the share of each billing mode when several contributed. */
+export function costFigures(
+  cost: WorkflowCost | undefined,
+  payerOf?: (providerAccountId: string) => PayerReading,
+): readonly FigureSentencePart[] {
+  if (cost === undefined) return [formatUsdMicros(0)];
+  const parts: FigureSentencePart[] = [];
+  if (cost.modes.length > 1) parts.push(...figures(cost.total));
+  for (const mode of cost.modes) {
+    if (parts.length > 0) parts.push(" · ");
+    const label =
+      mode.billingMode === "unknown"
+        ? BILLING_MODE_WORDS.unknown
+        : SPEND_MODE_WORDS[mode.billingMode];
+    parts.push(...figures(mode.total), ` ${label}`);
+    if (payerOf === undefined) continue;
+    for (const payer of mode.payers) {
+      const name = payerWords(payerOf(payer.providerAccountId));
+      if (name === undefined) continue;
+      parts.push(` · ${name}`);
+      if (mode.payers.length > 1) parts.push(" ", ...figures(payer.spend));
+    }
+  }
+  return parts;
 }
 
-/**
- * The cost and the account that paid, `$7.30 · sam@example.com · Max`, or `$7.30 · Removed
- * account` for a payer the read registry no longer carries. Never the account's id: before the
- * registry is read, and while the payer has no name, it is the cost alone.
- */
-export function costWithPayer(
-  cost: WorkflowCost | undefined,
-  payerOf: (providerAccountId: string) => PayerReading,
-): readonly FigureSentencePart[] {
-  if (cost === undefined) {
-    return [costFigure(undefined)];
+function figures(spend: WorkflowSpend): readonly FigureSentencePart[] {
+  const parts: FigureSentencePart[] = [];
+  if (spend.usdMicros !== null) parts.push({ wire: formatUsdMicros(spend.usdMicros) });
+  if (spend.unpricedTokens !== null) {
+    if (parts.length > 0) parts.push(" + ");
+    parts.push(
+      { wire: formatCount(spend.unpricedTokens) },
+      spend.unpricedTokens === 1 ? " token" : " tokens",
+    );
   }
-  const payer = payerOf(cost.providerAccountId);
-  const name = payerWords(payer);
-  return name === undefined ? [costFigure(cost)] : [costFigure(cost), ` · ${name}`];
+  return parts;
 }

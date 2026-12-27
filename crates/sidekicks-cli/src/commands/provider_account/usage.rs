@@ -10,7 +10,6 @@ use sidekicks_contracts::provider::account::methods::{
 use sidekicks_contracts::provider::account::record::{
     ProviderAccount, ProviderAccountId, ProviderAccountListRequest,
 };
-use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::number::LocalNumberFormat;
 
@@ -115,7 +114,7 @@ pub(super) async fn spend(
                 one_line(account.account_id.as_str()),
                 billing(account.billing_mode),
                 numbers.count(account.tokens.get()),
-                cost(account.cost_usd_micros)
+                account.cost_usd_micros
             )?;
         }
         for row in &result.rows {
@@ -136,7 +135,9 @@ pub(super) async fn spend(
                     continue;
                 }
             };
-            let amount = row.cost_usd_micros.map_or_else(|| "Unpriced".into(), cost);
+            let amount = row
+                .cost_usd_micros
+                .map_or_else(|| "Unpriced".into(), |cost| cost.to_string());
             writeln!(
                 text,
                 "{group} · {} tokens · {amount}",
@@ -149,16 +150,11 @@ pub(super) async fn spend(
                     text,
                     "{} · {}",
                     billing(total.billing_mode),
-                    cost(total.cost_usd_micros)
+                    total.cost_usd_micros
                 )?;
             }
         }
-        write!(text, "Total committed · {}", cost(result.cost_usd_micros))?;
+        write!(text, "Total committed · {}", result.cost_usd_micros)?;
         Ok(text)
     })
-}
-
-fn cost(amount: UsdMicros) -> String {
-    let micros = amount.0.get();
-    format!("${}.{:06}", micros / 1_000_000, micros % 1_000_000)
 }

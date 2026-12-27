@@ -308,8 +308,7 @@ CREATE TABLE workflow_steps (
   output_item_counts_json TEXT NOT NULL DEFAULT '[]'
                     CHECK(json_valid(output_item_counts_json)
                       AND json_type(output_item_counts_json) = 'array'),
-  cost_usd_micros   INTEGER,                     -- integer micro-dollars; NULL = never billed; the step still reads `$0.00` and names no account
-  cost_account_id   TEXT,                          -- the provider account that paid; deliberately no foreign key, for the reason agent_definitions states
+  -- Read costs by queued step key and descendant run from usage events and their recorded prices.
   error_json        TEXT                           -- JSON: the typed step error (message plus the node it belongs to); NULL on every non-failed status
                     CHECK(error_json IS NULL OR json_valid(error_json)),
   advisories_json   TEXT                           -- JSON array of non-fatal hints — an unwired branch that dropped items, a deprecated param, a truncated output. Never errors, and NULL where the step attached none
@@ -324,7 +323,6 @@ CREATE TABLE workflow_steps (
                     CHECK(total_memory_wait_ms >= 0),
   PRIMARY KEY (workflow_run_id, node_id, attempt, execution_index),  -- the whole WorkflowStepKey the contracts address a step by; with node_id after the run id it also serves a lookup by run and node
   UNIQUE(workflow_run_id, execution_index),      -- the execution index is a total order per run
-  CHECK((cost_usd_micros IS NULL) = (cost_account_id IS NULL)),  -- a figure always names the account that paid it
   CHECK((status = 'waiting') = (wait_cause IS NOT NULL)),
   -- The live wait state clears in the same statement that moves the step out of 'waiting'.
   CHECK((status = 'waiting') = (wait_started_at IS NOT NULL)),

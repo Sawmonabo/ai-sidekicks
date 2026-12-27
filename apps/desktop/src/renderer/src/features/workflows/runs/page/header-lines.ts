@@ -9,7 +9,7 @@ import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/r
 
 import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { costFigure } from "../cost.js";
+import { costFigures } from "../cost.js";
 import { restartLabel, spentAccountWords, stepSubject, WAIT_CAUSE_WORDS } from "../../words.js";
 import { hasQuietWait, isGoing } from "../controls.js";
 import { currentStep, isPersonWaitCause, latestStepWith } from "../steps.js";
@@ -113,7 +113,7 @@ export function runLiveLine(run: WorkflowRunReadResponse): readonly RunLiveLineP
   } else if (run.liveStep !== undefined) {
     parts.push(plain([run.liveStep.nodeName]));
   }
-  parts.push(plain([costFigure(run.cost), " so far"]));
+  parts.push(plain([...costFigures(run.cost), " so far"]));
   return parts;
 }
 

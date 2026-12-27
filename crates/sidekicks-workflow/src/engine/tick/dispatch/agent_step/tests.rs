@@ -233,8 +233,12 @@ fn agent_node() -> WorkflowNode {
 
 /// What a test run cost.
 fn test_cost() -> WorkflowCost {
-    serde_json::from_value(json!({ "usdMicros": 1500, "providerAccountId": ACCOUNT }))
-        .expect("the test's cost reads")
+    let spend = json!({ "usdMicros": 1500, "unpricedTokens": null });
+    serde_json::from_value(json!({ "total": spend, "modes": [{
+        "billingMode": "unknown", "total": spend,
+        "payers": [{"providerAccountId": ACCOUNT, "spend": spend}]
+    }]}))
+    .expect("the test's cost reads")
 }
 
 /// A run that completed with one item, `{ answer: 1 }`, and the test's cost.

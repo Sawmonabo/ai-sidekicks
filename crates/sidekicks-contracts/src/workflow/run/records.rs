@@ -236,7 +236,7 @@ macro_rules! workflow_run_shapes {
                 /// and its step panel.
                 #[garde(dive)]
                 pub steps: Vec<WorkflowStep>,
-                /// Summed from the steps' stored amounts; absent where no provider was billed.
+                /// Summed from the requests of every step, including failed attempts.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",

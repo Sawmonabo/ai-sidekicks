@@ -20,7 +20,7 @@ import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import { useWorkflowChecks } from "#renderer/features/workflows/param-form/hooks/useWorkflowChecks.js";
-import { costWithPayer } from "#renderer/features/workflows/runs/cost.js";
+import { costFigures } from "#renderer/features/workflows/runs/cost.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { restartLabel, STEP_STATUS_WORDS } from "#renderer/features/workflows/words.js";
 import {
@@ -262,7 +262,7 @@ function StepBody(
           {tab === "cost" ? (
             <StepRecordTab stored={step.cost} view={view} label={label}>
               <p className="meridian-workflow-step__note">
-                <FigureSentence parts={costWithPayer(step.cost, props.payerOf)} />
+                <FigureSentence parts={costFigures(step.cost, props.payerOf)} />
               </p>
             </StepRecordTab>
           ) : null}

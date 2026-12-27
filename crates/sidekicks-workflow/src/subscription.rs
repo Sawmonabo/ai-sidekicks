@@ -3,6 +3,7 @@
 //! row once the connection has credit, so an earlier pending state sees any later commit,
 //! including a deletion. A missing row leaves the removal in its own place in the feed.
 
+use crate::runs::cost::ChargeSource;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -72,6 +73,8 @@ pub(crate) fn register(
                 words,
                 first: true,
                 canceled: None,
+                charged: None,
+                summary: None,
             });
             Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
         }
@@ -109,6 +112,14 @@ struct WorkflowFeed {
     words: Arc<ProviderWords>,
     first: bool,
     canceled: Option<(WorkflowRunId, u64)>,
+    charged: Option<ChargeCursor>,
+    summary: Option<WorkflowRunId>,
+}
+
+struct ChargeCursor {
+    session: SessionId,
+    source: ChargeSource,
+    after: Option<(WorkflowRunId, u64)>,
 }
 
 impl Feed for WorkflowFeed {
@@ -126,10 +137,39 @@ impl Feed for WorkflowFeed {
                 return Ok(Some(self.current_hold()));
             }
             loop {
-                let change = if let Some((run, from)) = self.canceled {
-                    if self.hold.has_changed().unwrap_or(false) {
-                        return Ok(Some(self.current_hold()));
+                if self.hold.has_changed().unwrap_or(false) {
+                    return Ok(Some(self.current_hold()));
+                }
+                let change = if let Some(run) = self.summary.take() {
+                    Change::Row(Row::Run(run))
+                } else if let Some(cursor) = self.charged.take() {
+                    let ChargeCursor {
+                        session,
+                        source,
+                        after,
+                    } = cursor;
+                    let step = self
+                        .pool
+                        .read(ReadLength::Short, move |reader| {
+                            source
+                                .next_step(reader, session, after)
+                                .map_err(WorkflowRunStoreError::from)
+                                .map_err(ReadError::from)
+                        })
+                        .await?;
+                    let Some((run, index)) = step else { continue };
+                    if matches!(source, ChargeSource::Price(_)) {
+                        self.charged = Some(ChargeCursor {
+                            session,
+                            source,
+                            after: step,
+                        });
                     }
+                    if after.is_none_or(|(previous, _)| previous != run) {
+                        self.summary = Some(run);
+                    }
+                    Change::Row(Row::Step(run, index))
+                } else if let Some((run, from)) = self.canceled {
                     let definition = self.definition;
                     let index = self
                         .pool
@@ -174,9 +214,17 @@ impl WorkflowFeed {
     async fn project(&mut self, change: Change) -> Result<Option<Notification>, HandlerError> {
         let definition = self.definition;
         let frame = match change {
+            Change::Row(Row::Charge(session, source)) => {
+                self.charged = Some(ChargeCursor {
+                    session,
+                    source,
+                    after: None,
+                });
+                None
+            }
             Change::Row(Row::Run(run)) => {
                 self.pool
-                    .read(ReadLength::Short, move |reader| {
+                    .read(ReadLength::Long, move |reader| {
                         WorkflowRunStore::new(reader)
                             .summary(run, definition)
                             .map(|row| row.map(|run| Notification::Run { run }))
@@ -186,7 +234,7 @@ impl WorkflowFeed {
             Change::Row(Row::Step(workflow_run_id, index)) => {
                 let words = Arc::clone(&self.words);
                 self.pool
-                    .read(ReadLength::Short, move |reader| {
+                    .read(ReadLength::Long, move |reader| {
                         WorkflowRunStore::new(reader)
                             .step(workflow_run_id, definition, index, &*words)
                             .map(|row| {

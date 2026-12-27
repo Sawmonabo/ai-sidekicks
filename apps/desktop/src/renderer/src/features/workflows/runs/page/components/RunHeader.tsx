@@ -19,7 +19,7 @@ import { RunStatusChip } from "#renderer/features/workflows/components/RunStatus
 import { useRunTimesNow } from "#renderer/features/workflows/hooks/useRunTimesNow.js";
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import { runDurationWords } from "../../duration.js";
-import { costWithPayer } from "../../cost.js";
+import { costFigures } from "../../cost.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { TRIGGER_KIND_WORDS, startedByWords } from "#renderer/features/workflows/words.js";
 import { isGoing, runHeaderControlAvailability, runHeaderControls } from "../../controls.js";
@@ -202,7 +202,7 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
           </Fact>
         ) : null}
         <Fact term="Cost">
-          <FigureSentence parts={costWithPayer(run.cost, props.payerOf)} />
+          <FigureSentence parts={costFigures(run.cost, props.payerOf)} />
         </Fact>
       </dl>
       <div className="meridian-workflow-run__links">

@@ -103,7 +103,17 @@ function inline(...values: readonly unknown[]): WorkflowPayloadRef {
 }
 
 function cost(usdMicros: number): WorkflowCost {
-  return { usdMicros, providerAccountId: WORKFLOW_PAYING_ACCOUNT };
+  const total = { usdMicros, unpricedTokens: null };
+  return {
+    total,
+    modes: [
+      {
+        billingMode: WORK_ACCOUNT.billingMode,
+        total,
+        payers: [{ providerAccountId: WORKFLOW_PAYING_ACCOUNT, spend: total }],
+      },
+    ],
+  };
 }
 
 interface StepSeed {
@@ -320,7 +330,7 @@ export function buildRunRecord(seed: RunSeed): WorkflowRunRecord {
     );
   }
   const runSteps = steps(workflowRunId, seed.steps);
-  const spent = runSteps.reduce((total, step) => total + (step.cost?.usdMicros ?? 0), 0);
+  const spent = runSteps.reduce((total, step) => total + (step.cost?.total.usdMicros ?? 0), 0);
   const isCaptured = seed.executionContextCaptured ?? true;
   return {
     definitionName,

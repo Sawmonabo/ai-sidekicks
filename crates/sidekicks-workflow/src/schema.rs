@@ -458,10 +458,7 @@ CREATE TABLE workflow_steps (
   output_item_counts_json TEXT NOT NULL DEFAULT '[]'
                     CHECK(json_valid(output_item_counts_json)
                       AND json_type(output_item_counts_json) = 'array'),
-  cost_usd_micros   INTEGER,                       -- NULL when never billed
-  -- The account that paid. No foreign key: removing an account must neither
-  -- rewrite nor block the step's cost record.
-  cost_account_id   TEXT,
+  -- Costs come from the original usage events and the first committed price for each.
   -- JSON: the typed step error; NULL on every status but failed.
   error_json        TEXT
                     CHECK(error_json IS NULL OR json_valid(error_json)),
@@ -495,8 +492,6 @@ CREATE TABLE workflow_steps (
   -- The whole step key; it also serves a lookup by run and node.
   PRIMARY KEY (workflow_run_id, node_id, attempt, execution_index),
   UNIQUE(workflow_run_id, execution_index),
-  -- A cost always names the account that paid it.
-  CHECK((cost_usd_micros IS NULL) = (cost_account_id IS NULL)),
   CHECK((status = '{waiting}') = (wait_cause IS NOT NULL)),
   -- The live wait state clears in the same statement that moves the step out of
   -- waiting.

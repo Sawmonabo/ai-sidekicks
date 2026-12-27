@@ -5,6 +5,7 @@
 
 pub mod attention;
 pub(crate) mod cancellation;
+pub mod cost;
 pub(crate) mod creation;
 pub mod deletion;
 pub mod files;

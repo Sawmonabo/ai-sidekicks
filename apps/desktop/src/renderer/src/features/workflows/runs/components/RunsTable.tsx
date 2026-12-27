@@ -12,7 +12,7 @@ import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { RunStatusChip } from "../../components/RunStatusChip.js";
 import { useWorkflowCall, type WorkflowCallState } from "../../hooks/useWorkflowCall.js";
-import { costWithPayer } from "../cost.js";
+import { costFigures } from "../cost.js";
 import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { rowDuration, liveStepWords } from "../row.js";
 import { RunControl } from "../../components/RunControl.js";
@@ -141,7 +141,7 @@ function RunRow(
         />
       </td>
       <td>
-        <FigureSentence parts={costWithPayer(run.cost, props.payerOf)} />
+        <FigureSentence parts={costFigures(run.cost, props.payerOf)} />
       </td>
       <td>
         {run.keep ? <Chip label="Keep" /> : null}

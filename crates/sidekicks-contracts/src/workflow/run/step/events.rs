@@ -157,7 +157,7 @@ workflow_step_event! {
         /// The log.
         #[garde(dive)]
         pub log_ref: WorkflowPayloadRef,
-        /// What it cost; absent where no provider was billed.
+        /// The receipt at completion. Later prices appear on the step read.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

@@ -1,6 +1,7 @@
 import { useRunList } from "../runs/hooks/useRunList.js";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import type { BillingMode } from "@ai-sidekicks/contracts/provider/account/record";
 import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowRunAttentionListResponse } from "@ai-sidekicks/contracts/workflow/run/attention";
 import type { WorkflowNewRunHoldState } from "@ai-sidekicks/contracts/workflow/run/new-run-hold";
@@ -178,6 +179,26 @@ export function useWorkflowsScreen(
     clock,
     isOnRunsTab,
   );
+
+  // Keep the current payer names and the service's mode shares on the same declaration.
+  // Quota refreshes and sign-in changes alone leave historical costs intact.
+  const previousModes = useRef<ReadonlyMap<string, BillingMode> | undefined>(undefined);
+  useEffect(() => {
+    if (accountsState.kind !== "loaded") return;
+    const modes = new Map<string, BillingMode>(
+      accountsState.value.accounts.map((account) => [account.accountId, account.billingMode]),
+    );
+    const previous = previousModes.current;
+    previousModes.current = modes;
+    if (previous !== undefined) {
+      for (const [id, mode] of previous) {
+        if (modes.get(id) !== mode) {
+          feed.billingChanged();
+          break;
+        }
+      }
+    }
+  }, [accountsState, feed]);
 
   const openRunId = workflowsRunId(route);
   // `That run is not here` stands on the list the missing run's address fell back to, and goes
