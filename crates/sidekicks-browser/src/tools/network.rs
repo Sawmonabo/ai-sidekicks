@@ -22,7 +22,7 @@ pub(crate) struct Settings {
 #[derive(Default)]
 struct Applied {
     offline: bool,
-    // An interrupted update requires a full protocol refresh on the next change.
+    // An interrupted update requires a full protocol refresh before reuse.
     dirty: bool,
 }
 
@@ -86,9 +86,9 @@ impl Route {
             details.push(format!("status={status}"));
         }
         if let Some(body) = &self.body {
-            let mut chars = body.chars();
-            let preview: String = chars.by_ref().take(50).collect();
-            let more = if chars.next().is_some() { "..." } else { "" };
+            let mut units = body.encode_utf16();
+            let preview = String::from_utf16_lossy(&units.by_ref().take(50).collect::<Vec<_>>());
+            let more = if units.next().is_some() { "..." } else { "" };
             details.push(format!("body={preview}{more}"));
         }
         if let Some(value) = &self.content_type
@@ -131,6 +131,43 @@ impl Settings {
         Ok(())
     }
 
+    /// Reconcile interrupted changes and failed child initialization before a live
+    /// debugger is reused. A vanished child must not prevent repairs on its peers.
+    pub(crate) async fn reconcile(&self, live: &LivePages) -> Result<()> {
+        let mut applied = self.applied.lock().await;
+        self.repair(live, &mut applied).await
+    }
+
+    async fn repair(&self, live: &LivePages, applied: &mut Applied) -> Result<()> {
+        if !applied.dirty {
+            return Ok(());
+        }
+        let prior = Changes {
+            offline: Some(applied.offline),
+            intercept: Some(!lock(&self.routes).is_empty()),
+        };
+        let mut result = Ok(());
+        for view in live.values() {
+            let page = &view.page;
+            if !page.events().available() {
+                continue;
+            }
+            for session in page.snapshots().sessions(&page.session) {
+                let connection = &page.connection;
+                let repair = async {
+                    connection
+                        .call(Some(&session), "Network.enable", json!({}))
+                        .await?;
+                    prior.apply(connection, &session, &mut None).await
+                }
+                .await;
+                result = result.and(repair);
+            }
+        }
+        applied.dirty = result.is_err();
+        result
+    }
+
     pub(super) async fn change(
         &self,
         live: &LivePages,
@@ -139,6 +176,7 @@ impl Settings {
         admission: &super::Admission<'_>,
     ) -> Result<String> {
         let mut applied = admission.wait(self.applied.lock()).await?;
+        self.repair(live, &mut applied).await?;
         admission.check()?;
         let new_route = (name == "browser_route")
             .then(|| Route::parse(args))
@@ -189,8 +227,8 @@ impl Settings {
             }
         };
         let changes = Changes {
-            offline: (applied.dirty || offline != applied.offline).then_some(offline),
-            intercept: (applied.dirty || (before == 0) != (after == 0)).then_some(after != 0),
+            offline: (offline != applied.offline).then_some(offline),
+            intercept: ((before == 0) != (after == 0)).then_some(after != 0),
         };
         if changes.offline.is_some() || changes.intercept.is_some() {
             applied.dirty = true;
@@ -198,9 +236,19 @@ impl Settings {
             for view in live.values() {
                 let page = &view.page;
                 for session in page.snapshots().sessions(&page.session) {
-                    changes
+                    if let Err(error) = changes
                         .apply(&page.connection, &session, &mut pending)
-                        .await?;
+                        .await
+                    {
+                        // Keep the original failure. A failed rollback remains dirty.
+                        if let Err(failure) = self.repair(live, &mut applied).await {
+                            tracing::debug!(
+                                error = failure.as_ref(),
+                                "Could not restore network settings on every frame"
+                            );
+                        }
+                        return Err(error);
+                    }
                 }
             }
             applied.dirty = false;

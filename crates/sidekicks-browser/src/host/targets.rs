@@ -84,6 +84,7 @@ impl<L: PageLink + 'static> Browser<L> {
             live.remove(id);
         }
         if live.contains_key(id) {
+            session.network.reconcile(live).await?;
             return Ok(None);
         }
         let restoring = if navigating || tab.address.as_str() == "about:blank" {
