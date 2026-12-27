@@ -18,6 +18,8 @@ export interface DraftEntry {
   readonly draftKey: string;
   readonly text: string;
   readonly updatedAt: number;
+  /** Range of the previous line replaced by this edit, when the input identified it. */
+  readonly replaced?: { readonly start: number; readonly end: number };
 }
 
 /** How a draft store reads time and how many drafts it holds. */
@@ -131,7 +133,7 @@ export class DraftStore {
   }
 
   /** Set or clear the line while keeping the view's other picks. */
-  public write(draftKey: string, text: string): void {
+  public write(draftKey: string, text: string, replaced?: DraftEntry["replaced"]): void {
     if (text.length === 0) {
       this.clear(draftKey);
       return;
@@ -139,7 +141,7 @@ export class DraftStore {
     const updatedAt = this.#now();
     this.#draftsByKey.set(draftKey, {
       ...this.#draftsByKey.get(draftKey),
-      entry: { draftKey, text, updatedAt },
+      entry: { draftKey, text, updatedAt, ...(replaced ? { replaced } : {}) },
       updatedAt,
     });
     this.#evictOldestBeyondCeiling(draftKey);

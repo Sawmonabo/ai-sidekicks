@@ -19,6 +19,7 @@ import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import { DRAFT_LINE_CLASS_NAME, DRAFT_PLACEHOLDERS, isCaretFreeFor } from "../caret.js";
 import { composerDraftKey } from "../draft-key.js";
 import { useSentMessageRecall } from "../hooks/useSentMessageRecall.js";
+import { useDraftInput } from "../hooks/useDraftInput.js";
 import { leaveMessageEdit } from "../returned-words.js";
 
 /** What the message line is handed: the composer's props and, for a measuring caller, its box. */
@@ -88,14 +89,14 @@ export function MessageLine(
   // Never send or autosave provisional words. Typing and dictation have
   // priority and the ordinary draft hand-back merges only a confirmed cut.
   const returning = !text && !speech?.locked && !preview ? props.returning : undefined;
-  const lineRef = useRef<HTMLTextAreaElement | null>(null);
+  const { fieldRef: lineRef, onChange: writeInput } = useDraftInput(draftStore, draftKey);
   const recall = useSentMessageRecall(props, lineRef);
   const onChange = useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
       recall.cancel();
-      draftStore.write(draftKey, event.currentTarget.value);
+      writeInput(event);
     },
-    [draftStore, draftKey, recall],
+    [writeInput, recall],
   );
   const { sessionStore } = props;
   const onKeyDown = useCallback(

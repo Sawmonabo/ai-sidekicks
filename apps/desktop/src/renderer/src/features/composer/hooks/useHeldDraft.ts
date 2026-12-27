@@ -59,7 +59,7 @@ export function sessionComposition(
             saving: {
               clock,
               follow: (take) => followSessionDraft(bridge, sessionId, childHandle, clock, take),
-              takeEditedPress: (id) => sessionStore.sentMessages.takeEditedPress(id),
+              takeEditedPress: (held) => sessionStore.sentMessages.takeEditedPress(held),
               save: async (draft, expectedRevision, unanswered) => {
                 // A reopened draft has no local press history. Never persist a confirmed
                 // message as fresh input while reconnecting or closing the window.

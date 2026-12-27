@@ -85,6 +85,7 @@ CREATE TABLE session_drafts (
   updated_at  TEXT NOT NULL,                    -- RFC 3339 UTC, ms precision
   return_base_revision INTEGER CHECK (return_base_revision BETWEEN 0 AND revision - 1),
   edited_queue_item_id TEXT,
+  earlier_edited_queue_item_ids TEXT NOT NULL DEFAULT '[]',
   PRIMARY KEY (session_id, child_handle)
 ) STRICT;
 

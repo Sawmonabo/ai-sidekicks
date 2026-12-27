@@ -22,6 +22,7 @@ use sidekicks_contracts::session::draft::{
     HeldSessionDraft, SessionDraft, SessionDraftExtras, SessionDraftUpdateResponse,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::transcript::limits::TRANSCRIPT_READ_LIMIT_MAX;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
@@ -35,7 +36,7 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{
-    StoredJsonFault, optional_safe_int_column, optional_text_column, safe_int_column,
+    StoredJsonFault, optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
@@ -50,7 +51,7 @@ use crate::queue_store::{QueueItemRecord, QueueMessageBody};
 pub const SESSION_DRAFT_STORE_STATEMENT_CAPACITY: usize = 2;
 
 const SELECT_DRAFT_SQL: &str =
-    "SELECT text, extras, revision, return_base_revision, edited_queue_item_id
+    "SELECT text, extras, revision, return_base_revision, edited_queue_item_id, earlier_edited_queue_item_ids
        FROM session_drafts WHERE session_id = @sessionId AND child_handle = @child";
 
 // Writes the draft at `@revision` only while the held revision, 0 for no row, is the one the save
@@ -62,13 +63,14 @@ const SAVE_DRAFT_SQL: &str =
     (SELECT revision FROM session_drafts WHERE session_id = @sessionId AND child_handle = @child), 0)
   ON CONFLICT (session_id, child_handle) DO UPDATE SET
     text = excluded.text, extras = excluded.extras, revision = excluded.revision,
-    return_base_revision = NULL, edited_queue_item_id = NULL,
+    return_base_revision = NULL, edited_queue_item_id = NULL, earlier_edited_queue_item_ids = '[]',
     updated_at = excluded.updated_at";
 
 // Puts the returned words on their own line ahead of the held draft's, and joins the returned
 // extras to the held ones: files and skill picks after the held draft's, each once, a speed or a
 // repository only where the held draft names none. One statement, so a draft saved beside it is
-// never read stale.
+// never read stale. A follower can skip intermediate revisions. Retain the previous Edit ids for
+// the same page of settled messages the composer keeps, so it can recover every skill spelling.
 static JOIN_RETURNED_DRAFT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO session_drafts (session_id, child_handle, text, extras, revision, updated_at,
@@ -78,6 +80,16 @@ static JOIN_RETURNED_DRAFT_SQL: LazyLock<String> = LazyLock::new(|| {
     1, @updatedAt, 0, @edited)
   ON CONFLICT (session_id, child_handle) DO UPDATE SET
     return_base_revision = COALESCE(session_drafts.return_base_revision, session_drafts.revision),
+    earlier_edited_queue_item_ids = CASE
+      WHEN session_drafts.edited_queue_item_id IS NULL
+        OR json_array_length(session_drafts.extras, '$.skills') IS NULL
+      THEN session_drafts.earlier_edited_queue_item_ids
+      ELSE json_insert(
+        CASE WHEN json_array_length(session_drafts.earlier_edited_queue_item_ids) >= {TRANSCRIPT_READ_LIMIT_MAX}
+          THEN json_remove(session_drafts.earlier_edited_queue_item_ids, '$[0]')
+          ELSE session_drafts.earlier_edited_queue_item_ids END,
+        '$[#]', session_drafts.edited_queue_item_id)
+    END,
     edited_queue_item_id = excluded.edited_queue_item_id,
     revision = session_drafts.revision + 1,
     text = CASE WHEN excluded.text = '' THEN session_drafts.text
@@ -364,6 +376,9 @@ fn read_held_draft(
                 Ok(HeldSessionDraft {
                     return_base_revision: optional_safe_int_column(row, 3)?,
                     edited_queue_item_id: optional_text_column(row, 4, |text| QueueItemId::new(&text))?,
+                    earlier_edited_queue_item_ids: text_column(row, 5, |text| {
+                        serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                    })?,
                     returned_attachments: Vec::new(),
                     draft: SessionDraft {
                         text: row.get(0)?,
@@ -381,6 +396,7 @@ fn read_held_draft(
     Ok(held.unwrap_or_else(|| HeldSessionDraft {
         return_base_revision: None,
         edited_queue_item_id: None,
+        earlier_edited_queue_item_ids: Vec::new(),
         returned_attachments: Vec::new(),
         draft: SessionDraft::default(),
         revision: SafeInt::from_usize(0),

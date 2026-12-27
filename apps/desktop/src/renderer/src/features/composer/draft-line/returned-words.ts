@@ -8,7 +8,10 @@ import type { SessionStore } from "#renderer/store/session/store.js";
 
 /** Puts `words` back into the draft under `draftKey`, ahead of anything typed there since. */
 export function returnWordsToDraft(draftStore: DraftStore, draftKey: string, words: string): void {
-  draftStore.write(draftKey, wordsAheadOf(words, draftStore.read(draftKey)?.text ?? ""));
+  draftStore.write(draftKey, wordsAheadOf(words, draftStore.read(draftKey)?.text ?? ""), {
+    start: 0,
+    end: 0,
+  });
 }
 
 /** `words` handed back ahead of `typedSince`, on a line of their own when anything was typed. */

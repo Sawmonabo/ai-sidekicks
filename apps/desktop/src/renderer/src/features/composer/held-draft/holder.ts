@@ -145,7 +145,7 @@ export class ComposerHeldDraft {
         this.saveNow();
       return;
     }
-    const { returnBaseRevision, editedQueueItemId } = frame.held;
+    const { returnBaseRevision } = frame.held;
     if (this.#inFlight && returnBaseRevision !== undefined && returnBaseRevision > this.#revision) {
       // A save and a subsequent return can coalesce into one frame. Settle whose save it
       // was before replacing the suffix they share with the person's current typing.
@@ -181,10 +181,7 @@ export class ComposerHeldDraft {
     } else {
       this.#draftStore.write(this.#draftKey, landed.text);
     }
-    const press =
-      editedQueueItemId === undefined
-        ? undefined
-        : this.#saving?.takeEditedPress?.(editedQueueItemId);
+    const press = this.#saving?.takeEditedPress?.(frame.held);
     if (press) {
       for (const [key, form] of press.callFormByPick) this.#callFormByPick.set(key, form);
       this.#returnedEntry = this.#draftStore.read(this.#draftKey);
@@ -474,7 +471,10 @@ export class ComposerHeldDraft {
     this.#hold();
     if (handBack.append) {
       const existing = this.#draftStore.read(this.#draftKey)?.text ?? "";
-      this.#draftStore.write(this.#draftKey, wordsAheadOf(existing, handBack.words));
+      this.#draftStore.write(this.#draftKey, wordsAheadOf(existing, handBack.words), {
+        start: existing.length,
+        end: existing.length,
+      });
       return this.flush(saveFailureOwner);
     }
     if (handBack.attachmentEdit) {
@@ -717,7 +717,7 @@ export class ComposerHeldDraft {
     const entry = this.#draftStore.read(this.#draftKey);
     if (entry !== this.unansweredWorkflow?.entry) this.unansweredWorkflow = undefined;
     if (entry === this.#returnedEntry) return;
-    this.#returns.edited(entry?.text ?? "");
+    this.#returns.edited(entry?.text ?? "", entry?.replaced);
     if (this.#returns.parts.length === 0) this.#forgetReturns();
   }
 

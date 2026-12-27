@@ -30,6 +30,7 @@ import { steerSendFailedRefusal } from "../refusals.js";
 import { SendIconButton } from "../../components/SendIconButton.js";
 import { COMPOSER_DRAFT_MAX_ROWS } from "../../bounds.js";
 import { steerDraftKey } from "../../draft-line/draft-key.js";
+import { useDraftInput } from "../../draft-line/hooks/useDraftInput.js";
 import type { DraftLineCaret } from "../../draft-line/send/controller-contract.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
@@ -71,6 +72,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
   const editing = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
   const draftKey = steerDraftKey(sessionId, childHandle);
   const activeDraft = props.editor ?? draftStore;
+  const input = useDraftInput(activeDraft, draftKey);
   const { text: body } = useComposerDraftText(activeDraft, draftKey);
   const forms = heldValues.valueOf(STEER_FORMS, () => new SteerForms());
   const localRefusal = useSyncExternalStore(forms.subscribe, () => forms.refusalOf(childHandle));
@@ -248,9 +250,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
           }}
           // The child's own composer, so it grows as the composer's line does.
           maxRows={COMPOSER_DRAFT_MAX_ROWS}
-          onChange={(event) => {
-            activeDraft.write(draftKey, event.target.value);
-          }}
+          {...input}
         />
         {editing === undefined ? null : (
           <button type="button" onClick={() => leaveMessageEdit(sessionStore)}>

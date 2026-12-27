@@ -1,0 +1,50 @@
+import { useCallback, useLayoutEffect, useRef } from "react";
+import type { DraftEntry, DraftStore } from "#renderer/store/drafts.js";
+
+/** Capture the actual selection before paste, typing or deletion, including identical lines.
+ * A collapsed selection can delete on either side, so also read the caret after the edit. */
+export function useDraftInput(
+  store: DraftStore,
+  draftKey: string,
+): {
+  fieldRef: React.RefObject<HTMLTextAreaElement | null>;
+  onChange: React.ChangeEventHandler<HTMLTextAreaElement>;
+} {
+  const fieldRef = useRef<HTMLTextAreaElement | null>(null);
+  const selection = useRef<{ entry: DraftEntry; start: number; end: number } | undefined>(
+    undefined,
+  );
+  useLayoutEffect(() => {
+    const field = fieldRef.current;
+    if (!field) return;
+    const capture = (): void => {
+      const entry = store.read(draftKey);
+      selection.current =
+        entry && field.value === entry.text
+          ? { entry, start: field.selectionStart, end: field.selectionEnd }
+          : undefined;
+    };
+    field.addEventListener("beforeinput", capture);
+    return () => {
+      field.removeEventListener("beforeinput", capture);
+      selection.current = undefined;
+    };
+  }, [store, draftKey]);
+  const onChange = useCallback(
+    (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+      const { value, selectionStart: caret } = event.currentTarget;
+      const entry = store.read(draftKey);
+      const selected = selection.current;
+      selection.current = undefined;
+      let replaced: DraftEntry["replaced"];
+      if (selected && entry === selected.entry) {
+        const start = Math.min(selected.start, caret);
+        const end = entry.text.length - (value.length - caret);
+        if (end >= selected.end) replaced = { start, end };
+      }
+      store.write(draftKey, value, replaced);
+    },
+    [store, draftKey],
+  );
+  return { fieldRef, onChange };
+}

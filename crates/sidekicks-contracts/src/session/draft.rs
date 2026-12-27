@@ -201,6 +201,10 @@ pub struct HeldSessionDraft {
     )]
     #[schemars(with = "QueueItemId")]
     pub edited_queue_item_id: Option<QueueItemId>,
+    /// Earlier Edits whose skill spellings can still be held by the originating composer.
+    /// Oldest first, within the same uninterrupted set of returns as the front message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_edited_queue_item_ids: Vec<QueueItemId>,
     /// Files of messages handed back to this draft, resolved alongside the staged set on session.read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub returned_attachments: Vec<MessageAttachmentSummary>,

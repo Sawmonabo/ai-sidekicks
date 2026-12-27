@@ -13,6 +13,7 @@ import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/oper
 import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
 import type { ProjectedSessionEvent } from "./entities/vocabulary.js";
 import type { AgentQueueItemReceiptRequest } from "@ai-sidekicks/contracts/run/control";
+import type { HeldSessionDraft } from "@ai-sidekicks/contracts/session/draft";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import type {
   AgentQueueItemCreateRequest,
@@ -367,14 +368,32 @@ export class SentMessages {
     return prior[1];
   }
 
-  /** A durable Edit can arrive before or after the canceled row disappears. */
-  public takeEditedPress(queueItemId: string): MessagePress | undefined {
+  /** Coalesced Edits share their skill spellings. Only the front message owns the caret. */
+  public takeEditedPress({
+    editedQueueItemId,
+    earlierEditedQueueItemIds = [],
+  }: Pick<HeldSessionDraft, "editedQueueItemId" | "earlierEditedQueueItemIds">):
+    | MessagePress
+    | undefined {
+    const ids = new Set<string>(earlierEditedQueueItemIds);
+    if (editedQueueItemId !== undefined) ids.add(editedQueueItemId);
+    if (ids.size === 0) return undefined;
+    const matches = new Map<string, MessagePress>();
     for (const [key, press] of this.#presses) {
-      if (press.queueItemId !== queueItemId) continue;
+      if (press.queueItemId === undefined || !ids.has(press.queueItemId)) continue;
       this.#presses.delete(key);
-      return press;
+      matches.set(press.queueItemId, press);
     }
-    return undefined;
+    if (matches.size === 0) return undefined;
+    const callFormByPick = new Map<string, string>();
+    for (const id of ids) {
+      for (const [key, form] of matches.get(id)?.callFormByPick ?? [])
+        callFormByPick.set(key, form);
+    }
+    return {
+      callFormByPick,
+      caret: editedQueueItemId === undefined ? undefined : matches.get(editedQueueItemId)?.caret,
+    };
   }
 
   /** Admit one draft return across views. Keep the terminal page the live queue can replay. */

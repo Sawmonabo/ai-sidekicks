@@ -2,6 +2,7 @@
 // selection never moves to another occurrence of the message by searching its text.
 
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
+import type { DraftEntry } from "#renderer/store/drafts.js";
 import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
 import { wordsAheadOf } from "../draft-line/returned-words.js";
 import { skillPickKey, unsentMentions } from "./merge.js";
@@ -30,14 +31,10 @@ export class DraftReturns {
   }
 
   /** Only the changed region loses its original press. An edit can leave both sides intact. */
-  public edited(text: string): void {
+  public edited(text: string, replaced: DraftEntry["replaced"]): void {
     const before = this.#text;
     if (this.#ranges.length === 0 || text === before) return;
-    const length = Math.min(before.length, text.length);
-    let left = 0;
-    while (left < length && before[left] === text[left]) left++;
-    let right = 0;
-    while (right < length - left && before.at(-right - 1) === text.at(-right - 1)) right++;
+    const { start: left, end: changedEnd } = changedRange(before, text, replaced);
     this.#ranges = this.#ranges.filter((range) => {
       const { start, part } = range;
       if (!part.words) {
@@ -46,7 +43,7 @@ export class DraftReturns {
       }
       const end = start + part.words.length;
       if (end <= left && (end === text.length || text[end] === "\n")) return true;
-      if (start >= before.length - right) {
+      if (start >= changedEnd) {
         range.start += text.length - before.length;
         if (range.start === 0 || text[range.start - 1] === "\n") return true;
       }
@@ -140,4 +137,33 @@ export function withoutPress(
 interface ReturnedRange {
   readonly part: DraftHandBack;
   start: number;
+}
+
+/** A range applies only to the change it describes. A programmatic replacement or a missed
+ * intermediate write may have no matching range. Neither receipt can claim ambiguous words. */
+function changedRange(
+  before: string,
+  text: string,
+  replaced: DraftEntry["replaced"],
+): { start: number; end: number } {
+  if (replaced) {
+    const { start, end } = replaced;
+    const newEnd = text.length - (before.length - end);
+    if (
+      newEnd >= start &&
+      end <= before.length &&
+      before.slice(0, start) === text.slice(0, start) &&
+      before.slice(end) === text.slice(newEnd)
+    )
+      return replaced;
+  }
+  const length = Math.min(before.length, text.length);
+  let left = 0;
+  while (left < length && before[left] === text[left]) left++;
+  let right = 0;
+  while (right < length && before.at(-right - 1) === text.at(-right - 1)) right++;
+  return {
+    start: Math.min(left, length - right),
+    end: before.length - Math.min(right, length - left),
+  };
 }
