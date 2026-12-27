@@ -126,6 +126,8 @@ Measured over `-p --input-format stream-json`, one subtype per process, no user 
 
 A signed-out control read at `2.1.340` returned the code `unsupported_request` alongside the words of an unknown request refusal (**Live probe**). The driver classifies that reply by its `error_code` under the original request ID. The capability read uses the same code.
 
+In the other direction, the daemon returns `unsupported_request` for unknown control requests carrying a usable ID. Malformed requests and unavailable callbacks receive an error without that code. The reader matches error echoes to the refusal for the same request occurrence. Following the SDK, it leaves `remote_tool_call`, `remote_plumbing_call`, `remote_tools_probe` and `remote_tools_reannounce` unanswered for the remote tool host. It also leaves dialogs for other clients to their registered handler.
+
 The three refused names are exactly the ones the CLI **raises** — they are its outbound questions to a host, and the permission prompt among them is what `--permission-prompt-tool` plumbs. So the registry census spans **both directions** of the channel, while the inbound dispatcher carries only one of them.
 
 The consequence is sharper than the lower-bound rule above, and it is the one a capability probe must be built around: a name-level refusal is evidence about the **inbound dispatcher**, never about the capability. Probing `can_use_tool` inbound and reading its refusal as absence would withdraw a feature every one of these builds fully carries. A consumer probing this channel must first establish that the subtype it is probing is one the daemon **sends**.

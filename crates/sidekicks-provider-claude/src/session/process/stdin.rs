@@ -180,6 +180,7 @@ impl ClaudeInputWriter {
                 response,
             },
             Err(failure) => {
+                let _ = request_id.failure.set(failure.clone());
                 let (error, error_code) = failure.detail();
                 ControlReply::Error {
                     request_id: wire,

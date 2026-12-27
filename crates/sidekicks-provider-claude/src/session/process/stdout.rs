@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use futures::future::BoxFuture;
 use futures::stream::FuturesUnordered;
@@ -96,6 +96,7 @@ pub(crate) const CLAUDE_OUTPUT_LINE_MAX_BYTES: usize = 32 * 1024 * 1024;
 struct OpenRequest {
     // Until both the guarded write and the provider's replay finish.
     _reply: Option<Arc<OwnedSemaphorePermit>>,
+    failure: Arc<OnceLock<ClaudeInboundError>>,
     notes: ClaudeNoteEcho,
     tool_withdrawal: Option<CancellationToken>,
     withdrawn: CancellationToken,
@@ -454,6 +455,7 @@ impl ClaudeOutputReader {
                     wire.clone(),
                     OpenRequest {
                         _reply: reply,
+                        failure: request.request_id.failure.clone(),
                         notes: request.request_id.notes.clone(),
                         tool_withdrawal: match &request.body {
                             ClaudeInboundRequestBody::McpMessage(message) => {
@@ -494,17 +496,16 @@ impl ClaudeOutputReader {
         };
         // A late echo under a reused id must not remove a new withdrawal guard.
         if let Some(active) = self.asked_ids.get(&answer.request_id) {
-            match (&active.kind, &answer.outcome) {
-                (RequestKind::Rejected(expected), outcome) if !expected.echoed(outcome) => return,
-                (RequestKind::Rejected(_), _) => {}
-                (
-                    _,
-                    ClaudeControlOutcome::Refused {
-                        error_code: Some(_),
-                        ..
-                    },
-                ) => return,
-                _ => {}
+            let failure = match &active.kind {
+                RequestKind::Rejected(error) => Some(error),
+                _ => active.failure.get(),
+            };
+            let matches = match failure {
+                Some(error) => error.echoed(&answer.outcome),
+                None => matches!(answer.outcome, ClaudeControlOutcome::Success(_)),
+            };
+            if !matches {
+                return;
             }
         }
         // A replay acknowledges the original hook, never an outbound control request.

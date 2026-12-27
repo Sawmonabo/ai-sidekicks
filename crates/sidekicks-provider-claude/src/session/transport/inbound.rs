@@ -4,7 +4,7 @@
 //! at any depth reads; a request is read by its `subtype` first, then by that subtype's own struct.
 //! A malformed or unsupported request with an id receives a native error under that id.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
@@ -50,6 +50,8 @@ pub(crate) struct ClaudeInboundRequestId {
     pub(crate) wire: String,
     /// Set as soon as the reader observes withdrawal, replacement or process exit.
     pub(crate) withdrawn: CancellationToken,
+    /// The failure the writer selected for this occurrence before sending its reply.
+    pub(crate) failure: Arc<OnceLock<ClaudeInboundError>>,
     /// The exact hook answer the process can acknowledge for this occurrence.
     pub(crate) notes: notes::ClaudeNoteEcho,
     /// Set only for an automatic answer to a note request.
@@ -93,6 +95,7 @@ impl ClaudeInboundRequestId {
         Self {
             wire,
             withdrawn,
+            failure: Arc::default(),
             notes: notes::ClaudeNoteEcho::default(),
             agent_notes: None,
             tool: None,
@@ -430,6 +433,18 @@ impl ClaudeControlFrameReader {
             .as_deref()
             .and_then(|request| read_object::<RequestSubtype>(request.get()))
             .and_then(|request| request.subtype);
+        // The SDK leaves these controls to the machine hosting the remote tools.
+        if matches!(
+            subtype.as_deref(),
+            Some(
+                "remote_tool_call"
+                    | "remote_plumbing_call"
+                    | "remote_tools_probe"
+                    | "remote_tools_reannounce"
+            )
+        ) {
+            return None;
+        }
         let Some(request_id) = request_id.filter(|id| !id.trim().is_empty()) else {
             self.report_malformed("control_request");
             return None;
