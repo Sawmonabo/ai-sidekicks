@@ -1,3 +1,17 @@
+import type { AgentChildRunLinkListResponse } from "@ai-sidekicks/contracts/orchestration";
+import { readWireString } from "#renderer/lib/wire/strings.js";
+import {
+  createChildRunLinks,
+  readChildRunLinks,
+} from "#renderer/services/daemon/child-run-links.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
+import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { useComposerAddress } from "#renderer/features/composer/hooks/useComposerAddress.js";
+import { resolveAddressedRun } from "#renderer/features/composer/addressed-run.js";
+import { leadRunOf, runForControls } from "../lead-run.js";
+import type { RunControlCommandRun } from "../contributions/commands.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
@@ -23,9 +37,16 @@ import {
 export function useInterruptEverything(
   bridge: PlatformBridge,
   session: SessionStore,
-  active: boolean,
-  turn: string | undefined,
 ): {
+  readonly run: RunControlCommandRun | undefined;
+  readonly shown: Pick<RunControlCommandRun, "runId" | "state"> | undefined;
+  readonly frozen: AgentChildRunLinkListResponse["interruptedLead"];
+  readonly turn: string | undefined;
+  readonly turnId: string | undefined;
+  readonly startedAt: string | undefined;
+  readonly stoppedAt: string | undefined;
+  readonly liveChildren: number;
+  readonly isSending: boolean;
   readonly stop: () => Promise<void>;
   readonly busy: boolean;
   readonly title: string | undefined;
@@ -33,6 +54,42 @@ export function useInterruptEverything(
   readonly summary: string | undefined;
   readonly dismiss: () => void;
 } {
+  const target = useComposerAddress(session);
+  const runs = useSessionPartition(session, "run");
+  const run = leadRunOf(target, runs);
+  const { sentMessages } = session;
+  const isSending = useSyncExternalStore(sentMessages.subscribe, () =>
+    sentMessages
+      .snapshot()
+      .some(
+        (entry) =>
+          entry.kind === "sent" &&
+          !entry.isReported &&
+          entry.failedCopy === undefined &&
+          entry.editOf === undefined,
+      ),
+  );
+  const clock = useClock();
+  const links = useSessionChildRunLinks(session, () =>
+    createChildRunLinks(bridge, session, clock, readChildRunLinks),
+  );
+  const children = usePushDrivenRead(links);
+  const liveChildren = children.kind === "loaded" ? children.value.counts.live : 0;
+  const frozen =
+    run === undefined && !isSending && children.kind === "loaded"
+      ? children.value.interruptedLead
+      : undefined;
+  // Keep the turn clock and its last token reading mounted while the tree catches up.
+  const prior =
+    run === undefined && frozen === undefined && !isSending && target.agentId !== undefined
+      ? runForControls(resolveAddressedRun(runs, target.agentId, true))
+      : undefined;
+  const shown = run ?? prior ?? (frozen && { runId: frozen.runId, state: "interrupted" as const });
+  const body = shown === undefined ? undefined : runs[shown.runId]?.body;
+  const turnId = readWireString(body?.["providerTurnId"]);
+  const startedAt = frozen?.startedAt ?? readWireString(body?.["turnStartedAt"]);
+  const turn = shown && structuralKey([shown.runId, turnId ?? "", startedAt ?? ""]);
+  const active = run !== undefined || liveChildren > 0;
   const stops = stopsFor(session);
   const announce = useAnnounce();
   const {
@@ -75,6 +132,15 @@ export function useInterruptEverything(
     }
   }, [current, stopped, stops, response]);
   return {
+    run,
+    shown,
+    frozen,
+    turn,
+    turnId,
+    startedAt,
+    stoppedAt: frozen?.interruptedAt ?? readWireString(body?.["stateChangedAt"]),
+    liveChildren,
+    isSending,
     stop,
     busy,
     title,

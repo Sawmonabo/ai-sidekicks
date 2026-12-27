@@ -96,6 +96,8 @@ export interface ComposerRenderers {
   }) => React.JSX.Element;
   /** The composer over an open session. */
   readonly open: ComposerRenderer;
+  /** A detached pane can be the only open view that can interrupt this session. */
+  readonly detachedInterrupt: React.ComponentType<Pick<ComposerProps, "bridge" | "sessionStore">>;
   /** The editable box before the session exists. */
   readonly draft: (props: DraftComposerProps) => React.ReactNode;
   /** Identify the in-memory message to discard when a session is purged. */

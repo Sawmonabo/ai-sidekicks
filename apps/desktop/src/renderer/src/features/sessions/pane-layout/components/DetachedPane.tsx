@@ -15,6 +15,7 @@ import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { canEditSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
 import { paneWindowSizePx } from "../widths.js";
@@ -44,7 +45,10 @@ export function DetachedPane({
   }, [bridge, sessionStore, draftStore, clock]);
   const { directory } = useAttention();
   const entry = sessionStore && listedSessionOf(directory, sessionStore.sessionId, "lastListed");
-  const showCommands = address.kind === "agents" && (!entry || canEditSession(entry));
+  const { isCommandTarget, isOnScreen } = useSessionViews();
+  const DetachedInterrupt = findComposerRenderers()?.detachedInterrupt;
+  const editable = !entry || canEditSession(entry);
+  const showCommands = address.kind === "agents" && editable;
 
   const isPassive = useWindowStore(frameStore, (state) => state.detachedAction !== "raise");
   const restoredReview = useWindowStore(frameStore, (state) => state.detachedReview);
@@ -77,7 +81,7 @@ export function DetachedPane({
           onReturn();
         }
       }}
-      style={{ display: "flex", height: "100%" }}
+      style={{ display: "flex", flexDirection: "column", height: "100%" }}
     >
       <PaneEdgeDragContext value={edgeDrag}>
         <PaneControlsContext
@@ -119,6 +123,19 @@ export function DetachedPane({
                   isSessionOpen={sessionStore !== undefined}
                 />
               </RunningCommands>
+              {DetachedInterrupt &&
+                sessionStore &&
+                isCommandTarget &&
+                !isOnScreen(sessionStore.sessionId) &&
+                editable &&
+                (entry?.workflowDefinitionId ?? sessionStore.snapshot().workflowDefinitionId) ===
+                  undefined && (
+                  <DetachedInterrupt
+                    key={sessionStore.sessionId}
+                    bridge={bridge}
+                    sessionStore={sessionStore}
+                  />
+                )}
             </ConversationLockContext>
             {address.kind === "diff" && sessionStore && (
               <ArtifactReader

@@ -15,10 +15,12 @@
 // `terminal.ts` derives for it, and every other press reaches the program.
 
 import type { KeybindingPress } from "tinykeys";
-import { isHTMLElement } from "@floating-ui/utils/dom";
+import { isElement, isHTMLElement } from "@floating-ui/utils/dom";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import {
+  hasKeyboardOverlay,
   hasSelectedInputText,
+  isInlineConfirmTarget,
   isTerminalTarget,
   isTextEntryTarget,
 } from "#renderer/lib/editable-target.js";
@@ -225,6 +227,13 @@ export class KeybindingTable {
       }
       if (!this.#isLive(prepared, context)) {
         continue;
+      }
+      if (
+        prepared.binding.yieldsToOverlay &&
+        (isInlineConfirmTarget(event.target) ||
+          (isElement(event.target) && hasKeyboardOverlay(event.target.ownerDocument)))
+      ) {
+        return false;
       }
       if (prepared.binding.local !== undefined) {
         if (!this.#onWindowKey?.(prepared.binding.commandId, event)) continue;

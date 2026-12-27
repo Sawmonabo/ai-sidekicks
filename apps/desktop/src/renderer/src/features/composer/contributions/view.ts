@@ -18,6 +18,7 @@ import { ChildControls } from "../steer/components/ChildControls.js";
 import { composerDraftKey } from "../draft-line/draft-key.js";
 import { draftLineIn } from "../draft-line/caret.js";
 import { sessionComposition } from "../hooks/useHeldDraft.js";
+import { DetachedInterrupt } from "../components/LeadWorkingLine.js";
 import { goalCommand } from "../command-list/goal.js";
 import { blockedSecondaryCommand } from "../command-list/console/recognizer.js";
 import { firstComposition, promoteDraft } from "../draft-line/send/first.js";
@@ -62,6 +63,7 @@ export function registerComposerView(
     pending: SessionPrompts,
     questionOptions: QuestionOptions,
     open: (props) => createElement(MessageComposer, props),
+    detachedInterrupt: DetachedInterrupt,
     draftKey: composerDraftKey,
     prepareDraft: sessionComposition,
     promote: promoteDraft,

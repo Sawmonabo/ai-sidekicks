@@ -45,6 +45,7 @@ const INTERRUPT_EVERYTHING_KEYBINDING: Keybinding = {
   allowInTextInput: true,
   answersInTerminal: false,
   yieldsToCopy: true,
+  yieldsToOverlay: true,
 };
 
 const COMPOSER_KEYBINDING_OWNER = "composer-keybindings";

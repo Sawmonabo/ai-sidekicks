@@ -9,26 +9,14 @@ import type { RunNotices } from "../run/hooks/useRunNotices.js";
 import { useProviderRetry } from "../run/hooks/useProviderRetry.js";
 import { childActivityWords } from "#renderer/lib/child-run-words.js";
 import { toolDisplayName, toolLabelOf } from "#renderer/lib/tool-labels.js";
-import { structuralKey } from "#renderer/lib/structural-key.js";
-import { readWireString } from "#renderer/lib/wire/strings.js";
 import { knownRefusalCause, refusedActWords } from "#renderer/lib/code-words.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import {
-  createChildRunLinks,
-  readChildRunLinks,
-} from "#renderer/services/daemon/child-run-links.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { StreamedText } from "#renderer/store/session/apply/streamed-rows.js";
 import { listedSessionName } from "#renderer/store/session/directory/display-title.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
-import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
-import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
-import {
-  useSessionPartition,
-  useSessionStore,
-} from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import {
   payloadOf,
   type SessionEventPayload,
@@ -37,10 +25,7 @@ import { selectStandingEvents, selectTranscript } from "#renderer/store/session/
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { ComposerLeadContext } from "../chips/hooks/useComposerLead.js";
 import type { FollowedSessionContext } from "../followed-session-context.js";
-import { useComposerAddress } from "../hooks/useComposerAddress.js";
-import { resolveAddressedRun } from "../addressed-run.js";
 import { useInterruptEverything } from "../run/controls/hooks/useInterruptEverything.js";
-import { leadRunOf, runForControls } from "../run/controls/lead-run.js";
 import {
   dispatchRunControlCommand,
   runControlCommandRows,
@@ -67,21 +52,8 @@ export function LeadWorkingLine(
   const question = useQuestionForMessage();
   const standing = useSessionStore(sessionStore, selectStandingEvents);
   const warnings = useMemo(() => providerWarnings(standing), [standing]);
-  const target = useComposerAddress(sessionStore);
-  const runs = useSessionPartition(sessionStore, "run");
-  const run = leadRunOf(target, runs);
-  const { sentMessages } = sessionStore;
-  const isSending = useSyncExternalStore(sentMessages.subscribe, () =>
-    sentMessages
-      .snapshot()
-      .some(
-        (entry) =>
-          entry.kind === "sent" &&
-          !entry.isReported &&
-          entry.failedCopy === undefined &&
-          entry.editOf === undefined,
-      ),
-  );
+  const everything = useInterruptEverything(bridge, sessionStore);
+  const { run, shown, frozen, turn, turnId, startedAt, liveChildren, isSending } = everything;
   const providerSwitch = useContext(ComposerLeadContext)?.providerSwitch;
   const locked = useConversationLock() !== undefined;
   const controls = runControlCommandRows(run, locked);
@@ -89,28 +61,7 @@ export function LeadWorkingLine(
     sessionContext.subscribe,
     sessionContext.readNewest,
   )?.isCompacting;
-  const clock = useClock();
-  const links = useSessionChildRunLinks(sessionStore, () =>
-    createChildRunLinks(bridge, sessionStore, clock, readChildRunLinks),
-  );
-  const children = usePushDrivenRead(links);
-  const liveChildren = children.kind === "loaded" ? children.value.counts.live : 0;
-  const frozen =
-    run === undefined && !isSending && children.kind === "loaded"
-      ? children.value.interruptedLead
-      : undefined;
-  // Keep the turn clock and its last token reading mounted while the tree catches up.
-  const stopped =
-    run === undefined && frozen === undefined && !isSending && target.agentId !== undefined
-      ? runForControls(resolveAddressedRun(runs, target.agentId, true))
-      : undefined;
-  const shown =
-    run ?? stopped ?? (frozen && { runId: frozen.runId, state: "interrupted" as const });
-  const body = shown === undefined ? undefined : runs[shown.runId]?.body;
-  const turnId = readWireString(body?.["providerTurnId"]);
-  const startedAt = frozen?.startedAt ?? readWireString(body?.["turnStartedAt"]);
   const canInterruptEverything = shown?.state === "interrupted" && liveChildren > 0;
-  const turn = shown && structuralKey([shown.runId, turnId ?? "", startedAt ?? ""]);
   const { failure, beginFeedback } = useRunControlFeedback(
     sessionStore,
     run || canInterruptEverything ? turn : undefined,
@@ -127,16 +78,6 @@ export function LeadWorkingLine(
     beginFeedback,
   });
   const retrying = useProviderRetry(sessionStore, live?.runId);
-  const everything = useInterruptEverything(
-    bridge,
-    sessionStore,
-    run !== undefined || liveChildren > 0,
-    turn,
-  );
-  const directory = useSessionDirectory(
-    sessionDirectoryFeedFor(bridge),
-    everything.failures.length > 0,
-  );
   const rows = useContext(RunningCommandsContext)?.rows;
   const running = rows?.findLast(
     ({ command }) => command.runId === run?.runId && command.waitingInForeground,
@@ -252,7 +193,7 @@ export function LeadWorkingLine(
         switchingTo={providerSwitch?.name}
         turnId={turnId}
         startedAt={startedAt}
-        stoppedAt={frozen?.interruptedAt ?? readWireString(body?.["stateChangedAt"])}
+        stoppedAt={everything.stoppedAt}
         tokensReceived={frozen?.tokensReceived}
         liveChildren={liveChildren}
         controls={controls.map((row) => ({
@@ -311,35 +252,59 @@ export function LeadWorkingLine(
           words={failure}
         />
       )}
-      {everything.summary === undefined && everything.failures.length === 0 ? null : (
-        <div className="meridian-composer-control-failure">
-          {everything.summary}
-          {everything.failures.map((outcome) => {
-            const name =
-              outcome.sessionId === sessionStore.sessionId
-                ? undefined
-                : listedSessionName(directory, outcome.sessionId);
-            const cause = outcome.failure && knownRefusalCause(outcome.failure);
-            return (
-              <AnnouncedLine
-                key={outcome.sessionId}
-                attempt={outcome}
-                element="div"
-                politeness="assertive"
-                words={["Couldn't interrupt", name, cause].filter(Boolean).join(" · ")}
-              />
-            );
-          })}
-          <button
-            type="button"
-            className="meridian-clickable-word"
-            aria-label="Dismiss this notice"
-            onClick={everything.dismiss}
-          >
-            <Glyph name="close" />
-          </button>
-        </div>
-      )}
+      <InterruptNotice bridge={bridge} sessionStore={sessionStore} everything={everything} />
     </>
+  );
+}
+
+/** A detached pane whose console is closed has no working line to host the same action. */
+export function DetachedInterrupt({
+  bridge,
+  sessionStore,
+}: Pick<ComposerProps, "bridge" | "sessionStore">): React.JSX.Element {
+  const everything = useInterruptEverything(bridge, sessionStore);
+  return <InterruptNotice bridge={bridge} sessionStore={sessionStore} everything={everything} />;
+}
+
+function InterruptNotice({
+  bridge,
+  sessionStore,
+  everything,
+}: Pick<ComposerProps, "bridge" | "sessionStore"> & {
+  readonly everything: ReturnType<typeof useInterruptEverything>;
+}): React.JSX.Element | null {
+  const directory = useSessionDirectory(
+    sessionDirectoryFeedFor(bridge),
+    everything.failures.length > 0,
+  );
+  if (everything.summary === undefined && everything.failures.length === 0) return null;
+  return (
+    <div className="meridian-composer-control-failure">
+      {everything.summary}
+      {everything.failures.map((outcome) => {
+        const name =
+          outcome.sessionId === sessionStore.sessionId
+            ? undefined
+            : listedSessionName(directory, outcome.sessionId);
+        const cause = outcome.failure && knownRefusalCause(outcome.failure);
+        return (
+          <AnnouncedLine
+            key={outcome.sessionId}
+            attempt={outcome}
+            element="div"
+            politeness="assertive"
+            words={["Couldn't interrupt", name, cause].filter(Boolean).join(" · ")}
+          />
+        );
+      })}
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        aria-label="Dismiss this notice"
+        onClick={everything.dismiss}
+      >
+        <Glyph name="close" />
+      </button>
+    </div>
   );
 }

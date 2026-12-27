@@ -30,4 +30,6 @@ export interface Keybinding {
   readonly answersInTerminal?: false;
   /** Leave Ctrl+C to the focused field or the page when it would copy selected text. */
   readonly yieldsToCopy?: true;
+  /** Let a dialog, menu or inline confirmation keep the key. */
+  readonly yieldsToOverlay?: true;
 }
