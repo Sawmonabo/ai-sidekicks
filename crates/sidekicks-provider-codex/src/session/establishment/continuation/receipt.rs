@@ -12,10 +12,13 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::ports::ContinueGivenBackListener;
+use sidekicks_provider::driver::session_control::held_run_continue::HeldRunContinue;
+use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderTurnAnswer};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep_until};
 
+use super::Continuations;
 use crate::app_server_protocol::{TURN_START_METHOD, USER_MESSAGE_ITEM_TYPE};
 use crate::run::start::record::CodexTurnStartOutcome;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
@@ -28,6 +31,56 @@ use crate::thread::settings::CodexTurnStartParams;
 use crate::transport::connection::{
     CODEX_REQUEST_TIMEOUT, CodexAppServerConnection, read_codex_object,
 };
+
+impl Continuations {
+    /// Merge the observed turns. When a continuation failed before dispatch, the
+    /// returned answers still own their waits. A missing turn cannot end those runs
+    /// before the queue restores them. Pending and accepted inputs keep their receipt.
+    pub(in crate::session::establishment) fn answer(
+        &self,
+        result: &mut DriverResumeResult,
+        held: Option<&HeldRunContinue>,
+    ) {
+        let DriverResumeResult::Resumed {
+            runs,
+            carried_continue,
+            ..
+        } = result
+        else {
+            return;
+        };
+        *carried_continue = self.carried;
+        for taken in &self.runs {
+            match runs.iter_mut().find(|answer| answer.run_id == taken.run_id) {
+                Some(answer) => answer.turn = taken.turn,
+                None => runs.push(taken.clone()),
+            }
+        }
+        let Some(held) = held else { return };
+        if self.carried.is_some()
+            || held
+                .dispatch
+                .as_ref()
+                .is_some_and(|dispatch| dispatch.is_queued())
+            || !self.runs.iter().any(|taken| {
+                taken.run_id == held.lead_run_id && taken.turn == ProviderTurnAnswer::Gone
+            })
+        {
+            return;
+        }
+        for answer in runs {
+            if answer.turn == ProviderTurnAnswer::Gone
+                && (answer.run_id == held.lead_run_id
+                    || held
+                        .entries
+                        .iter()
+                        .any(|entry| entry.run_id == answer.run_id))
+            {
+                answer.turn = ProviderTurnAnswer::Waiting;
+            }
+        }
+    }
+}
 
 /// Keep the original owner through the write. A listed or conflicting
 /// turn cannot confirm this new dispatch, including through a late echo.

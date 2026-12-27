@@ -193,6 +193,7 @@ async fn a_message_queued_while_a_restart_settles_a_queued_run_leaves_it_queued(
         },
         parent_run_id: None,
         reached_by: None,
+        independent_owner: None,
     };
 
     let facts = RestartFacts {

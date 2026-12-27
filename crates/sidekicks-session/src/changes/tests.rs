@@ -15,7 +15,7 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_store::events::log_service::{
     EVENT_LOG_STATEMENT_CAPACITY, EventLogService, EventLogServiceDependencies,
-    SessionAppendRefusal,
+    SessionAppendRefusal, SessionWrite,
 };
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 
@@ -91,7 +91,10 @@ async fn a_change_is_decided_on_the_facts_that_landed(
         followers: Arc::new(SessionEventFollowers::default()),
         projection_statements: None,
         refuse_session_write: Some(Box::new(
-            move |session_id: &SessionId, _event_type: &str| {
+            move |session_id: &SessionId, write: SessionWrite<'_>| {
+                let SessionWrite::Append(_) = write else {
+                    return Ok(());
+                };
                 let raced = raced.lock().expect("no raced write panicked").take();
                 if let Some(connection) = raced {
                     connection

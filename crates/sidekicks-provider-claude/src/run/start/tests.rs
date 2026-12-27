@@ -22,6 +22,7 @@ async fn a_reset_word_with_files_writes_and_records_nothing() {
         .parts
         .run_controls
         .resume_run(ResumeRunParams {
+            independent_owner: None,
             session_id: session.session_id,
             run_id,
             messages: vec![WaitingMessage {

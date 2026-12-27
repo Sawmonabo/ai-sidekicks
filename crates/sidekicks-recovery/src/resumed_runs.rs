@@ -117,7 +117,8 @@ impl ResumedRunsFinalize {
             let Some(live_run) = live_runs.iter().find(|live| live.run_id == answer.run_id) else {
                 continue;
             };
-            if being_opened.contains(&answer.run_id) {
+            // The lead's process cannot settle a bridge, a workflow step, or their helpers.
+            if live_run.independent_owner.is_some() || being_opened.contains(&answer.run_id) {
                 continue;
             }
             if binding.is_none() && self.deps.decisions.refresh_halt(live_run).await? {

@@ -240,6 +240,7 @@ async fn a_cold_resume_carries_every_daemon_entry() {
 // A lead run standing at `run_state` with the cut turn open.
 pub(super) fn lead_run(run_id: RunId, run_state: RunState) -> LiveRunResume {
     LiveRunResume {
+        independent_owner: None,
         run_id,
         parent_run_id: None,
         open_turns: vec![OpenTurnResume {

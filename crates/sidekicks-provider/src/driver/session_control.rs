@@ -240,6 +240,8 @@ pub struct ResumeSessionParams {
 /// stop wins over its resume, and the state it stands in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveRunResume {
+    /// The independent conversation's root, absent for the session lead and its helpers.
+    pub independent_owner: Option<RunId>,
     /// The run.
     pub run_id: RunId,
     /// The run it was started beneath; `None` for a run started on its own.
@@ -727,7 +729,9 @@ pub struct SessionToolServer {
 impl LiveRunResume {
     /// Whether the run is a lead: started on its own, and no provider's helper.
     pub fn is_lead(&self) -> bool {
-        self.subagent_id.is_none() && self.parent_run_id.is_none()
+        self.independent_owner.is_none()
+            && self.subagent_id.is_none()
+            && self.parent_run_id.is_none()
     }
 
     /// Whether the run is held on the person, its own ask or question or a helper's beneath it
@@ -765,6 +769,9 @@ impl LiveRunResume {
     /// Whether `run`'s chain of parents through `live_runs` reaches this run, walking at most
     /// once per run so a parent cycle ends the walk.
     pub fn is_above(&self, run: &LiveRunResume, live_runs: &[LiveRunResume]) -> bool {
+        if self.independent_owner != run.independent_owner {
+            return false;
+        }
         let mut parent_run_id = run.parent_run_id;
         for _ in 0..live_runs.len() {
             let Some(parent) = parent_run_id else {
@@ -775,7 +782,10 @@ impl LiveRunResume {
             }
             parent_run_id = live_runs
                 .iter()
-                .find(|live_run| live_run.run_id == parent)
+                .find(|live_run| {
+                    live_run.run_id == parent
+                        && live_run.independent_owner == self.independent_owner
+                })
                 .and_then(|live_run| live_run.parent_run_id);
         }
         false

@@ -259,42 +259,52 @@ impl ClaudeSessionSlots {
         session_id: SessionId,
         channel: &Arc<dyn ClaudeProcessChannel>,
     ) -> bool {
-        match lock(&self.table).by_session.get(&session_id) {
-            Some(
-                ClaudeSessionSlot::Live { session }
-                | ClaudeSessionSlot::Establishing {
-                    predecessor: Some(session),
-                    ..
-                },
-            ) => Arc::ptr_eq(&session.channel, channel),
-            Some(ClaudeSessionSlot::Closing {
-                reading: Some(reading),
+        lock(&self.table)
+            .by_session
+            .get(&session_id)
+            .is_some_and(|slot| reads_channel(slot, channel))
+    }
+
+    /// The retiring process can clear session-wide state only while it still owns the slot.
+    /// An exit after the fork released the turn matters only if the predecessor is restored.
+    pub(crate) fn owns_exit(&self, live: &Arc<LiveClaudeSession>) -> bool {
+        let mut table = lock(&self.table);
+        match table.by_session.get(&live.session_id) {
+            Some(ClaudeSessionSlot::Establishing {
+                predecessor: Some(session),
+                is_predecessor_released: true,
                 ..
-            }) => Arc::ptr_eq(reading, channel),
-            Some(
-                ClaudeSessionSlot::Establishing {
-                    predecessor: None, ..
-                }
-                | ClaudeSessionSlot::Resting { .. }
-                | ClaudeSessionSlot::Closing { reading: None, .. }
-                | ClaudeSessionSlot::Quarantined { .. },
-            )
-            | None => false,
+            }) if Arc::ptr_eq(session, live) => {
+                table.exited_predecessors.insert(live.session_id);
+                false
+            }
+            Some(ClaudeSessionSlot::Quarantined { session }) => Arc::ptr_eq(session, live),
+            Some(slot) => reads_channel(slot, &live.channel),
+            None => false,
         }
     }
 
-    /// Marks that the fork coming up in `predecessor`'s slot let go the predecessor's hold on the
-    /// session's turn; nothing where the slot holds no fork of `predecessor`.
-    pub(crate) fn mark_predecessor_released(&self, predecessor: &Arc<LiveClaudeSession>) {
-        let mut table = lock(&self.table);
-        if let Some(ClaudeSessionSlot::Establishing {
-            predecessor: Some(session),
-            is_predecessor_released,
-            ..
-        }) = table.by_session.get_mut(&predecessor.session_id)
-            && Arc::ptr_eq(session, predecessor)
+    /// Stop the predecessor taking the turn again. Its task publishes its exit before
+    /// checking this slot, so an exit already clearing the session finishes before
+    /// installation. A predecessor still running is stopped after installation.
+    pub(crate) async fn release_predecessor(&self, predecessor: &Arc<LiveClaudeSession>) {
         {
+            let mut table = lock(&self.table);
+            let Some(ClaudeSessionSlot::Establishing {
+                predecessor: Some(session),
+                is_predecessor_released,
+                ..
+            }) = table.by_session.get_mut(&predecessor.session_id)
+            else {
+                return;
+            };
+            if !Arc::ptr_eq(session, predecessor) {
+                return;
+            }
             *is_predecessor_released = true;
+        }
+        if predecessor.process_exit.get().is_some() {
+            predecessor.task_ended.wait().await;
         }
     }
 
@@ -696,6 +706,26 @@ impl Drop for ClaudeSlotClose {
             }
         }
         settle(&self.settled);
+    }
+}
+
+fn reads_channel(slot: &ClaudeSessionSlot, channel: &Arc<dyn ClaudeProcessChannel>) -> bool {
+    match slot {
+        ClaudeSessionSlot::Live { session }
+        | ClaudeSessionSlot::Establishing {
+            predecessor: Some(session),
+            ..
+        } => Arc::ptr_eq(&session.channel, channel),
+        ClaudeSessionSlot::Closing {
+            reading: Some(reading),
+            ..
+        } => Arc::ptr_eq(reading, channel),
+        ClaudeSessionSlot::Establishing {
+            predecessor: None, ..
+        }
+        | ClaudeSessionSlot::Resting { .. }
+        | ClaudeSessionSlot::Closing { reading: None, .. }
+        | ClaudeSessionSlot::Quarantined { .. } => false,
     }
 }
 

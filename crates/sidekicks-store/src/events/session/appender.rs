@@ -19,6 +19,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::session::run::EventRun;
 use sidekicks_contracts::event::version::{EVENT_FIELD_MAX_LEN, EventEnvelopeVersion};
+use sidekicks_contracts::method::Method;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -35,6 +36,7 @@ use crate::events::content::codec::StoredBody;
 use crate::events::log_service::admission::AppendCancellation;
 use crate::events::log_service::{
     EventAppendError, EventLogAppendOptions, EventLogAppendReceipt, EventLogService,
+    SessionAppendRefusal, SessionWrite,
 };
 use crate::events::session::append_lock::SessionAppendHold;
 
@@ -166,6 +168,16 @@ pub enum SessionEventEmitError {
 }
 
 impl SessionEventAppender {
+    /// Check a call that only now knows its session before it reaches a driver.
+    /// The actual append checks each event again.
+    pub fn check_call<M: Method>(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<(), SessionAppendRefusal> {
+        self.event_log
+            .check_session_write(session_id, SessionWrite::Call(M::DESCRIPTOR.method))
+    }
+
     /// Admit a start that may reach its driver before the corresponding event is stored.
     /// A restart that closed admission refuses it.
     pub fn begin_start(&self) -> Option<crate::events::log_service::admission::StartingWork> {

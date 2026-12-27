@@ -66,7 +66,7 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, insert_lead, te
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions};
 use sidekicks_store::events::log_service::{
     EVENT_LOG_STATEMENT_CAPACITY, EventLogService, EventLogServiceDependencies,
-    SessionAppendRefusal,
+    SessionAppendRefusal, SessionWrite,
 };
 use sidekicks_store::events::session::appender::{SessionEventAppender, UnsequencedEventEnvelope};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
@@ -221,7 +221,10 @@ impl Opening {
             })),
             refuse_session_write: Some(Box::new({
                 let is_notice_refused = Arc::clone(&is_notice_refused);
-                move |session_id: &SessionId, event_type: &str| {
+                move |session_id: &SessionId, write: SessionWrite<'_>| {
+                    let SessionWrite::Append(event_type) = write else {
+                        return Ok(());
+                    };
                     if event_type == SessionEventType::SessionClosed.as_str() {
                         on_closed_append();
                     }

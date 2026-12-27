@@ -677,7 +677,8 @@ impl SessionDirectoryProviderPort {
                     Ok::<_, SessionDirectoryProviderPortError>(
                         live.into_iter()
                             .filter(|run| {
-                                !run.is_stopping
+                                run.independent_owner.is_none()
+                                    && !run.is_stopping
                                     && !matches!(
                                         run.run_state,
                                         RunState::Starting | RunState::Queued

@@ -399,9 +399,9 @@ pub fn read_is_run_stopping(reader: &Connection, run_id: &RunId) -> rusqlite::Re
 /// Decides how `run` settles, or `None` for a run left as it is. A queued run is left while a
 /// message waits to start it and fails otherwise, since nothing else will. Any other run settles
 /// by its stops; with none, a provider's helper beneath a run whose stop wins reads interrupted
-/// with `daemonRestart`, cut by the restart, since that stop never reaches it; a child held in a
-/// pause the restart orphaned reads interrupted and continues from its own box, a paused lead
-/// stays paused, a pausing lead becomes paused, and any other run fails. Whatever settles the run,
+/// with `daemonRestart`, as do independent runs and their helpers whose process the restart
+/// ended. A child left in a pause also reads interrupted. A paused lead stays paused, a pausing
+/// lead becomes paused, and any other run fails. Whatever settles the run,
 /// each open turn a limit's interrupt row names keeps that limit's cause.
 pub(crate) fn decide_restart_settlement(
     run: &LiveRun,
@@ -417,10 +417,13 @@ pub(crate) fn decide_restart_settlement(
     // The person's pending interrupt, if any, is applied by the token limit's end in its write.
     let settlement = match settlement_by_stops(&facts.pending_interrupts, facts.owed_limit) {
         Some(settlement) => settlement,
-        // Stopping with no stop of its own: a helper whose lead's stop wins.
-        None if !run.is_lead() && facts.is_stopping => RestartSettlement::Interrupted {
-            trigger: Some(InterruptReason::DaemonRestart),
-        },
+        // An independent process died with the previous daemon. Its work and helpers
+        // cannot resume on the session lead. A helper also follows its lead's stop.
+        None if run.independent_owner.is_some() || (!run.is_lead() && facts.is_stopping) => {
+            RestartSettlement::Interrupted {
+                trigger: Some(InterruptReason::DaemonRestart),
+            }
+        }
         None => match (run.run.state, run.parent_run_id.is_some()) {
             (RunState::Paused | RunState::Pausing, true) => RestartSettlement::Interrupted {
                 trigger: Some(InterruptReason::DaemonRestart),

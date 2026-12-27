@@ -277,6 +277,7 @@ async fn a_resumed_run_moves_as_its_state_before_and_its_providers_answer_decide
         parent_run_id: is_child
             .then(|| RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id")),
         reached_by: None,
+        independent_owner: None,
     };
     // Armed before the finalize, which hands an owed limit on a task of its own.
     let ArmedPause {

@@ -142,6 +142,8 @@ pub struct LiveRun {
     pub run_id: RunId,
     /// Its state and version.
     pub run: RunRead,
+    /// The separate conversation root, including for a native helper under that root.
+    pub independent_owner: Option<RunId>,
     /// The run it was reached from; absent on a lead run.
     pub(crate) parent_run_id: Option<RunId>,
     /// How it was reached from its parent; absent on a lead run.
@@ -225,13 +227,29 @@ pub(crate) fn provider_lineage_sql(origin_runs_sql: &str) -> String {
 pub(crate) const NEAREST_LINEAGE_BINDING_ORDER_SQL: &str =
     "ORDER BY lineage.depth, binding.created_at DESC, binding.id DESC LIMIT 1";
 
+// Only native children share a process. The deepest ancestor here can be an ended run.
+// A root still naming a parent belongs to a workflow or bridge, even with no helper id.
+const INDEPENDENT_OWNER_SQL: &str =
+    "SELECT CASE WHEN owner.parent_run_id IS NOT NULL THEN owner.run_id END
+     FROM lineage JOIN runs AS owner ON owner.run_id = lineage.run_id
+     ORDER BY lineage.depth DESC LIMIT 1";
+
+// A correlated column on a run row. Leads never need the walk.
+static LIVE_OWNER_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "CASE WHEN runs.parent_run_id IS NOT NULL THEN
+           (WITH RECURSIVE {} {INDEPENDENT_OWNER_SQL}) END",
+        provider_lineage_sql("SELECT runs.run_id AS run_id"),
+    )
+});
+
 // Walks up from the run through each provider subagent to the parent whose process it runs in, and
 // takes the nearest run with a binding; a run's bindings all name the provider its first spawn
 // bound, so that run's newest one answers, with its id.
 static SELECT_RUN_PROVIDER_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH RECURSIVE {lineage}
-  SELECT binding.id, binding.provider_name
+  SELECT binding.id, binding.provider_name, ({INDEPENDENT_OWNER_SQL})
   FROM lineage JOIN runtime_bindings AS binding ON binding.run_id = lineage.run_id
   {NEAREST_LINEAGE_BINDING_ORDER_SQL}",
         lineage = provider_lineage_sql("SELECT @run_id AS run_id"),
@@ -262,10 +280,10 @@ static SELECT_UNSETTLED_PROVIDER_SUBAGENTS_SQL: LazyLock<String> = LazyLock::new
 static SELECT_LIVE_RUNS_SQL: LazyLock<SessionScopedSql> = LazyLock::new(|| {
     SessionScopedSql::new("session_id", |session_condition| {
         format!(
-            "SELECT run_id, session_id, state, run_version, parent_run_id, reached_by
+            "SELECT run_id, session_id, state, run_version, parent_run_id, reached_by, {}
   FROM runs
   WHERE state NOT IN ({}) {session_condition}",
-            *RUN_TERMINAL_STATES_SQL
+            *LIVE_OWNER_SQL, *RUN_TERMINAL_STATES_SQL
         )
     })
 });
@@ -287,11 +305,12 @@ static SELECT_LIVE_RUN_SUBAGENTS_SQL: LazyLock<String> = LazyLock::new(|| {
       LIMIT 1) AS subagent_id,
     runs.state,
     (SELECT nodes.model_id FROM agent_tree_nodes AS nodes WHERE nodes.own_run_id = runs.run_id)
-      AS model_id
+      AS model_id, {owner}
   FROM runs
   WHERE runs.session_id = @session_id
     AND runs.state NOT IN ({terminal_states})
   ORDER BY runs.rowid",
+        owner = *LIVE_OWNER_SQL,
         started = started.as_str(),
         started_category = started.category().as_str(),
         terminal_states = *RUN_TERMINAL_STATES_SQL,
@@ -520,6 +539,7 @@ impl<'connection> RunStateReader<'connection> {
                 },
                 parent_run_id: optional_text_column(row, 4, |text| RunId::new(&text))?,
                 reached_by: optional_text_column(row, 5, closed_word)?,
+                independent_owner: optional_text_column(row, 6, |text| RunId::new(&text))?,
             })
         })
     }
@@ -542,6 +562,7 @@ impl<'connection> RunStateReader<'connection> {
                 let run_id = text_column(row, 0, |text| RunId::new(&text))?;
                 Ok(LiveRunResume {
                     run_id,
+                    independent_owner: optional_text_column(row, 5, |text| RunId::new(&text))?,
                     parent_run_id: optional_text_column(row, 1, |text| RunId::new(&text))?,
                     open_turns: Vec::new(),
                     subagent_id: optional_text_column(row, 2, SubagentId::new)?,
@@ -638,6 +659,8 @@ where
 /// The runtime binding a run runs under and the provider it names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunProvider {
+    /// The workflow or bridge run whose process owns this run, absent for the session's.
+    pub independent_owner: Option<RunId>,
     /// The binding.
     pub binding_id: RuntimeBindingId,
     /// The provider the binding runs on.
@@ -656,6 +679,7 @@ pub fn read_run_provider(
         .prepare_cached(&SELECT_RUN_PROVIDER_SQL)?
         .query_row(named_params! { "@run_id": run_id.text().as_str() }, |row| {
             Ok(RunProvider {
+                independent_owner: optional_text_column(row, 2, |text| RunId::new(&text))?,
                 binding_id: text_column(row, 0, |text| {
                     RuntimeBindingId::new(text).ok_or(StoredBindingIdInvalid)
                 })?,

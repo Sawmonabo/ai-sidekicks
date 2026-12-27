@@ -22,6 +22,7 @@ use crate::callback_tools::tasks;
 use crate::driver::contract::error::{DriverError, read_provider_words};
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use crate::driver::error_causes::{read_provider_failure_words, session_process_unavailable};
+use crate::driver::run_control::ResumeRunParams;
 use crate::driver::session_control::{
     CreateSessionParams, DriverGoalResult, DriverResumeResult, ProviderSessionHandle,
     ResumeSessionParams, SessionGoalTarget,
@@ -693,6 +694,31 @@ impl<Parts> AgentRuns<Parts> {
         let routes = lock(&self.routes);
         let binding = routes.runs.get(&run_id)?;
         Some(Arc::clone(&routes.agents.get(&binding.agent_id)?.parts))
+    }
+
+    /// Checks the run route the driver resolved before it releases a pause. A helper can
+    /// outlive the run that opened its conversation. In that case the helper's own route
+    /// must still name a live independent process of the same session.
+    pub fn check_resume(
+        &self,
+        params: &ResumeRunParams,
+        parts: &Arc<Parts>,
+    ) -> Result<(), DriverError> {
+        let Some(owner) = params.independent_owner else {
+            return Ok(());
+        };
+        let routes = lock(&self.routes);
+        let matches = |live: &Conversation<Parts>| {
+            live.session_id == params.session_id && Arc::ptr_eq(&live.parts, parts)
+        };
+        let owned = match routes.runs.get(&owner) {
+            Some(run) => routes.agents.get(&run.agent_id).is_some_and(matches),
+            None => owner != params.run_id && routes.agents.values().any(matches),
+        };
+        if !owned {
+            return Err(session_process_unavailable(params.session_id).into());
+        }
+        Ok(())
     }
 
     /// The handle recorded for this run's opening, even if the agent has since

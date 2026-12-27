@@ -26,6 +26,7 @@ use crate::session::transport::user_message::ClaudeWriteDelivery;
 // A run started on its own with `open_turns`, as a resume names it.
 fn lead_run(run_id: RunId, open_turns: Vec<OpenTurnResume>) -> LiveRunResume {
     LiveRunResume {
+        independent_owner: None,
         run_id,
         parent_run_id: None,
         open_turns,

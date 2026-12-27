@@ -328,7 +328,7 @@ impl ClaudeSessionEstablishment {
     ) -> Option<ClaudeBoundRun> {
         let session_id = predecessor.session_id;
         // Marked first, so no turn the predecessor starts after the release takes the turn again.
-        self.slots.mark_predecessor_released(predecessor);
+        self.slots.release_predecessor(predecessor).await;
         // Settled while its run still leads, and before the fork can report a compaction of its
         // own: the stream is the predecessor's until the fork's adoption puts in its own.
         if let Some(stream) = self.streams.get(session_id) {

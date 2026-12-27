@@ -20,11 +20,12 @@ use sidekicks_provider::port::question::mint_tool_server_request_id;
 use sidekicks_session::run::engine::test_fixture::{insert_run, stored_run_state};
 use sidekicks_store::database::statement::DATABASE_NOW_SQL;
 use sidekicks_store::database::writer::test_file::{test_run_id, test_session_id};
+use sidekicks_store::events::log_service::SessionWrite;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use tokio_util::sync::CancellationToken;
 
 use crate::projection_rebuild::mark_stale_statement;
-use crate::session_write_refusal::{refuse_call_naming_session, refuse_session_event};
+use crate::session_write_refusal::{refuse_call_naming_session, refuse_session_write};
 use crate::status::RecoveryStatusTracker;
 use crate::test_pass::{PassFixture, insert_runs};
 
@@ -355,7 +356,7 @@ async fn a_session_the_pass_rebuilds_refuses_its_calls_alone_until_settled() {
         .expect("the stale session's run is settled")
         .expect("the pause reports");
     assert_eq!(refusal_of(&stale), Some(RefusalCode::SessionRebuilding));
-    assert!(refuse_session_event(status, &stale, "agent.run.failed").is_ok());
+    assert!(refuse_session_write(status, &stale, SessionWrite::Append("agent.run.failed")).is_ok());
     settle_paused
         .release
         .send(())

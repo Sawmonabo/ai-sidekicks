@@ -246,6 +246,7 @@ fn live_run(state: RunState, has_parent: bool) -> LiveRun {
         parent_run_id: has_parent
             .then(|| RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id")),
         reached_by: None,
+        independent_owner: None,
     }
 }
 

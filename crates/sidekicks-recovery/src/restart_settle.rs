@@ -218,6 +218,11 @@ impl RestartSettle {
         let mut rearmed = RearmedRuns::default();
         let mut paused = Vec::new();
         for mut live_run in live_runs {
+            // The queue recovers independent starts. A process from the previous daemon
+            // cannot keep an independent turn or its native helper's pause alive.
+            if live_run.independent_owner.is_some() {
+                continue;
+            }
             if held_leads.contains(&live_run.run_id) {
                 check_stop(Some(stop))?;
                 let back_to_paused = RunStateChange {

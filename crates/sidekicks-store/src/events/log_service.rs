@@ -82,12 +82,18 @@ pub(crate) type ProjectionStatements =
 /// Why a projection could not compose its change for an event.
 pub type ProjectionError = Box<dyn Error + Send + Sync>;
 
-/// Refuses an append to a session that takes no event of the given type, with the refusal the
-/// caller answers.
-pub(crate) type SessionWriteCheck =
-    dyn Fn(&SessionId, &str) -> Result<(), SessionAppendRefusal> + Send + Sync;
+/// A call resolved to a session before dispatch, or a particular event about to be stored.
+pub enum SessionWrite<'a> {
+    /// A method that can change the session before recording it.
+    Call(&'a str),
+    /// An event that may be part of recovery itself.
+    Append(&'a str),
+}
 
-/// Why a session refuses an append, raised by its `SessionWriteCheck`; its `Display` is the
+pub(crate) type SessionWriteCheck =
+    dyn Fn(&SessionId, SessionWrite<'_>) -> Result<(), SessionAppendRefusal> + Send + Sync;
+
+/// Why a session refuses a write, raised by its `SessionWriteCheck`; its `Display` is the
 /// message a person reads.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionAppendRefusal {
@@ -321,8 +327,7 @@ pub struct EventLogServiceDependencies {
     pub followers: Arc<SessionEventFollowers>,
     /// Statements committed in each append's write after its prelude, per event; none when absent.
     pub projection_statements: Option<Box<ProjectionStatements>>,
-    /// Refuses an append to a session that takes no event of its type; every append is taken when
-    /// absent.
+    /// Refuses writes to sessions under recovery, including calls resolved by run id.
     pub refuse_session_write: Option<Box<SessionWriteCheck>>,
     /// Where a damaged session's reads stop; every session reads whole when absent.
     pub read_damaged_from_sequence: Option<Arc<DamagedFromSequenceReader>>,
@@ -695,6 +700,18 @@ impl EventLogService {
             .await
     }
 
+    /// Checks recovery before dispatch and again at each append.
+    pub(crate) fn check_session_write(
+        &self,
+        session_id: &SessionId,
+        write: SessionWrite<'_>,
+    ) -> Result<(), SessionAppendRefusal> {
+        if let Some(check) = &self.refuse_session_write {
+            check(session_id, write)?;
+        }
+        Ok(())
+    }
+
     /// Composes every event of one append as it will be stored and the write that stores them.
     /// Refuses as [`EventLogService::append`] says, before anything is queued.
     fn compose_write(
@@ -702,10 +719,11 @@ impl EventLogService {
         envelope: UnsequencedEventEnvelope,
         options: EventLogAppendOptions,
     ) -> Result<ComposedWrite, EventAppendError> {
-        if let Some(refuse_session_write) = &self.refuse_session_write {
-            refuse_session_write(&envelope.session_id(), envelope.event_type().as_str())
-                .map_err(EventAppendError::SessionWriteRefused)?;
-        }
+        self.check_session_write(
+            &envelope.session_id(),
+            SessionWrite::Append(envelope.event_type().as_str()),
+        )
+        .map_err(EventAppendError::SessionWriteRefused)?;
         let EventLogAppendOptions {
             cancel_before_queue,
             content_body,

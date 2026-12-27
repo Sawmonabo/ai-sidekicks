@@ -429,7 +429,9 @@ impl ProviderSessions {
         let live_helper_runs: Vec<RunId> = params
             .live_runs
             .iter()
-            .filter(|run| run.subagent_id.is_some() && !run.is_stopping)
+            .filter(|run| {
+                run.independent_owner.is_none() && run.subagent_id.is_some() && !run.is_stopping
+            })
             .map(|run| run.run_id)
             .collect();
         let answered = match relaunch {

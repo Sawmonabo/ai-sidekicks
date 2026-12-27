@@ -311,6 +311,7 @@ impl ProviderDriver for ClaudeDriver {
     ) -> BoxFuture<'_, Result<ResumeRunOutcome, DriverError>> {
         async move {
             let parts = self.run_parts(params.run_id)?;
+            self.agents.check_resume(&params, &parts)?;
             parts.run_controls.resume_run(params).await
         }
         .boxed()

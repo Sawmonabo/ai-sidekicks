@@ -229,6 +229,8 @@ pub struct WaitingMessage {
 /// restart cut the run's turn short of its pause, so the continue owes that work first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResumeRunParams {
+    /// The separate workflow or bridge conversation this run or native helper belongs to.
+    pub independent_owner: Option<RunId>,
     /// The session.
     pub session_id: SessionId,
     /// The run to continue.

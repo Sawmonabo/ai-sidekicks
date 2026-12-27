@@ -62,6 +62,7 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
             missed_fires: Vec::new(),
         },
         live_runs: vec![LiveRunResume {
+            independent_owner: None,
             run_id,
             parent_run_id: None,
             open_turns: Vec::new(),

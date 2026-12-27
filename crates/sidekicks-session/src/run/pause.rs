@@ -16,7 +16,7 @@ use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::{
-    AgentRunControlResponse, AgentRunPauseRequest, AgentRunResumeRequest,
+    AgentRunControlResponse, AgentRunPauseRequest, AgentRunResume, AgentRunResumeRequest,
 };
 use sidekicks_contracts::run::events::{RunStateChangeState, TurnEndCause};
 use sidekicks_contracts::run::id::RunId;
@@ -38,6 +38,7 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::events::log_service::SessionAppendRefusal;
 
 use crate::driver_resolution::{LiveRunDriverError, resolve_live_run_driver};
 use crate::interventions::store::run_at_version_statement;
@@ -99,6 +100,9 @@ pub const RUN_PAUSE_STATEMENT_CAPACITY: usize = 4;
 /// Why a pause or a resume did not finish; each refusal left the run exactly as it was.
 #[derive(Debug, thiserror::Error)]
 pub enum RunPauseError {
+    /// Recovery has made the session read-only.
+    #[error(transparent)]
+    ReadOnly(SessionAppendRefusal),
     /// The run is unknown, its version is not the one the caller read, or its state does not allow
     /// the move.
     #[error(transparent)]
@@ -200,6 +204,7 @@ impl From<RunPauseError> for HandlerError {
     /// accepted.
     fn from(error: RunPauseError) -> Self {
         match error {
+            RunPauseError::ReadOnly(refusal) => Self::Refused(refusal.into()),
             RunPauseError::Refused(refusal) => Self::Refused(refusal.into()),
             RunPauseError::NoDriver(lookup) => lookup.into(),
             RunPauseError::Driver(driver) => driver.into(),
@@ -372,17 +377,28 @@ impl RunPauseControl {
                 expected_run_version,
                 version_guard(run_id, expected_run_version),
                 move |run, bound| async move {
+                    self.engine
+                        .appender
+                        .check_call::<AgentRunResume>(&run.session_id)
+                        .map_err(RunPauseError::ReadOnly)?;
                     let session_id = *session.get_or_init(|| run.session_id);
-                    // A session no process holds since the restart is opened first, so its driver
-                    // can take the continue.
-                    let opening = continued
-                        .open_session(session_id)
-                        .await
-                        .map_err(|unopened| {
-                            RunPauseError::Driver(DriverError::Internal(unopened))
-                        })?;
-                    let driver = resolve_live_run_driver(&self.providers, run_id, bound)
-                        .map_err(RunPauseError::from)?;
+                    let independent_owner = bound.as_ref().and_then(|leg| leg.independent_owner);
+                    let driver = resolve_live_run_driver(
+                        &self.providers,
+                        run_id,
+                        bound.map(|leg| leg.provider),
+                    )
+                    .map_err(RunPauseError::from)?;
+                    // An independent run uses its own live process. Only a lead or its
+                    // native helper can need the session reopened after a restart.
+                    let deferred = independent_owner.is_none()
+                        && continued
+                            .open_session(session_id)
+                            .await
+                            .map_err(|unopened| {
+                                RunPauseError::Driver(DriverError::Internal(unopened))
+                            })?
+                            == SessionOpening::Deferred;
                     let (is_continuation_owed, is_helper) = self
                         .pool
                         .read(
@@ -399,7 +415,7 @@ impl RunPauseControl {
                     // lead itself while a run beneath it waits on the person: the lead's continue
                     // carries it, its waiting messages kept as its words. A lead's continue goes
                     // with the answer that frees it, so only a helper's is handed now.
-                    if opening == SessionOpening::Deferred && (!is_helper || is_continuation_owed) {
+                    if deferred && (!is_helper || is_continuation_owed) {
                         let hold = continued.hold_session(session_id).await;
                         let read = continued
                             .read(&hold, run_id, run.version, driver.message_handing())
@@ -429,6 +445,7 @@ impl RunPauseControl {
                         ContinuedRead::Held => return Err(ResumeHalt::Held(run)),
                     };
                     let params = ResumeRunParams {
+                        independent_owner,
                         session_id,
                         run_id,
                         messages,

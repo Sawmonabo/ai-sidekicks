@@ -29,6 +29,7 @@ async fn a_continue_owed_its_continuation_starts_with_it() {
     let inbound = session.task.record.inbound.clone();
     let message_id = new_message_id();
     let params = ResumeRunParams {
+        independent_owner: None,
         session_id: session.task.record.session_id,
         run_id,
         messages: vec![WaitingMessage {

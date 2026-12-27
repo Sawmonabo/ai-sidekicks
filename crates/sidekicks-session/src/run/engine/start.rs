@@ -11,7 +11,6 @@ use std::sync::{Arc, LazyLock};
 
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::control::{RunFailureCategory, StopTrigger};
 use sidekicks_contracts::run::events::RunStateChangeState;
 use sidekicks_contracts::run::failure_cause::{
@@ -45,7 +44,9 @@ use crate::run::daemon_turn::queue_daemon_turn_run;
 use crate::run::engine::errors::{RunEngineError, RunResumeError};
 use crate::run::engine::live::{ContinuingGuard, StartInFlightGuard, StartingGuard, StartingRun};
 use crate::run::engine::{RunEngine, with_cleanup_failures};
-use crate::run::read::{RunRead, RunStateReader, read_run_provider, read_turn_taken_through};
+use crate::run::read::{
+    RunProvider, RunRead, RunStateReader, read_run_provider, read_turn_taken_through,
+};
 use crate::run::refusals::{RunRefusal, require_expected_version};
 use crate::run::start_request::{
     AfterDelivery, DaemonStopRefusal, RunContinueRequest, RunStartRequest, RunTurnStart,
@@ -479,7 +480,7 @@ impl RunEngine {
         run_id: RunId,
         expected_run_version: SafeInt<0>,
         companions: RunWriteCompanions,
-        resume: impl FnOnce(RunRead, Option<ProviderId>) -> Resume,
+        resume: impl FnOnce(RunRead, Option<RunProvider>) -> Resume,
     ) -> Result<RunRead, RunResumeError<DriverFailure>>
     where
         Resume: Future<Output = Result<(), DriverFailure>>,
@@ -523,7 +524,7 @@ impl RunEngine {
                     let Some(run) = RunStateReader::new(reader).read_run(&run_id)? else {
                         return Err(RunRefusal::NotFound { run_id }.into());
                     };
-                    let bound = read_run_provider(reader, &run_id)?.map(|bound| bound.provider);
+                    let bound = read_run_provider(reader, &run_id)?;
                     Ok((run, bound))
                 },
             )

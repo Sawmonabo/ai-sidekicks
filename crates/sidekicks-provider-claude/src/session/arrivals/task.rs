@@ -798,10 +798,7 @@ impl ClaudeSessionTask {
             .clone();
         services.delivery.price_process_end(&self.stream).await;
         services.exports.process_ended(self.export_holder()).await;
-        let is_superseded = slots
-            .live_session(session_id)
-            .is_some_and(|held| !Arc::ptr_eq(&held.channel, &self.live.channel));
-        if is_superseded {
+        if !slots.owns_exit(&self.live) {
             return;
         }
         // The session's own process is gone, so a compaction it was running never answers.

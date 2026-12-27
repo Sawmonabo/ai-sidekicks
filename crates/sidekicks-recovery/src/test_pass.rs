@@ -97,7 +97,7 @@ use crate::database_file::copy::{DATABASE_COPY_MODE, DatabaseFileCopier};
 use crate::projection_rebuild::{ProjectionRebuildService, mark_stale_statement};
 use crate::restart_settle::{RestartSettle, RestartSettleDeps};
 use crate::resumed_runs::{ResumedRunsFinalize, ResumedRunsFinalizeDeps};
-use crate::session_write_refusal::refuse_session_event;
+use crate::session_write_refusal::refuse_session_write;
 use crate::startup::{StartupRecovery, StartupRecoveryDeps};
 use crate::status::RecoveryStatusTracker;
 use crate::stop_intent::StopIntentFile;
@@ -302,8 +302,8 @@ impl PassFixture {
             )),
             followers: Arc::clone(&followers),
             projection_statements: None,
-            refuse_session_write: Some(Box::new(move |session_id, event_type| {
-                refuse_session_event(&refusing, session_id, event_type)
+            refuse_session_write: Some(Box::new(move |session_id, write| {
+                refuse_session_write(&refusing, session_id, write)
             })),
             read_damaged_from_sequence: Some(Arc::new(move |session_id: &SessionId| {
                 damaged_reads.read_damaged_from_sequence(session_id)

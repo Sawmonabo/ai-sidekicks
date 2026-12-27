@@ -42,6 +42,7 @@ async fn a_failed_restart_hand_owes_the_limit_again_and_withdraws_the_restored_c
             },
             parent_run_id: None,
             reached_by: None,
+            independent_owner: None,
         })
         .await
         .expect("the run is re-armed from its log");

@@ -216,6 +216,7 @@ fn running_at(session_id: SessionId, run_id: RunId, version: i64) -> LiveRun {
         },
         parent_run_id: None,
         reached_by: None,
+        independent_owner: None,
     }
 }
 

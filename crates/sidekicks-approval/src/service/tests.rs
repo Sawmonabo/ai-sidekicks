@@ -41,7 +41,7 @@ use sidekicks_store::database::writer::test_file::{TestDatabase, test_session_id
 use sidekicks_store::database::writer::{DatabaseWriter, DatabaseWriterOptions, WriteError};
 use sidekicks_store::events::log_service::{
     EVENT_LOG_STATEMENT_CAPACITY, EventLogService, EventLogServiceDependencies,
-    SessionAppendRefusal,
+    SessionAppendRefusal, SessionWrite,
 };
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
@@ -156,7 +156,10 @@ impl ApprovalFixture {
             followers: Arc::new(SessionEventFollowers::default()),
             projection_statements: None,
             refuse_session_write: Some(Box::new(
-                move |session_id: &SessionId, event_type: &str| {
+                move |session_id: &SessionId, write: SessionWrite<'_>| {
+                    let SessionWrite::Append(event_type) = write else {
+                        return Ok(());
+                    };
                     let is_answer =
                         event_type == "approval.approved" || event_type == "approval.rejected";
                     let is_rule = event_type == "approval.rule.remembered";

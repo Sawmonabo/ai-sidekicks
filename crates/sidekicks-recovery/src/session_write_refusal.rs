@@ -6,7 +6,7 @@
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::recovery::SessionHistoryDamagedRecovery;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_store::events::log_service::SessionAppendRefusal;
+use sidekicks_store::events::log_service::{SessionAppendRefusal, SessionWrite};
 use sidekicks_store::events::session::skipped_ranges::DAMAGED_EVENTS_SKIPPED_TYPE;
 
 use crate::status::{RecoveryStatusTracker, SessionWriteRefusal};
@@ -19,29 +19,24 @@ pub(crate) fn refuse_call_naming_session(
     session_id: &SessionId,
     method: &str,
 ) -> Result<(), DomainError> {
-    tracker
-        .read_session_call_refusal(session_id)
-        .map_or(Ok(()), |refusal| {
-            Err(session_write_refusal(refusal, method).into())
-        })
+    refuse_session_write(tracker, session_id, SessionWrite::Call(method)).map_err(Into::into)
 }
 
-/// Refuses an event of a session whose history is damaged with `session.history.damaged`, except
-/// the one event that continues it from its last good point, and an event of a session the
-/// restart's pass is still rebuilding and has yet to settle the runs of with `session.rebuilding`.
-pub fn refuse_session_event(
+/// Calls are refused until recovery ends. The pass can append its own settlement
+/// events after rebuilding. Only the skip itself can write through damaged history.
+pub fn refuse_session_write(
     tracker: &RecoveryStatusTracker,
     session_id: &SessionId,
-    event_type: &str,
+    write: SessionWrite<'_>,
 ) -> Result<(), SessionAppendRefusal> {
-    if event_type == DAMAGED_EVENTS_SKIPPED_TYPE.as_str() {
-        return Ok(());
-    }
-    tracker
-        .read_session_append_refusal(session_id)
-        .map_or(Ok(()), |refusal| {
-            Err(session_write_refusal(refusal, event_type))
-        })
+    let (name, refusal) = match write {
+        SessionWrite::Call(method) => (method, tracker.read_session_call_refusal(session_id)),
+        SessionWrite::Append(event) if event == DAMAGED_EVENTS_SKIPPED_TYPE.as_str() => {
+            return Ok(());
+        }
+        SessionWrite::Append(event) => (event, tracker.read_session_append_refusal(session_id)),
+    };
+    refusal.map_or(Ok(()), |reason| Err(session_write_refusal(reason, name)))
 }
 
 fn session_write_refusal(refusal: SessionWriteRefusal, write: &str) -> SessionAppendRefusal {

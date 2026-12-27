@@ -35,7 +35,7 @@ use sidekicks_recovery::database_file::repair::{
     DatabaseFileRepairFailure, DatabaseFileRepairOptions,
 };
 use sidekicks_recovery::database_file::sqlite_shell::SqliteShell;
-use sidekicks_recovery::session_write_refusal::refuse_session_event;
+use sidekicks_recovery::session_write_refusal::refuse_session_write;
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_session::agents::projection::agents_projection_statements;
 use sidekicks_session::attention::changes::{AttentionChanges, attention_changes_after_commits};
@@ -389,7 +389,7 @@ pub(crate) async fn open_database_file(
         })),
         refuse_session_write: Some(Box::new({
             let status = Arc::clone(&status);
-            move |session_id, event_type| refuse_session_event(&status, session_id, event_type)
+            move |session_id, write| refuse_session_write(&status, session_id, write)
         })),
         read_damaged_from_sequence: Some(Arc::clone(&read_damaged_from_sequence)),
     }));

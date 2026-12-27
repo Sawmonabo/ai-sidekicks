@@ -386,7 +386,7 @@ impl CodexSessionEstablishment {
                 &mut continued,
             )
             .await;
-        answer_continued_runs(result, &continued);
+        continued.answer(result, Some(&held.held_run_continue));
         answer_steer
     }
 
@@ -762,26 +762,6 @@ fn hold_codex_continuation_turn(
         record
             .turn_input_by_turn_id
             .insert(turn_id.to_owned(), input);
-    }
-}
-
-/// Puts each answer of `continued` in place of its run's in `result`, adding one `result` does
-/// not name.
-pub(super) fn answer_continued_runs(result: &mut DriverResumeResult, continued: &Continuations) {
-    let DriverResumeResult::Resumed {
-        runs,
-        carried_continue,
-        ..
-    } = result
-    else {
-        return;
-    };
-    *carried_continue = continued.carried;
-    for taken in &continued.runs {
-        match runs.iter_mut().find(|answer| answer.run_id == taken.run_id) {
-            Some(answer) => answer.turn = taken.turn,
-            None => runs.push(taken.clone()),
-        }
     }
 }
 

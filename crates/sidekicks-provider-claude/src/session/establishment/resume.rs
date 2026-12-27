@@ -737,6 +737,9 @@ fn answer_fresh_process(
 ) -> Vec<ResumedRunAnswer> {
     let mut runs = answer_every_run_gone(live_runs);
     for (answer, run) in runs.iter_mut().zip(live_runs) {
+        if run.independent_owner.is_some() {
+            continue;
+        }
         if run.is_held(live_runs) {
             answer.turn = ProviderTurnAnswer::Waiting;
         } else if Some(answer.run_id) == in_progress {
@@ -760,9 +763,10 @@ fn is_process_owed(live_runs: &[LiveRunResume]) -> bool {
                 RunState::Queued | RunState::Starting | RunState::Running
             )
     });
-    let has_run_in_progress = live_runs
-        .iter()
-        .any(|run| !matches!(run.run_state, RunState::Queued | RunState::Paused));
+    let has_run_in_progress = live_runs.iter().any(|run| {
+        run.independent_owner.is_none()
+            && !matches!(run.run_state, RunState::Queued | RunState::Paused)
+    });
     has_lead_to_run || !has_run_in_progress
 }
 
@@ -777,13 +781,14 @@ fn answer_held_turns(
     live_runs
         .iter()
         .map(|run| {
-            let is_held = held.is_some_and(|held| {
-                run.run_id == held
-                    || matches!(
-                        routes.route_of(run.run_id),
-                        Some(ClaudeRunRoute::Child(child)) if child.parent_run_id == held
-                    )
-            });
+            let is_held = run.independent_owner.is_none()
+                && held.is_some_and(|held| {
+                    run.run_id == held
+                        || matches!(
+                            routes.route_of(run.run_id),
+                            Some(ClaudeRunRoute::Child(child)) if child.parent_run_id == held
+                        )
+                });
             ResumedRunAnswer {
                 run_id: run.run_id,
                 turn: if is_held {

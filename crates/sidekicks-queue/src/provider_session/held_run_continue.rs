@@ -299,7 +299,8 @@ impl ProviderSessions {
         let mut continued_runs = live_runs.to_vec();
         let mut answered_runs = Vec::new();
         for run in &mut continued_runs {
-            if !run.is_stopping
+            if run.independent_owner.is_none()
+                && !run.is_stopping
                 && matches!(
                     run.run_state,
                     RunState::WaitingForApproval | RunState::WaitingForInput

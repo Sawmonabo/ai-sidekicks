@@ -117,6 +117,7 @@ async fn no_turn_continues_a_run_the_rows_leave_as_it_stands(
     for (depth, helper_state) in helper_states.iter().copied().enumerate() {
         let helper_run_id = new_run_id();
         live_runs.push(LiveRunResume {
+            independent_owner: None,
             run_id: helper_run_id,
             parent_run_id: Some(helper_run_ids.last().copied().unwrap_or(run_id)),
             open_turns: Vec::new(),

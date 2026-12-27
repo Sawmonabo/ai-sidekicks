@@ -21,7 +21,7 @@ use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use tokio::time::Instant;
 
 use self::registration::Reservation;
-use super::continuation::{answer_continued_runs, find_cut_turns, read_cut_turns};
+use super::continuation::{find_cut_turns, read_cut_turns};
 use super::helpers::{CodexReopenedHelper, bind_codex_helper_run, order_parents_first};
 use super::mcp_read::CodexCall;
 use super::resumed_thread::{
@@ -388,7 +388,7 @@ impl CodexSessionEstablishment {
                 &mut continued,
             )
             .await;
-        answer_continued_runs(&mut result, &continued);
+        continued.answer(&mut result, held_run_continue);
         self.bind_listed_turns(
             &mut record,
             &params.live_runs,
@@ -537,7 +537,7 @@ impl CodexSessionEstablishment {
         let is_continued = |run: &LiveRunResume| {
             continued
                 .iter()
-                .any(|continued| continued.run_id == run.run_id)
+                .any(|taken| taken.run_id == run.run_id && taken.turn != ProviderTurnAnswer::Gone)
         };
         for run in live_runs
             .iter()
@@ -683,6 +683,7 @@ fn bind_open_turns(
 fn find_live_helpers(live_runs: &[LiveRunResume], loaded: &[String]) -> Vec<AdoptedHelper> {
     live_runs
         .iter()
+        .filter(|run| run.independent_owner.is_none())
         .filter_map(|run| {
             let subagent_id = run.subagent_id.clone()?;
             let parent_run_id = run.parent_run_id?;
@@ -801,7 +802,9 @@ fn answer_live_runs(
     live_runs
         .iter()
         .map(|run| {
-            let turn = if run.subagent_id.is_some() {
+            let turn = if run.independent_owner.is_some() {
+                ProviderTurnAnswer::Gone
+            } else if !run.is_lead() {
                 if run.is_held(live_runs) {
                     ProviderTurnAnswer::Waiting
                 } else {
