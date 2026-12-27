@@ -31,8 +31,9 @@ const CLAUDE_RESOURCE_LINKS_MAX: usize = 50;
 /// The most bytes the files' lines take, as Claude Code caps the links' serialized size.
 const CLAUDE_RESOURCE_LINKS_MAX_BYTES: usize = 64 * 1024;
 
-/// The most settled calls a session keeps for a later ending; past it the oldest is forgotten.
-const CLAUDE_SETTLED_CALLS_MAX: NonZeroUsize = NonZeroUsize::new(1024).expect("1024 is not zero");
+/// Per-process limit for each kind of settled task. The oldest entry expires first.
+pub(super) const CLAUDE_SETTLED_CALLS_MAX: NonZeroUsize =
+    NonZeroUsize::new(1024).expect("1024 is not zero");
 
 // One file a finished call returned by reference.
 #[derive(Deserialize)]
@@ -103,6 +104,11 @@ enum CallIdentity {
 }
 
 impl ClaudeCallEvidence {
+    /// The latest numbered run, retained when a command leaves the live set.
+    pub(super) fn numbered_run(&self) -> Option<&ClaudeTaskRun> {
+        self.latest.is_numbered().then_some(&self.latest)
+    }
+
     /// Whether the original call still owns the task id.
     pub(crate) fn matches(&self) -> bool {
         self.identity == CallIdentity::Matched
@@ -666,12 +672,16 @@ impl ClaudeTaskRun {
         self.0.as_deref() == Some(run_id)
     }
 
+    /// Order an incoming run against this task's most recent number.
+    pub(super) fn compare_report(&self, run_id: &str) -> Ordering {
+        self.0
+            .as_deref()
+            .map_or(Ordering::Greater, |previous| run_id.cmp(previous))
+    }
+
     /// Order one numbered report against the previous high point, if any, and keep the newest.
     pub(crate) fn observe(&mut self, run_id: &str) -> Ordering {
-        let order = self
-            .0
-            .as_deref()
-            .map_or(Ordering::Greater, |previous| run_id.cmp(previous));
+        let order = self.compare_report(run_id);
         if order.is_gt() {
             self.0 = Some(run_id.to_owned());
         }

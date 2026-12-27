@@ -9,6 +9,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, OnceLock, Weak};
 
+use lru::LruCache;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::command::CommandId;
@@ -28,7 +29,7 @@ use sidekicks_provider::port::running_command_publisher::{
 use sidekicks_provider::record_readers::filter_non_empty;
 
 use crate::command_shape::bash_line_text;
-use crate::delivery::mcp_tasks::ClaudeCallEvidence;
+use crate::delivery::mcp_tasks::{CLAUDE_SETTLED_CALLS_MAX, ClaudeCallEvidence, ClaudeTaskRun};
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::hooks::command_capture::CLAUDE_BASH_TOOLS;
@@ -447,14 +448,42 @@ impl<'a> CommandReport<'a> {
 /// One session's command tasks: the lines of the Bash and Monitor calls its agents started, each
 /// command task by its id while it runs, and the ids of the tasks running no command the latest
 /// background set listed.
-#[derive(Default)]
 pub(crate) struct ClaudeCommandTasks {
     calls: VecDeque<(RunId, String, String)>,
     tasks: HashMap<String, ClaudeHeldCommand>,
+    settled: LruCache<String, ClaudeTaskRun>,
     listed_other_task_ids: Vec<(String, bool)>,
 }
 
+impl Default for ClaudeCommandTasks {
+    fn default() -> Self {
+        Self {
+            calls: VecDeque::new(),
+            tasks: HashMap::new(),
+            settled: LruCache::new(CLAUDE_SETTLED_CALLS_MAX),
+            listed_other_task_ids: Vec::new(),
+        }
+    }
+}
+
 impl ClaudeCommandTasks {
+    // A late start or list cannot reopen a finished command under a later lead.
+    // Unnumbered reports still use the live task and its original call evidence.
+    fn already_ended(&self, report: &CommandReport<'_>) -> bool {
+        report.run.is_some_and(|run| {
+            self.settled
+                .peek(report.task)
+                .is_some_and(|last| !last.compare_report(run).is_gt())
+        })
+    }
+
+    fn remember_end(&mut self, task: &ClaudeHeldCommand) {
+        if let Some(run) = task.evidence.numbered_run() {
+            self.settled
+                .put(task.start.command_id.as_str().to_owned(), run.clone());
+        }
+    }
+
     /// Keeps the line of each Bash or Monitor call `frame` starts, the lead's or a helper's.
     pub(crate) fn observe_calls(&mut self, frame: &ClaudeMessageFrame, run: RunId) {
         for (call_id, tool_name, input) in frame.tool_uses() {
@@ -537,6 +566,9 @@ impl ClaudeCommandTasks {
             ambient: frame.is_ambient(),
             background: frame.is_backgrounded == Some(true),
         };
+        if self.already_ended(&report) {
+            return None;
+        }
         if *kind == ClaudeWireFrameKind::SystemTaskStarted {
             return self
                 .start(&report, session_id, owner, frame.task_type.is_some())
@@ -558,6 +590,7 @@ impl ClaudeCommandTasks {
             }
             ClaudeWireFrameKind::SystemTaskNotification => {
                 let task = self.tasks.remove(task)?;
+                self.remember_end(&task);
                 // Claude Code stops a task itself at its time limit, at the agent's `TaskStop`
                 // and when its process restarted; each ends the command failed, with the summary.
                 let outcome = match frame.status() {
@@ -616,6 +649,7 @@ impl ClaudeCommandTasks {
         let starts = self.starts();
         self.calls.clear();
         self.tasks.clear();
+        self.settled.clear();
         self.listed_other_task_ids.clear();
         starts
     }
@@ -717,11 +751,14 @@ impl ClaudeCommandTasks {
                 reports.insert(id, report);
             }
         }
-        let removed = self
+        let removed: Vec<_> = self
             .tasks
             .extract_if(|id, task| task.start.is_backgrounded && !reports.contains_key(id.as_str()))
             .map(|(_, task)| task)
             .collect();
+        for task in &removed {
+            self.remember_end(task);
+        }
         self.listed_other_task_ids.clear();
         let mut listed = Vec::new();
         // Preserve the provider's list order, emitting each task only once.
@@ -729,13 +766,14 @@ impl ClaudeCommandTasks {
             let Some(report) = reports.remove(id) else {
                 continue;
             };
-            if let Some(start) = self.start(&report, session_id, &resolve, true) {
+            let ended = self.already_ended(&report);
+            if !ended && let Some(start) = self.start(&report, session_id, &resolve, true) {
                 listed.push(start);
             } else if let Some(task) = self.tasks.get(id) {
                 if task.start.is_backgrounded {
                     listed.push(task.start.clone());
                 }
-            } else {
+            } else if !ended {
                 self.listed_other_task_ids
                     .push((id.to_owned(), report.ambient));
             }
