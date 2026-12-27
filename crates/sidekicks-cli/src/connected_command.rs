@@ -5,8 +5,9 @@
 use std::ffi::OsString;
 
 use anyhow::Context as _;
-use sidekicks_client::daemon_connection::{DaemonConnection, DaemonEndpoint};
-use sidekicks_client::error::ClientError;
+use sidekicks_client::daemon_connection::{ConnectionState, DaemonConnection, DaemonEndpoint};
+use sidekicks_client::error::{ClientError, LinkFault};
+use sidekicks_client::transport::json_rpc::CallScope;
 use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
 use sidekicks_platforms::wsl::{GuestCli, HostCli};
 use sidekicks_platforms::{CtrlCListener, DaemonInstance, can_open_browser_here, ctrl_c};
@@ -100,8 +101,19 @@ pub(crate) fn run_connected<T>(
             Destination::Service(connection) => connection,
             Destination::Windows(host, arguments) => return Err(host.run(&arguments).into()),
         };
-        let outcome =
-            with_cancellation(ctrl_c, async |cancel| body(&connection, cancel).await).await;
+        let mut state = connection.state_changes();
+        let outcome = with_cancellation(ctrl_c, async |cancel| {
+            tokio::select! {
+                biased;
+                // Preserve a completed reply, including a command's uncertain-write warning.
+                result = body(&connection, cancel) => result,
+                // A prompt or local file read can be waiting without a pending RPC.
+                _ = state.wait_for(|status| status.state == ConnectionState::Down) => {
+                    Err(ClientError::link_down(LinkFault::Closed).into())
+                }
+            }
+        })
+        .await;
         connection.close().await;
         outcome
     })
@@ -190,6 +202,7 @@ pub(crate) async fn daemon_endpoint(
         let instance = instance.clone();
         tokio::task::spawn_blocking(move || DaemonEndpoint::for_instance(&instance))
             .await?
+            .map(|endpoint| endpoint.with_call_scope(CallScope::CurrentLink))
             .context("could not find where the background service listens")
     })
     .await

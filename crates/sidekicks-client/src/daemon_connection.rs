@@ -5,7 +5,8 @@
 //! start writes a new one, and once more when the daemon refuses it; a caller the daemon admits by
 //! its code signature presents none and reads no token file. A supervisor then watches the
 //! link: after 5 s with no frame it sends `daemon.ping` and reports the link quiet, and after 20 s
-//! with no frame it counts the link lost. A lost link is opened again on the client's own schedule,
+//! with no frame it counts the link lost. A current-link connection ends there. Otherwise
+//! a lost link is opened again on the client's own schedule,
 //! [`LINK_REOPEN_BACKOFF_MS`], for [`LINK_REOPEN_WINDOW`], calls made meanwhile held for it; once
 //! the window has passed with every attempt failed the connection is down, every call settles
 //! `connection.unavailable` at once, and only `retry` starts the schedule again. A daemon repairing
@@ -15,13 +16,10 @@
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
-use std::pin::pin;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use sidekicks_contracts::daemon::lifecycle::{
-    DaemonLifecycleAccepted, DaemonPing, DaemonRestart, DaemonStop,
-};
+use sidekicks_contracts::daemon::lifecycle::{DaemonLifecycleAccepted, DaemonRestart, DaemonStop};
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::negotiation::{
     CURRENT_PROTOCOL_VERSION, ConnectionInitializeRequest, ConnectionInitializeResponse,
@@ -46,18 +44,19 @@ use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon_ending::verify_responder_on;
 use crate::error::{ClientError, LinkFault, RemoteError};
 use crate::service_status::observe_manual_stop;
 use crate::transport::json_rpc::calls::ClientShared;
-use crate::transport::json_rpc::{HandshakeAnswer, JsonRpcClient};
+use crate::transport::json_rpc::{CallScope, HandshakeAnswer, JsonRpcClient};
 use crate::transport::link::Link;
 use crate::transport::local_socket::{LocalSocketStream, connect_local_socket};
 
 pub mod handshake_wait;
+mod supervisor;
 
 /// The client's own schedule for a lost link: the wait before each attempt to open it again, in
 /// milliseconds, the last one repeated between attempts until [`LINK_REOPEN_WINDOW`] has passed.
@@ -95,6 +94,7 @@ pub struct DaemonEndpoint {
     /// Whether the handshake presents the token file's token.
     presents_token: bool,
     scheduled_start: Option<ScheduledStart>,
+    scope: CallScope,
 }
 
 /// One app instance's launch, shared with its initial handshake and every reconnect.
@@ -128,6 +128,11 @@ pub trait DaemonConnector: Send + Sync + 'static {
         &self,
     ) -> impl Future<Output = Result<Option<NegotiationText>, ClientError>> + Send;
 
+    /// Whether this connection may hold or replay calls across a lost link.
+    fn call_scope(&self) -> CallScope {
+        CallScope::Client
+    }
+
     /// The app launch to verify before releasing held calls, absent for independent clients.
     fn scheduled_start(&self) -> Option<&ScheduledStart> {
         None
@@ -148,8 +153,8 @@ pub enum ConnectionState {
         /// Whether the link ended for the daemon's silence rather than a closed socket.
         was_silent: bool,
     },
-    /// The reopen window passed with every attempt failed; calls settle `connection.unavailable`
-    /// at once until `retry`.
+    /// The only link ended, or the reopen window expired. Calls fail immediately.
+    /// Only a connection with a reopen schedule can retry.
     Down,
     /// A different device answered. No calls cross to it, and a new client is required.
     DeviceChanged,
@@ -176,11 +181,11 @@ enum OpenedLink {
 }
 
 /// An open daemon connection: the client past its handshake, the daemon's answer to the
-/// handshake, and the supervisor that watches the link and opens it again.
+/// handshake, and the supervisor that watches the link and applies its reconnect policy.
 pub struct DaemonConnection {
     client: JsonRpcClient,
     state: Arc<watch::Sender<ConnectionStatus>>,
-    retry: Arc<Notify>,
+    retry: Option<Arc<Notify>>,
     supervisor: JoinHandle<()>,
 }
 
@@ -208,6 +213,7 @@ impl DaemonEndpoint {
             isolated: None,
             presents_token: true,
             scheduled_start: None,
+            scope: CallScope::Client,
         }
     }
 
@@ -218,6 +224,13 @@ impl DaemonEndpoint {
             isolated: instance.isolated_home().map(|_| instance.clone()),
             ..Self::new(instance.run_folder()?)
         })
+    }
+
+    /// Set the lifetime of all calls and subscriptions on connections to this endpoint.
+    #[must_use]
+    pub fn with_call_scope(mut self, scope: CallScope) -> Self {
+        self.scope = scope;
+        self
     }
 
     /// Shares this app's launch and first observation of Stop across dial attempts.
@@ -393,13 +406,16 @@ impl DaemonConnection {
         link: Link,
     ) -> Self {
         let state = Arc::new(watch::Sender::new(status));
-        let retry = Arc::new(Notify::new());
-        let supervisor = tokio::spawn(supervise(
+        let retry = match connector.call_scope() {
+            CallScope::Client => Some(Arc::new(Notify::new())),
+            CallScope::CurrentLink => None,
+        };
+        let supervisor = tokio::spawn(supervisor::supervise(
             client.clone(),
             connector,
             link,
             Arc::clone(&state),
-            Arc::clone(&retry),
+            retry.clone(),
         ));
         Self {
             client,
@@ -434,6 +450,7 @@ impl DaemonConnection {
     /// holding calls for it again; does nothing in any other state, so a second press while the
     /// schedule runs starts nothing more.
     pub fn retry(&self) {
+        let Some(retry) = &self.retry else { return };
         let is_restarted = self.state.send_if_modified(|status| {
             if status.state != ConnectionState::Down {
                 return false;
@@ -443,7 +460,7 @@ impl DaemonConnection {
             true
         });
         if is_restarted {
-            self.retry.notify_one();
+            retry.notify_one();
         }
     }
 
@@ -507,6 +524,10 @@ impl RepairingConnection {
 /// token file.
 impl DaemonConnector for DaemonEndpoint {
     type Stream = LocalSocketStream;
+
+    fn call_scope(&self) -> CallScope {
+        self.scope
+    }
 
     fn scheduled_start(&self) -> Option<&ScheduledStart> {
         self.scheduled_start.as_ref()
@@ -599,132 +620,6 @@ impl DaemonConnector for DaemonEndpoint {
                 })
         })
         .await
-    }
-}
-
-/// Watches each link until it ends, then opens it again on the schedule; once the reopen window
-/// passed it takes the client down and waits for a `retry`, which holds calls again and starts the
-/// schedule again.
-async fn supervise<C: DaemonConnector>(
-    client: JsonRpcClient,
-    connector: C,
-    first_link: Link,
-    state: Arc<watch::Sender<ConnectionStatus>>,
-    retry: Arc<Notify>,
-) {
-    let mut link = first_link;
-    loop {
-        let fault = watch_link(&client, &link, &state).await;
-        state.send_modify(|status| {
-            status.state = ConnectionState::Reconnecting {
-                was_silent: matches!(fault, LinkFault::Silent),
-            };
-        });
-        let (status, reopened) = loop {
-            match reopen_on_schedule(&client, &connector, &fault).await {
-                Ok(opened) => break opened,
-                Err(LinkFault::DeviceChanged) => {
-                    client.abandon(LinkFault::DeviceChanged);
-                    state.send_modify(|status| status.state = ConnectionState::DeviceChanged);
-                    return;
-                }
-                Err(cause) => {
-                    client.abandon(cause);
-                    state.send_modify(|status| status.state = ConnectionState::Down);
-                    retry.notified().await;
-                }
-            }
-        };
-        link = reopened;
-        state.send_replace(status);
-    }
-}
-
-/// Tries to open the link after each wait of [`LINK_REOPEN_BACKOFF_MS`], then after its last wait
-/// again and again, while the attempt starts within [`LINK_REOPEN_WINDOW`]; answers the first link
-/// that opens. A changed device ends the wait immediately. Expiry keeps the original fault.
-async fn reopen_on_schedule<C: DaemonConnector>(
-    client: &JsonRpcClient,
-    connector: &C,
-    fault: &LinkFault,
-) -> Result<(ConnectionStatus, Link), LinkFault> {
-    let gives_up_at = Instant::now() + LINK_REOPEN_WINDOW;
-    let mut waits = LINK_REOPEN_BACKOFF_MS.iter().copied();
-    let last_wait = LINK_REOPEN_BACKOFF_MS[LINK_REOPEN_BACKOFF_MS.len() - 1];
-    loop {
-        let wait = waits.next().unwrap_or(last_wait);
-        let attempt_at = Instant::now() + Duration::from_millis(wait);
-        if attempt_at >= gives_up_at {
-            sleep_until(gives_up_at).await;
-            return Err(fault.clone());
-        }
-        sleep_until(attempt_at).await;
-        match open_link(client, connector).await {
-            Ok(opened) => return Ok(opened),
-            Err(ClientError::Canceled) if connector.scheduled_start().is_some() => {
-                return Err(fault.clone());
-            }
-            Err(ClientError::Unavailable {
-                cause: LinkFault::DeviceChanged,
-                ..
-            }) => return Err(LinkFault::DeviceChanged),
-            Err(error) => tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "The connection to the background service could not be opened again"
-            ),
-        }
-    }
-}
-
-/// Watches one link until it ends, answering why: after [`QUIET_AFTER`] with no frame it reports
-/// the link quiet and sends `daemon.ping`, which takes no call slot; a frame, the ping's answer or
-/// the daemon's refusal of it reports it open again, and once [`LOST_AFTER`] has passed with no
-/// frame it closes the link as silent.
-async fn watch_link(
-    client: &JsonRpcClient,
-    link: &Link,
-    state: &watch::Sender<ConnectionStatus>,
-) -> LinkFault {
-    loop {
-        tokio::select! {
-            fault = link.ended() => return fault,
-            () = sleep_until(link.last_frame_at() + QUIET_AFTER) => {}
-        }
-        // A frame that came while the timer ran moves the deadline on, and shows the link live.
-        if Instant::now() < link.last_frame_at() + QUIET_AFTER {
-            state.send_if_modified(|status| {
-                let changed = status.state != ConnectionState::Open;
-                status.state = ConnectionState::Open;
-                changed
-            });
-            continue;
-        }
-        state.send_modify(|status| status.state = ConnectionState::Quiet);
-        let ping = pin!(client.call_on::<DaemonPing>(&EmptyPayload {}, link.shared()));
-        tokio::select! {
-            fault = link.ended() => return fault,
-            answer = ping => {
-                match answer {
-                    // A refusal is the daemon's own frame, so the link is live too.
-                    Ok(EmptyPayload {}) | Err(ClientError::Remote(_)) => {
-                        state.send_modify(|status| status.state = ConnectionState::Open);
-                    }
-                    // The link's end, which the next round reads, is the failure that counts.
-                    Err(error) => tracing::debug!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        "The link watch's ping failed"
-                    ),
-                }
-            }
-            () = sleep_until(link.last_frame_at() + LOST_AFTER) => {
-                if Instant::now() >= link.last_frame_at() + LOST_AFTER {
-                    link.close(LinkFault::Silent);
-                    return LinkFault::Silent;
-                }
-                // A frame came while the timer ran: the link is live, and watched afresh.
-                state.send_modify(|status| status.state = ConnectionState::Open);
-            }
-        }
     }
 }
 

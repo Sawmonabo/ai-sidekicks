@@ -211,8 +211,8 @@ fn read_status_login_start(
     }
 }
 
-/// Reads `daemon.status.read` unread, so `--json` writes the reply as sent and a service on
-/// another protocol, whose other members may not read here, still names its state.
+/// Keep the raw `daemon.status.read` reply for JSON and for a service on another protocol.
+/// Only compatible text output also reads the Remote Control switch from machine settings.
 async fn read_status(
     connection: &DaemonConnection,
     cancel: &CancellationToken,
@@ -221,7 +221,7 @@ async fn read_status(
     let request = typed_request::<DaemonStatusRead>(&EmptyPayload {})?;
     let reply = connection
         .client()
-        .call_raw(CallScope::Client, request, cancel)
+        .call_raw(CallScope::CurrentLink, request, cancel)
         .await?;
     let handshake = connection.initialize_response();
     Ok(if handshake.compatible {

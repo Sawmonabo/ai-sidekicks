@@ -57,7 +57,7 @@ enum Destination {
     Channel(ChannelEndpoint),
 }
 
-/// Which responder may receive a raw call.
+/// Which responders may receive a call. A connection can also apply this to its whole lifetime.
 #[derive(Clone, Copy, Debug)]
 pub enum CallScope {
     /// Use this client's normal holding and keyed resend policy.
