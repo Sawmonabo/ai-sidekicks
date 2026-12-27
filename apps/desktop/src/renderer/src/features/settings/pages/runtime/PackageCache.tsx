@@ -11,7 +11,11 @@ import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { formatByteQuantity, formatClockTime } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { CACHE_CHOICES, RUNTIME_CONTROLS } from "./controls.js";
-import { usePackageCache, type RuntimeConfig } from "./hooks/useRuntimeResource.js";
+import {
+  usePackageCache,
+  useRuntimeSetting,
+  type RuntimeConfig,
+} from "./hooks/useRuntimeResource.js";
 import { LimitField } from "#renderer/features/settings/components/LimitField.js";
 
 const UNLIMITED = { value: "unlimited", label: "Unlimited" };
@@ -22,7 +26,9 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
   const locale = useClockLocale();
   const [confirm, setConfirm] = useState<(typeof CACHE_CHOICES)[number]>();
   const [custom, setCustom] = useState(false);
+  const setting = useRuntimeSetting(config, "packageCacheLimitBytes");
   const limit = config.value?.packageCacheLimitBytes ?? null;
+  if (custom && (limit !== null || setting.failure)) setCustom(false);
   const hasSize = custom || limit !== null;
   const limitControl = useSettingsPrerequisite(
     RUNTIME_CONTROLS.cacheLimit,
@@ -55,12 +61,13 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
             control={limitControl}
             options={[UNLIMITED, { value: "custom", label: "Custom…" }]}
             defaultOption={UNLIMITED}
-            value={custom || limit !== null ? "custom" : "unlimited"}
+            value={hasSize ? "custom" : "unlimited"}
             isPending={config.pending !== undefined}
             onChoose={(choice) => {
+              setting.discardRefusal?.();
               setCustom(choice === "custom");
               if (choice === "unlimited" && limit !== null)
-                void config.save({ packageCacheLimitBytes: null });
+                void setting.save({ packageCacheLimitBytes: null });
             }}
           />
           {hasSize && (
@@ -70,9 +77,11 @@ export function PackageCache({ config }: { readonly config: RuntimeConfig }): Re
               isRequired
               value={limit}
               disabled={config.pending !== undefined}
-              save={(packageCacheLimitBytes) => config.save({ packageCacheLimitBytes })}
+              discardRefusal={setting.discardRefusal}
+              save={(packageCacheLimitBytes) => setting.save({ packageCacheLimitBytes })}
             />
           )}
+          {setting.refusal && <InlineRefusal {...setting.refusal} />}
         </>
       )}
       <dl className="meridian-settings-page__facts">

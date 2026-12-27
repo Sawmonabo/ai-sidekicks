@@ -48,6 +48,7 @@ import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -60,7 +61,9 @@ import {
   formatByteQuantity,
   formatClockTime,
   formatPercent,
+  formatRelativeTime,
   formatZonedDateTime,
+  relativeTimeChangesAt,
 } from "#renderer/lib/wire/figures.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { SettingsFact } from "../../components/SettingsFact.js";
@@ -245,10 +248,7 @@ function renderStatusRegion(
         <>
           <dl className="meridian-settings-page__facts">
             <SettingsFact term="Reported state">
-              {codeWords(reading.status.processState)}
-            </SettingsFact>
-            <SettingsFact term="Version">
-              <WireFigure value={reading.status.version} />
+              <ReportedState status={reading.status} clock={clock} locale={clockLocale} />
             </SettingsFact>
             <SettingsFact term="Processor">
               {renderUsageReading(
@@ -275,6 +275,9 @@ function renderStatusRegion(
             </SettingsFact>
             {renderServiceNotices(reading.status, showsSecretsNotice)}
           </dl>
+          <p className="meridian-settings-page__aside">
+            Everything above is read from the service and is not edited here.
+          </p>
           <TryAgainButton word="Check again" onPress={checkAgain} />
         </>
       );
@@ -288,6 +291,30 @@ function renderStatusRegion(
         />
       );
   }
+}
+
+function ReportedState({
+  status,
+  clock,
+  locale,
+}: {
+  readonly status: DaemonStatusReadResponse;
+  readonly clock: Clock;
+  readonly locale: string;
+}): ReactNode {
+  const now = useDrawnInstant(clock, [status], (instant) =>
+    relativeTimeChangesAt(status.startedAt, instant),
+  );
+  return (
+    <>
+      {codeWords(status.processState)} · started{" "}
+      <WireFigure
+        value={formatRelativeTime(status.startedAt, now, locale)}
+        hoverLabel={formatZonedDateTime(status.startedAt, locale)}
+      />{" "}
+      · version <WireFigure value={status.version} />
+    </>
+  );
 }
 
 function describeFailedStop(failure: ServiceCannotStop): string {

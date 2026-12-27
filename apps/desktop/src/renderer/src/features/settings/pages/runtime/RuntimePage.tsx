@@ -59,9 +59,6 @@ export function RuntimePage(props: RuntimePageProps): ReactNode {
         <dl className="meridian-settings-page__facts">
           {renderSupervisorFacts(props.context.mainProcessState, clock)}
         </dl>
-        <p className="meridian-settings-page__aside">
-          Everything above is read from the service and is not edited here.
-        </p>
       </section>
 
       <DaemonOperationsBlocks context={props.context} operations={props.operations ?? operations} />

@@ -82,6 +82,8 @@ export function WorkflowPort({ config }: { readonly config: RuntimeConfig }): Re
         <InlineRefusal
           code={field.failure.code}
           detail={refusedActWords("change port", field.failure)}
+          isQuiet={!field.retrySave}
+          attempt={field.failure}
           onTryAgain={field.retrySave}
         />
       )}

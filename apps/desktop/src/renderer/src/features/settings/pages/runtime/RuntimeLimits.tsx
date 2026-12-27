@@ -7,8 +7,9 @@ import {
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { PreferenceChoiceRow } from "#renderer/features/settings/components/PreferenceChoiceRow.js";
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import type { RuntimeConfig } from "./hooks/useRuntimeResource.js";
+import { useRuntimeSetting, type RuntimeConfig } from "./hooks/useRuntimeResource.js";
 import { RUNTIME_CONTROLS } from "./controls.js";
 import { LimitField } from "#renderer/features/settings/components/LimitField.js";
 
@@ -32,7 +33,15 @@ const CHAIN_LIMITS = [
 
 /** The workflow guards, session defaults and diagnostic recording switches for this computer. */
 export function RuntimeLimits({ config }: { readonly config: RuntimeConfig }): ReactNode {
-  const { value, pending, save, refusal, refresh } = config;
+  const { value, pending, refusal, refresh } = config;
+  const chain = useRuntimeSetting(config, "workflowChainAskAfterRuns");
+  const time = useRuntimeSetting(config, "runTimeLimitMinutes");
+  const steps = useRuntimeSetting(config, "maxStepsPerTurn");
+  const spend = useRuntimeSetting(config, "spendLimitUsdMicros");
+  const tokens = useRuntimeSetting(config, "tokensPerRun");
+  const memory = useRuntimeSetting(config, "toolMemoryCapBytes");
+  const traces = useRuntimeSetting(config, "recordTraces");
+  const messages = useRuntimeSetting(config, "recordProviderMessages");
   const disabled = pending !== undefined;
   return (
     <section className="meridian-settings-page__block">
@@ -46,13 +55,14 @@ export function RuntimeLimits({ config }: { readonly config: RuntimeConfig }): R
             defaultOption={chainOption(DEFAULT_WORKFLOW_CHAIN_ASK_AFTER_RUNS)}
             isPending={disabled}
             onChoose={(choice) => {
-              void save({
+              void chain.save({
                 workflowChainAskAfterRuns:
                   WORKFLOW_CHAIN_ASK_AFTER_RUNS_STEPS.find((runs) => String(runs) === choice) ??
                   null,
               });
             }}
           />
+          {chain.refusal && <InlineRefusal {...chain.refusal} />}
           <PreferenceChoiceRow
             control={RUNTIME_CONTROLS.runTime}
             tooltip="Ends a run that has been working longer than this and marks it timed out. Time a run spends waiting on you does not count, and the workflow's schedule keeps firing."
@@ -61,36 +71,43 @@ export function RuntimeLimits({ config }: { readonly config: RuntimeConfig }): R
             defaultOption={NO_TIME_LIMIT}
             isPending={disabled}
             onChoose={(choice) => {
-              void save({
+              void time.save({
                 runTimeLimitMinutes:
                   RUN_TIME_LIMIT_MINUTES.find((minutes) => String(minutes) === choice) ?? null,
               });
             }}
           />
+          {time.refusal && <InlineRefusal {...time.refusal} />}
           <LimitField
             control={RUNTIME_CONTROLS.steps}
             kind="steps"
             value={value.maxStepsPerTurn}
             hint="How many steps a sidekick may take in one turn before it stops and asks you to continue. Unlimited is what each provider does on its own. A session can set its own number in its inspector."
             disabled={disabled}
-            save={(maxStepsPerTurn) => save({ maxStepsPerTurn })}
+            discardRefusal={steps.discardRefusal}
+            save={(maxStepsPerTurn) => steps.save({ maxStepsPerTurn })}
           />
+          {steps.refusal && <InlineRefusal {...steps.refusal} />}
           <LimitField
             control={RUNTIME_CONTROLS.spend}
             kind="spend"
             value={value.spendLimitUsdMicros}
             hint="Dollars per new session across all its providers and accounts."
             disabled={disabled}
-            save={(spendLimitUsdMicros) => save({ spendLimitUsdMicros })}
+            discardRefusal={spend.discardRefusal}
+            save={(spendLimitUsdMicros) => spend.save({ spendLimitUsdMicros })}
           />
+          {spend.refusal && <InlineRefusal {...spend.refusal} />}
           <LimitField
             control={RUNTIME_CONTROLS.tokens}
             kind="tokens"
             value={value.tokensPerRun}
             hint="Input and output tokens together for one run in a new session."
             disabled={disabled}
-            save={(tokensPerRun) => save({ tokensPerRun })}
+            discardRefusal={tokens.discardRefusal}
+            save={(tokensPerRun) => tokens.save({ tokensPerRun })}
           />
+          {tokens.refusal && <InlineRefusal {...tokens.refusal} />}
           <LimitField
             control={RUNTIME_CONTROLS.memory}
             kind="size"
@@ -101,17 +118,20 @@ export function RuntimeLimits({ config }: { readonly config: RuntimeConfig }): R
                 : "This computer cannot enforce a memory cap for tool processes."
             }
             disabled={disabled}
-            save={(toolMemoryCapBytes) => save({ toolMemoryCapBytes })}
+            discardRefusal={memory.discardRefusal}
+            save={(toolMemoryCapBytes) => memory.save({ toolMemoryCapBytes })}
           />
+          {memory.refusal && <InlineRefusal {...memory.refusal} />}
           <PreferenceToggleRow
             control={RUNTIME_CONTROLS.traces}
             checked={value.recordTraces}
             checkedByDefault={false}
             isPending={disabled}
             onCheckedChange={(recordTraces) => {
-              void save({ recordTraces });
+              void traces.save({ recordTraces });
             }}
           />
+          {traces.refusal && <InlineRefusal {...traces.refusal} />}
           <PreferenceToggleRow
             control={RUNTIME_CONTROLS.providerMessages}
             checked={value.recordProviderMessages}
@@ -119,16 +139,18 @@ export function RuntimeLimits({ config }: { readonly config: RuntimeConfig }): R
             checkedByDefault={false}
             isPending={disabled}
             onCheckedChange={(recordProviderMessages) => {
-              void save({ recordProviderMessages });
+              void messages.save({ recordProviderMessages });
             }}
           />
+          {messages.refusal && <InlineRefusal {...messages.refusal} />}
         </>
       )}
       {refusal && (
         <InlineRefusal
           code={refusal.code}
-          detail={refusal.detail}
-          onTryAgain={value ? undefined : refresh}
+          detail={refusedActWords("load settings", refusal)}
+          attempt={refusal}
+          onTryAgain={refresh}
         />
       )}
     </section>

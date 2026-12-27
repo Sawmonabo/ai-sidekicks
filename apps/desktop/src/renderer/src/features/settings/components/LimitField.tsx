@@ -11,7 +11,7 @@ import {
   type SettingsLimitKind,
 } from "#renderer/lib/wire/limits.js";
 
-/** Edits a nullable bound. An invalid or refused draft stays available for correction. */
+/** Edits a nullable bound. Invalid drafts stay available for correction. */
 export function LimitField(props: {
   readonly kind: SettingsLimitKind | "size";
   readonly control: SettingsControl;
@@ -20,6 +20,8 @@ export function LimitField(props: {
   readonly hint?: string;
   readonly isRequired?: boolean;
   readonly placeholder?: string;
+  /** A caller retaining the refused edit for retry shows the saved value until the next edit. */
+  readonly discardRefusal?: (() => void) | undefined;
   readonly save: (value: number | null) => Promise<boolean>;
 }): ReactNode {
   const { kind, control, value, disabled, hint = control.hint, isRequired, save } = props;
@@ -28,6 +30,10 @@ export function LimitField(props: {
   const [draft, setDraft] = useState<string>();
   const [error, setError] = useState<string>();
   const canceled = useRef(false);
+  if (props.discardRefusal && draft !== undefined) {
+    setDraft(undefined);
+    setError(undefined);
+  }
   const text = kind === "size" ? sizeInput(value) : limitInput(kind, value);
   const commit = async (): Promise<void> => {
     if (canceled.current || draft === undefined) return;
@@ -67,6 +73,7 @@ export function LimitField(props: {
               canceled.current = false;
             }}
             onChange={(event) => {
+              props.discardRefusal?.();
               setDraft(event.currentTarget.value);
               setError(undefined);
             }}
@@ -80,6 +87,7 @@ export function LimitField(props: {
               event.stopPropagation();
               if (event.key === "Escape") {
                 canceled.current = true;
+                props.discardRefusal?.();
                 setDraft(undefined);
                 setError(undefined);
               }

@@ -2,6 +2,7 @@ import { useState } from "react";
 
 import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -33,6 +34,43 @@ export function useRuntimeConfig(): RuntimeConfig {
     (signal) => callDaemon(bridge, "daemon.config.read", {}, { signal }),
     (change) => callDaemon(bridge, "daemon.config.update", change),
   );
+}
+
+/** Keep a refused edit beside its own setting until it changes or the user tries again. */
+export function useRuntimeSetting<Field extends keyof DaemonConfig>(
+  config: RuntimeConfig,
+  field: Field,
+) {
+  type Change = Extract<DaemonConfigUpdateRequest, Record<Field, unknown>>;
+  const saved = config.value?.[field];
+  const [failure, setFailure] = useState<{
+    saved: typeof saved;
+    change: Change;
+    refusal: Refusal;
+  }>();
+  // Another control's save returns the full config, possibly with a newer value here.
+  if (failure && failure.saved !== saved) setFailure(undefined);
+
+  async function save(change: Change): Promise<boolean> {
+    const accepted = await config.save(change, (refusal) => {
+      setFailure({ saved, change, refusal });
+    });
+    if (accepted) setFailure(undefined);
+    return accepted;
+  }
+
+  return {
+    save,
+    failure,
+    discardRefusal: failure && (() => setFailure(undefined)),
+    refusal: failure && {
+      code: failure.refusal.code,
+      detail: refusedActWords("save", failure.refusal),
+      attempt: failure.refusal,
+      isQuiet: config.pending !== undefined,
+      onTryAgain: config.pending === undefined ? () => void save(failure.change) : undefined,
+    },
+  };
 }
 
 /** Reads usage on demand. A clear answers with a fresh reading of both caches. */
