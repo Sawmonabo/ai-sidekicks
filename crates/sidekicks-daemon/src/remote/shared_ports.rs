@@ -37,9 +37,12 @@ pub(crate) mod schema;
 pub(crate) mod store;
 mod tunnel;
 
-/// Why a port could not be shared.
+/// Why a shared port could not be added or removed.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum SharedPortAddError {
+pub(crate) enum SharedPortChangeError {
+    /// The caller or its connection ended before admission.
+    #[error("the port change was canceled")]
+    Canceled,
     /// The port is shared already; nothing changed.
     #[error("port {} is already shared", port.get())]
     AlreadyShared {
@@ -123,16 +126,18 @@ impl SharedPorts {
 
     /// Shares `port` and answers when it was shared: strictly later than every port already on
     /// the list, so the list's order is the order added even when the clock steps back. Fails with
-    /// [`SharedPortAddError::AlreadyShared`] for a listed port, and with
-    /// [`SharedPortAddError::Write`] when the row was not stored; either way nothing changes. The
-    /// call runs to its answer: a caller never drops its future, which would leave memory behind
-    /// the table.
-    pub(crate) async fn add(&self, port: Port) -> Result<WireInstant, SharedPortAddError> {
-        let _change = self.changes.lock().await;
+    /// cancellation before admission, a duplicate port or a failed write. Once admitted
+    /// the change runs through publication even if the caller disconnects.
+    pub(crate) async fn add(
+        &self,
+        port: Port,
+        cancel: &CancellationToken,
+    ) -> Result<WireInstant, SharedPortChangeError> {
+        let _change = self.admit_change(cancel).await?;
         let newest = {
             let list = lock(&self.list);
             if list.position(port).is_some() {
-                return Err(SharedPortAddError::AlreadyShared { port });
+                return Err(SharedPortChangeError::AlreadyShared { port });
             }
             list.ports
                 .last()
@@ -152,11 +157,13 @@ impl SharedPorts {
     }
 
     /// Stops sharing `port` and closes every connection open on it; a port that is not shared
-    /// changes nothing. Fails with [`WriteError`] when the row was not removed, with the port
-    /// still shared and its connections open. The call runs to its answer: a caller never drops
-    /// its future, which would leave memory behind the table.
-    pub(crate) async fn remove(&self, port: Port) -> Result<(), WriteError> {
-        let _change = self.changes.lock().await;
+    /// changes nothing. Cancellation before admission or a failed write leaves the list unchanged.
+    pub(crate) async fn remove(
+        &self,
+        port: Port,
+        cancel: &CancellationToken,
+    ) -> Result<(), SharedPortChangeError> {
+        let _change = self.admit_change(cancel).await?;
         if lock(&self.list).position(port).is_none() {
             return Ok(());
         }
@@ -175,6 +182,22 @@ impl SharedPorts {
             "the port stopped being shared and every connection on it was closed"
         );
         Ok(())
+    }
+
+    // A grant can end while an edit waits behind a removal. Check the connection's
+    // token inside the same lock without acquiring the account lock in reverse order.
+    async fn admit_change(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, SharedPortChangeError> {
+        let held = cancel
+            .run_until_cancelled(self.changes.lock())
+            .await
+            .ok_or(SharedPortChangeError::Canceled)?;
+        if cancel.is_cancelled() {
+            return Err(SharedPortChangeError::Canceled);
+        }
+        Ok(held)
     }
 
     /// Commit the removal and its empty shared list together. A failed transaction leaves
@@ -338,7 +361,7 @@ mod tests {
     use super::loopback::SharedPortConnectError;
     use super::methods::port_not_shared;
     use super::store::SHARED_PORTS_STATEMENT_CAPACITY;
-    use super::{SharedPortAddError, SharedPorts};
+    use super::{SharedPortChangeError, SharedPorts};
     use crate::daemon::schema::schema_parts;
 
     const WAIT: Duration = Duration::from_secs(10);
@@ -403,8 +426,10 @@ mod tests {
         let shared_ports = open_shared_ports(&database, Arc::clone(&writer)).await;
         let (listener, listened_port) = listener_on((Ipv4Addr::LOCALHOST, 0).into());
         writer.end(Arc::new(io::Error::other("the test ended the writer")));
-        let added = shared_ports.add(listened_port).await;
-        assert!(matches!(added, Err(SharedPortAddError::Write(_))));
+        let added = shared_ports
+            .add(listened_port, &CancellationToken::new())
+            .await;
+        assert!(matches!(added, Err(SharedPortChangeError::Write(_))));
 
         let Err(SharedPortConnectError::NotShared { port: refused_port }) =
             shared_ports.connect(listened_port).await
@@ -432,7 +457,7 @@ mod tests {
         let shared_ports = open_shared_ports(&database, open_writer(&database).await).await;
         let (listener, listened_port) = listener_on((Ipv6Addr::LOCALHOST, 0).into());
         shared_ports
-            .add(listened_port)
+            .add(listened_port, &CancellationToken::new())
             .await
             .expect("the port is shared");
 
@@ -460,7 +485,7 @@ mod tests {
         let (_first_listener, first_port) = listener_on((Ipv4Addr::LOCALHOST, 0).into());
         let (_second_listener, second_port) = listener_on((Ipv4Addr::LOCALHOST, 0).into());
         shared_ports
-            .add(first_port)
+            .add(first_port, &CancellationToken::new())
             .await
             .expect("the port is shared");
         drop(shared_ports);
@@ -476,7 +501,7 @@ mod tests {
         let (_second_stream, second_closed) = connect(first_port).await;
 
         shared_ports
-            .remove(first_port)
+            .remove(first_port, &CancellationToken::new())
             .await
             .expect("the port stops being shared");
         for closed in [&first_closed, &second_closed] {
@@ -486,11 +511,11 @@ mod tests {
         }
 
         shared_ports
-            .add(first_port)
+            .add(first_port, &CancellationToken::new())
             .await
             .expect("the port is shared again");
         shared_ports
-            .add(second_port)
+            .add(second_port, &CancellationToken::new())
             .await
             .expect("a second port is shared");
         let (_readded_stream, readded_closed) = connect(first_port).await;

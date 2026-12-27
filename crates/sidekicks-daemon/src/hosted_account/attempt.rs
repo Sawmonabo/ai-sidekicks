@@ -92,9 +92,13 @@ impl HostedSignIn {
     pub(crate) async fn sign_in(
         self: &Arc<Self>,
         request: AccountSignInRequest,
+        cancel: &CancellationToken,
     ) -> Result<AccountSignInResponse, HandlerError> {
-        let mut session = self.session.lock().await;
-        if self.services.stop.is_cancelled() {
+        let mut session = cancel
+            .run_until_cancelled(self.session.lock())
+            .await
+            .ok_or(HandlerError::Canceled)?;
+        if cancel.is_cancelled() || self.services.stop.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
         if session.signed_in() {
@@ -104,12 +108,27 @@ impl HostedSignIn {
             )
             .into());
         }
+        // A queued sign-out belongs to the previous account. Finish publishing its
+        // committed state under this lock even if the next caller goes away.
         self.flush_sign_out(&mut session)
             .await
             .map_err(HandlerError::Internal)?;
-        let origin = choose_origin(&session, &request)?;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(HandlerError::Canceled),
+            () = self.services.stop.cancelled() => Err(HandlerError::Canceled),
+            result = self.start_attempt(&mut session, request) => result,
+        }
+    }
+
+    async fn start_attempt(
+        self: &Arc<Self>,
+        session: &mut Session,
+        request: AccountSignInRequest,
+    ) -> Result<AccountSignInResponse, HandlerError> {
+        let origin = choose_origin(session, &request)?;
         let _replaced = session.attempt.take().map(|previous| {
-            self.schedule(&mut session, None);
+            self.schedule(session, None);
             ReplacedAttempt {
                 state: &self.state,
                 id: previous.id,
@@ -141,20 +160,20 @@ impl HostedSignIn {
         );
         let grant = match self.prepare_grant(request, origin, client, &redirect).await {
             Ok(grant) => grant,
-            Err(reason) => return Ok(self.fail_start(&mut session, reason)),
+            Err(reason) => return Ok(self.fail_start(session, reason)),
         };
         if !self.revocations.send_pending().await {
-            return Ok(self.fail_start(&mut session, Failure::CredentialStoreUnavailable));
+            return Ok(self.fail_start(session, Failure::CredentialStoreUnavailable));
         }
         let started = self.services.clock.now();
         let (url, lifetime) = match grant.client.push(&grant.key, &grant.request).await {
             Ok(reply) => reply,
             Err(error) => {
                 if let Some(refusal) = error.refusal() {
-                    self.end_attempt(&mut session, None);
+                    self.end_attempt(session, None);
                     return Err(refusal.into());
                 }
-                return Ok(self.fail_start(&mut session, error.reason()));
+                return Ok(self.fail_start(session, error.reason()));
             }
         };
         if self.services.stop.is_cancelled() {
@@ -162,13 +181,13 @@ impl HostedSignIn {
         }
         let deadline = started + ATTEMPT_LIFETIME.min(Duration::from_secs(u64::from(lifetime)));
         let Some(authorization_url) = AccountSignInAddress::new(url.as_str()) else {
-            return Ok(self.fail_start(&mut session, Failure::Refused));
+            return Ok(self.fail_start(session, Failure::Refused));
         };
         let Some(expires_at) = jiff::Timestamp::try_from(deadline)
             .ok()
             .and_then(WireInstant::from_timestamp)
         else {
-            return Ok(self.fail_start(&mut session, Failure::Refused));
+            return Ok(self.fail_start(session, Failure::Refused));
         };
         let attempt_id = AccountSignInAttemptId::try_from(mint_uuid_v7())
             .expect("a minted UUID is an attempt id");
@@ -196,7 +215,7 @@ impl HostedSignIn {
             _cancel: grant.cancel.clone().drop_guard(),
             secret: Some(grant),
         });
-        self.schedule(&mut session, Some(deadline));
+        self.schedule(session, Some(deadline));
         self.state
             .send_replace(session.published(AccountSignInState::SigningIn {
                 relay_origin,

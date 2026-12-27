@@ -19,10 +19,9 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
-use sidekicks_store::database::writer::WriteError;
 
 use crate::remote::shared_ports::loopback::SharedPortConnectError;
-use crate::remote::shared_ports::{SharedPortAddError, SharedPorts};
+use crate::remote::shared_ports::{SharedPortChangeError, SharedPorts};
 
 /// Registers shared-port management and the tunnel methods. Re-sharing a port fails with
 /// `preview.portShare.alreadyExists`; a table that cannot be written fails the call with nothing
@@ -34,10 +33,13 @@ pub(crate) fn register_shared_port_methods(
     super::tunnel::register(registry, &shared_ports)?;
     let adding = Arc::clone(&shared_ports);
     registry.register::<PreviewPortShareAdd, _>(
-        move |request: PreviewPortRequest, _context: HandlerContext| {
+        move |request: PreviewPortRequest, context: HandlerContext| {
             let shared_ports = Arc::clone(&adding);
             async move {
-                let added_at = shared_ports.add(request.port).await.map_err(add_failure)?;
+                let added_at = shared_ports
+                    .add(request.port, &context.cancellation)
+                    .await
+                    .map_err(change_failure)?;
                 Ok(PreviewPortShareAddResponse {
                     port: request.port,
                     added_at,
@@ -49,13 +51,13 @@ pub(crate) fn register_shared_port_methods(
 
     let removing = Arc::clone(&shared_ports);
     registry.register::<PreviewPortShareRemove, _>(
-        move |request: PreviewPortRequest, _context: HandlerContext| {
+        move |request: PreviewPortRequest, context: HandlerContext| {
             let shared_ports = Arc::clone(&removing);
             async move {
                 shared_ports
-                    .remove(request.port)
+                    .remove(request.port, &context.cancellation)
                     .await
-                    .map_err(write_failure)?;
+                    .map_err(change_failure)?;
                 Ok(PreviewPortShareRemoveResponse {
                     port: request.port,
                     removed: True::default(),
@@ -92,19 +94,15 @@ pub(crate) fn port_not_shared(port: Port) -> DomainError {
     .with_detail(PreviewPortRefusalDetails { port })
 }
 
-fn add_failure(error: SharedPortAddError) -> HandlerError {
+fn change_failure(error: SharedPortChangeError) -> HandlerError {
     match error {
-        SharedPortAddError::AlreadyShared { port } => DomainError::new(
+        SharedPortChangeError::Canceled => HandlerError::Canceled,
+        SharedPortChangeError::AlreadyShared { port } => DomainError::new(
             error.to_string(),
             RefusalCode::PreviewPortShareAlreadyExists,
         )
         .with_detail(PreviewPortRefusalDetails { port })
         .into(),
-        SharedPortAddError::Write(error) => write_failure(error),
+        SharedPortChangeError::Write(error) => HandlerError::Internal(Box::new(error)),
     }
-}
-
-// A table the daemon cannot write is a fault in the daemon.
-fn write_failure(error: WriteError) -> HandlerError {
-    HandlerError::Internal(Box::new(error))
 }

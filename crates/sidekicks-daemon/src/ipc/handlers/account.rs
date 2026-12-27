@@ -85,14 +85,7 @@ pub(crate) fn register(
     let sign_in = Arc::clone(&account);
     registry.register::<AccountSignIn, _>(move |request, context| {
         let account = Arc::clone(&sign_in);
-        async move {
-            context
-                .cancellation
-                .run_until_cancelled(account.sign_in(request))
-                .await
-                .ok_or(HandlerError::Canceled)?
-        }
-        .boxed()
+        async move { account.sign_in(request, &context.cancellation).await }.boxed()
     })?;
     let submit = Arc::clone(&account);
     registry.register::<AccountSignInCodeSubmit, _>(move |request, context| {
