@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { foldName } from "@ai-sidekicks/contracts/name-fold";
 import type { SkillListEntry, SkillProviderAvailability } from "@ai-sidekicks/contracts/skill";
 
@@ -9,6 +9,11 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
+import { useRowVisibility, type ObserveRow } from "#renderer/hooks/useRowVisibility.js";
+import type { ScheduledHandle } from "#renderer/lib/clock.js";
+import { lastPathSegment } from "#renderer/lib/path-segment.js";
+import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
+import { structuralKey } from "#renderer/lib/structural-key.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { isEditableTarget } from "#renderer/lib/editable-target.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
@@ -37,6 +42,7 @@ export function SkillLibrary(props: {
   const { state } = reading;
   const clock = useClock();
   const sections = useProviderSections();
+  const observe = useRowVisibility(".meridian-catalog-scroll");
   const search = useRef<HTMLInputElement>(null);
   const rows = useRef<HTMLUListElement>(null);
   const providers = useMemo(
@@ -49,9 +55,11 @@ export function SkillLibrary(props: {
     const needle = foldName(query.trim());
     const contains = (text: string): boolean => foldName(text).includes(needle);
     return state.skills
+      .map((skill) => ({ skill, folderName: lastPathSegment(skill.folderPath) }))
       .filter(
-        (skill) =>
+        ({ skill, folderName }) =>
           !needle ||
+          contains(folderName) ||
           contains(skill.name) ||
           contains(skill.description ?? "") ||
           contains(catalogOrigin(skill, sections)) ||
@@ -59,11 +67,12 @@ export function SkillLibrary(props: {
       )
       .sort(
         (left, right) =>
-          compareNames(left.name, right.name) || compareNames(left.folderPath, right.folderPath),
+          compareNames(left.folderName, right.folderName) ||
+          compareNames(left.skill.folderPath, right.skill.folderPath),
       );
   }, [state, query, sections]);
-  const live = matches.filter((skill) => !skill.orphaned);
-  const gone = matches.filter((skill) => skill.orphaned);
+  const live = matches.filter(({ skill }) => !skill.orphaned);
+  const gone = matches.filter(({ skill }) => skill.orphaned);
   useDestinationKeys(frameStore, (event) => {
     if (event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.key === "/" && !isEditableTarget(event.target)) {
@@ -130,10 +139,12 @@ export function SkillLibrary(props: {
           )}
           {live.length > 0 && (
             <ul className="meridian-skills-rows" ref={rows}>
-              {live.map((skill) => (
+              {live.map(({ skill, folderName }) => (
                 <SkillRow
                   key={skill.skillId}
                   skill={skill}
+                  folderName={folderName}
+                  observe={observe}
                   origin={catalogOrigin(skill, sections)}
                   onOpen={() => frameStore.navigate(skillRoute(skill.skillId, undefined))}
                 />
@@ -144,7 +155,7 @@ export function SkillLibrary(props: {
             <>
               <h2>Folder gone</h2>
               <ul className="meridian-skills-rows">
-                {gone.map((skill) => (
+                {gone.map(({ skill }) => (
                   <MissingFolder key={skill.skillId} skill={skill} />
                 ))}
               </ul>
@@ -167,10 +178,14 @@ interface AvailabilityEdit {
 
 function SkillRow({
   skill,
+  folderName,
+  observe,
   origin,
   onOpen,
 }: {
   readonly skill: SkillListEntry;
+  readonly folderName: string;
+  readonly observe: ObserveRow;
   readonly origin: string;
   readonly onOpen: () => void;
 }): React.JSX.Element {
@@ -182,6 +197,33 @@ function SkillRow({
     availability: skill.availability,
     isPending: false,
   }));
+  const clock = useClock();
+  // Let a fast scroll pass. Once read, keep the answer until this widening or revision ends.
+  const { value: seen, publish: markSeen } = useSubjectScopedState(
+    bridge,
+    structuralKey([
+      skill.folderRevision,
+      ...availability.filter((item) => item.available).map((item) => item.provider),
+    ]),
+    () => false,
+  );
+  const watch = useCallback(
+    (row: HTMLLIElement | null) => {
+      if (row === null || seen) return;
+      let delay: ScheduledHandle | undefined;
+      const stop = observe(row, (visible) => {
+        if (delay !== undefined) clock.cancel(delay);
+        delay = visible
+          ? clock.scheduleTimeout(() => markSeen(true), REFRESH_DEBOUNCE_MS)
+          : undefined;
+      });
+      return () => {
+        stop();
+        if (delay !== undefined) clock.cancel(delay);
+      };
+    },
+    [clock, markSeen, observe, seen],
+  );
   const canRetry =
     failure !== undefined &&
     skill.origin !== "plugin" &&
@@ -204,12 +246,12 @@ function SkillRow({
     );
   }
   return (
-    <li className="meridian-skills-row">
+    <li ref={watch} className="meridian-skills-row">
       <SkillIcon icon={skill.icon} />
       <div className="meridian-skills-stack">
         <button type="button" className="meridian-skills-open" data-open-skill="" onClick={onOpen}>
           <span className="meridian-skills-inline">
-            <code>{skill.name}</code>
+            <code>{folderName}</code>
             <span className="meridian-skills-origin">{origin}</span>
           </span>
           {skill.description && <span>{skill.description}</span>}
@@ -219,7 +261,8 @@ function SkillRow({
         </button>
         <SkillAvailability
           skill={skill}
-          name={skill.name}
+          name={folderName}
+          scansVisible={seen}
           availability={availability}
           forms={skill.callForms}
           isPending={isPending}

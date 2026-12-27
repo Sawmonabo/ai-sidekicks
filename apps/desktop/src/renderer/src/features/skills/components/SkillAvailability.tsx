@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback } from "react";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type {
   SkillListEntry,
@@ -9,15 +9,18 @@ import type {
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
+import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { ProjectVisibility } from "#renderer/registries/screens/ProjectVisibility.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
+import type { FolderDraft } from "../editor/draft.js";
+import { scanFolder } from "../services/save.js";
 import { CallForms } from "./CallForms.js";
 
 /** The same provider controls, calls, facts and non-blocking scan in either view of a folder. */
@@ -26,6 +29,8 @@ export function SkillAvailability({
   name,
   forms,
   availability,
+  draft,
+  scansVisible,
   isPending = false,
   onToggle,
 }: {
@@ -33,11 +38,12 @@ export function SkillAvailability({
   readonly name: string;
   readonly forms: SkillListEntry["callForms"];
   readonly availability: readonly SkillProviderAvailability[];
+  readonly draft?: FolderDraft;
+  readonly scansVisible: boolean;
   readonly isPending?: boolean;
   readonly onToggle: (choice: SkillProviderAvailability) => void;
 }): React.JSX.Element {
   const sections = useProviderSections();
-  const [widened, setWidened] = useState<ReadonlySet<ProviderId>>(() => new Set<ProviderId>());
   const isHeld = skill?.origin === "plugin";
   return (
     <div className="meridian-skills-availability">
@@ -61,12 +67,6 @@ export function SkillAvailability({
                 aria-label={`${name || "New skill"} on ${providerName}`}
                 onClick={() => {
                   if (isHeld || isPending) return;
-                  setWidened((previous) => {
-                    const next = new Set(previous);
-                    if (available) next.delete(provider);
-                    else next.add(provider);
-                    return next;
-                  });
                   onToggle({ provider, available: !available });
                 }}
               >
@@ -77,19 +77,30 @@ export function SkillAvailability({
         })}
         <CallForms forms={forms} availability={availability} />
       </div>
-      {availability.map(({ provider, available }) =>
-        available &&
+      {scansVisible &&
         skill !== undefined &&
         !isHeld &&
-        (widened.has(provider) ||
-          (skill.origin === "provider" && skill.originProvider !== provider)) ? (
-          <ScanLine
-            key={structuralKey([provider, skill.folderRevision])}
-            skill={skill}
-            provider={provider}
-          />
-        ) : null,
-      )}
+        availability.map(({ provider, available }) => {
+          if (!available) return null;
+          const crosses = skill.origin === "provider" && skill.originProvider !== provider;
+          const limit = sections.find(
+            (section) => section.provider === provider,
+          )?.skillNameMaxLength;
+          const existingLongName =
+            skill.origin === "ours" &&
+            (draft === undefined || draft.name === skill.name) &&
+            limit != null &&
+            Array.from(skill.name).length > limit;
+          if (!crosses && !existingLongName) return null;
+          return (
+            <ScanLine
+              key={structuralKey([provider, skill.folderRevision])}
+              skill={skill}
+              provider={provider}
+              draft={draft}
+            />
+          );
+        })}
       {skill?.disabledInProvider.map((provider) => (
         <span key={provider}>Off in {providerNameOf(sections, provider)}</span>
       ))}
@@ -105,17 +116,28 @@ export function SkillAvailability({
 
 function ScanLine({
   skill,
+  draft,
   provider,
 }: {
   readonly skill: SkillListEntry;
+  readonly draft: FolderDraft | undefined;
   readonly provider: ProviderId;
 }): React.JSX.Element | null {
   const bridge = usePlatformBridge();
   const target = useProviderName(provider);
-  const { skillId } = skill;
+  const clock = useClock();
+  const { skillId, folderRevision } = skill;
   const read = useCallback(
-    (signal: AbortSignal) => callDaemon(bridge, "skill.scan", { skillId, provider }, { signal }),
-    [bridge, provider, skillId],
+    (signal: AbortSignal) => {
+      const scan = () =>
+        scanFolder(bridge, { skillId, expectedRevision: folderRevision, provider }, draft, signal);
+      if (draft === undefined) return scan();
+      return new Promise<Awaited<ReturnType<typeof scan>>>((resolve) => {
+        const delay = clock.scheduleTimeout(() => resolve(scan()), REFRESH_DEBOUNCE_MS);
+        signal.addEventListener("abort", () => clock.cancel(delay), { once: true });
+      });
+    },
+    [bridge, clock, draft, folderRevision, provider, skillId],
   );
   const { reply, retry } = useDaemonRead(read);
   if (reply === undefined) return null;

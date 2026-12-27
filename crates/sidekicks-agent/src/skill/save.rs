@@ -295,7 +295,14 @@ impl Work for Prepare {
                     let mut changes =
                         paths::check(&record.folder, &files, request.files, request.removed_paths)?;
                     if has_entry_edit {
-                        changes.push(entry_change(&entry, new_name, description, request.body)?);
+                        let (text, keep_body_at) =
+                            edited_entry(&entry, new_name, description, request.body.as_deref())?;
+                        changes.push(Change {
+                            source: Some(ENTRY.into()),
+                            destination: Some(ENTRY.into()),
+                            text: Some(text),
+                            keep_body_at,
+                        });
                     }
                     let original = Original {
                         record: record.clone(),
@@ -339,12 +346,14 @@ fn name_taken(path: &Path, place: Option<WslPlace>) -> HandlerError {
     .into()
 }
 
-fn entry_change(
+/// The replacement text and, when only the header changed, the saved body to stream after it.
+/// A malformed header or an unreadable entry fails the edit.
+pub(super) fn edited_entry(
     entry: &SkillListEntry,
     name: Option<&str>,
     description: Option<&str>,
-    body: Option<String>,
-) -> Result<Change, HandlerError> {
+    body: Option<&str>,
+) -> Result<(String, Option<u64>), HandlerError> {
     let source = entry_text(SkillLibrary::folder(entry))?;
     let start = body_start(&source);
     let mut edits = Vec::new();
@@ -376,12 +385,7 @@ fn entry_change(
             }
             header.push('\n');
         }
-        header.push_str(&text);
+        header.push_str(text);
     }
-    Ok(Change {
-        source: Some(ENTRY.into()),
-        destination: Some(ENTRY.into()),
-        text: Some(header),
-        keep_body_at,
-    })
+    Ok((header, keep_body_at))
 }

@@ -32,7 +32,8 @@ use crate::wsl::{self, Descriptors, Work};
 
 /// Every skill is a folder containing this file.
 pub(super) const ENTRY: &str = "SKILL.md";
-const CHUNK_BYTES: usize = 1024 * 1024;
+/// Maximum bytes passed to the text scanner at a time, before a split UTF-8 character.
+pub(super) const CHUNK_BYTES: usize = 1024 * 1024;
 
 /// A row before provider evidence, with enough information to preview its call forms.
 pub(super) fn row(

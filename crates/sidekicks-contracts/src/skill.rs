@@ -563,7 +563,7 @@ pub struct SkillAvailabilityUpdateResponse {
     pub availability: SkillAvailability,
 }
 
-/// `skill.scan`: the scan a widening runs: the folder, and the provider it is widened onto.
+/// `skill.scan`: preview the saved folder with any unsaved edits applied in memory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -572,6 +572,28 @@ pub struct SkillScanRequest {
     pub skill_id: SkillId,
     /// The provider it is widened onto.
     pub provider: ProviderId,
+    /// The listed revision the edits apply to.
+    pub expected_revision: NonEmptyText,
+    /// The supporting files changed, added or renamed in the editor.
+    pub files: Vec<SkillFileChange>,
+    /// The listed files omitted from this draft.
+    pub removed_paths: Vec<FilesystemPath>,
+    /// A changed description, otherwise keep the saved front matter.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub description: Option<String>,
+    /// The edited body of `SKILL.md`, otherwise read it from disk.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub body: Option<String>,
 }
 
 /// One tool of another provider that a file names: its name as words in sentence case, never its
@@ -787,7 +809,7 @@ methods! {
             mutating: false,
             params: SkillScanRequest,
             result: SkillScanResponse,
-            refusals: [SkillNotFound, ProviderNotFound],
+            refusals: [SkillNotFound, ProviderNotFound, SkillWriteRefused],
         },
         /// Reattaches an orphaned record.
         SkillRecordReattach = mutation "skill.record.reattach" {

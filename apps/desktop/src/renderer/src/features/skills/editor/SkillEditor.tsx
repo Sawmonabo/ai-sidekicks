@@ -267,6 +267,8 @@ export function SkillEditor({
             </div>
             <SkillAvailability
               skill={skill}
+              {...(editor.isDirty ? { draft } : {})}
+              scansVisible={!editor.isStale && !unavailable}
               name={draft.name}
               availability={editor.availability}
               forms={preview.forms}

@@ -1,41 +1,71 @@
 //! Provider-specific tool and skill references in every text file of a folder.
 
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Seek, SeekFrom};
 
 use aho_corasick::{AhoCorasick, MatchKind};
-use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
+use sidekicks_contracts::agent::definition::AgentDefinitionOrigin;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::skill::{
-    SkillListEntry, SkillScanFinding, SkillScanRequest, SkillScanResponse, SkillScanTool,
+    SkillFileChange, SkillListEntry, SkillScanFinding, SkillScanRequest, SkillScanResponse,
+    SkillScanTool, SkillWriteRefusedReason,
 };
 use sidekicks_contracts::wire::text::{FreeFormText, compose_sentence_case_words};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::ProviderDescriptor;
+use tokio::sync::Semaphore;
 
 use super::SkillLibrary;
-use super::folder::{checked_file, read_chunks};
+use super::folder::{CHUNK_BYTES, ENTRY, checked_file, read_chunks};
 use super::name::over_limit;
-use super::refusal::internal;
+use super::refusal::{internal, missing, unreadable, write_refused};
+use super::save::edited_entry;
 use crate::wsl::{self, Descriptors, Work};
 
 impl SkillLibrary {
     /// Computes the warnings for a widening. No result or choice is written.
     pub async fn scan(&self, request: SkillScanRequest) -> Result<SkillScanResponse, HandlerError> {
         self.providers.descriptor(&request.provider)?;
-        let entry = self.entry(request.skill_id)?;
-        let place = entry.place.clone();
-        let listed=self.list().skills.iter()
-            .filter(|skill| !skill.orphaned && (skill.place==place ||
-                (skill.project_id.is_none() && skill.origin==sidekicks_contracts::agent::definition::AgentDefinitionOrigin::Ours))
-                && (skill.project_id.is_none() || skill.project_id == entry.project_id))
-            .map(|row|(row.name.clone(),row.call_forms.clone())).collect();
+        let snapshot = self.list();
+        let entry = snapshot
+            .skills
+            .iter()
+            .find(|skill| skill.skill_id == request.skill_id && !skill.orphaned)
+            .ok_or_else(missing)?;
+        if entry.folder_revision != request.expected_revision {
+            return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
+        }
+        let mut calls = BTreeSet::new();
+        for other in &self.descriptors {
+            let provider = other.provider_id();
+            if provider == request.provider {
+                continue;
+            }
+            for skill in snapshot.skills.iter().filter(|skill| {
+                !skill.orphaned
+                    && (skill.place == entry.place
+                        || (skill.project_id.is_none()
+                            && skill.origin == AgentDefinitionOrigin::Ours))
+                    && (skill.project_id.is_none() || skill.project_id == entry.project_id)
+            }) {
+                calls.insert(format!("{}{}", other.skill_call_sigil, skill.name.as_str()));
+                if let Some(form) = skill
+                    .call_forms
+                    .as_slice()
+                    .iter()
+                    .find(|form| form.provider == provider)
+                {
+                    calls.insert(form.call_form.as_str().to_owned());
+                }
+            }
+        }
         wsl::execute(
             &self.spawner,
-            place.as_ref(),
+            entry.place.as_ref(),
             self.descriptors.clone(),
             Scan {
-                entry,
-                listed,
+                entry: entry.clone(),
+                calls,
                 request,
             },
         )
@@ -47,10 +77,7 @@ impl SkillLibrary {
 pub(crate) struct Scan {
     request: SkillScanRequest,
     entry: SkillListEntry,
-    listed: Vec<(
-        FreeFormText<FILE_PATH_MAX_LEN>,
-        sidekicks_contracts::skill::SkillCallForms,
-    )>,
+    calls: BTreeSet<String>,
 }
 
 impl Work for Scan {
@@ -59,7 +86,7 @@ impl Work for Scan {
     async fn run(self, providers: Descriptors) -> Result<Self::Output, HandlerError> {
         let Self {
             entry,
-            listed,
+            calls,
             request,
         } = self;
         let target = providers
@@ -83,24 +110,27 @@ impl Work for Scan {
                     vocabulary.push((tool.to_owned(), Some(word)));
                 }
             }
-            for (name, forms) in &listed {
-                vocabulary.push((format!("{}{}", other.skill_call_sigil, name.as_str()), None));
-                if let Some(form) = forms
-                    .as_slice()
-                    .iter()
-                    .find(|form| form.provider == *provider)
-                {
-                    vocabulary.push((form.call_form.as_str().to_owned(), None));
-                }
-            }
         }
+        vocabulary.extend(calls.into_iter().map(|call| (call, None)));
+        // Bound concurrent matchers and whole-folder streaming buffers on the owning disk.
+        // A canceled request may leave a blocking read finishing its current folder.
+        static SCANS: Semaphore = Semaphore::const_new(2);
+        let permit = SCANS.acquire().await.map_err(internal)?;
         tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             if !vocabulary.is_empty() {
                 let matcher = AhoCorasick::builder()
                     .match_kind(MatchKind::LeftmostLongest)
                     .build(vocabulary.iter().map(|(word, _)| word))
                     .map_err(internal)?;
-                scan_files(&entry, target, &vocabulary, &matcher, &mut findings);
+                scan_files(
+                    &entry,
+                    &request,
+                    target,
+                    &vocabulary,
+                    &matcher,
+                    &mut findings,
+                );
             }
             Ok(SkillScanResponse { findings })
         })
@@ -109,23 +139,96 @@ impl Work for Scan {
     }
 }
 
+enum Source<'a> {
+    Listed(&'a FilesystemPath),
+    Edited(&'a str),
+}
+
+impl Source<'_> {
+    fn read(
+        &self,
+        entry: &SkillListEntry,
+        request: &SkillScanRequest,
+        mut consume: impl FnMut(&str),
+    ) -> Result<(), HandlerError> {
+        let mut text = |mut bytes: &str| {
+            while bytes.len() > CHUNK_BYTES {
+                let (chunk, rest) = bytes.split_at(bytes.floor_char_boundary(CHUNK_BYTES));
+                consume(chunk);
+                bytes = rest;
+            }
+            consume(bytes);
+        };
+        match self {
+            Self::Edited(content) => {
+                text(content);
+                Ok(())
+            }
+            Self::Listed(path) => {
+                let mut input = checked_file(SkillLibrary::folder(entry), path.as_str())?;
+                if path.as_str() == ENTRY
+                    && (request.description.is_some() || request.body.is_some())
+                {
+                    let (prefix, keep_body_at) = edited_entry(
+                        entry,
+                        None,
+                        request.description.as_deref(),
+                        request.body.as_deref(),
+                    )?;
+                    text(&prefix);
+                    let Some(offset) = keep_body_at else {
+                        return Ok(());
+                    };
+                    input
+                        .seek(SeekFrom::Start(offset))
+                        .map_err(|_| unreadable())?;
+                }
+                read_chunks(input, consume)
+            }
+        }
+    }
+}
+
 fn scan_files(
     entry: &SkillListEntry,
+    request: &SkillScanRequest,
     target: &ProviderDescriptor,
     vocabulary: &[(String, Option<&str>)],
     matcher: &AhoCorasick,
     findings: &mut Vec<SkillScanFinding>,
 ) {
-    let folder = Path::new(entry.folder_path.as_str());
+    // Draft paths label findings. Only an original, listed path may select bytes on disk.
+    let mut files = BTreeMap::new();
     for file in entry.files.iter().filter(|file| file.readable) {
+        files.insert(&file.path, Source::Listed(&file.path));
+    }
+    for path in &request.removed_paths {
+        files.remove(path);
+    }
+    for change in &request.files {
+        match change {
+            SkillFileChange::Write(write) => {
+                files.insert(&write.path, Source::Edited(&write.content));
+            }
+            SkillFileChange::Rename(rename) => {
+                let original = files.remove(&rename.renamed_from);
+                if let Some(source) = rename.content.as_deref().map(Source::Edited).or(original) {
+                    files.insert(&rename.path, source);
+                }
+            }
+        }
+    }
+    for (path, source) in files {
         let mut scan = TextScan::default();
-        let read = checked_file(folder, file.path.as_str()).and_then(|input| {
-            read_chunks(input, |chunk| {
-                scan.add(chunk, matcher, vocabulary, false);
-            })
+        let read = source.read(entry, request, |chunk| {
+            scan.add(chunk, matcher, vocabulary, false)
         });
         if let Err(error) = read {
-            tracing::debug!(%error, path = file.path.as_str(), "Skipped a non-text or unavailable skill file");
+            tracing::debug!(
+                error = &error as &(dyn std::error::Error + 'static),
+                path = path.as_str(),
+                "Skipped a non-text or unavailable skill file"
+            );
             continue;
         }
         scan.add("", matcher, vocabulary, true);
@@ -145,7 +248,7 @@ fn scan_files(
             })
             .collect();
         findings.push(SkillScanFinding::File {
-            path: file.path.clone(),
+            path: path.clone(),
             tools,
             call_sigil: scan.call_sigil,
         });
