@@ -22,9 +22,14 @@ use crate::account::{AccountRoutes, build_account_router};
 use crate::account_store::{AccountObjectStore, AccountStoreError, apply_schema};
 use crate::rate_limit::enforcement_pipeline::{AccountObjectAdmission, CleanupError, clean_up};
 use crate::rate_limit::limiter::{Clock, read_wall_clock};
+use crate::relay::worker::{self as relay, Retirements};
 use crate::server::host::{self, CLIENT_ADDRESS_HEADER, REQUEST_ID_HEADER, read_setting};
 use crate::server::log_internal_failure;
 use crate::server::router::{ControlPlaneRefusal, RequestId, SourceAddress, add_refusal_fallbacks};
+
+/// The deployed account's existing writer and authenticator.
+pub(crate) type WorkerRoutes =
+    AccountRoutes<AccountObjectStore, WorkerPasskeyVerifier, WorkerAuthenticatorList>;
 
 /// The account object: one per account, named `account`, the one writer of the account's data.
 #[durable_object]
@@ -33,7 +38,11 @@ pub struct AccountObject {
     env: Env,
     // The account router, built over this instance's store on its first request with the schema
     // built; a failed build is logged and tried again on the next request.
-    router: OnceCell<Router>,
+    router: OnceCell<(Router, WorkerRoutes, AccountObjectStore)>,
+    // A forwarding object can outlive this instance. Join concurrent cold requests
+    // until its socket attachments have been read, before the first account mutation.
+    attached: futures::lock::Mutex<bool>,
+    retired: Retirements,
     // The one clock the routes, their admission and the alarm read.
     clock: Clock,
 }
@@ -60,15 +69,16 @@ impl DurableObject for AccountObject {
             state,
             env,
             router: OnceCell::new(),
+            attached: futures::lock::Mutex::new(false),
+            retired: Retirements::default(),
             clock: read_wall_clock,
         }
     }
 
     async fn fetch(&self, request: Request) -> Result<Response> {
-        let mut request = HttpRequest::try_from(request)?.map(Body::new);
-        let request_id = host::read_header_text(&request, REQUEST_ID_HEADER).map(RequestId);
-        let source_address = host::read_header_text(&request, CLIENT_ADDRESS_HEADER);
-        let mut router = match self.open_router() {
+        let request_id = request.headers().get(REQUEST_ID_HEADER)?.map(RequestId);
+        let source_address = request.headers().get(CLIENT_ADDRESS_HEADER)?;
+        let (router, routes, store) = match self.open_router() {
             Ok(router) => router,
             Err(error) => {
                 let refusal =
@@ -76,18 +86,21 @@ impl DurableObject for AccountObject {
                 return Response::try_from(refusal.into_response());
             }
         };
-        if let Some(source_address) = source_address {
-            request
-                .extensions_mut()
-                .insert(SourceAddress(source_address));
+        {
+            let mut attached = self.attached.lock().await;
+            if !*attached {
+                relay::restore(&self.env, routes, store, &self.retired).await?;
+                *attached = true;
+            }
         }
-        if let Some(request_id) = request_id {
-            request.extensions_mut().insert(request_id);
-        }
-        match router.call(request).await {
-            Ok(response) => Response::try_from(response),
-            Err(infallible) => match infallible {},
-        }
+        let response = if relay::internal(&request.path()) {
+            relay::account(routes, store, &self.retired, request).await
+        } else {
+            self.dispatch(router.clone(), request, source_address, request_id)
+                .await
+        };
+        self.retired.flush(&self.env).await?;
+        response
     }
 
     // Drops the counted requests whose window has passed and re-arms for the next address whose
@@ -104,6 +117,31 @@ impl DurableObject for AccountObject {
 }
 
 impl AccountObject {
+    async fn dispatch(
+        &self,
+        mut router: Router,
+        request: Request,
+        source_address: Option<String>,
+        request_id: Option<RequestId>,
+    ) -> Result<Response> {
+        let mut request = HttpRequest::try_from(request)?.map(Body::new);
+        request
+            .extensions_mut()
+            .insert(::worker::send::SendWrapper::new(self.env.clone()));
+        if let Some(source_address) = source_address {
+            request
+                .extensions_mut()
+                .insert(SourceAddress(source_address));
+        }
+        if let Some(request_id) = request_id {
+            request.extensions_mut().insert(request_id);
+        }
+        match router.call(request).await {
+            Ok(response) => Response::try_from(response),
+            Err(infallible) => match infallible {},
+        }
+    }
+
     async fn clean_up(&self) -> std::result::Result<(), AlarmError> {
         let store = self.open_store()?;
         clean_up(&self.state.storage(), &store, self.clock).await?;
@@ -118,9 +156,11 @@ impl AccountObject {
         Ok(store)
     }
 
-    fn open_router(&self) -> std::result::Result<Router, AccountStoreError> {
+    fn open_router(
+        &self,
+    ) -> std::result::Result<&(Router, WorkerRoutes, AccountObjectStore), AccountStoreError> {
         if let Some(router) = self.router.get() {
-            return Ok(router.clone());
+            return Ok(router);
         }
         let store = self.open_store()?;
         let settings = AccountSettings::read(|name| read_setting(&self.env, name));
@@ -131,8 +171,9 @@ impl AccountObject {
             settings,
             self.clock,
         );
-        let admission = AccountObjectAdmission::new(store, self.state.storage(), self.clock);
-        let router = add_refusal_fallbacks(build_account_router(routes, admission));
-        Ok(self.router.get_or_init(|| router).clone())
+        let admission =
+            AccountObjectAdmission::new(store.clone(), self.state.storage(), self.clock);
+        let router = add_refusal_fallbacks(build_account_router(routes.clone(), admission));
+        Ok(self.router.get_or_init(|| (router, routes, store)))
     }
 }

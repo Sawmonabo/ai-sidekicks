@@ -15,13 +15,13 @@ use sidekicks_contracts::trust_statement::TrustStatement;
 
 use self::snapshot::{Presence, read_snapshot};
 use self::stream::{Listener, Subscription};
-use super::token::issuer::AccessClaims;
 use super::{AccountRoutes, settle};
 use crate::account_store::{AccountStore, AccountStoreError, SharedAccountStore};
 use crate::server::log_internal_failure;
 use crate::server::received_json::ReceivedJson;
 use crate::server::router::{ControlPlaneRefusal, RequestId, SignedInUser};
 
+pub(super) mod connections;
 pub(super) mod snapshot;
 mod stream;
 
@@ -54,7 +54,7 @@ pub(super) struct DeviceUpdates(Arc<Mutex<BTreeMap<String, LiveAccount>>>);
 #[derive(Default)]
 struct LiveAccount {
     listeners: Vec<Listener>,
-    presence: Presence,
+    connections: connections::Connections,
 }
 
 impl Changes {
@@ -65,10 +65,10 @@ impl Changes {
 }
 
 impl Change {
-    fn ends(&self, grant: &AccessClaims) -> bool {
+    fn ends(&self, family: &str, access: &str) -> bool {
         match self {
-            Self::FamilyEnded(id) => id == &grant.family_id,
-            Self::TokenEnded(id) => id == &grant.jti,
+            Self::FamilyEnded(id) => id == family,
+            Self::TokenEnded(id) => id == access,
             Self::AccountEnded => true,
             Self::Statement(_) | Self::Registered(_) | Self::Disabled(_) | Self::Refresh => false,
         }
@@ -113,7 +113,7 @@ impl DeviceUpdates {
         let mut index = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let account = index.entry(user.to_owned()).or_default();
         let result = apply(account);
-        if account.listeners.is_empty() && account.presence.is_empty() {
+        if account.listeners.is_empty() && account.connections.is_empty() {
             index.remove(user);
         }
         result
@@ -121,21 +121,21 @@ impl DeviceUpdates {
 
     fn publish(&self, store: &impl AccountStore, changes: Changes) {
         for (user, effects) in changes.0 {
-            let presence = self.with_account(&user, |account| {
-                for effect in &effects {
-                    if let Change::Disabled(id) = effect {
-                        account.presence.machines.remove(id);
-                    }
-                }
-                account
-                    .listeners
-                    .retain(|listener| !effects.iter().any(|change| change.ends(&listener.grant)));
-                (!account.listeners.is_empty() && effects.iter().any(Change::changes_list))
-                    .then(|| account.presence.clone())
+            let (presence, ended, reading) = self.with_account(&user, |account| {
+                let ended = account.connections.revoke(&effects);
+                account.listeners.retain(|listener| {
+                    !effects
+                        .iter()
+                        .any(|change| change.ends(&listener.grant.family_id, &listener.grant.jti))
+                });
+                let reading = !account.listeners.is_empty()
+                    && (!ended.is_empty() || effects.iter().any(Change::changes_list));
+                (account.connections.presence(), ended, reading)
             });
-            let Some(presence) = presence else {
+            presence.note_ends(store, &user, &ended);
+            if !reading {
                 continue;
-            };
+            }
             // Joining and publishing require the writer. Only listeners leaving can race
             // this projection. Never hold the index while reading rows or encoding JSON.
             match events(store, &user, &presence, effects) {
@@ -159,9 +159,18 @@ impl DeviceUpdates {
 pub(super) async fn subscribe<S: SharedAccountStore, V, L>(
     State(routes): State<AccountRoutes<S, V, L>>,
     request_id: Option<Extension<RequestId>>,
+    #[cfg(target_arch = "wasm32")] Extension(env): Extension<
+        worker::send::SendWrapper<worker::Env>,
+    >,
     caller: SignedInUser,
     ReceivedJson(EmptyPayload {}): ReceivedJson<EmptyPayload>,
 ) -> Result<Response, ControlPlaneRefusal> {
+    #[cfg(target_arch = "wasm32")]
+    worker::send::SendFuture::new(routes.sockets().refresh(&env, &caller.claims.user_id))
+        .await
+        .map_err(|error| {
+            ControlPlaneRefusal::refuse_internal_failure(request_id.as_deref(), &error)
+        })?;
     let updates = routes.devices.clone();
     let clock = routes.clock;
     let outcome = caller

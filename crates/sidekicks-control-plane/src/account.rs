@@ -20,6 +20,8 @@ use sidekicks_contracts::machine::registration::{
     MachineStatementAcknowledge,
 };
 use sidekicks_contracts::method::Method;
+#[cfg(not(target_arch = "wasm32"))]
+use sidekicks_contracts::relay::negotiation::RELAY_CONNECT_PATH;
 use sidekicks_contracts::relay::negotiation::RelayNegotiate;
 use sidekicks_contracts::webauthn::ceremony::{
     WebAuthnAuthenticationOptionsIssue, WebAuthnAuthenticationVerify,
@@ -47,6 +49,8 @@ use crate::rate_limit::limiter::{Clock, RateLimitEndpointGroup};
 use crate::server::router::{ControlPlaneRefusal, RequestId};
 
 pub mod aasa;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use devices::connections::Sockets;
 pub(crate) mod client_metadata;
 mod delete;
 mod devices;
@@ -234,6 +238,11 @@ where
         .route(&machine_acknowledge, post(machine::acknowledge::<S, V, L>))
         .route(&device_subscribe, post(devices::subscribe::<S, V, L>))
         .route(&negotiate, post(relay::negotiate::<S, V, L>));
+    #[cfg(not(target_arch = "wasm32"))]
+    let router = router.route(
+        &format!("{RELAY_CONNECT_PATH}{{pair}}"),
+        get(relay::upgrade::<S, V, L>),
+    );
     router.with_state(routes)
 }
 

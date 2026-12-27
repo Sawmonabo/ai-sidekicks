@@ -7,12 +7,18 @@
   "build": {
     "cwd": "..",
     "command": "worker-build --release --out-dir js/dist",
-    "watch_dir": ["../src", "passkey.mjs"]
+    "watch_dir": ["../src", "passkey.mjs"],
   },
   "durable_objects": {
-    "bindings": [{ "name": "ACCOUNT", "class_name": "AccountObject" }]
+    "bindings": [
+      { "name": "ACCOUNT", "class_name": "AccountObject" },
+      { "name": "FORWARDING", "class_name": "ForwardingObject" },
+    ],
   },
-  "migrations": [{ "tag": "account", "new_sqlite_classes": ["AccountObject"] }],
+  "migrations": [
+    { "tag": "account", "new_sqlite_classes": ["AccountObject"] },
+    { "tag": "forwarding", "new_sqlite_classes": ["ForwardingObject"] },
+  ],
   "secrets": {
     "required": [
       "CONTROL_PLANE_BOOTSTRAP_ENABLED",
@@ -21,8 +27,8 @@
       "TOKEN_ENCRYPTION_KEY",
       "RELYING_PARTY_ID",
       "RELYING_PARTY_ORIGINS",
-      "APPLE_APP_IDENTIFIER"
-    ]
+      "APPLE_APP_IDENTIFIER",
+    ],
   },
   "env": {
     "production": {
@@ -31,7 +37,10 @@
       "preview_urls": false,
       "vars": { "ENVIRONMENT": "production" },
       "durable_objects": {
-        "bindings": [{ "name": "ACCOUNT", "class_name": "AccountObject" }]
+        "bindings": [
+          { "name": "ACCOUNT", "class_name": "AccountObject" },
+          { "name": "FORWARDING", "class_name": "ForwardingObject" },
+        ],
       },
       "secrets": {
         "required": [
@@ -39,9 +48,9 @@
           "TOKEN_ENCRYPTION_KEY",
           "RELYING_PARTY_ID",
           "RELYING_PARTY_ORIGINS",
-          "APPLE_APP_IDENTIFIER"
-        ]
-      }
-    }
-  }
+          "APPLE_APP_IDENTIFIER",
+        ],
+      },
+    },
+  },
 }

@@ -8,12 +8,13 @@
 //! The route ends at Close or displacement. Replies for an ended route go nowhere.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::{Uuid, Variant, Version};
 
 use crate::channel::{CHANNEL_MESSAGE_BYTES, PeerId};
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::wire::attachment::{ReceivedError, parse_received};
-use crate::wire::id::mint_uuid_v7;
+use crate::wire::id::{UuidTextForm, deserialize_uuid_text, mint_uuid_v7};
 
 /// Keepalive text acknowledged directly by the forwarding service.
 pub const PING: &str = "ping";
@@ -27,6 +28,8 @@ pub const SILENCE_SECONDS: u64 = 45;
 pub const MOVED: u16 = 4000;
 /// Do not redial until explicitly instructed.
 pub const DISPLACED: u16 = 4001;
+/// The close reason that puts the displaced client on hold.
+pub const DISPLACED_REASON: &str = "relay.key.inTwoPlaces";
 /// Recheck permission with the signed-in issuer.
 pub const PERMISSION_CHANGED: u16 = 4002;
 /// Close the device socket with the channel refusal as its UTF-8 close reason.
@@ -38,7 +41,8 @@ const CLOSE: u8 = 3;
 const HEADER_BYTES: usize = 1 + 16;
 // Accommodates 256 code points, including JSON escape sequences, plus the tagged object.
 const MAX_OPEN_BYTES: usize = 4096;
-const CHANNEL_REFUSALS: [RefusalCode; 2] = [
+/// Only these close reasons may pass from the machine through the relay to the device.
+pub(super) const CHANNEL_REFUSALS: [RefusalCode; 2] = [
     RefusalCode::ChannelNoCommonProfile,
     RefusalCode::ChannelDecryptionFailed,
 ];
@@ -82,6 +86,30 @@ pub enum EnvelopeError {
     Encode(#[from] serde_json::Error),
 }
 
+impl Route {
+    fn checked(id: Uuid) -> Result<Self, EnvelopeError> {
+        if id.get_variant() == Variant::RFC4122 && id.get_version() == Some(Version::SortRand) {
+            Ok(Self(id))
+        } else {
+            Err(EnvelopeError::Invalid)
+        }
+    }
+}
+
+// Hibernating sockets keep the same route across object lifetimes. Attachments store
+// UUID text, while binary envelopes below carry the same identifier in network order.
+impl Serialize for Route {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        UuidTextForm::from(self.0).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Route {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::checked(deserialize_uuid_text(deserializer)?).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Envelope {
     /// Admit an authenticated socket under a new identity, even after a brief disconnect.
     pub fn open(peer: PeerId) -> Self {
@@ -97,10 +125,7 @@ impl Envelope {
             return Err(EnvelopeError::Invalid);
         }
         let kind = bytes.get_u8();
-        let uuid = Uuid::from_u128(bytes.get_u128());
-        if uuid.get_variant() != Variant::RFC4122 || uuid.get_version() != Some(Version::SortRand) {
-            return Err(EnvelopeError::Invalid);
-        }
+        let route = Route::checked(Uuid::from_u128(bytes.get_u128()))?;
         let body = match kind {
             OPEN if bytes.len() <= MAX_OPEN_BYTES => {
                 let peer = parse_received(&bytes, vec![])
@@ -118,10 +143,7 @@ impl Envelope {
             }
             _ => return Err(EnvelopeError::Invalid),
         };
-        Ok(Self {
-            route: Route(uuid),
-            body,
-        })
+        Ok(Self { route, body })
     }
 
     /// Encode exactly one envelope, refusing empty or oversized messages and private errors.

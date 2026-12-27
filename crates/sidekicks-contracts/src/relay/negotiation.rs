@@ -40,6 +40,8 @@ ts_constants! {
     RELAY_PERMISSION_CHANGED = forwarding::PERMISSION_CHANGED;
     /// The machine closed the device's channel with a wire refusal.
     RELAY_CHANNEL_REFUSED = forwarding::CHANNEL_REFUSED;
+    /// The refusal codes a device may accept on that close.
+    RELAY_CHANNEL_REFUSALS = forwarding::CHANNEL_REFUSALS;
 }
 
 pattern_text! {

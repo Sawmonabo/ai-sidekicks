@@ -60,7 +60,7 @@ impl Subscription {
                 grant: active,
                 sender,
             });
-            account.presence.clone()
+            account.connections.presence()
         });
         (
             Self {

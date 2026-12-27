@@ -209,6 +209,12 @@ pub(crate) fn verify_access_token(
     let trusted = public::verify(&keys.verifying, &untrusted, &rules, None, None)
         .map_err(|error| refuse_paseto_error(&error))?;
     let claims = trusted.payload_claims().ok_or(TokenRefusal::Invalid)?;
+    read_grant(claims)
+}
+
+/// The same account, family, proof key, access id and deadline tie the signed-in
+/// call and the subsequent connection to the same revocation checks.
+pub(super) fn read_grant(claims: &Claims) -> Result<AccessClaims, TokenRefusal> {
     Ok(AccessClaims {
         expires_at: read_text_claim(claims, "exp")?
             .parse()
@@ -261,9 +267,9 @@ pub(super) fn build_claims(
     Ok(claims)
 }
 
-// The tokens carry no `nbf`, so the `nbf` and `iat` block is off; `exp` is checked whenever
-// present.
-fn build_rules() -> ClaimsValidationRules {
+/// Require the account issuer and check expiry when present. Each verifier requires its own
+/// audience. The tokens carry no `nbf`, so the combined `nbf` and `iat` check is off.
+pub(super) fn build_rules() -> ClaimsValidationRules {
     let mut rules = ClaimsValidationRules::new();
     rules.disable_valid_at();
     rules.validate_issuer_with(TOKEN_ISSUER);

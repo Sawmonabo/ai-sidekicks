@@ -5,6 +5,7 @@
 pub mod account;
 pub mod account_store;
 pub mod rate_limit;
+mod relay;
 pub mod server;
 #[cfg(target_arch = "wasm32")]
 mod worker;

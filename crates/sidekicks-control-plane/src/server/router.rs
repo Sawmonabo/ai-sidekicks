@@ -113,6 +113,14 @@ pub trait SignedInCheck {
 }
 
 impl ControlPlaneRefusal {
+    /// Refuse a relay upgrade without a DPoP challenge or any of its input.
+    pub(crate) fn refuse_relay_authentication() -> Self {
+        Self::Plain(PlainRefusal {
+            code: RefusalCode::RelayAuthenticationFailed,
+            message: "The relay could not verify this connection.".to_owned(),
+        })
+    }
+
     /// A sign-in page named an unknown, expired or spent authorization request.
     pub(crate) fn refuse_expired_request() -> Self {
         Self::Plain(PlainRefusal {

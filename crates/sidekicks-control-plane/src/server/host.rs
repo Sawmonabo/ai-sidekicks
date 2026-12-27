@@ -81,6 +81,20 @@ pub(crate) async fn serve(mut request: HttpRequest, env: Env) -> Response<Body> 
         return refusal.into_response();
     }
 
+    if request
+        .uri()
+        .path()
+        .starts_with(sidekicks_contracts::relay::negotiation::RELAY_CONNECT_PATH)
+    {
+        return match crate::relay::worker::upgrade(&env, request).await {
+            Ok(response) => response,
+            Err(_) => ControlPlaneRefusal::refuse_internal_failure(
+                request_id.as_ref(),
+                &std::io::Error::other("the relay upgrade failed"),
+            )
+            .into_response(),
+        };
+    }
     if let Some(source_address) = read_header_text(&request, CLIENT_ADDRESS_HEADER) {
         request
             .extensions_mut()
@@ -136,9 +150,7 @@ async fn forward(env: Env, mut request: Request) -> Result<Response<Body>, Forwa
             HeaderValue::from_str(&source_address)?,
         );
     }
-    let stub = env
-        .durable_object(ACCOUNT_BINDING)?
-        .get_by_name(ACCOUNT_OBJECT_NAME)?;
+    let stub = account_stub(&env)?;
     let request = worker::Request::try_from(request)?;
     let answer = pin!(stub.fetch_with_request(request));
     let wait = pin!(Delay::from(ACCOUNT_OBJECT_WAIT));
@@ -146,6 +158,12 @@ async fn forward(env: Env, mut request: Request) -> Result<Response<Body>, Forwa
         Either::Left((answer, _)) => Ok(worker::HttpResponse::try_from(answer?)?.map(Body::new)),
         Either::Right(((), _)) => Err(ForwardError::TimedOut(ACCOUNT_OBJECT_WAIT)),
     }
+}
+
+/// Both the edge and a forwarding object address the same private account writer.
+pub(crate) fn account_stub(env: &Env) -> worker::Result<worker::Stub> {
+    env.durable_object(ACCOUNT_BINDING)?
+        .get_by_name(ACCOUNT_OBJECT_NAME)
 }
 
 /// A request header as text, `None` when it is absent or not text.

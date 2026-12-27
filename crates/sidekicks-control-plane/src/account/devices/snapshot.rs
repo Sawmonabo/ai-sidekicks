@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use sidekicks_contracts::account::methods::ExportedDevice;
+use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::device::{DeviceEntry, DeviceListSnapshot, MachineEntry, PasskeyEntry};
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::trust_statement::{
@@ -12,13 +13,14 @@ use sidekicks_contracts::trust_statement::{
 };
 
 use crate::account::records::{read_devices, read_machines};
-use crate::account_store::{AccountStore, AccountStoreError, map_chain};
+use crate::account_store::{AccountStore, AccountStoreError, SqlValue, map_chain};
+use crate::relay::Connection;
+use crate::server::log_internal_failure;
 
 /// The active connections and repeated displacements belonging to one account.
 #[derive(Clone, Default)]
 pub(super) struct Presence {
-    /// Machines retaining their listening sockets.
-    pub(super) machines: BTreeSet<MachineId>,
+    machines: BTreeSet<MachineId>,
     devices: BTreeSet<DeviceId>,
     displaced: BTreeSet<DeviceId>,
 }
@@ -45,9 +47,47 @@ struct List {
 }
 
 impl Presence {
-    /// Whether the relay holds no state for this account.
-    pub(super) fn is_empty(&self) -> bool {
-        self.machines.is_empty() && self.devices.is_empty() && self.displaced.is_empty()
+    /// A computer connecting out to another one is not thereby reachable itself.
+    pub(super) fn include(&mut self, socket: &Connection) {
+        if socket.pair.listener() {
+            self.machines.insert(socket.pair.machine_id.clone());
+        } else if let PeerId::Device { device_id } = &socket.pair.peer {
+            self.devices.insert(device_id.clone());
+            if socket.flagged() {
+                self.displaced.insert(device_id.clone());
+            }
+        }
+    }
+
+    /// Only the last close counts. Bound timestamp writes even under rapid reconnects.
+    pub(super) fn note_ends(&self, store: &impl AccountStore, user: &str, ended: &[Connection]) {
+        if ended.is_empty() {
+            return;
+        }
+        let result = store.write_step(|store| {
+            for socket in ended {
+                let (sql, id) = match &socket.pair.peer {
+                    PeerId::Device { device_id } if !self.devices.contains(device_id) => (
+                        "UPDATE devices SET last_seen_at = unixepoch() WHERE user_id = ?1 \
+                         AND device_id = ?2 AND (last_seen_at IS NULL \
+                         OR last_seen_at <= unixepoch() - 60)",
+                        device_id.as_str(),
+                    ),
+                    PeerId::Machine { machine_id } if socket.pair.listener()
+                        && !self.machines.contains(machine_id) => (
+                        "UPDATE machines SET last_connected_at = unixepoch() WHERE user_id = ?1 \
+                         AND machine_id = ?2",
+                        machine_id.as_str(),
+                    ),
+                    _ => continue,
+                };
+                store.execute(sql, &[SqlValue::Text(user.to_owned()), SqlValue::Text(id.to_owned())])?;
+            }
+            Ok::<_, AccountStoreError>(())
+        });
+        if let Err(error) = result {
+            log_internal_failure(None, &error);
+        }
     }
 }
 
