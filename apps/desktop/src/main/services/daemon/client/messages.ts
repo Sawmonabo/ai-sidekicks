@@ -3,6 +3,8 @@
 // and state, the service's ending and its process identity, which only main asks for, a window's
 // port, and the file-path asks main answers for a window's call.
 
+import type { AttentionProjection } from "@ai-sidekicks/contracts/attention";
+import type { MachineEntry } from "@ai-sidekicks/contracts/device";
 import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
 import type {
   DaemonEndingOutcome,
@@ -24,6 +26,16 @@ import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 import type { WhileSignedOut } from "#shared/daemon/status-topic.js";
 import type { DesktopPageSave, FilePathRef } from "#shared/preload-api.js";
 import type { ClientHelperAnswer, ClientHelperRequest } from "#shared/daemon/port-message.js";
+
+/** The helper only mirrors authenticated, existing streams. A window can neither
+ * supply notification words nor select a device banner on another window's behalf. */
+export type AttentionUpdate =
+  | { kind: "devices"; machines: readonly Pick<MachineEntry, "machineId" | "name">[] }
+  | {
+      kind: "attention";
+      source: MachineConnectionSubscribeRequest;
+      projection: AttentionProjection | undefined;
+    };
 
 /** Desktop admission is settled on every socket before the native client can replay calls. */
 export interface ClientHelperHandshake {
@@ -86,7 +98,12 @@ export type ClientHelperServiceAsk =
       readonly lastStop: string | undefined;
     }
   | { readonly kind: "daemon.whileSignedOut"; readonly askId: number }
-  | { readonly kind: "banner.withdraw"; readonly askId: number; readonly momentId: string }
+  | {
+      readonly kind: "banner.withdraw";
+      readonly askId: number;
+      readonly momentId: string;
+      readonly groupId: string;
+    }
   | {
       /** End the service through the client's one ending. */
       readonly kind: "daemon.end";
@@ -243,6 +260,11 @@ export type MainToClientHelperMessage =
  * and why it did not send a call or a subscribe, main's or a window's.
  */
 export type ClientHelperToMainMessage =
+  | {
+      readonly kind: "linked.attention";
+      readonly generation: number;
+      readonly update: AttentionUpdate;
+    }
   | PageHostAsk
   | ClientHelperFacts
   | { readonly kind: "helper.loadFailed"; readonly detail: string }

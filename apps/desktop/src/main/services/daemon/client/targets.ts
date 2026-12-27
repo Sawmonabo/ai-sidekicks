@@ -10,6 +10,9 @@ import {
   remoteStatus,
   type MainProcessState,
 } from "#shared/daemon/status-topic.js";
+import type { PresenceHeartbeatSendRequest } from "@ai-sidekicks/contracts/presence";
+import { selectionKey } from "#shared/daemon/selection.js";
+import type { LinkedAttention } from "./linked-attention.js";
 import type { ClientHelperDaemonClient } from "./addon.js";
 import { ClientConnection } from "./connection.js";
 import type { ClientHelperParentPort, ClientHelperWindowPort } from "./helper.js";
@@ -19,6 +22,19 @@ import { wireErrorOf } from "./wire-error.js";
 export class Targets {
   readonly #targets = new Map<string, Target>();
   #local: ClientHelperDaemonClient | undefined;
+
+  readonly #attention: LinkedAttention;
+  #heartbeat: PresenceHeartbeatSendRequest | undefined;
+
+  public constructor(attention: LinkedAttention) {
+    this.#attention = attention;
+  }
+
+  /** The same timer, focus and lock changes reach all connected computers. */
+  public presence(request: PresenceHeartbeatSendRequest): void {
+    this.#heartbeat = request;
+    for (const target of this.#targets.values()) target.presence(request);
+  }
 
   public serve(
     parent: ClientHelperParentPort,
@@ -34,7 +50,13 @@ export class Targets {
     const key = selectionKey(selection);
     let target = this.#targets.get(key);
     if (!target) {
-      target = new Target(parent, selection, () => this.#targets.delete(key));
+      target = new Target(
+        parent,
+        selection,
+        this.#attention,
+        () => this.#heartbeat,
+        () => this.#targets.delete(key),
+      );
       this.#targets.set(key, target);
       target.serve(windowId, port);
       void target.select(local);
@@ -51,28 +73,18 @@ export class Targets {
   }
 
   public disconnect(): void {
+    this.#heartbeat = undefined;
     this.#local = undefined;
     for (const target of this.#targets.values()) target.close();
   }
-}
-
-function selectionKey({
-  account,
-  machineId,
-  statementHead,
-}: MachineConnectionSubscribeRequest): string {
-  return JSON.stringify([
-    account.expectedRelayOrigin,
-    account.expectedUserId,
-    machineId,
-    statementHead,
-  ]);
 }
 
 class Target {
   readonly #ports = new Map<ClientHelperWindowPort, () => void>();
   public readonly connection: ClientConnection;
   readonly #selection: MachineConnectionSubscribeRequest;
+  readonly #attention: LinkedAttention;
+  readonly #presence: () => PresenceHeartbeatSendRequest | undefined;
   readonly #release: () => void;
   #closed = false;
   #client: ClientHelperDaemonClient | undefined;
@@ -82,16 +94,29 @@ class Target {
   public constructor(
     parent: ClientHelperParentPort,
     selection: MachineConnectionSubscribeRequest,
+    attention: LinkedAttention,
+    presence: () => PresenceHeartbeatSendRequest | undefined,
     release: () => void,
   ) {
+    this.#attention = attention;
+    this.#presence = presence;
     this.#selection = selection;
     this.#release = release;
     this.#status = remoteStatus(selection.machineId, undefined);
-    this.connection = new ClientConnection(parent, () => {
-      if (this.#status.connection.kind !== "connected")
-        void this.#client?.reconnect?.().catch(() => this.#refused());
-    });
+    this.connection = new ClientConnection(
+      parent,
+      (held, json) => attention.receive(selection, held, json),
+      () => {
+        if (this.#status.connection.kind !== "connected")
+          void this.#client?.reconnect?.().catch(() => this.#refused());
+      },
+    );
   }
+  public presence(request: PresenceHeartbeatSendRequest): void {
+    // An incompatible peer admits reads only. Presence is a mutation.
+    if (this.#status.remote?.state === "connected") this.connection.sendPresence(request);
+  }
+
   public serve(windowId: number, port: ClientHelperWindowPort): void {
     const close = this.connection.serveWindow(windowId, port, () => {
       this.#ports.delete(port);
@@ -105,6 +130,7 @@ class Target {
     if (this.#closed) return;
     this.#closed = true;
     this.#release();
+    this.#attention.release(this.#selection);
     this.connection.close();
     for (const [port, release] of this.#ports) {
       release();
@@ -163,6 +189,7 @@ class Target {
       state.state === "connecting" ||
       (this.#generation !== undefined && this.#generation !== state.generation)
     ) {
+      this.#attention.release(this.#selection);
       this.connection.close();
       this.connection.interrupted();
       this.#generation = undefined;
@@ -175,9 +202,14 @@ class Target {
       this.#refused();
       return;
     }
+    if (this.#generation === state.generation) return;
     this.#generation = state.generation;
     this.connection.connected(client, response);
-    if (response.compatible) this.connection.resume();
+    if (response.compatible) {
+      this.connection.resume();
+      const heartbeat = this.#presence();
+      if (heartbeat) this.connection.sendPresence(heartbeat);
+    }
     this.#publish(remoteStatus(machineId, response.deviceId, status));
   }
 

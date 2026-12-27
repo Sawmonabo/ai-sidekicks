@@ -1,12 +1,23 @@
+import { createHash } from "node:crypto";
 import type { AttentionProjection, BannerDelivery } from "@ai-sidekicks/contracts/attention";
-import { isWaiting } from "#shared/attention.js";
+import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
+import type { NotificationSettings } from "@ai-sidekicks/contracts/machine/settings";
+import { isWaiting, liveMoments, newBanners, type DeviceAttention } from "#shared/attention.js";
+import type { AttentionUpdate } from "../daemon/client/messages.js";
 import { describeSubscriptionEnd, type DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import { SERVICE_START_BACKOFF_MS } from "#shared/daemon/restart-backoff.js";
 import { describeFailure } from "#shared/failure-message.js";
 import type { NotificationPermission } from "#shared/preload-api.js";
 import type { MainDaemonClient } from "../daemon/client/process.js";
 import type { DaemonLink } from "../daemon/link/status.js";
-import { NotificationPoster, type PosterOptions } from "./poster.js";
+import { NotificationPoster, type PosterOptions, type LinkedPostings } from "./poster.js";
+
+interface Linked extends LinkedPostings {
+  waiting: number;
+  running: boolean;
+  latest?: DeviceAttention;
+  previous?: DeviceAttention;
+}
 
 /** What main supplies for the lifetime of its connection to this machine. */
 interface NotificationOptions extends PosterOptions {
@@ -31,7 +42,9 @@ export class NotificationFeed {
   #retry: ReturnType<typeof setTimeout> | undefined;
   #failures = 0;
   #waiting: number | undefined;
-  #isCountShown: boolean | undefined;
+  #settings: NotificationSettings | undefined;
+  readonly #names = new Map<MachineId, string>();
+  readonly #linked = new Map<MachineId, Linked>();
   #count: number | undefined;
 
   public constructor(options: NotificationOptions) {
@@ -41,6 +54,7 @@ export class NotificationFeed {
       const { client } = options.link;
       if (client !== this.#client) {
         this.#stop();
+        this.#forgetLinked();
         this.#client = client;
         if (client !== undefined) {
           this.#follow(client);
@@ -56,11 +70,57 @@ export class NotificationFeed {
     });
   }
 
+  /** The window's bell owns the linked subscription. Accept only its helper
+   * mirror, with a new baseline for every fresh stream. */
+  public linked(update: AttentionUpdate): void {
+    if (!this.#client) return;
+    if (update.kind === "devices") {
+      this.#names.clear();
+      for (const { machineId, name } of update.machines) this.#names.set(machineId, name);
+      for (const id of this.#linked.keys()) if (!this.#names.has(id)) this.#drop(id);
+    } else {
+      const { source, projection } = update;
+      const { machineId } = source;
+      if (!projection) this.#drop(machineId);
+      else if (this.#names.has(machineId)) {
+        const linked: Linked = this.#linked.get(machineId) ?? {
+          source,
+          // Independent of a rename or statement-head change. The digest fits a
+          // Windows group and, unlike a local group, cannot equal a collapse tag.
+          groupId: createHash("sha256")
+            .update(
+              JSON.stringify([
+                source.account.expectedRelayOrigin,
+                source.account.expectedUserId,
+                machineId,
+              ]),
+            )
+            .digest("base64url"),
+          standing: new Map(),
+          isCurrent: () => this.#linked.get(machineId) === linked,
+          running: false,
+          waiting: 0,
+        };
+        this.#linked.set(machineId, linked);
+        linked.latest = {
+          liveItems: projection.items.filter(
+            (item) => item.trigger !== "providerBuild" && item.resolvedAt === undefined,
+          ),
+          deviceBanners: projection.deviceBanners ?? [],
+        };
+        linked.waiting = linked.latest.liveItems.filter(isWaiting).length;
+        if (!linked.running) void this.#postLinked(linked);
+      }
+    }
+    this.#updateCount();
+  }
+
   /** Cancel deliveries and retries before the app closes its service connection. */
   public dispose(): void {
     this.#unsubscribe();
     this.#client = undefined;
     this.#stop();
+    this.#forgetLinked();
   }
 
   /** The notification server's answer on a desktop with no per-app permission API. */
@@ -89,7 +149,7 @@ export class NotificationFeed {
       ({ settings }) => {
         if (this.#close !== close) return;
         this.#options.setUpdateChecks(settings.updatesAutomatic);
-        this.#isCountShown = settings.notifications.appIconCount;
+        this.#settings = settings.notifications;
         this.#updateCount();
       },
       ended,
@@ -119,8 +179,53 @@ export class NotificationFeed {
     else stops.unshift(stopAttention);
   }
 
+  #forgetLinked(): void {
+    for (const id of this.#linked.keys()) this.#drop(id);
+    this.#names.clear();
+  }
+
+  #drop(id: MachineId): void {
+    const linked = this.#linked.get(id);
+    if (!linked) return;
+    this.#linked.delete(id);
+    void this.#poster.reconcileLinked(linked);
+  }
+
+  async #postLinked(linked: Linked): Promise<void> {
+    linked.running = true;
+    try {
+      while (linked.isCurrent() && linked.latest && linked.previous !== linked.latest) {
+        const previous = linked.previous;
+        const current = linked.latest;
+        linked.previous = current;
+        if (!previous) continue;
+        await this.#poster.reconcileLinked(linked, liveMoments(current));
+        for (const { banner, item } of newBanners(previous, current, () =>
+          this.#settings?.notifyOutsideApp ? this.#settings.kinds : undefined,
+        )) {
+          if (!linked.isCurrent()) break;
+          if (
+            current !== linked.latest &&
+            !linked.latest.deviceBanners.some((group) =>
+              group.some((candidate) => candidate.entryId === banner.entryId),
+            )
+          )
+            continue;
+          const name = this.#names.get(linked.source.machineId);
+          if (name !== undefined) await this.#poster.postLinked(linked, name, item, banner);
+        }
+      }
+    } finally {
+      linked.running = false;
+    }
+  }
+
   #updateCount(): void {
-    const count = this.#isCountShown ? (this.#waiting ?? 0) : 0;
+    let count = 0;
+    if (this.#settings?.appIconCount) {
+      count = this.#waiting ?? 0;
+      for (const linked of this.#linked.values()) count += linked.waiting;
+    }
     if (this.#count !== count) {
       this.#count = count;
       this.#options.setCount(count);
@@ -171,7 +276,7 @@ export class NotificationFeed {
     close?.();
     this.#latest = undefined;
     this.#waiting = undefined;
-    this.#isCountShown = undefined;
+    this.#settings = undefined;
     if (this.#count !== undefined) this.#updateCount();
   }
 

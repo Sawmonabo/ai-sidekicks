@@ -3,6 +3,7 @@
 import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
 import type { MachineEntry, DeviceListReading } from "@ai-sidekicks/contracts/device";
 import { validateMachineId, type MachineId } from "@ai-sidekicks/contracts/machine/id";
+import { selectionKey } from "#shared/daemon/selection.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
 import type { PreloadApi } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
@@ -46,6 +47,13 @@ export class DesktopDirectory {
 
   forMachine(id: MachineId): PlatformBridge | undefined {
     return this.#entries.get(id)?.bridge;
+  }
+
+  /** A queued click must not follow a replacement account, key or port. */
+  owns(source: MachineConnectionSubscribeRequest): boolean {
+    const entry = this.#entries.get(source.machineId);
+    const active = entry?.connected && entry.activeSelection?.();
+    return !!active && selectionKey(source) === selectionKey(active);
   }
 
   async locate(sessionId: string, signal: AbortSignal): Promise<MachineId | undefined> {
@@ -215,6 +223,7 @@ export class DesktopDirectory {
     const entry: Entry = {
       bridge,
       follow: target?.follow,
+      activeSelection: target?.activeSelection,
       machine: {
         machineId: id,
         daemon: bridge.daemon,
@@ -305,6 +314,7 @@ interface Entry {
   };
   readonly opened: Promise<void>;
   readonly replacement: string | undefined;
+  readonly activeSelection: (() => MachineConnectionSubscribeRequest | undefined) | undefined;
   readonly follow: ((selection: MachineConnectionSubscribeRequest) => void) | undefined;
   connected: boolean;
   report(status: MainProcessState): void;

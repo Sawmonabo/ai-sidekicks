@@ -75,7 +75,10 @@ import type { WindowDefaultSizes, WindowSize } from "./window/size.js";
 export type Unsubscribe = () => void;
 
 /** A session or workflow page to bring forward for a link, command or notification. */
-export type NavigationRequest = AppLinkTarget;
+export type NavigationRequest = AppLinkTarget & {
+  /** Present only for an authenticated notification from another computer. */
+  readonly source?: MachineConnectionSubscribeRequest;
+};
 
 /** A web link, a hosted sign-in resolved by main or a named system pane. */
 export type ExternalTarget =

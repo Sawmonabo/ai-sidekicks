@@ -225,9 +225,14 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     const requested = pendingAddress.current;
     pendingAddress.current = undefined;
     if (requested) requestRoute(requested);
-    const unsubscribe = bridge.window.subscribeToNavigationRequest((request) =>
-      requestRoute(navigationRoute(request)),
-    );
+    const unsubscribe = bridge.window.subscribeToNavigationRequest((request) => {
+      const route = navigationRoute(request);
+      if (!request.source) requestRoute(route);
+      else if (selection && bridge.desktop?.directory.owns(request.source)) {
+        if (selection.current === request.source.machineId) navigate(route);
+        else selection.openOn(request.source.machineId, route);
+      }
+    });
     void bridge.window.markLayoutReady?.().catch((failure: unknown) => {
       recordRejectedRequest(KEPT_WINDOW_LAYOUT_SOURCE, "layout-ready-failed", failure);
     });

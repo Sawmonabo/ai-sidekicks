@@ -166,7 +166,7 @@ fn withdraw(moments: Vec<String>) -> Vec<String> {
             if moment.starts_with(NOTIFY_MOMENT_PREFIX) {
                 return false;
             }
-            if let Err(error) = withdraw_banner(moment) {
+            if let Err(error) = withdraw_banner(moment, moment) {
                 write_error_line(&format!("could not remove a banner: {error}"));
                 return true;
             }

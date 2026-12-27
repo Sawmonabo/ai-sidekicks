@@ -21,7 +21,11 @@ export function openTarget(
   preload: PreloadApi,
   selection: MachineConnectionSubscribeRequest,
   lifetime: AbortSignal,
-): { bridge: PlatformBridge; follow: (next: MachineConnectionSubscribeRequest) => void } {
+): {
+  bridge: PlatformBridge;
+  activeSelection: () => MachineConnectionSubscribeRequest | undefined;
+  follow: (next: MachineConnectionSubscribeRequest) => void;
+} {
   const { machineId } = selection;
   const { local } = desktop;
   const transportReconnect = new TransportReconnectSignal();
@@ -125,5 +129,9 @@ export function openTarget(
       requestStart: async () => client.reconnect(),
     },
   };
-  return { bridge, follow: client.follow.bind(client) };
+  return {
+    bridge,
+    activeSelection: () => client.activeSelection,
+    follow: client.follow.bind(client),
+  };
 }

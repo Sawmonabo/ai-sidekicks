@@ -489,7 +489,7 @@ function startApplication(
         link: daemonLink,
         operatingSystem,
         isAppVisible: () => presence.isAppVisible(),
-        withdraw: (momentId) => helperProcess.withdrawBanner(momentId),
+        withdraw: (momentId, groupId) => helperProcess.withdrawBanner(momentId, groupId),
         open: (target) => {
           openConsole();
           openWindows.requestNavigation(target);
@@ -517,6 +517,7 @@ function startApplication(
             }
           }),
       });
+      helperProcess.linkedAttention = (update) => notifications.linked(update);
       installBridgeHandlers({
         updates,
         clipboardCopies,
@@ -596,6 +597,7 @@ function startApplication(
           }
         };
         const stopFollowing = (): void => {
+          helperProcess.linkedAttention = undefined;
           notifications.dispose();
           stopRetention();
         };

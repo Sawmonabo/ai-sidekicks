@@ -35,6 +35,7 @@ import { withBytesPlaced } from "#shared/daemon/attachments.js";
 import type { ClientHelperAnswer } from "#shared/daemon/port-message.js";
 
 import type {
+  AttentionUpdate,
   PageSaveRead,
   PageSaveOffer,
   DesktopHostReply,
@@ -201,6 +202,8 @@ interface OpenStream {
 
 /** Main's side of the client helper. */
 export class ClientHelperProcess implements MainDaemonClient {
+  /** Installed by the desktop poster before opening any window ports. */
+  public linkedAttention: ((update: AttentionUpdate) => void) | undefined;
   readonly #options: ClientHelperProcessOptions;
   #helper: ClientHelperUtilityProcess | undefined;
   #listener: ClientHelperListener | undefined;
@@ -307,11 +310,12 @@ export class ClientHelperProcess implements MainDaemonClient {
   }
 
   /** Removes a banner left in the account's notification history by an earlier process. */
-  public withdrawBanner(momentId: string): Promise<void> {
+  public withdrawBanner(momentId: string, groupId: string): Promise<void> {
     return this.#askService(this.#withdrawals, (askId) => ({
       kind: "banner.withdraw",
       askId,
       momentId,
+      groupId,
     }));
   }
 
@@ -614,6 +618,9 @@ export class ClientHelperProcess implements MainDaemonClient {
     // A message already in the port can outlive the attempt main closed.
     if ("generation" in message && message.generation !== this.#linkGeneration) return;
     switch (message.kind) {
+      case "linked.attention":
+        this.linkedAttention?.(message.update);
+        return;
       case "page.requested":
         void this.#answerPage(helper, message);
         return;
@@ -754,6 +761,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       return;
     }
     this.#helper = undefined;
+    this.linkedAttention?.({ kind: "devices", machines: [] });
     this.#facts = undefined;
     const pendingConnect = this.#pendingConnect;
     this.#pendingConnect = undefined;

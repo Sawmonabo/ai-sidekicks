@@ -411,14 +411,14 @@ pub fn is_connection_name_taken(error: &io::Error) -> bool {
     cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied
 }
 
-/// Removes a banner by its stable moment id from notification history. Systems without this
+/// Removes a banner by its posted id and group from notification history. Systems without this
 /// history and service processes outside the person's login session leave it to the poster.
-pub fn withdraw_banner(moment_id: &str) -> io::Result<()> {
+pub fn withdraw_banner(moment_id: &str, group_id: &str) -> io::Result<()> {
     #[cfg(windows)]
-    return crate::windows::windowless_app::withdraw_banner(moment_id);
+    return crate::windows::windowless_app::withdraw_banner(moment_id, group_id);
     #[cfg(not(windows))]
     {
-        let _moment_id = moment_id;
+        let _ = (moment_id, group_id);
         Ok(())
     }
 }

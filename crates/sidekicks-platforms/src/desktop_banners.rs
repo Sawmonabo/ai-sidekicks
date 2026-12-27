@@ -51,7 +51,7 @@ impl DesktopBanners {
         #[cfg(target_os = "windows")]
         if !has_poster {
             return tokio::task::spawn_blocking(move || {
-                crate::service::withdraw_banner(&moment_id)
+                crate::service::withdraw_banner(&moment_id, &moment_id)
             })
             .await
             .map_err(std::io::Error::other)?;

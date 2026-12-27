@@ -1,4 +1,5 @@
 // Main owns the service lifecycle. Extra destinations use this authenticated local connection.
+import type { PresenceHeartbeatSendRequest } from "@ai-sidekicks/contracts/presence";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import { describeFailure } from "#shared/failure-message.js";
 import type { ClientHelperWindowAnswer } from "#shared/daemon/port-message.js";
@@ -9,6 +10,7 @@ import {
 } from "./addon.js";
 import { Channel } from "./channel.js";
 import { ClientConnection } from "./connection.js";
+import { LinkedAttention } from "./linked-attention.js";
 import { Targets } from "./targets.js";
 import type {
   ClientHelperHandshake,
@@ -58,7 +60,7 @@ export function serveClientHelper(
 /** Local connection and remote channels derived from this exact client. */
 class ClientHelper {
   readonly #local: ClientConnection;
-  readonly #targets = new Targets();
+  readonly #targets: Targets;
   readonly #parentPort: ClientHelperParentPort;
   readonly #addon: ClientHelperAddon;
   readonly #mainChannel: Channel;
@@ -68,7 +70,13 @@ class ClientHelper {
   });
   public constructor(parentPort: ClientHelperParentPort, addon: ClientHelperAddon) {
     this.#parentPort = parentPort;
-    this.#local = new ClientConnection(parentPort);
+    const attention = new LinkedAttention((update) => {
+      const generation = this.#linkGeneration;
+      if (generation !== undefined)
+        parentPort.postMessage({ kind: "linked.attention", generation, update });
+    });
+    this.#targets = new Targets(attention);
+    this.#local = new ClientConnection(parentPort, attention.local.bind(attention));
     this.#addon = addon;
     this.#mainChannel = new Channel(undefined, (answer) => {
       parentPort.postMessage(answer);
@@ -128,6 +136,8 @@ class ClientHelper {
         return;
       }
       default:
+        if (message.kind === "call" && message.method === "presence.heartbeat.send")
+          this.#targets.presence(message.params as PresenceHeartbeatSendRequest);
         this.#local.receive(this.#mainChannel, message);
     }
   }

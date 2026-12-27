@@ -54,7 +54,7 @@ export async function answerServiceAsk(
           status: ((await addon.instance.whileSignedOut()) as WhileSignedOut | null) ?? undefined,
         };
       case "banner.withdraw":
-        await addon.instance.withdrawBanner(ask.momentId);
+        await addon.instance.withdrawBanner(ask.momentId, ask.groupId);
         return { kind: "banner.withdrawn", askId: ask.askId };
       case "daemon.end":
         return {

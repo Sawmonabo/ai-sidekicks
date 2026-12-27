@@ -2,7 +2,7 @@
 // Every open starts with a baseline. The daemon's local poster never settles a
 // browser banner, and a browser never claims the local desktop role.
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
-import { attentionTarget, isWaiting } from "#shared/attention.js";
+import { attentionTarget, liveMoments, newBanners } from "#shared/attention.js";
 import type { WebMachine } from "../channel.js";
 import { followProjection } from "#renderer/services/daemon/attention.js";
 import type { AttentionReading } from "#renderer/store/attention/summary.js";
@@ -101,40 +101,18 @@ class LiveBanners {
       await setCount(account, machineId, summary.waiting.length).catch(() => this.#host.failed());
     const registration = this.#host.registration();
     if (!registration || !stillLive() || Notification.permission !== "granted") return;
-    const moments = new Map<string, boolean>();
-    const items = new Map<string, (typeof summary.liveItems)[number]>();
-    for (const item of summary.liveItems) {
-      if (item.trigger === "providerBuild") continue;
-      items.set(item.id, item);
-      moments.set(item.momentId, isWaiting(item) || moments.get(item.momentId) === true);
-    }
+    const moments = liveMoments(summary);
     if (previous?.isCurrent === current.isCurrent) {
-      // Merging on the desktop can clear a banner state without changing the
-      // device decision. An already offered candidate stays in the baseline.
-      const known = new Set(
-        previous.summary.deviceBanners.flatMap((group) =>
-          group.map((candidate) => candidate.entryId),
-        ),
-      );
-      for (const item of previous.summary.liveItems)
-        if (item.bannerState !== undefined) known.add(item.id);
       const machines = account.snapshot().machines;
       const machineName =
         machines.length > 1
           ? machines.find((machine) => machine.machineId === machineId)?.name
           : undefined;
-      for (const window of summary.deviceBanners) {
+      for (const { item, banner } of newBanners(previous.summary, summary, () => {
         const settings = this.#host.settings();
-        if (!stillLive() || !settings?.notifyOutsideApp) break;
-        const banner = window.find((candidate) => settings.kinds[candidate.kind]);
-        if (
-          !banner ||
-          known.has(banner.entryId) ||
-          (isAppVisible() && banner.kind !== "notifyStep")
-        )
-          continue;
-        const item = items.get(banner.entryId);
-        if (!item || item.trigger === "providerBuild") continue;
+        return stillLive() && settings?.notifyOutsideApp ? settings.kinds : undefined;
+      })) {
+        if (isAppVisible() && banner.kind !== "notifyStep") continue;
         const target = attentionTarget(item);
         await show(registration, account.deviceId, {
           type: "show",

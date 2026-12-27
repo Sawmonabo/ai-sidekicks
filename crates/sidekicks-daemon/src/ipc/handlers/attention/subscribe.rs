@@ -11,7 +11,7 @@ use sidekicks_contracts::attention::{
 };
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_ipc::registry::{
-    CallOrigin, HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
+    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::{LatestValueFeed, LatestValueOutlet};
@@ -34,7 +34,7 @@ pub(super) fn register_attention_subscribe(
                 // This machine's app following every entry posts the banners itself.
                 let is_local_app = request.session_id.is_none()
                     && attention.is_this_machine(context.origin.local_device());
-                let for_device = matches!(context.origin, CallOrigin::ForwardedDevice { .. });
+                let for_device = !context.origin.is_local();
                 let feed = LatestValueFeed::open(|outlet| {
                     follow_projection(attention, request, is_local_app, for_device, outlet)
                 })

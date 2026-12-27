@@ -389,9 +389,9 @@ impl DaemonInstance {
     /// Removes this moment from the account's notification history. An isolated instance
     /// never touches that history.
     #[napi]
-    pub async fn withdraw_banner(&self, moment_id: String) -> napi::Result<()> {
+    pub async fn withdraw_banner(&self, moment_id: String, group_id: String) -> napi::Result<()> {
         if self.is_account()? {
-            blocking(move || withdraw_banner(&moment_id)).await?;
+            blocking(move || withdraw_banner(&moment_id, &group_id)).await?;
         }
         Ok(())
     }

@@ -8,6 +8,7 @@ import {
   PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS,
   type PreviewSaveReadRequest,
 } from "@ai-sidekicks/contracts/preview/page-host";
+import type { PresenceHeartbeatSendRequest } from "@ai-sidekicks/contracts/presence";
 import type { StreamEvent, WireReply } from "@ai-sidekicks/client-sdk";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
@@ -87,6 +88,8 @@ interface PageOwner {
 /** One client backed by the local service or a single linked computer. */
 export class ClientConnection {
   readonly #parentPort: ClientHelperParentPort;
+  readonly #observe: (stream: HeldStream, json: string) => void;
+  #openStreams = new WeakSet<HeldStream>();
   readonly #retry: (() => void) | undefined;
   /** The connect requests wait on while none has settled since main last asked for one. */
   readonly #pendingLink = new Set<(outcome: LinkOutcome) => void>();
@@ -104,7 +107,12 @@ export class ClientConnection {
     this.#parentPort.postMessage({ kind: "shellWrite.failed", message });
   });
 
-  public constructor(parentPort: ClientHelperParentPort, retry?: () => void) {
+  public constructor(
+    parentPort: ClientHelperParentPort,
+    observe: (stream: HeldStream, json: string) => void,
+    retry?: () => void,
+  ) {
+    this.#observe = observe;
     this.#parentPort = parentPort;
     this.#retry = retry;
   }
@@ -124,6 +132,7 @@ export class ClientConnection {
     this.#shellInputs.forgetClient();
   }
   public interrupted(): void {
+    this.#openStreams = new WeakSet();
     this.#shells.forgetConnection();
   }
   public resume(): void {
@@ -139,6 +148,7 @@ export class ClientConnection {
     this.#settleLink({ error });
   }
   public close(): void {
+    this.#openStreams = new WeakSet();
     this.#pages.clear();
     this.#settleLink(CLOSED_LINK);
     for (const settle of this.#asks.values()) settle(undefined);
@@ -257,6 +267,29 @@ export class ClientConnection {
         this.receive(channel, request);
         return undefined;
     }
+  }
+
+  /** A desktop heartbeat comes only from main. Send it on the live link, never
+   * the next one, with no forwarding permission on any window's channel. */
+  public sendPresence(params: PresenceHeartbeatSendRequest): void {
+    const link = this.#linkOutcome;
+    if (!link || !("client" in link)) return;
+    const callId = 0;
+    const method = "presence.heartbeat.send";
+    const channel = new Channel(undefined, (answer) => {
+      if (answer.kind !== "call.served" && this.#linkOutcome === link)
+        this.#logUnsent(method, "The linked computer did not take the desktop's presence.");
+    });
+    const held: HeldCall = { method, canAbandon: true, lifetime: new AbortController() };
+    channel.calls.set(callId, held);
+    void this.#callOverLink(
+      channel,
+      { kind: "call", callId, method, params, attachments: [] },
+      held,
+      link,
+      params,
+      undefined,
+    );
   }
 
   /** A parent request can read only a save actually delivered on this document's
@@ -626,6 +659,7 @@ export class ClientConnection {
         json: opened.acknowledgment.json,
         attachments: opened.acknowledgment.attachments,
       });
+      this.#openStreams.add(held);
       held.isOpened = true;
       if (held.current) void this.#deliver(channel, streamId, held);
     } catch (failure) {
@@ -732,6 +766,8 @@ export class ClientConnection {
       return;
     }
     if (event.value !== undefined) {
+      if (channel.windowId !== undefined && this.#openStreams.has(held))
+        this.#observe(held, event.value.json);
       const owner = this.#pages.get(held);
       if (owner && event.value.attachments.length === 0) {
         const save = JSON.parse(event.value.json) as PreviewScreencastElement;

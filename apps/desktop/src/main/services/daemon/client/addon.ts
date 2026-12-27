@@ -67,7 +67,7 @@ export interface ClientHelperAddon {
     readManualStop(previous?: string): Promise<string | null>;
     loginAgent(action: LoginAgentAction, previous?: string): Promise<LoginAgentState | null>;
     whileSignedOut(): Promise<unknown>;
-    withdrawBanner(momentId: string): Promise<void>;
+    withdrawBanner(momentId: string, groupId: string): Promise<void>;
     /** Returns null when no status exists. Rejects unsafe or unreadable records. */
     readServiceStatus(): Promise<unknown>;
   };

@@ -2,12 +2,14 @@
 // the decisions whose acknowledgement may be in flight when the service connection changes.
 
 import { Notification } from "electron";
-import type { AppLinkTarget } from "@ai-sidekicks/contracts/app-link/target";
+import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
+import type { NavigationRequest } from "#shared/preload-api.js";
 import type {
   AttentionBannerSettledState,
   AttentionItem,
   AttentionProjection,
   BannerDelivery,
+  DeviceBanner,
 } from "@ai-sidekicks/contracts/attention";
 import { attentionTarget } from "#shared/attention.js";
 import { describeFailure } from "#shared/failure-message.js";
@@ -20,9 +22,20 @@ type BannerEntry = Exclude<AttentionItem, { trigger: "providerBuild" }>;
 export interface PosterOptions {
   readonly isAppVisible: () => boolean;
   readonly operatingSystem: Pick<MainOperatingSystem, "toastXml">;
-  readonly open: (target: AppLinkTarget) => void;
-  readonly withdraw: (momentId: string) => Promise<void>;
+  readonly open: (target: NavigationRequest) => void;
+  readonly withdraw: (momentId: string, groupId: string) => Promise<void>;
   readonly logWarning: (message: string) => void;
+}
+
+/** A single live linked computer. Never contact its local poster. */
+export interface LinkedPostings {
+  readonly source: MachineConnectionSubscribeRequest;
+  readonly groupId: string;
+  readonly standing: Map<
+    string,
+    { momentId: string; waiting: boolean; notification: Notification | undefined }
+  >;
+  readonly isCurrent: () => boolean;
 }
 
 /** Delivers and settles a pending entry once, even over repeated projections and a reconnect. */
@@ -33,6 +46,31 @@ export class NotificationPoster {
 
   public constructor(options: PosterOptions) {
     this.#options = options;
+  }
+
+  /** Revoke a stale click immediately, even when OS history removal is asynchronous. */
+  public async reconcileLinked(
+    owner: LinkedPostings,
+    moments?: ReadonlyMap<string, boolean>,
+  ): Promise<void> {
+    for (const [id, entry] of owner.standing) {
+      if (moments?.get(entry.momentId) === entry.waiting) continue;
+      owner.standing.delete(id);
+      try {
+        await this.#withdraw(id, entry.notification, owner.groupId);
+      } catch (error) {
+        this.#options.logWarning(`Could not withdraw a notification: ${describeFailure(error)}`);
+      }
+    }
+  }
+
+  public async postLinked(
+    owner: LinkedPostings,
+    name: string,
+    item: BannerEntry,
+    banner: DeviceBanner,
+  ): Promise<void> {
+    await this.#deliver(item, "desktop", { owner, name, banner });
   }
 
   /** Reconcile withdrawals first. Stop as soon as a newer projection supersedes this one. */
@@ -78,11 +116,7 @@ export class NotificationPoster {
         }
         if (!current.has(momentId)) {
           try {
-            if (notification !== undefined) {
-              notification.close();
-            } else if (this.#options.operatingSystem.toastXml !== undefined) {
-              await this.#options.withdraw(momentId);
-            }
+            await this.#withdraw(momentId, notification);
             this.#standing.delete(momentId);
           } catch (failure) {
             withdrawalFailed = true;
@@ -111,9 +145,15 @@ export class NotificationPoster {
     }
   }
 
+  async #withdraw(id: string, notification: Notification | undefined, groupId = id): Promise<void> {
+    if (notification) notification.close();
+    else if (this.#options.operatingSystem.toastXml) await this.#options.withdraw(id, groupId);
+  }
+
   async #deliver(
     item: BannerEntry,
     delivery: BannerDelivery,
+    linked?: { owner: LinkedPostings; name: string; banner: DeviceBanner },
   ): Promise<AttentionBannerSettledState> {
     if (
       delivery === "unavailable" ||
@@ -130,21 +170,44 @@ export class NotificationPoster {
         return "withheld";
       }
       const target = attentionTarget(item);
-      const { momentId, displayName: title, stateWord: body } = item;
-      const toastXml = this.#options.operatingSystem.toastXml?.(target, title, body);
+      const { momentId, displayName: title } = item;
+      const body = linked ? `${item.stateWord} · ${linked.name}` : item.stateWord;
+      // Protocol toasts encode only local targets. A live linked click needs
+      // its original account and machine and cannot use the local deep link.
+      const toastXml = linked
+        ? undefined
+        : this.#options.operatingSystem.toastXml?.(target, title, body);
+      const id = linked?.banner.collapseId ?? momentId;
       const notification = new Notification({
-        id: momentId,
-        groupId: momentId,
+        id,
+        groupId: linked?.owner.groupId ?? id,
+        ...(linked && { groupTitle: linked.name }),
         title,
         body,
         silent: true,
         ...(toastXml === undefined ? {} : { toastXml }),
       });
-      if (toastXml === undefined) {
+      if (linked) {
+        const { owner, banner } = linked;
+        const entry = {
+          momentId,
+          waiting: banner.kind === "waitingOnYou",
+          notification: notification as Notification | undefined,
+        };
+        const tracked = item.trigger !== "workflowNotify";
+        if (tracked) owner.standing.set(id, entry);
+        notification.once("click", () => {
+          if (owner.isCurrent() && (!tracked || owner.standing.get(id) === entry))
+            this.#options.open({ ...target, source: owner.source });
+        });
+        notification.once("close", () => {
+          entry.notification = undefined;
+        });
+      } else if (toastXml === undefined) {
         notification.once("click", () => this.#options.open(target));
       }
       await show(notification);
-      if (item.trigger !== "workflowNotify") {
+      if (!linked && item.trigger !== "workflowNotify") {
         this.#standing.set(momentId, notification);
         notification.once("close", () => {
           if (this.#standing.get(momentId) === notification) {

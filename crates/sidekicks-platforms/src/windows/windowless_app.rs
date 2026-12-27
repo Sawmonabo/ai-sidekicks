@@ -40,7 +40,8 @@ pub async fn launch_app_windowless(spawner: &Spawner) -> io::Result<WindowlessLa
     Ok(WindowlessLaunch::Watched { exit: child.exit })
 }
 
-/// Reads this app’s grouped moment tags in the interactive notification history.
+/// Local moments alone use the same tag and group. A linked computer has
+/// its own group and the local service cannot settle or withdraw its banners.
 pub(crate) fn posted_banners() -> io::Result<HashSet<String>> {
     if !can_reach_display(&[]) {
         return Ok(HashSet::new());
@@ -60,13 +61,17 @@ pub(crate) fn posted_banners() -> io::Result<HashSet<String>> {
 }
 
 /// Removes the moment belonging to this application from the current desktop.
-pub(crate) fn withdraw_banner(moment_id: &str) -> io::Result<()> {
+pub(crate) fn withdraw_banner(moment_id: &str, group_id: &str) -> io::Result<()> {
     if !can_reach_display(&[]) {
         return Ok(());
     }
     let tag = HSTRING::from(moment_id);
     with_history(|history| {
-        history.RemoveGroupedTagWithId(&tag, &tag, &APP_BUNDLE_IDENTIFIER.into())
+        history.RemoveGroupedTagWithId(
+            &tag,
+            &HSTRING::from(group_id),
+            &APP_BUNDLE_IDENTIFIER.into(),
+        )
     })
 }
 
