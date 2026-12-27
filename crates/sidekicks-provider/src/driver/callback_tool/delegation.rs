@@ -29,6 +29,7 @@ use crate::driver::session_control::CreateSessionParams;
 pub struct BridgeScope {
     effects: HashSet<&'static str>,
     callbacks: HashSet<String>,
+    callback_check: Option<Arc<dyn Fn(&str) -> bool + Send + Sync>>,
     servers: Vec<McpServerBindingRef>,
     current: Arc<dyn Fn(&McpServerBindingRef) -> bool + Send + Sync>,
 }
@@ -173,19 +174,30 @@ impl BridgeScope {
         Self {
             effects,
             callbacks: callbacks.into_iter().collect(),
+            callback_check: None,
             servers,
             current: Arc::new(current),
         }
     }
 
     /// Intersect the role's tool list with this process's registered callbacks.
-    pub fn restrict_callbacks(&mut self, admitted: &[String]) {
-        self.callbacks.retain(|name| admitted.contains(name));
+    pub fn restrict_callbacks(
+        &mut self,
+        registered: &[String],
+        check: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) {
+        // A switched-off callback still owns its name over a colliding server.
+        self.callbacks.retain(|name| registered.contains(name));
+        self.callback_check = Some(Arc::new(check));
     }
 
     /// The effective callback selection after registration and caller limits.
     pub fn allows_callback(&self, name: &str) -> bool {
         self.callbacks.contains(name)
+            && self
+                .callback_check
+                .as_ref()
+                .is_some_and(|check| check(name))
     }
 
     /// Only advertise destinations the caller could steer without expanding its access.
@@ -255,14 +267,17 @@ impl BridgeScope {
             return Ok((cancel, grant));
         }
         let current = Arc::clone(&self.current);
+        let callback = self.callback_check.clone();
         let cancel = cancel.requiring(move || {
             selected.targets.iter().all(|target| {
-                if let AgentToolTarget::Server(binding) = target
-                    && !current(binding)
-                {
-                    return false;
-                }
-                selected.peer.as_ref().is_none_or(|check| check(target))
+                let admitted = match target {
+                    AgentToolTarget::Server(binding) => current(binding),
+                    AgentToolTarget::Callback(name) => {
+                        callback.as_ref().is_some_and(|check| check(name))
+                    }
+                    AgentToolTarget::Page => false,
+                };
+                admitted && selected.peer.as_ref().is_none_or(|check| check(target))
             })
         });
         Ok((cancel, grant))
@@ -359,7 +374,7 @@ impl BridgeScope {
         // Expand group selectors only against real registered tools. A broad
         // selector could otherwise admit tools added after this call.
         for tool in registered {
-            if self.callbacks.contains(&tool.name)
+            if self.allows_callback(&tool.name)
                 && let Some(name) = callback(&tool.name)
             {
                 selected.add(&name);
@@ -384,6 +399,7 @@ impl BridgeScope {
                 // A different provider can offer an external server under
                 // a callback name it does not itself register.
                 if !narrowing
+                    && self.allows_callback(key)
                     && opening.is_none_or(|_| registered.iter().any(|tool| &tool.name == key))
                 {
                     let target = AgentToolTarget::Callback(key.clone());

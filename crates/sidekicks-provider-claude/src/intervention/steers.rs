@@ -19,7 +19,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
-use sidekicks_provider::driver::native_helpers::{HelperMessage, HelperMessages};
+use sidekicks_provider::driver::native_helpers::HelperMessage;
 use sidekicks_provider::driver::ports::{LeadWake, MessageReceipt};
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionResponse, ResumeRunOutcome, SteerPayload, SteerRank, SteerTurnEndedError,
@@ -34,6 +34,7 @@ use super::{ClaudeInterventions, ClaudeSteerWriter, applied, no_live_run};
 use crate::attachments::compose_claude_attachment_blocks;
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::hooks::callbacks::answer_claude_request;
+use crate::hooks::helper_steers::ClaudeHelperHook;
 use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
 use crate::run::prompts::unanswered_message;
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoute};
@@ -182,6 +183,18 @@ impl ClaudeInterventions {
         let current = start
             .helper_control(&live, run_id, route)
             .ok_or(SteerTurnEndedError { run_id })?;
+        let queue = self
+            .message_taken
+            .require_port()
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let grants = messages
+            .iter()
+            .map(|message| queue.helper_grant(session_id, run_id, message.id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let recipient = grants
+            .iter()
+            .any(Option::is_some)
+            .then(|| Arc::new(live.bridge_recipient()));
         let order = self.steer_order_for(session_id);
         let (_place, messages) = futures::join!(
             order.lock_owned(),
@@ -189,7 +202,16 @@ impl ClaudeInterventions {
                 HelperMessage::resolve(&*start.attachments, &session_id, message)
             }))
         );
-        let messages = messages?;
+        let mut messages = messages?;
+        if let Some(recipient) = recipient {
+            for (message, grant) in messages.iter_mut().zip(grants) {
+                if let Some(grant) = grant {
+                    let recipient = Arc::clone(&recipient);
+                    let current = Arc::clone(&current);
+                    message.require_current(grant, move |grant| current() && recipient(grant));
+                }
+            }
+        }
         let (resumed, waiting) = {
             let mut pauses = lock(&self.pauses);
             let mut steers = lock(&self.helper_steers);
@@ -206,27 +228,31 @@ impl ClaudeInterventions {
             (resumed, waiting)
         };
         let mut lost = resumed.had_lost_hold;
-        if let Some(waiting) = waiting {
+        if let Some(messages) = waiting {
+            let mut waiting = Some(messages);
             let stream = start.streams.get(session_id);
             // Only the first released callback carries the steer. Never acknowledge or retry
             // the words on the strength of another tool's denial.
             let mut reached = false;
-            for (index, callback) in resumed.released.into_iter().enumerate() {
+            for callback in resumed.released {
                 if let Some(stream) = &stream {
                     stream.forget_helper_call_of_request(&callback.request_id.wire);
                 }
-                let delivered = answer_claude_request(
-                    &*live.channel,
-                    &session_id,
-                    &live.admitted_provider_account_id(),
-                    callback.request_id,
-                    &callback.answer,
-                )
-                .await;
-                if index == 0 && delivered {
-                    reached = true;
-                    self.report_helper_messages(&waiting);
-                }
+                let delivered = if let Some(messages) = waiting.take() {
+                    reached = ClaudeHelperHook::Held
+                        .write(&live, callback.request_id, messages, Some(queue.as_ref()))
+                        .await;
+                    reached
+                } else {
+                    answer_claude_request(
+                        &*live.channel,
+                        &session_id,
+                        &live.admitted_provider_account_id(),
+                        callback.request_id,
+                        &callback.answer,
+                    )
+                    .await
+                };
                 lost |= !delivered;
             }
             if !reached {
@@ -234,13 +260,6 @@ impl ClaudeInterventions {
             }
         }
         Ok(ResumeRunOutcome { is_hold_lost: lost })
-    }
-
-    /// Tells the queue which words went out on a successful callback answer.
-    pub(crate) fn report_helper_messages(&self, messages: &HelperMessages) {
-        if let Some(listener) = self.message_taken.port() {
-            messages.report_taken(&**listener);
-        }
     }
 
     fn steer_order_for(&self, session_id: SessionId) -> Arc<tokio::sync::Mutex<()>> {

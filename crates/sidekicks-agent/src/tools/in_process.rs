@@ -162,6 +162,13 @@ fn request_parts(path: &ToolServerPath, token: &BearerToken) -> Parts {
 }
 
 impl SpawnInProcessToolServers for SpawnToolServers {
+    fn callback_check(&self) -> Option<sidekicks_provider::port::tool_server_route::CallbackCheck> {
+        Some(self.entry.registration().callbacks(
+            self.server.session_tools.into(),
+            self.entries.browser.clone(),
+        ))
+    }
+
     fn refresh_browser_tools(&self) {
         self.entry.refresh_browser_tools();
     }

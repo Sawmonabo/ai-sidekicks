@@ -486,6 +486,10 @@ impl LiveClaudeSession {
     /// Bind external declarations to their lifetimes and callbacks to this spawn.
     pub(crate) fn peer_tools(self: &Arc<Self>) -> Option<PeerToolCheck> {
         let payer = self.account.watch_admission()?;
+        let callback = self
+            .tool_servers
+            .as_ref()
+            .and_then(|servers| servers.callback_check());
         let tools = crate::tools::BridgeTools::for_call(&self.spawn_bound_legs, None);
         let current =
             self.bridge_server_check(&lock(&self.mcp_server_readings), tools.needs_unique_name());
@@ -495,8 +499,11 @@ impl LiveClaudeSession {
                 && match target {
                     AgentToolTarget::Server(binding) => current(binding),
                     AgentToolTarget::Callback(name) => live.upgrade().is_some_and(|live| {
-                        crate::tools::BridgeTools::for_call(&live.spawn_bound_legs, None)
-                            .allows_callback(name)
+                        callback
+                            .as_ref()
+                            .is_some_and(|check| check(&crate::DESCRIPTOR, name))
+                            && crate::tools::BridgeTools::for_call(&live.spawn_bound_legs, None)
+                                .allows_callback(name)
                     }),
                     AgentToolTarget::Page => false,
                 }

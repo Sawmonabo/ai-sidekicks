@@ -212,19 +212,22 @@ impl AgentToolServer {
                         ClientUuid::new(id.to_string()).expect("a custom UUID is a client key"),
                     );
                 }
-                if let Some(scope) = &mut standing.bridge_scope {
-                    Arc::make_mut(scope).restrict_callbacks(&route.entry.bridge.callbacks);
-                }
-                standing.can_message_agents = route
-                    .entry
-                    .bridge
-                    .callbacks
-                    .iter()
-                    .any(|name| name == AGENT_MESSAGE)
-                    && standing
-                        .bridge_scope
-                        .as_ref()
-                        .is_none_or(|scope| scope.allows_callback(AGENT_MESSAGE));
+                let offered = self.session_tools;
+                let browser = self.entries.browser.clone();
+                let entry = Arc::downgrade(&route.entry);
+                let descriptor = route.descriptor;
+                let admitted = move |name: &str| {
+                    entry.upgrade().is_some_and(|entry| {
+                        entry.admits_callback(offered, browser.as_deref(), descriptor, name)
+                    })
+                };
+                standing.can_message_agents = if let Some(scope) = &mut standing.bridge_scope {
+                    let scope = Arc::make_mut(scope);
+                    scope.restrict_callbacks(&route.entry.bridge.callbacks, admitted);
+                    scope.allows_callback(AGENT_MESSAGE)
+                } else {
+                    admitted(AGENT_MESSAGE)
+                };
                 (None, standing)
             }
             None => {

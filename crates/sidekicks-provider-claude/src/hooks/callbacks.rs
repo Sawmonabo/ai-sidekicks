@@ -1,10 +1,5 @@
-//! Routes each request a live Claude Code process sends: the daemon's own pause, helper-start,
-//! message-target, send and background-work hooks are answered here, the
-//! pre-tool hook of a call that changes a file only once its file's copy is kept, that of a command
-//! that runs with no wrapper only once its window is open and that of a shell call the wrapper runs
-//! once the call is noted, the post-tool hooks of a command with no wrapper close its window, and
-//! every other request (tool asks, dialogs, the question hook, a reviewer's block, a turn end's job
-//! list) goes on to the event side, which answers it or leaves it pending at the provider.
+//! Routes Claude Code requests to their hooks, holds and approval handlers.
+//! All answers share the same withdrawal and delivery accounting.
 
 use std::sync::Arc;
 
@@ -21,7 +16,6 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, bound_diagnostic_token, emit_driver_diagnostic,
 };
 use sidekicks_provider::driver::native_helpers::HelperMessages;
-use sidekicks_provider::driver::run_control::HelperStopReason;
 use sidekicks_provider::lenient_json::{LenientElement, read_is_non_empty_text, read_lenient};
 use sidekicks_provider::lenient_object;
 use sidekicks_provider::port::edit_checkpoint::EditCaller;
@@ -33,7 +27,7 @@ use crate::hooks::command_capture::{
     read_claude_command_target,
 };
 use crate::hooks::edit_checkpoint::{ClaudeEdit, read_claude_edit};
-use crate::hooks::helper_steers::ClaudeHelperSteers;
+use crate::hooks::helper_steers::{ClaudeHelperHook, ClaudeHelperSteers};
 use crate::hooks::pause::{ClaudeHookAnswer, ClaudePauseAnswer, ClaudeRunPauses};
 use crate::hooks::plan_resupply::ClaudePlanRequest;
 use crate::hooks::registration::{
@@ -79,8 +73,8 @@ pub(crate) enum ClaudeRequestRoute {
     HelperMessages {
         /// The waiting hook's request.
         request_id: ClaudeInboundRequestId,
-        /// The words to deliver at the tool boundary or the helper's stop.
-        answer: ClaudeHookAnswer,
+        /// The hook determines how Claude Code reads the remaining words.
+        hook: ClaudeHelperHook,
         /// The queued messages to mark as taken once the write succeeds.
         messages: HelperMessages,
     },
@@ -485,26 +479,15 @@ pub(crate) fn route_claude_request(
         RegisteredHook::HelperSteerAfterTool | RegisteredHook::HelperSteerAtStop => {
             let waiting = agent_id
                 .as_deref()
-                .filter(|agent| {
-                    !pauses.is_helper_held(session_id, agent)
-                        && !matches!(
-                            pauses.helper_stop_reason(session_id, agent),
-                            Some(HelperStopReason::StopAll)
-                        )
-                })
-                .and_then(|agent| helper_steers.take(*session_id, agent))
-                .and_then(|messages| Some((messages.words()?, messages)));
+                .and_then(|agent| helper_steers.take_ready(pauses, *session_id, agent));
             let request_id = request.request_id;
             match waiting {
-                Some((words, messages)) => ClaudeRequestRoute::HelperMessages {
+                Some(messages) => ClaudeRequestRoute::HelperMessages {
                     request_id,
-                    answer: if matches!(hook, RegisteredHook::HelperSteerAtStop) {
-                        ClaudeHookAnswer::Block { reason: words }
+                    hook: if hook == RegisteredHook::HelperSteerAtStop {
+                        ClaudeHelperHook::Stop
                     } else {
-                        ClaudeHookAnswer::AddContext {
-                            hook_event_name: "PostToolUse",
-                            context: words,
-                        }
+                        ClaudeHelperHook::AfterTool
                     },
                     messages,
                 },
@@ -678,9 +661,29 @@ pub(crate) async fn write_claude_answer(
     request_id: ClaudeInboundRequestId,
     answer: ClaudeInboundAnswer,
 ) -> Result<(), ClaudeWriteDelivery> {
-    let mut attempt = channel
+    let attempt = channel
         .answer_inbound_request(request_id.clone(), answer)
         .await;
+    finish_claude_answer(
+        channel,
+        session_id,
+        provider_account_id,
+        request_id,
+        attempt,
+    )
+    .await
+    .map(drop)
+}
+
+// Only the original answer can acknowledge the words in a helper's hook.
+pub(super) async fn finish_claude_answer(
+    channel: &dyn ClaudeProcessChannel,
+    session_id: &SessionId,
+    provider_account_id: &ProviderAccountId,
+    request_id: ClaudeInboundRequestId,
+    mut attempt: ClaudeWriteAttempt,
+) -> Result<bool, ClaudeWriteDelivery> {
+    let mut original = true;
     // Only a guarded, wholly unsent hook approval can be replaced by a denial.
     if request_id.tool.is_some()
         && let ClaudeWriteAttempt::Failed {
@@ -690,6 +693,7 @@ pub(crate) async fn write_claude_answer(
         && cause.kind() == std::io::ErrorKind::Interrupted
         && !request_id.withdrawn.is_cancelled()
     {
+        original = false;
         let mut refusal = request_id.clone();
         refusal.tool = None;
         let answer = raw_answer(&ClaudeHookAnswer::Deny {
@@ -701,7 +705,7 @@ pub(crate) async fn write_claude_answer(
         ClaudeWriteAttempt::Written if request_id.withdrawn.is_cancelled() => {
             return Err(ClaudeWriteDelivery::Indeterminate);
         }
-        ClaudeWriteAttempt::Written => return Ok(()),
+        ClaudeWriteAttempt::Written => return Ok(original),
         ClaudeWriteAttempt::Failed {
             delivery: ClaudeWriteDelivery::Unsent,
             ..

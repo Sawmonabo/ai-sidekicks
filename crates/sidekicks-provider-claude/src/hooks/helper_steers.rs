@@ -2,19 +2,44 @@
 //! releases a held tool. A new run of the same helper starts with no messages.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::native_helpers::{HelperMessage, HelperMessages};
-use sidekicks_provider::driver::run_control::SteerRank;
+use sidekicks_provider::driver::ports::MessageTakenListener;
+use sidekicks_provider::driver::run_control::{HelperStopReason, SteerRank};
+use sidekicks_std::mutex_lock::lock;
 
+use super::callbacks::finish_claude_answer;
+use super::pause::{ClaudeHookAnswer, ClaudeRunPauses};
 use crate::run::routes::ClaudeChildRunRoute;
+use crate::session::mcp_server_readings::ClaudeMcpGrant;
+use crate::session::state::LiveClaudeSession;
+use crate::session::transport::inbound::{ClaudeInboundRequestId, raw_answer};
+use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
 
 /// Each running helper's waiting words, by session and agent id.
 #[derive(Default)]
 pub(crate) struct ClaudeHelperSteers {
     waiting: HashMap<(SessionId, String), HelperMessages>,
+}
+
+/// The native callback carrying the helper's pending messages.
+#[derive(Debug)]
+pub(crate) enum ClaudeHelperHook {
+    /// Deny the held call even if all redirected words have expired.
+    Held,
+    /// Add context after the current operation.
+    AfterTool,
+    /// Block completion only when there is still input to read.
+    Stop,
+}
+
+struct PendingAnswer {
+    messages: HelperMessages,
+    changed: bool,
 }
 
 impl ClaudeHelperSteers {
@@ -46,6 +71,24 @@ impl ClaudeHelperSteers {
             .any(|waiting| waiting.run_id == run_id && waiting.withdraw(id))
     }
 
+    /// A delayed callback cannot release a pause or restart a stopped helper.
+    pub(super) fn take_ready(
+        &mut self,
+        pauses: &ClaudeRunPauses,
+        session_id: SessionId,
+        agent_id: &str,
+    ) -> Option<HelperMessages> {
+        if pauses.is_helper_held(&session_id, agent_id)
+            || matches!(
+                pauses.helper_stop_reason(&session_id, agent_id),
+                Some(HelperStopReason::StopAll)
+            )
+        {
+            return None;
+        }
+        self.take(session_id, agent_id)
+    }
+
     /// Takes the messages a hook is about to answer with.
     pub(crate) fn take(&mut self, session_id: SessionId, agent_id: &str) -> Option<HelperMessages> {
         self.waiting.remove(&(session_id, agent_id.to_owned()))
@@ -55,5 +98,78 @@ impl ClaudeHelperSteers {
     pub(crate) fn forget_session(&mut self, session_id: SessionId) {
         self.waiting
             .retain(|(session, _), _| *session != session_id);
+    }
+}
+
+impl ClaudeHelperHook {
+    /// The inbound guard runs again after a blocked pipe wakes. Only rebuild a wholly
+    /// unsent answer, and only when at least one item was removed from the batch.
+    pub(crate) async fn write(
+        self,
+        live: &LiveClaudeSession,
+        request: ClaudeInboundRequestId,
+        messages: HelperMessages,
+        listener: Option<&dyn MessageTakenListener>,
+    ) -> bool {
+        let pending = Arc::new(Mutex::new(PendingAnswer {
+            messages,
+            changed: false,
+        }));
+        let account = live.admitted_provider_account_id();
+        let attempt = loop {
+            let answer = {
+                let mut pending = lock(&pending);
+                pending.changed = false;
+                self.answer(pending.messages.words())
+            };
+            let mut guarded = request.clone();
+            let batch = Arc::clone(&pending);
+            let tool = guarded.tool.take();
+            guarded.tool = Some(Arc::new(move || {
+                if tool.as_ref().is_some_and(|current| !current()) {
+                    return false;
+                }
+                let mut pending = lock(&batch);
+                pending.changed = pending.messages.remove_stale();
+                !pending.changed
+            }));
+            let attempt = live
+                .channel
+                .answer_inbound_request(guarded, Ok(raw_answer(&answer)))
+                .await;
+            if let ClaudeWriteAttempt::Failed {
+                delivery: ClaudeWriteDelivery::Unsent,
+                cause,
+            } = &attempt
+                && cause.kind() == std::io::ErrorKind::Interrupted
+                && !request.withdrawn.is_cancelled()
+                && lock(&pending).changed
+            {
+                continue;
+            }
+            break attempt;
+        };
+        let sent =
+            finish_claude_answer(&*live.channel, &live.session_id, &account, request, attempt)
+                .await
+                == Ok(true);
+        if sent && let Some(listener) = listener {
+            lock(&pending).messages.report_taken(listener);
+        }
+        sent
+    }
+
+    fn answer(&self, words: Option<String>) -> ClaudeHookAnswer {
+        match (self, words) {
+            (Self::Held, words) => ClaudeHookAnswer::Deny {
+                reason: words.unwrap_or_else(|| ClaudeMcpGrant::WITHHELD.to_owned()),
+            },
+            (Self::AfterTool, Some(context)) => ClaudeHookAnswer::AddContext {
+                hook_event_name: "PostToolUse",
+                context,
+            },
+            (Self::Stop, Some(reason)) => ClaudeHookAnswer::Block { reason },
+            (Self::AfterTool | Self::Stop, None) => ClaudeHookAnswer::Pass,
+        }
     }
 }

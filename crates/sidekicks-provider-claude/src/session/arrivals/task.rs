@@ -574,14 +574,16 @@ impl ClaudeSessionTask {
             }
             ClaudeRequestRoute::HelperMessages {
                 request_id,
-                answer,
+                hook,
                 messages,
             } => {
-                if answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)
-                    .await
-                {
-                    services.interventions.report_helper_messages(&messages);
-                }
+                let queue = services
+                    .sources
+                    .ports
+                    .message_taken
+                    .port()
+                    .map(AsRef::as_ref);
+                hook.write(live, request_id, messages, queue).await;
             }
             ClaudeRequestRoute::Answer { request_id, answer } => {
                 answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)

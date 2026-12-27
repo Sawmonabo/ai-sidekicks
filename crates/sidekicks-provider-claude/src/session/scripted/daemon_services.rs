@@ -2,7 +2,6 @@
 //! line intake that record what reaches them, files whose read takes a set time, the bindings of
 //! daemon turns, a binding store that takes every write and a machine with no repositories.
 
-use sidekicks_provider::driver::ports::PreparedMessage;
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::Path;
@@ -43,8 +42,8 @@ use sidekicks_provider::driver::attachments::{
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::{
-    DriverPorts, MessageDispatch, MessageReceipt, MessageTakenListener, ProcessGoneListener,
-    SessionTitleListener,
+    DriverPorts, MessageDispatch, MessageReceipt, MessageTakenListener, PreparedMessage,
+    ProcessGoneListener, SessionTitleListener,
 };
 use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
@@ -284,6 +283,15 @@ impl MessageTakenListener for RecordingPorts {
 
     fn message_taken(&self, _session_id: SessionId, message_id: &str, run_id: RunId) {
         lock(&self.taken).push((message_id.to_owned(), run_id));
+    }
+
+    fn helper_grant(
+        &self,
+        _session_id: SessionId,
+        _run_id: RunId,
+        _item_id: QueueItemId,
+    ) -> Result<Option<sidekicks_provider::driver::native_helpers::HelperGrant>, DriverError> {
+        Ok(None)
     }
 
     fn prepare_message(

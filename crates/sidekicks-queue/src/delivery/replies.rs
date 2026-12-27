@@ -4,6 +4,7 @@
 
 use std::collections::hash_map::Entry;
 use std::error::Error;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use rusqlite::OptionalExtension;
@@ -14,6 +15,7 @@ use sidekicks_contracts::run::queue::{
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::native_helpers::HelperGrant;
 use sidekicks_provider::driver::ports::{
     MessageDispatch, MessageGivenBackListener, MessageReceipt, MessageRefusedListener,
     MessageTakenListener, PreparedMessage,
@@ -387,15 +389,7 @@ impl QueueDelivery {
             MessageReceipt::Taken(run) => HandReply::Taken(run),
             MessageReceipt::Returned | MessageReceipt::Refused if hand.is_none() => return,
             MessageReceipt::Returned => HandReply::GivenBack,
-            MessageReceipt::Refused => {
-                let cause = match hand.map(|hand| hand.route) {
-                    Some(HandRoute::Continue { .. }) => {
-                        QueueItemDeliveryFailureCause::ContinueFailed
-                    }
-                    _ => QueueItemDeliveryFailureCause::HandFailed,
-                };
-                HandReply::Refused(failed_delivery(cause, None))
-            }
+            MessageReceipt::Refused => refused_hand(hand.expect("refusal requires a hand").route),
         };
         let expected = hand.map(|hand| hand.hand_number);
         let receipt = ChainJob::Reply {
@@ -428,6 +422,14 @@ impl QueueDelivery {
             })
             .await
     }
+}
+
+fn refused_hand(route: HandRoute) -> HandReply {
+    let cause = match route {
+        HandRoute::Continue { .. } => QueueItemDeliveryFailureCause::ContinueFailed,
+        HandRoute::Driver(_) => QueueItemDeliveryFailureCause::HandFailed,
+    };
+    HandReply::Refused(failed_delivery(cause, None))
 }
 
 /// Settles a message the provider recorded as taken by `run_id`, on the session's chain:
@@ -477,6 +479,60 @@ impl MessageTakenListener for QueueDelivery {
             return;
         };
         self.push_reply(session_id, item_id, HandReply::Taken(run_id));
+    }
+
+    fn helper_grant(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        item_id: QueueItemId,
+    ) -> Result<Option<HelperGrant>, DriverError> {
+        let mut state = self.lock_state();
+        let hand = state
+            .hand_of(&item_id)
+            .filter(|hand| {
+                hand.session_id == session_id
+                    && hand.run_id == run_id
+                    && hand.dispatched
+                    && !hand.is_confirmed()
+            })
+            .ok_or_else(|| DriverError::Internal("the message's hand has changed".into()))?;
+        let Some(grant) = hand.grant.clone() else {
+            return Ok(None);
+        };
+        let number = hand.hand_number;
+        let shared = Arc::downgrade(&self.shared);
+        Ok(Some(HelperGrant {
+            grant,
+            released: state.follow_hand_end(item_id),
+            refuse: Box::new(move || {
+                let Some(shared) = shared.upgrade() else {
+                    return;
+                };
+                let delivery = QueueDelivery { shared };
+                let mut state = delivery.lock_state();
+                if state.receipts_closed {
+                    return;
+                }
+                let Some(hand) = state
+                    .hand_of(&item_id)
+                    .filter(|hand| hand.hand_number == number)
+                else {
+                    return;
+                };
+                let reply = refused_hand(hand.route);
+                delivery.push_job(
+                    &mut state,
+                    session_id,
+                    ChainJob::Reply {
+                        item_id,
+                        expected: Some(number),
+                        reply,
+                        provider_id: None,
+                    },
+                );
+            }),
+        }))
     }
 
     fn prepare_message(

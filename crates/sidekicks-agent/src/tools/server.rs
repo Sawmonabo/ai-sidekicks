@@ -79,7 +79,7 @@ pub struct AgentToolServer {
     /// Records a call whose arguments the received check refused.
     host: Arc<CallbackToolHost>,
     /// The session tools the daemon answers, in listing order: the only ones listed or called.
-    session_tools: &'static [AgentTool],
+    pub(super) session_tools: &'static [AgentTool],
 }
 
 // A request's route: where it came and the spawn entry its secret admits there.
@@ -312,30 +312,12 @@ impl AgentToolServer {
         name: &str,
         group: &dyn super::group::BrowserTools,
     ) -> Option<BrowserToolCall> {
-        if name == WORKFLOW_TOOL
-            || self
-                .session_tools
-                .iter()
-                .chain(&super::tasks::TOOLS)
-                .any(|held| held.description.name == name)
-        {
-            return None;
-        }
         if group.loading(name).server(route.descriptor) != route.path.server_name {
             return None;
         }
-        let listing = &route.entry.bridge;
-        if group.builtins().iter().any(|tool| tool.name == name) {
-            listing
-                .callbacks
-                .iter()
-                .any(|callback| callback == name)
-                .then_some(BrowserToolCall::Builtin(
-                    route.descriptor.agent_tool_changes,
-                ))
-        } else {
-            listing.allows_page_tools.then_some(BrowserToolCall::Page)
-        }
+        route
+            .entry
+            .browser_call(self.session_tools, group, route.descriptor, name)
     }
 
     async fn browser_tools(&self, route: &AdmittedRoute) -> Result<Vec<Tool>, McpError> {

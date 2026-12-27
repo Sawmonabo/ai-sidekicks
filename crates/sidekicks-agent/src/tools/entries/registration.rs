@@ -3,6 +3,9 @@
 use std::sync::{Arc, Weak};
 
 use sidekicks_provider::bearer_token::BearerToken;
+use sidekicks_provider::driver::ProviderDescriptor;
+use sidekicks_provider::driver::callback_tool::BrowserToolCall;
+use sidekicks_provider::driver::native_helpers::WORKFLOW_TOOL;
 use sidekicks_provider::port::tool_server_route::{
     BrowserToolSwitch, FrontedConnection, FrontedServer, ToolServerOpening, ToolServerOwner,
     ToolServerProxy, ToolServerSpawn,
@@ -14,6 +17,7 @@ use super::{
     OpenedServer, SpawnKey, ToolServerAdoptionGuard, ToolServerEntries, ToolServerEntry,
     ToolServerEntryGuard,
 };
+use crate::tools::group::{AgentTool, AgentToolGroup, BrowserTools};
 use crate::tools::secret_key::ToolServerSecretKey;
 use crate::tools::server::ToolServerPath;
 
@@ -122,6 +126,70 @@ impl ToolServerEntryGuard {
     }
 }
 
+impl ToolServerEntry {
+    /// Both sides of a delegation must still have this callback on its actual loading group.
+    pub(in crate::tools) fn admits_callback(
+        &self,
+        offered: &[AgentTool],
+        browser: Option<&dyn BrowserTools>,
+        descriptor: &ProviderDescriptor,
+        name: &str,
+    ) -> bool {
+        let listed = AgentToolGroup::admitted(offered, descriptor, &self.bridge);
+        let loading = if let Some(tool) = listed
+            .tools
+            .iter()
+            .find(|tool| tool.description.name == name)
+        {
+            tool.loading
+        } else if let Some(browser) = browser
+            && matches!(
+                self.browser_call(offered, browser, descriptor, name),
+                Some(BrowserToolCall::Builtin(_))
+            )
+        {
+            browser.loading(name)
+        } else {
+            return false;
+        };
+        let server = loading.server(descriptor);
+        self.server(server).is_some() && self.is_current(server)
+    }
+
+    /// A browser tool cannot shadow a daemon callback, even when the latter is disabled.
+    pub(in crate::tools) fn browser_call(
+        &self,
+        offered: &[AgentTool],
+        browser: &dyn BrowserTools,
+        descriptor: &ProviderDescriptor,
+        name: &str,
+    ) -> Option<BrowserToolCall> {
+        if !self
+            .browser
+            .as_ref()
+            .is_some_and(|switch| switch.is_enabled())
+            || name == WORKFLOW_TOOL
+            || offered
+                .iter()
+                .chain(&crate::tools::tasks::TOOLS)
+                .any(|held| held.description.name == name)
+        {
+            return None;
+        }
+        if browser.builtins().iter().any(|tool| tool.name == name) {
+            self.bridge
+                .callbacks
+                .iter()
+                .any(|callback| callback == name)
+                .then_some(BrowserToolCall::Builtin(descriptor.agent_tool_changes))
+        } else {
+            self.bridge
+                .allows_page_tools
+                .then_some(BrowserToolCall::Page)
+        }
+    }
+}
+
 /// Installs only the declarations selected by a driver for one live conversation.
 pub(in crate::tools) struct ServerRegistration {
     key: SpawnKey,
@@ -132,39 +200,14 @@ impl ServerRegistration {
     /// Retain no listener or spawn while a peer waits for its next turn.
     pub(in crate::tools) fn callbacks(
         self,
-        offered: Arc<[crate::tools::group::AgentTool]>,
-        browser: Option<Arc<dyn crate::tools::group::BrowserTools>>,
+        offered: Arc<[AgentTool]>,
+        browser: Option<Arc<dyn BrowserTools>>,
     ) -> sidekicks_provider::port::tool_server_route::CallbackCheck {
         Arc::new(move |descriptor, name| {
             let Some(entry) = self.entry.upgrade() else {
                 return false;
             };
-            let listed =
-                crate::tools::group::AgentToolGroup::admitted(&offered, descriptor, &entry.bridge);
-            let loading = if let Some(tool) = listed
-                .tools
-                .iter()
-                .find(|tool| tool.description.name == name)
-            {
-                tool.loading
-            } else if let Some(browser) = &browser
-                && entry
-                    .browser
-                    .as_ref()
-                    .is_some_and(|switch| switch.is_enabled())
-                && entry
-                    .bridge
-                    .callbacks
-                    .iter()
-                    .any(|callback| callback == name)
-                && browser.builtins().iter().any(|tool| tool.name == name)
-            {
-                browser.loading(name)
-            } else {
-                return false;
-            };
-            let server = loading.server(descriptor);
-            entry.server(server).is_some() && entry.is_current(server)
+            entry.admits_callback(&offered, browser.as_deref(), descriptor, name)
         })
     }
 

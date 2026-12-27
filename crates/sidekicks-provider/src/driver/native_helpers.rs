@@ -29,6 +29,7 @@ use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::agent_tools::AgentToolTarget;
 use super::attachments::{AttachmentResolver, compose_message_text, resolve_message_attachments};
+use super::callback_tool::BridgeGrant;
 use super::contract::error::DriverError;
 use super::ports::{MessageReceipt, MessageTakenListener};
 use super::run_control::{SteerRank, WaitingMessage};
@@ -415,11 +416,26 @@ pub fn side_question_denial(helper: &AgentTreeHelper) -> Option<String> {
     .then(|| "The person stopped this agent. Do not restart it from a side question.".to_owned())
 }
 
+/// A scoped message has no echo id on the hook. Its refusal belongs to the original hand.
+pub struct HelperGrant {
+    /// The recipient and tools approved at admission.
+    pub grant: BridgeGrant,
+    /// Changes if the queue releases this hand before its hook can answer.
+    pub released: tokio::sync::watch::Receiver<()>,
+    /// Refuse this item alone if its registration changes before delivery.
+    pub refuse: Box<dyn FnOnce() + Send + Sync>,
+}
+
 /// One message awaiting a hook answer. A driver's own narration has no queue item.
-#[derive(Debug)]
 pub struct HelperMessage {
     id: Option<QueueItemId>,
     words: String,
+    check: Option<HelperCheck>,
+}
+
+struct HelperCheck {
+    current: Box<dyn Fn() -> bool + Send + Sync>,
+    refuse: Box<dyn FnOnce() + Send + Sync>,
 }
 
 impl HelperMessage {
@@ -445,12 +461,40 @@ impl HelperMessage {
         Ok(Self {
             id: Some(message.id),
             words,
+            check: None,
         })
     }
 
     /// The driver's own words for the helper.
     pub fn narration(words: String) -> Self {
-        Self { id: None, words }
+        Self {
+            id: None,
+            words,
+            check: None,
+        }
+    }
+
+    /// Keep the original recipient check with the words until the hook writes them.
+    pub fn require_current(
+        &mut self,
+        grant: HelperGrant,
+        recipient: impl Fn(&BridgeGrant) -> bool + Send + Sync + 'static,
+    ) {
+        self.check = Some(HelperCheck {
+            current: Box::new(move || {
+                matches!(grant.released.has_changed(), Ok(false)) && recipient(&grant.grant)
+            }),
+            refuse: grant.refuse,
+        });
+    }
+}
+
+impl std::fmt::Debug for HelperMessage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HelperMessage")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
     }
 }
 
@@ -497,6 +541,19 @@ impl HelperMessages {
         };
         self.messages.remove(index);
         true
+    }
+
+    /// Refuse stale grants individually. A changed batch needs a new answer before writing.
+    pub fn remove_stale(&mut self) -> bool {
+        let before = self.messages.len();
+        self.messages.retain_mut(|message| {
+            if let Some(check) = message.check.take_if(|check| !(check.current)()) {
+                (check.refuse)();
+                return false;
+            }
+            true
+        });
+        self.messages.len() != before
     }
 
     /// The words to put in the hook answer, or none when every item was withdrawn.

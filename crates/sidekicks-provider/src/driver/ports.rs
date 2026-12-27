@@ -126,6 +126,14 @@ pub trait MessageTakenListener: Send + Sync {
     /// Called during dispatch, so it never waits for the queue to make progress.
     fn message_taken(&self, session_id: SessionId, message_id: &str, run_id: RunId);
 
+    /// Read a helper hook's grant without reserving an echo id. Reject a changed hand.
+    fn helper_grant(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        item_id: QueueItemId,
+    ) -> Result<Option<crate::driver::native_helpers::HelperGrant>, DriverError>;
+
     /// Reserve the id and carry any grant to the process that echoes this write.
     fn prepare_message(
         &self,

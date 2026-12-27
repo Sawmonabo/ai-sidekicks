@@ -533,6 +533,15 @@ impl MessageTakenListener for RecordedQueue {
         self.changed.notify_one();
     }
 
+    fn helper_grant(
+        &self,
+        _session_id: SessionId,
+        _run_id: RunId,
+        _item_id: QueueItemId,
+    ) -> Result<Option<crate::driver::native_helpers::HelperGrant>, DriverError> {
+        Ok(None)
+    }
+
     fn prepare_message(
         &self,
         _session_id: SessionId,

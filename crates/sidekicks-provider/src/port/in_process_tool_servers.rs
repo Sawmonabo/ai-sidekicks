@@ -84,6 +84,11 @@ pub struct InProcessOpening {
 
 /// One spawn's open in-process tool servers.
 pub trait SpawnInProcessToolServers: Send + Sync {
+    /// Check the original callback registration without extending this spawn's lifetime.
+    fn callback_check(&self) -> Option<crate::port::tool_server_route::CallbackCheck> {
+        None
+    }
+
     /// Updates this spawn's tool list between turns if the switch has changed.
     fn refresh_browser_tools(&self);
 
