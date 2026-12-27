@@ -1,6 +1,8 @@
 //! A provider helper has no lead turn to undo. Keep the session undo order and durable
 //! file protocol, without holding, stopping or releasing a different conversation.
 
+use std::error::Error;
+
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
@@ -11,6 +13,7 @@ use sidekicks_contracts::session::restore::{
     SessionRestoreScope, SessionRestoreStops, SessionRestoreTarget,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::native_helpers::{HelperRewind, HelperRewindResult};
 use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading};
@@ -401,7 +404,7 @@ impl UndoService {
                 }
                 tracing::warn!(
                     %run,
-                    error = &error as &(dyn std::error::Error + 'static),
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
                     "the helper undo needs confirmation"
                 );
                 return Err(UndoError::HelperUnavailable(

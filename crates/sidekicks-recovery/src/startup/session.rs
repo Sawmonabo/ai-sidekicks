@@ -84,7 +84,7 @@ impl StartupRecovery {
                 Err(error) => {
                     tracing::warn!(
                         %session_id,
-                        error=&*error as &(dyn Error+'static),
+                        error = &RedactedError::new(&*error) as &(dyn Error + 'static),
                         "the original recovery question still needs confirmation"
                     );
                 }
@@ -127,7 +127,7 @@ impl StartupRecovery {
                 Err(failure) => {
                     tracing::warn!(
                         session_id = %session_id,
-                        error = &failure as &(dyn Error + 'static),
+                        error = &RedactedError::new(&failure) as &(dyn Error + 'static),
                         "the turns a restart kept in a session not resumed could not be ended; \
                          they run on"
                     );
@@ -249,7 +249,7 @@ impl StartupRecovery {
             Err(ProviderSessionError::Driver(refused)) => {
                 tracing::warn!(
                     session_id = %session_id,
-                    error = &refused as &(dyn Error + 'static),
+                    error = &RedactedError::new(&refused) as &(dyn Error + 'static),
                     "the driver failed to resume a session's conversation after the restart"
                 );
                 if let Some(notice) = refused.recovery_notice(
@@ -283,7 +283,7 @@ impl StartupRecovery {
             {
                 tracing::warn!(
                     %session_id,
-                    error = cause.as_ref() as &(dyn Error + 'static),
+                    error = &RedactedError::new(cause.as_ref()) as &(dyn Error + 'static),
                     "the provider could not read or release its resumed conversation"
                 );
                 ResumeRefusal {
@@ -297,7 +297,7 @@ impl StartupRecovery {
             Err(failure) => {
                 tracing::warn!(
                     session_id = %session_id,
-                    error = &failure as &(dyn Error + 'static),
+                    error = &RedactedError::new(&failure) as &(dyn Error + 'static),
                     "a session's conversation could not be resumed; its runs are settled as \
                      though none came back"
                 );

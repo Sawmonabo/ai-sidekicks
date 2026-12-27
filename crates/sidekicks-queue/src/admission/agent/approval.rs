@@ -1,6 +1,7 @@
 //! One press follows its recorded conversation. A resting independent agent needs its own
 //! admitted turn, with the press as its opening instead of a queued message from the person.
 
+use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,6 +15,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::ports::{GoalConversation, LeadWake};
 use sidekicks_provider::driver::run_control::{DaemonTurnBinding, DenialOverrideOutcome};
@@ -293,7 +295,11 @@ impl QueueAdmission {
                 .retain_conversation(session, id, run, &press.driver)
                 .await
             {
-                tracing::warn!(%session, %error, "closing a superseded agent binding failed");
+                tracing::warn!(
+                    %session,
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "closing a superseded agent binding failed"
+                );
             }
         } else {
             press.driver.close_agent_run(run).await?;

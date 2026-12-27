@@ -151,7 +151,7 @@ impl WaitingMessages {
                     tracing::warn!(
                         %session_id,
                         %run_id,
-                        error = &error as &(dyn Error + 'static),
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
                         "the provider could not confirm delivery of queued messages"
                     );
                     receipts.unreadable.extend(ids);
