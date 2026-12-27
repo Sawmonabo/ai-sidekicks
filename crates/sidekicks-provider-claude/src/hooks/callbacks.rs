@@ -662,6 +662,19 @@ pub(crate) async fn answer_claude_request(
     request_id: ClaudeInboundRequestId,
     answer: &impl Serialize,
 ) -> bool {
+    write_claude_answer(channel, session_id, provider_account_id, request_id, answer)
+        .await
+        .is_ok()
+}
+
+/// Distinguishes a wholly unsent answer from one the process might have read.
+pub(crate) async fn write_claude_answer(
+    channel: &dyn ClaudeProcessChannel,
+    session_id: &SessionId,
+    provider_account_id: &ProviderAccountId,
+    request_id: ClaudeInboundRequestId,
+    answer: &impl Serialize,
+) -> Result<(), ClaudeWriteDelivery> {
     let answer = serde_json::value::to_raw_value(answer)
         .expect("an answer the daemon composes always serializes");
     let mut attempt = channel
@@ -684,13 +697,16 @@ pub(crate) async fn answer_claude_request(
         .expect("a hook refusal of strings always serializes");
         attempt = channel.answer_inbound_request(refusal, answer).await;
     }
-    let failure = match attempt {
-        ClaudeWriteAttempt::Written => return !request_id.withdrawn.is_cancelled(),
+    let (delivery, failure) = match attempt {
+        ClaudeWriteAttempt::Written if request_id.withdrawn.is_cancelled() => {
+            return Err(ClaudeWriteDelivery::Indeterminate);
+        }
+        ClaudeWriteAttempt::Written => return Ok(()),
         ClaudeWriteAttempt::Failed {
             delivery: ClaudeWriteDelivery::Unsent,
             ..
-        } if request_id.withdrawn.is_cancelled() => return false,
-        ClaudeWriteAttempt::Failed { cause, .. } => cause,
+        } if request_id.withdrawn.is_cancelled() => return Err(ClaudeWriteDelivery::Unsent),
+        ClaudeWriteAttempt::Failed { cause, delivery } => (delivery, cause),
     };
     emit_driver_diagnostic(&DriverDiagnosticRecord {
         provider: DESCRIPTOR.provider_id(),
@@ -710,7 +726,7 @@ pub(crate) async fn answer_claude_request(
         ]),
     });
     channel.terminate().await;
-    false
+    Err(delivery)
 }
 
 // Keep the call id even if the provider omitted its description. A fork

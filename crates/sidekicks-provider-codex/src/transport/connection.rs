@@ -550,6 +550,22 @@ impl CodexAppServerConnection {
             })?
     }
 
+    /// Remaining bytes in the negotiated frame for optional context. Count the actual envelope
+    /// with the widest possible request id, since the writer has yet to reserve it.
+    pub(crate) fn request_room(&self, method: &str, params: &impl Serialize) -> usize {
+        let request = OutboundRequest {
+            jsonrpc: JSON_RPC_VERSION,
+            id: u64::MAX,
+            method,
+            params,
+        };
+        serde_json::to_vec(&request).map_or(0, |bytes| {
+            self.shared
+                .sent_message_byte_limit
+                .saturating_sub(bytes.len())
+        })
+    }
+
     async fn request_hooked<Params: Serialize + Sync>(
         &self,
         method: &str,

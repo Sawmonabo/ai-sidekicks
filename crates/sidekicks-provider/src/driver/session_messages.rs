@@ -426,6 +426,7 @@ pub trait TerminalSessionQueries {
         reference: SessionId,
         message: QueueItemId,
         prompt: bool,
+        recorded: Option<TerminalTurn>,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>>;
 
     /// Resolve a read position within one qualified conversation. The native
@@ -464,6 +465,7 @@ impl TerminalSessionQueries for super::contract::MockProviderDriver {
         _reference: SessionId,
         _message: QueueItemId,
         _prompt: bool,
+        _recorded: Option<TerminalTurn>,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
         unreachable!("terminal receipts need a terminal session")
     }

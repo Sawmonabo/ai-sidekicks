@@ -60,8 +60,8 @@ use sidekicks_provider::port::reviewer_denial::{
     DenialIntake, OpeningDelivery, ProviderReviewerDenial, ReviewerDenialPort,
 };
 use sidekicks_provider::port::session_message_reading_publisher::{
-    DeliveryBoundary, DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
-    SessionMessageReadingPublisher,
+    DeliveryBoundary, DeliveryNotes, NoteSubmission, SessionInboxMessage, SessionInboxRoute,
+    SessionMessageReading, SessionMessageReadingPublisher,
 };
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
 use sidekicks_provider::port::tool_traces::ToolTraces;
@@ -355,7 +355,7 @@ impl SessionMessageReadingPublisher for RecordingPorts {
     fn take_notes(
         &self,
         _session_id: SessionId,
-        _: DeliveryBoundary,
+        _: NoteSubmission,
     ) -> BoxFuture<'_, Result<Option<DeliveryNotes<'_>>, DriverError>> {
         Box::pin(async { Ok(None) })
     }

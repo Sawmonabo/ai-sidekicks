@@ -10,8 +10,8 @@ use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::port::run_state_publisher::RunStatePublisher;
 use sidekicks_provider::port::session_message_reading_publisher::{
-    DeliveryBoundary, DeliveryNotes, SessionInboxMessage, SessionInboxRoute, SessionMessageReading,
-    SessionMessageReadingPublisher,
+    DeliveryBoundary, DeliveryNotes, NoteSubmission, SessionInboxMessage, SessionInboxRoute,
+    SessionMessageReading, SessionMessageReadingPublisher,
 };
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::directory::list_feed::SessionListFeed;
@@ -297,12 +297,12 @@ impl SessionMessageReadingPublisher for SessionMessageService {
     fn take_notes(
         &self,
         session_id: SessionId,
-        boundary: DeliveryBoundary,
+        submission: NoteSubmission,
     ) -> futures::future::BoxFuture<
         '_,
         Result<Option<DeliveryNotes<'_>>, sidekicks_provider::driver::contract::error::DriverError>,
     > {
-        Box::pin(self.claim_notes(session_id, boundary))
+        Box::pin(self.claim_notes(session_id, submission))
     }
 
     fn publish(&self, reading: SessionMessageReading) {

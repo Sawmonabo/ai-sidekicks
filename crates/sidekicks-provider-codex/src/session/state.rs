@@ -23,6 +23,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
 use sidekicks_provider::driver::run_control::{PickedSkill, ResumeRunParams};
 use sidekicks_provider::driver::session_control::SelectedModel;
+use sidekicks_provider::port::session_message_reading_publisher::NoteReceipt;
 use sidekicks_provider::thread_frame_router::ThreadFrameRouterConfig;
 use tokio::sync::oneshot;
 
@@ -119,7 +120,8 @@ pub(crate) enum CodexSteerContent {
 /// One steer sent into a live turn that Codex has yet to echo.
 #[derive(Debug)]
 pub(crate) struct CodexUnechoedSteer {
-    receipt: Option<oneshot::Sender<()>>,
+    /// Settle only on an exact echo or a matching hook refusal.
+    pub(crate) receipt: Option<oneshot::Sender<NoteReceipt>>,
     /// Its place among the steers the turn took, which is its prompt's place among the turn's
     /// prompts after the opening.
     pub(crate) place: usize,
@@ -603,7 +605,7 @@ impl CodexUnechoedSteers {
         &mut self,
         message_id: QueueItemId,
         content: CodexSteerContent,
-    ) -> Option<oneshot::Receiver<()>> {
+    ) -> Option<oneshot::Receiver<NoteReceipt>> {
         let (receipt, echoed) = if matches!(
             content,
             CodexSteerContent::DeliveryNote | CodexSteerContent::Correction
@@ -644,7 +646,7 @@ impl CodexUnechoedSteers {
         let at = self.position(message_id)?;
         let steer = self.steers.remove(at);
         if let Some(receipt) = steer.receipt {
-            let _unheard = receipt.send(());
+            let _unheard = receipt.send(NoteReceipt::Accepted);
         }
         Some(steer.content)
     }

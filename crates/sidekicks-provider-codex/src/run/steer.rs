@@ -25,9 +25,13 @@ use sidekicks_provider::driver::message_handing::{
     HandMoment, MessageHanding, NextTurnHandMoment, PlanHandMoment,
 };
 use sidekicks_provider::driver::run_control::SteerTurnEndedError;
+use sidekicks_provider::port::session_message_reading_publisher::{
+    DeliveryBoundary, NoteReceipt, NoteSubmission, SessionMessageReadingPublisher,
+};
 use tokio::sync::oneshot;
 
 use crate::app_server_protocol::{TURN_STEER_METHOD, TurnSteerParams, UserInput};
+use crate::attachments::compose_codex_text_input;
 use crate::delivery::frames::{CodexPromptHookRun, CodexTurnEnding};
 use crate::input_limit::message_too_large_refusal;
 use crate::intervention::CodexSteerAcknowledgment;
@@ -75,7 +79,7 @@ pub(crate) struct CodexSteerSend {
     /// Dropped once this steer is answered, which lets the next one go.
     answered: oneshot::Sender<()>,
     /// A delivery note or correction waits for the exact prompt's echo.
-    echo_receipt: Option<oneshot::Receiver<()>>,
+    echo_receipt: Option<oneshot::Receiver<NoteReceipt>>,
 }
 
 /// What an ended turn's unechoed steers come to: those the person's own hook refused and the
@@ -222,6 +226,43 @@ pub(crate) async fn steer_codex_run(
     content: CodexSteerContent,
     input: impl Future<Output = Result<Vec<UserInput>, DriverError>>,
 ) -> Result<CodexSteerAcknowledgment, DriverError> {
+    let mut send = begin_steer(inbound, run_id, target, message_id, content).await?;
+    let echo = send.echo_receipt.take();
+    let sent = send_registered_codex_steer(inbound, send, input).await;
+    // A hook can still block an acknowledged steer. Dropping the turn or refusing the
+    // prompt closes the receipt, leaving the results queued for the next turn.
+    if let Some(echo) = echo
+        && matches!(sent, Ok(_) | Err(DriverError::Unanswered(_)))
+    {
+        let receipt = if content == CodexSteerContent::Correction {
+            // A missing or different turn is already unconfirmed. The approval
+            // owner reports the failure without waiting for an unrelated prompt.
+            if !matches!(&sent, Ok(reply) if reply.acknowledged_turn_id.as_ref() == Some(&reply.targeted_turn_id)) {
+                return sent;
+            }
+            // A provider can acknowledge the steer before running a prompt hook.
+            // Do not keep the original approval waiting on that hook indefinitely.
+            tokio::time::timeout(crate::transport::connection::CODEX_REQUEST_TIMEOUT, echo)
+                .await
+                .map_err(|_| receipt::unconfirmed(TURN_STEER_METHOD))?
+        } else {
+            echo.await
+        }
+        .map_err(|_| SteerTurnEndedError { run_id })?;
+        if receipt != NoteReceipt::Accepted {
+            return Err(SteerTurnEndedError { run_id }.into());
+        }
+    }
+    sent
+}
+
+async fn begin_steer(
+    inbound: &CodexSessionInboundSender,
+    run_id: RunId,
+    target: Option<crate::intervention::CodexSteerTarget>,
+    message_id: QueueItemId,
+    content: CodexSteerContent,
+) -> Result<CodexSteerSend, DriverError> {
     let (reply, replied) = oneshot::channel();
     let registered = if inbound
         .push(CodexSessionInbound::Call(CodexSessionCall::RegisterSteer {
@@ -239,31 +280,53 @@ pub(crate) async fn steer_codex_run(
         None
     };
     // A session whose task ended has no turn left to steer.
-    let mut send = registered.unwrap_or_else(|| Err(SteerTurnEndedError { run_id }.into()))?;
-    let echo = send.echo_receipt.take();
-    let sent = send_registered_codex_steer(inbound, send, input).await;
-    // A hook can still block an acknowledged steer. Dropping the turn or refusing the
-    // prompt closes the receipt, leaving the results queued for the next turn.
-    if let Some(echo) = echo
-        && matches!(sent, Ok(_) | Err(DriverError::Unanswered(_)))
-    {
-        if content == CodexSteerContent::Correction {
-            // A missing or different turn is already unconfirmed. The approval
-            // owner reports the failure without waiting for an unrelated prompt.
-            if !matches!(&sent, Ok(reply) if reply.acknowledged_turn_id.as_ref() == Some(&reply.targeted_turn_id)) {
-                return sent;
-            }
-            // A provider can acknowledge the steer before running a prompt hook.
-            // Do not keep the original approval waiting on that hook indefinitely.
-            tokio::time::timeout(crate::transport::connection::CODEX_REQUEST_TIMEOUT, echo)
-                .await
-                .map_err(|_| receipt::unconfirmed(TURN_STEER_METHOD))?
-        } else {
-            echo.await
-        }
-        .map_err(|_| SteerTurnEndedError { run_id })?;
+    registered.unwrap_or_else(|| Err(SteerTurnEndedError { run_id }.into()))
+}
+
+/// Reserve the exact note input only after registration has pinned the thread and turn.
+/// A lost echo leaves the submission on disk. Fails on a refused write or receipt error.
+pub(crate) async fn steer_notes(
+    inbound: &CodexSessionInboundSender,
+    run_id: RunId,
+    id: QueueItemId,
+    port: &dyn SessionMessageReadingPublisher,
+) -> Result<(), DriverError> {
+    let mut send = begin_steer(inbound, run_id, None, id, CodexSteerContent::DeliveryNote).await?;
+    // Never hold a claim while waiting for another note sender to finish.
+    if let Some(previous) = send.previous.take() {
+        previous.await;
     }
-    sent
+    let empty = send.params(vec![compose_codex_text_input(String::new())]);
+    let submission = NoteSubmission {
+        boundary: DeliveryBoundary::Tool,
+        provider: crate::DESCRIPTOR.provider_id(),
+        conversation: send.thread_id.clone(),
+        input: id.to_string(),
+        available_bytes: send.connection.request_room(TURN_STEER_METHOD, &empty),
+        receipts: Some(send.connection.clone()),
+    };
+    let notes = match port.take_notes(inbound.session_id(), submission).await {
+        Ok(Some(notes)) => notes,
+        other => {
+            withdraw_registration(inbound, send.turn_id, id);
+            return other.map(drop);
+        }
+    };
+    let echo = send
+        .echo_receipt
+        .take()
+        .expect("a delivery note registers an echo");
+    let sent = send_registered_codex_steer(inbound, send, async {
+        Ok(vec![compose_codex_text_input(notes.text)])
+    })
+    .await;
+    let receipt = if matches!(sent, Ok(_) | Err(DriverError::Unanswered(_))) {
+        echo.await.unwrap_or(NoteReceipt::Unconfirmed)
+    } else {
+        NoteReceipt::Refused
+    };
+    (notes.settle)(receipt).await?;
+    sent.map(drop)
 }
 
 /// Writes the steer `send` registered, off the session's task: waits for its `input`, writes it
@@ -292,15 +355,22 @@ pub(crate) async fn send_registered_codex_steer(
         Err(error) => (error, true),
     };
     if is_untaken {
-        // The session's task takes it back; one that ended has nothing to take back.
-        let _unheard = inbound
-            .push(CodexSessionInbound::Call(CodexSessionCall::WithdrawSteer {
-                turn_id,
-                message_id,
-            }))
-            .is_ok();
+        withdraw_registration(inbound, turn_id, message_id);
     }
     Err(error)
+}
+
+fn withdraw_registration(
+    inbound: &CodexSessionInboundSender,
+    turn_id: String,
+    message_id: QueueItemId,
+) {
+    let _unheard = inbound
+        .push(CodexSessionInbound::Call(CodexSessionCall::WithdrawSteer {
+            turn_id,
+            message_id,
+        }))
+        .is_ok();
 }
 
 /// Takes back a steer Codex did not take, on the session's task: it is no longer waited for on
@@ -394,10 +464,13 @@ pub(crate) fn take_blocked_codex_steers(
     };
     let mut refused = Vec::new();
     let mut blocked_steered_words = Vec::new();
-    unechoed.steers.retain(|steer| {
+    unechoed.steers.retain_mut(|steer| {
         let Some(Some(words)) = prompts.get(steer.place + 1) else {
             return true;
         };
+        if let Some(receipt) = steer.receipt.take() {
+            let _unheard = receipt.send(NoteReceipt::Refused);
+        }
         match steer.content {
             CodexSteerContent::Message | CodexSteerContent::Build => {
                 refused.push((steer.message_id, read_provider_words(words)));
@@ -431,24 +504,30 @@ pub(crate) fn take_blocked_codex_steers(
     }
 }
 
+impl CodexSteerSend {
+    fn params(&self, input: Vec<UserInput>) -> TurnSteerParams {
+        TurnSteerParams {
+            thread_id: self.thread_id.clone(),
+            input,
+            expected_turn_id: self.targeted_turn_id.clone(),
+            client_user_message_id: Some(self.message_id.to_string()),
+            additional_context: None,
+            responsesapi_client_metadata: None,
+            responsesapi_client_metadata_patch: None,
+        }
+    }
+}
+
 // Writes a registered steer with `input` once the steer before it was answered.
 async fn send_codex_steer(
     inbound: &CodexSessionInboundSender,
     send: CodexSteerSend,
     input: Vec<UserInput>,
 ) -> Result<CodexSteerAcknowledgment, CodexError> {
+    let params = send.params(input);
     if let Some(previous) = send.previous {
         previous.await;
     }
-    let params = TurnSteerParams {
-        thread_id: send.thread_id.clone(),
-        input,
-        expected_turn_id: send.targeted_turn_id.clone(),
-        client_user_message_id: Some(send.message_id.to_string()),
-        additional_context: None,
-        responsesapi_client_metadata: None,
-        responsesapi_client_metadata_patch: None,
-    };
     if let Some(held) = &send.held {
         let _payer = held.hold_steer(&send.connection)?;
         let pending = inbound.answer_echo.expect(

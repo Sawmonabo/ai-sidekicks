@@ -233,6 +233,31 @@ impl SessionMessageService {
                 SessionMessageState::Queued | SessionMessageState::Replied => return Ok(()),
             }
         }
+        if send.is_terminal_target
+            && let Some(record) = &send.turn_record
+        {
+            // A previously observed message can still lack opening evidence.
+            // Use its original provider, home and native thread even after unload.
+            let Ok(turn) = serde_json::from_str::<TerminalTurn>(record) else {
+                return Ok(());
+            };
+            if !message
+                || context.selected_conversation != Some(turn.reference)
+                || (!send.by_person && target != turn.reference)
+                || context
+                    .source
+                    .peer_id()
+                    .is_none_or(|id| id == turn.reference || id == target)
+            {
+                return Ok(());
+            }
+            let driver = self.directory.providers.lookup(&turn.provider)?;
+            receipt = Some(
+                driver
+                    .terminal_message_receipt(turn.reference, id, message, Some(turn))
+                    .await?,
+            );
+        }
         let receipt = match receipt {
             Some(receipt) => receipt,
             None => {
@@ -312,7 +337,7 @@ impl SessionMessageService {
                 return Ok(SessionMessageReceipt::Unconfirmed);
             };
             return Ok(driver
-                .terminal_message_receipt(reference, id, message)
+                .terminal_message_receipt(reference, id, message, None)
                 .await?);
         }
         // A first prompt may have had no conversation yet. Its own

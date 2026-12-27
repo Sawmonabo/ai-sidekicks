@@ -26,7 +26,7 @@ use sidekicks_provider::driver::session_control::ProviderSessionHandle;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::session_message_reading_publisher::{
-    DeliveryBoundary, SessionMessageReadingPublisher,
+    DeliveryBoundary, NoteReceipt, NoteSubmission, SessionMessageReadingPublisher,
 };
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
@@ -448,27 +448,54 @@ impl CodexRunStart {
             .readings
             .as_ref()
             .and_then(|port| port.port());
-        let notes =
-            match readings.filter(|port| port.has_notes(session_id, DeliveryBoundary::Prompt)) {
-                Some(port) => port
-                    .take_notes(session_id, DeliveryBoundary::Prompt)
-                    .await
-                    .map_err(CodexError::Driver)?,
-                None => None,
-            };
         let mut send = self.begin_turn(hold, inbound, begin, deadline).await?;
         let params = send
             .params
             .as_mut()
             .expect("a run's own turn carries its params");
-        // The turn's saved opening is the original message, so a retry cannot repeat a note.
-        let receipt = notes.map(|notes| {
-            params.input.insert(0, compose_codex_text_input(notes.text));
-            notes.acknowledge
-        });
+        if let Some(held) = &answer {
+            params.client_user_message_id = Some(held.answer.message_id.to_string());
+        }
+        // Only a named lead input can carry results. Wait until the thread and actual frame
+        // are known. Keep the original opening unchanged for a faster-model retry.
+        let receipt = if let Some(port) =
+            readings.filter(|port| port.has_notes(session_id, DeliveryBoundary::Prompt))
+            && let Some(input) = params.client_user_message_id.clone()
+            && !withdrawn.is_cancelled()
+        {
+            params
+                .input
+                .insert(0, compose_codex_text_input(String::new()));
+            let available_bytes = send.connection.request_room(TURN_START_METHOD, params);
+            params.input.remove(0);
+            let submission = NoteSubmission {
+                boundary: DeliveryBoundary::Prompt,
+                provider: crate::DESCRIPTOR.provider_id(),
+                conversation: send.thread_id.clone(),
+                input,
+                available_bytes,
+                receipts: Some(send.connection.clone()),
+            };
+            match port.take_notes(session_id, submission).await {
+                Ok(Some(notes)) => {
+                    params.input.insert(0, compose_codex_text_input(notes.text));
+                    Some(notes.settle)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn std::error::Error + 'static),
+                        %session_id,
+                        "could not reserve delivery notes for the next prompt"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let outcome = if let Some(held) = &answer {
             let key = held.answer.message_id;
-            params.client_user_message_id = Some(key.to_string());
             let pending = inbound
                 .answer_echo
                 .expect(&send.thread_id, None, key, run_id, &held.answer.hand)
@@ -526,17 +553,21 @@ impl CodexRunStart {
                 .await;
             CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD)
         };
-        let sent = !matches!(outcome, CodexTurnStartOutcome::NotStarted(_));
-        if sent && let Some(held) = answer {
+        let received = match &outcome {
+            CodexTurnStartOutcome::Started { .. } => NoteReceipt::Accepted,
+            CodexTurnStartOutcome::NotStarted(_) => NoteReceipt::Refused,
+            CodexTurnStartOutcome::Unclear(_) => NoteReceipt::Unconfirmed,
+        };
+        if received != NoteReceipt::Refused
+            && let Some(held) = answer
+        {
             held.answer.mark_fallback_sent();
         }
         let settled = self
             .settle_turn(inbound, run_id, send.accepted, outcome)
             .await;
-        // Retain notes for a retry only if no turn could have started.
-        if sent
-            && let Some(receipt) = receipt
-            && let Err(error) = receipt.await
+        if let Some(settle) = receipt
+            && let Err(error) = settle(received).await
         {
             tracing::error!(
                 error = &error as &(dyn std::error::Error + 'static),

@@ -4,8 +4,11 @@
 //! provider's ids are untrusted, so each is kept as the provider wrote it. A reading made before
 //! the publisher is registered is dropped.
 
+use std::sync::Arc;
+
 use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 
@@ -20,13 +23,64 @@ pub enum DeliveryBoundary {
     Tool,
 }
 
-/// The sender's outstanding delivery results, claimed by one turn boundary. Dropping an
-/// unaccepted batch leaves it available to a later boundary.
+/// One physical input, after the driver selected its actual conversation.
+pub struct NoteSubmission {
+    /// Whether this input can take a workflow post.
+    pub boundary: DeliveryBoundary,
+    /// Driver submitting the notes.
+    pub provider: ProviderId,
+    /// The original native thread or conversation.
+    pub conversation: String,
+    /// The exact input or hook request being answered.
+    pub input: String,
+    /// Bytes left for the escaped text inside its JSON string.
+    pub available_bytes: usize,
+    /// The original conversation's receipts, if the driver can read them.
+    pub receipts: Option<Arc<dyn NoteReceipts>>,
+}
+
+/// The input and its exact note text, without keeping a second copy of the text.
+pub struct NoteProof {
+    /// The client id on the input.
+    pub input: String,
+    /// Fingerprint of the notes submitted with it.
+    pub digest: String,
+}
+
+impl NoteProof {
+    /// Hash the unescaped text block as the driver sends and reads it.
+    pub fn digest(text: &str) -> String {
+        blake3::hash(text.as_bytes()).to_hex().to_string()
+    }
+}
+
+/// How a provider settled one batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteReceipt {
+    /// The provider took this input.
+    Accepted,
+    /// The provider refused the input or no part of it left the driver.
+    Refused,
+    /// Keep the claim until its original input can be verified.
+    Unconfirmed,
+}
+
+/// The history reader for the conversation receiving the next prompt.
+pub trait NoteReceipts: Send + Sync {
+    /// Check the original inputs in order. Fails if native history is unavailable.
+    fn check<'a>(
+        &'a self,
+        conversation: &'a str,
+        notes: Vec<NoteProof>,
+    ) -> BoxFuture<'a, Result<Vec<NoteReceipt>, DriverError>>;
+}
+
+/// Outstanding delivery results reserved on disk for one specific input.
 pub struct DeliveryNotes<'a> {
     /// The result words and any posted files, in delivery order.
     pub text: String,
-    /// Run only after the provider takes the notes. A failed receipt is a storage error.
-    pub acknowledge: BoxFuture<'a, Result<(), DriverError>>,
+    /// Settle this submission only. A failed receipt is a storage error.
+    pub settle: Box<dyn FnOnce(NoteReceipt) -> BoxFuture<'a, Result<(), DriverError>> + Send + 'a>,
 }
 
 /// One thing the provider told of a message between sessions, each message named by the id the
@@ -202,7 +256,7 @@ pub trait SessionMessageReadingPublisher: Send + Sync {
     fn take_notes(
         &self,
         session_id: SessionId,
-        boundary: DeliveryBoundary,
+        submission: NoteSubmission,
     ) -> BoxFuture<'_, Result<Option<DeliveryNotes<'_>>, DriverError>>;
 
     /// Take one reading without blocking the provider's stream.

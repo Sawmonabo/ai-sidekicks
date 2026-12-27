@@ -22,6 +22,7 @@ pub(super) struct TerminalReceipt {
     pub(super) message: String,
     pub(super) prompt: bool,
     pub(super) known: Option<(String, bool)>,
+    pub(super) observed: Option<String>,
     pub(super) readings: TerminalReadings,
 }
 
@@ -34,14 +35,14 @@ impl TerminalReceipt {
             .terminal_conversations()
             .listen_status_changes();
         let first = self.inspect().await;
-        let mut observed = match &first {
-            SessionMessageReceipt::OpeningUnconfirmed { turn_record } if self.prompt => {
-                Some(turn_record.clone())
-            }
-            SessionMessageReceipt::Unconfirmed => None,
-            _ => return first,
-        };
         let mut watch = self.clone();
+        match &first {
+            SessionMessageReceipt::OpeningUnconfirmed { turn_record } if self.prompt => {
+                watch.remember(turn_record);
+            }
+            SessionMessageReceipt::Unconfirmed => {}
+            _ => return first,
+        }
         self.service.dependencies().tasks.spawn(async move {
             loop {
                 tokio::select! {
@@ -77,10 +78,9 @@ impl TerminalReceipt {
                 let receipt = watch.inspect().await;
                 match &receipt {
                     SessionMessageReceipt::Unconfirmed => continue,
-                    SessionMessageReceipt::Absent if observed.is_some() => continue,
                     SessionMessageReceipt::OpeningUnconfirmed { turn_record } if watch.prompt => {
-                        if observed.is_none() {
-                            observed = Some(turn_record.clone());
+                        if watch.observed.is_none() {
+                            watch.remember(turn_record);
                             watch.publish(receipt, None, &watch.service.dependencies().tasks);
                         }
                     }
@@ -94,6 +94,12 @@ impl TerminalReceipt {
         first
     }
 
+    fn remember(&mut self, record: &str) {
+        let turn: TerminalTurn =
+            serde_json::from_str(record).expect("terminal history serialized this turn");
+        self.observed = Some(turn.turn);
+    }
+
     async fn inspect(&self) -> SessionMessageReceipt {
         let result = async {
             let connection = self.service.connection()?;
@@ -103,6 +109,7 @@ impl TerminalReceipt {
                 self.service.conversation_reference(&self.thread),
                 &self.message,
                 self.known.as_ref().map(|(id, opens)| (id.as_str(), *opens)),
+                self.observed.as_deref(),
             )
             .await
         }

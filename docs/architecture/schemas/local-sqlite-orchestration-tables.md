@@ -242,12 +242,15 @@ CREATE INDEX idx_open_sends_source ON session_open_sends(source_session_id);
 CREATE INDEX idx_open_sends_target ON session_open_sends(target_session_id);
 
 -- A delivery outcome or conversion note can reach a tool boundary. A workflow result
--- belongs to the next lead prompt. Neither kind starts a turn. Acknowledgment removes
--- just the rows accepted at that boundary, including after delivery resumes on restart.
+-- belongs to a lead prompt. Neither kind starts a turn. Before writing, reserve the exact
+-- batch by submission id, provider, conversation, input and text digest. Acceptance removes
+-- those rows. A definite refusal releases them. Unknown delivery keeps the reservation
+-- across restart until that conversation's receipt can settle the original input.
 CREATE TABLE session_delivery_notes (
   sequence           INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id         TEXT NOT NULL,
   note               TEXT,
+  submission         TEXT CHECK (submission IS NULL OR json_valid(submission)),
   workflow_event_id  TEXT UNIQUE REFERENCES session_events(id) ON DELETE CASCADE,
   CHECK ((note IS NULL) <> (workflow_event_id IS NULL))
 ) STRICT;

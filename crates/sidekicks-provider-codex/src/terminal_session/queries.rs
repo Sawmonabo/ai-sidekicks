@@ -128,9 +128,21 @@ impl TerminalSessionQueries for CodexDriver {
         reference: SessionId,
         message: QueueItemId,
         prompt: bool,
+        recorded: Option<TerminalTurn>,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
         async move {
-            let (service, thread) = terminal_service(self, &reference.to_string(), None).await?;
+            if recorded
+                .as_ref()
+                .is_some_and(|turn| !turn.belongs_to(reference, &crate::DESCRIPTOR.provider_id()))
+            {
+                return Ok(SessionMessageReceipt::Unconfirmed);
+            }
+            let (service, thread) = terminal_service(
+                self,
+                &reference.to_string(),
+                recorded.as_ref().map(|turn| turn.conversation.as_str()),
+            )
+            .await?;
             Ok(super::receipts::TerminalReceipt {
                 registry: Arc::clone(&self.registry),
                 service,
@@ -138,6 +150,7 @@ impl TerminalSessionQueries for CodexDriver {
                 message: message.to_string(),
                 prompt,
                 known: None,
+                observed: recorded.map(|turn| turn.turn),
                 readings: Arc::clone(&self.ports.session_message_readings),
             }
             .read()

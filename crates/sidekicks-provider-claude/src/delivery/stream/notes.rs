@@ -2,13 +2,17 @@
 
 use std::error::Error;
 
-use sidekicks_provider::port::session_message_reading_publisher::DeliveryBoundary;
+use sidekicks_provider::driver::import::terminal::READ_PAGE_MAX_BYTES;
+use sidekicks_provider::port::session_message_reading_publisher::{
+    DeliveryBoundary, NoteReceipt, NoteSubmission,
+};
 
 use super::ClaudeDeliveryStream;
-use crate::hooks::callbacks::answer_claude_request;
+use crate::hooks::callbacks::write_claude_answer;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::inbound::ClaudeInboundRequestId;
+use crate::session::transport::user_message::ClaudeWriteDelivery;
 
 impl ClaudeDeliveryStream {
     /// Answer even if the store failed. Only a written answer consumes its notes.
@@ -26,9 +30,24 @@ impl ClaudeDeliveryStream {
         };
         let port = self.dependencies.session_message_readings.port();
         let notes = match port.filter(|port| {
-            live.spawn_bound_legs.agent.is_none() && port.has_notes(session_id, boundary)
+            live.spawn_bound_legs.agent.is_none()
+                && !request_id.withdrawn.is_cancelled()
+                && port.has_notes(session_id, boundary)
         }) {
-            Some(port) => match port.take_notes(session_id, boundary).await {
+            Some(port) => match port
+                .take_notes(
+                    session_id,
+                    NoteSubmission {
+                        boundary,
+                        provider: crate::DESCRIPTOR.provider_id(),
+                        conversation: live.provider_session_id.clone(),
+                        input: request_id.wire.clone(),
+                        available_bytes: READ_PAGE_MAX_BYTES,
+                        receipts: None,
+                    },
+                )
+                .await
+            {
                 Ok(notes) => notes,
                 Err(error) => {
                     tracing::error!(
@@ -47,20 +66,25 @@ impl ClaudeDeliveryStream {
                     hook_event_name,
                     context: notes.text,
                 },
-                Some(notes.acknowledge),
+                Some(notes.settle),
             ),
             None => (ClaudeHookAnswer::Pass, None),
         };
-        if answer_claude_request(
+        let written = write_claude_answer(
             &*live.channel,
             &session_id,
             &live.admitted_provider_account_id(),
             request_id,
             &answer,
         )
-        .await
-            && let Some(receipt) = receipt
-            && let Err(error) = receipt.await
+        .await;
+        let outcome = match written {
+            Ok(()) => NoteReceipt::Accepted,
+            Err(ClaudeWriteDelivery::Unsent) => NoteReceipt::Refused,
+            Err(ClaudeWriteDelivery::Indeterminate) => NoteReceipt::Unconfirmed,
+        };
+        if let Some(settle) = receipt
+            && let Err(error) = settle(outcome).await
         {
             tracing::error!(
                 error = &error as &(dyn Error + 'static),

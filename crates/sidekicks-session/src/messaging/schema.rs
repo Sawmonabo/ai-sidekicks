@@ -190,6 +190,7 @@ CREATE TABLE session_delivery_notes (
   sequence           INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id         TEXT NOT NULL,
   note               TEXT,
+  submission         TEXT CHECK (submission IS NULL OR json_valid(submission)),
   workflow_event_id  TEXT UNIQUE REFERENCES {SESSION_EVENTS_TABLE}(id) ON DELETE CASCADE,
   CHECK ((note IS NULL) <> (workflow_event_id IS NULL))
 ) STRICT;

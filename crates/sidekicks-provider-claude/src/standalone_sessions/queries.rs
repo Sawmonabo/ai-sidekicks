@@ -212,8 +212,14 @@ impl TerminalSessionQueries for ClaudeDriver {
         reference: SessionId,
         message: QueueItemId,
         _prompt: bool,
+        recorded: Option<TerminalTurn>,
     ) -> BoxFuture<'_, Result<SessionMessageReceipt, DriverError>> {
         async move {
+            // Claude has no intermediate opening receipt. Only its current
+            // listing can authorize a first lookup.
+            if recorded.is_some() {
+                return Ok(SessionMessageReceipt::Unconfirmed);
+            }
             let Some(target) = self.terminal_entry(&reference.to_string(), None).await? else {
                 return Ok(SessionMessageReceipt::Unconfirmed);
             };

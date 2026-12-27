@@ -305,6 +305,7 @@ async fn deliver_and_publish(
         message: message_id,
         prompt,
         known: known.map(|id| (id, ended.is_some())),
+        observed: None,
         readings: Arc::clone(readings),
     };
     let receipt = if echoed {

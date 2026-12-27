@@ -14,16 +14,14 @@ use sidekicks_provider::port::plan::{ProviderPlan, mint_plan_id};
 use sidekicks_provider::port::question::ProviderQuestion;
 use sidekicks_provider::port::session_message_reading_publisher::DeliveryBoundary;
 
-use crate::attachments::compose_codex_text_input;
 use crate::delivery::frames::CodexFrameEffects;
 use crate::delivery::rows::CodexRowRun;
 use crate::lifecycle::CodexDriverParts;
 use crate::run::start::record::CodexSessionDisposal;
-use crate::run::steer::steer_codex_run;
+use crate::run::steer::steer_notes;
 use crate::run::turn_end_waiters::CodexRecordExit;
 use crate::server_requests::CodexAskKind;
 use crate::session::lifecycle_call::let_go_codex_session_record;
-use crate::session::state::CodexSteerContent;
 
 /// The link to the session pieces, set once they are composed.
 #[derive(Default)]
@@ -188,26 +186,9 @@ impl CodexDriverParts {
         let slots = Arc::clone(&self.slots);
         self.tasks.spawn(async move {
             let send = async {
-                let Some(notes) = port.take_notes(session_id, DeliveryBoundary::Tool).await? else {
-                    return Ok(());
-                };
                 let inbound = slots.require_live(session_id)?;
                 let id = QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
-                let sent = steer_codex_run(
-                    &inbound,
-                    run_id,
-                    None,
-                    id,
-                    CodexSteerContent::DeliveryNote,
-                    async { Ok(vec![compose_codex_text_input(notes.text)]) },
-                )
-                .await;
-                // A note whose request went unanswered can still have reached the model.
-                // The steer waits for the echo in either case.
-                if matches!(sent, Ok(_) | Err(DriverError::Unanswered(_))) {
-                    notes.acknowledge.await?;
-                }
-                sent.map(drop)
+                steer_notes(&inbound, run_id, id, port.as_ref()).await
             };
             if let Err(error) = send.await
                 && !matches!(error, DriverError::SteerTurnEnded(_))
