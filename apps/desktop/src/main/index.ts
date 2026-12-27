@@ -51,6 +51,7 @@ import {
 import { installAppLinkHandler } from "./services/app-link.js";
 import { createCrashReporterDependencies, startCrashReporter } from "./services/crash-reporter.js";
 import { DaemonLink } from "./services/daemon/link/status.js";
+import { PREVIEW_MENU_TRIGGER_SETS } from "@ai-sidekicks/contracts/preview/page-host";
 import { PreviewPages } from "./services/preview/pages.js";
 import { ClientHelperProcess } from "./services/daemon/client/process.js";
 import { startClientHelper } from "./services/daemon/client/start.js";
@@ -408,6 +409,7 @@ function startApplication(
       });
       const clipboardCopies = createClipboardCopies(operatingSystem);
       const previewPages = new PreviewPages({
+        menuTriggers: PREVIEW_MENU_TRIGGER_SETS[operatingSystem.platform],
         copyLink: (text, sender) => clipboardCopies.copyToClipboard({ content: { text } }, sender),
         keyboard: KEYBOARD_INPUT_RULES[operatingSystem.platform],
         link: daemonLink,

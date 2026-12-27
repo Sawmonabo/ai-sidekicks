@@ -17,6 +17,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::screencast::DeviceInput;
 use crate::tools::{Admission, Expired};
 
 /// A browser operation can fail at either host, in transit or in the page itself.
@@ -27,7 +28,12 @@ pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 type Reply = std::result::Result<Box<RawValue>, String>;
 type BeforeSend<'a> = Box<dyn FnOnce() -> Result<()> + Send + 'a>;
 /// Sends one complete debugger message, without its transport framing.
-pub(crate) type SendFrame = dyn for<'a> Fn(String, Option<PreviewInputMessageId>, BeforeSend<'a>) -> BoxFuture<'a, Result<()>>
+pub(crate) type SendFrame = dyn for<'a> Fn(
+        String,
+        Option<PreviewInputMessageId>,
+        bool,
+        BeforeSend<'a>,
+    ) -> BoxFuture<'a, Result<()>>
     + Send
     + Sync;
 
@@ -109,6 +115,7 @@ impl Drop for Connection {
 }
 
 struct Signals {
+    connection: Weak<Connection>,
     input: Arc<crate::input_owner::Owner>,
     snapshots: crate::snapshot::Snapshots,
     events: Arc<crate::tools::events::Events>,
@@ -164,6 +171,22 @@ impl Routing {
             };
             return downloads.observe(connection, method, &event, owner.as_deref());
         }
+        if frame.method == Some("Target.detachedFromTarget")
+            && frame.session_id.is_none()
+            && let Some(params) = frame.params
+        {
+            let params: Value = serde_json::from_str(params.get())?;
+            if let Some(load) = lock(&self.loads)
+                .remove(field(&params, "sessionId")?)
+                .and_then(|entry| entry.upgrade())
+            {
+                load.events.cast.end();
+                if self.downloads.get().is_none() {
+                    self.closed.cancel();
+                }
+            }
+            return Ok(());
+        }
         if let Some(id) = frame.id {
             if let Some(reply) = lock(&self.replies).remove(&id) {
                 let answer = frame.result.map(ToOwned::to_owned).ok_or_else(|| {
@@ -182,6 +205,9 @@ impl Routing {
             }
         {
             let params: Value = serde_json::from_str(params.get())?;
+            if method == "Page.frameNavigated" {
+                load.input.dismiss();
+            }
             if method == "Target.attachedToTarget" && params["targetInfo"]["type"] == "iframe" {
                 let child = field(&params, "sessionId")?;
                 lock(&self.loads).insert(child.to_owned(), Arc::downgrade(&load));
@@ -204,6 +230,29 @@ impl Routing {
                     | "Runtime.executionContextsCleared"
             ) {
                 load.snapshots.observe(session, method, &params);
+            }
+            if method == "Target.attachedToTarget"
+                && params["targetInfo"]["type"] == "iframe"
+                && let Some(connection) = load.connection.upgrade()
+            {
+                let child = field(&params, "sessionId")?.to_owned();
+                let signals = Arc::clone(&load);
+                tokio::spawn(async move {
+                    let installed = signals
+                        .snapshots
+                        .prepare_session(&connection, &child, None)
+                        .await;
+                    // A failed or racing setup must never strand a frame at startup.
+                    let resumed = connection
+                        .call(Some(&child), "Runtime.runIfWaitingForDebugger", json!({}))
+                        .await;
+                    if let Err(error) = installed.and(resumed) {
+                        tracing::debug!(
+                            error = error.as_ref(),
+                            "The child frame left during setup"
+                        );
+                    }
+                });
             }
             if method != "Page.lifecycleEvent" {
                 if load.events.observe(session, method, params)?
@@ -303,7 +352,7 @@ impl Connection {
     pub(crate) fn pipe(reader: PipeChildReader, mut writer: PipeChildWriter) -> Arc<Self> {
         let (outbound, mut messages) = mpsc::channel::<String>(8);
         let connection = Self::new(
-            Box::new(move |message, _input, check| {
+            Box::new(move |message, _input, _viewport, check| {
                 let outbound = outbound.clone();
                 Box::pin(async move {
                     let slot = outbound
@@ -348,6 +397,14 @@ impl Connection {
         });
     }
 
+    /// A visible pane keeps the shared pipe process alive even without tool commands.
+    pub(crate) fn streaming(&self) -> bool {
+        lock(&self.routing.loads)
+            .values()
+            .filter_map(Weak::upgrade)
+            .any(|signals| signals.events.cast.active())
+    }
+
     /// Wake pending calls and history reads as soon as their debugger disappears.
     pub(crate) fn close(&self) {
         self.routing.closed.cancel();
@@ -389,6 +446,34 @@ impl Connection {
         admission: Option<&Admission<'_>>,
         accepted: impl FnOnce() -> Result<()> + Send,
     ) -> Result<Value> {
+        self.dispatch(session, method, params, admission, None, accepted)
+            .await
+    }
+
+    /// Send device input through the usual single writer and authorize its exact viewer
+    /// only after waiting for capacity.
+    pub(crate) async fn device(
+        &self,
+        session: &str,
+        method: &str,
+        params: Value,
+        device: &DeviceInput,
+    ) -> Result<Value> {
+        self.dispatch(Some(session), method, params, None, Some(device), || {
+            device.check()
+        })
+        .await
+    }
+
+    async fn dispatch(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+        admission: Option<&Admission<'_>>,
+        device: Option<&DeviceInput>,
+        accepted: impl FnOnce() -> Result<()> + Send,
+    ) -> Result<Value> {
         let dispatch = Dispatch::new(admission);
         let call = async {
             let _permit = self.available.acquire().await?;
@@ -407,15 +492,26 @@ impl Connection {
                 id,
                 routing: &self.routing,
             };
-            let input = (method.starts_with("Input.") && method != "Input.setInterceptDrags"
-                || method == "DOM.setFileInputFiles"
-                || params["userGesture"] == true)
-                .then(|| {
-                    PreviewInputMessageId::new(mint_uuid_v7().to_string()).expect("input UUID")
-                });
+            let input = device.map(|device| device.message_id.clone()).or_else(|| {
+                (method.starts_with("Input.") && method != "Input.setInterceptDrags"
+                    || method == "DOM.setFileInputFiles"
+                    || (method == "Page.setInterceptFileChooserDialog"
+                        && params["enabled"] == true
+                        && session.is_some_and(|id| {
+                            lock(&self.routing.loads)
+                                .get(id)
+                                .and_then(Weak::upgrade)
+                                .is_some_and(|load| load.input.acting())
+                        }))
+                    || params["userGesture"] == true)
+                    .then(|| {
+                        PreviewInputMessageId::new(mint_uuid_v7().to_string()).expect("input UUID")
+                    })
+            });
             (self.write)(
                 message,
                 input.clone(),
+                device.is_some(),
                 Box::new(|| {
                     if self.closed() {
                         return Err("The browser closed.".into());
@@ -428,7 +524,7 @@ impl Connection {
                             .get(session)
                             .and_then(Weak::upgrade)
                     {
-                        load.input.sent(input);
+                        load.input.sent(input, device);
                     }
                     Ok(())
                 }),
@@ -459,6 +555,7 @@ impl Connection {
             .await?;
         let session = field(&answer, "sessionId")?.to_owned();
         let load = Arc::new(Signals {
+            connection: Arc::downgrade(self),
             input: Arc::default(),
             snapshots: crate::snapshot::Snapshots::default(),
             events: Arc::new(crate::tools::events::Events::new(self, session.clone())),
@@ -477,7 +574,9 @@ impl Connection {
         page.send("Page.enable", json!({})).await?;
         page.send("Page.setLifecycleEventsEnabled", json!({"enabled":true}))
             .await?;
-        page.commands(None).prepare_snapshots().await?;
+        page.snapshots()
+            .prepare_session(self, &page.session, Some(page.events()))
+            .await?;
         Ok(page)
     }
 }
@@ -537,12 +636,35 @@ pub(crate) struct Page {
 
 impl Drop for Page {
     fn drop(&mut self) {
+        self.load.events.cast.end();
         let owner = Arc::downgrade(&self.load);
         lock(&self.connection.routing.loads).retain(|_, entry| !entry.ptr_eq(&owner));
     }
 }
 
 impl Page {
+    /// Claim the next picker or delayed download for the complete admitted call.
+    pub(crate) async fn begin_action(
+        &self,
+        admission: Option<&Admission<'_>>,
+    ) -> Result<crate::input_owner::Action<'_>> {
+        let guard = self.input_owner().begin();
+        if self.headless.is_some() || self.events().modal().is_some() {
+            self.input_owner().sent(
+                PreviewInputMessageId::new(mint_uuid_v7().to_string()).expect("input UUID"),
+                None,
+            );
+        } else {
+            self.commands(admission)
+                .send(
+                    "Page.setInterceptFileChooserDialog",
+                    json!({"enabled":true}),
+                )
+                .await?;
+        }
+        Ok(guard)
+    }
+
     /// One action at a time owns the inputs across this page's frames.
     pub(crate) fn input_owner(&self) -> &Arc<crate::input_owner::Owner> {
         &self.load.input

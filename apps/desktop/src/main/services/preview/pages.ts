@@ -1,5 +1,6 @@
 import type { Session } from "electron";
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
+import type { PreviewMenuTriggerSet } from "@ai-sidekicks/contracts/preview/page-host";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { OpenWindows } from "#main/windows/registry.js";
 import type { KeyboardInputRules } from "#shared/chord.js";
@@ -18,6 +19,7 @@ import type { CopyLink } from "./menu.js";
 import { HostedPage } from "./page.js";
 
 interface PageOptions {
+  readonly menuTriggers: PreviewMenuTriggerSet;
   readonly copyLink: CopyLink;
   readonly keyboard: KeyboardInputRules;
   readonly link: DaemonLink;
@@ -45,7 +47,10 @@ export class PreviewPages implements BrowserPlacementBridge {
       const epoch = ++this.#epoch;
       if (this.#client) {
         this.#client = undefined;
-        for (const page of this.#pages.values()) page.debugger.disconnect();
+        for (const page of this.#pages.values()) {
+          if (page.streamedSignIn) this.#discard(page);
+          else page.debugger.disconnect();
+        }
       }
       if (!client) return;
       this.#client = client;
@@ -147,7 +152,7 @@ export class PreviewPages implements BrowserPlacementBridge {
         const page = this.#pages.get(pageId);
         if (page && page.sessionId !== sessionId)
           throw new Error("That Preview page belongs to another session.");
-        if (page && ifHidden && !page.canRelease(ifHidden)) {
+        if (page && ifHidden && (sessionId === undefined || !page.canRelease(ifHidden))) {
           page.reportVisibility();
           return { closed: false };
         }
@@ -158,7 +163,8 @@ export class PreviewPages implements BrowserPlacementBridge {
         const { pageId, origin } = request.params;
         const page = this.#open(partition, pageId, undefined);
         try {
-          await page.signIn(origin);
+          if (request.params.streamed) await page.prepareStreamedSignIn();
+          else await page.signIn(origin);
           await this.#report(page, client);
           return { received: true };
         } catch (error) {
@@ -166,10 +172,20 @@ export class PreviewPages implements BrowserPlacementBridge {
           throw error;
         }
       }
+      case "preview.page.edit": {
+        const page = this.#pages.get(request.params.pageId);
+        if (!page) throw new Error("The Preview page closed.");
+        await page.debugger.triggers.edit(request.params);
+        return { applied: true };
+      }
       case "preview.page.debugger.send": {
         const page = this.#pages.get(request.params.pageId);
         if (!page) throw new Error("The Preview page closed.");
-        page.debugger.dispatch(request.params.message, request.params.inputId);
+        page.debugger.dispatch(
+          request.params.message,
+          request.params.inputId,
+          request.params.viewportInput === true,
+        );
         return { received: true };
       }
       case "preview.page.cookie.list":
@@ -208,6 +224,7 @@ export class PreviewPages implements BrowserPlacementBridge {
     }
     const { onFailure } = this.#options;
     const page = new HostedPage({
+      menuTriggers: this.#options.menuTriggers,
       copyLink: this.#options.copyLink,
       keyboard: this.#options.keyboard,
       client: () => this.#client,

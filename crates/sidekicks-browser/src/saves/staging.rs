@@ -78,8 +78,15 @@ impl Staging {
     }
 
     /// Chromium writes each item directly under this folder's random file id.
-    pub(crate) fn folder(&self) -> &Path {
+    pub fn folder(&self) -> &Path {
         &self.0.path
+    }
+
+    /// Open an unnamed receipt for a remote save, anchored to the verified transfer folder.
+    pub fn temporary_file(&self) -> std::io::Result<File> {
+        self.0
+            .held
+            .temporary_file(self.folder(), Path::new(&mint_uuid_v7().to_string()))
     }
 
     pub(super) async fn discard(&self, id: &str) -> Result<()> {

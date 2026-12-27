@@ -30,7 +30,7 @@ The Preview pane and the machine-wide Browser page are served by two daemon JSON
 | `browser.siteData.forget` | `mutation` | `BrowserSiteRequest` → `BrowserSiteDataForgetResponse` | `Forget`: one site's full erase — cookies, storage, cache and service workers — across its registrable domain |
 | `browser.siteData.clear` | `mutation` | `EmptyPayload` → `BrowserSiteDataClearResponse` | Clears every site's saved data |
 | `browser.cookie.clear` | `mutation` | `BrowserSiteRequest` → `BrowserCookieClearResponse` | `Clear cookies`: one site's cookies across its registrable domain, parent-domain cookies included, and nothing else |
-| `browser.site.signIn` | `mutation` | `BrowserSiteRequest` → `BrowserSiteSignInResponse` | `Sign in`: opens the site in a browser page of its own that belongs to no session, over the machine's one site-data set, showing the address line and nothing else: where a desktop is open, in a window of main's (`preview.signInPage.open`), and otherwise on the headless host, which a device watches through `preview.screencast.subscribe` with no `sessionId`. Refused with `preview.browser.cannotStart` where it needs the headless browser and that cannot start; a fetch it starts shows in `browser.chromium.read`'s `fetchingVersion` |
+| `browser.site.signIn` | `mutation` | `BrowserSiteRequest` → `BrowserSiteSignInResponse` | `Sign in`: opens the site in a browser page of its own that belongs to no session, over the machine's one site-data set, showing the address line and nothing else: where a desktop is open, in main's partition (`preview.signInPage.open`), shown locally for a local caller and streamed for a linked viewer, and otherwise on the headless host, which a device watches through `preview.screencast.subscribe` with no `sessionId`. Refused with `preview.browser.cannotStart` where it needs the headless browser and that cannot start; a fetch it starts shows in `browser.chromium.read`'s `fetchingVersion` |
 | `preview.signInPage.close` | `mutation` | `PreviewSignInPageCloseRequest` → `PreviewPageCloseResponse` | Closes the sign-in page: called by a device, and by main when the sign-in window closes; the daemon ends that page's live picture, and the Browser page reads `browser.siteData.list` again. Closing a page that is already gone answers the same, as every close does |
 | `browser.chromium.read` | `query` | `EmptyPayload` → `BrowserChromiumReadResponse` | Which browser the headless host uses — an installed Chrome or Edge, or Chrome for Testing's headless shell — with its version and when it was fetched, why it cannot start here, where it cannot, and the version a fetch is fetching now, whoever started it, a sign-in included |
 | `browser.chromium.fetch` | `mutation` | `EmptyPayload` → `BrowserChromiumFetchResponse` | `Fetch it again`: fetches Chrome for Testing's headless shell again; its progress is the fetch's own flow row. The fetch a session's browser call starts on first need shows as that session's `session.notice.posted` of kind `chromiumFetching {sessionId, version}`, one flow row, before the call goes on |
@@ -57,7 +57,7 @@ The Preview pane and the machine-wide Browser page are served by two daemon JSON
 | `preview.page.cookie.update` | daemon → main | `mutation` | `PreviewPageCookieUpdateRequest` → `PreviewPageCookieUpdateResponse` | Cookies written into the desktop host when it takes over, `expires` mapped to Electron's `expirationDate` |
 | `preview.page.cookie.clear` | daemon → main | `mutation` | `PreviewPageCookieClearRequest` → `PreviewClearedResponse` | One site's cookies cleared across its registrable domain, answered with Electron's `ses.clearData` given `dataTypes: ['cookies']`, the one call that removes a parent-domain cookie |
 | `preview.page.siteData.clear` | daemon → main | `mutation` | `PreviewPageSiteDataClearRequest` → `PreviewClearedResponse` | One site's saved data or, with no origins, every site's, answered with `ses.clearData({origins, dataTypes})` for named sites and `ses.clearData()` for all |
-| `preview.signInPage.open` | daemon → main | `mutation` | `PreviewSignInPageOpenRequest` → `PreviewReceivedResponse` | `browser.site.signIn` on a machine whose desktop is open: main opens the site in a window of its own showing the address line and nothing else, under the page id the daemon minted, and reports its target as any page's |
+| `preview.signInPage.open` | daemon → main | `mutation` | `PreviewSignInPageOpenRequest` → `PreviewReceivedResponse` | `browser.site.signIn` on a machine whose desktop is open: main uses the same partition for linked viewers and opens a local window with only the address line for a local sign-in, under the page id the daemon minted, and reports its target as any page's |
 
 **The menu trigger set.** Which inputs raise a page's menu is declared once in the contracts, keyed by operating system (`PreviewMenuTriggerSet::of` in `crates/sidekicks-contracts/src/preview/page_host.rs`, generated as `PREVIEW_MENU_TRIGGER_SETS`), as Chromium reads them there: the right button at its press on macOS and Linux and at its release on Windows; a left press with Control on macOS only; the context-menu key alone at its press on macOS and Linux and at its release on Windows; and Shift+F10 at its press on Linux and Windows. Main marks each trigger it relays by that set, and the headless host numbers each trigger a device sends by it.
 
@@ -244,6 +244,10 @@ interface PreviewMarkSendResponse {
 // desktop watches it by its page alone; the five screencast methods below take the same optional
 // `sessionId`, absent for that page.
 interface PreviewScreencastSubscribeRequest {
+  // Opening pane dimensions in physical pixels, each 1 to PREVIEW_SCREENCAST_MAX_EDGE (4096).
+  // Viewers fit the shared picture locally on resize. The service reads a new size at reopen.
+  maxWidth: number;
+  maxHeight: number;
   sessionId?: SessionId;
   pageId: string;
 }
@@ -490,7 +494,7 @@ interface PreviewPageTargetReportRequest {
   visibility?: { revision: number; inUse: boolean };
 }
 interface PreviewPageViewCloseRequest {
-  page: PreviewPageRequest;
+  page: { pageId: string; sessionId?: SessionId }; // only a sign-in page has no session
   ifHidden?: { targetId: string; revision: number };
 }
 interface PreviewPageViewCloseResponse {
@@ -504,6 +508,7 @@ interface PreviewReceivedResponse {
 // The one event main holds back is a `Page.fileChooserOpened` a press at the machine may have raised.
 interface PreviewPageDebuggerMessageRequest {
   pageId: string;
+  viewportInput?: true; // device coordinates already account for the fitted viewport
   inputId?: string; // only on an input command, independent of the connection’s debugger sequence
   message: string;
 }
@@ -543,6 +548,7 @@ interface PreviewPageSiteDataCarryResponse {
 }
 // The sign-in page `browser.site.signIn` opened, under the page id the daemon minted.
 interface PreviewSignInPageOpenRequest {
+  streamed: boolean; // a remote sign-in uses the same partition without opening a local window
   pageId: string;
   origin: string; // the site's origin, `scheme://host[:port]`
 }

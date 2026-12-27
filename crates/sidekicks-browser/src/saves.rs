@@ -198,8 +198,8 @@ impl Desktop {
 
 impl<L: PageLink + 'static> Browser<L> {
     /// The exact same folder supplied to the background browser.
-    pub fn staging_folder(&self) -> &Path {
-        self.inner.browsers.staging().folder()
+    pub fn staging(&self) -> &Staging {
+        self.inner.browsers.staging()
     }
 
     /// Register before resuming an item and settle only that page's original transfer.

@@ -3,6 +3,7 @@
 
 mod drag;
 mod target;
+pub(crate) use target::frame_point;
 
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock};
@@ -188,7 +189,14 @@ impl<'a> Element<'a> {
     }
 }
 
-fn mouse_event(point: &Value, kind: &str, button: &str, count: u8, modifiers: u8) -> Value {
+/// The shared debugger button mask for the press, movement or release.
+pub(crate) fn mouse_event(
+    point: &Value,
+    kind: &str,
+    button: &str,
+    count: u8,
+    modifiers: u8,
+) -> Value {
     let buttons = match (kind, button) {
         ("mouseReleased", _) | (_, "none") => 0,
         (_, "right") => 2,
@@ -283,6 +291,20 @@ fn modifier(key: &str) -> u8 {
     }
 }
 
+/// Prefer an exact physical key when a device provides one, then match the key label.
+pub(crate) fn layout_key(physical: &str, key: &str) -> Option<(&'static str, &'static Value)> {
+    let layout = LAYOUT.as_object().expect("a keyboard map");
+    layout
+        .iter()
+        .find(|(code, _)| code.as_str() == physical)
+        .or_else(|| {
+            layout.iter().find(|(code, item)| {
+                code.as_str() == key || item["key"] == key || item["shiftKey"] == key
+            })
+        })
+        .map(|(code, item)| (code.as_str(), item))
+}
+
 async fn key(page: &Page, chord: &str, admission: &Admission<'_>) -> Result<()> {
     let (prefix, key) = chord
         .rsplit_once('+')
@@ -291,11 +313,7 @@ async fn key(page: &Page, chord: &str, admission: &Admission<'_>) -> Result<()> 
     let modifiers = prefix
         .split('+')
         .fold(0, |bits, part| bits | modifier(part));
-    let entry = LAYOUT
-        .as_object()
-        .expect("a keyboard map")
-        .iter()
-        .find(|(code, item)| code.as_str() == key || item["key"] == key || item["shiftKey"] == key);
+    let entry = layout_key("", key);
     let Some((code, item)) = entry else {
         if key.chars().count() != 1 {
             return Err(format!("Unknown key '{key}'.").into());

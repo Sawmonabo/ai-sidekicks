@@ -1,3 +1,5 @@
+import { useMachineName } from "#renderer/services/platform/hooks/useMachineName.js";
+import { useDaemonStartAction } from "#renderer/hooks/useDaemonStartAction.js";
 import { useCallback, useEffect, useRef } from "react";
 import {
   PREVIEW_ADDRESS_REFUSED_CODE,
@@ -46,6 +48,8 @@ function SessionPreview({
 }): React.JSX.Element {
   const { bridge, paneId } = context;
   const sessionId = session.sessionId as SessionId;
+  const machine = useMachineName(bridge);
+  const retry = useDaemonStartAction(bridge.daemon.requestStart);
   const reading = usePreview(bridge, session);
   const { project } = useSessionProject(
     sessionDirectoryFeedFor(bridge),
@@ -194,17 +198,31 @@ function SessionPreview({
       pageHost={native.host}
       conditions={native.conditions}
       motion={native.picture}
-      fill={() => perform("fill")}
+      remote={native.showing ? native.remote : undefined}
+      machine={bridge.remote ? machine : undefined}
+      claimed={native.claimed}
+      {...(bridge.browser
+        ? { fill: () => perform("fill"), inspect: () => perform("inspect") }
+        : {})}
       feedback={paneActs}
       root={native.root}
-      inspect={() => {
-        perform("inspect");
-      }}
       zoom={zoom}
       movedFrom={page?.devServerPort === displayedPort ? undefined : page?.devServerPort}
       marks={marks}
     >
-      {page && failed ? (
+      {bridge.remote && reading.pages === null ? (
+        <div className="meridian-preview-pane__body meridian-preview-pane__body--failed">
+          <InlineRefusal
+            code="preview-unavailable"
+            detail={`${machine} is not reachable.`}
+            onTryAgain={() => {
+              void retry().catch(() =>
+                paneActs.refuseLocally("preview-unavailable", `${machine} is not reachable.`),
+              );
+            }}
+          />
+        </div>
+      ) : page && failed ? (
         <div className="meridian-preview-pane__body meridian-preview-pane__body--failed">
           <InlineRefusal
             code="preview-unavailable"

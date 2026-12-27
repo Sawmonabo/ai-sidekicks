@@ -1,7 +1,7 @@
 //! The agent tool group is scoped to one session's current page. Only the page's own
 //! registered tools are dynamic. A provider that cannot re-list uses two fixed calls.
 
-mod actions;
+pub(crate) mod actions;
 pub(crate) mod events;
 pub(crate) mod network;
 mod output;
@@ -673,7 +673,7 @@ impl<L: PageLink + 'static> Browser<L> {
             }
             return Err(expired);
         }
-        let action = page.input_owner().begin();
+        let action = page.begin_action(Some(admission)).await?;
         let events = page.events();
         let _answered;
         match name {
@@ -745,27 +745,7 @@ impl<L: PageLink + 'static> Browser<L> {
                         .answer(page, &args, &paths, admission, &mut output)
                         .await?;
                 } else {
-                    let intercept = if page.headless.is_none()
-                        && matches!(name, "browser_click" | "browser_press_key" | "browser_type")
-                    {
-                        Some(
-                            Cleanup::with_release(
-                                page,
-                                &page.session,
-                                "Page.setInterceptFileChooserDialog",
-                                json!({"enabled":true}),
-                                json!({"enabled":false}),
-                                admission,
-                            )
-                            .await?,
-                        )
-                    } else {
-                        None
-                    };
                     let action = actions::perform(page, name, &args, &paths, admission).await;
-                    if let Some((guard, _)) = intercept {
-                        guard.finish().await?;
-                    }
                     output.code(action?);
                 }
             }

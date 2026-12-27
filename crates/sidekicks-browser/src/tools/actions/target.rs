@@ -157,12 +157,38 @@ impl Transform {
         std::array::from_fn(|index| {
             let x = quad[2 * index];
             let y = quad[2 * index + 1];
-            Point {
-                x: self.origin.x + x * self.across.x + y * self.down.x,
-                y: self.origin.y + x * self.across.y + y * self.down.y,
-            }
+            self.map(x, y)
         })
     }
+
+    fn map(self, x: f64, y: f64) -> Point {
+        Point {
+            x: self.origin.x + x * self.across.x + y * self.down.x,
+            y: self.origin.y + x * self.across.y + y * self.down.y,
+        }
+    }
+}
+
+/// Use the same iframe-content projection when a keyboard menu was positioned by
+/// the child document. A quad is relative to the enclosing debugger session.
+pub(crate) fn frame_point(
+    quad: [f64; 8],
+    width: f64,
+    height: f64,
+    x: f64,
+    y: f64,
+) -> Option<(f64, f64)> {
+    let frame = Transform::child(
+        Transform::ROOT.project(quad),
+        Viewport {
+            width,
+            height,
+            left: 0.0,
+            top: 0.0,
+        },
+    )?;
+    let point = frame.map(x, y);
+    Some((point.x, point.y))
 }
 
 fn center(quad: [Point; 4], viewport: Viewport) -> Option<Point> {

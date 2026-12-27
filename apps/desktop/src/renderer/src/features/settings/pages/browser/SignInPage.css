@@ -1,0 +1,6 @@
+.meridian-sign-in-page {
+  inline-size: calc(100vw - 2 * var(--meridian-space-3));
+  max-inline-size: none;
+  block-size: calc(var(--meridian-visible-height) - 2 * var(--meridian-space-3));
+  padding: var(--meridian-space-3);
+}

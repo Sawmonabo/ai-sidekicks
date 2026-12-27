@@ -22,7 +22,6 @@ export class PageRequests {
       ...Object.values(PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS),
       MACHINE_EDITOR_METHOD_DESCRIPTORS["machine.editor.list"],
     ]) {
-      if (method === "preview.page.edit") continue;
       client.answerDaemonRequests(method, async (request) => {
         if (!current()) throw new Error("The page host link closed.");
         if (this.#pending.size >= MAX_CALLS_IN_FLIGHT) throw new Error("The page host is busy.");

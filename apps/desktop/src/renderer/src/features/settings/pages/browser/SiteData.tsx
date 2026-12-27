@@ -1,7 +1,9 @@
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { useSettingsPrerequisite } from "#renderer/features/settings/hooks/useSettingsControlLanding.js";
 import { BROWSER_CONTROLS } from "./controls.js";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
+import { SignInPage } from "./SignInPage.js";
 import type { BrowserChromiumReadResponse } from "@ai-sidekicks/contracts/browser";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
@@ -38,6 +40,18 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
       owner.removeEventListener("focus", retry);
     };
   }, [owner, retry]);
+  const [signIn, setSignIn] = useState<{
+    origin: string;
+    pageId: PreviewPageId;
+    owner: PlatformBridge;
+  }>();
+  const access = useRef<AbortController | undefined>(undefined);
+  useLayoutEffect(() => {
+    access.current = new AbortController();
+    return () => {
+      access.current?.abort();
+    };
+  }, [bridge]);
   const sites = reply?.status === "served" ? reply.value.sites : [];
   const canClear = sites.length > 0 && !confirm;
   const heading = useSettingsPrerequisite(
@@ -130,15 +144,28 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
                 className="meridian-settings-page__action meridian-action-button"
                 disabled={action.pending}
                 onClick={() => {
-                  action.perform(hasCookies ? "clear cookies" : "sign in", () =>
-                    callDaemon(
-                      bridge,
-                      hasCookies ? "browser.cookie.clear" : "browser.site.signIn",
-                      {
-                        origin,
-                      },
-                    ),
-                  );
+                  if (hasCookies) {
+                    action.perform("clear cookies", () =>
+                      callDaemon(bridge, "browser.cookie.clear", { origin }),
+                    );
+                    return;
+                  }
+                  const signal = access.current?.signal;
+                  action.perform("sign in", async () => {
+                    const result = await callDaemon(bridge, "browser.site.signIn", { origin });
+                    if (bridge.remote && result.status === "served") {
+                      const { pageId } = result.value;
+                      const close = (): void => {
+                        void callDaemon(bridge, "preview.signInPage.close", { pageId });
+                      };
+                      if (!signal || signal.aborted || bridge.remote.view.aborted) close();
+                      else {
+                        signal.addEventListener("abort", close, { once: true });
+                        setSignIn({ origin, pageId, owner: bridge });
+                      }
+                    }
+                    return result;
+                  });
                 }}
               >
                 {hasCookies ? "Clear cookies" : "Sign in"}
@@ -161,6 +188,18 @@ export function SiteData({ bridge }: BrowserProps): React.JSX.Element {
       ))}
       {reply?.status === "served" && sites.length === 0 ? (
         <p className="meridian-settings-page__state">No site data is saved.</p>
+      ) : null}
+      {signIn?.owner === bridge ? (
+        <SignInPage
+          bridge={bridge}
+          {...signIn}
+          close={() => {
+            setSignIn(undefined);
+            access.current?.abort();
+            access.current = new AbortController();
+            retry();
+          }}
+        />
       ) : null}
       {action.failure}
     </section>

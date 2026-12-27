@@ -1,3 +1,6 @@
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { RemotePageSource } from "#renderer/components/RemotePage/source.js";
+import { useRemotePage } from "#renderer/services/daemon/preview/hooks/useRemotePage.js";
 import {
   useCallback,
   useContext,
@@ -40,6 +43,8 @@ export interface NativePage {
   readonly host: PageHost;
   /** Even a released tab has a pane rectangle. Restore only when someone can see it. */
   readonly showing: boolean;
+  readonly remote: RemotePageSource | undefined;
+  claimed(event: KeyboardEvent): boolean;
   readonly conditions: PreviewConditions | undefined;
   readonly picture: PreviewPicture | undefined;
   readonly root: React.RefObject<HTMLDivElement | null>;
@@ -50,7 +55,7 @@ export interface NativePage {
 export function useNativePage(
   bridge: PlatformBridge,
   paneId: string,
-  sessionId: string,
+  sessionId: SessionId,
   page: PreviewPage | undefined,
   refuse: PreviewPaneActs["refuseLocally"],
 ): NativePage {
@@ -98,7 +103,9 @@ export function useNativePage(
     };
   }, [snapshot, context]);
   const pageId = page?.pageId;
+  const remote = useRemotePage(bridge, pageId, sessionId);
   const zoomFactor = page?.zoomFactor ?? 1;
+  const captureZoom = remote ? zoomFactor : 1;
   const placement = useMemo(
     () => (pageId === undefined ? undefined : { windowId, paneId, pageId, sessionId }),
     [windowId, paneId, sessionId, pageId],
@@ -106,14 +113,15 @@ export function useNativePage(
   const act = useCallback(
     async (action: PreviewPaneAction["action"]) => {
       if (!placement) return undefined;
-      return bridge.browser.act({ ...placement, action });
+      if (remote) return action === "freeze" ? remote.capture(captureZoom) : undefined;
+      return bridge.browser?.act({ ...placement, action });
     },
-    [bridge, placement],
+    [bridge, placement, remote, captureZoom],
   );
   const [active, setActive] = useState<PreviewConditions & PreviewPlacement>();
   useLayoutEffect(() => {
     if (!placement) return;
-    return bridge.browser.onConditions((next) => {
+    return bridge.browser?.onConditions((next) => {
       if (
         next.sessionId === placement.sessionId &&
         next.pageId === placement.pageId &&
@@ -135,7 +143,7 @@ export function useNativePage(
   );
   useLayoutEffect(() => {
     if (!placement) return;
-    return bridge.browser.onChord((input) => {
+    return bridge.browser?.onChord((input) => {
       if (
         input.bindingsId !== mirror.id ||
         input.sessionId !== sessionId ||
@@ -158,11 +166,13 @@ export function useNativePage(
   const host = useMemo<PageHost>(() => {
     let published = false;
     return {
-      transport: "browser",
+      transport: bridge.remote ? "screencast" : "browser",
       setRect: (sample) => {
         const { bounds, visible, rect } = sample;
-        setPlaced(visible);
-        if (placement) {
+        // A remote menu overlays the picture in the same document. Opening it
+        // must not end the very stream that gave the menu its edit authority.
+        setPlaced(visible || (bridge.remote !== undefined && sample.hiddenBecause === "occluded"));
+        if (placement && bridge.browser) {
           moved(sample);
           const bindings = visible && !published ? mirror : undefined;
           published = visible;
@@ -184,7 +194,16 @@ export function useNativePage(
     };
   }, [bridge, placement, zoomFactor, failure, mirror, moved]);
   return useMemo(
-    () => ({ host, showing, act, root, conditions, picture }),
-    [host, showing, act, conditions, picture],
+    () => ({
+      host,
+      showing,
+      act,
+      root,
+      conditions,
+      picture,
+      remote,
+      claimed: (event: KeyboardEvent) => handback.decide(event).claimed,
+    }),
+    [host, showing, act, conditions, picture, remote, handback],
   );
 }

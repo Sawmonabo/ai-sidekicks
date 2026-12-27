@@ -190,7 +190,9 @@ impl Browsers {
                     {
                         continue;
                     }
-                    if !secondary && active[1 - index].is_some() {
+                    if !stopping && browser.connection.streaming()
+                        || !secondary && active[1 - index].is_some()
+                    {
                         active[index].as_mut().expect("active").touched = Instant::now();
                         continue;
                     }

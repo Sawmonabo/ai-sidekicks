@@ -19,6 +19,9 @@ use crate::wire::integer::{BoundedInt, SafeInt};
 use crate::wire::number::{NonNegativeNumber, Number, PositiveNumber};
 use crate::wire::text::{BoundedText, NonEmptyText, branded_text};
 
+/// Largest side requested for the shared JPEG stream, in physical pixels.
+pub const PREVIEW_SCREENCAST_MAX_EDGE: i64 = 4096;
+
 /// The page whose live picture another device watches while it has the pane open: a page of the
 /// named session, or, with no session, the sign-in page `browser.site.signIn` opened, which a
 /// device with no desktop watches by its page alone.
@@ -36,6 +39,10 @@ pub struct PreviewScreencastSubscribeRequest {
     pub session_id: Option<SessionId>,
     /// The page.
     pub page_id: PreviewPageId,
+    /// Opening width of the viewer's pane in physical pixels.
+    pub max_width: BoundedInt<1, PREVIEW_SCREENCAST_MAX_EDGE>,
+    /// Opening height of the viewer's pane in physical pixels.
+    pub max_height: BoundedInt<1, PREVIEW_SCREENCAST_MAX_EDGE>,
 }
 
 /// What maps a frame's pixels back to page coordinates, so a mark drawn on the picture lands on the
@@ -218,9 +225,6 @@ preview_screencast_element! {
             /// Whether the file ends with this part.
             is_last_part: bool,
         },
-        /// A download on this page no person started, an agent's click or a workflow step; the
-        /// pane reads `Downloads are off in Preview`.
-        DownloadRefused {},
         /// A save canceled because staging it would leave the staging folder's volume under the
         /// staging free-space floor; the pane reads that the machine is low on disk space.
         SaveCanceled {

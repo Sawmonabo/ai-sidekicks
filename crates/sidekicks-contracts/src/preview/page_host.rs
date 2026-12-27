@@ -26,6 +26,7 @@ use crate::preview::staging::{
     PreviewPageStagingFolderReadResponse, PreviewSaveReadRequest, PreviewSaveReadResponse,
     PreviewStagedFileId,
 };
+use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::True;
 use crate::wire::integer::SafeInt;
@@ -79,13 +80,29 @@ pub struct PreviewHiddenView {
     pub revision: SafeInt<0>,
 }
 
+/// A native tab or a temporary sign-in view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewHostPage {
+    /// Only a sign-in view belongs to no session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub session_id: Option<SessionId>,
+    /// The exact view the service opened.
+    pub page_id: PreviewPageId,
+}
+
 /// A tab close is unconditional. Resource release must still match the hidden view.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PreviewPageViewCloseRequest {
-    /// The session and its tab.
-    pub page: PreviewPageRequest,
+    /// The page to close.
+    pub page: PreviewHostPage,
     /// A release carries the observation main must confirm just before disposing its view.
     #[serde(
         default,
@@ -122,6 +139,14 @@ pub struct PreviewPageDebuggerMessageRequest {
     )]
     #[schemars(with = "PreviewInputMessageId")]
     pub input_id: Option<PreviewInputMessageId>,
+    /// The point already names a location in the fitted viewport. Never fit it a second time.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub viewport_input: Option<True>,
     /// The message's JSON text.
     pub message: String,
 }
@@ -161,6 +186,8 @@ pub struct PreviewSignInPageOpenRequest {
     pub page_id: PreviewPageId,
     /// The site it opens on.
     pub origin: SiteOrigin,
+    /// A linked viewer uses the partition's page without displaying a local window.
+    pub streamed: bool,
 }
 
 /// When a press, a release or a key raises a page's menu.
@@ -625,6 +652,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PreviewPageVisibility>(),
         Definition::read::<PreviewPageTargetReportRequest>(),
         Definition::read::<PreviewHiddenView>(),
+        Definition::read::<PreviewHostPage>(),
         Definition::read::<PreviewPageViewCloseRequest>(),
         Definition::read::<PreviewPageViewCloseResponse>(),
         Definition::read::<PreviewPageDebuggerMessageRequest>(),

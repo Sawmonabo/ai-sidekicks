@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::preview::page::{PreviewPageId, PreviewPageRequest};
 use sidekicks_contracts::preview::page_host::{
-    PreviewDebuggerTargetId, PreviewHiddenView, PreviewPageDebuggerMessageRequest,
+    PreviewDebuggerTargetId, PreviewHiddenView, PreviewHostPage, PreviewPageDebuggerMessageRequest,
     PreviewPageDebuggerSend, PreviewPageTargetReportRequest, PreviewPageViewClose,
     PreviewPageViewCloseRequest, PreviewPageViewOpen,
 };
@@ -191,9 +191,29 @@ impl<L: PageLink + 'static> Relay<L> {
             }
             target
         };
+        Ok((self.attach(owner, &id, target).await?, rejoined))
+    }
+
+    /// A streamed sign-in is registered by main before it answers the open request.
+    pub(crate) async fn attach_sign_in(&self, owner: u64, page: &PreviewPageId) -> Result<Page> {
+        let target = lock(&self.views)
+            .get(page)
+            .filter(|view| view.owner == owner)
+            .map(|view| view.target.clone())
+            .ok_or(PageLinkError::ConnectionClosed)?;
+        self.attach(owner, page, target).await
+    }
+
+    async fn attach(
+        &self,
+        owner: u64,
+        page: &PreviewPageId,
+        target: PreviewDebuggerTargetId,
+    ) -> Result<Page> {
+        let id = page.clone();
         let link = Arc::clone(&self.link);
         let connection = Connection::new(
-            Box::new(move |message, input_id, check| {
+            Box::new(move |message, input_id, viewport, check| {
                 let link = Arc::clone(&link);
                 let page_id = id.clone();
                 Box::pin(async move {
@@ -201,6 +221,7 @@ impl<L: PageLink + 'static> Relay<L> {
                         &PreviewPageDebuggerMessageRequest {
                             page_id,
                             input_id,
+                            viewport_input: viewport.then(Default::default),
                             message,
                         },
                         || {
@@ -219,21 +240,21 @@ impl<L: PageLink + 'static> Relay<L> {
         {
             let mut views = lock(&self.views);
             let view = views
-                .get_mut(&request.page_id)
+                .get_mut(page)
                 .filter(|view| view.owner == owner && view.target == target)
                 .ok_or(PageLinkError::ConnectionClosed)?;
             view.connection = Arc::downgrade(&connection);
         }
-        let page = connection.attach(target.as_str().to_owned()).await?;
+        let attached = connection.attach(target.as_str().to_owned()).await?;
         let mut views = lock(&self.views);
         let view = views
-            .get_mut(&request.page_id)
+            .get_mut(page)
             .filter(|view| {
                 view.owner == owner && view.connection.ptr_eq(&Arc::downgrade(&connection))
             })
             .ok_or(PageLinkError::ConnectionClosed)?;
-        view.input = Arc::downgrade(page.input_owner());
-        Ok((page, rejoined))
+        view.input = Arc::downgrade(attached.input_owner());
+        Ok(attached)
     }
 
     /// Removes a native target after its view has closed.
@@ -241,6 +262,43 @@ impl<L: PageLink + 'static> Relay<L> {
         &self,
         owner: u64,
         request: &PreviewPageRequest,
+        admission: Option<&Admission<'_>>,
+        expected: Option<&str>,
+        if_hidden: Option<PreviewHiddenView>,
+    ) -> Result<bool> {
+        self.close_view(
+            owner,
+            PreviewHostPage {
+                session_id: Some(request.session_id),
+                page_id: request.page_id.clone(),
+            },
+            admission,
+            expected,
+            if_hidden,
+        )
+        .await
+    }
+
+    /// A sessionless view cannot satisfy a close of a session tab, or vice versa.
+    pub(crate) async fn close_sign_in(&self, owner: u64, page_id: PreviewPageId) -> Result<()> {
+        self.close_view(
+            owner,
+            PreviewHostPage {
+                session_id: None,
+                page_id,
+            },
+            None,
+            None,
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn close_view(
+        &self,
+        owner: u64,
+        request: PreviewHostPage,
         admission: Option<&Admission<'_>>,
         expected: Option<&str>,
         if_hidden: Option<PreviewHiddenView>,

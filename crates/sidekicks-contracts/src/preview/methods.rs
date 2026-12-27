@@ -183,6 +183,8 @@ ts_constants! {
     PREVIEW_MARK_NOTE_MAX_LEN = marks::PREVIEW_MARK_NOTE_MAX_LEN;
     /// A mark cannot be staged once its frozen page has been released or replaced.
     PREVIEW_MARK_SNAPSHOT_NOT_HELD_CODE = RefusalCode::PreviewMarkSnapshotNotHeld;
+    /// Largest side of the requested live picture in physical pixels.
+    PREVIEW_SCREENCAST_MAX_EDGE = screencast::PREVIEW_SCREENCAST_MAX_EDGE;
     /// The longest input message id the daemon mints.
     PREVIEW_INPUT_MESSAGE_ID_MAX_LEN = screencast::PREVIEW_INPUT_MESSAGE_ID_MAX_LEN;
     /// The longest save id the daemon mints.

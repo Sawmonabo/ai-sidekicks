@@ -60,6 +60,9 @@ impl<L: PageLink + 'static> Browser<L> {
     // The session header follows the catalog even with the pane closed. Only
     // the owner of the actual target can say whether it is still on screen.
     fn unattended(&self, id: &PreviewPageId, view: &LivePage) -> Option<Unattended> {
+        if view.page.events().cast.active() {
+            return None;
+        }
         let mut touched = view.touched;
         let closed = view.page.connection.closed();
         let hidden = if let Some(owner) = view.owner

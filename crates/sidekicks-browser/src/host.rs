@@ -335,11 +335,19 @@ impl<L: PageLink + 'static> Browser<L> {
             .map(|prepared| &prepared.view)
             .or_else(|| live.get(&id))
             .ok_or(Refusal::NoPage)?;
-        let commands = view.page.commands(None);
-        let navigation = destination.navigate(&commands, wait).await;
-        let result = commands
-            .finish_navigation(&mut frame.pages[at], navigation, None)
-            .await;
+        let result = async {
+            let _action = if matches!(source, OpenPage::Preview(_)) {
+                None
+            } else {
+                Some(view.page.begin_action(None).await?)
+            };
+            let commands = view.page.commands(None);
+            let navigation = destination.navigate(&commands, wait).await;
+            commands
+                .finish_navigation(&mut frame.pages[at], navigation, None)
+                .await
+        }
+        .await;
         if result.is_err() && admission.is_some() {
             self.discard(session, &id, prepared).await;
         } else {
@@ -568,6 +576,11 @@ impl<L: PageLink + 'static> Browser<L> {
             if let Some(admission) = admission {
                 admission.check()?;
             }
+            let _action = if admission.is_some() {
+                Some(page.begin_action(admission).await?)
+            } else {
+                None
+            };
             if matches!(request.to, PreviewNavigationTarget::Reload {})
                 && !current.released
                 && destination.reaches(&url)
@@ -681,6 +694,13 @@ impl<L: PageLink + 'static> Browser<L> {
                 };
                 if generation != detached {
                     detached = generation;
+                    if let Err(error) = view.page.events().cast.configure(true).await {
+                        tracing::warn!(
+                            error = error.as_ref(),
+                            "Couldn't restore the Preview stream"
+                        );
+                        view.page.events().cast.end();
+                    }
                     if let Err(error) = view
                         .page
                         .commands(None)
@@ -780,6 +800,7 @@ impl<L: PageLink + 'static> RunPage<L> {
                 None,
             )
             .await?;
+        let _step = page.begin_action(None).await?;
         operation(page).await
     }
 }

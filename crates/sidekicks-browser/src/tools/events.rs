@@ -230,6 +230,8 @@ impl Modal {
 
 /// One page's bounded record of console, dialog, network and dynamic tool events.
 pub(crate) struct Events {
+    /// The same service debugger owns one picture for all current viewers.
+    pub(crate) cast: Arc<crate::screencast::Cast>,
     connection: Weak<Connection>,
     closed: CancellationToken,
     session: String,
@@ -270,6 +272,7 @@ impl Events {
     /// A weak connection keeps an ended target from holding its browser open.
     pub(crate) fn new(connection: &Arc<Connection>, session: String) -> Self {
         Self {
+            cast: Arc::new(crate::screencast::Cast::new(connection, session.clone())),
             connection: Arc::downgrade(connection),
             closed: connection.lifetime(),
             session,
@@ -373,6 +376,7 @@ impl Events {
     /// Records one event and tells the page observer when the tab needs a refresh.
     pub(crate) fn observe(&self, session: &str, method: &str, params: Value) -> Result<bool> {
         match method {
+            "Page.screencastFrame" if self.session == session => self.cast.frame(&params)?,
             "WebMCP.toolsAdded" | "WebMCP.toolsRemoved" => {
                 let mut changed = false;
                 {
@@ -743,7 +747,7 @@ impl Events {
         }
     }
 
-    pub(super) fn modal(&self) -> Option<String> {
+    pub(crate) fn modal(&self) -> Option<String> {
         if let Some(dialog) = lock(&self.dialog).as_ref() {
             let held = dialog.borrow();
             return Some(format!(

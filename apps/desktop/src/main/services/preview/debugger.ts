@@ -3,8 +3,12 @@ import type { Rectangle, WebContents } from "electron";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { MAX_MESSAGE_BYTES } from "@ai-sidekicks/contracts/jsonrpc/framing";
 import type { PreviewInputMessageId, PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
-import type { PreviewDebuggerTargetId } from "@ai-sidekicks/contracts/preview/page-host";
+import type {
+  PreviewDebuggerTargetId,
+  PreviewMenuTriggerSet,
+} from "@ai-sidekicks/contracts/preview/page-host";
 import type { PreviewConditions } from "#shared/preview.js";
+import { fittedInput, MenuTriggers } from "./triggers.js";
 import { describeFailure } from "#shared/failure-message.js";
 import type { MainDaemonClient } from "../daemon/client/process.js";
 
@@ -35,6 +39,7 @@ interface Attachment {
   readonly automatic: boolean;
   readonly child: Params | undefined;
   waiting: boolean;
+  stream?: Params;
   readonly emulation: Set<
     "Emulation.setFocusEmulationEnabled" | "Page.setInterceptFileChooserDialog"
   >;
@@ -60,6 +65,8 @@ function includesTarget(filter: unknown, type: string): boolean {
 }
 
 interface DebuggerOptions {
+  readonly menuTriggers: PreviewMenuTriggerSet;
+  readonly prepareStream: (width: number, height: number) => void;
   readonly sessionId: SessionId | undefined;
   readonly sessionPages: () => readonly PageDebugger[];
   readonly contents: WebContents;
@@ -73,6 +80,7 @@ interface DebuggerOptions {
 /** One in-process debugger, attached only to its isolated page. Every session must have been
  * created here against this same target before it may carry a command. */
 export class PageDebugger {
+  public readonly triggers: MenuTriggers;
   readonly #options: DebuggerOptions;
   readonly #sessions = new Map<string, Attachment>();
   readonly #browserId = randomUUID();
@@ -91,6 +99,7 @@ export class PageDebugger {
 
   public constructor(options: DebuggerOptions) {
     this.#options = options;
+    this.triggers = new MenuTriggers(options.contents, options.menuTriggers);
     const channel = options.contents.debugger;
     channel.on("message", (_event, method, params: Params, sessionId) => {
       if (method === "Target.detachedFromTarget") {
@@ -139,6 +148,12 @@ export class PageDebugger {
 
   #retire(id: string, attachment: Attachment): void {
     this.#sessions.delete(id);
+    if (
+      attachment.stream &&
+      !this.#options.contents.isDestroyed() &&
+      ![...this.#sessions.values()].some((session) => session.stream)
+    )
+      this.#options.contents.setBackgroundThrottling(true);
     for (const [child, item] of this.#sessions)
       if (item.parent === id && item.child) this.#retire(child, item);
     if (this.#offline.delete(id)) this.#options.onConditions();
@@ -147,6 +162,11 @@ export class PageDebugger {
       // A sibling page client cannot see this client's root detach event.
       for (const [session, current] of this.#sessions) {
         if (current.child || current.epoch !== current.client.#epoch) continue;
+        if (current.stream) {
+          void this.#options.contents.debugger
+            .sendCommand("Page.startScreencast", current.stream, session)
+            .catch(() => this.#options.onFailure("Couldn’t resume the Preview picture."));
+        }
         for (const method of current.emulation) {
           void this.#options.contents.debugger
             .sendCommand(method, { enabled: true }, session)
@@ -167,6 +187,7 @@ export class PageDebugger {
 
   #reset(): void {
     this.#epoch++;
+    this.triggers.reset();
     this.#inputCount = 0;
     this.#relayed = undefined;
     this.#transfers.abort();
@@ -272,12 +293,16 @@ export class PageDebugger {
     if (!contents.isDestroyed() && contents.debugger.isAttached()) contents.debugger.detach();
   }
 
-  public dispatch(message: string, inputId: PreviewInputMessageId | undefined): void {
+  public dispatch(
+    message: string,
+    inputId: PreviewInputMessageId | undefined,
+    viewport: boolean,
+  ): void {
     const command = JSON.parse(message) as Command;
     const { id, sessionId } = command;
     const reply = sessionId === undefined ? { id } : { id, sessionId };
     const epoch = this.#epoch;
-    void this.#execute(command, inputId).then(
+    void this.#execute(command, inputId, viewport).then(
       (result: unknown) => {
         if (this.#epoch === epoch) this.#report({ ...reply, result: result ?? {} });
       },
@@ -546,7 +571,11 @@ export class PageDebugger {
     throw new Error("This command is outside the Preview browser.");
   }
 
-  async #execute(command: Command, inputId: PreviewInputMessageId | undefined): Promise<unknown> {
+  async #execute(
+    command: Command,
+    inputId: PreviewInputMessageId | undefined,
+    viewport: boolean,
+  ): Promise<unknown> {
     if (this.#target === undefined) throw new Error("This page is not attached.");
     if (command.method === "Emulation.setVisibleSize")
       throw new Error("Preview cannot change the native view size through the debugger.");
@@ -556,11 +585,11 @@ export class PageDebugger {
     if (sessionId !== undefined) {
       const own = this.#sessions.get(sessionId);
       if (own?.client === this && own.epoch === this.#epoch)
-        return this.#pageCommand(own, sessionId, command, inputId);
+        return this.#pageCommand(own, sessionId, command, inputId, viewport);
       for (const page of this.#targets()) {
         const item = page.#sessions.get(sessionId);
         if (item?.client === this && item.epoch === this.#epoch)
-          return page.#pageCommand(item, sessionId, command, inputId);
+          return page.#pageCommand(item, sessionId, command, inputId, viewport);
       }
     }
     throw new Error("This command is outside the Preview page.");
@@ -571,6 +600,7 @@ export class PageDebugger {
     sessionId: string,
     { method, params = {} }: Command,
     message: PreviewInputMessageId | undefined,
+    viewport: boolean,
   ): Promise<unknown> {
     const { contents } = this.#options;
     const channel = contents.debugger;
@@ -617,6 +647,7 @@ export class PageDebugger {
     }
     if (
       !item.child &&
+      message === undefined &&
       (method === "Emulation.setFocusEmulationEnabled" ||
         method === "Page.setInterceptFileChooserDialog")
     ) {
@@ -654,25 +685,59 @@ export class PageDebugger {
     ) {
       throw new Error("This gesture is unavailable while Preview is fitted to a requested size.");
     }
-    const scale = this.#held?.scale ?? 1;
+    if (!item.child && method === "Page.startScreencast") {
+      this.#options.prepareStream(Number(params["maxWidth"]), Number(params["maxHeight"]));
+      item.stream = params;
+      contents.setBackgroundThrottling(false);
+    } else if (method === "Page.stopScreencast") {
+      delete item.stream;
+      if (![...this.#sessions.values()].some((session) => session.stream))
+        contents.setBackgroundThrottling(true);
+    }
+    if (method === "Input.dispatchKeyEvent") delete params["nativeVirtualKeyCode"];
+    const scale = viewport ? 1 : (this.#held?.scale ?? 1);
     const input = scale === 1 ? params : fittedInput(method, params, scale);
     if (message === undefined) return channel.sendCommand(method, input, sessionId);
     const epoch = this.#epoch;
     const prior = this.#relayed;
     this.#relayed = message;
     this.#inputCount++;
+    const intercept = "Page.setInterceptFileChooserDialog";
+    let pending;
+    let failed = true;
     try {
-      return await channel.sendCommand(method, input, sessionId);
+      if (!item.child && !item.emulation.has(intercept)) {
+        item.emulation.add(intercept);
+        if (method !== intercept) {
+          await channel.sendCommand(intercept, { enabled: true }, sessionId);
+          if (this.#relayed !== message) throw new Error("Preview input changed.");
+        }
+      }
+      pending = this.triggers.begin(method, input, message);
+      const result = await channel.sendCommand(method, input, sessionId);
+      failed = false;
+      return result;
     } catch (error) {
       if (epoch === this.#epoch && this.#relayed === message) this.#relayed = prior;
       throw error;
     } finally {
       if (epoch === this.#epoch) this.#inputCount--;
+      if (pending) await this.triggers.finish(pending, failed);
+      else item.emulation.delete(intercept);
     }
   }
 
   /** A local press during dispatch belongs to neither party. */
   public localInput(): boolean {
+    this.triggers.dismiss();
+    const intercept = "Page.setInterceptFileChooserDialog";
+    for (const [session, item] of this.#sessions) {
+      if (item.emulation.delete(intercept)) {
+        void this.#options.contents.debugger
+          .sendCommand(intercept, { enabled: false }, session)
+          .catch(() => this.#options.onFailure("Couldn’t release the Preview file chooser."));
+      }
+    }
     const notify = this.#relayed !== undefined && this.#relayed !== null;
     this.#relayed = this.#inputCount > 0 ? null : undefined;
     return notify;
@@ -768,7 +833,15 @@ export class PageDebugger {
       this.#outstanding + bytes > MAX_MESSAGE_BYTES * 2 ||
       this.#pending.length >= 512
     ) {
-      if (payload["id"] !== undefined && !payload["error"]) {
+      if (
+        payload["method"] === "Page.screencastFrame" &&
+        typeof payload["sessionId"] === "string"
+      ) {
+        const token = (payload["params"] as Params)["sessionId"];
+        void this.#options.contents.debugger
+          .sendCommand("Page.screencastFrameAck", { sessionId: token }, payload["sessionId"])
+          .catch(() => onFailure("Couldn’t release the Preview picture."));
+      } else if (payload["id"] !== undefined && !payload["error"]) {
         this.#report({
           id: payload["id"],
           sessionId: payload["sessionId"],
@@ -794,31 +867,5 @@ export class PageDebugger {
       }
     }
     this.#sending = false;
-  }
-}
-
-function fittedInput(method: string, params: Params, scale: number): Params {
-  const point = (source: Params, round = false): Params => {
-    const scaled = (value: unknown): number =>
-      round ? Math.round(Number(value) * scale) : Number(value) * scale;
-    return { ...source, x: scaled(source["x"]), y: scaled(source["y"]) };
-  };
-  switch (method) {
-    case "Input.dispatchMouseEvent":
-    case "Input.synthesizeTapGesture":
-      return point(params);
-    case "Input.emulateTouchFromMouseEvent":
-      return point(params, true);
-    case "Input.dispatchTouchEvent":
-      return {
-        ...params,
-        touchPoints: (params["touchPoints"] as Params[]).map((touch) => ({
-          ...point(touch),
-          radiusX: Number(touch["radiusX"] ?? 1) * scale,
-          radiusY: Number(touch["radiusY"] ?? 1) * scale,
-        })),
-      };
-    default:
-      return params;
   }
 }

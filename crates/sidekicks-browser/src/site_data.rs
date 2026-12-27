@@ -6,6 +6,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use crate::pages::Refusal;
+use crate::screencast::Viewer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sidekicks_contracts::browser::{
@@ -14,6 +16,7 @@ use sidekicks_contracts::browser::{
     BrowserSiteSignInResponse, SiteOrigin,
 };
 use sidekicks_contracts::preview::page::{PreviewAddress, PreviewPageId};
+use sidekicks_contracts::preview::page::{PreviewPageCloseResponse, PreviewZoomFactor};
 use sidekicks_contracts::preview::page_host::{
     PreviewCookie, PreviewPageCookieClear, PreviewPageCookieClearRequest, PreviewPageCookieList,
     PreviewPageCookieListRequest, PreviewPageCookieUpdate, PreviewPageCookieUpdateRequest,
@@ -27,6 +30,8 @@ use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+
 use url::Url;
 
 use crate::cdp::{Connection, Page, Result, field};
@@ -38,7 +43,31 @@ use crate::pages::Store;
 #[derive(Default)]
 pub(crate) struct SiteData {
     owner: Mutex<Option<u64>>,
-    sign_ins: Mutex<HashMap<PreviewPageId, Page>>,
+    sign_ins: Mutex<HashMap<PreviewPageId, SignIn>>,
+}
+
+struct SignIn {
+    viewer: Option<Viewer>,
+    owner: Option<u64>,
+    page: Arc<Mutex<Option<Page>>>,
+    closed: CancellationToken,
+}
+
+impl SiteData {
+    /// Never look up a sessionless view by page id alone.
+    pub(crate) async fn sign_in(
+        &self,
+        id: &PreviewPageId,
+        viewer: &Viewer,
+    ) -> Result<Arc<Mutex<Option<Page>>>> {
+        self.sign_ins
+            .lock()
+            .await
+            .get(id)
+            .filter(|entry| entry.viewer.as_ref() == Some(viewer))
+            .map(|entry| Arc::clone(&entry.page))
+            .ok_or_else(|| Refusal::NoPage.into())
+    }
 }
 
 fn domain(host: &str) -> &str {
@@ -495,22 +524,49 @@ impl<L: PageLink + 'static> Browser<L> {
     }
 
     /// Opens a sign-in page on the shared profile, outside any session.
-    pub async fn sign_in(&self, request: BrowserSiteRequest) -> Result<BrowserSiteSignInResponse> {
+    pub async fn sign_in(
+        &self,
+        request: BrowserSiteRequest,
+        viewer: Option<Viewer>,
+        caller: CancellationToken,
+    ) -> Result<BrowserSiteSignInResponse> {
         let page_id = crate::pages::new_id();
         self.inner
             .pages
             .visit(vec![request.origin.as_str().to_owned()])
             .await?;
-        if let Some(owner) = self.inner.relay.link.transport_id() {
+        let relay = &self.inner.relay;
+        let owner = relay.link.transport_id();
+        let lifetime = relay.link.page_lifetime(owner)?;
+        let page = if let Some(owner) = owner {
             self.desktop(owner).await?;
-            self.inner
-                .relay
+            relay
                 .link
-                .call::<PreviewSignInPageOpen>(&PreviewSignInPageOpenRequest {
-                    page_id: page_id.clone(),
-                    origin: request.origin,
-                })
+                .call_checked::<PreviewSignInPageOpen>(
+                    &PreviewSignInPageOpenRequest {
+                        page_id: page_id.clone(),
+                        origin: request.origin.clone(),
+                        streamed: viewer.is_some(),
+                    },
+                    || {
+                        if lifetime.is_cancelled() || caller.is_cancelled() {
+                            return Err(Refusal::NoPage.into());
+                        }
+                        Ok(())
+                    },
+                )
                 .await?;
+            if viewer.is_none() {
+                // The local window has its own close listener and owns navigation.
+                return Ok(BrowserSiteSignInResponse { page_id });
+            }
+            match relay.attach_sign_in(owner, &page_id).await {
+                Ok(page) => page,
+                Err(error) => {
+                    relay.close_sign_in(owner, page_id).await?;
+                    return Err(error);
+                }
+            }
         } else {
             let connection = self
                 .inner
@@ -518,18 +574,99 @@ impl<L: PageLink + 'static> Browser<L> {
                 .connection(self.inner.browsers.sandboxed(), None)
                 .await?;
             let target = connection
-                .call(None, "Target.createTarget", json!({"url":request.origin}))
+                .call(None, "Target.createTarget", json!({"url":"about:blank"}))
                 .await?;
-            let page = connection
-                .attach(field(&target, "targetId")?.to_owned())
+            let target = field(&target, "targetId")?.to_owned();
+            let mut page = match connection.attach(target.clone()).await {
+                Ok(page) => page,
+                Err(error) => {
+                    connection
+                        .call(None, "Target.closeTarget", json!({"targetId":target}))
+                        .await?;
+                    return Err(error);
+                }
+            };
+            page.headless = Some(crate::host::viewport::Headless::default());
+            page
+        };
+        let debugger = page.connection.lifetime();
+        let closed = CancellationToken::new();
+        let entry = Arc::new(Mutex::new(Some(page)));
+        let held = entry.lock().await;
+        self.inner.data.sign_ins.lock().await.insert(
+            page_id.clone(),
+            SignIn {
+                viewer: viewer.clone(),
+                owner,
+                page: Arc::clone(&entry),
+                closed: closed.clone(),
+            },
+        );
+        let ready = async {
+            let commands = held.as_ref().ok_or(Refusal::NoPage)?.commands(None);
+            commands
+                .prepare_display(PreviewZoomFactor::new(1.0).expect("normal zoom"))
                 .await?;
-            self.inner
-                .data
-                .sign_ins
-                .lock()
-                .await
-                .insert(page_id.clone(), page);
+            commands.navigate(request.origin.as_str(), "").await
         }
+        .await;
+        drop(held);
+        if let Err(error) = ready {
+            self.close_sign_in(viewer.as_ref(), &page_id).await?;
+            return Err(error);
+        }
+        let id = page_id.clone();
+        let browser = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                ()=closed.cancelled()=>return,
+                ()=caller.cancelled()=>{},
+                ()=lifetime.cancelled()=>{},
+                ()=debugger.cancelled()=>{},
+            }
+            if let Err(error) = browser.close_sign_in(viewer.as_ref(), &id).await {
+                tracing::debug!(
+                    error = error.as_ref(),
+                    "Closing a disconnected sign-in page"
+                );
+            }
+        });
         Ok(BrowserSiteSignInResponse { page_id })
+    }
+
+    /// Closing another caller's id has the same observable result as an absent id.
+    pub async fn close_sign_in(
+        &self,
+        viewer: Option<&Viewer>,
+        id: &PreviewPageId,
+    ) -> Result<PreviewPageCloseResponse> {
+        let entry = {
+            let mut pages = self.inner.data.sign_ins.lock().await;
+            if pages
+                .get(id)
+                .is_some_and(|entry| entry.viewer.as_ref() == viewer)
+            {
+                pages.remove(id)
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = entry {
+            entry.closed.cancel();
+            if let Some(page) = entry.page.lock().await.take() {
+                if let Some(owner) = entry.owner {
+                    if self.inner.relay.link.transport_id() == Some(owner) {
+                        self.inner.relay.close_sign_in(owner, id.clone()).await?;
+                    }
+                } else if !page.connection.closed() {
+                    page.connection
+                        .call(None, "Target.closeTarget", json!({"targetId":page.target}))
+                        .await?;
+                }
+            }
+        }
+        Ok(PreviewPageCloseResponse {
+            closed: Default::default(),
+        })
     }
 }

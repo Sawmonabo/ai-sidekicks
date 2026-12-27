@@ -1,3 +1,4 @@
+import { HOLD_SLOP_PX } from "#renderer/lib/held-touch.js";
 // Which hover label a window shows, read from its document's pointer and focus. The pointer shows a
 // trigger's label the moment it is over the trigger, keeps it while it is over the label itself,
 // and drops it once it is over anything else or leaves the window; keyboard focus shows the focused
@@ -449,7 +450,6 @@ function triggerOf(element: Element | undefined): Element | undefined {
 
 // How long a touch stays still on a trigger before it opens the label, and how far it may drift.
 const HOLD_MS = 500;
-const HOLD_SLOP_PX = 8;
 
 // A press lands on one of these when a tap there does something of its own.
 const PRESS_TARGETS =

@@ -69,3 +69,16 @@
 .meridian-preview-pane__origin {
   color: var(--meridian-text-muted);
 }
+
+.meridian-preview-chrome[data-remote] {
+  flex-wrap: wrap;
+}
+
+.meridian-preview-chrome[data-remote] .meridian-preview-chrome__address {
+  flex-basis: 16ch;
+}
+
+.meridian-preview-chrome[data-remote] .meridian-preview-pane__origin {
+  overflow-wrap: anywhere;
+  font-size: var(--meridian-text-sm);
+}

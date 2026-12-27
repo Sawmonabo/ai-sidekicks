@@ -1,6 +1,7 @@
 //! Preview's session tabs, browser preferences and connection-bound desktop reports.
 
 pub(crate) mod marks;
+mod screencast;
 
 use std::sync::Arc;
 
@@ -10,7 +11,7 @@ use sidekicks_browser::page_link::PageLink as _;
 use sidekicks_browser::pages::Refusal;
 use sidekicks_contracts::browser::{
     BrowserChromiumFetch, BrowserChromiumRead, BrowserCookieClear, BrowserSiteDataClear,
-    BrowserSiteDataForget, BrowserSiteDataList, BrowserSiteSignIn,
+    BrowserSiteDataForget, BrowserSiteDataList,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -22,8 +23,8 @@ use sidekicks_contracts::preview::methods::{
 use sidekicks_contracts::preview::page::PreviewAddressRefusedDetails;
 use sidekicks_contracts::preview::page_host::{
     PreviewPageDebuggerReport, PreviewPageDownloadReport, PreviewPageLocalInputReport,
-    PreviewPageSiteDataCarry, PreviewPageSizeReport, PreviewPageStagingFolderRead,
-    PreviewPageTargetReport, PreviewReceivedResponse,
+    PreviewPageMenuReport, PreviewPageSiteDataCarry, PreviewPageSizeReport,
+    PreviewPageStagingFolderRead, PreviewPageTargetReport, PreviewReceivedResponse,
 };
 use sidekicks_contracts::preview::staging::PreviewPageStagingFolderReadResponse;
 use sidekicks_ipc::domain_error::DomainError;
@@ -52,6 +53,9 @@ fn failure(error: sidekicks_workflow::engine::ports::PortError) -> HandlerError 
         }
         Some(Refusal::NoPage) => {
             DomainError::new(error.to_string(), RefusalCode::PreviewPageNotFound).into()
+        }
+        None if error.is::<sidekicks_browser::screencast::EditRefused>() => {
+            DomainError::new(error.to_string(), RefusalCode::PreviewEditRefused).into()
         }
         None => HandlerError::Internal(error),
     }
@@ -128,13 +132,13 @@ pub(crate) fn register(
     method!(BrowserChromiumRead, chromium, _request);
     method!(BrowserChromiumFetch, fetch, _request);
     method!(BrowserSiteDataList, sites, _request);
-    method!(BrowserSiteSignIn, sign_in, request, request);
+    screencast::register(registry, &browser)?;
     method!(BrowserCookieClear, clear_cookies, request, request);
     method!(BrowserSiteDataForget, forget, request, request);
     method!(BrowserSiteDataClear, clear, _request);
 
     let link = Arc::clone(&host);
-    let staging = browser.staging_folder().to_owned();
+    let staging = browser.staging().folder().to_owned();
     registry.register::<PreviewPageStagingFolderRead, _>(move |_, context| {
         let link = Arc::clone(&link);
         let staging = staging.clone();
@@ -167,6 +171,9 @@ pub(crate) fn register(
     });
     report!(PreviewPageDebuggerReport, |service, owner, request| {
         service.report(owner, &request).map_err(failure)?;
+    });
+    report!(PreviewPageMenuReport, |service, owner, request| {
+        service.menu(owner, request);
     });
     report!(PreviewPageLocalInputReport, |service, owner, request| {
         service.local_input(owner, &request.page_id);

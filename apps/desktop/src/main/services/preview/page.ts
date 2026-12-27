@@ -7,7 +7,10 @@ import {
   type WebContentsView,
 } from "electron";
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
-import type { PreviewHiddenView } from "@ai-sidekicks/contracts/preview/page-host";
+import type {
+  PreviewHiddenView,
+  PreviewMenuTriggerSet,
+} from "@ai-sidekicks/contracts/preview/page-host";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import { PageKeys } from "./keys.js";
@@ -27,6 +30,7 @@ import { PageDebugger } from "./debugger.js";
 import { type CopyLink, installPageMenu } from "./menu.js";
 
 interface PageOptions {
+  readonly menuTriggers: PreviewMenuTriggerSet;
   readonly copyLink: CopyLink;
   readonly keyboard: KeyboardInputRules;
   readonly pageId: PreviewPageId;
@@ -54,6 +58,7 @@ export class HostedPage {
   readonly debugger: PageDebugger;
   #placement: Placement | undefined;
   #signIn: BaseWindow | undefined;
+  #streamedSignIn = false;
   #closed = false;
   #frozen = false;
   #motion = false;
@@ -86,6 +91,14 @@ export class HostedPage {
       sessionPages: options.sessionPages,
       client,
       onFailure,
+      menuTriggers: options.menuTriggers,
+      prepareStream: (width, height) => {
+        const current = this.#view.getBounds();
+        // A new page can be opened remotely before the first local placement.
+        if (!this.#placement && (!current.width || !current.height)) {
+          this.#view.setBounds({ x: 0, y: 0, width, height });
+        }
+      },
       bounds: () => this.#pageBounds(),
       onConditions: () => this.#conditions(),
     });
@@ -123,10 +136,10 @@ export class HostedPage {
     contents.on("blur", invalidateInput);
     contents.on("did-start-navigation", invalidateInput);
     contents.on("before-mouse-event", (_event, input) => {
-      if (input.type === "mouseDown") localInput();
+      if (this.debugger.triggers.mouse(input)) localInput();
     });
     contents.on("before-input-event", (event, input) => {
-      if (input.type === "keyDown") localInput();
+      if (this.debugger.triggers.key(input)) localInput();
       const address = this.#placement?.address;
       if (!address || !address.visible || this.#frozen || input.isComposing) return;
       const { windowId, paneId, sessionId, pageId: activePageId } = address;
@@ -190,7 +203,18 @@ export class HostedPage {
     installPageMenu(
       contents,
       options.copyLink,
-      () => this.debugger.relayed !== undefined,
+      (params) => {
+        const result = this.debugger.triggers.menu(params);
+        if (result) {
+          const { messageId, ...menu } = result;
+          void client()
+            ?.call("preview.page.menu.report", { pageId, messageId, menu })
+            .catch(() => {
+              onFailure("Couldn’t send the Preview menu.");
+            });
+        }
+        return result !== undefined || this.#streamedSignIn;
+      },
       onFailure,
       sessionId === undefined
         ? undefined
@@ -213,6 +237,15 @@ export class HostedPage {
   }
   public get contents(): WebContents {
     return this.#view.webContents;
+  }
+
+  public get streamedSignIn(): boolean {
+    return this.#streamedSignIn;
+  }
+
+  public async prepareStreamedSignIn(): Promise<void> {
+    this.#streamedSignIn = true;
+    await this.ready;
   }
 
   public async signIn(origin: string): Promise<void> {

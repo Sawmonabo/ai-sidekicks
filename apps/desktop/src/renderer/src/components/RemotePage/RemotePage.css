@@ -1,0 +1,27 @@
+.meridian-remote-page {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 1 1 auto;
+  inline-size: 100%;
+  block-size: 100%;
+  overflow: hidden;
+  container-type: size;
+  background: var(--meridian-surface-sunken);
+}
+.meridian-remote-page canvas {
+  inline-size: min(100cqw, calc(100cqh * var(--page-aspect, 1)));
+  block-size: auto;
+  touch-action: none;
+  user-select: none;
+}
+
+.meridian-remote-page__notice {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  padding: var(--meridian-space-2);
+  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text-muted);
+  background: var(--meridian-surface);
+}

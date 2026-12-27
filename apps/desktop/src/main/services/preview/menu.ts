@@ -1,4 +1,9 @@
-import { Menu, type MenuItemConstructorOptions, type WebContents } from "electron";
+import {
+  Menu,
+  type ContextMenuParams,
+  type MenuItemConstructorOptions,
+  type WebContents,
+} from "electron";
 import { openExternalUrl } from "#main/windows/navigation.js";
 
 /** Link copies stay with their originating preview while the platform write is queued. */
@@ -8,13 +13,14 @@ export type CopyLink = (text: string, sender: WebContents) => Promise<void>;
 export function installPageMenu(
   contents: WebContents,
   copyLink: CopyLink,
-  isRelayed: () => boolean,
+  isRelayed: (params: ContextMenuParams) => boolean,
   onFailure: (message: string) => void,
   navigate: ((kind: "back" | "forward" | "reload") => void) | undefined,
 ): void {
-  contents.on("context-menu", (event, { editFlags, linkURL, x, y, isEditable }) => {
+  contents.on("context-menu", (event, params) => {
     event.preventDefault();
-    if (isRelayed()) return;
+    if (isRelayed(params)) return;
+    const { editFlags, linkURL, x, y, isEditable } = params;
     const items: MenuItemConstructorOptions[] = [];
     if (navigate)
       items.push(

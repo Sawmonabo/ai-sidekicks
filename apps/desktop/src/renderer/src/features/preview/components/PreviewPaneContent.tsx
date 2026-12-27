@@ -1,6 +1,9 @@
 import "./PreviewPaneContent.css";
 
-import { useEffect, useCallback, useId, useRef } from "react";
+import { useContext, useEffect, useCallback, useId, useRef } from "react";
+import { CoarsePointerContext } from "#renderer/components/OwnerWindow/context.js";
+import { RemotePage } from "#renderer/components/RemotePage/RemotePage.js";
+import type { RemotePageSource } from "#renderer/components/RemotePage/source.js";
 
 import {
   PREVIEW_ADDRESS_REFUSED_CODE,
@@ -72,6 +75,9 @@ export interface PreviewPaneContentProps extends PaneContextOf<"browser"> {
   /** Where the pane's rectangle goes. */
   readonly pageHost: PageHost;
   readonly feedback: PreviewPaneActs;
+  readonly remote?: RemotePageSource | undefined;
+  readonly machine?: string | undefined;
+  readonly claimed?: (event: KeyboardEvent) => boolean;
   readonly root?: React.RefObject<HTMLDivElement | null>;
   readonly inspect?: () => void;
   readonly zoom?: (change: -1 | 0 | 1) => void;
@@ -86,6 +92,7 @@ export interface PreviewPaneContentProps extends PaneContextOf<"browser"> {
 /** The address line, tab strip and viewport a native view is placed over. */
 export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.Element {
   const { bridge, paneId, navigation, pages, acts, pageHost } = props;
+  const coarse = useContext(CoarsePointerContext);
   const geometry = useGeometryPublisher(bridge, paneId, pageHost);
   const { refusal, run: runAct, refuseLocally, control } = props.feedback;
   const line = refusal && (
@@ -102,6 +109,12 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   // and the address field with nothing to follow.
   const reported = navigation.kind === "served" ? navigation.state : undefined;
   const reportedUrl = reported?.address;
+  const remoteOpen = props.remote?.external(reportedUrl);
+  const canOpen =
+    reported &&
+    !reported.released &&
+    reportedUrl !== "about:blank" &&
+    (!bridge.remote || remoteOpen);
   const { addressField, setAddressField } = usePaneAddressField(bridge, paneId, reported?.pageId);
 
   const { root, inspect } = props;
@@ -162,7 +175,11 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   return (
     <PaneFrame kind="browser" onKeyDownCapture={onKeyDown}>
       <div className="meridian-preview-pane" ref={root} data-preview-pane="" tabIndex={-1}>
-        <form onSubmit={submitDestination} className="meridian-preview-chrome">
+        <form
+          onSubmit={submitDestination}
+          className="meridian-preview-chrome"
+          data-remote={props.machine !== undefined || undefined}
+        >
           <AddressLineButton
             label="Back"
             glyph="chevron-left"
@@ -220,12 +237,22 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
               ) : null}
             </>
           ) : null}
+          {props.machine ? (
+            <span className="meridian-preview-pane__origin">Runs on {props.machine}</span>
+          ) : null}
+          {coarse && props.remote ? (
+            <AddressLineButton
+              label="Type"
+              onActivate={props.remote.type}
+              disabled={!!props.marks?.tool}
+            />
+          ) : null}
           {props.marks ? <MarksToolbar marks={props.marks} /> : null}
-          {reported && !reported.released && reportedUrl !== "about:blank" ? (
+          {canOpen ? (
             <AddressLineButton
               label="Open in browser"
               glyph="external"
-              onActivate={openInSystemBrowser}
+              onActivate={remoteOpen ?? openInSystemBrowser}
             />
           ) : null}
         </form>
@@ -253,6 +280,21 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
           className="meridian-preview-pane__viewport"
         >
           {props.children}
+          {props.remote && reported && props.machine && props.claimed ? (
+            <RemotePage
+              key={reported.pageId}
+              machine={props.machine}
+              source={props.remote}
+              blocked={!!props.marks?.tool}
+              claimed={props.claimed}
+              navigation={{
+                back: reported.backDepth > 0 ? acts.goBack : undefined,
+                forward: reported.forwardDepth > 0 ? acts.goForward : undefined,
+                reload: acts.reload,
+                address: reported.address,
+              }}
+            />
+          ) : null}
           {props.marks ? <MarksOverlay marks={props.marks} motion={props.motion} /> : null}
           {geometry.outcome?.status === "suppressed" ? (
             <Nothing

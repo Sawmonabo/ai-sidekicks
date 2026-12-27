@@ -1,6 +1,6 @@
 //! The browser tools and a frozen picture share one isolated world per frame.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -56,7 +56,6 @@ pub(crate) struct Snapshots {
 #[derive(Default)]
 struct FrameTree {
     frames: HashMap<String, Frame>,
-    prepared: HashSet<String>,
     next: u64,
     main_loaded: bool,
 }
@@ -146,7 +145,7 @@ impl FrameTree {
         }
     }
 
-    fn existing(&mut self, node: &Value, session: &str, ids: &mut Vec<String>) {
+    fn existing(&mut self, node: &Value, session: &str) {
         let page = &node["frame"];
         let Some(id) = page["id"].as_str() else {
             return;
@@ -154,12 +153,9 @@ impl FrameTree {
         if !self.frames.contains_key(id) {
             self.navigation(session, page);
         }
-        if self.frames[id].session == session {
-            ids.push(id.to_owned());
-        }
         if let Some(children) = node["childFrames"].as_array() {
             for child in children {
-                self.existing(child, session, ids);
+                self.existing(child, session);
             }
         }
     }
@@ -197,7 +193,6 @@ impl Snapshots {
             }
             "Target.detachedFromTarget" => {
                 if let Some(child) = params["sessionId"].as_str() {
-                    tree.prepared.remove(child);
                     for frame in tree
                         .frames
                         .values_mut()
@@ -250,63 +245,56 @@ impl Snapshots {
     }
 }
 
-impl Commands<'_> {
-    /// New documents get their own utility world before site scripts execute.
-    pub(crate) async fn prepare_snapshots(&self) -> Result<()> {
-        self.prepare_session(&self.session).await
-    }
-
-    async fn prepare_session(&self, session: &str) -> Result<()> {
-        if session != self.session {
-            self.call(Some(session), "Page.enable", json!({})).await?;
+impl Snapshots {
+    /// Install before releasing an out-of-process child. Existing frames need the same
+    /// world on reattachment, even when they had already loaded before we arrived.
+    pub(crate) async fn prepare_session(
+        &self,
+        connection: &crate::cdp::Connection,
+        session: &str,
+        root: Option<&crate::tools::events::Events>,
+    ) -> Result<()> {
+        if root.is_none() {
+            connection
+                .call(Some(session), "Page.enable", json!({}))
+                .await?;
         }
-        self.call(
-            Some(session),
-            "Page.addScriptToEvaluateOnNewDocument",
-            json!({"source":"","worldName":WORLD}),
-        )
-        .await?;
-        let result = self
+        let result = connection
             .call(Some(session), "Page.getFrameTree", json!({}))
             .await?;
-        if session == self.session {
-            self.events().initial_frame(&result["frameTree"]["frame"])?;
+        if let Some(events) = root {
+            events.initial_frame(&result["frameTree"]["frame"])?;
         }
-        let mut ids = Vec::new();
-        lock(&self.snapshots().frames).existing(&result["frameTree"], session, &mut ids);
-        self.call(Some(session), "Runtime.enable", json!({}))
+        lock(&self.frames).existing(&result["frameTree"], session);
+        connection
+            .call(Some(session), "Runtime.enable", json!({}))
             .await?;
-        self.call(Some(session),"Target.setAutoAttach",json!({
-            "autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe"}]
+        connection.call(Some(session), "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source": crate::screencast::menu::LISTENER, "worldName":WORLD,"runImmediately":true})).await?;
+        connection.call(Some(session),"Target.setAutoAttach",json!({
+            "autoAttach":true,"waitForDebuggerOnStart":true,"flatten":true,"filter":[{"type":"iframe"}]
         })).await?;
-        lock(&self.snapshots().frames)
-            .prepared
-            .insert(session.to_owned());
-        // Paused frames may not reply until resumed. Their context events signal readiness.
-        let connection = Arc::downgrade(&self.connection);
-        let session = session.to_owned();
-        tokio::spawn(async move {
-            for id in ids {
-                let Some(connection) = connection.upgrade() else {
-                    break;
-                };
-                let answer = connection
-                    .call(
-                        Some(&session),
-                        "Page.createIsolatedWorld",
-                        json!({
-                            "frameId":id,"worldName":WORLD,"grantUniveralAccess":true
-                        }),
-                    )
-                    .await;
-                if let Err(error) = answer {
-                    tracing::debug!(%error,"the frame left before its utility world opened");
-                }
-            }
-        });
         Ok(())
     }
 
+    /// Each context belongs to its frame and its own flattened session.
+    pub(crate) fn worlds(&self) -> Vec<crate::screencast::menu::World> {
+        lock(&self.frames)
+            .frames
+            .iter()
+            .filter_map(|(id, frame)| {
+                Some(crate::screencast::menu::World {
+                    id: id.clone(),
+                    session: frame.session.clone(),
+                    context: frame.context?,
+                    parent: frame.parent.clone(),
+                })
+            })
+            .collect()
+    }
+}
+
+impl Commands<'_> {
     /// Snapshot of the full page after a browser action.
     pub(crate) async fn snapshot(&self) -> Result<String> {
         self.snapshot_options(None, None, false).await
@@ -464,7 +452,7 @@ impl Commands<'_> {
     }
 
     async fn injected(&self, id: &str) -> Result<Script> {
-        let (session, seq, prepared) = {
+        let (session, seq) = {
             let tree = lock(&self.snapshots().frames);
             let frame = tree
                 .frames
@@ -473,15 +461,8 @@ impl Commands<'_> {
             if let Some(script) = &frame.script {
                 return Ok(script.clone());
             }
-            (
-                frame.session.clone(),
-                frame.seq,
-                tree.prepared.contains(&frame.session),
-            )
+            (frame.session.clone(), frame.seq)
         };
-        if !prepared {
-            self.prepare_session(&session).await?;
-        }
         let context = tokio::time::timeout(
             Duration::from_secs(2),
             self.snapshots().context(id, &session),

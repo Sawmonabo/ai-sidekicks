@@ -147,9 +147,9 @@ export function requestRefusal(
 }
 
 /** A refusal in the wire's error shape, under the category the contracts file `type` in. */
-function refusal(
+export function refusal(
   code: number,
-  type: Extract<RefusalCode, "request.methodNotAllowed">,
+  type: Extract<RefusalCode, "request.methodNotAllowed" | "preview.editRefused">,
   message: string,
 ): JsonRpcError {
   return { code, message, data: { type, category: REFUSAL_CODE_CATEGORIES[type] } };

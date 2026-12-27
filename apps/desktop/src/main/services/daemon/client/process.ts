@@ -16,6 +16,8 @@ import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
 import type { ServiceStatusFile } from "@ai-sidekicks/contracts/daemon/service-status";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
+import { PREVIEW_EDIT_REFUSED_CODE } from "@ai-sidekicks/contracts/preview/methods";
+import { refusal } from "./method-allowlist.js";
 import { describeFailure } from "#shared/failure-message.js";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
@@ -571,7 +573,14 @@ export class ClientHelperProcess implements MainDaemonClient {
       answer = {
         kind: "page.answered",
         askId,
-        error: { code: JsonRpcErrorCode.InternalError, message: describeFailure(error) },
+        error:
+          request.method === "preview.page.edit"
+            ? refusal(
+                JsonRpcErrorCode.DomainRefusal,
+                PREVIEW_EDIT_REFUSED_CODE,
+                describeFailure(error),
+              )
+            : { code: JsonRpcErrorCode.InternalError, message: describeFailure(error) },
       };
     }
     if (helper === this.#helper) helper.postMessage(answer);
