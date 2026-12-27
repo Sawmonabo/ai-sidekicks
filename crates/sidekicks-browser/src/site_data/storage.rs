@@ -1,9 +1,13 @@
 //! A hidden page at the exact origin, intercepted before the network, gives the utility world
 //! access to local storage and `IndexedDB`. No site script or service worker runs during a carry.
 
+use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::preview::page::{PreviewPageId, PreviewPageRequest};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -11,10 +15,89 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use crate::cdp::{Connection, Page, Result, field};
 use crate::host::Browser;
 use crate::page_link::PageLink;
-
-use super::Visits;
+use crate::pages::Store;
+use crate::site_data::{Profile, Visits};
 
 const STORAGE: &str = include_str!("../../../sidekicks-daemon/js/dist/playwright/storageScript.js");
+
+// The pinned whole-profile restore also unregisters workers, removes OPFS contents
+// and issues unawaited database deletes. Use its database codec only, after filtering
+// both inventories with the same picker identity check. The argument stays structured.
+const DATABASES: &str = r"async function(origin) {
+    if (location.origin !== origin) throw new Error('Unexpected storage origin');
+    return await indexedDB.databases();
+}";
+
+const COPY: &str = r"
+    if (location.origin !== origin) throw new Error('Unexpected storage origin');
+
+    // The pinned codec selects the encoded branch for falsy primitives, even when
+    // its serializer used the trivial branch. Preserve zero keys and empty values.
+    const serialize = script._trySerialize.bind(script);
+    script._trySerialize = value => {
+        if (value === null) return {encoded: {v: 'null'}};
+        if (Object.is(value, -0)) return {encoded: {v: '-0'}};
+        if (typeof value === 'number' && !Number.isFinite(value))
+            return {encoded: {v: String(value)}};
+        if (value === false || value === 0 || value === '') return {encoded: value};
+        return serialize(value);
+    };
+
+    const expected = saved === null ? databases : saved.indexedDB;
+    const verify = async entries => {
+        const current = new Map((await indexedDB.databases()).map(db => [db.name, db.version]));
+        if (entries.some(db => current.get(db.name) !== db.version))
+            throw new Error('Database inventory changed');
+    };
+    await verify(databases);
+    if (saved !== null) {
+        if (!Array.isArray(saved.localStorage) || !Array.isArray(saved.indexedDB) ||
+            saved.localStorage.some(({name, value}) =>
+                typeof name !== 'string' || typeof value !== 'string'))
+            throw new Error('Incomplete storage snapshot');
+        const storage = localStorage;
+        for (const db of databases) {
+            // A blocked delete may finish later. Never resume writing after reporting failure.
+            await new Promise((resolve, reject) => {
+                const request = indexedDB.deleteDatabase(db.name);
+                request.onsuccess = () => resolve();
+                request.onerror = () => reject(request.error);
+                request.onblocked = () => reject(new Error('Database in use'));
+            });
+        }
+        for (const db of expected) await script._restoreDB(db);
+        await verify(expected);
+        storage.clear();
+        for (const {name, value} of saved.localStorage) storage.setItem(name, value);
+    }
+
+    // A new read transaction also waits for the restored writes to commit.
+    const result = await script.collect({indexedDB: false, opfs: false});
+    // Storage.key also sees names hidden by native properties or Playwright's coverage filter.
+    if (result.localStorage.length !== localStorage.length) {
+        result.localStorage = Array.from({length: localStorage.length}, (_, i) => {
+            const name = localStorage.key(i);
+            return {name, value: localStorage.getItem(name)};
+        });
+    }
+    result.localStorage.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    result.indexedDB = [];
+    for (const db of expected) result.indexedDB.push(await script._collectDB(db));
+    result.inventory = await indexedDB.databases();
+    return result;
+";
+
+#[derive(Serialize, Deserialize)]
+struct Database {
+    name: String,
+    version: NonZeroU64,
+}
+
+fn databases(inventory: Value) -> Result<Vec<Database>> {
+    let mut databases: Vec<Database> = serde_json::from_value(inventory)?;
+    databases.retain(|db| !crate::choosers::picker::transient_database(&db.name));
+    Ok(databases)
+}
 
 struct Inspector {
     page: Page,
@@ -108,44 +191,77 @@ impl Inspector {
         Ok(())
     }
 
-    async fn storage(&self, origin: &str, restore: Option<Value>) -> Result<Value> {
+    async fn storage(&self, origin: &SiteOrigin, saved: Option<&Value>) -> Result<Value> {
         self.page
             .commands(None)
-            .navigate(origin, "domcontentloaded")
+            .navigate(origin.as_str(), "domcontentloaded")
             .await?;
+        let inventory = self.page.evaluate(DATABASES, json!(origin)).await?;
+        let selected = databases(inventory)?;
         let expression = format!(
-            "async function(state){{ const script={STORAGE}; return state===null ?
-            await script.collect({{indexedDB:true,opfs:false}}) : await script.restore(state); }}"
+            "async function({{origin, databases, saved}}) {{ const script={STORAGE}; {COPY} }}"
         );
-        self.page
-            .evaluate(&expression, restore.unwrap_or(Value::Null))
-            .await
+        let mut state = self
+            .page
+            .evaluate(
+                &expression,
+                json!({
+                    "origin":origin, "databases":selected, "saved":saved
+                }),
+            )
+            .await?;
+        let Some(data) = state.as_object_mut() else {
+            return Err("Chromium returned incomplete site data.".into());
+        };
+        let inventory = data
+            .remove("inventory")
+            .ok_or("Missing database inventory.")?;
+        let mut actual: HashMap<_, _> = databases(inventory)?
+            .into_iter()
+            .map(|db| (db.name, db.version.get()))
+            .collect();
+        let expected = state["indexedDB"]
+            .as_array()
+            .ok_or("Missing database contents.")?;
+        if !state["localStorage"].is_array() || expected.len() != actual.len() {
+            return Err("Chromium returned incomplete site data.".into());
+        }
+        for db in expected {
+            let version = actual
+                .remove(field(db, "name")?)
+                .ok_or("Missing database.")?;
+            if !db["stores"].is_array() || db["version"] != version {
+                return Err("A site's database changed during the transfer.".into());
+            }
+        }
+        Ok(state)
     }
 }
 
-async fn transfer(source: &Inspector, target: &Inspector, visits: &Visits) -> Result<()> {
+async fn transfer(
+    store: &Store,
+    source: &Inspector,
+    target: &Inspector,
+    visits: &Visits,
+) -> Result<()> {
     for (origin, _) in visits {
-        let origin = origin.as_str();
-        let mut saved = source.storage(origin, None).await?;
-        if let Some(databases) = saved["indexedDB"].as_array_mut() {
-            databases.retain(|db| {
-                !db["name"]
-                    .as_str()
-                    .is_some_and(crate::choosers::picker::transient_database)
-            });
+        let saved = source.storage(origin, None).await?;
+        let restored = target.storage(origin, Some(&saved)).await?;
+        if restored != saved {
+            return Err("Chromium couldn't restore the site's saved data.".into());
         }
-        if saved["localStorage"].as_array().is_none_or(Vec::is_empty)
-            && saved["indexedDB"].as_array().is_none_or(Vec::is_empty)
-        {
-            continue;
-        }
-        saved["origin"] = origin.into();
-        target.storage(origin, Some(saved)).await?;
     }
-    Ok(())
+    store
+        .transferred(
+            visits,
+            &source.page.connection.profile,
+            &target.page.connection.profile,
+        )
+        .await
 }
 
 pub(super) async fn between_modes(
+    store: &Store,
     source: &Arc<Connection>,
     target: &Arc<Connection>,
     visits: &Visits,
@@ -155,7 +271,7 @@ pub(super) async fn between_modes(
     }
     let source = Inspector::background(source).await?;
     let target = Inspector::background(target).await?;
-    transfer(&source, &target, visits).await
+    transfer(store, &source, &target, visits).await
 }
 
 pub(super) async fn desktop<L: PageLink + 'static>(
@@ -165,8 +281,14 @@ pub(super) async fn desktop<L: PageLink + 'static>(
     entering: bool,
     partitioned: Vec<Value>,
 ) -> Result<()> {
-    let visits = browser.inner.pages.visits().await?;
-    if visits.is_empty() && partitioned.is_empty() {
+    let store = &browser.inner.pages;
+    let profile = if entering {
+        &connection.profile
+    } else {
+        &Profile::Desktop
+    };
+    let visits = store.visits(Some(profile), None).await?;
+    if entering && visits.is_empty() && partitioned.is_empty() {
         return Ok(());
     }
     let desktop = Inspector::desktop(browser, owner).await?;
@@ -182,25 +304,26 @@ pub(super) async fn desktop<L: PageLink + 'static>(
             .page
             .send("Network.getAllCookies", json!({}))
             .await?;
-        if let Value::Array(cookies) = reply["cookies"].take() {
-            super::write(
-                connection,
-                cookies
-                    .into_iter()
-                    .filter(|cookie| !cookie["partitionKey"].is_null())
-                    .collect(),
-            )
-            .await?;
-        }
+        let Value::Array(cookies) = reply["cookies"].take() else {
+            return Err("Missing browser cookies.".into());
+        };
+        super::write(
+            connection,
+            cookies
+                .into_iter()
+                .filter(|cookie| !cookie["partitionKey"].is_null())
+                .collect(),
+        )
+        .await?;
     }
     if visits.is_empty() {
         return Ok(());
     }
     let background = Inspector::background(connection).await?;
     if entering {
-        transfer(&background, &desktop, &visits).await
+        transfer(store, &background, &desktop, &visits).await
     } else {
-        transfer(&desktop, &background, &visits).await
+        transfer(store, &desktop, &background, &visits).await
     }
 }
 

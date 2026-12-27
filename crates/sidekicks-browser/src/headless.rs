@@ -31,7 +31,7 @@ use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::cdp::{Connection, Result};
-use crate::site_data::{SignInCarry, SignInOrigins};
+use crate::site_data::{Carry, Profile, SignInOrigins};
 
 const IDLE: Duration = Duration::from_secs(600);
 const LAUNCH: Duration = Duration::from_secs(180);
@@ -213,14 +213,14 @@ impl Browsers {
                         active[index].as_mut().expect("active").touched = Instant::now();
                         continue;
                     }
-                    let browser = active[index].take().expect("active");
+                    let mut browser = active[index].take().expect("active");
                     if secondary
                         && let Some(primary) = &active[1 - index]
                         && let Err(error) = crate::site_data::carry(
                             &browser.connection,
                             &primary.connection,
                             &self.pages,
-                            None,
+                            Carry::Sandbox,
                         )
                         .await
                     {
@@ -228,6 +228,12 @@ impl Browsers {
                             error = error.as_ref(),
                             "Couldn't return site data to the shared browser"
                         );
+                        if !stopping && !browser.connection.closed() {
+                            // Keep the original copy for the next idle handoff.
+                            browser.touched = Instant::now();
+                            active[index] = Some(browser);
+                            continue;
+                        }
                     }
                     browser.close().await;
                 }
@@ -301,6 +307,23 @@ impl Browsers {
         self.primary_locked(&mut active, create).await
     }
 
+    /// Return any secondary visits before the desktop takes over the shared profile.
+    pub(crate) async fn for_desktop(&self) -> Result<Option<Arc<Connection>>> {
+        let mut active = self.active.lock().await;
+        let secondary = active
+            .iter()
+            .flatten()
+            .find(|browser| browser.secondary && !browser.connection.closed())
+            .map(|browser| Arc::clone(&browser.connection));
+        let primary = self
+            .primary_locked(&mut active, secondary.is_some())
+            .await?;
+        if let (Some(source), Some(target)) = (secondary, &primary) {
+            crate::site_data::carry(&source, target, &self.pages, Carry::PendingStorage).await?;
+        }
+        Ok(primary)
+    }
+
     async fn primary_locked(
         &self,
         active: &mut [Option<Running>; 2],
@@ -347,13 +370,8 @@ impl Browsers {
             .is_some_and(|browser| !browser.connection.closed());
         let target = self.connection_locked(&mut active, true, None).await?;
         if reused {
-            crate::site_data::carry(
-                &shared,
-                &target,
-                &self.pages,
-                Some(SignInCarry::Begin(site)),
-            )
-            .await?;
+            crate::site_data::carry(&shared, &target, &self.pages, Carry::BeginSignIn(site))
+                .await?;
         }
         Ok(target)
     }
@@ -375,13 +393,8 @@ impl Browsers {
                 .primary_locked(&mut active, true)
                 .await?
                 .expect("created profile");
-            crate::site_data::carry(
-                source,
-                &shared,
-                &self.pages,
-                Some(SignInCarry::Finish(origins)),
-            )
-            .await?;
+            crate::site_data::carry(source, &shared, &self.pages, Carry::FinishSignIn(origins))
+                .await?;
         }
         Ok(())
     }
@@ -493,9 +506,17 @@ impl Browsers {
                 }
             }
         };
-        if let Some(shared) = primary {
-            crate::site_data::carry(&shared.connection, &browser.connection, &self.pages, None)
-                .await?;
+        if let Some(shared) = primary
+            && let Err(error) = crate::site_data::carry(
+                &shared.connection,
+                &browser.connection,
+                &self.pages,
+                Carry::Sandbox,
+            )
+            .await
+        {
+            browser.close().await;
+            return Err(error);
         }
         let connection = Arc::clone(&browser.connection);
         active[index] = Some(browser);
@@ -514,8 +535,14 @@ impl Browsers {
         let folder = self.launch.folder.clone();
         tokio::fs::create_dir_all(&folder).await?;
         let kept = folder.join("profile");
-        if !keep && !secondary && tokio::fs::try_exists(&kept).await? {
-            tokio::fs::remove_dir_all(&kept).await?;
+        if !secondary {
+            let exists = tokio::fs::try_exists(&kept).await?;
+            if !keep && exists {
+                tokio::fs::remove_dir_all(&kept).await?;
+            }
+            if !keep || !exists {
+                self.pages.discard_shared_profile().await?;
+            }
         }
         let temporary = if keep && !secondary {
             None
@@ -572,7 +599,11 @@ impl Browsers {
                     })
                 })
                 .await??;
-            let connection = Connection::pipe(child.reader, child.writer);
+            let connection = Connection::pipe(
+                child.reader,
+                child.writer,
+                Profile::background(keep, secondary),
+            );
             let answer = connection
                 .call(None, "Browser.getVersion", json!({}))
                 .await?;

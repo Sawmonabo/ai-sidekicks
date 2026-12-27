@@ -1,13 +1,9 @@
 //! Preview's origin index, registrable-domain clears and the handoff between app-owned profiles.
 
-mod storage;
-
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::pages::Refusal;
-use crate::screencast::Viewer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sidekicks_contracts::browser::{
@@ -32,13 +28,18 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-
 use url::Url;
 
 use crate::cdp::{Connection, Page, Result, SignInTarget, field};
 use crate::host::Browser;
 use crate::page_link::PageLink;
-use crate::pages::Store;
+use crate::pages::{Refusal, Store};
+use crate::screencast::Viewer;
+
+mod storage;
+mod visits;
+use visits::Visits;
+pub(crate) use visits::{Profile, Visit};
 
 /// The transport whose profile is current and the sign-ins outside the tab list.
 #[derive(Default)]
@@ -106,11 +107,16 @@ impl SignInOrigins {
     }
 }
 
-/// At sign-in start reuse saved origins on this site. On return accept only
-/// the origins involved in this particular sign-in.
-pub(crate) enum SignInCarry<'a> {
-    Begin(&'a str),
-    Finish(&'a SignInOrigins),
+/// The reason for copying data between background profiles.
+pub(crate) enum Carry<'a> {
+    /// A secondary browser opens or retires.
+    Sandbox,
+    /// Settle outstanding origin writes before the usual desktop cookie handoff.
+    PendingStorage,
+    /// Reuse saved origins on the selected site.
+    BeginSignIn(&'a str),
+    /// Accept only origins involved in this particular sign-in.
+    FinishSignIn(&'a SignInOrigins),
 }
 
 impl SiteData {
@@ -204,22 +210,28 @@ pub(crate) async fn carry(
     source: &Arc<Connection>,
     target: &Arc<Connection>,
     store: &Store,
-    sign_in: Option<SignInCarry<'_>>,
+    scope: Carry<'_>,
 ) -> Result<()> {
-    let mut visits = store.visits().await?;
+    let mut visits = store
+        .visits(Some(&source.profile), Some(&target.profile))
+        .await?;
+    let site_filter = match scope {
+        Carry::Sandbox => None,
+        Carry::PendingStorage => {
+            return storage::between_modes(store, source, target, &visits).await;
+        }
+        Carry::BeginSignIn(host) => {
+            visits.retain(|(origin, _)| site(origin).is_ok_and(|visited| visited == host));
+            Some(host)
+        }
+        Carry::FinishSignIn(origins) => {
+            let visited = lock(&origins.visited);
+            visits.retain(|(origin, _)| visited.contains(origin));
+            Some(origins.site.as_str())
+        }
+    };
     let mut saved = cookies(source).await?;
-    if let Some(sign_in) = sign_in {
-        let host = match sign_in {
-            SignInCarry::Begin(host) => {
-                visits.retain(|(origin, _)| site(origin).is_ok_and(|visited| visited == host));
-                host
-            }
-            SignInCarry::Finish(origins) => {
-                let visited = lock(&origins.visited);
-                visits.retain(|(origin, _)| visited.contains(origin));
-                origins.site.as_str()
-            }
-        };
+    if let Some(host) = site_filter {
         saved.retain(|cookie| {
             cookie["domain"]
                 .as_str()
@@ -227,7 +239,7 @@ pub(crate) async fn carry(
         });
     }
     write(target, saved).await?;
-    storage::between_modes(source, target, &visits).await
+    storage::between_modes(store, source, target, &visits).await
 }
 
 fn for_main(mut cookie: Value) -> Result<PreviewCookie> {
@@ -251,50 +263,7 @@ enum Clear {
     All,
 }
 
-type Visits = Vec<(SiteOrigin, WireInstant)>;
-
 impl Store {
-    /// Keeps the latest visit to each origin without storing page paths or queries.
-    pub(crate) async fn visit(&self, origins: Vec<String>) -> Result<()> {
-        if origins.is_empty() {
-            return Ok(());
-        }
-        self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(
-                    "INSERT INTO preview_origins(origin,visited_at)
-                SELECT value,@at FROM json_each(@origins) WHERE true
-                ON CONFLICT(origin) DO UPDATE SET visited_at=excluded.visited_at",
-                ),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@at", WireInstant::now().as_str()),
-                    text_binding("@origins", &serde_json::to_string(&origins)?),
-                ]),
-                expected_row_count: None,
-            }])
-            .await?;
-        Ok(())
-    }
-
-    async fn visits(&self) -> Result<Visits> {
-        self.pool
-            .read(ReadLength::Short, |connection| -> Result<_> {
-                let mut statement = connection.prepare(
-                    "SELECT origin,visited_at FROM preview_origins ORDER BY visited_at DESC",
-                )?;
-                let mut rows = statement.query([])?;
-                let mut visits = Vec::new();
-                while let Some(row) = rows.next()? {
-                    visits.push((
-                        SiteOrigin::new(row.get(0)?).ok_or("Invalid saved origin.")?,
-                        WireInstant::try_from(row.get::<_, String>(1)?)?,
-                    ));
-                }
-                Ok(visits)
-            })
-            .await
-    }
-
     async fn remember_clear(&self, clear: &Clear) -> Result<()> {
         let mut statements = Vec::new();
         if matches!(clear, Clear::All) {
@@ -356,7 +325,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 .write(vec![delete("DELETE FROM preview_pending_clears")])
                 .await?;
         }
-        if let Some(connection) = self.inner.browsers.primary(false).await? {
+        if let Some(connection) = self.inner.browsers.for_desktop().await? {
             let (partitioned, cookies): (Vec<_>, Vec<_>) = cookies(&connection)
                 .await?
                 .into_iter()
@@ -416,15 +385,27 @@ impl<L: PageLink + 'static> Browser<L> {
 
     /// Copies the desktop's session cookies before its debugger link closes.
     pub async fn carry(&self) -> Result<PreviewPageSiteDataCarryResponse> {
-        let _held = self.inner.data.owner.lock().await;
-        let cookies = self.desktop_cookies().await?;
+        let held = self.inner.data.owner.lock().await;
         let owner = self
             .inner
             .relay
             .link
             .transport_id()
             .ok_or("The desktop closed.")?;
-        let needed = !cookies.is_empty() || !self.inner.pages.visits().await?.is_empty();
+        // Main asks on every quit, even when Preview never took over the profile.
+        if *held != Some(owner) {
+            return Ok(PreviewPageSiteDataCarryResponse {
+                carried: BoolLiteral,
+            });
+        }
+        let cookies = self.desktop_cookies().await?;
+        let needed = !cookies.is_empty()
+            || !self
+                .inner
+                .pages
+                .visits(Some(&Profile::Desktop), None)
+                .await?
+                .is_empty();
         if let Some(connection) = self.inner.browsers.primary(needed).await? {
             connection
                 .call(None, "Storage.clearCookies", json!({}))
@@ -448,7 +429,7 @@ impl<L: PageLink + 'static> Browser<L> {
         let _held = self.inner.data.owner.lock().await;
         let domain = origin.map(site).transpose()?;
         let mut origins = Vec::new();
-        for (visited, _) in self.inner.pages.visits().await? {
+        for (visited, _) in self.inner.pages.visits(None, None).await? {
             if domain.is_none() || domain.as_ref() == Some(&site(&visited)?) {
                 origins.push(visited.as_str().to_owned());
             }
@@ -627,7 +608,7 @@ impl<L: PageLink + 'static> Browser<L> {
         } else {
             Vec::new()
         };
-        let visits = self.inner.pages.visits().await?;
+        let visits = self.inner.pages.visits(None, None).await?;
         let sizes = storage::usage(self, &visits, owner, inspector.as_ref()).await?;
         for ((origin, last_used_at), bytes) in visits.into_iter().zip(sizes) {
             let entry = by_domain.entry(site(&origin)?).or_insert(BrowserSiteData {
@@ -676,14 +657,10 @@ impl<L: PageLink + 'static> Browser<L> {
         let overflow = CancellationToken::new();
         let origins = Arc::new(SignInOrigins {
             site: site(&request.origin)?,
-            visited: std::sync::Mutex::new(HashSet::from([request.origin.clone()])),
+            visited: std::sync::Mutex::default(),
             overflow: overflow.clone(),
             incomplete: CancellationToken::new(),
         });
-        self.inner
-            .pages
-            .visit(vec![request.origin.as_str().to_owned()])
-            .await?;
         let relay = &self.inner.relay;
         let owner = relay.link.transport_id();
         let lifetime = relay.link.page_lifetime(owner)?;
@@ -706,7 +683,11 @@ impl<L: PageLink + 'static> Browser<L> {
                 )
                 .await?;
             if viewer.is_none() {
-                // The local window has its own close listener and owns navigation.
+                // Main acknowledges a local sign-in only after its navigation succeeds.
+                self.inner
+                    .pages
+                    .visit(&Profile::Desktop, vec![Visit::top_level(request.origin)])
+                    .await?;
                 return Ok(BrowserSiteSignInResponse { page_id });
             }
             match relay.attach_sign_in(owner, &page_id).await {
@@ -810,7 +791,20 @@ impl<L: PageLink + 'static> Browser<L> {
             let close = self.close_sign_in_target(id, &entry).await;
             // A failed close can still have committed redirects. Keep accounting
             // live until both the close and the durable visit have succeeded.
-            self.inner.pages.visit(entry.origins.addresses()).await?;
+            let profile = entry
+                .source
+                .as_ref()
+                .map_or(&Profile::Desktop, |conn| &conn.profile);
+            let complete = close.is_ok() && !entry.origins.overflow.is_cancelled();
+            let visits = lock(&entry.origins.visited)
+                .iter()
+                .cloned()
+                .map(|origin| Visit {
+                    origin,
+                    top_level: complete,
+                })
+                .collect();
+            self.inner.pages.visit(profile, visits).await?;
             close?;
             if entry.origins.incomplete.is_cancelled() {
                 return Err("The sign-in page visited too many origins.".into());

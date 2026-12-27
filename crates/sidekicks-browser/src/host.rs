@@ -728,8 +728,13 @@ impl<L: PageLink + 'static> Browser<L> {
                     continue;
                 }
                 view.page.refresh_icon(&mut frame.pages[at]).await;
-                if let Err(error) =
-                    async { runtime.pages.visit(view.page.origins().await?).await }.await
+                if let Err(error) = async {
+                    runtime
+                        .pages
+                        .visit(&view.page.connection.profile, view.page.origins().await?)
+                        .await
+                }
+                .await
                 {
                     tracing::warn!(error = error.as_ref(), "Couldn't keep the page's site list");
                 }

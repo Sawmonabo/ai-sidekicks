@@ -1,4 +1,4 @@
-//! A page list is replaced atomically. Visits retain only the origin and the last visit.
+//! Visits keep the origin, time and profile responsible for origin storage, never page paths.
 
 use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
 
@@ -15,7 +15,9 @@ pub fn schema_parts() -> SchemaParts {
         ) STRICT;
         CREATE TABLE preview_origins (
             origin TEXT PRIMARY KEY,
-            visited_at TEXT NOT NULL
+            visited_at TEXT NOT NULL,
+            storage_owner TEXT,
+            secondary_writer TEXT
         ) STRICT;",
     ))
 }

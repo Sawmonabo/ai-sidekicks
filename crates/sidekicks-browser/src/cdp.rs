@@ -18,6 +18,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::screencast::DeviceInput;
+use crate::site_data::Profile;
 use crate::tools::{Admission, Expired};
 
 mod children;
@@ -94,6 +95,8 @@ struct Routing {
 
 /// A connection to a Chromium pipe or to one native view's debugger.
 pub(crate) struct Connection {
+    /// Identifies the storage partition shared by pages on this debugger.
+    pub(crate) profile: Profile,
     write: Box<SendFrame>,
     routing: Arc<Routing>,
     next: AtomicU64,
@@ -365,8 +368,13 @@ impl Routing {
 
 impl Connection {
     /// Routes writes through a native debugger. Reports come back through receive.
-    pub(crate) fn new(write: Box<SendFrame>, closed: CancellationToken) -> Arc<Self> {
+    pub(crate) fn new(
+        write: Box<SendFrame>,
+        closed: CancellationToken,
+        profile: Profile,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            profile,
             write,
             routing: Arc::new(Routing {
                 closed,
@@ -378,7 +386,11 @@ impl Connection {
     }
 
     /// A single writer completes each NUL frame even when its caller is canceled.
-    pub(crate) fn pipe(reader: PipeChildReader, mut writer: PipeChildWriter) -> Arc<Self> {
+    pub(crate) fn pipe(
+        reader: PipeChildReader,
+        mut writer: PipeChildWriter,
+        profile: Profile,
+    ) -> Arc<Self> {
         let (outbound, mut messages) = mpsc::channel::<String>(8);
         let connection = Self::new(
             Box::new(move |message, _input, _viewport, check| {
@@ -394,6 +406,7 @@ impl Connection {
                 })
             }),
             CancellationToken::new(),
+            profile,
         );
         let routing = Arc::clone(&connection.routing);
         tokio::spawn(async move {

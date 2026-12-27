@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::json;
+use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::preview::page::{
     PreviewActiveIndex, PreviewAddress, PreviewAddressRefusedReason, PreviewPage, PreviewPageId,
     PreviewPageListFrame, PreviewPageLoadState, PreviewUnparsedAddress, PreviewZoomFactor,
@@ -28,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::cdp::{Commands, Page, Result, field};
+use crate::site_data::Visit;
 
 /// Mints the identifier shared by a new tab and its debugger.
 pub(crate) fn new_id() -> PreviewPageId {
@@ -368,23 +370,26 @@ pub(crate) fn replace(tab: &mut PreviewPage, mut opening: PreviewPage) {
 
 impl Page {
     /// Collects only origins, including frames outside the page's own origin.
-    pub(crate) async fn origins(&self) -> Result<Vec<String>> {
+    pub(crate) async fn origins(&self) -> Result<Vec<Visit>> {
         let tree = self.send("Page.getFrameTree", json!({})).await?;
-        let mut frames = vec![&tree["frameTree"]];
+        let mut frames = vec![(&tree["frameTree"], true)];
         let mut origins = Vec::new();
-        while let Some(frame) = frames.pop() {
-            if let Some(url) = frame["frame"]["url"].as_str()
+        while let Some((frame, top_level)) = frames.pop() {
+            if frame["frame"].get("unreachableUrl").is_none()
+                && let Some(url) = frame["frame"]["url"].as_str()
                 && let Ok(url) = Url::parse(url)
                 && web_address_fault(&url).is_none()
+                && let Some(origin) = SiteOrigin::new(url.origin().ascii_serialization())
             {
-                origins.push(url.origin().ascii_serialization());
+                origins.push(Visit { origin, top_level });
             }
             if let Some(children) = frame["childFrames"].as_array() {
-                frames.extend(children);
+                frames.extend(children.iter().map(|child| (child, false)));
             }
         }
-        origins.sort_unstable();
-        origins.dedup();
+        // Stable ordering keeps the main frame if its origin occurs again in a child.
+        origins.sort_by(|a, b| a.origin.as_str().cmp(b.origin.as_str()));
+        origins.dedup_by(|a, b| a.origin == b.origin);
         Ok(origins)
     }
 }

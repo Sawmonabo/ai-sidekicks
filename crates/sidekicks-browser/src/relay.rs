@@ -238,6 +238,7 @@ impl<L: PageLink + 'static> Relay<L> {
                 })
             }),
             self.link.page_lifetime(Some(owner))?,
+            crate::site_data::Profile::Desktop,
         );
         {
             let mut views = lock(&self.views);
