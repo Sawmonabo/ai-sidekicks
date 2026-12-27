@@ -123,6 +123,12 @@ impl Running {
     }
 
     async fn close(mut self, browsers: &Browsers) {
+        let erase = !browsers.launch.stop.is_cancelled()
+            && matches!(&self.connection.profile, Profile::Shared)
+            && !browsers.launch.settings.borrow().remember_site_data;
+        if erase {
+            browsers.mark_erase().await;
+        }
         let ending = async {
             if let Err(error) = self.connection.call(None, "Browser.close", json!({})).await {
                 tracing::debug!(
@@ -141,11 +147,7 @@ impl Running {
             Err(_) => tracing::warn!("Chromium took too long to close"),
         }
         drop(self.process);
-        let remember = browsers.launch.settings.borrow().remember_site_data;
-        if matches!(&self.connection.profile, Profile::Shared)
-            && !remember
-            && let Err(error) = browsers.erase_saved_profile().await
-        {
+        if erase && let Err(error) = browsers.erase_saved_profile().await {
             tracing::warn!(
                 error = error.as_ref(),
                 "Couldn't erase the saved browser profile"
@@ -171,9 +173,9 @@ impl Browsers {
         &self.launch.staging
     }
 
-    /// Starts only the idle listener until the first page needs a process.
+    /// The first page starts the process.
     pub(crate) fn new(launch: Launch, pages: Arc<crate::pages::Store>) -> Arc<Self> {
-        let browsers = Arc::new(Self {
+        Arc::new(Self {
             appender: OnceLock::new(),
             pages,
             launch,
@@ -182,12 +184,7 @@ impl Browsers {
             download: Mutex::default(),
             failure: std::sync::Mutex::default(),
             reading: std::sync::Mutex::default(),
-        });
-        let idle = Arc::clone(&browsers);
-        tokio::spawn(async move {
-            idle.retire().await;
-        });
-        browsers
+        })
     }
 
     /// Reads the machine default for a new browser operation.
@@ -195,7 +192,29 @@ impl Browsers {
         self.launch.settings.borrow().sandbox_background_browser
     }
 
-    async fn retire(&self) {
+    /// The daemon drains this task before closing the writer and releasing the folder.
+    pub(crate) async fn retire(&self) {
+        tokio::select! {
+            () = self.launch.stop.cancelled() => {}
+            () = self.idle() => return,
+        }
+        // A pending copy or a slow close can consume the entire stop bound.
+        let erase = !self.launch.settings.borrow().remember_site_data;
+        if erase {
+            self.mark_erase().await;
+        }
+        // No new operations are admitted. A canceled drain must drop both process handles.
+        let mut closing = std::mem::take(&mut *self.active.lock().await);
+        self.retire_profiles(&mut closing, true).await;
+        if erase && let Err(error) = self.erase_saved_profile().await {
+            tracing::warn!(
+                error = error.as_ref(),
+                "Couldn't finish browser profile removal"
+            );
+        }
+    }
+
+    async fn idle(&self) {
         loop {
             let next = self
                 .active
@@ -206,7 +225,6 @@ impl Browsers {
                 .map(|browser| browser.touched + IDLE)
                 .min();
             tokio::select! {
-                ()=self.launch.stop.cancelled()=>{},
                 ()=self.changed.notified()=>continue,
                 () = async {
                     if let Some(next) = next {
@@ -216,47 +234,47 @@ impl Browsers {
                     }
                 } => {}
             }
-            let stopping = self.launch.stop.is_cancelled();
             let mut active = self.active.lock().await;
-            for secondary in [true, false] {
-                for index in 0..2 {
-                    let Some(browser) = active[index].as_ref() else {
+            self.retire_profiles(&mut active, false).await;
+        }
+    }
+
+    async fn retire_profiles(&self, active: &mut [Option<Running>; 2], stopping: bool) {
+        for secondary in [true, false] {
+            for index in 0..2 {
+                let Some(browser) = active[index].as_ref() else {
+                    continue;
+                };
+                if browser.secondary() != secondary
+                    || (!stopping && browser.touched.elapsed() < IDLE)
+                {
+                    continue;
+                }
+                if !stopping && browser.connection.streaming()
+                    || !secondary && active[1 - index].is_some()
+                {
+                    active[index].as_mut().expect("active").touched = Instant::now();
+                    continue;
+                }
+                // Do not take the temporary source out of the directory until a
+                // missing primary has restarted and accepted all pending changes.
+                if secondary
+                    && !browser.stale()
+                    && !browser.connection.closed()
+                    && let Err(error) = self.settle(active, index).await
+                {
+                    tracing::warn!(
+                        error = error.as_ref(),
+                        "Couldn't return site data to the shared browser"
+                    );
+                    if !stopping && let Some(browser) = &mut active[index] {
+                        browser.touched = Instant::now();
                         continue;
-                    };
-                    if browser.secondary() != secondary
-                        || (!stopping && browser.touched.elapsed() < IDLE)
-                    {
-                        continue;
-                    }
-                    if !stopping && browser.connection.streaming()
-                        || !secondary && active[1 - index].is_some()
-                    {
-                        active[index].as_mut().expect("active").touched = Instant::now();
-                        continue;
-                    }
-                    // Do not take the temporary source out of the directory until a
-                    // missing primary has restarted and accepted all pending changes.
-                    if secondary
-                        && !browser.stale()
-                        && !browser.connection.closed()
-                        && let Err(error) = self.settle(&mut active, index).await
-                    {
-                        tracing::warn!(
-                            error = error.as_ref(),
-                            "Couldn't return site data to the shared browser"
-                        );
-                        if !stopping && let Some(browser) = &mut active[index] {
-                            browser.touched = Instant::now();
-                            continue;
-                        }
-                    }
-                    if let Some(browser) = active[index].take() {
-                        browser.close(self).await;
                     }
                 }
-            }
-            if stopping {
-                return;
+                if let Some(browser) = active[index].take() {
+                    browser.close(self).await;
+                }
             }
         }
     }
@@ -318,9 +336,17 @@ impl Browsers {
         Err("A background browser has not started yet.".into())
     }
 
+    async fn active(&self) -> Result<tokio::sync::MutexGuard<'_, [Option<Running>; 2]>> {
+        let active = self.active.lock().await;
+        if self.launch.stop.is_cancelled() {
+            return Err(crate::pages::Refusal::NoPage.into());
+        }
+        Ok(active)
+    }
+
     /// Acquire the shared profile, leaving an unused installation alone for reads.
     pub(crate) async fn primary(&self, create: bool) -> Result<Option<Arc<Connection>>> {
-        let mut active = self.active.lock().await;
+        let mut active = self.active().await?;
         self.primary_locked(&mut active, create).await
     }
 
@@ -340,7 +366,7 @@ impl Browsers {
         entering: bool,
         transfer: impl AsyncFnOnce(Arc<Connection>) -> Result<()>,
     ) -> Result<()> {
-        let mut active = self.active.lock().await;
+        let mut active = self.active().await?;
         if entering
             && let Some(index) = active.iter().position(|slot| {
                 slot.as_ref().is_some_and(|browser| {
@@ -368,7 +394,7 @@ impl Browsers {
         connection: &Arc<Connection>,
         visits: Vec<crate::site_data::Visit>,
     ) -> Result<()> {
-        let active = self.active.lock().await;
+        let active = self.active().await?;
         if active
             .iter()
             .flatten()
@@ -411,7 +437,7 @@ impl Browsers {
 
     /// Use the shared profile unless the current sandbox requirement excludes it.
     pub(crate) async fn sign_in(&self, site: &str) -> Result<Arc<Connection>> {
-        let mut active = self.active.lock().await;
+        let mut active = self.active().await?;
         let shared = self
             .primary_locked(&mut active, true)
             .await?
@@ -442,7 +468,7 @@ impl Browsers {
         source: &Arc<Connection>,
         origins: &SignInOrigins,
     ) -> Result<()> {
-        let mut active = self.active.lock().await;
+        let mut active = self.active().await?;
         let browser = active
             .iter()
             .flatten()
@@ -468,7 +494,7 @@ impl Browsers {
         &self,
         clear: impl AsyncFn(Arc<Connection>) -> Result<()>,
     ) -> Result<()> {
-        let mut active = self.active.lock().await;
+        let mut active = self.active().await?;
         if let Some(primary) = self.primary_locked(&mut active, false).await? {
             clear(primary).await?;
         }
@@ -489,7 +515,7 @@ impl Browsers {
         session: Option<SessionId>,
         lifetime: &CancellationToken,
     ) -> Result<Arc<Connection>> {
-        let mut active = self.active.lock().await;
+        let mut active = self.active().await?;
         // A desktop may have settled the sandbox while this request waited for the directory.
         if lifetime.is_cancelled() {
             return Err(crate::pages::Refusal::NoPage.into());
@@ -613,12 +639,27 @@ impl Browsers {
         Ok(connection)
     }
 
+    async fn mark_erase(&self) {
+        let folder = &self.launch.folder;
+        if let Err(error) = tokio::fs::create_dir_all(folder.join("erase-profile")).await {
+            tracing::warn!(%error, "Couldn't record browser profile removal");
+        }
+    }
+
     async fn erase_saved_profile(&self) -> Result<()> {
         let kept = self.launch.folder.join("profile");
+        let marker = self.launch.folder.join("erase-profile");
         if tokio::fs::try_exists(&kept).await? {
-            tokio::fs::remove_dir_all(&kept).await?;
+            tokio::fs::create_dir_all(&marker).await?;
+            // A canceled recursive delete may still run on the blocking pool. Keep it
+            // away from the live path even if another daemon starts immediately.
+            tokio::fs::rename(&kept, marker.join("profile")).await?;
         }
-        self.pages.discard_shared_profile().await
+        self.pages.discard_shared_profile().await?;
+        if tokio::fs::try_exists(&marker).await? {
+            tokio::fs::remove_dir_all(marker).await?;
+        }
+        Ok(())
     }
 
     async fn start(
@@ -632,7 +673,11 @@ impl Browsers {
         let folder = self.launch.folder.clone();
         tokio::fs::create_dir_all(&folder).await?;
         let kept = folder.join("profile");
-        if !secondary && (!keep || !tokio::fs::try_exists(&kept).await?) {
+        if !secondary
+            && (!keep
+                || !tokio::fs::try_exists(&kept).await?
+                || tokio::fs::try_exists(folder.join("erase-profile")).await?)
+        {
             self.erase_saved_profile().await?;
         }
         let temporary = if keep && !secondary {

@@ -483,6 +483,7 @@ impl DaemonProcess {
             step: "applying the providers' stored settings",
         })?;
         self.hosted_account = Some(inputs.hosted_account);
+        self.browser_retirement = Some(inputs.browser.0.start_retirement());
         self.workflows = Some(inputs.workflows);
         // Before the recovery pass and any session start, so every held request reaches it.
         let pricing = build_pricing(PricingStart {
@@ -740,8 +741,7 @@ impl DaemonProcess {
         let binding_cursors = follow_binding_cursors(session, &followers);
         // Close old windows before the recovery pass or socket can start new commands.
         session.settle_command_windows().await;
-        // Capture turns ended during resume. Wait for recovery to mark damaged sessions
-        // before listing turn ends left by the last run.
+        // Recovery must mark damaged sessions before listing turn ends left by the last run.
         let recovery_ran = Arc::new(Notify::new());
         let recovered = Arc::clone(&recovery_ran);
         self.turn_capturing = Some(

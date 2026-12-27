@@ -121,6 +121,8 @@ pub(crate) struct DaemonProcess {
     pub(crate) database: Option<DatabaseFile>,
     /// Drains the spool writers and readers before the data folder closes.
     pub(crate) ingest: Option<Arc<ArtifactIngestService>>,
+    /// Settles both background browser profiles before the database and folder close.
+    pub(crate) browser_retirement: Option<JoinHandle<()>>,
     /// In-flight grants finish before the machine keys and database close.
     pub(crate) hosted_account: Option<Arc<crate::hosted_account::HostedSignIn>>,
     /// Follows the saved switch and hosted grant until the service stops.
@@ -260,6 +262,7 @@ impl DaemonProcess {
             database: None,
             ingest: None,
             hosted_account: None,
+            browser_retirement: None,
             remote_control: None,
             machine_identity: None,
             stop_started: None,

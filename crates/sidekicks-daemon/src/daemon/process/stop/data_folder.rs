@@ -50,8 +50,16 @@ pub(in crate::daemon::process) async fn close_data_folder_contents(
     drop(session);
     drop(process.restart_settle.take());
     drop(process.repo.take());
-    // Before the file closes, since the drain writes through its writer.
-    if let Some(mut drain) = mcp_first_observations {
+    // Both drains use the database writer. Join even after abort so the profile lock
+    // and pipe children cannot outlive the daemon's hold on the folder.
+    for (task, drain) in [
+        (
+            "background browser retirement",
+            process.browser_retirement.take(),
+        ),
+        ("MCP first-observation drain", mcp_first_observations),
+    ] {
+        let Some(mut drain) = drain else { continue };
         let ended = match tokio::time::timeout(remaining(), &mut drain).await {
             Ok(ended) => ended,
             Err(_elapsed) => {
@@ -60,13 +68,8 @@ pub(in crate::daemon::process) async fn close_data_folder_contents(
             }
         };
         if let Err(error) = ended {
-            failures.push(
-                TaskStopFailure {
-                    task: "MCP first-observation drain",
-                    error,
-                }
-                .into(),
-            );
+            process.has_stop_failed = true;
+            failures.push(TaskStopFailure { task, error }.into());
         }
     }
     // Before the file closes, since the marks write through its writer, and before the lock goes,

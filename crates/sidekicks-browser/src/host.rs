@@ -131,6 +131,12 @@ impl<L: PageLink + 'static> Browser<L> {
         self.inner.browsers.appender.get_or_init(|| appender);
     }
 
+    /// Start the idle timer and give the daemon ownership of the final profile close.
+    pub fn start_retirement(&self) -> tokio::task::JoinHandle<()> {
+        let browsers = Arc::clone(&self.inner.browsers);
+        tokio::spawn(async move { browsers.retire().await })
+    }
+
     /// Reads the browser currently serving Preview.
     pub async fn chromium(&self) -> Result<BrowserChromiumReadResponse> {
         if self.inner.relay.link.transport_id().is_some() {
