@@ -311,7 +311,7 @@ mod tests {
                 entity_type: "Workflow",
                 id: "workflow-1",
             },
-            context: json!({ "posture": { "mode": "ask" } }),
+            context: json!({ "posture": { "mode": "ask" }, "secretReferences": [] }),
         });
 
         let PolicyDecision::Deny { errors } = decision else {

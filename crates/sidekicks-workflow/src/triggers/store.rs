@@ -15,11 +15,13 @@ use sidekicks_contracts::workflow::definition::document::{
 };
 use sidekicks_contracts::workflow::definition::events::WorkflowTriggerArmedPayload;
 use sidekicks_contracts::workflow::run::trigger::WorkflowTriggerKind;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::writer::WriteError;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
 use super::paused::QueuedFire;
@@ -326,15 +328,41 @@ impl TriggerServices {
         Ok(())
     }
 
-    /// Disables the current trigger and drops its cursor and pending fires.
-    pub(super) async fn disarm(&self, id: WorkflowDefinitionId) -> Result<(), PortError> {
-        let mut statements = Vec::from(disarm_statements(id));
+    /// Drops the trigger, cursor and pending fires together. A concurrent edit must not
+    /// let a decision about the previous version disarm the new one.
+    pub(super) async fn disarm(
+        &self,
+        id: WorkflowDefinitionId,
+        version: WorkflowVersionId,
+    ) -> Result<(), HandlerError> {
+        let mut statements = vec![WriteStatement {
+            sql: "SELECT 1 FROM workflow_definitions
+                WHERE id=@id AND deleted_at IS NULL AND @version=(
+                    SELECT id FROM workflow_versions WHERE definition_id=@id
+                    ORDER BY version_number DESC LIMIT 1
+                )"
+            .into(),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@id", id.text().as_str()),
+                text_binding("@version", version.text().as_str()),
+            ]),
+            expected_row_count: Some(1),
+        }];
+        statements.extend(disarm_statements(id));
         statements.push(webhook::settle_waiting(
             id,
             None,
             WorkflowWebhookFireOutcome::Disabled,
         ));
-        let results = self.writer.write(statements).await?;
+        let results = match self.writer.write(statements).await {
+            Ok(results) => results,
+            Err(WriteError::Refused {
+                statement_index: 0, ..
+            }) => {
+                return Err(super::unarmable(super::WORKFLOW_CHANGED));
+            }
+            Err(error) => return Err(HandlerError::Internal(Box::new(error))),
+        };
         if results.last().is_some_and(|result| result.row_count != 0) {
             self.engine
                 .definitions

@@ -18,7 +18,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_policy::authorizer::Authorizer;
-use sidekicks_policy::workflow_start::WorkflowAction;
+use sidekicks_policy::workflow_start::{WorkflowAction, WorkflowTarget};
 use sidekicks_provider::callback_tools::host::test_host::TestCallbackToolHost;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome, CallbackToolApprovalSeam,
@@ -457,14 +457,15 @@ async fn workflow_starts_use_the_calling_runs_current_posture() {
     .expect("the test rules load");
     let fixture = SeamFixture::deciding_by(authorizer).await;
     let check = &fixture.asks.check;
-    let action = WorkflowAction::Start(
-        WorkflowDefinitionId::new("0190c8a0-0000-7000-8000-000000000002")
+    let action = WorkflowAction::Start(WorkflowTarget {
+        definition_id: WorkflowDefinitionId::new("0190c8a0-0000-7000-8000-000000000002")
             .expect("the text is a version 7 UUID"),
-    );
+        secret_references: std::collections::HashSet::new(),
+    });
     let start = || {
         fixture
             .seam
-            .check_workflow_action(action, check.approvals.run_id)
+            .check_workflow_action(action.clone(), check.approvals.run_id)
     };
 
     assert_eq!(

@@ -7,10 +7,11 @@ use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Value, json};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::wire::{AnyValue, instant::WireInstant, record::JsonRecord};
 use sidekicks_contracts::workflow::definition::builder::WorkflowEnabledUpdateRequest;
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowDocument};
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowCommand, WorkflowCreateOrigin, WorkflowDefinitionCreateRequest,
     WorkflowDefinitionListRequest, WorkflowDefinitionReadRequest, WorkflowDefinitionUpdateRequest,
@@ -24,7 +25,6 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
-use sidekicks_store::events::log_service::admission::AppendCancellation;
 
 use super::callback::{
     Version, WorkflowCaller, WorkflowToolError as Error, WorkflowTools, read_version,
@@ -244,7 +244,7 @@ impl WorkflowTools {
         request: WorkflowDefinitionCreateRequest,
     ) -> Result<String, Error> {
         let id = mint_definition_id();
-        caller.require(WorkflowAction::Author(id)).await?;
+        self.require_author(caller, id, &request.document).await?;
         let provider = if matches!(request.origin, WorkflowCreateOrigin::Duplicate { .. }) {
             None
         } else {
@@ -277,8 +277,7 @@ impl WorkflowTools {
         input: WorkflowUpdateToolInput,
     ) -> Result<String, Error> {
         let definition_id = input.definition_id;
-        caller
-            .require(WorkflowAction::Author(definition_id))
+        self.require_author(caller, definition_id, &input.document)
             .await?;
         let request = WorkflowDefinitionUpdateRequest {
             definition_id,
@@ -308,28 +307,74 @@ impl WorkflowTools {
         caller: &WorkflowCaller,
         input: WorkflowScheduleSetToolInput,
     ) -> Result<String, Error> {
-        let definition_id = input.definition_id;
-        caller
-            .require(WorkflowAction::Author(definition_id))
+        let selected = self
+            .select_for_edit(
+                input.definition_id,
+                Some(input.expected_version_number),
+                Some(caller),
+            )
             .await?;
-        self.apply_schedule(&caller.author(), input).await
+        self.apply_schedule(&caller.author(), input, selected.document)
+            .await
     }
 
-    async fn apply_schedule(
+    async fn require_author(
         &self,
-        author: &WorkflowSaveAuthor,
-        mut input: WorkflowScheduleSetToolInput,
-    ) -> Result<String, Error> {
-        let definition_id = input.definition_id;
-        let mut document = self
+        caller: &WorkflowCaller,
+        id: WorkflowDefinitionId,
+        document: &WorkflowDocument,
+    ) -> Result<(), Error> {
+        let target =
+            self.engine
+                .reloader
+                .kinds
+                .workflow_target(id, &document.trigger, &document.nodes);
+        caller.require(WorkflowAction::Author(target)).await?;
+        Ok(())
+    }
+
+    // Schedule changes only edit timing. The switch and the schedule save must act on
+    // exactly the document whose credential references the agent's posture allowed.
+    async fn select_for_edit(
+        &self,
+        definition_id: WorkflowDefinitionId,
+        expected: Option<SafeInt<1>>,
+        caller: Option<&WorkflowCaller>,
+    ) -> Result<Version, Error> {
+        let selected = self
             .engine
             .reloader
             .pool
             .read(ReadLength::Short, move |connection| {
                 latest(connection, definition_id)
             })
-            .await?
-            .document;
+            .await?;
+        if let Some(expected_version_number) = expected
+            && selected.number != expected_version_number
+        {
+            return Err(save_error(
+                DefinitionRefusal::VersionStale {
+                    definition_id,
+                    expected_version_number,
+                    latest_version_number: selected.number,
+                }
+                .into(),
+            ));
+        }
+        if let Some(caller) = caller {
+            self.require_author(caller, definition_id, &selected.document)
+                .await?;
+        }
+        Ok(selected)
+    }
+
+    async fn apply_schedule(
+        &self,
+        author: &WorkflowSaveAuthor,
+        mut input: WorkflowScheduleSetToolInput,
+        mut document: WorkflowDocument,
+    ) -> Result<String, Error> {
+        let definition_id = input.definition_id;
         let name = document.name.as_str().to_owned();
         if document.trigger.kind.0.as_str() != "trigger.schedule" {
             return Err(Error::Refused(format!(
@@ -372,6 +417,7 @@ impl WorkflowTools {
                     definition_id,
                     enabled: !off,
                 },
+                Some(saved.workflow_version_id),
                 author.cancel_before_queue.as_ref(),
             )
             .await
@@ -442,15 +488,8 @@ impl WorkflowTools {
         input: WorkflowEnableToolInput,
     ) -> Result<String, Error> {
         let definition_id = input.definition_id;
-        caller
-            .require(WorkflowAction::Author(definition_id))
-            .await?;
         let (name, count) = self
-            .switch(
-                definition_id,
-                input.enabled,
-                caller.cancel_before_queue.as_ref(),
-            )
+            .switch(definition_id, input.enabled, Some(caller))
             .await?;
         Ok(if input.enabled {
             format!("Enabled {name} · {count} trigger on.")
@@ -463,18 +502,10 @@ impl WorkflowTools {
         &self,
         definition_id: WorkflowDefinitionId,
         enabled: bool,
-        cancel: Option<&AppendCancellation>,
+        caller: Option<&WorkflowCaller>,
     ) -> Result<(String, u64), Error> {
-        let name = self
-            .engine
-            .reloader
-            .pool
-            .read(ReadLength::Short, move |connection| {
-                latest(connection, definition_id)
-            })
-            .await?
-            .document
-            .name;
+        let selected = self.select_for_edit(definition_id, None, caller).await?;
+        let name = selected.document.name;
         let answer = self
             .triggers
             .enable(
@@ -482,7 +513,8 @@ impl WorkflowTools {
                     definition_id,
                     enabled,
                 },
-                cancel,
+                Some(selected.id),
+                caller.and_then(|caller| caller.cancel_before_queue.as_ref()),
             )
             .await?;
         Ok((name.as_str().to_owned(), answer.armed_trigger_count.get()))
@@ -511,6 +543,9 @@ impl WorkflowTools {
                 expected_version_number,
                 expression,
             } => {
+                let selected = self
+                    .select_for_edit(definition_id, Some(expected_version_number), None)
+                    .await?;
                 self.apply_schedule(
                     &WorkflowSaveAuthor {
                         cancel_before_queue: None,
@@ -523,6 +558,7 @@ impl WorkflowTools {
                         expression,
                         time_zone: None,
                     },
+                    selected.document,
                 )
                 .await
             }

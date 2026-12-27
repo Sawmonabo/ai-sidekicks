@@ -7,6 +7,7 @@
 //! are found on a read connection, then their values are read from the keychain. The result names
 //! parameters, never a command line or an environment: the launcher decides how a value rides.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::error::Error;
 
@@ -17,7 +18,12 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_contracts::project::{ProjectId, ProjectName};
 use sidekicks_contracts::wire::record::JsonRecord;
-use sidekicks_contracts::workflow::definition::expression_template::param_strings::walk_param_strings;
+use sidekicks_contracts::workflow::definition::document::{
+    WorkflowDefinitionId, WorkflowNode, WorkflowTriggerNode,
+};
+use sidekicks_contracts::workflow::definition::expression_template::param_strings::{
+    ParamPath, walk_param_strings,
+};
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_contracts::workflow::secret::{
@@ -26,13 +32,14 @@ use sidekicks_contracts::workflow::secret::{
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_policy::workflow_start::WorkflowTarget;
 use sidekicks_store::credential_store::KeychainRefusal;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::text_column;
 
-use crate::kinds::{coded_step_error, uncoded_step_error};
+use crate::kinds::{NodeKindTable, coded_step_error, uncoded_step_error};
 use crate::secrets::store::WorkflowSecretStore;
 
 /// The live record of a reference and the project name for a missing project credential.
@@ -98,6 +105,31 @@ struct CodedSecretRefusal {
     failure: Option<Box<dyn Error + Send + Sync>>,
 }
 
+impl NodeKindTable {
+    /// The references in the selected body, including nested fields. Only the recorded kind
+    /// and version can declare a sensitive field. Unavailable kinds cannot run.
+    pub(crate) fn workflow_target(
+        &self,
+        definition_id: WorkflowDefinitionId,
+        trigger: &WorkflowTriggerNode,
+        nodes: &[WorkflowNode],
+    ) -> WorkflowTarget {
+        let mut secret_references = HashSet::new();
+        let trigger = WorkflowNode::from(trigger);
+        for node in std::iter::once(&trigger).chain(nodes) {
+            if let Some(kind) = self.kind_of(node) {
+                visit_references(&kind.spec, &node.params, |_, reference| {
+                    secret_references.insert(reference);
+                });
+            }
+        }
+        WorkflowTarget {
+            definition_id,
+            secret_references,
+        }
+    }
+}
+
 /// Resolves the secrets of a node of kind `spec` whose params are `params`, in a run working in
 /// `project` or in none: each string a param holds whole, nested ones included, that sits on a leaf
 /// `spec` marks sensitive is looked up, under its path's text. Reads nothing when no string is
@@ -110,14 +142,8 @@ pub(crate) async fn resolve_node_secrets(
     params: &JsonRecord,
 ) -> Result<Vec<ResolvedStepSecret>, StepSecretRefusal> {
     let mut sensitive = Vec::new();
-    let Ok(()) = walk_param_strings(params, |path, text| {
-        if path
-            .leaf(&spec.params)
-            .is_some_and(|leaf| leaf.sensitive == Some(true))
-        {
-            sensitive.push((path.to_string(), text.to_owned()));
-        }
-        Ok::<(), Infallible>(())
+    visit_references(spec, params, |path, reference| {
+        sensitive.push((path.to_string(), reference));
     });
     if sensitive.is_empty() {
         return Ok(Vec::new());
@@ -125,16 +151,28 @@ pub(crate) async fn resolve_node_secrets(
     let project = project.copied();
     let found = pool
         .read(ReadLength::Short, move |connection| {
-            find_step_secrets(
-                connection,
-                project.as_ref(),
-                sensitive
-                    .iter()
-                    .map(|(parameter, value)| (parameter.as_str(), value.as_str())),
-            )
+            find_step_secrets(connection, project.as_ref(), sensitive)
         })
         .await?;
     resolve_step_secrets(store, found).await
+}
+
+// Policy and launch see exactly the same references. Only launch looks up their values.
+fn visit_references(
+    spec: &WorkflowNodeKindSpec,
+    params: &JsonRecord,
+    mut visit: impl FnMut(&ParamPath, WorkflowSecretReference),
+) {
+    let Ok(()) = walk_param_strings(params, |path, text| {
+        if path
+            .leaf(&spec.params)
+            .is_some_and(|leaf| leaf.sensitive == Some(true))
+            && let Ok(reference) = text.parse()
+        {
+            visit(path, reference);
+        }
+        Ok::<(), Infallible>(())
+    });
 }
 
 /// The code and details of a reference that did not resolve and of a keychain that could not be
@@ -265,21 +303,17 @@ async fn project_name(pool: &DatabaseReadPool, project: ProjectId) -> Option<Pro
     }
 }
 
-/// Finds the record of each sensitive parameter's reference, given each parameter as its name and
-/// its value's text, in a run working in `project` or in none. A parameter holding a plain value
-/// is left out. Fails with [`StepSecretRefusal::NotFound`] for the first reference no live record
+/// Finds each reference in a run working in `project` or in none.
+/// Fails with [`StepSecretRefusal::NotFound`] for the first reference no live record
 /// holds, or with [`StepSecretRefusal::Database`] when the read does.
-fn find_step_secrets<'parameter>(
+fn find_step_secrets(
     connection: &Connection,
     project: Option<&ProjectId>,
-    parameters: impl IntoIterator<Item = (&'parameter str, &'parameter str)>,
+    parameters: impl IntoIterator<Item = (String, WorkflowSecretReference)>,
 ) -> Result<Vec<FoundStepSecret>, StepSecretRefusal> {
     let project_text = project.map(ProjectId::text);
     let mut found = Vec::new();
-    for (parameter, value) in parameters {
-        let Ok(reference) = value.parse::<WorkflowSecretReference>() else {
-            continue;
-        };
+    for (parameter, reference) in parameters {
         let scope_ref = match (reference.scope, &project_text) {
             (WorkflowSecretScope::Shared, _) => "",
             (WorkflowSecretScope::Project, Some(project_text)) => project_text.as_str(),
@@ -304,7 +338,7 @@ fn find_step_secrets<'parameter>(
         let secret_id =
             WorkflowSecretId::new(&secret_id).expect("a secret's id is the UUID the daemon minted");
         found.push(FoundStepSecret {
-            parameter: parameter.to_owned(),
+            parameter,
             reference,
             secret_id,
         });
@@ -430,7 +464,11 @@ mod tests {
         project: Option<&ProjectId>,
         value: &str,
     ) -> Result<String, StepSecretRefusal> {
-        let found = find_step_secrets(connection, project, [("token", value)])?;
+        let found = find_step_secrets(
+            connection,
+            project,
+            [("token".to_owned(), value.parse().expect("a test reference"))],
+        )?;
         let mut resolved = resolve_step_secrets(store, found).await?;
         let only = resolved
             .pop()

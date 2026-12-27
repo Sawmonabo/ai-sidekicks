@@ -83,6 +83,7 @@ impl WorkflowCaller {
             .cancel_before_queue
             .as_ref()
             .ok_or_else(|| HandlerError::from(super::expired()))?;
+        let start = matches!(&action, WorkflowAction::Start(_));
         let decision = cancel
             .prepare((self.authorize)(action))
             .await
@@ -90,11 +91,10 @@ impl WorkflowCaller {
             .map_err(WorkflowToolError::Fault)?;
         super::admit(Some(cancel)).map_err(HandlerError::from)?;
         if let Some(reason) = decision {
-            let message = match action {
-                WorkflowAction::Start(_) => format!("Workflow start denied: {reason}"),
-                WorkflowAction::Author(_)
-                | WorkflowAction::Cancel(_)
-                | WorkflowAction::Resume(_) => reason.to_owned(),
+            let message = if start {
+                format!("Workflow start denied: {reason}")
+            } else {
+                reason.to_owned()
             };
             return Err(WorkflowToolError::Denied(message));
         }
@@ -269,7 +269,12 @@ impl WorkflowTools {
                 Ok::<_, WorkflowToolError>((definition_id, selected, project_id))
             })
             .await?;
-        let cancel = caller.require(WorkflowAction::Start(definition_id)).await?;
+        let target = self.engine.reloader.kinds.workflow_target(
+            definition_id,
+            &selected.document.trigger,
+            &selected.document.nodes,
+        );
+        let cancel = caller.require(WorkflowAction::Start(target)).await?;
         let trigger_kind = closed_word(selected.document.trigger.kind.0.as_str().to_owned())
             .map_err(|_unknown_trigger| {
                 WorkflowToolError::Refused("Not run: the saved trigger is unavailable.".into())
@@ -493,9 +498,8 @@ impl WorkflowTools {
                 | HandlerError::Internal(_)
                 | HandlerError::Canceled) => other.into(),
             })?;
-        caller
-            .require(WorkflowAction::Author(results.definition_id))
-            .await?;
+        let target = self.engine.version_target(results.version_id).await?;
+        caller.require(WorkflowAction::Author(target)).await?;
         self.engine
             .poster
             .post(

@@ -15,7 +15,9 @@ use sidekicks_contracts::workflow::definition::builder::{
     WorkflowWebhookListenerReadResponse, WorkflowWebhookTokenRotateRequest,
     WorkflowWebhookTokenRotateResponse,
 };
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::definition::document::{
+    WorkflowDefinitionId, WorkflowVersionId,
+};
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowEnabledUpdate, WorkflowWebhookListenerRead, WorkflowWebhookTokenRotate,
 };
@@ -24,7 +26,7 @@ use sidekicks_contracts::workflow::subscription::WorkflowScheduleChange;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_policy::authorizer::{Authorizer, PolicyDecision};
-use sidekicks_policy::workflow_start::{WorkflowStart, check_workflow_author};
+use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle, Scheduler};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
@@ -109,6 +111,7 @@ pub struct WorkflowTriggers {
 enum Command {
     Enable(
         WorkflowEnabledUpdateRequest,
+        Option<WorkflowVersionId>,
         oneshot::Sender<Result<WorkflowEnabledUpdateResponse, HandlerError>>,
     ),
     Rotate(
@@ -120,6 +123,7 @@ enum Command {
 
 // Only failed sources schedule a retry. Keep servicing other triggers and control requests.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
+const WORKFLOW_CHANGED: &str = "The workflow changed. Read it again before changing its triggers.";
 
 #[derive(Default)]
 struct Retry {
@@ -242,6 +246,7 @@ impl WorkflowTriggers {
     pub(crate) async fn enable(
         &self,
         request: WorkflowEnabledUpdateRequest,
+        selected: Option<WorkflowVersionId>,
         cancel: Option<&AppendCancellation>,
     ) -> Result<WorkflowEnabledUpdateResponse, HandlerError> {
         let (send, answer) = oneshot::channel();
@@ -251,7 +256,7 @@ impl WorkflowTriggers {
             .await
             .map_err(|_stopped| HandlerError::Canceled)?;
         crate::agent_tools::admit(cancel)?;
-        permit.send(Command::Enable(request, send));
+        permit.send(Command::Enable(request, selected, send));
         answer.await.map_err(|_stopped| HandlerError::Canceled)?
     }
 
@@ -265,7 +270,7 @@ impl WorkflowTriggers {
         let triggers = self.clone();
         builder.register::<WorkflowEnabledUpdate, _>(move |request, _| {
             let triggers = triggers.clone();
-            async move { triggers.enable(request, None).await }.boxed()
+            async move { triggers.enable(request, None, None).await }.boxed()
         })?;
         let commands = self.commands.clone();
         builder.register::<WorkflowWebhookTokenRotate, _>(move |request, _| {
@@ -363,8 +368,8 @@ impl Worker {
                     }
                 }
                 command = commands.recv() => match command {
-                    Some(Command::Enable(request,reply)) => {
-                        let answer = self.enable(request).await;
+                    Some(Command::Enable(request,selected,reply)) => {
+                        let answer = self.enable(request, selected).await;
                         let _unheard = reply.send(answer);
                     }
                     Some(Command::Rotate(request,reply)) => {
@@ -398,6 +403,7 @@ impl Worker {
     async fn enable(
         &mut self,
         request: WorkflowEnabledUpdateRequest,
+        selected: Option<WorkflowVersionId>,
     ) -> Result<WorkflowEnabledUpdateResponse, HandlerError> {
         let WorkflowEnabledUpdateRequest {
             definition_id,
@@ -409,13 +415,15 @@ impl Worker {
             .await
             .map_err(HandlerError::Internal)?
             .ok_or_else(|| DomainError::from(WorkflowNotFound::Definition { definition_id }))?;
+        if selected.is_some_and(|selected| selected != definition.version) {
+            return Err(unarmable(WORKFLOW_CHANGED));
+        }
         if enabled {
             self.arm(definition, false).await?;
         } else {
             self.services
-                .disarm(definition_id)
-                .await
-                .map_err(HandlerError::Internal)?;
+                .disarm(definition_id, definition.version)
+                .await?;
             self.withdraw(definition_id);
         }
         self.reschedule();
@@ -449,16 +457,17 @@ impl Worker {
             if self.stop.is_cancelled() {
                 break;
             }
+            let version = definition.version;
             if definition.kind == WorkflowTriggerKind::Schedule
                 && schedule::is_off(&definition.node.params)
             {
-                self.disable(id).await;
+                self.disable(id, version).await;
                 continue;
             }
             if let Err(error) = self.arm(definition, true).await {
                 tracing::error!(%id,%error,"a workflow could not rearm");
                 if matches!(error, HandlerError::Refused(_)) {
-                    self.disable(id).await;
+                    self.disable(id, version).await;
                 } else {
                     // Do not run stale settings or discard the saved cursor and pending fires.
                     self.armed.remove(&id);
@@ -484,8 +493,8 @@ impl Worker {
         result.map_err(HandlerError::Internal)
     }
 
-    async fn disable(&mut self, id: WorkflowDefinitionId) {
-        match self.services.disarm(id).await {
+    async fn disable(&mut self, id: WorkflowDefinitionId, version: WorkflowVersionId) {
+        match self.services.disarm(id, version).await {
             Ok(()) => self.withdraw(id),
             Err(error) => {
                 self.armed.remove(&id);
@@ -518,35 +527,47 @@ impl Worker {
         recovering: bool,
     ) -> Result<(), HandlerError> {
         let id = definition.id;
-        if let Some(armed) = self.armed.get_mut(&id)
-            && armed.definition.same_trigger(&definition)
+        // A changed version can name new secrets without changing its trigger. Reuse the
+        // watcher only after the owner has authorized that version.
+        let existing = self
+            .armed
+            .get_mut(&id)
+            .filter(|armed| armed.definition.same_trigger(&definition));
+        if !recovering
+            || existing
+                .as_ref()
+                .is_none_or(|armed| armed.definition.version != definition.version)
         {
+            let target = self
+                .services
+                .engine
+                .version_target(definition.version)
+                .await?;
+            let owner = self
+                .services
+                .machines
+                .read_owner()
+                .await
+                .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+            if let PolicyDecision::Deny { errors } = WorkflowAction::Author(target).check(
+                &self.services.authorizer,
+                owner.as_ref(),
+                None,
+            ) {
+                return Err(unarmable(if errors.is_empty() {
+                    "A rule prevents this workflow from arming.".to_owned()
+                } else {
+                    errors.join(" ")
+                }));
+            }
+        }
+        if let Some(armed) = existing {
             if definition.version != armed.definition.version {
                 self.events.notify_one();
                 self.chains.notify_one();
             }
             armed.definition = definition;
             return Ok(());
-        }
-        let owner = self
-            .services
-            .machines
-            .read_owner()
-            .await
-            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-        if let PolicyDecision::Deny { errors } = check_workflow_author(
-            &self.services.authorizer,
-            WorkflowStart {
-                owner: owner.as_ref(),
-                workflow_id: &id,
-                posture: None,
-            },
-        ) {
-            return Err(unarmable(if errors.is_empty() {
-                "A rule prevents this workflow from arming.".to_owned()
-            } else {
-                errors.join(" ")
-            }));
         }
         let node = &definition.node;
         if node.disabled == Some(true) || node.kind_version.get() != 1 {

@@ -13,7 +13,7 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::builder::WorkflowBackgroundBrowser;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowDocumentHashedBody, WorkflowEdge, WorkflowNode, WorkflowNodeId,
-    WorkflowTriggerInput,
+    WorkflowTriggerInput, WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::handle::WorkflowHandleMode;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
@@ -27,8 +27,9 @@ use sidekicks_contracts::workflow::run::control::{
 };
 use sidekicks_contracts::workflow::run::trigger::{WorkflowRunMode, WorkflowRunTrigger};
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::authorizer::PolicyDecision;
-use sidekicks_policy::workflow_start::{WorkflowStart, check_workflow_start};
+use sidekicks_policy::workflow_start::{WorkflowAction, WorkflowTarget};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_workspace::project::records::read_project_root_on;
@@ -40,9 +41,9 @@ use super::{
     WorkflowStartArrival, hash_run_pins,
 };
 use crate::definitions::stored_document::parse_stored_workflow_body;
-use crate::definitions::versions::history::WorkflowVersions;
-use crate::engine::WorkflowSession;
+use crate::definitions::versions::history::{WorkflowVersions, WorkflowVersionsError};
 use crate::engine::tick::{RunGraph, RunGraphError};
+use crate::engine::{WorkflowEngine, WorkflowSession};
 use crate::kinds::NodeKindTable;
 use crate::kinds::code::Program;
 
@@ -84,9 +85,33 @@ impl WorkflowSession<'_> {
     }
 }
 
+impl WorkflowEngine {
+    /// Arming and posting results both select a saved version by id. Fail the action if
+    /// that version cannot be read, without substituting a newer definition.
+    pub(crate) async fn version_target(
+        &self,
+        version: WorkflowVersionId,
+    ) -> Result<WorkflowTarget, HandlerError> {
+        let kinds = Arc::clone(&self.reloader.kinds);
+        self.reloader
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                let row = WorkflowVersions::new(connection).read_version(version)?;
+                let body = parse_stored_workflow_body(&row.definition_body)?;
+                Ok::<_, WorkflowVersionsError>(kinds.workflow_target(
+                    row.definition_id,
+                    &body.trigger,
+                    &body.nodes,
+                ))
+            })
+            .await
+            .map_err(HandlerError::from)
+    }
+}
+
 impl WorkflowRunStarter {
-    // The checks, in order, before anything is made: a trigger's fire under the workflow start
-    // rule, the version, the session, a project named beside a project session, a named project
+    // The checks, in order, before anything is made: the version, a trigger's fire under the
+    // start rule, the session, a project named beside a project session, a named project
     // with no attached folder, the trigger inputs (reused on retry), the repository and provider
     // the steps need, the run's graph, a node run's target on its main flow, then the pins.
     pub(super) async fn check(
@@ -134,15 +159,13 @@ impl WorkflowRunStarter {
             WorkflowBackgroundBrowser::Sandboxed => true,
             WorkflowBackgroundBrowser::NotSandboxed => false,
         };
+        let body = parse_stored_workflow_body(&version.definition_body)?;
         if let Some(owner) = judged_owner {
-            let decision = check_workflow_start(
-                &self.authorizer,
-                WorkflowStart {
-                    owner: owner.as_ref(),
-                    workflow_id: &version.definition_id,
-                    posture: None,
-                },
-            );
+            let target =
+                self.kinds
+                    .workflow_target(version.definition_id, &body.trigger, &body.nodes);
+            let decision =
+                WorkflowAction::Start(target).check(&self.authorizer, owner.as_ref(), None);
             if let PolicyDecision::Deny { errors } = decision {
                 return Err(start_denied(&errors).into());
             }
@@ -177,7 +200,6 @@ impl WorkflowRunStarter {
             }
             (_, project_root) => project_root,
         };
-        let body = parse_stored_workflow_body(&version.definition_body)?;
         let declared_inputs = body
             .trigger
             .inputs

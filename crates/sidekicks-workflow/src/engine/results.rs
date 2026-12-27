@@ -11,8 +11,7 @@ use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
-use sidekicks_contracts::workflow::definition::document::WorkflowName;
+use sidekicks_contracts::workflow::definition::document::{WorkflowName, WorkflowVersionId};
 use sidekicks_contracts::workflow::definition::item::{WorkflowBinaryRef, WorkflowStepError};
 use sidekicks_contracts::workflow::run::control::{
     WorkflowResultsPost, WorkflowResultsPostResponse,
@@ -122,8 +121,8 @@ pub(crate) fn run_posts_results(
 
 /// The facts behind both a run's last event and a later request for its results.
 pub(crate) struct RunResults {
-    /// The definition that owns these results.
-    pub(crate) definition_id: WorkflowDefinitionId,
+    /// The version that owns these results, even after a later save.
+    pub(crate) version_id: WorkflowVersionId,
     run_id: WorkflowRunId,
     name: WorkflowName,
     started_at: WireInstant,
@@ -161,7 +160,7 @@ impl RunResults {
     ) -> rusqlite::Result<Option<Self>> {
         let Some(mut result) = snapshot
             .query_row(
-                "SELECT version.definition_id, json_extract(version.definition_body, '$.name'),
+                "SELECT version.id, json_extract(version.definition_body, '$.name'),
                     run.started_at, run.finished_at, run.status,
                     COALESCE(run.summary, CASE WHEN run.finished_at IS NOT NULL
                         THEN json_extract(run.error_json, '$.message') END)
@@ -170,7 +169,7 @@ impl RunResults {
                 [run_id.text().as_str()],
                 |row| {
                     Ok(Self {
-                        definition_id: text_column(row, 0, |id| WorkflowDefinitionId::new(&id))?,
+                        version_id: text_column(row, 0, |id| WorkflowVersionId::new(&id))?,
                         run_id,
                         name: text_column(row, 1, closed_word)?,
                         started_at: text_column(row, 2, WireInstant::try_from)?,

@@ -17,9 +17,14 @@ type Posture = {
   credentialPolicyRef: String,
 };
 
-// What every decision reads beside the principal and the resource: the asking run's posture, which
-// a run a trigger fires has none of, since no agent's run asks for it.
+// Authoring and starting carry every scoped secret reference of the selected workflow body.
+// A trigger has no asking agent's posture.
 type WorkflowContext = {
+  posture?: Posture,
+  secretReferences: Set<String>,
+};
+
+type WorkflowRunContext = {
   posture?: Posture,
 };
 
@@ -36,5 +41,5 @@ action "workflow::author", "workflow::start" appliesTo {
 action "workflow::cancel", "workflow::resume" appliesTo {
   principal: User,
   resource: WorkflowRun,
-  context: WorkflowContext,
+  context: WorkflowRunContext,
 };
