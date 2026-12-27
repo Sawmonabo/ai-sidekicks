@@ -409,11 +409,7 @@ impl LiveClaudeSession {
                             readings.declarations.is_some()
                                 && name.as_str() == binding.server_name().as_str()
                                 && limits.allows_server(name.as_str())
-                                && !readings.blocked_for_runs.contains(*name)
-                                && readings
-                                    .last_readings
-                                    .get(name.as_str())
-                                    .is_some_and(|status| *status != McpServerReading::SwitchedOff)
+                                && readings.switched_on(name) == Some(true)
                         })
                         .map(|(_, binding)| binding.clone())
                         .collect();
@@ -438,16 +434,11 @@ impl LiveClaudeSession {
                             let readings = lock(&live.mcp_server_readings);
                             let name = binding.server_name();
                             readings.is_current(&declarations)
-                                && readings.bindings.get(name) == Some(binding)
-                                && readings.lifetimes.get(name) == lifetimes.get(name)
+                                && readings.same_binding(name, Some(binding), lifetimes.get(name))
                                 && lifetimes
                                     .get(name)
                                     .is_none_or(McpBindingLifetime::is_current)
-                                && !readings.blocked_for_runs.contains(name)
-                                && readings
-                                    .last_readings
-                                    .get(name.as_str())
-                                    .is_some_and(|status| *status != McpServerReading::SwitchedOff)
+                                && readings.switched_on(name) == Some(true)
                         })
                     },
                 )));
@@ -616,7 +607,7 @@ impl LiveClaudeSession {
 impl ClaudeMcpGrant {
     fn on_leg(&self, readings: &ClaudeMcpServerReadings) -> bool {
         let name = &self.tool.server_name;
-        !readings.is_ended
+        readings.available(name)
             && self.tool.is_current()
             // A changed declaration needs a confirmed reading of the same
             // binding before it can accept an outstanding answer.
@@ -626,10 +617,8 @@ impl ClaudeMcpGrant {
                 .opening
                 .as_ref()
                 .is_none_or(McpBindingLifetime::is_current)
-            && readings.bindings.get(name) == self.tool.binding.as_ref()
-            && readings.lifetimes.get(name) == self.tool.lifetime.as_ref()
-            && !readings.blocked_for_runs.contains(name)
-            && readings.last_readings.get(name.as_str()) != Some(&McpServerReading::SwitchedOff)
+            && readings.same_binding(name, self.tool.binding.as_ref(), self.tool.lifetime.as_ref())
+            && readings.last_readings.get(name) != Some(&McpServerReading::SwitchedOff)
     }
 
     fn read_annotations(

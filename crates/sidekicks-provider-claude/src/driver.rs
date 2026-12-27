@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::FutureExt;
 use futures::future::{BoxFuture, ready};
+use futures::{FutureExt, TryFutureExt};
 use serde_json::{Map, Value};
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
@@ -594,7 +594,12 @@ impl ProviderDriver for ClaudeDriver {
         session_id: SessionId,
         server_name: McpServerName,
     ) -> BoxFuture<'_, Result<McpResourceSource, DriverError>> {
-        self.list_mcp_resources(session_id, server_name).boxed()
+        self.reach_session_server(session_id, server_name)
+            .map_ok(|reach| match reach {
+                Some(target) => McpResourceSource::Reach(Box::new(target)),
+                None => McpResourceSource::SignedInByProvider,
+            })
+            .boxed()
     }
 
     fn read_mcp_resource(
@@ -603,7 +608,12 @@ impl ProviderDriver for ClaudeDriver {
         server_name: McpServerName,
         _uri: String,
     ) -> BoxFuture<'_, Result<McpResourceReadSource, DriverError>> {
-        self.read_mcp_resource(session_id, server_name).boxed()
+        self.reach_session_server(session_id, server_name)
+            .map_ok(|reach| match reach {
+                Some(target) => McpResourceReadSource::Reach(Box::new(target)),
+                None => McpResourceReadSource::SignedInByProvider,
+            })
+            .boxed()
     }
 
     fn compact_context(

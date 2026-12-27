@@ -73,7 +73,7 @@ pub(crate) struct ClaudeMcpServerReadings {
     tools: HashMap<McpServerName, Vec<McpListedTool>>,
     // An id is local to its issuing thread on this process.
     calls: HashMap<ClaudeToolCallThread, HashMap<String, tool_calls::ClaudeMcpOpening>>,
-    last_readings: HashMap<String, McpServerReading>,
+    last_readings: HashMap<McpServerName, McpServerReading>,
     reported_servers: Option<Vec<ReportedToolServer>>,
     is_ended: bool,
 }
@@ -81,6 +81,26 @@ pub(crate) struct ClaudeMcpServerReadings {
 impl ClaudeMcpServerReadings {
     fn is_current(&self, declarations: &ClaudeMcpDeclarations) -> bool {
         !self.is_ended && Arc::ptr_eq(&self.declarations, declarations)
+    }
+
+    fn available(&self, name: &McpServerName) -> bool {
+        !self.is_ended && !self.blocked_for_runs.contains(name)
+    }
+
+    // An unresolved call can ask the person before the first status. A bridge
+    // grant and a resource read both need an actual report.
+    fn switched_on(&self, name: &McpServerName) -> Option<bool> {
+        let reading = self.last_readings.get(name)?;
+        Some(self.available(name) && *reading != McpServerReading::SwitchedOff)
+    }
+
+    fn same_binding(
+        &self,
+        name: &McpServerName,
+        binding: Option<&McpServerBindingRef>,
+        lifetime: Option<&McpBindingLifetime>,
+    ) -> bool {
+        self.bindings.get(name) == binding && self.lifetimes.get(name) == lifetime
     }
 
     /// Keeps the sources of dynamic entries from the command line of this very process.
@@ -104,11 +124,7 @@ impl LiveClaudeSession {
     /// back on still needs the original binding.
     pub(crate) fn mcp_binding(&self, name: &McpServerName) -> Option<(McpServerBindingRef, bool)> {
         let readings = lock(&self.mcp_server_readings);
-        if readings.is_ended {
-            return None;
-        }
-        let enabled = readings.last_readings.get(name.as_str())? != &McpServerReading::SwitchedOff
-            && !readings.blocked_for_runs.contains(name);
+        let enabled = readings.switched_on(name)?;
         Some((readings.bindings.get(name)?.clone(), enabled))
     }
 
@@ -157,17 +173,15 @@ impl LiveClaudeSession {
                 return false;
             }
             let readings = lock(&live.mcp_server_readings);
-            !readings.is_ended
+            readings.available(&name)
                 && readings
                     .programs
                     .as_ref()
                     .and_then(|programs| programs.get(name.as_str()))
                     .is_some_and(|active| Arc::ptr_eq(active, &original))
-                && readings.last_readings.get(name.as_str())
+                && readings.last_readings.get(&name)
                     == Some(&McpServerReading::Observed(McpServerStatus::Connected))
-                && !readings.blocked_for_runs.contains(&name)
-                && readings.lifetimes.get(&name) == Some(&lifetime)
-                && readings.bindings.get(&name) == Some(&binding)
+                && readings.same_binding(&name, Some(&binding), Some(&lifetime))
         };
         current().then(|| (program, Arc::new(current) as ClaudeControlGuard))
     }
@@ -217,8 +231,7 @@ impl LiveClaudeSession {
         readings: &ClaudeMcpServerReadings,
         name: &McpServerName,
     ) -> Option<Arc<dyn FrontedConnection>> {
-        if readings.is_ended
-            || readings.blocked_for_runs.contains(name)
+        if !readings.available(name)
             || !readings.installed.contains(name.as_str())
             || !readings.fronted.contains_key(name)
         {
@@ -259,51 +272,36 @@ impl LiveClaudeSession {
             return;
         }
         readings.last_readings.clear();
-        let mut seen = BTreeSet::new();
-        let reported: Vec<ReportedToolServer> = read
-            .emissions
-            .iter()
-            .filter(|emission| {
-                emission.server_name.as_str() != DAEMON_TOOL_SERVER_NAME
-                    && seen.insert(emission.server_name.clone())
-            })
-            .map(|native| {
-                let name = &native.server_name;
-                let emission = if native.reading == McpServerReading::SwitchedOff {
-                    native.clone()
-                } else {
-                    self.fronted_status(&readings, name)
-                        .unwrap_or_else(|| native.clone())
-                };
-                readings
-                    .last_readings
-                    .insert(name.as_str().to_owned(), emission.reading);
-                if let Some(tools) = &emission.tools {
-                    readings.tools.insert(name.clone(), tools.clone());
-                } else if wire_type == "mcp_status" {
-                    readings.tools.remove(name);
-                }
-                sink.report_status(emission.clone());
-                let status = match emission.reading {
-                    McpServerReading::Observed(status) => Some(status),
-                    McpServerReading::SwitchedOff => None,
-                };
-                let is_not_working = matches!(
-                    status,
-                    Some(McpServerStatus::Failed | McpServerStatus::NeedsAuth)
-                );
-                ReportedToolServer {
-                    server_name: emission.server_name.clone(),
-                    binding: readings.bindings.get(name).cloned(),
-                    status,
-                    reason: emission
-                        .failure_text
-                        .clone()
-                        .filter(|_| is_not_working)
-                        .and_then(ComposedText::new),
-                }
-            })
-            .collect();
+        let mut reported = Vec::new();
+        for native in &read.emissions {
+            let name = &native.server_name;
+            if name.as_str() == DAEMON_TOOL_SERVER_NAME || readings.last_readings.contains_key(name)
+            {
+                continue;
+            }
+            let emission = if native.reading == McpServerReading::SwitchedOff {
+                native.clone()
+            } else {
+                self.fronted_status(&readings, name)
+                    .unwrap_or_else(|| native.clone())
+            };
+            readings
+                .last_readings
+                .insert(name.clone(), emission.reading);
+            if let Some(tools) = &emission.tools {
+                readings.tools.insert(name.clone(), tools.clone());
+            } else if wire_type == "mcp_status" {
+                readings.tools.remove(name);
+            }
+            let (status, reason) = reported_status(&emission);
+            reported.push(ReportedToolServer {
+                server_name: name.clone(),
+                binding: readings.bindings.get(name).cloned(),
+                status,
+                reason,
+            });
+            sink.report_status(emission);
+        }
         if readings.reported_servers.as_ref() != Some(&reported) {
             sink.keep_reported_servers(reported.clone());
             readings.reported_servers = Some(reported);
@@ -326,11 +324,7 @@ impl LiveClaudeSession {
                 server.status = None;
                 server.reason = None;
             } else if let Some(emission) = self.fronted_status(&readings, &server.server_name) {
-                server.status = match emission.reading {
-                    McpServerReading::Observed(status) => Some(status),
-                    McpServerReading::SwitchedOff => None,
-                };
-                server.reason = emission.failure_text.and_then(ComposedText::new);
+                (server.status, server.reason) = reported_status(&emission);
             }
         }
         Some(reported)
@@ -488,5 +482,20 @@ impl LiveClaudeSession {
         readings.calls.clear();
         readings.reported_servers = None;
         sink.end_leg();
+    }
+}
+
+fn reported_status(
+    emission: &McpServerStatusEmission,
+) -> (Option<McpServerStatus>, Option<ComposedText>) {
+    match emission.reading {
+        McpServerReading::SwitchedOff => (None, None),
+        McpServerReading::Observed(
+            status @ (McpServerStatus::Failed | McpServerStatus::NeedsAuth),
+        ) => (
+            Some(status),
+            emission.failure_text.clone().and_then(ComposedText::new),
+        ),
+        McpServerReading::Observed(status) => (Some(status), None),
     }
 }

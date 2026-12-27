@@ -12,8 +12,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceAccess, McpResourceReadSource, McpResourceSource, McpResourceTarget,
-    McpServerLaunch, McpServerReach, not_a_session_server,
+    McpResourceAccess, McpResourceTarget, McpServerLaunch, McpServerReach, not_a_session_server,
 };
 
 use crate::lifecycle::ClaudeDriver;
@@ -22,44 +21,10 @@ use crate::mcp::sent_entry::{SentEntry, compose_sent_entry, is_signed_in_by_prov
 use crate::session::transport::control::ClaudeToolServerEntry;
 
 impl ClaudeDriver {
-    /// How the daemon reaches `server_name`, a server `session_id`'s live process runs, to list
-    /// its resources: `Reach`, or `SignedInByProvider` for an entry whose credentials Claude Code
-    /// makes itself. Refused `mcp.server.notRunning` for a name the session does not run, and
-    /// `provider.unavailable` for an entry the daemon has no way to reach.
-    pub(crate) async fn list_mcp_resources(
-        &self,
-        session_id: SessionId,
-        server_name: McpServerName,
-    ) -> Result<McpResourceSource, DriverError> {
-        Ok(
-            match self.reach_session_server(session_id, server_name).await? {
-                Some(target) => McpResourceSource::Reach(Box::new(target)),
-                None => McpResourceSource::SignedInByProvider,
-            },
-        )
-    }
-
-    /// How the daemon reaches `server_name`, a server `session_id`'s live process runs, to read
-    /// one of its resources: the list's own reach. Fails as the list does.
-    pub(crate) async fn read_mcp_resource(
-        &self,
-        session_id: SessionId,
-        server_name: McpServerName,
-    ) -> Result<McpResourceReadSource, DriverError> {
-        Ok(
-            match self.reach_session_server(session_id, server_name).await? {
-                Some(target) => McpResourceReadSource::Reach(Box::new(target)),
-                None => McpResourceReadSource::SignedInByProvider,
-            },
-        )
-    }
-
-    // How the daemon reaches `server_name`: by its entry as the person's config holds it now, its
-    // variables and a plugin's placeholders filled from the process's environment as Claude Code
-    // fills them, a program in the process's own environment and folder with the entry's values
-    // over them, or an address with its headers, beside the binding it is served from; `None` for
-    // an entry whose credentials Claude Code makes itself. Refused as the list is.
-    async fn reach_session_server(
+    /// Listing and reading use the same live binding. Return `None` when Claude Code
+    /// supplies its own credentials. A private connection uses this process's
+    /// environment and folder to expand the current declaration.
+    pub(crate) async fn reach_session_server(
         &self,
         session_id: SessionId,
         server_name: McpServerName,
