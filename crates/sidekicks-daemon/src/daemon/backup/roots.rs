@@ -32,6 +32,7 @@ use sidekicks_provider::account::homes::{
     switching_homes,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_recovery::database_file::restore::MACHINE_SETTINGS_ROOT;
 use sidekicks_session::checkpoints::shadows::large_folder;
 use sidekicks_session::checkpoints::store::shadows::{
     VolumeFolder, every_volume_folder, registered_clone_names,
@@ -135,7 +136,7 @@ fn fixed_places(home_folder: &Path) -> Vec<(String, PathBuf)> {
     let data_folder = data_folder(home_folder);
     vec![
         (
-            "machine-settings".to_owned(),
+            MACHINE_SETTINGS_ROOT.to_owned(),
             machine_settings_file_path(home_folder),
         ),
         (

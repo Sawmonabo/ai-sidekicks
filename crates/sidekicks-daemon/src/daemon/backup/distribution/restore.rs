@@ -275,7 +275,8 @@ impl RestoreFiles for Restore {
         let settings = input
             .kept
             .iter_mut()
-            .find(|root| root.place == settings_path);
+            // A settings file already staged from this computer needs no path relocation.
+            .find(|root| root.place == settings_path && root.copy.parent() != staged.parent());
         let settings_copy = settings.as_ref().map(|root| root.copy.clone());
         let (locations, present, archive) =
             tokio::task::spawn_blocking(move || -> MirrorResult<_> {

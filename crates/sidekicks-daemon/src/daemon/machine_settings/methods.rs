@@ -55,9 +55,8 @@ pub(crate) struct MachineSettingsMethodsDeps {
 }
 
 /// Registers `machine.settings.read`, `machine.settings.update` and `machine.settings.subscribe`.
-/// An update with a refused environment row or branch-name pattern, or a clone folder that names
-/// no complete location, is refused before anything is written. Fails the start when a method is
-/// already registered.
+/// Refuse forwarded enablement, invalid environment rows, branch patterns and incomplete
+/// clone paths before writing. Fails the start when a method is already registered.
 pub(crate) fn register_machine_settings_methods(
     registry: &mut MethodRegistryBuilder,
     deps: MachineSettingsMethodsDeps,
@@ -72,7 +71,7 @@ pub(crate) fn register_machine_settings_methods(
     let driver_set_names: Arc<[&'static str]> = deps.driver_set_names.into();
     let find_branch_pattern_refusal = deps.find_branch_pattern_refusal;
     registry.register::<MachineSettingsUpdate, _>(
-        move |mut request: MachineSettingsUpdateRequest, _context: HandlerContext| {
+        move |mut request: MachineSettingsUpdateRequest, context: HandlerContext| {
             let file = Arc::clone(&updating_file);
             let spawner = deps.spawner.clone();
             let update_maintenance = Arc::clone(&deps.update_maintenance);
@@ -80,6 +79,13 @@ pub(crate) fn register_machine_settings_methods(
             let find_branch_pattern_refusal = Arc::clone(&find_branch_pattern_refusal);
             async move {
                 match &mut request.change {
+                    MachineSettingsChange::RemoteControl(true) if !context.origin.is_local() => {
+                        return Err(DomainError::new(
+                            "Turn on Remote Control at this computer.",
+                            RefusalCode::MachineRemoteControlOnlyAtThisComputer,
+                        )
+                        .into());
+                    }
                     MachineSettingsChange::EnvironmentRows(rows) => {
                         refuse_environment_rows(rows, &driver_set_names)?;
                     }
@@ -118,6 +124,7 @@ pub(crate) fn register_machine_settings_methods(
                     | MachineSettingsChange::LastLeadModel(_)
                     | MachineSettingsChange::KeepAwakeWhileAgentWorks(_)
                     | MachineSettingsChange::KeepAwakeForOtherDevices(_)
+                    | MachineSettingsChange::RemoteControl(_)
                     | MachineSettingsChange::Notifications(_)
                     | MachineSettingsChange::RememberSiteData(_)
                     | MachineSettingsChange::BrowserToolsForAgents(_)

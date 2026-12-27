@@ -629,11 +629,10 @@ impl DaemonProcess {
             approvals: Arc::clone(&session.approvals.callbacks),
         })
         .map_err(DaemonStartError::ToolServer)?;
-        let offered_session_tools = offered_session_tools
+        let offered = offered_session_tools
             .get()
-            .expect("the tool server's registration fixes the offered session tools")
-            .tools;
-        register_callback_tool_list(&mut builder, offered_session_tools)?;
+            .expect("the tool server registers session tools");
+        register_callback_tool_list(&mut builder, offered.tools)?;
         let queue = Arc::clone(&session.queue);
         let bridge = Bridge::register(
             &mut builder,
@@ -641,6 +640,7 @@ impl DaemonProcess {
             Arc::clone(&reads),
             list_feed,
             Arc::clone(&followers),
+            live_settings.clone(),
             ToolSources {
                 providers: Arc::clone(&providers.registry),
                 host: Arc::clone(
@@ -650,7 +650,7 @@ impl DaemonProcess {
                         .port()
                         .expect("the tool server registers the callback host"),
                 ),
-                offered: offered_session_tools,
+                offered: offered.tools,
             },
         )?;
         let terminals = Arc::clone(&session.terminals);

@@ -4,9 +4,9 @@
 //! good copy beside it. A missing file gets the defaults without touching that copy or announcing
 //! a repair. A broken file, one that is not JSON or that the schema refuses, is kept
 //! beside it with `.bad` after its name, and the last good copy is put back in its place, or the
-//! defaults when the copy is missing or broken too; the repair, naming which, is carried on every
-//! reading until the next change is written, so the window can say it happened. The file is
-//! replaced whole, never removed, so a crash mid-repair leaves the broken file or the repaired one.
+//! defaults when the copy is missing or broken too. A repair always leaves Remote Control off.
+//! Each reading names the repair source until the next change so the window can report it.
+//! An atomic replacement leaves either the broken file or the repaired one after a crash.
 //! A copy that is there but cannot be read is left as it stands. A repair whose writes fail still
 //! reads as the settings it would put back, since they are known, with the broken file left in
 //! place and no repair kept, and a change made meanwhile keeps the broken file's bytes before it
@@ -396,13 +396,15 @@ impl MachineSettingsFile {
         };
         let copy = self.read_last_good_copy().await;
         let should_write_copy = !matches!(copy, LastGoodCopy::Unreadable);
-        let (settings, restored_from) = match copy {
+        let (mut settings, restored_from) = match copy {
             LastGoodCopy::Settings(settings) => (*settings, SettingsFileRepairSource::LastGoodCopy),
             LastGoodCopy::Unusable | LastGoodCopy::Unreadable => (
                 StoredMachineSettings::default(),
                 SettingsFileRepairSource::Defaults,
             ),
         };
+        // A failed copy write can leave a stale opt-in beside a newer, disabled file.
+        settings.settings.remote_control = false;
         if let RepairWrite::Failed { is_first } = self
             .write_repair(Some(&file_text), &settings, should_write_copy)
             .await
@@ -686,6 +688,7 @@ fn apply_change(
         MachineSettingsChange::KeepAwakeForOtherDevices(value) => {
             settings.keep_awake_for_other_devices = value;
         }
+        MachineSettingsChange::RemoteControl(value) => settings.remote_control = value,
         MachineSettingsChange::Notifications(change) => {
             let preferences = &mut settings.notifications;
             match change {

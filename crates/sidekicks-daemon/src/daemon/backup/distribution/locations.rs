@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension as _};
 use sidekicks_contracts::daemon::backup::BackupKeptDistributionPart;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
 use sidekicks_contracts::machine::settings::{
     ProviderCommandPathValues, ProviderCommandPaths, StoredMachineSettings,
     parse_machine_settings_file,
@@ -18,14 +18,13 @@ use sidekicks_platforms::PathRules;
 use sidekicks_platforms::wsl::{self, InstalledRuntime};
 use sidekicks_provider::left_conversations::BINDING_SESSION_SQL;
 use sidekicks_recovery::database_file::restore::source::original_home;
-use sidekicks_recovery::database_file::restore::{LiveDatabase, RestoreAccount};
+use sidekicks_recovery::database_file::restore::{LiveDatabase, RestoreAccount, stage_settings};
 use sidekicks_session::checkpoints::store::shadows::restore_local_folders;
-use sidekicks_std::file::atomic_write::write_and_flush;
+use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_workflow::runs::deletion::restore_local_removals;
 
 use super::accounts::{self, GuestAccount};
-use crate::daemon::backup::run::BACKUP_FILE_MODE;
 
 const PLACE: &str = "json_extract(nullif(place, ''), '$.distro')";
 const SESSION: &str = "(SELECT json_extract(s.place, '$.distro') FROM sessions s
@@ -114,7 +113,7 @@ pub(super) struct GuestLocations {
     pub(super) kept: Vec<BackupKeptDistributionPart>,
 }
 
-/// Rewrites the staged database only. A missing distribution keeps its original paths.
+/// Rewrites only staged files. A missing distribution keeps its original paths.
 pub(super) fn restore(
     store: &Connection,
     live: LiveDatabase,
@@ -133,15 +132,15 @@ pub(super) fn restore(
     let mut settings = settings_copy
         .map(
             |copy| -> Result<StoredMachineSettings, Box<dyn Error + Send + Sync>> {
-                let file = serde_json::from_slice(&fs::read(copy)?)?;
+                let selected = FileSnapshot::read(copy, MAX_MESSAGE_BYTES, |_| Ok(()))?;
+                let file = serde_json::from_slice(&selected.bytes)?;
                 Ok(parse_machine_settings_file(file)?)
             },
         )
         .transpose()?;
-    let mut changed = false;
     let transaction = store.unchecked_transaction()?;
     transaction.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
-    changed |= rewrite(
+    rewrite(
         &transaction,
         previous.as_str(),
         current,
@@ -176,7 +175,7 @@ pub(super) fn restore(
             // the service when the destination has a separate guest profile.
             let old_login = wsl::login_home(&previous);
             let new_login = wsl::login_home(&runtime.home);
-            changed |= rewrite(
+            rewrite(
                 &transaction,
                 old_login,
                 new_login,
@@ -184,7 +183,7 @@ pub(super) fn restore(
                 settings.as_mut(),
             )?;
             let relocated = format!("{new_login}{}", &previous[old_login.len()..]);
-            changed |= rewrite(
+            rewrite(
                 &transaction,
                 &wsl::data_path(&relocated),
                 &wsl::data_path(&runtime.home),
@@ -208,17 +207,11 @@ pub(super) fn restore(
         )?;
     }
     transaction.commit()?;
-    let settings = if changed && let Some(settings) = settings {
-        let path = staged.with_extension("settings");
-        write_and_flush(
-            &path,
-            &serde_json::to_vec_pretty(&settings)?,
-            BACKUP_FILE_MODE,
-        )?;
-        Some(path)
-    } else {
-        None
-    };
+    // Use the checked copy even when the home folder stayed the same.
+    let staging = staged.parent().ok_or("the staged database has no parent")?;
+    let settings = settings
+        .map(|file| stage_settings(staging, file))
+        .transpose()?;
     Ok(Locations {
         settings,
         accounts,
@@ -232,14 +225,14 @@ fn rewrite(
     new: &str,
     distro: Option<&str>,
     settings: Option<&mut StoredMachineSettings>,
-) -> Result<bool, Box<dyn Error + Send + Sync>> {
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let rules = if distro.is_some() {
         PathRules::Posix
     } else {
         PathRules::NATIVE
     };
     if old == new || !rules.is_absolute(old) || !rules.is_absolute(new) {
-        return Ok(false);
+        return Ok(());
     }
     let parameters = (old, new, distro, rules.separator().to_string());
     let change = |table: &str, column: &str, owner: &str| -> rusqlite::Result<()> {
@@ -341,15 +334,13 @@ fn rewrite(
         )?;
     }
     let Some(settings) = settings.map(|stored| &mut stored.settings) else {
-        return Ok(false);
+        return Ok(());
     };
-    let mut changed = false;
-    let mut relocate = |path: &mut FilesystemPath| -> Result<(), Box<dyn Error + Send + Sync>> {
+    let relocate = |path: &mut FilesystemPath| -> Result<(), Box<dyn Error + Send + Sync>> {
         if let Some(suffix) = path.as_str().strip_prefix(old)
             && (suffix.is_empty() || suffix.starts_with(|character| rules.is_separator(character)))
         {
             *path = FilesystemPath::new(format!("{new}{suffix}"))?;
-            changed = true;
         }
         Ok(())
     };
@@ -375,5 +366,5 @@ fn rewrite(
     }
     settings.provider_command_paths = ProviderCommandPathValues::new(commands)
         .expect("relocating paths preserves the provider keys");
-    Ok(changed)
+    Ok(())
 }

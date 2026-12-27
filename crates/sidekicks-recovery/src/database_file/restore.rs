@@ -68,7 +68,9 @@ mod selection;
 pub mod source;
 mod transaction;
 pub use accounts::RestoreAccount;
-pub use selection::{LiveDatabase, check_restore_destination};
+pub use selection::{
+    LiveDatabase, MACHINE_SETTINGS_ROOT, check_restore_destination, stage_settings,
+};
 use source::{BackupChoice, RestoreSource};
 use transaction::{Journal, check_mounts, mark_staging_folder, native_copy, publish};
 pub use transaction::{
@@ -584,6 +586,7 @@ fn stage_database<F: RestoreFiles>(
     let connection = open_database_reader(&staged, RESTORE_STATEMENT_CAPACITY)?;
     verify_restore_database(&connection)?;
     selection::workflow_plans::<F>(data_folder, &connection, kept, plans)?;
+    selection::local_settings(data_folder, &staging, kept, plans)?;
     connection.close().map_err(|(_, failure)| failure)?;
     Ok(staging)
 }

@@ -14,6 +14,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use sidekicks_agent::tools::group::AgentTool;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::wire::attachment::{ReceivedError, parse_received};
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
@@ -78,10 +79,12 @@ impl Bridge {
         reads: Arc<DatabaseReadPool>,
         list: Arc<SessionListFeed>,
         followers: Arc<SessionEventFollowers>,
+        settings: watch::Receiver<MachineSettings>,
         tools: ToolSources,
     ) -> Result<Arc<Self>, RegistrationError> {
         wsl::register_start(registry, spawner)?;
-        let overview = overview::Overview::register(registry, Arc::clone(&reads), list, followers)?;
+        let overview =
+            overview::Overview::register(registry, Arc::clone(&reads), list, followers, settings)?;
         Ok(Arc::new(Self {
             http_ready: watch::Sender::new(false),
             spawner: spawner.clone(),

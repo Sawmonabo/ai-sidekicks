@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use sidekicks_artifact::plans::store::StoredPlanHolds;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::session::directory::{
     RemoteControlState, SessionOverviewRead, SessionOverviewReadRequest,
     SessionOverviewReadResponse, SessionOverviewRemoteControl,
@@ -19,7 +20,7 @@ use sidekicks_session::directory::list_feed::{SessionListFeed, SessionListReadEr
 use sidekicks_session::directory::overview::SessionOverviewQuery;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::{Instant, sleep_until};
 
 /// An unchanged read returns after this much time.
@@ -30,6 +31,7 @@ pub(super) struct Overview {
     reads: Arc<DatabaseReadPool>,
     list: Arc<SessionListFeed>,
     followers: Arc<SessionEventFollowers>,
+    settings: watch::Receiver<MachineSettings>,
     query: Arc<SessionOverviewQuery>,
     revision: Mutex<(Option<blake3::Hash>, u64)>,
 }
@@ -41,11 +43,13 @@ impl Overview {
         reads: Arc<DatabaseReadPool>,
         list: Arc<SessionListFeed>,
         followers: Arc<SessionEventFollowers>,
+        settings: watch::Receiver<MachineSettings>,
     ) -> Result<Arc<Self>, RegistrationError> {
         let overview = Arc::new(Self {
             reads,
             list,
             followers,
+            settings,
             query: Arc::new(SessionOverviewQuery::new(&StoredPlanHolds)),
             revision: Mutex::new((None, 0)),
         });
@@ -66,6 +70,7 @@ impl Overview {
     ) -> Result<SessionOverviewReadResponse, HandlerError> {
         let deadline = Instant::now() + HOLD;
         let mut refreshes = self.list.refreshes();
+        let mut settings = self.settings.clone();
         let wake = Arc::new(Notify::new());
         let changed = Arc::clone(&wake);
         let _attachment = self.followers.follow_all(move |event| {
@@ -94,9 +99,15 @@ impl Overview {
             if snapshot.revision != request.after_revision || Instant::now() >= deadline {
                 return Ok(snapshot);
             }
+            let enabled = snapshot.remote_control.state == RemoteControlState::On;
             tokio::select! {
                 () = sleep_until(deadline) => return Ok(snapshot),
                 () = wake.notified() => {}
+                result = settings.wait_for(|current| current.remote_control != enabled) => {
+                    if result.is_err() {
+                        return Ok(snapshot);
+                    }
+                }
                 result = refreshes.changed() => {
                     result.expect("this read holds the list feed open");
                 }
@@ -107,13 +118,14 @@ impl Overview {
     async fn snapshot(&self) -> Result<SessionOverviewReadResponse, HandlerError> {
         // Serialize the snapshot and its mark so two readers cannot publish in reverse order.
         let mut revision = self.revision.lock().await;
+        let enabled = self.settings.borrow().remote_control;
         let query = Arc::clone(&self.query);
         let (sessions, digest) = self
             .reads
             .read(ReadLength::Long, move |reader| {
                 let sessions = query.read(reader)?;
                 let mut digest = blake3::Hasher::new();
-                serde_json::to_writer(&mut digest, &sessions)
+                serde_json::to_writer(&mut digest, &(&sessions, enabled))
                     .expect("the projection writes to an infallible hash writer");
                 Ok::<_, SessionListReadError>((sessions, digest.finalize()))
             })
@@ -126,7 +138,11 @@ impl Overview {
             sessions,
             revision: SafeInt::new(revision.1).expect("a process cannot serve 2^53 revisions"),
             remote_control: SessionOverviewRemoteControl {
-                state: RemoteControlState::Off,
+                state: if enabled {
+                    RemoteControlState::On
+                } else {
+                    RemoteControlState::Off
+                },
             },
         })
     }

@@ -8,10 +8,17 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
+use sidekicks_contracts::machine::settings::{
+    MACHINE_SETTINGS_FILE_PATH_SEGMENTS, StoredMachineSettings, parse_machine_settings_file,
+};
 use sidekicks_platforms::{
     DirectoryIdentity, EntryIdentity, HeldFolder, entry_identity, file_facts, flush_folder,
 };
+use sidekicks_std::file::atomic_write::write_and_flush;
+use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_store::backup_mirror::MirrorCopySource;
 use sidekicks_store::data_folder::WORKFLOWS_FOLDER_NAME;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::{
@@ -23,6 +30,9 @@ use sidekicks_store::database::sibling_path;
 use super::transaction::{check_mounts, check_restore_path};
 use super::{KeptPlace, RestoreError, RestoreFiles};
 use crate::database_file::{ROLLBACK_JOURNAL_SUFFIX, SHARED_MEMORY_SUFFIX, WRITE_AHEAD_LOG_SUFFIX};
+
+/// Name used for the settings file in both the mirror and the restore journal.
+pub const MACHINE_SETTINGS_ROOT: &str = "machine-settings";
 
 /// The destination's registrations and projects share one read transaction.
 /// An unreadable registry gives different ownership evidence from a new store.
@@ -160,6 +170,54 @@ pub(super) fn workflow_plans<F: RestoreFiles>(
         plans.insert(item.place.clone(), Plan::read(data, &item.place)?);
     }
     Ok(())
+}
+
+/// A restore without a settings mirror keeps the local choices. Include a replacement
+/// in the same journal only when the local file grants remote access. Fails if a file
+/// cannot be safely selected, read or staged.
+pub(super) fn local_settings(
+    data: &Path,
+    staging: &Path,
+    kept: &mut Vec<KeptPlace>,
+    plans: &mut BTreeMap<PathBuf, Plan>,
+) -> io::Result<()> {
+    let place = data.join(MACHINE_SETTINGS_FILE_PATH_SEGMENTS[1]);
+    if plans.contains_key(&place) {
+        return Ok(());
+    }
+    let plan = Plan::read(data, &place)?;
+    if plan.original.is_none() {
+        return Ok(());
+    }
+    let file = FileSnapshot::read(&place, MAX_MESSAGE_BYTES, |_| Ok(()))?;
+    plan.require(data, &place)?;
+    // Preserve malformed local files for the service's normal repair, which also resets access.
+    let Ok(value) = serde_json::from_slice(&file.bytes) else {
+        return Ok(());
+    };
+    let Ok(settings) = parse_machine_settings_file(value) else {
+        return Ok(());
+    };
+    if settings.settings.remote_control {
+        let copy = stage_settings(staging, settings)?;
+        plans.insert(place.clone(), plan);
+        kept.push(KeptPlace {
+            place,
+            copy,
+            origin: MirrorCopySource::Place,
+        });
+    }
+    Ok(())
+}
+
+/// Write the selected settings into the private staging directory with access disabled.
+/// Fails if the sanitized copy cannot be written and flushed before publication.
+pub fn stage_settings(staging: &Path, mut stored: StoredMachineSettings) -> io::Result<PathBuf> {
+    stored.settings.remote_control = false;
+    let copy = staging.join(MACHINE_SETTINGS_ROOT);
+    write_and_flush(&copy, &serde_json::to_vec_pretty(&stored)?, 0o600)
+        .map_err(io::Error::other)?;
+    Ok(copy)
 }
 
 /// A missing destination is a selection too. Bind it to the nearest

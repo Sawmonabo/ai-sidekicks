@@ -63,6 +63,7 @@
     "lastLeadModel": null,
     "keepAwakeWhileAgentWorks": false,
     "keepAwakeForOtherDevices": false,
+    "remoteControl": false,
     "notifications": {
       "appIconCount": true,
       "notifyOutsideApp": true,

@@ -525,6 +525,8 @@ pub struct MachineSettings {
     pub keep_awake_while_agent_works: bool,
     /// `Keep this Mac awake for other devices`, held only while on power.
     pub keep_awake_for_other_devices: bool,
+    /// Whether this computer allows Remote Control. Only a local request can turn it on.
+    pub remote_control: bool,
     /// The Notifications page's settings.
     pub notifications: NotificationSettings,
     /// `Remember site data`.
@@ -578,6 +580,7 @@ impl Default for MachineSettings {
             last_lead_model: None,
             keep_awake_while_agent_works: false,
             keep_awake_for_other_devices: false,
+            remote_control: false,
             notifications: NotificationSettings {
                 app_icon_count: true,
                 notify_outside_app: true,
@@ -676,6 +679,8 @@ pub enum MachineSettingsChange {
     KeepAwakeWhileAgentWorks(bool),
     /// `Keep this Mac awake for other devices`.
     KeepAwakeForOtherDevices(bool),
+    /// Turn Remote Control on here or off from any authorized device.
+    RemoteControl(bool),
     /// One notification switch, mailbox field or delivery interval.
     Notifications(NotificationSettingsChange),
     /// `Remember site data`.
@@ -720,8 +725,7 @@ pub enum SettingsFileRepairCause {
 )]
 #[serde(rename_all = "camelCase")]
 pub enum SettingsFileRepairSource {
-    /// The copy its owner keeps of the file at every successful write, so the settings are
-    /// unchanged.
+    /// The last good copy. Machine settings restored from it leave Remote Control off.
     LastGoodCopy,
     /// The defaults, since the last good copy was missing or could not be read either.
     Defaults,
@@ -799,6 +803,7 @@ methods! {
             refusals: [
                 AttentionDeliveryNotConfigured,
                 DaemonBackupFolderRefused,
+                MachineRemoteControlOnlyAtThisComputer,
                 MachineWakeHelperInstallFailed,
                 MachineWakeHelperCleanupFailed,
                 ProjectEnvironmentNameRefused,

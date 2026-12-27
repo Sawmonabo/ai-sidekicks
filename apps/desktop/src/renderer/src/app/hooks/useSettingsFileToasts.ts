@@ -29,7 +29,7 @@ export function useSettingsFileToasts(
           unreadKeyboardMapRead === undefined
             ? "Couldn't read menu shortcuts"
             : KEYBOARD_MAP_WORDS.title,
-        detail: usingDefaults ? "Using default shortcuts" : KEYBOARD_MAP_WORDS.unchanged,
+        detail: usingDefaults ? "Using default shortcuts" : KEYBOARD_MAP_WORDS.kept,
         ink: "settled",
         leaving: { kind: "close" },
         act: RETRY_SHORTCUTS,
@@ -57,7 +57,7 @@ export function useSettingsFileToasts(
 interface SettingsFileWords {
   readonly file: AppToastSource;
   readonly title: string;
-  readonly unchanged: string;
+  readonly kept: string;
   readonly reset: string;
 }
 
@@ -69,21 +69,21 @@ const RETRY_SHORTCUTS = {
 const KEYBOARD_MAP_WORDS: SettingsFileWords = {
   file: "keyboard-map",
   title: "Couldn't read keyboard map",
-  unchanged: "Shortcuts unchanged",
+  kept: "Shortcuts unchanged",
   reset: "Shortcuts reset to defaults",
 };
 
 const MACHINE_SETTINGS_WORDS: SettingsFileWords = {
   file: "machine-settings",
   title: "Couldn't read settings file",
-  unchanged: "Settings unchanged",
+  kept: "Settings restored with Remote Control off",
   reset: "Settings reset to defaults",
 };
 
 const APPEARANCE_WORDS: SettingsFileWords = {
   file: "appearance",
   title: "Couldn't read appearance file",
-  unchanged: "Appearance unchanged",
+  kept: "Appearance unchanged",
   reset: "Appearance reset to defaults",
 };
 
@@ -98,7 +98,7 @@ function syncRepair(
     source: words.file,
     revision: repair.repairedAt,
     title: words.title,
-    detail: repair.restoredFrom === "lastGoodCopy" ? words.unchanged : words.reset,
+    detail: repair.restoredFrom === "lastGoodCopy" ? words.kept : words.reset,
     ink: "settled",
     leaving: { kind: "close" },
   });
