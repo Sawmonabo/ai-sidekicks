@@ -455,6 +455,24 @@ impl CheckpointSweep {
             if stop.is_cancelled() {
                 break;
             }
+            // A fork registers a clone folder as owed before first use. Its
+            // birth takes ownership in one transaction. Never act on a stale
+            // listing that raced that handoff, including a delayed sweep.
+            let Some(_exclusive) = self.hold_for_removal(folder.session_id).await else {
+                continue;
+            };
+            let listed = folder.clone();
+            if !self
+                .deps
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    super::store::shadows::still_owed(reader, &listed)
+                        .map_err(CheckpointSweepError::from)
+                })
+                .await?
+            {
+                continue;
+            }
             let removed = if let Some(Place::Wsl(distribution)) = folder.place.as_ref() {
                 Ok(super::distribution::remove_owed(
                     self.deps.packing.git().spawner(),

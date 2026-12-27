@@ -31,6 +31,7 @@ use crate::git::turn_snapshot::command_capture::before_images::BeforeImages;
 use crate::git::turn_snapshot::command_capture::evidence::{conversions, tree_entries};
 use crate::git::turn_snapshot::folder_work::OwnerFolderWork;
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
+use crate::git::turn_snapshot::source::{CheckoutIdentity, CheckoutSource};
 use crate::git::turn_snapshot::uncommitted_work::{RestoreTarget, is_kept};
 use crate::git::worktree::event_emitter::creation_drafts;
 use crate::git::worktree::naming::suggest_tail_for;
@@ -339,9 +340,13 @@ impl ForkWorktree {
         &self.tree.name.folder_path
     }
 
+    fn same_mount(&self, place: Option<&Place>, mount: RepoMountId) -> bool {
+        self.mount.place.as_ref() == place && self.mount.id == mount
+    }
+
     /// Restrict the pending tree to its original project and place before dispatching file work.
     pub fn restore_target(&self, place: Option<&Place>, mount: RepoMountId) -> Option<ForkRestore> {
-        if self.mount.place.as_ref() != place || self.mount.id != mount {
+        if !self.same_mount(place, mount) {
             return None;
         }
         Some(ForkRestore {
@@ -354,6 +359,36 @@ impl ForkWorktree {
             common: self.mount.common.clone()?,
             conversions: self.conversions.clone(),
         })
+    }
+
+    /// Bind inherited history to this pending registration before its birth write.
+    /// An existing session's normal admission will require the same identity.
+    pub async fn capture_source(
+        &self,
+        git: &GitRunner,
+        place: Option<&Place>,
+        mount: RepoMountId,
+    ) -> io::Result<CheckoutSource> {
+        if !self.same_mount(place, mount) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let root = self.folder();
+        let common = self
+            .mount
+            .common
+            .as_deref()
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let mut identity =
+            CheckoutIdentity::sample(git, self.mount.place.as_ref(), root, root, Some(common))
+                .await?;
+        identity.bind(&self.tree.claim.registration)?;
+        Ok(CheckoutSource::admitted(
+            root.to_owned(),
+            root.to_owned(),
+            Some(common.to_owned()),
+            Some(self.id()),
+            Box::new(identity),
+        ))
     }
 
     /// Rechecks the verified checkout after a wait for the provider or restore.

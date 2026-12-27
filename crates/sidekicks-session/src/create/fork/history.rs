@@ -41,6 +41,7 @@ use crate::agent_tree::projection::AgentTreeProjection;
 use crate::agent_tree::store::mint_child_handle;
 use crate::agent_tree::{agent_queue_handle, child_queue_agent};
 use crate::agents::hand_over::copy_hand_over_brief;
+use crate::checkpoints::fork::ForkPoint;
 use crate::checkpoints::store::insert_checkpoint_statement;
 use crate::checkpoints::store::kept::list_checkpoints;
 use crate::queue_store::{QueueItemBody, QueueItemReader};
@@ -52,6 +53,7 @@ use crate::run::projection::{
 pub(super) struct History {
     pub(super) main_agent: AgentSubscribeEntry,
     pub(super) lead_run: RunId,
+    pub(super) points: Vec<ForkPoint>,
     pub(super) appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
     pub(super) statements: Vec<WriteStatement>,
 }
@@ -135,14 +137,20 @@ fn read_history(
             return Err(refused("The selected message is no longer readable"));
         }
     }
+    let mut points = Vec::new();
     for stored in list_checkpoints(reader, damaged, parent)? {
         let mut point = stored.checkpoint;
+        // An application of a cloud result stays with the checkout it changed.
+        if point.is_bring_back() {
+            continue;
+        }
         let Some(sequence) = prefix.sequences.get(&i64::from(point.message_sequence)) else {
             continue;
         };
         let Some(id) = prefix.ids.get(&point.run_id.to_string()) else {
             continue;
         };
+        let original = point.clone();
         point.run_id = RunId::new(id).expect("a minted run id");
         point.session_id = fork;
         point.message_sequence = *sequence;
@@ -155,9 +163,14 @@ fn read_history(
         prefix
             .statements
             .push(insert_checkpoint_statement(&point, opening));
+        points.push(ForkPoint {
+            original,
+            copy: point,
+        });
     }
     prefix.settle()?;
     Ok(History {
+        points,
         main_agent: prefix
             .agent
             .ok_or_else(|| refused("The session has no lead"))?,

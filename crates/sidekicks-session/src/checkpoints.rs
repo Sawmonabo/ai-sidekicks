@@ -14,6 +14,7 @@ pub mod command_windows;
 pub mod copies;
 pub mod distribution;
 pub mod edits;
+pub(crate) mod fork;
 pub mod put_back;
 pub mod resends;
 pub mod restore_cuts;

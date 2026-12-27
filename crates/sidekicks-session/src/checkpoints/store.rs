@@ -76,12 +76,12 @@ static INSERT_TURN_START_CHECKPOINT_SQL: LazyLock<String> = LazyLock::new(|| {
 // The version takes the checkpoint's next sequence, so the order recorded is the order kept.
 const INSERT_VERSION_SQL: &str = "INSERT INTO checkpoint_versions
   (checkpoint_id, sequence, path, leg, kind, copy_hash, permissions,
-   not_kept_reason, parent_real_path, window_id, shadow_id, tool_call_id, line_count)
+   not_kept_reason, parent_real_path, window_id, shadow_id, tool_call_id, line_count, after_image)
   VALUES (@checkpointId,
           (SELECT COALESCE(MAX(sequence) + 1, 0) FROM checkpoint_versions
             WHERE checkpoint_id = @checkpointId),
           @path, @leg, @kind, @copyHash, @permissions, @notKeptReason,
-          @parentRealPath, @windowId, @shadowId, @toolCallId, @lineCount)";
+          @parentRealPath, @windowId, @shadowId, @toolCallId, @lineCount, @image)";
 
 static OPEN_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -505,6 +505,15 @@ pub fn insert_version_statement(
     checkpoint_id: &SnapshotId,
     version: &CheckpointVersion,
 ) -> WriteStatement {
+    insert_version_with_image(checkpoint_id, version, None)
+}
+
+/// A historical version carries its result at birth. New writes record it at completion.
+pub(super) fn insert_version_with_image(
+    checkpoint_id: &SnapshotId,
+    version: &CheckpointVersion,
+    image: Option<&str>,
+) -> WriteStatement {
     let (copy, not_kept_reason, shadow_id, line_count) = match &version.content {
         CheckpointVersionContent::Copy {
             hash,
@@ -529,6 +538,7 @@ pub fn insert_version_statement(
             text_binding("@checkpointId", checkpoint_id.as_str()),
             text_binding("@path", version.path.as_str()),
             text_binding("@leg", version.leg.into()),
+            nullable_text_binding("@image", image),
             text_binding("@kind", kind.into()),
             nullable_text_binding("@copyHash", copy.map(|(hash, _)| hash)),
             (
@@ -804,8 +814,8 @@ fn stored_checkpoint_of(row: &Row<'_>) -> rusqlite::Result<StoredCheckpoint> {
     })
 }
 
-// Reads the columns `VERSIONS_AFTER_SQL` selects, in its order.
-fn stored_version_of(row: &Row<'_>) -> rusqlite::Result<StoredCheckpointVersion> {
+/// Reads the columns `VERSIONS_AFTER_SQL` selects, in its order.
+pub(super) fn stored_version_of(row: &Row<'_>) -> rusqlite::Result<StoredCheckpointVersion> {
     let content = match text_column(row, 4, closed_word::<CheckpointVersionKind>)? {
         CheckpointVersionKind::Copy => CheckpointVersionContent::Copy {
             hash: text_column(row, 5, |text| {

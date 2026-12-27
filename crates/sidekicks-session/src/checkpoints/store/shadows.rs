@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use rusqlite::types::{Type, Value as SqlValue};
-use rusqlite::{Connection, Row, named_params};
+use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
@@ -419,7 +419,7 @@ pub fn current_shadows(
 }
 
 /// The copy a version refers to, even after the next capture retired the shadow.
-pub(super) fn read_shadow(
+pub(in crate::checkpoints) fn read_shadow(
     connection: &Connection,
     session_id: SessionId,
     shadow_id: ShadowId,
@@ -576,6 +576,22 @@ where
     value
         .try_into()
         .unwrap_or(if is_negative { i64::MIN } else { i64::MAX })
+}
+
+/// Recheck the listed obligation under the copies lock. A successful fork
+/// may have transferred this exact folder to its live owner since the listing.
+pub(in crate::checkpoints) fn still_owed(
+    reader: &Connection,
+    folder: &VolumeFolder,
+) -> rusqlite::Result<bool> {
+    let listed = reader
+        .prepare(
+            "SELECT folder, volume_id, place, session_id, folder_id
+            FROM checkpoint_owed_folders WHERE folder_id = ?",
+        )?
+        .query_row([folder.folder_id.text().as_str()], volume_folder_of)
+        .optional()?;
+    Ok(listed.as_ref() == Some(folder))
 }
 
 // Read ownership from the recorded session, never from a path supplied by a volume.

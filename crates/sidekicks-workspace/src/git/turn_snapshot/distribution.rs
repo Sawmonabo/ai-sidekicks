@@ -53,6 +53,8 @@ pub(crate) enum Capture {
     Tree(WorkflowRunId),
     /// Compare the files to a previous turn or the session start.
     Compare(RunSnapshotPoint, TurnComparison),
+    /// Copy a prefix into a new, independently bound owner.
+    Fork(Box<CheckoutCaptureInput>, super::service::fork::ForkBatch),
     /// Capture before or after one command.
     Command(Option<(GitObjectId, Box<FileEvidence>)>, Vec<PathBuf>),
 }
@@ -497,6 +499,15 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                     stream
                         .reply(&recorder.capture_checkout_tree(None, id, &checkout).await)
                         .await
+                }
+                Capture::Fork(mut source, batch) => {
+                    require_absolute(&source.source.execution_root)?;
+                    require_absolute(&source.source.checkout_root)?;
+                    source.owner_folder = mounted(data, &source.owner_folder)?;
+                    recorder
+                        .copy_captures(None, &source, &checkout, &batch)
+                        .await?;
+                    stream.reply(&()).await
                 }
                 Capture::Command(before, shadows) => {
                     let before = before.as_ref().map(|(tree, files)| (tree, files.as_ref()));

@@ -27,6 +27,7 @@ use sidekicks_platforms::{
     DirectoryIdentity, EntryIdentity, HeldFolder, StageSelection, is_regular_write_stage, wsl,
 };
 use sidekicks_provider::cloud::store::BRING_BACK_SESSIONS;
+use sidekicks_std::keyed_lock::read_write::KeyWriteHold;
 use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::scheduler::budget::run_blocking;
@@ -199,6 +200,21 @@ impl KeptNames {
 }
 
 impl CheckpointSweep {
+    /// Never queue later edits behind a long close. A canceled keeper can still
+    /// have a queued birth or a guest write. Settle those before rereading names.
+    pub(super) async fn hold_for_removal(
+        &self,
+        session: SessionId,
+    ) -> Option<KeyWriteHold<'static, SessionId>> {
+        let hold = COPIES_LOCK.try_write(session)?;
+        tokio::time::timeout(REMOVAL_FLUSH_BOUND, self.deps.writer.flush())
+            .await
+            .ok()?;
+        let owner = session_storage_folder(Path::new(""), &session);
+        wsl::check_writes(self.deps.packing.git().spawner(), Some(&owner)).ok()?;
+        Some(hold)
+    }
+
     /// Walks each session due a walk for its orphans, counting each walked session and its files
     /// into `counts`. A walk `stop` cuts leaves the previous walk's start, so the next walk takes
     /// every session this one did not reach. Fails with the first read that failed, once every
@@ -317,24 +333,11 @@ impl CheckpointSweep {
         }
         #[cfg(test)]
         self.orphan_walks.lock_pause.pass().await;
-        // The lock is fair, so a walk waiting behind a long close would queue every edit behind it.
-        let Some(hold) = COPIES_LOCK.try_write(session_id) else {
+        let Some(hold) = self.hold_for_removal(session_id).await else {
             return Ok(true);
         };
-        // Cancellation releases a keeper's hold, but cannot withdraw an enqueued
-        // version or cloud claim. Settle those writes before rereading the names
-        // of old copies that may just have been reused.
-        if tokio::time::timeout(REMOVAL_FLUSH_BOUND, self.deps.writer.flush())
-            .await
-            .is_err()
-        {
-            return Ok(true);
-        }
         let mut names = self.read_kept_names(session_id).await?;
         let remote = names.take_volume_names();
-        if wsl::check_writes(spawner, Some(&owner)).is_err() {
-            return Ok(true);
-        }
         let data = self.deps.data_folder.clone();
         let candidates = listing.candidates;
         // Cancellation of the walk cannot release a stage to a keeper while

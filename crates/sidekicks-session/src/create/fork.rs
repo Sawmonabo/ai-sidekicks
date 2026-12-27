@@ -42,6 +42,7 @@ use sidekicks_store::database::statement::{StatementBindings, WriteStatement, te
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
 use sidekicks_workspace::git::worktree::creation::fork::ForkWorktree;
 
@@ -53,10 +54,11 @@ use super::{
     session_lead,
 };
 use crate::changes::renamed_event;
-use crate::checkpoints::put_back::{CheckpointFiles, HeldFilePlan};
+use crate::checkpoints::put_back::{CheckpointFiles, HeldFilePlan, PutBackError};
 use crate::checkpoints::restore_cuts::FilesPutBack;
 use crate::console_state::auto_memory_change_statement;
 use crate::run::agent::SessionLead as StoredLead;
+use crate::tool_server_switch_offs::inherit_switch_offs;
 
 mod errors;
 mod history;
@@ -105,7 +107,7 @@ pub struct SessionForks {
 struct Destination {
     session_id: SessionId,
     folder: PathBuf,
-    tree: Option<ForkWorktree>,
+    tree: Option<(ForkWorktree, CheckoutSource)>,
 }
 
 impl SessionForks {
@@ -130,7 +132,7 @@ impl SessionForks {
             );
             let head = self.head(&source, project).await?;
             preview.working_folder = Some(FilesystemPath::new(
-                project.folder.to_string_lossy().into_owned(),
+                project.folder().to_string_lossy().into_owned(),
             )?);
             preview.files = Some(
                 self.files
@@ -244,7 +246,7 @@ impl SessionForks {
                         .into_iter()
                         .map(Into::into)
                         .collect(),
-                    Some(tree) => self.creator.discard_fork(tree).await,
+                    Some((tree, _)) => self.creator.discard_fork(tree).await,
                 };
                 return Err(with_cleanup(error, cleanup));
             }
@@ -295,6 +297,10 @@ impl SessionForks {
                 None,
             ));
         };
+        let original = CheckoutSource::project(&self.git, &self.creation.reads, &project.working)
+            .await
+            .map_err(PutBackError::from)?
+            .ok_or(PutBackError::NoCheckout)?;
         let head = self.head(source, project).await?;
         // Select the immutable anchor and checkout rules against one base
         // before checkout hooks, setup or the provider can change files.
@@ -318,7 +324,7 @@ impl SessionForks {
             Destination {
                 session_id,
                 folder: tree.folder().to_path_buf(),
-                tree: Some(tree),
+                tree: Some((tree, original)),
             },
             Some(files),
         ))
@@ -338,7 +344,11 @@ impl SessionForks {
             .creation
             .providers
             .lookup(&source.binding.provider_name)?;
-        if let Some(tree) = &destination.tree {
+        if let Some((tree, original)) = &destination.tree {
+            original
+                .verify_bound(&self.git, source.session.place.as_ref())
+                .await
+                .map_err(PutBackError::from)?;
             tree.require_current(&self.git).await?;
         }
         // Recheck the source and its enabled state after folder creation, immediately
@@ -385,7 +395,7 @@ impl SessionForks {
         let result = async {
             let answer = match &destination.tree {
                 None => SessionForkResponse::Chat { session_id },
-                Some(tree) => {
+                Some((tree, _)) => {
                     tree.require_current(&self.git).await?;
                     let (files, failure) = if let Some(files) = files {
                         match self
@@ -500,6 +510,7 @@ impl SessionForks {
             ]),
             expected_row_count: Some(1),
         });
+        prelude.push(inherit_switch_offs(request.session_id, session_id));
         prelude.append(&mut history.statements);
         let (binding_row, _) = compose_binding_insert(CreateRuntimeBindingInput {
             id: mint_runtime_binding_id(),
@@ -548,12 +559,54 @@ impl SessionForks {
                 SessionEventLinkage::default(),
             ));
         }
-        if let Some(tree) = &destination.tree {
+        let Some((tree, original)) = &destination.tree else {
+            self.creation.appender.append_together(appends).await?;
+            return Ok(());
+        };
+        let project = source
+            .project
+            .as_ref()
+            .expect("only a project makes a tree");
+        tree.require_current(&self.git).await?;
+        tree.append_binding(&mut appends)?;
+        let kept = self
+            .files
+            .fork_storage(session_id, Arc::clone(&self.creation.writer))
+            .await?;
+        let result = async {
+            let inherited = self
+                .files
+                .inherit(
+                    request.session_id,
+                    &project.working,
+                    original,
+                    tree,
+                    &kept,
+                    history.points,
+                )
+                .await?;
+            appends[0].1.transactional_prelude.extend(inherited);
             tree.require_current(&self.git).await?;
-            tree.append_binding(&mut appends)?;
+            kept.verify()?;
+            self.creation.appender.append_together(appends).await?;
+            Ok::<_, ForkError>(())
         }
-        self.creation.appender.append_together(appends).await?;
-        Ok(())
+        .await;
+        match result {
+            Ok(()) => {
+                kept.recorded();
+                Ok(())
+            }
+            Err(error) => Err(with_cleanup(
+                error,
+                kept.discard(&self.files)
+                    .await
+                    .err()
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            )),
+        }
     }
 }
 

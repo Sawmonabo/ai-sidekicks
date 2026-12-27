@@ -84,11 +84,14 @@ pub enum TurnChangesError {
     Invalid,
 }
 
-struct Snapshot {
+/// The verified turn evidence and its Git objects.
+pub(super) struct Snapshot {
     evidence: FileEvidence,
-    commit: GitObjectId,
+    /// Commit to publish in the new owner when copying.
+    pub(super) commit: GitObjectId,
     tree: GitObjectId,
-    parent: Option<GitObjectId>,
+    /// Existing repository base of the capture, if any.
+    pub(super) parent: Option<GitObjectId>,
 }
 
 impl TurnSnapshotService {
@@ -262,7 +265,8 @@ impl super::CommandCaptureService {
         })
     }
 
-    async fn snapshot(
+    /// Resolve one captured revision and decode its saved evidence and exclusions.
+    pub(super) async fn snapshot(
         &self,
         place: Option<&Place>,
         folder: &CaptureFolder,

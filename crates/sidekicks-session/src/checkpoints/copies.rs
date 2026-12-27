@@ -222,22 +222,53 @@ impl CopyStore {
             Ok(())
         };
         let (hash, line_count) = hash_file(&file, facts.size).map_err(FileCopyError::Io)?;
-        self.publish(
-            &hash,
-            facts.size,
-            Some(&file),
-            |stage| {
-                (&file).rewind()?;
-                io::copy(&mut (&file).take(facts.size), stage)?;
-                Ok(())
-            },
-            validate,
-        )?;
+        self.publish_file(&file, &hash, facts.size, validate)?;
         Ok(FileCopyOutcome::Copied {
             hash,
             mode,
             line_count,
         })
+    }
+
+    /// Keep an existing original under a new owner, using the same clone,
+    /// byte fallback and digest checks as capture. Never follow a link.
+    pub(super) fn inherit(&self, parent: SessionId, hash: &Sha256Hex) -> Result<(), FileCopyError> {
+        let folder = copies_folder(&session_storage_folder(self.data.path(), &parent));
+        let held = self.data.open_folder(&folder).map_err(FileCopyError::Io)?;
+        let name = Path::new(hash.as_str());
+        let (file, facts) = held
+            .open_isolated_file(&folder, name)
+            .map_err(FileCopyError::Io)?
+            .ok_or(FileCopyError::Io(io::ErrorKind::NotFound.into()))?;
+        let validate = || {
+            held.verify_record_target(&folder, name, Some(&file))?;
+            if file_facts_of(&file)? != facts {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(())
+        };
+        validate().map_err(FileCopyError::Io)?;
+        self.publish_file(&file, hash, facts.size, validate)
+    }
+
+    fn publish_file(
+        &self,
+        mut file: &File,
+        hash: &Sha256Hex,
+        size: u64,
+        validate: impl Fn() -> io::Result<()>,
+    ) -> Result<(), FileCopyError> {
+        self.publish(
+            hash,
+            size,
+            Some(file),
+            |stage| {
+                file.rewind()?;
+                io::copy(&mut file.take(size), stage)?;
+                Ok(())
+            },
+            validate,
+        )
     }
 
     /// Keep the complete image and return its content name and line count.

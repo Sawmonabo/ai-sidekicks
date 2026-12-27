@@ -1,7 +1,7 @@
 //! One readable source point shared by the fork and its preview.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::Connection;
@@ -38,7 +38,7 @@ use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, SessionEventReads, session_read_bound,
 };
 use sidekicks_workspace::git::process::{GitCall, background_read};
-use sidekicks_workspace::working_folder::read_working_folder;
+use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
 
 use super::super::destination::level_guard;
 use super::{ForkError, SessionForks, refused};
@@ -59,7 +59,16 @@ pub(super) struct ProjectSource {
     pub(super) project_id: ProjectId,
     pub(super) prompt: String,
     pub(super) mount_id: RepoMountId,
-    pub(super) folder: PathBuf,
+    pub(super) working: SessionWorkingFolder,
+}
+
+impl ProjectSource {
+    pub(super) fn folder(&self) -> &Path {
+        self.working
+            .working_folder
+            .as_deref()
+            .expect("a selected folder")
+    }
 }
 
 /// The history included by the anchor and the files from beyond it that must be put back.
@@ -176,7 +185,7 @@ impl SessionForks {
             .run(
                 source.session.place.as_ref(),
                 GitCall::read(background_read(
-                    &project.folder,
+                    project.folder(),
                     &["rev-parse", "--verify", "HEAD"],
                 )),
             )
@@ -268,7 +277,8 @@ fn read_source(
                     RefusalCode::SessionWorkingFolderMissing,
                 )
             };
-            let mount = folder.repository.ok_or_else(missing)?;
+            folder.working_folder.as_ref().ok_or_else(missing)?;
+            let mount = folder.repository.as_ref().ok_or_else(missing)?;
             let project_id = reader
                 .prepare_cached("SELECT project_id FROM repo_mounts WHERE id = ?1")?
                 .query_row([mount.repo_mount_id.text().as_str()], |row| {
@@ -286,7 +296,7 @@ fn read_source(
                 project_id,
                 prompt: message.message.as_str().to_owned(),
                 mount_id: mount.repo_mount_id,
-                folder: folder.working_folder.ok_or_else(missing)?,
+                working: folder,
             })
         }
     };

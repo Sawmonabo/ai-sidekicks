@@ -25,6 +25,7 @@ use super::after_images::{AfterImage, checked_images};
 use super::command_windows::inspection::{Inspection, Report};
 use super::command_windows::large::{ShadowUpdate, UpdatedShadows, register_volume};
 use super::copies::{CopyStore, FileCopyOutcome};
+use super::fork::originals::{CloneOriginal, Reservations};
 use super::restore_cuts::FilesPutBack;
 use super::shadows::{CaptureRoot, ShadowPlaces};
 use super::store::files::FilePlan;
@@ -51,6 +52,7 @@ enum Work {
     RemoveClones(SessionId, KeptNames, Vec<OrphanCandidate>),
     RemoveVolume(VolumeFolder),
     Take(SessionId),
+    CloneOriginal(SessionId),
     Reclaim {
         session: SessionId,
         folders: Vec<VolumeFolder>,
@@ -190,6 +192,33 @@ pub(super) async fn take(
     .await
 }
 
+/// Clone from the parent's saved version in the same distribution. Registration
+/// belongs to the unpublished fork until its birth transaction takes ownership.
+pub(super) async fn clone_original(
+    git: &GitRunner,
+    place: &WslPlace,
+    session: SessionId,
+    folders: Vec<VolumeFolder>,
+    original: CloneOriginal,
+    pending: Reservations,
+) -> io::Result<Shadow> {
+    wsl::write_with_checks(
+        git.spawner(),
+        place,
+        &session_storage_folder(Path::new(""), &session),
+        &Request(Work::CloneOriginal(session)),
+        (&(folders, original), None),
+        wsl::WritePolicy::AllowBoot,
+        move |folder: VolumeFolder| {
+            let pending = pending.clone();
+            async move {
+                check_guest_path(&folder, session).is_ok() && pending.register(folder).await
+            }
+        },
+    )
+    .await
+}
+
 /// Removes clones left unnamed by the committed delete without waking a sleeping distribution.
 pub(super) async fn reclaim(
     git: &GitRunner,
@@ -263,26 +292,49 @@ fn check_guest_path(folder: &VolumeFolder, session: SessionId) -> io::Result<()>
 // The blocking worker keeps both the open file and the stream across registration.
 // A missing acknowledgement makes the stream unusable. Never apply a late answer
 // to a different folder, or let a partial frame precede a completion reply.
-fn take_on_volume(
+async fn take_on_volume<T: Serialize + Send + Sync + 'static>(
+    git: &GitRunner,
     mut stream: WslStream,
     data: CaptureRoot,
-    session: SessionId,
-    folders: Vec<VolumeFolder>,
-    update: ShadowUpdate,
-) -> io::Result<(WslStream, UpdatedShadows)> {
-    let mut places = ShadowPlaces::open_at(data, session, folders)?;
-    let rows = update.take(&mut places, |folder| {
-        tokio::runtime::Handle::current().block_on(async {
-            tokio::time::timeout(wsl::CALL_DEADLINE, async {
-                stream
-                    .reply(&WriteStep::<_, UpdatedShadows>::Check(folder))
-                    .await?;
-                stream.read_reply::<bool>().await
+    source: CheckoutSource,
+    take: impl FnOnce(CaptureRoot, &mut dyn FnMut(&VolumeFolder) -> io::Result<bool>) -> io::Result<T>
+    + Send
+    + 'static,
+) -> io::Result<()> {
+    let mut reply = None;
+    let selected = data.clone();
+    let rows = source
+        .read_checked(git, async {
+            let (stream, rows) = tokio::task::spawn_blocking(move || {
+                let result = take(selected, &mut |folder| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        tokio::time::timeout(wsl::CALL_DEADLINE, async {
+                            stream.reply(&WriteStep::<_, T>::Check(folder)).await?;
+                            stream.read_reply::<bool>().await
+                        })
+                        .await?
+                    })
+                })?;
+                Ok::<_, io::Error>((stream, result))
             })
-            .await?
+            .await??;
+            reply = Some(stream);
+            Ok(rows)
         })
-    })?;
-    Ok((stream, rows))
+        .await;
+    let Some(mut stream) = reply else {
+        return rows.map(drop);
+    };
+    // A registration check may already have sent a frame. On a lost
+    // mount still send a complete failure, so the host can settle the write.
+    let rows = match rows {
+        Ok(rows) => tokio::task::spawn_blocking(move || data.verify().map(|()| rows))
+            .await
+            .map_err(io::Error::other)
+            .flatten(),
+        Err(error) => Err(error),
+    };
+    stream.finish_write::<VolumeFolder, _>(rows).await
 }
 
 /// Runs the filesystem half of a checkpoint operation on the distribution's disk.
@@ -352,32 +404,29 @@ pub async fn serve(
         }
         Work::Take(session) => {
             let (folders, update): (Vec<VolumeFolder>, ShadowUpdate) = stream.read_reply().await?;
-            let source = update.source.clone();
-            let mut reply = None;
-            let selected = data.clone();
-            let rows = source
-                .read_checked(git, async {
-                    let (stream, rows) = tokio::task::spawn_blocking(move || {
-                        take_on_volume(stream, selected, session, folders, update)
-                    })
-                    .await??;
-                    reply = Some(stream);
-                    Ok(rows)
-                })
-                .await;
-            let Some(mut stream) = reply else {
-                return rows.map(drop);
-            };
-            // A registration check may already have sent a frame. On a lost
-            // mount still send a complete failure, so the host can settle the write.
-            let rows = match rows {
-                Ok(rows) => tokio::task::spawn_blocking(move || data.verify().map(|()| rows))
-                    .await
-                    .map_err(io::Error::other)
-                    .flatten(),
-                Err(error) => Err(error),
-            };
-            stream.finish_write::<VolumeFolder, _>(rows).await
+            take_on_volume(
+                git,
+                stream,
+                data,
+                update.source.clone(),
+                move |data, register| {
+                    let mut places = ShadowPlaces::open_at(data, session, folders)?;
+                    update.take(&mut places, register)
+                },
+            )
+            .await
+        }
+        Work::CloneOriginal(session) => {
+            let (folders, original): (Vec<VolumeFolder>, CloneOriginal) =
+                stream.read_reply().await?;
+            take_on_volume(
+                git,
+                stream,
+                data,
+                original.checkout.clone(),
+                move |data, register| original.take(data, session, folders, register),
+            )
+            .await
         }
         Work::Reclaim {
             session,

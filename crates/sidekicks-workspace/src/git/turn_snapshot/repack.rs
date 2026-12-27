@@ -663,6 +663,55 @@ impl CapturePacking {
         Ok(CaptureFolderSweep::Swept(pass))
     }
 
+    /// Pack only the selected captures inside a fresh owner's private store.
+    /// Its birth has not published it, so only the source can have a concurrent fold.
+    pub(super) async fn pack_fork(
+        &self,
+        place: Option<&Place>,
+        source: &CaptureFolder,
+        target: &CaptureFolder,
+        revisions: Vec<u8>,
+    ) -> io::Result<()> {
+        let guest = sidekicks_platforms::wsl::guest_folders(self.spawner())
+            .ok()
+            .cloned();
+        let storage = SweepStorage::for_pack(
+            target.folder(),
+            target.lineage().ok_or(io::ErrorKind::InvalidData)?,
+            guest,
+        )
+        .await
+        .map_err(io::Error::other)?;
+        storage.confirm().await.map_err(io::Error::other)?;
+        let call = Self::pack_call(source, target.folder(), revisions);
+        self.git.run(place, call).await.map_err(io::Error::other)?;
+        storage.confirm().await.map_err(io::Error::other)
+    }
+
+    fn pack_call(
+        capture_folder: &CaptureFolder,
+        destination: &Path,
+        revisions: Vec<u8>,
+    ) -> GitCall {
+        let folder = capture_folder.folder();
+        // Only a plain capture can skip packed objects. A repository's alternate may hold
+        // packed objects we still need to copy into the capture store.
+        let mut arguments = in_git_folder(
+            folder,
+            &[&CORE_FSYNC_PIN, &PACK_SIZE_LIMIT_PIN, &PATH_WALK_PIN],
+            &["pack-objects", "-q", "--revs", "--non-empty"],
+        );
+        if capture_folder.is_plain() {
+            arguments.push("--incremental".into());
+        }
+        arguments.push(pack_name_base(destination));
+        let mut call = GitCall::read(arguments).with_input(revisions);
+        for (name, value) in capture_folder.write_environment() {
+            call = call.with_environment(name, value);
+        }
+        call
+    }
+
     // Packs the objects `revisions` name on standard input into the capture folder, the repository
     // attached so what the captures borrow is copied, removes the loose copies, and counts what is
     // left. An object gone from both stores is logged and the rest packed as a bare list.
@@ -675,21 +724,7 @@ impl CapturePacking {
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<ObjectCounts, PackingError> {
         let folder = capture_folder.folder();
-        // Only a plain capture can skip packed objects. A repository's alternate may hold
-        // packed objects we still need to copy into the capture store.
-        let mut arguments = in_git_folder(
-            folder,
-            &[&CORE_FSYNC_PIN, &PACK_SIZE_LIMIT_PIN, &PATH_WALK_PIN],
-            &["pack-objects", "-q", "--revs", "--non-empty"],
-        );
-        if capture_folder.is_plain() {
-            arguments.push("--incremental".into());
-        }
-        arguments.push(pack_name_base(folder));
-        let mut call = GitCall::read(arguments).with_input(revisions.clone());
-        for (name, value) in capture_folder.write_environment() {
-            call = call.with_environment(name, value);
-        }
+        let call = Self::pack_call(capture_folder, folder, revisions.clone());
         storage.confirm().await?;
         if let Err(failure) = self.git.run(place, call).await {
             storage.confirm().await?;

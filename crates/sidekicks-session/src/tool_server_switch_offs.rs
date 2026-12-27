@@ -83,6 +83,22 @@ pub async fn read_session_switch_offs(
     .await
 }
 
+/// Give the fork its own switch-offs as of its birth, including a nested fork.
+pub(crate) fn inherit_switch_offs(parent: SessionId, fork: SessionId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "INSERT INTO session_tool_server_switch_offs (session_id, server_name)
+             SELECT @fork, server_name FROM session_tool_server_switch_offs
+              WHERE session_id = @parent",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@parent", parent.text().as_str()),
+            text_binding("@fork", fork.text().as_str()),
+        ]),
+        expected_row_count: None,
+    }
+}
+
 /// Keeps `server_name` switched off in `session_id` where `enabled` is false, and drops the row
 /// where it is true, through `writer`. Fails as the write fails.
 pub async fn keep_session_switch(
