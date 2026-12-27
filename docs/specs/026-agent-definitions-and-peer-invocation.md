@@ -190,8 +190,8 @@ The editor is one column and no wizard, over one definition, in this order: name
 - **The daemon runs the agent on its own provider.** It starts that provider's own unit of work — a thread on the Codex leg, a process on the Claude leg — applies the definition there, shows the agent under the one that reached it in the session's agent tree with a mark of which provider is running it, and returns its output like any helper's. Because the daemon owns that process it reads the agent's output word by word in both directions. Who owns the process decides how words arrive: every Codex agent and every agent the daemon runs itself streams word by word, and only a native Claude Code subagent, seen through its lead, lands whole messages ([Spec-014 §Provider-Native Subagents](./014-multi-agent-orchestration.md#provider-native-subagents)).
 - **How agents reach the bridge.** Both Claude Code and Codex reach authorized cross-provider targets through the daemon's `sidekicks` tool server. The provider keeps its own lead, prompt, native subagents and restrictions. An authorized caller uses `agent_run` directly. The daemon checks the caller and the selected target at invocation and attaches the real child to that caller. Delegation within a provider uses its native tools.
 - **`agent_run` answers at once, and `agent_wait` is bounded.** `agent_run` returns the agent's handle immediately rather than blocking until the work is done, and `agent_wait` returns within 10 seconds whatever the caller asked for — with the agent still running and what it has produced so far, or with the terminal it reached and its output. 10 seconds is also the longest a steer from the lead waits, and a steer not taken by then stays queued for the agent's next step. While the agent's question is with the person, `agent_wait` says so, so the caller reads the wait as the person's and not a stall. A blocking wait would make the agent unsteerable by construction: on the Claude leg a helper reads what it is sent only at a tool round, so each bounded wait is the round that lets a steer land. The daemon caps the timeout itself rather than trusting the caller's.
-- **Steer and stop from the row** reach the provider running the agent directly — a steer and an interrupt on its Codex thread, a message and an interrupt on its Claude Code process — and whoever reached it learns the outcome on its next wait and relays it without being told. **Steer from the lead** is native on each leg: a message to the helper on the Claude leg, `agent_message` on the Codex leg. **Stop from the lead** on the Claude leg is read by the daemon off the lead's own stream — the stop names the helper, and that helper's bridge calls carry its handle — and the daemon interrupts the underlying thread at once; on the Codex leg the lead calls `agent_stop`.
-- **A run nobody is waiting on is closed.** Neither provider tells a tool server that its caller was stopped, so an agent whose caller has gone would otherwise run on, billed, with nobody reading it. The daemon therefore closes a run once its caller has had neither a wait in flight nor a turn running for 15 seconds, and interrupts what it was doing; a caller whose process exits has its runs closed at once, so an abandoned agent is interrupted within 25 seconds. The clock runs only while the caller has neither a wait in flight nor a turn running, never on the age of the last wait: the daemon drives every caller's turns, so a lead busy with its own command, or thinking long between two waits, keeps its run, and one long wait cannot mask an abandoned run, because the daemon caps every wait at 10 seconds rather than letting the caller choose. The caller is the agent that called `agent_run` and holds the handle: on Claude Code the pack entry, which keeps a wait in flight until the answer comes, so the helper that started it may end first without closing the run; on Codex the agent itself, so one that ends its turn with no wait in flight has its run closed. Both figures live beside the bridge's argument schemas in the agent crate's tool contracts, and the handler declares none of its own.
+- **Steer and stop from the row** reach the provider running the agent directly. The next wait reports what the person did. A direct caller on either provider uses `agent_message` to steer and `agent_stop` to interrupt the selected conversation.
+- **A wait can end while work continues.** The daemon stores the handle and first run together. An admitted agent remains under session control between waits, when its caller finishes or is interrupted and across a recoverable disconnect. A stop interrupts the requested work while preserving its conversation. An explicit close stops that work and releases the conversation. Closing the session releases all of its open handles, including idle conversations. A wider stop needs its own request.
 - **A run is finished when its whole span is.** A Claude Code lead may start a helper in the background, or leave one running there, and can end its turn while it still runs, so a turn's end never means the work is done: a bridged Claude Code agent's run counts as finished only when its process has no turn running and no background task left, and its output is the last structured output of that span. The workflow's run-an-agent step reads a Claude Code run's end by the same rule.
 - **State lives in the daemon, never in the tool-server process.** The handles, the provider-side thread and process identities, and what each agent has produced are the daemon's own. A provider restarts a tool server under a live session, and state held in that process is lost with it: measured, the restart lost the handles, the next wait answered that no such handle existed, and the agent's whole task was re-run from the start — a second billed turn nobody asked for.
 - **The bridge's budget.** A cross-provider helper costs, only while it works, one conversation on its account's Codex service (1.8 to 3.0 MB a conversation, 53 to 61 MB for the whole service) or one Claude Code process (a peak of 182 MB); the bridge hop adds 1–3 ms, and the pack entry's own turns about 15 s on Claude Code.
@@ -312,7 +312,7 @@ Start an agent that runs on another provider, by its name, with a first message.
 
 The agent reads only the message you send, never your conversation, so make it self-contained and say what to send back. It works at this session's permission level, and the person sees it under you. Its provider, account and model come from its saved definition; set model or effort only when asked.
 
-Stay with it until you have the answer: once you have neither an agent_wait in flight nor a turn running for 15 seconds, the run is closed and its work stops.
+The agent keeps working between waits and after your turn ends. Use agent_stop to interrupt its work or agent_close to end its conversation.
 ```
 
 Fields (`message` required, and exactly one of `agent` or `handle`; no other field is accepted, which is how a provider, account or computer field is refused):
@@ -324,7 +324,7 @@ Fields (`message` required, and exactly one of `agent` or `handle`; no other fie
 - `model` (optional): `Model override for this run. Omit unless the person asked for one; the agent's definition sets its model.`
 - `effort` (optional): `Reasoning effort override for this run. Omit to use the definition's own.`
 
-Result: `Started sidekicks:claude-reviewer · handle h-3. It is working; call agent_wait {"handle": "h-3"} for its answer.`
+Result: `Started sidekicks:claude-reviewer · handle h-3. Call agent_wait {"handle": "h-3"} for its answer.`
 
 With `handle`: `Gave sidekicks:claude-reviewer (h-3) a new task in its same conversation. Call agent_wait {"handle": "h-3"} for its answer.`
 
@@ -366,7 +366,7 @@ Wait for an agent you started with agent_run and get what it has produced. Each 
 
 {"handle": "h-3"}
 
-While it is running, call agent_wait again; between calls, do work that does not depend on its answer. Keep a wait in flight or a turn running until you have the answer: 15 seconds with neither closes the run. If the person steered or stopped the agent from its row, the result says so; pass that on to whoever asked you.
+Call agent_wait again when you need an update. Between calls, do work that does not depend on its answer. If the person steered or stopped the agent from its row, the result says so. Pass that on to whoever asked you.
 ```
 
 Fields:
@@ -383,7 +383,7 @@ Results:
 - `sidekicks:claude-reviewer (h-3) was interrupted by you. It keeps its conversation: agent_message gives it more work, agent_close ends it.`
 - `sidekicks:claude-reviewer (h-3) was interrupted by the person from its row. It keeps its conversation.`
 - A steer from the row, before any of the above: `The person sent it a message from its row: "<text>".`
-- `sidekicks:claude-reviewer (h-3) was closed: no wait was in flight and no turn was running for 15 seconds.`
+- `sidekicks:claude-reviewer (h-3) was closed.`
 - While the agent's question is with the person: `sidekicks:claude-reviewer (h-3) asked the person a question and is waiting for their answer. Keep waiting.`
 
 ### `agent_stop`
@@ -492,7 +492,7 @@ The scope line, one per memory scope:
 - [ ] On both providers, an admitted `agent_run` lists eligible saved targets by reference, name, provider and role. No relay turn appears in the tree or in costs.
 - [ ] Claude Code keeps the person's main agent, instructions, tool restrictions and native helpers whether or not another provider has an available agent.
 - [ ] `agent_run` returns a handle without waiting for the work, and every `agent_wait` returns inside the daemon's own cap even while the agent runs on.
-- [ ] A run whose caller has had neither a wait in flight nor a turn running for 15 seconds is closed and its provider-side work interrupted, a caller whose process exits has its runs closed at once, and every `agent_wait` returns within 10 seconds whatever the caller asked for.
+- [ ] An admitted agent keeps working between calls, after its caller finishes or is interrupted and across recoverable disconnections. Each wait returns within 10 seconds. A targeted stop keeps the conversation. An explicit close releases it. Closing the session releases every open handle.
 - [ ] Restarting the tool-server process under a live session loses no handle and re-runs no work: the next wait answers from the daemon's own state.
 - [ ] A message to a bridged agent that has already finished continues the same conversation rather than starting a second one.
 - [ ] Steer and stop from the row reach the provider running the agent, and the agent that reached it learns the outcome on its next wait.

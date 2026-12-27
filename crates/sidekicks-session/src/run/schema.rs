@@ -22,6 +22,7 @@ pub(crate) fn schema_parts() -> SchemaParts {
     crate::search::index::schema::schema_parts()
         .with_parts(crate::messaging::schema::schema_parts())
         .with_part(SchemaPart::new("runs", runs_schema_sql()))
+        .with_part(crate::queue_store::bridge::schema_part())
 }
 
 // The runs' tables and indexes.

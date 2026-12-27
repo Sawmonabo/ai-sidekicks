@@ -36,7 +36,7 @@ use sidekicks_session::queue_store::limits::LimitRelease;
 use sidekicks_session::queue_store::staged_set::take_sent_attachments_statement;
 use sidekicks_session::queue_store::{
     NewQueueItem, QueueItemBody, QueueItemExit, QueueItemOutcome, QueueItemRecord,
-    admit_undelivered_statement, cancel_undelivered_statement, continue_waiting_statement,
+    admit_undelivered_statement, bridge, cancel_undelivered_statement, continue_waiting_statement,
     current_interrupted_lead_run_statement, insert_queue_item_statement, leave_queued_statement,
     no_live_lead_run_statement, placement_statements, retarget_statement, run_live_statement,
     session_takes_messages_statement, supersede_undelivered_statement,
@@ -294,6 +294,7 @@ impl QueueRecorder {
                     statements.push(no_live_lead_run_statement(&item.session_id));
                 }
                 statements.push(insert_queued_run_statement(&queued));
+                statements.extend(bridge::opening_statement(&queued, &item));
                 preceding_events.push(
                     SessionEventDraft::of_session(
                         item.session_id,

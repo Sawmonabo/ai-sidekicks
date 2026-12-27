@@ -1,4 +1,4 @@
-//! The bridge's handles: each one an agent's `agent_run` answered, numbered from 1 within its
+//! The bridge's handles, one per admitted conversation, numbered from 1 within each
 //! session in the order minted, resolved only within that session, listed while open and closed
 //! once with why. They live in the daemon's database, so a handle resolves after the tool server
 //! or the daemon restarts.
@@ -13,6 +13,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_session::queue_store::bridge::BridgeHandleCloseReason;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -21,18 +22,9 @@ use sidekicks_store::database::stored_column::{
     optional_text_column, returned_integer, safe_int_column, text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
-use strum::{EnumString, IntoStaticStr, VariantArray};
 
-/// A handle, the session's open handles, its unfinished runs, a person's steer and the output.
-pub(crate) const BRIDGE_HANDLES_STATEMENT_CAPACITY: usize = 5;
-
-// The session's next number is taken in the insert itself, so two mints never share one.
-const MINT_HANDLE_SQL: &str = "
-  INSERT INTO agent_bridge_handles
-    (session_id, number, bridged_agent_id, caller_run_id, opened_at)
-  SELECT @sessionId, COALESCE(MAX(number), 0) + 1, @bridgedAgentId, @callerRunId, @openedAt
-    FROM agent_bridge_handles WHERE session_id = @sessionId
-  RETURNING number";
+/// A handle by number or opening, open handles by session or agent, runs, a steer and output.
+pub(crate) const BRIDGE_HANDLES_STATEMENT_CAPACITY: usize = 7;
 
 const HANDLE_COLUMNS: &str =
     "number, bridged_agent_id, caller_run_id, opened_at, closed_at, close_reason";
@@ -59,20 +51,6 @@ const HANDLE_CLOSED_SQL: &str = "SELECT closed_at IS NOT NULL FROM agent_bridge_
 const CLOSE_HANDLE_SQL: &str = "UPDATE agent_bridge_handles
   SET closed_at = @closedAt, close_reason = @closeReason
   WHERE session_id = @sessionId AND number = @number AND closed_at IS NULL";
-
-/// Why a handle closed, as the `close_reason` column holds it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString, IntoStaticStr, VariantArray)]
-#[strum(serialize_all = "camelCase")]
-pub(crate) enum BridgeHandleCloseReason {
-    /// The agent that opened it closed it with `agent_close`.
-    CallerClosed,
-    /// The close clock ran out while the handle worked and its caller neither waited nor ran.
-    CloseClockRanOut,
-    /// The process of the agent that opened it exited.
-    CallerExited,
-    /// Its session closed, or the session's purge began.
-    SessionEnded,
-}
 
 /// One stored handle: its number in its session, the agent it reaches, the run that opened it,
 /// when it opened, and its close once it has one.
@@ -124,33 +102,26 @@ pub(crate) enum BridgeHandleError {
     Write(#[from] WriteError),
 }
 
-/// Mints `session_id`'s next handle, reaching `bridged_agent_id` for `caller_run_id`, opened
-/// at `opened_at`, and answers its number. Fails with [`BridgeHandleError`] when the write is not
-/// kept.
-pub(crate) async fn mint_bridge_handle(
-    writer: &DatabaseWriter,
+/// Reads exactly the handle admitted with this run, even if the caller lost the reply.
+pub(super) async fn opened_handle(
+    reads: &DatabaseReadPool,
     session_id: SessionId,
-    bridged_agent_id: AgentId,
-    caller_run_id: RunId,
-    opened_at: &WireInstant,
-) -> Result<SafeInt<1>, BridgeHandleError> {
-    let results = writer
-        .write(vec![WriteStatement {
-            sql: Cow::Borrowed(MINT_HANDLE_SQL),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@sessionId", session_id.text().as_str()),
-                text_binding("@bridgedAgentId", bridged_agent_id.text().as_str()),
-                text_binding("@callerRunId", caller_run_id.text().as_str()),
-                text_binding("@openedAt", opened_at.as_str()),
-            ]),
-            expected_row_count: Some(1),
-        }])
-        .await?;
-    let number = returned_integer(&results[0].rows[0], 0)?;
-    Ok(u64::try_from(number)
-        .ok()
-        .and_then(SafeInt::new)
-        .expect("the table holds handle numbers from 1"))
+    run_id: RunId,
+) -> Result<BridgeHandle, BridgeHandleError> {
+    static SELECT_OPENING: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT {HANDLE_COLUMNS} FROM agent_bridge_handles
+          WHERE session_id = ?1 AND opening_run_id = ?2"
+        )
+    });
+    reads
+        .read(ReadLength::Short, move |reader| {
+            Ok::<_, BridgeHandleError>(reader.prepare_cached(&SELECT_OPENING)?.query_row(
+                [session_id.text().as_str(), run_id.text().as_str()],
+                handle_row,
+            )?)
+        })
+        .await
 }
 
 /// `session_id`'s handle `number`, or `None` when the session holds none of that number, a
@@ -256,10 +227,14 @@ fn key_bindings(session_id: SessionId, number: SafeInt<1>) -> Vec<(Cow<'static, 
 #[cfg(test)]
 mod tests {
     use sidekicks_contracts::agent::definition::AgentId;
+    use sidekicks_contracts::run::id::RunId;
+    use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_contracts::wire::integer::SafeInt;
+    use sidekicks_session::queue_store::bridge::mint_statement;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+    use sidekicks_store::database::stored_column::returned_integer;
     use sidekicks_store::database::writer::test_file::{
         TestDatabase, test_run_id, test_session_id,
     };
@@ -267,9 +242,29 @@ mod tests {
 
     use super::{
         BRIDGE_HANDLES_STATEMENT_CAPACITY, BridgeHandleCloseOutcome, BridgeHandleCloseReason,
-        close_bridge_handle, list_open_bridge_handles, mint_bridge_handle, resolve_bridge_handle,
+        BridgeHandleError, close_bridge_handle, list_open_bridge_handles, resolve_bridge_handle,
     };
     use crate::daemon::schema::schema_parts;
+
+    async fn mint_bridge_handle(
+        writer: &DatabaseWriter,
+        session_id: SessionId,
+        agent: AgentId,
+        caller: RunId,
+        now: &WireInstant,
+    ) -> Result<SafeInt<1>, BridgeHandleError> {
+        let results = writer
+            .write(vec![mint_statement(
+                session_id,
+                agent,
+                caller,
+                test_run_id(),
+                now,
+            )])
+            .await?;
+        let value = returned_integer(&results[0].rows[0], 0)?;
+        Ok(number(u64::try_from(value).expect("a positive number")))
+    }
 
     async fn open_writer(database: &TestDatabase) -> DatabaseWriter {
         DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
@@ -398,7 +393,7 @@ mod tests {
                 &writer,
                 session_id,
                 number(2),
-                BridgeHandleCloseReason::CloseClockRanOut,
+                BridgeHandleCloseReason::SessionEnded,
                 &WireInstant::now(),
             )
             .await

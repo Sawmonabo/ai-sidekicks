@@ -559,6 +559,9 @@ impl SessionChanges {
             if ends_hand_off {
                 transactional_prelude.push(request_hand_off_end_statement(session_id));
             }
+            if matches!(event, SessionEvent::SessionClosed(_)) {
+                transactional_prelude.push(crate::queue_store::bridge::end_session(session_id));
+            }
             let linkage = SessionEventLinkage {
                 occurred_at: occurred_at.clone(),
                 cancel_before_queue: cancel.clone(),

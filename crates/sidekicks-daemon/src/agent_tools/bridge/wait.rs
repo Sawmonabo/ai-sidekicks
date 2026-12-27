@@ -17,14 +17,13 @@ use sidekicks_session::agent_tree::read::head::{
     read_run_final_message, read_run_structured_output,
 };
 use sidekicks_session::queue_store::{QueueItemReader, RecordedQueueItemState};
-use sidekicks_session::run::read::RunStateReader;
+use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_std::bounded_wait::wait_within;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::writer::messages::WriteJob;
 use sidekicks_store::events::session::read::readable_event_sql;
-use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::handler::completed;
@@ -37,7 +36,8 @@ static READ_STEER: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT e.sequence, json_extract(e.payload, '$.message') FROM session_events AS e
      JOIN agent_bridge_handles AS h ON h.session_id = e.session_id AND h.number = @number
-     WHERE e.session_id = @session_id AND e.run_id = @run_id AND e.sequence > h.reported_sequence
+     WHERE e.session_id = @session_id AND e.run_id = @run_id AND h.closed_at IS NULL
+       AND e.sequence > h.reported_sequence
        AND json_extract(e.payload, '$.queueItemId') IS NOT NULL
        AND json_extract(e.payload, '$.answersQuestionId') IS NULL
        AND json_extract(e.payload, '$.planMessage') IS NULL
@@ -55,7 +55,9 @@ static READ_OUTPUT: LazyLock<String> = LazyLock::new(|| {
         ORDER BY e.sequence DESC LIMIT 1),
       (SELECT json_extract(e.payload, '$.actor') FROM session_events AS e
         WHERE e.session_id = @session_id AND e.run_id = @run_id AND e.type = '{}' AND {}
-        ORDER BY e.sequence DESC LIMIT 1)",
+        ORDER BY e.sequence DESC LIMIT 1),
+      (SELECT closed_at IS NOT NULL FROM agent_bridge_handles
+        WHERE session_id = @session_id AND number = @number)",
         SessionEventType::AgentRunFailed.as_str(),
         readable_event_sql("e"),
         SessionEventType::AgentInterventionApplied.as_str(),
@@ -64,6 +66,7 @@ static READ_OUTPUT: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// One deadline covers handle lookup, waiting on the run, reading its output and reporting a steer.
+#[derive(Clone, Copy)]
 pub(super) struct WaitDeadline {
     poll_until: Instant,
     answer_by: Instant,
@@ -71,11 +74,10 @@ pub(super) struct WaitDeadline {
 
 impl WaitDeadline {
     /// Reserve the last tenth for the answer. Zero reads the current result without waiting.
-    pub(super) fn new(seconds: Option<u64>) -> Self {
+    pub(super) fn from_entry(now: Instant, seconds: Option<u64>) -> Self {
         let duration = seconds
             .map_or(AGENT_WAIT_MAX, Duration::from_secs)
             .min(AGENT_WAIT_MAX);
-        let now = Instant::now();
         let budget = if duration.is_zero() {
             AGENT_WAIT_MAX / 10
         } else {
@@ -87,7 +89,8 @@ impl WaitDeadline {
         }
     }
 
-    fn remaining(&self) -> Duration {
+    /// Time left for all work, including the final read or delivery receipt.
+    pub(super) fn remaining(&self) -> Duration {
         self.answer_by.saturating_duration_since(Instant::now())
     }
 
@@ -103,28 +106,13 @@ impl WaitDeadline {
     }
 }
 
-/// Only a wait by the conversation that opened this handle keeps the agent alive.
-pub(super) struct WaitGuard(watch::Sender<usize>);
-
-impl Drop for WaitGuard {
-    fn drop(&mut self) {
-        self.0.send_modify(|count| *count -= 1);
-    }
-}
-
 impl AgentBridge {
-    /// Keep a working handle alive until its caller gets an answer or cancels the wait.
-    pub(super) fn begin_wait(&self, key: HandleKey) -> Option<WaitGuard> {
-        let waits = self.callers.waits(key)?;
-        waits.send_modify(|count| *count += 1);
-        Some(WaitGuard(waits))
-    }
-
     /// A queued steer stays available for the agent if the bounded wait expires.
     pub(super) async fn wait_for_delivery(
         &self,
         session_id: SessionId,
         id: QueueItemId,
+        deadline: WaitDeadline,
     ) -> BridgeResult<bool> {
         let mut changes = self.log.change_count(&session_id);
         let delivered = async {
@@ -151,9 +139,15 @@ impl AgentBridge {
                 }
             }
         };
-        wait_within(std::pin::pin!(delivered), AGENT_WAIT_MAX, Some(&self.stop))
-            .await
-            .unwrap_or(Ok(false))
+        wait_within(
+            std::pin::pin!(delivered),
+            deadline
+                .poll_until
+                .saturating_duration_since(Instant::now()),
+            Some(&self.stop),
+        )
+        .await
+        .unwrap_or(Ok(false))
     }
 
     // Only a message from the person's queue can be a steer. Answers stay with the agent
@@ -199,7 +193,7 @@ impl AgentBridge {
         let claim = WriteStatement {
             sql: Cow::Borrowed(
                 "UPDATE agent_bridge_handles SET reported_sequence = ?3
-                 WHERE session_id = ?1 AND number = ?2 AND reported_sequence < ?3",
+                 WHERE session_id = ?1 AND number = ?2 AND reported_sequence < ?3 AND closed_at IS NULL",
             ),
             bindings: StatementBindings::Positional(vec![
                 session.to_string().into(),
@@ -251,13 +245,18 @@ impl AgentBridge {
         deadline: WaitDeadline,
         standing: &CallbackToolStanding,
     ) -> BridgeResult<CallbackToolResult> {
-        let session = peer.session_id;
+        let (session, number) = peer.key();
         let run = peer.run_id;
         let mut changes = self.log.change_count(&session);
+        // Subscribe before reading. Each wake catches up from the durable projection,
+        // including a result committed before this caller even received its handle.
         let terminal = async {
             loop {
                 changes.borrow_and_update();
-                let state = self.run_read(run).await?.state;
+                let state = read_run_through::<CallbackToolPortError>(&self.reads, run)
+                    .await?
+                    .ok_or("the peer's run is no longer present")?
+                    .state;
                 if state.is_terminal() || state == RunState::WaitingForInput {
                     return Ok::<_, CallbackToolPortError>(());
                 }
@@ -286,19 +285,24 @@ impl AgentBridge {
                 .read_run(&run)?
                 .ok_or("the peer's run is no longer present")?
                 .state;
-            let (failure, actor) = snapshot.prepare_cached(&READ_OUTPUT)?.query_row(
+            let (failure, actor, closed) = snapshot.prepare_cached(&READ_OUTPUT)?.query_row(
                 named_params! {
                     "@session_id": session.text().as_str(),
                     "@run_id": run.text().as_str(),
+                    "@number": i64::from(number),
                     "@read_bound": bound,
                 },
                 |row| {
                     Ok((
                         row.get::<_, Option<String>>(0)?,
                         row.get::<_, Option<String>>(1)?,
+                        row.get::<_, bool>(2)?,
                     ))
                 },
             )?;
+            if closed {
+                return Ok::<_, CallbackToolPortError>(None);
+            }
             let structured = state == RunState::Completed
                 && QueueItemReader::new(&snapshot)
                     .bridge_task(&session, &run)?
@@ -311,13 +315,16 @@ impl AgentBridge {
                 read_run_final_message(&snapshot, &session, run, bound)?
             };
             snapshot.commit()?;
-            Ok::<_, CallbackToolPortError>((state, output, failure, actor, structured))
+            Ok(Some((state, output, failure, actor, structured)))
         });
-        let (state, output, failure, actor, structured) = deadline.read(self, read).await?;
+        let result = deadline.read(self, read).await?;
         if !standing.is_current() {
             return Ok(CallbackToolResult::expired());
         }
         let label = peer.label();
+        let Some((state, output, failure, actor, structured)) = result else {
+            return Ok(completed(format!("{label} was closed.")));
+        };
         let output = output.unwrap_or_default();
         Ok(completed(match state {
             RunState::WaitingForInput => format!(

@@ -50,7 +50,6 @@ use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workspace::run_setup_gates::{ChildPostureSource, ParentRun};
 use sidekicks_workspace::working_folder::read_working_folder;
-use tokio::sync::oneshot;
 
 use super::opening::{DriverOpening, OpeningItem, read_step_bound};
 use super::{Placed, QueueAdmission, opening_words};
@@ -103,8 +102,6 @@ pub(crate) struct Dispatch {
     pub(crate) agent: AgentSubscribeEntry,
     /// The account that will run it.
     pub(crate) account: ProviderAccountId,
-    /// A bridge opens only once its handle has been registered and can close the conversation.
-    pub(crate) registered: Option<oneshot::Receiver<()>>,
     workflow_run_id: Option<WorkflowRunId>,
     working_folder: PathBuf,
     prepared: Arc<SessionProviderOpening>,
@@ -193,7 +190,6 @@ impl QueueAdmission {
             return Ok(Dispatch {
                 agent,
                 account,
-                registered: None,
                 workflow_run_id: Some(opening.step.workflow_run_id),
                 working_folder,
                 prepared: Arc::new(prepared),
@@ -233,7 +229,6 @@ impl QueueAdmission {
         Ok(Dispatch {
             agent,
             account,
-            registered: None,
             workflow_run_id: None,
             working_folder,
             prepared: Arc::new(prepared),
@@ -298,14 +293,6 @@ impl QueueAdmission {
             .is_some_and(|driver| driver.has_held_helper(run_id)))
     }
 
-    /// Keeps the peer's conversation available between calls until the bridge closes.
-    pub fn keep_bridge(&self, session_id: SessionId, agent_id: AgentId) {
-        self.lock()
-            .bridges
-            .entry((session_id, agent_id))
-            .or_default();
-    }
-
     /// Releases the bridge's last binding. Returns false only when the caller lost authority
     /// before the release, and fails if the driver cannot close its conversation.
     pub async fn release_bridge(
@@ -331,7 +318,7 @@ impl QueueAdmission {
         Ok(true)
     }
 
-    /// Releases conversations of finished agents whose close timers have already disarmed.
+    /// Release each held conversation after the session closes, including idle ones.
     pub(crate) async fn release_session_bridges(&self, session_id: SessionId) {
         let agents: Vec<_> = self
             .lock()
@@ -434,17 +421,8 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
         parent: RunId,
-        mut dispatch: Option<Dispatch>,
+        dispatch: Option<Dispatch>,
     ) -> Result<(), QueueError> {
-        if let Some(registered) = dispatch.as_mut().and_then(|start| start.registered.take()) {
-            let mut stopping = self.stopping.subscribe();
-            tokio::select! {
-                _ = stopping.wait_for(|stopping| *stopping) => return Ok(()),
-                result = registered => {
-                    result.map_err(|error| QueueError::AgentStart(error.into()))?;
-                }
-            }
-        }
         let task = self
             .deps
             .pool
@@ -502,7 +480,6 @@ impl QueueAdmission {
         let Dispatch {
             agent,
             account,
-            registered: _,
             workflow_run_id,
             working_folder,
             prepared,
@@ -562,12 +539,35 @@ impl QueueAdmission {
         }
         let message = {
             let _hold = self.deps.session_lock.hold_session(session_id).await;
-            let candidates = self.read_waiting(run_id).await?;
+            // A queued start and a recovered start take ownership from the same durable
+            // receipt. A later message from the person also keeps an open conversation.
+            let agent_id = agent.agent_id;
+            let (candidates, keep) = self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>((
+                        QueueItemReader::new(reader).list_waiting_for_run(&run_id)?,
+                        sidekicks_session::queue_store::bridge::is_open(
+                            reader, session_id, agent_id,
+                        )?,
+                    ))
+                })
+                .await?;
+            if task.is_some() && !keep {
+                return Err(QueueError::Canceled);
+            }
             let Some(message) = self.take_opening(self.pending_reservation(run_id), &candidates)
             else {
                 self.release(run_id);
                 return Ok(());
             };
+            if keep {
+                self.lock()
+                    .bridges
+                    .entry((session_id, agent_id))
+                    .or_default();
+            }
             message
         };
         let turn = Arc::new(AgentStart {

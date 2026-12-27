@@ -48,6 +48,7 @@ use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 use self::hand_back::{hand_back_bindings, read_hand_back_reason};
 use self::not_delivered::{read_reason, reason_bindings, unpaired_reason};
 
+pub mod bridge;
 mod bridge_task;
 pub mod dispatch;
 pub mod hand_back;

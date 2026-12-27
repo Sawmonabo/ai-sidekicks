@@ -34,7 +34,7 @@ use sidekicks_workspace::git::process::{GitLimits, GitRunner};
 use tokio::{runtime::Handle, sync::Notify};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent_tools::bridge::{AgentBridge, Callers};
+use crate::agent_tools::bridge::AgentBridge;
 use crate::agent_tools::session::list::SessionLineReads;
 use crate::bootstrap::{SecureDefaults, SecureDefaultsConfig};
 use crate::daemon::artifact_methods::{ArtifactMethodsDeps, register_artifact_methods};
@@ -588,9 +588,8 @@ impl DaemonProcess {
                 writer: Arc::clone(&writer),
                 log: event_log,
                 damage: Arc::clone(&session_directory.read_damaged_from_sequence),
-                scheduler: Arc::clone(&scheduler),
                 stop: self.work_stop.clone(),
-                callers: Callers::default(),
+                operations: Default::default(),
             }),
             ports: &providers.ports,
             providers: Arc::clone(&providers.registry),

@@ -19,8 +19,6 @@ use super::session::ToolDescription;
 
 /// Longest wait for an answer or a steer, so a caller can keep taking messages.
 pub const AGENT_WAIT_MAX: Duration = Duration::from_secs(10);
-/// Close the conversation after this much time with no caller turn or wait in flight.
-pub const AGENT_CLOSE_IDLE: Duration = Duration::from_secs(15);
 
 /// Starts a conversation by name, or a new task in one the caller already opened.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -163,7 +161,7 @@ pub const TOOLS: [AgentTool; 6] = [
 
 The agent reads only the message you send, never your conversation, so make it self-contained and say what to send back. It works at this session's permission level, and the person sees it under you. Its provider, account and model come from its saved definition. Set model or effort only when asked.
 
-Stay with it until you have the answer. Once you have neither an agent_wait in flight nor a turn running for 15 seconds, the run is closed and its work stops."#,
+The agent keeps working between waits and after your turn ends. Use agent_stop to interrupt its work or agent_close to end its conversation."#,
         },
         CallbackToolGate::Level,
     ),
@@ -186,9 +184,8 @@ Stay with it until you have the answer. Once you have neither an agent_wait in f
                       Each call returns within 10 seconds with the agent still working and its \
                       output so far, or with how it ended and its answer.",
             body: "{\"handle\": \"h-3\"}\n\n\
-                   While it is running, call agent_wait again. Between calls, do work that does not \
-                   depend on its answer. Keep a wait in flight or a turn running until you have the \
-                   answer. 15 seconds with neither closes the run. If the person steered or stopped \
+                   Call agent_wait again when you need an update. Between calls, do work that \
+                   does not depend on its answer. If the person steered or stopped \
                    the agent from its row, the result says so. Pass that on to whoever asked you.",
         },
         CallbackToolGate::Read,

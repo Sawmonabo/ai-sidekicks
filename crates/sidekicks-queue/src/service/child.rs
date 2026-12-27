@@ -55,7 +55,6 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 use sidekicks_store::events::session::read::session_read_bound;
-use tokio::sync::oneshot;
 
 use super::receipts::SendKey;
 use super::{RunQueue, created_response_of};
@@ -70,8 +69,7 @@ use crate::send::{QueueSendItem, QueueSendMessage, SendTarget};
 pub enum AgentRunSender {
     /// The person at this device.
     Device(DeviceId),
-    /// An agent invoking a peer. Dropping the registration before the handle is ready
-    /// prevents the run from starting without an owner.
+    /// A direct task admitted together with its conversation handle.
     Bridge {
         /// The instructions and per-task choices.
         task: BridgeTask,
@@ -79,8 +77,6 @@ pub enum AgentRunSender {
         destination: Option<Arc<BridgeTarget>>,
         /// The tools available to this caller, if restricted.
         scope: Option<Arc<BridgeScope>>,
-        /// Confirmation that the caller now owns the handle.
-        registered: oneshot::Receiver<()>,
         /// The original calling turn and its permissions.
         cancel: AppendCancellation,
     },
@@ -460,22 +456,14 @@ impl RunQueue {
                 .ok_or(QueueError::Canceled)?,
             AgentRunSender::Device(_) => preparation.await,
         };
-        let (device_id, mut task, registered, cancel, destination, scope) = match sender {
-            AgentRunSender::Device(id) => (Some(id), None, None, None, None, None),
+        let (device_id, mut task, cancel, destination, scope) = match sender {
+            AgentRunSender::Device(id) => (Some(id), None, None, None, None),
             AgentRunSender::Bridge {
                 task,
                 destination,
                 scope,
-                registered,
                 cancel,
-            } => (
-                None,
-                Some(task),
-                Some(registered),
-                Some(cancel),
-                destination,
-                scope,
-            ),
+            } => (None, Some(task), Some(cancel), destination, scope),
         };
         let hold = self.session_lock.hold_checked(session_id).await?;
         if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
@@ -490,7 +478,7 @@ impl RunQueue {
         {
             return Err(RunRefusal::NotFound { run_id: end.run_id }.into());
         }
-        let (parent, mut dispatch) = match prepared {
+        let (parent, dispatch) = match prepared {
             Ok(resolved) => resolved,
             Err(error) => {
                 let reason = if let QueueError::Refused(refusal) = &error {
@@ -624,7 +612,6 @@ impl RunQueue {
                 cancel,
             )
             .await?;
-        dispatch.registered = registered;
         self.admission
             .start_child(session_id, run_id, parent, Some(dispatch));
         Ok((

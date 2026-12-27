@@ -650,19 +650,14 @@ interface AgentBridgeMessageArguments {
 // so each bounded wait is the round that lets a steer land. A Claude Code agent's run counts as
 // finished only when its process has no turn running and no background task left, because a Claude
 // Code turn can end while a helper it started still runs.
-// A wait outstanding when the agent reaches a terminal state is SETTLED BY THAT TERMINAL. The agent's run
-// id does not exist before admission, so the waiter cannot subscribe ahead of it: the waiter MUST
-// capture the run-lifecycle stream cursor BEFORE admitting, then subscribe and catch up from that
-// captured cursor, settling from whichever source presents the terminal first and deduping by
-// `(runId, runVersion)`. Subscribing merely before the verb returns is insufficient and MUST NOT be
-// relied on — a live subscription opened after admission never resends the terminal that landed in
-// between, which is the one window this ordering closes.
+// The daemon captures the session cursor in the opening transaction before appending the run.
+// Each wait subscribes before it reads the committed run projection. That projection already
+// includes an immediate completion, even one before the caller received its handle. A wakeup
+// reads the same run by its current version. A reported steer advances the handle's cursor.
 interface AgentBridgeWaitArguments {
   handle: AgentBridgeHandle;
-  // A REQUEST, not a grant: the daemon caps it at 10 seconds and waits the capped figure, never the
-  // caller's. The cap and the close rule's 15 seconds live beside the bridge's argument schema in the
-  // agent crate's tool contracts (`crates/sidekicks-agent/src/tools/`), and the handler declares none of
-  // its own.
+  // The daemon caps a wait at 10 seconds including lookup and contention. Zero asks for
+  // a current reading. The cap lives with the bridge arguments in the agent crate.
   timeout_seconds?: number;
 }
 interface AgentBridgeWaitResult {
@@ -686,14 +681,10 @@ interface AgentBridgeStopArguments {
   handle: AgentBridgeHandle;
 }
 
-// agent_close — end the bridge's hold on the agent: any work in progress stops, its conversation ends
-// and the handle stops resolving, so a later verb naming it answers `failed`. The daemon ALSO closes a
-// run on its own initiative — no provider tells a tool server that its caller was stopped, so an agent
-// whose caller has gone would otherwise run on, billed, with nobody reading it. The daemon closes a run,
-// and interrupts what it was doing, once its caller has had neither a wait in flight nor a turn running
-// for 15 seconds, and at once when the caller's process exits, so an abandoned agent is interrupted
-// within 25 seconds. The daemon drives every caller's turns, so a lead busy with its own long command,
-// or thinking long between two waits, keeps its run.
+// agent_close stops the selected work and releases its conversation. A repeated close
+// reports that it already closed. Other later calls on the handle fail. A caller ending a
+// turn or leaving a wait, sleep and reconnect all preserve the session's open conversations.
+// Session closure releases every remaining handle, including idle ones.
 interface AgentBridgeCloseArguments {
   handle: AgentBridgeHandle;
 }

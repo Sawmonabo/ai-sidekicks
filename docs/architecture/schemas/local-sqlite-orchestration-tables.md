@@ -119,25 +119,25 @@ CREATE INDEX idx_agent_tree_nodes_provider_path ON agent_tree_nodes(session_id, 
 CREATE INDEX idx_agent_tree_nodes_own_run ON agent_tree_nodes(own_run_id);
 CREATE INDEX idx_agent_tree_nodes_parent ON agent_tree_nodes(parent_child_handle); -- a deleted node's children
 
--- The agent verbs' handles: one row per `h-<number>` an agent's `agent_run` answered, numbered from
--- 1 within its session in the order minted, so a handle resolves after a tool-server or daemon
--- restart. Row-canonical daemon state, never rebuilt from the log. The ids are kept by value so
--- rebuilding the agent and run projections preserves the original caller. The handle's
--- run is the bridged agent's newest run, read from the run link and the `agents` row, never copied
--- here. A session's purge deletes its rows with the session's other rows.
+-- The first run of a direct conversation and its session-local handle commit together.
+-- The opening identifies the same handle after a lost reply or restart. The current run
+-- comes from the run link. Rebuilding the projections leaves these rows intact. Closing
+-- the session closes its remaining handles. Purging the session deletes its rows.
 CREATE TABLE agent_bridge_handles (
   session_id        TEXT NOT NULL,
   number            INTEGER NOT NULL CHECK(number >= 1), -- minted as the session's highest + 1 in the insert
   bridged_agent_id  TEXT NOT NULL,                       -- the agent the handle reaches
   caller_run_id     TEXT NOT NULL,                       -- the run whose agent_run minted it
+  opening_run_id    TEXT NOT NULL UNIQUE,                -- the first run of this conversation
   opened_at         TEXT NOT NULL,
-  reported_sequence INTEGER NOT NULL DEFAULT -1,          -- most recent steer reported to the caller
+  reported_sequence INTEGER NOT NULL DEFAULT -1,         -- cursor before admission, then the last reported steer
   closed_at         TEXT,                                -- NULL while the handle is open
-  close_reason      TEXT CHECK(close_reason IN ('callerClosed', 'closeClockRanOut', 'callerExited',
-                                                'sessionEnded')),
+  close_reason      TEXT CHECK(close_reason IN ('callerClosed', 'sessionEnded')),
   CHECK((closed_at IS NULL) = (close_reason IS NULL)),
   PRIMARY KEY (session_id, number)
 ) STRICT;
+CREATE INDEX idx_open_agent_handles ON agent_bridge_handles(session_id, bridged_agent_id)
+  WHERE closed_at IS NULL;
 
 -- Two sessions trading messages. [Spec-014 §State And Data Implications](../../specs/014-multi-agent-orchestration.md#state-and-data-implications)
 -- declares the four tables below durable, session-scoped daemon state, because a daemon restart
