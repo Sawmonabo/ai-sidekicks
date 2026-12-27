@@ -14,7 +14,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
 use sidekicks_platforms::Spawner;
-use sidekicks_provider::driver::mcp_server::resources::McpServerReach;
+use sidekicks_provider::driver::mcp_server::resources::{McpServerOpening, McpServerReach};
 use sidekicks_provider::driver::mcp_server::status::sandbox_start_failure;
 use sidekicks_std::output_tail::NO_OUTPUT;
 
@@ -98,7 +98,7 @@ impl McpServerConnection {
                         }
                         None => (start, Arc::new(NoAuthorization)),
                     };
-                    if let Some(opening) = scope.opening.take() {
+                    if let Some(opening) = scope.launch_grant() {
                         // Resolving the server's credentials can outlive the caller.
                         start.wait_for(opening.verify()).await??;
                     }
@@ -112,6 +112,14 @@ impl McpServerConnection {
 }
 
 impl McpConnectionScope {
+    /// Keep a private grant through the reply. A hook only owns the initial launch.
+    pub(in crate::client) fn launch_grant(&mut self) -> Option<McpServerOpening> {
+        match &self.opening {
+            Some(McpServerOpening::Resource(_)) => self.opening.clone(),
+            Some(McpServerOpening::Hook(_)) | None => self.opening.take(),
+        }
+    }
+
     // Bind the accepted handle to its actual caller, transport and grant. Hash the
     // effective headers in stable order without recording or logging their values.
     fn task_grant(&self, headers: &HashMap<HeaderName, HeaderValue>) -> blake3::Hash {

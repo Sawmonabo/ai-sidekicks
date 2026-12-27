@@ -303,7 +303,7 @@ impl McpServerConnection {
             environment: compose_server_environment(process_environment, server.environment, rules),
             ..server
         };
-        let opening = scope.opening.take();
+        let opening = scope.launch_grant();
         if let Some(opening) = &opening {
             opening
                 .check()

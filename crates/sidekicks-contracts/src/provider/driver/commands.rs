@@ -38,7 +38,7 @@ branded_uuid_id! {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpConnectionOrigin {
-    /// The transport that answered the listing.
+    /// The shared transport or the live native connection behind private resource copies.
     pub connection_id: McpConnectionId,
     /// The registration allowed to use it.
     pub registration_id: RuntimeBindingId,

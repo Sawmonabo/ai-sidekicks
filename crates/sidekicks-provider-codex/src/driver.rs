@@ -53,7 +53,8 @@ use sidekicks_provider::driver::mcp_server::read::{
     McpLegRequest, McpLiveLeg, McpServersReadRequest, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
+    McpResourceRead, McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
+    not_a_session_server,
 };
 use sidekicks_provider::driver::mcp_server::session_switch::SessionMcpServers;
 use sidekicks_provider::driver::mcp_server::write::{
@@ -584,8 +585,11 @@ impl ProviderDriver for CodexDriver {
         &self,
         session_id: SessionId,
         server_name: McpServerName,
-        uri: String,
+        selection: McpResourceRead,
     ) -> BoxFuture<'_, Result<McpResourceReadSource, DriverError>> {
+        let McpResourceRead::Native(uri) = selection else {
+            return ready(Err(not_a_session_server(&server_name).into())).boxed();
+        };
         self.read_mcp_resource(session_id, server_name, uri).boxed()
     }
 

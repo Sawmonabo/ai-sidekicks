@@ -50,7 +50,7 @@ use crate::driver::mcp_server::read::{
     McpLegRequest, McpLiveLeg, McpServersReadRequest, ProviderMcpServersReading,
 };
 use crate::driver::mcp_server::resources::{
-    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
+    McpResourceRead, McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
 };
 use crate::driver::mcp_server::session_switch::SessionMcpServers;
 use crate::driver::mcp_server::write::{
@@ -592,13 +592,13 @@ pub trait ProviderDriver:
         server_name: McpServerName,
     ) -> BoxFuture<'_, Result<McpResourceSource, DriverError>>;
 
-    /// Where `uri`, a resource of `server_name`, is read: the provider's own read, the reach the
-    /// list uses, or the provider's sign-in, never read. Refused as the list is.
+    /// Read through the provider or resolve the original listing for the daemon.
+    /// Refuse a selection from another route or a server the session cannot reach.
     fn read_mcp_resource(
         &self,
         session_id: SessionId,
         server_name: McpServerName,
-        uri: String,
+        selection: McpResourceRead,
     ) -> BoxFuture<'_, Result<McpResourceReadSource, DriverError>>;
 
     /// The switch of a session's own set of tool servers, where the driver starts each session

@@ -16,6 +16,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::driver::commands::McpConnectionOrigin;
 use sidekicks_contracts::session::controls::methods::SessionMcpResource;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
@@ -43,11 +44,17 @@ pub struct McpResourceTarget {
 pub enum McpResourceAccess {
     /// The registration held by this specific provider process.
     Shared(Arc<dyn FrontedConnection>),
-    /// A dedicated read. A program also needs the original live grant at launch.
-    Private {
-        /// Recheck the program and provider that authorized this copy.
-        program: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    },
+    /// A one-shot connection under the provider registration that supplied the listing.
+    Private(McpPrivateResource),
+}
+
+/// The original provider admission, retained only for a private connection.
+#[derive(Clone)]
+pub struct McpPrivateResource {
+    /// The native connection and its owning process.
+    pub origin: McpConnectionOrigin,
+    /// Recheck that registration at launch and through the last reply.
+    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
 /// The sandbox and child registry for a workflow's local tool server.
@@ -64,8 +71,8 @@ pub struct McpProgramSandbox {
 pub enum McpServerOpening {
     /// The hook's original handler, account and deadline.
     Hook(HookDispatch),
-    /// The provider's live permission for a private program.
-    Resource(Arc<dyn Fn() -> bool + Send + Sync>),
+    /// The provider's live permission for a private resource connection.
+    Resource(McpPrivateResource),
 }
 
 impl McpServerOpening {
@@ -73,7 +80,7 @@ impl McpServerOpening {
     pub fn check(&self) -> Result<(), &'static str> {
         match self {
             Self::Hook(hook) => hook.check(),
-            Self::Resource(current) if current() => Ok(()),
+            Self::Resource(grant) if (grant.current)() => Ok(()),
             Self::Resource(_) => Err("The tool server changed before startup."),
         }
     }
@@ -141,6 +148,14 @@ pub enum McpResourceContent {
         /// The decoded bytes.
         bytes: Vec<u8>,
     },
+}
+
+/// A provider reads its own URI or resolves the registration behind a daemon listing.
+pub enum McpResourceRead {
+    /// A resource on the provider's own conversation.
+    Native(String),
+    /// A listing on a shared connection or a private copy of a native server.
+    Listed(McpConnectionOrigin),
 }
 
 /// Where a session's server's resource content comes from, as its driver answers.

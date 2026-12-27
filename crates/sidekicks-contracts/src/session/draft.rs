@@ -299,7 +299,7 @@ pub enum SessionAttachmentItem {
         server_name: McpServerName,
         /// The resource's own address on the server.
         uri: NonEmptyText,
-        /// The listing connection. Absent for a native read or a private copy.
+        /// The listed connection and registration. Absent when the provider reads the URI itself.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",

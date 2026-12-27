@@ -138,8 +138,8 @@ pub(crate) struct McpConnectionScope {
     pub(super) route: Option<Arc<RouteLifetime>>,
     /// The producer that authorized the handshake and any startup listing.
     pub(super) opening_registration: Option<RuntimeBindingId>,
-    /// Only the startup path uses this admission. A shared transport must not
-    /// retain the caller that first opened it.
+    /// A private resource keeps its grant across pages. A shared transport releases
+    /// the original hook as soon as it launches.
     pub(super) opening: Option<McpServerOpening>,
     /// The client's one HTTP client, which a server at an address is reached through.
     pub(crate) http: reqwest::Client,
@@ -520,6 +520,11 @@ impl McpServerConnection {
     pub(super) fn registration(&self) -> Result<Option<RuntimeBindingId>, ServiceError> {
         if self.closing.is_cancelled() {
             return Err(ServiceError::TransportClosed);
+        }
+        if let Some(McpServerOpening::Resource(grant)) = &self.scope.opening {
+            return (grant.current)()
+                .then(|| Some(grant.origin.registration_id.clone()))
+                .ok_or(ServiceError::TransportClosed);
         }
         let Some(route) = &self.scope.route else {
             return Ok(None);

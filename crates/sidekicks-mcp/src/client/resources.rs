@@ -32,16 +32,13 @@ pub struct McpServerResources {
 }
 
 /// Where the attachment picker obtained this resource.
-pub enum McpResourceSelection<'a> {
-    /// A transport already authorized for this session supplied the listing.
-    Listed {
-        /// The name shown on that connection.
-        server: &'a McpServerName,
-        /// The connection and runtime registration that supplied the URI.
-        origin: &'a McpConnectionOrigin,
-    },
-    /// The provider resolved a one-off read on its own server.
-    Private(Box<McpResourceTarget>),
+pub struct McpResourceSelection<'a> {
+    /// The name shown in the picker, including any plugin's prefix.
+    pub server: &'a McpServerName,
+    /// The registration that supplied the selected URI.
+    pub origin: &'a McpConnectionOrigin,
+    /// The driver's current admission for the read.
+    pub target: Box<McpResourceTarget>,
 }
 
 /// Why a server's resources could not be read.
@@ -73,7 +70,7 @@ pub enum McpResourceReadError {
 // which is released only once the connection, and the copy with it, is closed.
 struct ResourceConnection<'client> {
     connection: Arc<McpServerConnection>,
-    origin: Option<McpConnectionOrigin>,
+    origin: McpConnectionOrigin,
     _copy: Option<KeyHold<'client, McpBindingKey>>,
 }
 
@@ -92,9 +89,9 @@ impl McpClient {
             .map_err(McpResourceListError::Reach)?;
         let listed = opened
             .connection
-            .list_all_resources(opened.origin.as_ref().map(|origin| &origin.registration_id))
+            .list_all_resources(Some(&opened.origin.registration_id))
             .await;
-        if opened.origin.is_none() {
+        if opened.connection.scope.opening.is_some() {
             opened.connection.close().await;
         }
         let (resources, complete) = listed.map_err(McpResourceListError::List)?;
@@ -105,7 +102,7 @@ impl McpClient {
                     let mut listed = read_listed_mcp_resource(
                         serde_json::to_value(resource).expect("an MCP resource is JSON data"),
                     )?;
-                    listed.origin.clone_from(&opened.origin);
+                    listed.origin = Some(opened.origin.clone());
                     Some(listed)
                 })
                 .collect(),
@@ -128,21 +125,27 @@ impl McpClient {
                 std::io::ErrorKind::Interrupted,
             )))
         };
-        let read = match selection {
-            McpResourceSelection::Listed { server, origin } => {
+        let McpResourceSelection {
+            server,
+            origin,
+            target,
+        } = selection;
+        let read = match &target.access {
+            McpResourceAccess::Shared(grant) => {
                 cancel
                     .run_until_cancelled(self.read_listed(
                         session_id,
                         server,
                         origin,
-                        |registration| registration.in_process_caller.is_some(),
+                        |registration| {
+                            registration.in_process_caller.is_some() && grant.matches(registration)
+                        },
                         |requests| async move { requests.read_resource(uri).await },
                     ))
                     .await
             }
-            McpResourceSelection::Private(target) => {
-                // A private selection cannot move to a newly registered shared connection.
-                if !matches!(target.access, McpResourceAccess::Private { .. }) {
+            McpResourceAccess::Private(grant) => {
+                if grant.origin != *origin {
                     return Err(McpResourceReadError::Read(ServiceError::TransportClosed));
                 }
                 let opened = cancel
@@ -154,7 +157,16 @@ impl McpClient {
                     .map_err(McpResourceReadError::Reach)?;
                 // Close under the binding's hold even after cancellation.
                 let read = cancel
-                    .run_until_cancelled(opened.connection.requests.read_resource(uri))
+                    .run_until_cancelled(async {
+                        opened
+                            .connection
+                            .require_registration(Some(&origin.registration_id))?;
+                        let reply = opened.connection.requests.read_resource(uri).await?;
+                        opened
+                            .connection
+                            .require_registration(Some(&origin.registration_id))?;
+                        Ok(reply)
+                    })
                     .await;
                 opened.connection.close().await;
                 read
@@ -185,7 +197,7 @@ impl McpClient {
             reach,
             access,
         } = target;
-        let program = match access {
+        let grant = match access {
             McpResourceAccess::Shared(grant) => {
                 let connection = self
                     .configured_resource(session_id, &binding, &reach, &grant)
@@ -198,18 +210,18 @@ impl McpClient {
                 };
                 return Ok(ResourceConnection {
                     connection,
-                    origin: Some(origin),
+                    origin,
                     _copy: None,
                 });
             }
-            McpResourceAccess::Private { program } => program,
+            McpResourceAccess::Private(grant) => grant,
         };
         let opening = async {
             let mut scope = self.connection_scope(session_id, binding.server_name().clone());
+            let origin = grant.origin.clone();
+            scope.opening_registration = Some(origin.registration_id.clone());
+            scope.opening = Some(McpServerOpening::Resource(grant));
             let copy = if matches!(reach, McpServerReach::Stdio { .. }) {
-                let current =
-                    program.ok_or("The provider did not authorize a tool server copy.")?;
-                scope.opening = Some(McpServerOpening::Resource(current));
                 Some(
                     self.resource_copies
                         .acquire(McpBindingKey::of(&binding))
@@ -221,7 +233,7 @@ impl McpClient {
             let connection = McpServerConnection::reach(scope, reach, spawner, None).await?;
             Ok(ResourceConnection {
                 connection: Arc::new(connection),
-                origin: None,
+                origin,
                 _copy: copy,
             })
         };

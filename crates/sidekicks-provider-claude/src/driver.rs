@@ -52,7 +52,7 @@ use sidekicks_provider::driver::mcp_server::read::{
     McpLegRequest, McpLiveLeg, McpServersReadRequest, ProviderMcpServersReading,
 };
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
+    McpResourceRead, McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
 };
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
@@ -592,7 +592,7 @@ impl ProviderDriver for ClaudeDriver {
         session_id: SessionId,
         server_name: McpServerName,
     ) -> BoxFuture<'_, Result<McpResourceSource, DriverError>> {
-        self.reach_session_server(session_id, server_name)
+        self.reach_session_server(session_id, server_name, None)
             .map_ok(|reach| match reach {
                 Some(target) => McpResourceSource::Reach(Box::new(target)),
                 None => McpResourceSource::SignedInByProvider,
@@ -604,13 +604,9 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         session_id: SessionId,
         server_name: McpServerName,
-        _uri: String,
+        selection: McpResourceRead,
     ) -> BoxFuture<'_, Result<McpResourceReadSource, DriverError>> {
-        self.reach_session_server(session_id, server_name)
-            .map_ok(|reach| match reach {
-                Some(target) => McpResourceReadSource::Reach(Box::new(target)),
-                None => McpResourceReadSource::SignedInByProvider,
-            })
+        self.read_mcp_resource(session_id, server_name, selection)
             .boxed()
     }
 

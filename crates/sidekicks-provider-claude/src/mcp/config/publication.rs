@@ -551,7 +551,8 @@ impl Action {
     }
 }
 
-fn digest(members: Option<&Map<String, Value>>) -> Option<[u8; 32]> {
+/// Compare the complete declaration independent of member order. Keep the result private.
+pub(crate) fn digest(members: Option<&Map<String, Value>>) -> Option<[u8; 32]> {
     members.map(|members| {
         let mut value = Value::Object(members.clone());
         value.sort_all_objects();

@@ -17,7 +17,7 @@ use sidekicks_mcp::client::resources::{McpResourceReadError, McpResourceSelectio
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceContent, McpResourceReadSource,
+    McpResourceContent, McpResourceRead, McpResourceReadSource,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -56,13 +56,13 @@ pub(crate) fn listed_name(name: &ComposedText, server: &McpServerName) -> Compos
     ComposedText::new(display).expect("a normalized file name has visible text")
 }
 
-/// A resource chosen by the person, including any shared transport that listed it.
+/// A resource chosen by the person, including the registration behind a daemon listing.
 pub(crate) struct ResourcePick<'a> {
     /// The server as known in this session.
     pub(crate) server_name: &'a McpServerName,
     /// The address this server listed.
     pub(crate) uri: &'a NonEmptyText,
-    /// Absent on a native or private read.
+    /// Absent when the provider reads the URI itself.
     pub(crate) origin: Option<&'a McpConnectionOrigin>,
 }
 
@@ -86,28 +86,24 @@ pub(crate) async fn read_resource(
     if !is_server_working(&servers.statuses, session_id, server_name) {
         return Err(copy_failed(SERVER_NOT_CONNECTED));
     }
-    let selected = match origin {
-        Some(origin) => McpResourceSelection::Listed {
+    let selection = match origin {
+        Some(origin) => McpResourceRead::Listed(origin.clone()),
+        None => McpResourceRead::Native(uri.as_str().to_owned()),
+    };
+    let source = cancel
+        .run_until_cancelled(driver.read_mcp_resource(session_id, server_name.clone(), selection))
+        .await
+        .ok_or_else(|| copy_failed(READ_FAILED))?
+        .map_err(|error| copy_failed(driver_failure(&error).1))?;
+    let selected = match source {
+        McpResourceReadSource::Read(contents) => return require_contents(contents),
+        McpResourceReadSource::Reach(target) => McpResourceSelection {
             server: server_name,
-            origin,
+            origin: origin.ok_or_else(|| copy_failed(SERVER_NOT_CONNECTED))?,
+            target,
         },
-        None => {
-            let source = cancel
-                .run_until_cancelled(driver.read_mcp_resource(
-                    session_id,
-                    server_name.clone(),
-                    uri.as_str().to_owned(),
-                ))
-                .await
-                .ok_or_else(|| copy_failed(READ_FAILED))?
-                .map_err(|error| copy_failed(driver_failure(&error).1))?;
-            match source {
-                McpResourceReadSource::Read(contents) => return require_contents(contents),
-                McpResourceReadSource::Reach(target) => McpResourceSelection::Private(target),
-                McpResourceReadSource::SignedInByProvider => {
-                    return Err(copy_failed(provider_sign_in(provider_name)));
-                }
-            }
+        McpResourceReadSource::SignedInByProvider => {
+            return Err(copy_failed(provider_sign_in(provider_name)));
         }
     };
     let contents = servers

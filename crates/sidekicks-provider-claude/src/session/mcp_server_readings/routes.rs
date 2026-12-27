@@ -180,12 +180,10 @@ impl LiveClaudeSession {
                 }
             }
             readings.lifetimes.clone_from(&lifetimes);
-            readings.bindings.clone_from(&bindings);
-            if let Some(programs) = &mut readings.programs {
-                reply.update_programs(programs);
-            }
             blocked.extend(readings.blocked_until_relaunch.iter().cloned());
             readings.blocked_for_runs.clone_from(&blocked);
+            readings.update_resources(rows, &bindings, None);
+            readings.bindings.clone_from(&bindings);
             readings.overrides.clone_from(&overrides);
             readings.tools.clear();
         }
@@ -343,6 +341,9 @@ impl LiveClaudeSession {
             reaches.retain(|name, _| {
                 readings.installed.contains(name.as_str()) && names.contains(name.as_str())
             });
+            if let Some(resources) = &mut readings.resources {
+                resources.retain(|name, _| !reaches.contains_key(name));
+            }
             readings.fronted = reaches;
             readings.installed.clone()
         };
@@ -400,6 +401,7 @@ impl LiveClaudeSession {
             return;
         }
         let load = self.mcp_load(&rows.0, sink, &readings, restrictions);
+        readings.update_resources(&rows.0, &load.bindings, Some(names));
         // Do not inherit a grant from a different or missing native declaration.
         let mut refreshed = HashMap::new();
         for row in current.emissions {
@@ -588,6 +590,8 @@ impl ClaudeDriver {
         let live = parts.run_start.live_session(session_id)?;
         let server_name = claude_reported_server_name(&binding);
         let missing = || DriverError::from(not_a_session_server(binding.server_name()));
+        let refresh = Arc::clone(&lock(&live.mcp_server_readings).refresh);
+        let status = refresh.lock().await;
         let name = McpServerName::new(server_name.clone()).map_err(|_| missing())?;
         if live
             .spawn_bound_legs
@@ -602,10 +606,15 @@ impl ClaudeDriver {
         {
             return Err(missing());
         }
+        // Reconnecting replaces the native connection even if the command stays identical.
+        if let Some(resources) = &mut lock(&live.mcp_server_readings).resources {
+            resources.remove(&name);
+        }
         let answer = live
             .channel
             .send_control_request(ClaudeControlRequest::McpReconnect { server_name })
             .await;
+        drop(status);
         live.read_mcp_status().await;
         answer.map(|_| ()).map_err(|error| {
             if let ClaudeSessionError::ControlRequestRefused { provider_error, .. } = &error {

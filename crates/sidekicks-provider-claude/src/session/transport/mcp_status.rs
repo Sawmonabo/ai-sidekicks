@@ -3,9 +3,8 @@
 //! down to its transport, its stripped address and its program, and the error text's credentials
 //! scrubbed.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Deserializer};
@@ -108,26 +107,64 @@ pub(crate) struct ClaudeMcpServerStatusConfig {
     pub(crate) command: Option<String>,
     /// A program's arguments.
     pub(crate) args: Option<Vec<String>>,
+    env: Option<Box<RawValue>>,
 }
 
-/// The exact command of a connected server. Arguments can contain credentials.
-pub(crate) struct ClaudeMcpProgram {
-    command: String,
-    arguments: Vec<String>,
+/// Transport identity supplied by a connected native row. Its values can contain credentials.
+#[derive(PartialEq, Eq)]
+pub(crate) enum ClaudeResourceTransport {
+    /// Claude Code can omit the server's environment even when it supplied one.
+    Program {
+        /// The program after provider expansion.
+        command: String,
+        /// Its arguments in order.
+        arguments: Vec<String>,
+        /// The server's own variables when the provider reports them.
+        environment: Option<Vec<(String, String)>>,
+    },
+    /// The entire effective address and headers, including values omitted from display.
+    Http {
+        /// The unstripped address.
+        address: McpServerAddress,
+        /// The reported headers in stable name order.
+        headers: Vec<(String, String)>,
+    },
 }
 
-impl ClaudeMcpProgram {
-    /// Compare after expansion, preserving argument boundaries and order.
-    pub(crate) fn matches(&self, command: &str, arguments: &[String]) -> bool {
-        self.command == command && self.arguments == arguments
-    }
-}
-
-impl fmt::Debug for ClaudeMcpProgram {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ClaudeMcpProgram")
-            .finish_non_exhaustive()
+impl ClaudeResourceTransport {
+    /// Compare the expanded declaration with the connection Claude Code actually reported.
+    pub(crate) fn matches(&self, reach: &McpServerReach) -> bool {
+        match (self, reach) {
+            (
+                Self::Program {
+                    command,
+                    arguments,
+                    environment,
+                },
+                McpServerReach::Stdio {
+                    program,
+                    arguments: args,
+                    server_environment,
+                    ..
+                },
+            ) => {
+                command == program
+                    && arguments == args
+                    && environment
+                        .as_ref()
+                        .is_none_or(|env| env == server_environment)
+            }
+            (
+                Self::Http { address, headers },
+                McpServerReach::Address {
+                    address: url,
+                    headers: fields,
+                    ..
+                },
+            ) => address == url && headers == fields,
+            (Self::Program { .. }, McpServerReach::Address { .. })
+            | (Self::Http { .. }, McpServerReach::Stdio { .. }) => false,
+        }
     }
 }
 
@@ -152,6 +189,8 @@ struct ClaudeMcpServerStatusConfigMembers {
     command: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     args: Option<LenientElement<ProgramArguments>>,
+    #[serde(default)]
+    env: Option<Box<RawValue>>,
 }
 
 /// An MCP server's status as an `mcp_status` row sends it.
@@ -180,48 +219,44 @@ impl ClaudeMcpStatusReply {
             })
             .unwrap_or_default()
     }
-
-    /// Only one connected native row can authorize a copy. Keep a queued read's identity
-    /// through unchanged status refreshes, never through replacement or disconnection.
-    pub(crate) fn update_programs(&self, programs: &mut HashMap<String, Arc<ClaudeMcpProgram>>) {
-        let mut previous = std::mem::take(programs);
-        let mut seen = HashSet::new();
-        for row in self.servers.iter().flat_map(|servers| &servers.0) {
-            let Some(name) = row.name.as_deref() else {
-                continue;
-            };
-            if !seen.insert(name) {
-                programs.remove(name);
-                continue;
-            }
-            let Some(config) = &row.config else { continue };
-            if row.status != Some(ClaudeMcpServerStatus::Connected)
-                || row.transport.as_deref() != Some(STDIO_TYPE)
-                || config
-                    .transport
-                    .as_deref()
-                    .is_some_and(|kind| kind != STDIO_TYPE)
-            {
-                continue;
-            }
-            let (Some(command), Some(arguments)) = (&config.command, &config.args) else {
-                continue;
-            };
-            let program = previous
-                .remove(name)
-                .filter(|previous| previous.matches(command, arguments))
-                .unwrap_or_else(|| {
-                    Arc::new(ClaudeMcpProgram {
-                        command: command.clone(),
-                        arguments: arguments.clone(),
-                    })
-                });
-            programs.insert(name.to_owned(), program);
-        }
-    }
 }
 
 impl ClaudeMcpServerStatusRow {
+    /// A private copy needs one connected transport with an unambiguous declaration.
+    pub(crate) fn resource_transport(&self) -> Option<ClaudeResourceTransport> {
+        if self.status != Some(ClaudeMcpServerStatus::Connected) {
+            return None;
+        }
+        let config = self.config.as_ref()?;
+        match normalize_transport_type(self.transport.as_deref())? {
+            STDIO_TYPE
+                if config
+                    .transport
+                    .as_deref()
+                    .is_none_or(|kind| kind == STDIO_TYPE) =>
+            {
+                Some(ClaudeResourceTransport::Program {
+                    command: config.command.clone()?,
+                    arguments: config.args.clone()?,
+                    environment: config
+                        .env
+                        .as_ref()
+                        .map(|env| {
+                            serde_json::from_str::<BTreeMap<String, String>>(env.get())
+                                .map(|values| values.into_iter().collect())
+                        })
+                        .transpose()
+                        .ok()?,
+                })
+            }
+            HTTP_TYPE => {
+                let (address, headers) = config.http_endpoint()?;
+                Some(ClaudeResourceTransport::Http { address, headers })
+            }
+            _ => None,
+        }
+    }
+
     /// An in-process server has no independent declaration for a session to front.
     pub(crate) fn is_sdk(&self) -> bool {
         self.origin() == Some("sdk")
@@ -291,6 +326,17 @@ impl ClaudeMcpServerStatusConfig {
         self.url.as_deref()
     }
 
+    fn http_endpoint(&self) -> Option<(McpServerAddress, Vec<(String, String)>)> {
+        let address = McpServerAddress::new(self.http_url()?)?;
+        let headers = match &self.headers {
+            Some(headers) => {
+                serde_json::from_str::<BTreeMap<String, String>>(headers.get()).ok()?
+            }
+            None => BTreeMap::new(),
+        };
+        Some((address, headers.into_iter().collect()))
+    }
+
     /// A declaration may only supply a missing timeout for this exact address.
     pub(crate) fn timeout_lookup_url(&self) -> Option<&str> {
         self.http_url().filter(|_| self.timeout.is_none())
@@ -303,19 +349,13 @@ impl ClaudeMcpServerStatusConfig {
         timeouts: ClaudeMcpTimeouts,
         declared_timeout: Option<u64>,
     ) -> Option<McpServerReach> {
-        let address = McpServerAddress::new(self.http_url()?)?;
-        let headers = match &self.headers {
-            Some(headers) => {
-                serde_json::from_str::<BTreeMap<String, String>>(headers.get()).ok()?
-            }
-            None => BTreeMap::new(),
-        };
+        let (address, headers) = self.http_endpoint()?;
         Some(McpServerReach::Address {
             startup_timeout: timeouts.startup,
             tool_timeout: timeouts.http(self.timeout.or(declared_timeout)),
             distribution,
             address,
-            headers: headers.into_iter().collect(),
+            headers,
         })
     }
 }
@@ -341,6 +381,7 @@ impl Lenient for ClaudeMcpServerStatusConfig {
                 headers: members.headers,
                 has_headers_helper: members.headers_helper.is_some(),
                 command: members.command,
+                env: members.env,
                 // Missing means no arguments. Never silently omit a malformed element
                 // when comparing the provider's command with a private resource copy.
                 args: match members.args {

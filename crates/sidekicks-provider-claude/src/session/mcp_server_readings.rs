@@ -6,11 +6,16 @@
 //! servers, the driver's in-process servers left out, is what the session lists, and each change
 //! of it is kept on the leg's binding for the session to list while no process runs.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::provider::driver::commands::{McpConnectionId, McpConnectionOrigin};
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::{
@@ -18,7 +23,7 @@ use sidekicks_provider::driver::diagnostics::{
 };
 use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceAccess, McpResourceTarget, McpServerReach, not_a_session_server,
+    McpPrivateResource, McpResourceAccess, McpResourceTarget, McpServerReach, not_a_session_server,
 };
 use sidekicks_provider::driver::mcp_server::status::{
     McpBindingLifetime, McpListedTool, McpServerReading, McpServerStatusEmission,
@@ -29,7 +34,8 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::DESCRIPTOR;
-use crate::mcp::config::ClaudePersonConfigFiles;
+use crate::mcp::config::publication::digest;
+use crate::mcp::config::{ClaudeDeclaredEntry, ClaudePersonConfigFiles};
 use crate::mcp::loads::ClaudeMcpRestrictions;
 use crate::mcp::timeouts::ClaudeMcpTimeouts;
 use crate::session::errors::record_unheard_claude_failure;
@@ -37,7 +43,9 @@ use crate::session::permission_level::claude_level_of_mode;
 use crate::session::state::{ClaudeToolCallThread, LiveClaudeSession};
 use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudeControlRequest;
-use crate::session::transport::mcp_status::{ClaudeMcpProgram, ClaudeMcpStatusReply};
+use crate::session::transport::mcp_status::{
+    ClaudeMcpServerStatusRow, ClaudeMcpStatusReply, ClaudeResourceTransport,
+};
 use crate::tools::normalize_claude_mcp_status_reply;
 
 mod routes;
@@ -64,7 +72,7 @@ pub(crate) struct ClaudeMcpServerReadings {
     // A status refresh alone cannot undo a switch that requires a new process.
     blocked_until_relaunch: BTreeSet<McpServerName>,
     // None until a changed configuration has been read again.
-    programs: Option<HashMap<String, Arc<ClaudeMcpProgram>>>,
+    resources: Option<HashMap<McpServerName, Arc<ClaudeResourceRegistration>>>,
     // A config change retires reads of the old declarations even if a later
     // list shows the same names and switches again.
     // None while a settings change awaits the new effective restrictions.
@@ -81,7 +89,157 @@ pub(crate) struct ClaudeMcpServerReadings {
     is_ended: bool,
 }
 
+// One native connection per live status row. Retain at most one listing identity, shared by
+// simultaneous pickers while the grant and expanded declaration stay the same.
+struct ClaudeResourceRegistration {
+    transport: ClaudeResourceTransport,
+    listing: Mutex<Option<Arc<ClaudeResourceListing>>>,
+}
+
+struct ClaudeResourceListing {
+    origin: McpConnectionOrigin,
+    declaration: ClaudeResourceDeclaration,
+    current: ClaudeControlGuard,
+}
+
+/// Declaration details the provider may leave out, including a program's environment
+/// and the plugin installation whose folders contribute to expansion.
+#[derive(PartialEq, Eq)]
+pub(crate) struct ClaudeResourceDeclaration {
+    entry: [u8; 32],
+    plugin: Option<(PathBuf, PathBuf)>,
+}
+
+impl ClaudeResourceDeclaration {
+    /// Capture the private entry before expansion. A non-object cannot authorize a read.
+    pub(crate) fn of(declared: &ClaudeDeclaredEntry) -> Option<Self> {
+        Some(Self {
+            entry: digest(declared.entry.as_object())?,
+            plugin: declared
+                .plugin_folders
+                .as_ref()
+                .map(|folders| (folders.root.clone(), folders.data.clone())),
+        })
+    }
+}
+
+/// The connected row and permission captured before reading any private declaration.
+pub(crate) struct ClaudeResourceGrant {
+    registration: Arc<ClaudeResourceRegistration>,
+    registration_id: RuntimeBindingId,
+    current: ClaudeControlGuard,
+}
+
+impl ClaudeResourceGrant {
+    /// Bind a listing to the expanded server or require the exact grant on a subsequent read.
+    /// Only the opaque origin leaves the process.
+    pub(crate) fn authorize(
+        self,
+        reach: &McpServerReach,
+        declaration: ClaudeResourceDeclaration,
+        selected: Option<&McpConnectionOrigin>,
+    ) -> Option<McpResourceAccess> {
+        if !(self.current)() {
+            return None;
+        }
+        let mut held = lock(&self.registration.listing);
+        if selected.is_some_and(|origin| held.as_ref().is_none_or(|row| row.origin != *origin)) {
+            return None;
+        }
+        if !self.registration.transport.matches(reach) {
+            *held = None;
+            return None;
+        }
+        if held.as_ref().is_none_or(|listing| {
+            listing.origin.registration_id != self.registration_id
+                || listing.declaration != declaration
+                || !(listing.current)()
+        }) {
+            if selected.is_some() {
+                *held = None;
+                return None;
+            }
+            *held = Some(Arc::new(ClaudeResourceListing {
+                origin: McpConnectionOrigin {
+                    connection_id: McpConnectionId::try_from(mint_uuid_v7())
+                        .expect("a minted UUID"),
+                    registration_id: self.registration_id,
+                },
+                declaration,
+                current: self.current,
+            }));
+        }
+        let listing = held.as_ref()?;
+        let active = Arc::downgrade(listing);
+        Some(McpResourceAccess::Private(McpPrivateResource {
+            origin: listing.origin.clone(),
+            current: Arc::new(move || active.upgrade().is_some_and(|listing| (listing.current)())),
+        }))
+    }
+}
+
+impl fmt::Debug for ClaudeResourceRegistration {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ClaudeResourceRegistration")
+            .finish_non_exhaustive()
+    }
+}
+
 impl ClaudeMcpServerReadings {
+    // Keep unchanged connected rows through refreshes, never a duplicate or replacement.
+    fn update_resources(
+        &mut self,
+        rows: &[ClaudeMcpServerStatusRow],
+        bindings: &HashMap<McpServerName, McpServerBindingRef>,
+        reconnected: Option<&BTreeSet<&str>>,
+    ) {
+        let Some(resources) = &mut self.resources else {
+            return;
+        };
+        let mut previous = if let Some(names) = reconnected {
+            resources.retain(|name, _| !names.contains(name.as_str()));
+            HashMap::new()
+        } else {
+            std::mem::take(resources)
+        };
+        let mut seen = HashSet::new();
+        for row in rows {
+            let Some(name) = row
+                .name
+                .as_ref()
+                .and_then(|name| McpServerName::new(name.clone()).ok())
+            else {
+                continue;
+            };
+            if self.blocked_for_runs.contains(&name)
+                || self.fronted.contains_key(&name)
+                || !bindings.contains_key(&name)
+            {
+                continue;
+            }
+            if !seen.insert(name.clone()) {
+                resources.remove(&name);
+                continue;
+            }
+            let Some(transport) = row.resource_transport() else {
+                continue;
+            };
+            let registration = previous
+                .remove(&name)
+                .filter(|old| {
+                    old.transport == transport && self.bindings.get(&name) == bindings.get(&name)
+                })
+                .unwrap_or_else(|| {
+                    Arc::new(ClaudeResourceRegistration {
+                        transport,
+                        listing: Mutex::default(),
+                    })
+                });
+            resources.insert(name, registration);
+        }
+    }
+
     fn is_current(&self, declarations: &ClaudeMcpDeclarations) -> bool {
         !self.is_ended && Arc::ptr_eq(&self.declarations, declarations)
     }
@@ -116,7 +274,7 @@ impl ClaudeMcpServerReadings {
         Self {
             local_server_names,
             declaration_files,
-            programs: Some(HashMap::new()),
+            resources: Some(HashMap::new()),
             declarations: Arc::new(Some(restrictions)),
             loads,
             ..Self::default()
@@ -202,11 +360,16 @@ impl LiveClaudeSession {
 
     /// A config read cannot turn a remote connection into permission to launch a program.
     /// Retain the process, payer, level and declaration that actually reported this server.
-    pub(crate) fn resource_program_grant(
+    pub(crate) fn resource_grant(
         self: &Arc<Self>,
         name: &McpServerName,
         binding: &McpServerBindingRef,
-    ) -> Option<(Arc<ClaudeMcpProgram>, ClaudeControlGuard)> {
+    ) -> Option<ClaudeResourceGrant> {
+        let registration_id = self
+            .spawn_bound_legs
+            .on_mcp_server_status
+            .as_ref()?
+            .binding_id()?;
         let payer = self.account.watch_admission()?;
         let (mode, changes) = self.permission_mode.callback_mode()?;
         let level = lock(&self.settings)
@@ -222,14 +385,15 @@ impl LiveClaudeSession {
         let name = name.clone();
         let binding = binding.clone();
         let live = Arc::downgrade(self);
-        let (lifetime, program) = {
+        let (lifetime, registration) = {
             let readings = lock(&self.mcp_server_readings);
             (
                 readings.lifetimes.get(&name)?.clone(),
-                Arc::clone(readings.programs.as_ref()?.get(name.as_str())?),
+                Arc::clone(readings.resources.as_ref()?.get(&name)?),
             )
         };
-        let original = Arc::clone(&program);
+        let original = Arc::downgrade(&registration);
+        let owner = registration_id.clone();
         let current = move || {
             let Some(live) = live.upgrade() else {
                 return false;
@@ -237,6 +401,13 @@ impl LiveClaudeSession {
             if !matches!(payer.has_changed(), Ok(false))
                 || !matches!(changes.has_changed(), Ok(false))
                 || !lifetime.is_current()
+                || live
+                    .spawn_bound_legs
+                    .on_mcp_server_status
+                    .as_ref()
+                    .and_then(|sink| sink.binding_id())
+                    .as_ref()
+                    != Some(&owner)
                 || lock(&live.settings)
                     .execution_posture
                     .as_ref()
@@ -246,16 +417,21 @@ impl LiveClaudeSession {
             }
             let readings = lock(&live.mcp_server_readings);
             readings.available(&name)
+                && !readings.fronted.contains_key(&name)
                 && readings
-                    .programs
+                    .resources
                     .as_ref()
-                    .and_then(|programs| programs.get(name.as_str()))
-                    .is_some_and(|active| Arc::ptr_eq(active, &original))
+                    .and_then(|resources| resources.get(&name))
+                    .is_some_and(|active| original.ptr_eq(&Arc::downgrade(active)))
                 && readings.last_readings.get(&name)
                     == Some(&McpServerReading::Observed(McpServerStatus::Connected))
                 && readings.same_binding(&name, Some(&binding), Some(&lifetime))
         };
-        current().then(|| (program, Arc::new(current) as ClaudeControlGuard))
+        current().then(|| ClaudeResourceGrant {
+            registration,
+            registration_id,
+            current: Arc::new(current),
+        })
     }
 
     /// Blocks calls immediately when a committed switch cannot reach the live process.
@@ -424,7 +600,7 @@ impl LiveClaudeSession {
     pub(crate) fn invalidate_mcp_settings(&self) -> ClaudeMcpDeclarations {
         let mut readings = lock(&self.mcp_server_readings);
         readings.overrides = None;
-        readings.programs = None;
+        readings.resources = None;
         readings.declarations = Arc::default();
         Arc::clone(&readings.declarations)
     }
@@ -450,8 +626,8 @@ impl LiveClaudeSession {
                 }
                 readings.declarations = Arc::new(Some(ClaudeMcpRestrictions::read(&settings)));
                 if settings.effective.is_some() {
-                    // Only the next status can confirm a program under these settings.
-                    readings.programs = Some(HashMap::new());
+                    // Only the next status can confirm a transport under these settings.
+                    readings.resources = Some(HashMap::new());
                 }
             }
             Err(error) => {
