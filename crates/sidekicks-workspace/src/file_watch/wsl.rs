@@ -58,8 +58,8 @@ pub(crate) enum Observe {
 }
 
 #[derive(Serialize, Deserialize)]
-enum Notice {
-    Changed(Vec<PathBuf>),
+enum Notice<Changes> {
+    Changed(Changes),
     Incomplete,
     Removed(PathBuf),
     Failed(String),
@@ -404,7 +404,11 @@ impl EventWatch {
     pub async fn next_event(&mut self) -> io::Result<notify::Event> {
         match &mut self.events {
             Events::Native(watch) => watch.next().await,
-            Events::Distribution(stream) => stream.read_reply().await,
+            Events::Distribution(stream) => match stream.read_reply().await? {
+                Notice::Changed(event) => Ok(event),
+                Notice::Failed(message) => Err(io::Error::other(message)),
+                Notice::Incomplete | Notice::Removed(_) => Err(io::ErrorKind::InvalidData.into()),
+            },
         }
     }
 }
@@ -416,8 +420,16 @@ async fn serve_events(path: PathBuf, mut stream: WslStream) -> io::Result<()> {
     let mut closed = [0];
     loop {
         tokio::select! {
-            result=owner.read(&mut closed)=>return result.map(|_|()),
-            result=watch.next_event()=>sender.reply(&result?).await?,
+            result = owner.read(&mut closed) => return result.map(|_| ()),
+            result = watch.next_event() => match result {
+                Ok(event) => sender.reply(&Notice::Changed(event)).await?,
+                // A transport reset could discard the frames already sent. Finish normally
+                // after the ordered failure notice so the host drains them before reopening.
+                Err(error) => {
+                    let failed = Notice::<notify::Event>::Failed(describe_error(&error));
+                    return sender.reply(&failed).await;
+                }
+            },
         }
     }
 }

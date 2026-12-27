@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use ignore::WalkBuilder;
 use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
-use sidekicks_platforms::{EntryIdentity, entry_changed_at, entry_identity};
+use sidekicks_platforms::{EntryIdentity, entry_changed_at, entry_identity, real_path};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::missing_entry::is_missing_entry;
 use tokio::sync::mpsc;
@@ -161,7 +161,7 @@ impl Native {
             ));
         }
         read_within_ceiling(path, |path| {
-            let target = std::fs::canonicalize(path)?;
+            let target = real_path(path)?;
             let directory = std::fs::metadata(&target)?.is_dir();
             let root = if directory {
                 target.clone()

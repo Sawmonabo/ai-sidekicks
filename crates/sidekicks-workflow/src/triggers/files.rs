@@ -17,7 +17,7 @@ use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::trigger::WorkflowStartedBy;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_workspace::file_watch::wsl::EventWatch;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinError, JoinSet};
 use tokio::time::Instant;
 
@@ -54,7 +54,7 @@ pub(super) struct Watch {
     capacity: Arc<Semaphore>,
     root: PathBuf,
     patterns: Vec<String>,
-    deadline: Option<Instant>,
+    deadline: watch::Receiver<Instant>,
     pending: BTreeMap<PathBuf, Observation>,
     batch: Batch,
 }
@@ -140,6 +140,7 @@ impl Watch {
         let engine = Arc::clone(&services.engine);
         let capacity = Arc::new(Semaphore::new(PENDING_PATHS));
         let slots = Arc::clone(&capacity);
+        let (activity, deadline) = watch::channel(Instant::now());
         let reader = tokio::spawn(async move {
             // Only this watch waits when its batch fills. Keep draining the
             // shared worker so it can dispatch the comparison and other watches.
@@ -160,6 +161,9 @@ impl Watch {
                             if !path.starts_with(&watch.root) {
                                 continue;
                             }
+                            // The next observation can arrive when every slot is in the
+                            // worker's batch. Extend its quiet period before waiting for space.
+                            activity.send_replace(Instant::now() + QUIET);
                             let writer = engine.observe_path(&path);
                             let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
                                 return;
@@ -208,7 +212,7 @@ impl Watch {
             capacity,
             root,
             patterns,
-            deadline: None,
+            deadline,
             pending: BTreeMap::new(),
             batch: Batch::Idle,
         })
@@ -224,7 +228,6 @@ impl Watch {
             change.kind = Kind::Add;
         }
         self.pending.insert(path, change);
-        self.deadline = Some(Instant::now() + QUIET);
     }
 }
 
@@ -356,10 +359,11 @@ impl Armed {
             Source::Files(watch)
                 if matches!(watch.batch, Batch::Idle)
                     && self.definition.waiting.is_none()
+                    && !watch.pending.is_empty()
                     // No accepted observation for this watch is still in the shared inbox.
                     && watch.capacity.available_permits() + watch.pending.len() == PENDING_PATHS =>
             {
-                watch.deadline
+                Some(*watch.deadline.borrow())
             }
             _ => None,
         }
@@ -416,7 +420,6 @@ impl Worker {
                 .is_some_and(|deadline| deadline <= now)
                 && let Source::Files(watch) = &mut armed.source
             {
-                watch.deadline = None;
                 watch.batch = Batch::Comparing(tasks.spawn(compare(
                     armed.definition.id,
                     Arc::clone(&self.services.engine),
