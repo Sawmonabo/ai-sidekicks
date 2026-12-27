@@ -3,6 +3,7 @@
 //! its command under.
 
 use std::ffi::OsString;
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
@@ -132,6 +133,41 @@ fn is_path_command_with_rules(rules: PathRules, command: &str) -> bool {
 }
 
 impl PathRules {
+    /// A PATH a child can search for `commands` without opening a WSL share.
+    /// Windows programs doing their own lookup cannot skip individual links, so omit
+    /// a directory if any candidate in it could enter WSL. Run on a disk worker.
+    /// Returns `None` when the child's existing PATH can be used unchanged.
+    pub fn native_command_search_path(
+        self,
+        environment: &[(String, String)],
+        commands: &[&str],
+    ) -> io::Result<Option<String>> {
+        if self == Self::Posix {
+            return Ok(None);
+        }
+        let path = self
+            .environment_value(environment, "PATH")
+            .unwrap_or_default();
+        let extensions = read_path_extensions(environment, self);
+        let folders = std::env::split_paths(path).filter(|folder| {
+            folder.is_absolute()
+                && folder.to_str().is_some_and(|name| !name.contains(';'))
+                && commands.iter().all(|command| {
+                    list_candidates(self, folder.join(command), &extensions)
+                        .iter()
+                        .all(|candidate| is_native_command_path(candidate))
+                })
+        });
+        let filtered = std::env::join_paths(folders)
+            .map_err(|_| io::ErrorKind::InvalidInput)?
+            .into_string()
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        if filtered.is_empty() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok((path != filtered).then_some(filtered))
+    }
+
     /// The names a lookup tries before checking their existence or execute permissions.
     /// A watch also needs the earlier names whose links are currently broken.
     pub fn executable_candidates<'a>(

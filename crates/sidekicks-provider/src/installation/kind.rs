@@ -28,6 +28,7 @@ use crate::driver::install_table::{
     ProviderUpdateCommand,
 };
 use crate::program_run::{ProgramRunRequest, resolved_command, run_program_to_end};
+use crate::spawn_environment::remove_environment_names;
 
 /// An update read belongs to the driver's descriptor, also available in a guest without sessions.
 #[derive(Clone, Copy)]
@@ -67,9 +68,36 @@ pub struct PackageCommand {
 }
 
 impl PackageCommand {
+    fn names(&self) -> Vec<&str> {
+        std::iter::once(self.name.as_str())
+            .chain(self.uses_node.then_some(ProgramStart::NODE_COMMAND))
+            .collect()
+    }
+
+    // Prepare the exact search the updater will inherit. Re-read a changed path
+    // before recording the runtime digest, without switching managers or scripts.
+    fn select(
+        scope: &CommandScope,
+        name: &str,
+        environment: &mut Vec<(String, String)>,
+    ) -> io::Result<(Self, VersionProgram)> {
+        let (manager, program) = Self::read(scope, name, environment)?;
+        let rules = PathRules::NATIVE;
+        let Some(path) = rules.native_command_search_path(environment, &manager.names())? else {
+            return Ok((manager, program));
+        };
+        remove_environment_names(environment, &["PATH"], rules);
+        environment.push(("PATH".to_owned(), path));
+        let (selected, current) = Self::read(scope, name, environment)?;
+        if current.candidate != program.candidate || current.start != program.start {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        Ok((selected, current))
+    }
+
     // Skipping an excluded first hit in a guest would verify a different manager
     // than the one that the provider's bare command will run.
-    fn select(
+    fn read(
         scope: &CommandScope,
         name: &str,
         environment: &[(String, String)],
@@ -129,7 +157,7 @@ impl PackageCommand {
     pub(super) fn verify(
         &self,
         scope: &CommandScope,
-        environment: &[(String, String)],
+        environment: &mut Vec<(String, String)>,
     ) -> io::Result<VersionProgram> {
         let (current, program) = Self::select(scope, &self.name, environment)?;
         if current != *self {
@@ -164,8 +192,11 @@ impl PackageCommand {
         if let Some(extensions) = rules.environment_value(environment, "PATHEXT") {
             search.push(("PATHEXT".to_owned(), extensions.to_owned()));
         }
-        let names = std::iter::once(self.name.as_str())
-            .chain(self.uses_node.then_some(ProgramStart::NODE_COMMAND));
+        let names = self.names();
+        // The provider prepends this folder itself, so we cannot filter it out.
+        if rules.native_command_search_path(&search, &names)?.is_some() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         for name in names {
             if find_executables(name, &search, Path::new(""), &[])
                 .next()
@@ -182,10 +213,10 @@ impl UpdateSource<'_> {
     /// Select a package manager in the provider's personal environment.
     pub async fn package_command(&self, name: &'static str) -> io::Result<PackageCommand> {
         let worker = self.spawner.clone();
-        let environment = self.login.to_vec();
+        let mut environment = self.login.to_vec();
         let (manager, selected) = read_within_ceiling(self.path, move |_| {
             let scope = CommandScope::at_launch(&worker)?;
-            PackageCommand::select(&scope, name, &environment)
+            PackageCommand::select(&scope, name, &mut environment)
         })
         .await?;
         if Self::is_managed_native_profile(self.data, &selected.candidate).await? {
@@ -204,7 +235,7 @@ impl UpdateSource<'_> {
         let installer = self.package_command(command).await?;
         let queued = installer.clone();
         let worker = self.spawner.clone();
-        let environment = self.login.to_vec();
+        let mut environment = self.login.to_vec();
         let folder = working_folder.to_owned();
         let arguments = arguments.iter().map(Into::into).collect();
         let output = run_child_to_end(
@@ -212,7 +243,7 @@ impl UpdateSource<'_> {
             move || {
                 Self::require_native_path(&folder)?;
                 let scope = CommandScope::at_launch(&worker)?;
-                let program = queued.verify(&scope, &environment)?;
+                let program = queued.verify(&scope, &mut environment)?;
                 Ok(resolved_command(
                     &program.start,
                     arguments,
