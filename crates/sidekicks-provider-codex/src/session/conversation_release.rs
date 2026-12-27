@@ -351,7 +351,7 @@ impl CodexConversationRelease {
             }
             let listed = list_codex_running_commands(&connection, thread_id).await;
             // A reconnect takes over the hold. An old reply must not remove its route.
-            if !is_current_connection(service, &connection) {
+            if !service.is_current_connection(&connection) {
                 return;
             }
             match listed {
@@ -378,7 +378,7 @@ impl CodexConversationRelease {
             }
             // Keep the id occupied until this exact socket has answered the unsubscribe.
             unsubscribe_codex_thread(&connection, thread_id).await;
-            if !is_current_connection(service, &connection) {
+            if !service.is_current_connection(&connection) {
                 return;
             }
         }
@@ -415,16 +415,6 @@ impl CodexConversationRelease {
         }
         self.released.notify_waiters();
     }
-}
-
-fn is_current_connection(
-    service: &CodexService,
-    connection: &Arc<CodexAppServerConnection>,
-) -> bool {
-    !connection.is_closed()
-        && service
-            .connection()
-            .is_ok_and(|live| Arc::ptr_eq(connection, &live))
 }
 
 /// Whether a frame may have changed what the conversation runs: a command's end, or the

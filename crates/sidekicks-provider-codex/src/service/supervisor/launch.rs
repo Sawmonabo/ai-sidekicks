@@ -163,6 +163,21 @@ impl CodexService {
         *lock(&self.native_command) = command;
     }
 
+    /// A recovery callback still belongs to its original primary after the socket closes,
+    /// until the supervisor removes or replaces it.
+    pub(crate) fn has_primary(&self, connection: &CodexAppServerConnection) -> bool {
+        self.lock_live()
+            .connection
+            .as_deref()
+            .is_some_and(|current| std::ptr::eq(current, connection))
+    }
+
+    /// New work requires that exact primary to still be open. Check closure without
+    /// holding the supervisor lock. Charged operations must also verify their payer.
+    pub(crate) fn is_current_connection(&self, connection: &CodexAppServerConnection) -> bool {
+        self.has_primary(connection) && !connection.is_closed()
+    }
+
     /// Commands verified on the current connection, unavailable as soon as it closes.
     pub(crate) fn hook_commands(&self) -> Option<CodexHookCommands> {
         let live = self.lock_live();

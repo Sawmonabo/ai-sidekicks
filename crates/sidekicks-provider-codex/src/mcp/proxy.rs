@@ -247,14 +247,10 @@ impl CodexProxy {
 
     /// Control hooks must reach their original dial through a payer handoff.
     pub(crate) fn is_connected(&self) -> bool {
-        self.source.get().is_some_and(|source| {
-            let Some(service) = source.service.upgrade() else {
-                return false;
-            };
-            service.connection().is_ok_and(|current| {
-                !current.is_closed() && source.connection.as_ptr() == Arc::as_ptr(&current)
-            })
-        })
+        self.source
+            .get()
+            .and_then(|source| source.service.upgrade().zip(source.connection.upgrade()))
+            .is_some_and(|(service, dial)| service.is_current_connection(&dial))
     }
 
     /// Charged or external effects require both the original dial and its payer.

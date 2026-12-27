@@ -174,12 +174,9 @@ impl CodexSessionEstablishment {
             Ok(resumed) => resumed,
             Err(error) => {
                 let still_connected = || {
-                    attempted.as_ref().is_some_and(|dial| {
-                        !dial.is_closed()
-                            && service
-                                .connection()
-                                .is_ok_and(|live| Arc::ptr_eq(&live, dial))
-                    })
+                    attempted
+                        .as_ref()
+                        .is_some_and(|dial| service.is_current_connection(dial))
                 };
                 let result =
                     compose_failed_resume(still_connected().then_some(service.as_ref()), &error)

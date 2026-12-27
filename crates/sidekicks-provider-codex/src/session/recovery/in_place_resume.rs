@@ -114,11 +114,7 @@ pub(crate) fn resume_agents(
                 reply,
             })
             .await;
-            if matches!(kept, Ok(false))
-                && service
-                    .connection()
-                    .is_ok_and(|live| Arc::ptr_eq(&live, connection))
-            {
+            if matches!(kept, Ok(false)) && service.has_primary(connection) {
                 let_go_codex_session_record(&sender, CodexRecordExit::ResumeRefused).await;
                 claim.vacate();
             }

@@ -218,9 +218,7 @@ impl CodexService {
         if let Ok(check) = self.begin_login_check() {
             check.confirm(Some(connection)).await;
         } else if let Some(launch) = self.current_launch()
-            && self
-                .connection()
-                .is_ok_and(|live| std::ptr::eq(live.as_ref(), connection))
+            && self.has_primary(connection)
         {
             // Another callback cannot confirm a different login on this connection.
             self.refuse_settings(launch, None);

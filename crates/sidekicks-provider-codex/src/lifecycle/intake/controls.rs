@@ -82,11 +82,7 @@ impl CodexSessionIntake {
                 // Another login may already be pending. Keep the replacement owed on
                 // the original connection and let the fork verify its payer.
                 if record.provider_account_id == account
-                    && !connection.is_closed()
-                    && record
-                        .service
-                        .connection()
-                        .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
+                    && record.service.is_current_connection(&connection)
                 {
                     parts.publish_login(record).await;
                     if refresh_tools {
@@ -95,12 +91,7 @@ impl CodexSessionIntake {
                 }
             }
             CodexLifecycleCall::ReopenAgent { connection, reply } => {
-                if parts.independent_agent.is_none()
-                    || !record
-                        .service
-                        .connection()
-                        .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
-                {
+                if parts.independent_agent.is_none() || !record.service.has_primary(&connection) {
                     let _stale = reply.send(true);
                     return;
                 }

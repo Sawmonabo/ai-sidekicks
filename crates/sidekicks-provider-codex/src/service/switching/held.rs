@@ -452,14 +452,12 @@ impl CodexSwitchingAccount {
         let Some(connection) = connected? else {
             return Ok(());
         };
-        if !service
-            .connection()
-            .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
-        {
-            return Err(CodexError::Transport {
-                detail: "The Codex connection changed during the key replacement.".to_owned(),
-                cause: None,
-            });
+        let changed = || CodexError::Transport {
+            detail: "The Codex connection changed during the key replacement.".to_owned(),
+            cause: None,
+        };
+        if !service.is_current_connection(&connection) {
+            return Err(changed());
         }
         // A switching service has no fixed account. A pinned service must still
         // own the supplied home and any temporary database it started with.
@@ -482,16 +480,10 @@ impl CodexSwitchingAccount {
         self.windows.close();
         let payment = self.current_payment(account);
         log_in_with_api_key(&connection, &selected, api_key).await?;
-        if connection.is_closed()
+        if !service.is_current_connection(&connection)
             || service.uses_handed_login() && !self.is_serving(service)
-            || !service
-                .connection()
-                .is_ok_and(|live| Arc::ptr_eq(&live, &connection))
         {
-            return Err(CodexError::Transport {
-                detail: "The Codex connection changed during the key replacement.".to_owned(),
-                cause: None,
-            });
+            return Err(changed());
         }
         if service.uses_handed_login() {
             // Custody keeps the replacement generation fixed through this receipt.

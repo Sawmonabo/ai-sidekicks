@@ -757,10 +757,7 @@ impl CodexService {
         let switching = &self.dependencies().switching;
         switching.check_sign_in(self).is_ok()
             && self.provider_account_id().as_ref() == Some(account)
-            && self
-                .connection()
-                .is_ok_and(|live| std::ptr::eq(live.as_ref(), connection))
-            && !connection.is_closed()
+            && self.is_current_connection(connection)
     }
 }
 

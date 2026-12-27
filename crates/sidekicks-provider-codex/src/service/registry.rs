@@ -542,15 +542,10 @@ impl CodexServiceRegistry {
                             &next.home().codex_home,
                         )
                         .is_err()
-                    || !next.connection().is_ok_and(|live| {
-                        Arc::ptr_eq(&live, &dial)
-                            && !live.is_closed()
-                            && if let Some(account) = &account {
-                                next.serves_account_on(account, &live)
-                            } else {
-                                !next.uses_handed_login()
-                            }
-                    })
+                    || match &account {
+                        Some(account) => !next.serves_account_on(account, &dial),
+                        None => next.uses_handed_login() || !next.is_current_connection(&dial),
+                    }
                 {
                     return Err(io::Error::other("the Codex folder's service changed"));
                 }

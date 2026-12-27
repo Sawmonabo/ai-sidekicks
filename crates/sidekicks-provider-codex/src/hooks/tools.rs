@@ -599,7 +599,7 @@ impl CodexHookTools {
                     HookSource::Command(connection) => Arc::clone(connection),
                     HookSource::Session(_) => service.connection().ok()?,
                 };
-                let current = || watch_connection(service, &connection);
+                let current = || service.is_current_connection(&connection);
                 let routes = &agent.as_deref().unwrap_or(self).routes;
                 let waiting = routes.wait_for_hook_run(session_id, thread, turn);
                 tokio::pin!(waiting);
@@ -620,7 +620,7 @@ impl CodexHookTools {
             } else {
                 None
             };
-            if matches!(source, HookSource::Command(dial) if !watch_connection(service, dial))
+            if matches!(source, HookSource::Command(dial) if !service.is_current_connection(dial))
                 || service.session_of_thread(thread) != Some(session_id)
                 || is_side_question != service.is_side_question_thread(thread)
                 || agent.as_deref().map(std::ptr::from_ref)
@@ -647,13 +647,6 @@ impl CodexHookTools {
                 result.ok().flatten().unwrap_or(CodexCallOwner::Released),
         }
     }
-}
-
-fn watch_connection(service: &CodexService, connection: &Arc<CodexAppServerConnection>) -> bool {
-    !connection.is_closed()
-        && service
-            .connection()
-            .is_ok_and(|dial| Arc::ptr_eq(&dial, connection))
 }
 
 impl CodexHookAnswerer for CodexHookOnlyTools {

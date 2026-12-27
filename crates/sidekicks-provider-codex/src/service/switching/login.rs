@@ -1,8 +1,6 @@
 //! Read each login from its registered home and keep credentials in memory.
 //! An ambiguous login cannot authorize further requests until Codex confirms a hand.
 
-use std::sync::Arc;
-
 use secrecy::SecretString;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -70,13 +68,9 @@ impl CodexSwitchingAccount {
     pub(super) fn serves_connection(
         &self,
         service: &CodexService,
-        connection: &Arc<CodexAppServerConnection>,
+        connection: &CodexAppServerConnection,
     ) -> bool {
-        self.is_serving(service)
-            && service
-                .connection()
-                .is_ok_and(|live| Arc::ptr_eq(&live, connection))
-            && !connection.is_closed()
+        self.is_serving(service) && service.is_current_connection(connection)
     }
 
     /// A login's answer: one written and never answered may have landed or not, so the service's
