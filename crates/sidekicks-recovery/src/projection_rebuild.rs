@@ -616,10 +616,6 @@ fn contradicted_statement_index(error: &WriteError) -> Option<usize> {
     error.refused_statement_index()
 }
 
-fn session_binding(session_id: &SessionId) -> (Cow<'static, str>, Value) {
-    text_binding("@session_id", session_id.text().as_str())
-}
-
 fn cursor_statement(
     sql: &'static str,
     bindings: Vec<(Cow<'static, str>, Value)>,
@@ -636,7 +632,7 @@ fn mark_rebuilding_statement(session_id: &SessionId) -> WriteStatement {
         MARK_REBUILDING_SQL.as_str(),
         vec![
             text_binding("@id", &mint_uuid_v7().to_string()),
-            session_binding(session_id),
+            text_binding("@session_id", session_id.text().as_str()),
         ],
     )
 }
@@ -644,7 +640,10 @@ fn mark_rebuilding_statement(session_id: &SessionId) -> WriteStatement {
 /// The write that marks `session_id`'s cursor stale, so the next restart lists the session again
 /// and the writer's count of live runs leaves its runs out.
 pub(crate) fn mark_stale_statement(session_id: &SessionId) -> WriteStatement {
-    cursor_statement(MARK_STALE_SQL.as_str(), vec![session_binding(session_id)])
+    cursor_statement(
+        MARK_STALE_SQL.as_str(),
+        vec![text_binding("@session_id", session_id.text().as_str())],
+    )
 }
 
 fn advance_cursor_statement(
@@ -655,7 +654,7 @@ fn advance_cursor_statement(
     cursor_statement(
         ADVANCE_CURSOR_SQL.as_str(),
         vec![
-            session_binding(session_id),
+            text_binding("@session_id", session_id.text().as_str()),
             (
                 Cow::Borrowed("@last_sequence"),
                 Value::Integer(last_sequence),

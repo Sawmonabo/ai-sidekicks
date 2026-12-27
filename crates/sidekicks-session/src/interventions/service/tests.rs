@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, Weak};
 
 use futures::FutureExt as _;
 use rstest::rstest;
-use rusqlite::params;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::events::{InterventionActor, InterventionDeviceActor};
 use sidekicks_contracts::run::id::RunId;
@@ -45,7 +44,7 @@ use crate::interventions::interrupt_queue::InterruptQueue;
 use crate::interventions::service::test_fixture::EngineQueue;
 use crate::questions::schema::schema_parts;
 use crate::run::engine::RunEngine;
-use crate::run::engine::test_fixture::{insert_run, stored_run_state, test_engine};
+use crate::run::engine::test_fixture::{insert_run, set_run, stored_run_state, test_engine};
 
 mod restart_hand;
 mod reused_keys;
@@ -386,12 +385,6 @@ impl Harness {
 
     /// Puts the run in `state` at `version`.
     pub(crate) fn set_run(&self, state: &str, version: i64) {
-        self.database
-            .reader()
-            .execute(
-                "UPDATE runs SET state = ?2, run_version = ?3 WHERE run_id = ?1",
-                params![self.run_id.text().as_str(), state, version],
-            )
-            .expect("the test moves the run");
+        set_run(&self.database.reader(), self.run_id, state, version);
     }
 }

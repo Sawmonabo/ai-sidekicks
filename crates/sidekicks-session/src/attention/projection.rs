@@ -19,7 +19,7 @@ use sidekicks_contracts::attention::{AttentionBannerState, AttentionSeverity, At
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::events::log_service::ProjectionError;
 use sidekicks_store::events::session::appender::UnsequencedEventEnvelope;
 
@@ -301,7 +301,7 @@ pub(crate) fn change_statements(
     change: &AttentionChange,
     source: &EventSource<'_>,
 ) -> Vec<WriteStatement> {
-    let session = session_binding(source.session_id);
+    let session = text_binding("@session_id", source.session_id.text().as_str());
     match change {
         AttentionChange::Raise(raise) => vec![
             statement(&BUMP_ALWAYS_SQL, vec![session]),
@@ -313,10 +313,9 @@ pub(crate) fn change_statements(
                     &*MOMENT_RESOLVE_SQL,
                     moment_bindings(&AttentionMoment::Run(*run_id)),
                 ),
-                AttentionOpenEntries::SessionPlans => (
-                    &*PLAN_WAITS_RESOLVE_SQL,
-                    vec![session_binding(source.session_id)],
-                ),
+                AttentionOpenEntries::SessionPlans => {
+                    (&*PLAN_WAITS_RESOLVE_SQL, vec![session.clone()])
+                }
                 AttentionOpenEntries::Plan(plan_id) => (
                     &*MOMENT_RESOLVE_SQL,
                     moment_bindings(&AttentionMoment::Plan(*plan_id)),
@@ -371,19 +370,19 @@ pub(crate) fn change_statements(
                 statement(DELETE_WORKFLOW_RUN_ENTRIES_SQL, vec![workflow_run]),
             ]
         }
-        AttentionChange::WithdrawMuted(muted_session_id) => vec![
-            statement(
-                &BUMP_IF_MUTED_END_BANNERS_SQL,
-                vec![session_binding(*muted_session_id)],
-            ),
-            statement(
-                &WITHDRAW_MUTED_END_BANNERS_SQL,
-                vec![session_binding(*muted_session_id)],
-            ),
-        ],
+        AttentionChange::WithdrawMuted(muted_session_id) => {
+            let muted = text_binding("@session_id", muted_session_id.text().as_str());
+            vec![
+                statement(&BUMP_IF_MUTED_END_BANNERS_SQL, vec![muted.clone()]),
+                statement(&WITHDRAW_MUTED_END_BANNERS_SQL, vec![muted]),
+            ]
+        }
         AttentionChange::NameChanged(named_session_id) => vec![statement(
             &BUMP_IF_SESSION_ENTRIES_SQL,
-            vec![session_binding(*named_session_id)],
+            vec![text_binding(
+                "@session_id",
+                named_session_id.text().as_str(),
+            )],
         )],
         AttentionChange::Nothing => Vec::new(),
     }
@@ -457,11 +456,6 @@ fn step_bindings(step: &WorkflowStepKey) -> Vec<(Cow<'static, str>, Value)> {
             Value::Integer(i64::from(step.execution_index)),
         ),
     ]
-}
-
-/// `session_id` bound as `@session_id`.
-pub(crate) fn session_binding(session_id: SessionId) -> (Cow<'static, str>, Value) {
-    binding("@session_id", Value::Text(session_id.to_string()))
 }
 
 /// `value` bound to the named parameter `name`.

@@ -42,7 +42,7 @@ use sidekicks_std::scheduler::armed_instant::ArmedInstant;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::statement::{WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
@@ -58,9 +58,7 @@ use crate::attention::gate::{
     write_decisions,
 };
 use crate::attention::moment::AttentionSubject;
-use crate::attention::projection::{
-    binding, raised_banner_states, session_binding, statement, version_bump_sql,
-};
+use crate::attention::projection::{binding, raised_banner_states, statement, version_bump_sql};
 use crate::attention::read::{
     ATTENTION_STATEMENT_CAPACITY, AttentionReadError, read_attention_projection,
 };
@@ -380,7 +378,10 @@ impl AttentionService {
             .write(vec![
                 statement(
                     &BUMP_IF_PENDING_BANNER_SQL,
-                    vec![session_binding(session_id), entry()],
+                    vec![
+                        text_binding("@session_id", session_id.text().as_str()),
+                        entry(),
+                    ],
                 ),
                 statement(
                     &SETTLE_SQL,
@@ -464,15 +465,13 @@ impl AttentionService {
         let withdrawals = sessions
             .iter()
             .flat_map(|session_id| {
+                let session = text_binding("@session_id", session_id.text().as_str());
                 [
                     statement(
                         &BUMP_IF_STANDING_RESOLVED_BANNERS_SQL,
-                        vec![session_binding(*session_id)],
+                        vec![session.clone()],
                     ),
-                    statement(
-                        &WITHDRAW_STANDING_RESOLVED_BANNERS_SQL,
-                        vec![session_binding(*session_id)],
-                    ),
+                    statement(&WITHDRAW_STANDING_RESOLVED_BANNERS_SQL, vec![session]),
                 ]
             })
             .collect::<Vec<WriteStatement>>();

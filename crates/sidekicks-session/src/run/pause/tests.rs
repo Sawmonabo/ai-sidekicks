@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use rstest::rstest;
-use rusqlite::params;
 use sidekicks_contracts::run::control::{AgentRunPauseRequest, AgentRunResumeRequest};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
@@ -38,7 +37,7 @@ use self::waiting_messages::WaitingMessages;
 use super::{RUN_PAUSE_STATEMENT_CAPACITY, RunPauseControl, RunPauseError};
 use crate::questions::schema::schema_parts;
 use crate::run::engine::test_fixture::{
-    insert_run, move_run_under_the_resume, stored_run_state, test_engine,
+    insert_run, move_run_under_the_resume, set_run, stored_run_state, test_engine,
 };
 use crate::run::engine::tests::SETTLE_WAIT;
 use crate::run::engine::{InterruptRoute, RunEngine};
@@ -307,7 +306,7 @@ async fn a_kept_message_whose_record_fails_ends_not_delivered_or_waits_for_the_n
     let fixture = fixture(driver, "paused").await;
     let messages = WaitingMessages::holding(message.clone());
     let resumed = fixture.resume(1, &messages).await;
-    fixture.set_run("stopped", 2);
+    set_run(&fixture.database.reader(), fixture.run_id, "stopped", 2);
 
     let settled = fixture
         .control
@@ -358,11 +357,6 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// Sets the run's state and version as a writer outside the engine would.
-    fn set_run(&self, state: &str, version: i64) {
-        set_run(&self.database, self.run_id, state, version);
-    }
-
     /// The run's state and version as stored.
     fn run(&self) -> (String, i64) {
         stored_run_state(&self.database, &self.run_id)
@@ -420,7 +414,7 @@ async fn fixture(mut driver: MockProviderDriver, state: &str) -> Fixture {
     let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
     insert_run(&database, session_id, run_id, "running");
     bind_run_to_first_provider(&database, run_id);
-    set_run(&database, run_id, state, 1);
+    set_run(&database.reader(), run_id, state, 1);
     let engine = test_engine(&database, Arc::clone(&log.service), home.path());
     let control = RunPauseControl::new(
         Arc::new(DatabaseReadPool::new(
@@ -439,16 +433,6 @@ async fn fixture(mut driver: MockProviderDriver, state: &str) -> Fixture {
         _log: log,
         _home: home,
     }
-}
-
-fn set_run(database: &TestDatabase, run_id: RunId, state: &str, version: i64) {
-    database
-        .reader()
-        .execute(
-            "UPDATE runs SET state = ?2, run_version = ?3 WHERE run_id = ?1",
-            params![run_id.text().as_str(), state, version],
-        )
-        .expect("the test moves the run");
 }
 
 fn safe(version: u64) -> SafeInt<0> {

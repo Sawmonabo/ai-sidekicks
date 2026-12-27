@@ -8,11 +8,11 @@ use rusqlite::types::Value;
 use sidekicks_contracts::attention::AttentionSeenSubject;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::not_found::workflow_run::workflow_run_not_found;
-use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::statement::{WriteStatement, text_binding};
 use sidekicks_store::database::writer::DatabaseWriter;
 
 use crate::attention::moment::AttentionSubject;
-use crate::attention::projection::{binding, session_binding, statement, version_bump_sql};
+use crate::attention::projection::{binding, statement, version_bump_sql};
 use crate::attention::retention::{retention_statements, seen_entry_sql};
 use crate::directory::lookups::{SessionWriteError, session_exists_statement};
 
@@ -57,7 +57,7 @@ pub async fn write_seen(
     };
     let mark_bindings = || {
         vec![
-            session_binding(session_id),
+            text_binding("@session_id", session_id.text().as_str()),
             binding(
                 "@seen_run_id",
                 Value::Text(

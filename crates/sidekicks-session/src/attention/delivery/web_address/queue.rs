@@ -20,9 +20,7 @@ use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::{WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::optional_text_column;
 
-use crate::attention::projection::{
-    MACHINE_VERSION_BUMP_SQL, session_binding, statement, version_bump_sql,
-};
+use crate::attention::projection::{MACHINE_VERSION_BUMP_SQL, statement, version_bump_sql};
 
 /// The most messages that wait at once; a newer one past it gives up on the oldest.
 pub(crate) const MAX_WAITING_MESSAGES: usize = 100;
@@ -359,7 +357,7 @@ fn bump_if_pending(delivery: &QueuedDelivery) -> WriteStatement {
         Some(session_id) => statement(
             &BUMP_IF_PENDING_SQL,
             vec![
-                session_binding(session_id),
+                text_binding("@session_id", session_id.text().as_str()),
                 text_binding("@entry_id", &delivery.entry_id),
             ],
         ),

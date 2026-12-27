@@ -326,6 +326,17 @@ pub(crate) fn end_run_aside(path: &Path, run_id: &RunId) {
         .expect("the test ends the run");
 }
 
+/// Set the fixture run to an exact state and version as a write beside the engine.
+#[cfg(test)]
+pub(crate) fn set_run(connection: &rusqlite::Connection, run_id: RunId, state: &str, version: i64) {
+    connection
+        .execute(
+            "UPDATE runs SET state = ?2, run_version = ?3 WHERE run_id = ?1",
+            params![run_id.text().as_str(), state, version],
+        )
+        .expect("the test moves the run");
+}
+
 /// Has `driver`'s one resume move the run the returned slot names to `state` at version 2, as a
 /// write landing beside the engine's while the provider takes the resume, then take the resume.
 /// The test fills the slot with the run's database and id once they exist.
@@ -342,14 +353,8 @@ pub(crate) fn move_run_under_the_resume(
             .expect("the run reads")
             .clone()
             .expect("the test names its run");
-        rusqlite::Connection::open(path)
-            .and_then(|connection| {
-                connection.execute(
-                    "UPDATE runs SET state = ?2, run_version = 2 WHERE run_id = ?1",
-                    params![run_id.text().as_str(), state],
-                )
-            })
-            .expect("the run moves under the resume");
+        let connection = rusqlite::Connection::open(path).expect("the test opens the run database");
+        set_run(&connection, run_id, state, 2);
         futures::FutureExt::boxed(async {
             Ok(sidekicks_provider::driver::run_control::ResumeRunOutcome::default())
         })

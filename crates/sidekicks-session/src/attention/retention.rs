@@ -24,7 +24,7 @@ use sidekicks_provider::build_record::{is_retirement_due, listed_builds, retirem
 use sidekicks_store::database::statement::{WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::optional_text_column;
 
-use crate::attention::projection::{binding, session_binding, statement, version_bump_sql};
+use crate::attention::projection::{binding, statement, version_bump_sql};
 use crate::attention::provider_build::record_change_statements;
 
 /// How old a session's events are before the cut may pass them; an entry past the cut whose
@@ -113,7 +113,12 @@ pub(crate) fn retention_statements(session_id: SessionId) -> Vec<WriteStatement>
         &*DELETE_RETIRED_ENTRIES_SQL,
     ]
     .into_iter()
-    .map(|sql| statement(sql, vec![session_binding(session_id)]))
+    .map(|sql| {
+        statement(
+            sql,
+            vec![text_binding("@session_id", session_id.text().as_str())],
+        )
+    })
     .collect()
 }
 
@@ -124,7 +129,7 @@ pub fn advance_retention_statements(session_id: SessionId, now: Timestamp) -> Ve
     let mut statements = vec![statement(
         ADVANCE_CUT_SQL,
         vec![
-            session_binding(session_id),
+            text_binding("@session_id", session_id.text().as_str()),
             binding(
                 "@retained_before",
                 Value::Text(retained_before.as_str().to_owned()),

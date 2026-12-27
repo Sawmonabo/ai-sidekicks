@@ -19,7 +19,7 @@ use sidekicks_store::database::statement::{WriteStatement, nullable_text_binding
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 
-use crate::attention::projection::{session_binding, statement, version_bump_sql};
+use crate::attention::projection::{statement, version_bump_sql};
 
 // The bump of a decided session's counts, while it still has entries: a session purged since its
 // entries were read gets no decision row, and no count row either.
@@ -161,7 +161,7 @@ pub(crate) async fn write_decisions(
     let bumps = decided_sessions(decisions).into_iter().map(|session_id| {
         statement(
             &BUMP_IF_SESSION_HAS_ENTRIES_SQL,
-            vec![session_binding(session_id)],
+            vec![text_binding("@session_id", session_id.text().as_str())],
         )
     });
     let statements = decisions
