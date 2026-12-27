@@ -17,6 +17,7 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionWaitEnd,
 };
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageReading;
+use sidekicks_session::messaging::paused_queue::MessageSource;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
@@ -24,7 +25,7 @@ use tokio::sync::oneshot;
 #[derive(Clone, Debug)]
 pub(crate) struct SendContext {
     /// Origin of the delivery and destination of any answer.
-    pub(crate) sender_session_id: SessionId,
+    pub(crate) source: MessageSource,
     /// Session that receives the message.
     pub(crate) target_session_id: SessionId,
     /// Sender label shown with the incoming message.
@@ -35,8 +36,6 @@ pub(crate) struct SendContext {
     pub(crate) selected_conversation: Option<SessionId>,
     /// Whether delivery goes to a terminal session outside the hosted queue.
     pub(crate) is_terminal_target: bool,
-    /// Whether the sender has no hosted session log for its side of the exchange.
-    pub(crate) is_terminal_caller: bool,
     /// The sending run, when a run initiated the message.
     pub(crate) run_id: Option<RunId>,
     /// The original tool call to update as the delivery advances.
@@ -51,16 +50,17 @@ pub(crate) struct SendContext {
 
 impl SendContext {
     /// A terminal's receipt is on the receiver's log. Its run is never the sender's.
-    pub(super) fn restored(source: SessionId, send: &SessionMessageUpdatedPayload) -> Self {
+    pub(super) fn restored(source: MessageSource, send: &SessionMessageUpdatedPayload) -> Self {
         Self {
-            sender_session_id: source,
+            source,
             target_session_id: send.target_session_id,
             sender_name: send.source_name.clone(),
             target_name: send.target_name.clone(),
             selected_conversation: send.receiver_conversation,
             is_terminal_target: send.is_terminal_target,
-            is_terminal_caller: send.is_terminal_caller,
-            run_id: send.run_id.filter(|_| !send.is_terminal_caller),
+            run_id: send
+                .run_id
+                .filter(|_| matches!(source, MessageSource::Hosted(_))),
             tool_call_id: send.tool_call_id.clone(),
             waiting: send.waiting,
             composer_mentions: send.by_person.then(Vec::new),
@@ -68,13 +68,14 @@ impl SendContext {
         }
     }
 
-    /// Preserve who addressed the message even when resuming a paused receiver.
-    pub(super) fn sender(&self) -> SessionMessageSender {
-        if self.composer_mentions.is_some() {
-            SessionMessageSender::Person(self.sender_session_id)
+    /// A person and a provider peer have distinct send authority. A webhook has neither.
+    pub(super) fn peer_sender(&self) -> Option<SessionMessageSender> {
+        let id = self.source.peer_id()?;
+        Some(if self.composer_mentions.is_some() {
+            SessionMessageSender::Person(id)
         } else {
-            SessionMessageSender::Session(self.sender_session_id)
-        }
+            SessionMessageSender::Session(id)
+        })
     }
 }
 
@@ -127,8 +128,7 @@ impl OpenSend {
     }
 
     fn sent_by(&self, caller: SessionId, terminal: Option<&TerminalOrigin>) -> bool {
-        self.context.sender_session_id == caller
-            && self.context.is_terminal_caller == terminal.is_some()
+        self.context.source == MessageSource::peer(caller, terminal.is_some())
             && self.terminal.as_deref() == terminal
     }
 }
@@ -247,7 +247,11 @@ impl SendStates {
     pub(super) fn has_incoming(&self, session: SessionId) -> bool {
         self.lock().values().any(|entry| {
             entry.context.target_session_id == session
-                && entry.context.sender_session_id != session
+                && entry
+                    .context
+                    .source
+                    .peer_id()
+                    .is_some_and(|sender| sender != session)
                 && matches!(
                     entry.state,
                     Some(SessionMessageState::Sent | SessionMessageState::Held)
@@ -304,7 +308,7 @@ impl SendStates {
             if entry.starts() != Some(opening) {
                 continue;
             }
-            if entry.context.sender_session_id == origins.caller {
+            if entry.context.source.peer_id() == Some(origins.caller) {
                 if entry.sent_by(origins.caller, origins.terminal.as_ref())
                     && origins.messages.get(message) == Some(&opening)
                 {
@@ -453,9 +457,9 @@ impl SendStates {
             && (expected.message_id != *message_id
                 || entry.state != Some(expected.state)
                 || expected.target_session_id != entry.context.target_session_id
-                || expected.source_session_id != entry.context.sender_session_id.text().as_str()
+                || expected.source_session_id != entry.context.source.address()
                 || expected.receiver_conversation != entry.context.selected_conversation
-                || expected.is_terminal_caller != entry.context.is_terminal_caller
+                || expected.sender_origin != entry.context.source.origin()
                 || expected.is_terminal_target != entry.context.is_terminal_target
                 || expected.by_person != entry.context.composer_mentions.is_some())
         {
@@ -519,8 +523,7 @@ impl SendStates {
             for other in open.values_mut().filter(|other| {
                 other.turn_record == turn
                     && other.peer_turn_number == peer_turn_number
-                    && other.context.sender_session_id == context.sender_session_id
-                    && other.context.is_terminal_caller == context.is_terminal_caller
+                    && other.context.source == context.source
                     && other.context.target_session_id == context.target_session_id
             }) {
                 // Each send gets its own terminal state, only one gets the shared answer.

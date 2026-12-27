@@ -35,10 +35,15 @@ use crate::wire::number::number;
 use crate::wire::text::{ComposedText, FreeFormText};
 
 mod commands;
+mod webhooks;
 pub use commands::{
     SessionCommandAnswer, SessionCommandChoice, SessionMcpPromptReadRequest,
     SessionMcpPromptReadResponse, SessionProviderCommandList, SessionProviderCommandRequest,
     SessionServerPrompt,
+};
+pub use webhooks::{
+    SessionWebhook, SessionWebhookCreateRequest, SessionWebhookCreateResponse,
+    SessionWebhookListResponse, SessionWebhookRevokeRequest,
 };
 
 /// The one input every session read takes: the session.
@@ -622,6 +627,27 @@ pub struct ProviderTerminalSessionListResponse {
 methods! {
     /// The session-control methods' wire contract: name, procedure type and types.
     pub const SESSION_CONTROL_METHOD_DESCRIPTORS = [
+        /// Lists incoming webhook grants without secrets.
+        SessionWebhookList = query "session.webhooks.list" {
+            mutating: false,
+            params: SessionAddressedRequest,
+            result: SessionWebhookListResponse,
+            refusals: [SessionNotFound],
+        },
+        /// Grants one sender permission to deliver selected external events.
+        SessionWebhookCreate = mutation "session.webhooks.create" {
+            mutating: true,
+            params: SessionWebhookCreateRequest,
+            result: SessionWebhookCreateResponse,
+            refusals: [SessionNotFound, SessionChangeRefused],
+        },
+        /// Revokes a sender and withdraws its queued events.
+        SessionWebhookRevoke = mutation "session.webhooks.revoke" {
+            mutating: true,
+            params: SessionWebhookRevokeRequest,
+            result: SessionAcknowledgment,
+            refusals: [SessionNotFound, SessionChangeRefused],
+        },
         /// Moves the session to a permission level.
         SessionPermissionLevelUpdate = mutation "session.permissionLevel.update" {
             mutating: true,
@@ -818,6 +844,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           conversation among them. Every method names the session it acts on, and every setting \
           it changes belongs to that session alone.",
     definitions: &[
+        Definition::read::<SessionWebhook>(),
+        Definition::read::<SessionWebhookCreateRequest>(),
+        Definition::read::<SessionWebhookCreateResponse>(),
+        Definition::read::<SessionWebhookListResponse>(),
+        Definition::read::<SessionWebhookRevokeRequest>(),
         Definition::read::<SessionAddressedRequest>(),
         Definition::read::<SessionAcknowledgment>(),
         Definition::read::<SessionUsageAnswer>(),

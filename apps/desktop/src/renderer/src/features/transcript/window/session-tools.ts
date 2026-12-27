@@ -98,7 +98,9 @@ export class SessionToolRows {
       (message.content?.kind === "answer" || message.content?.kind === "wakeUp")
     )
       return row;
-    if (message.sourceSessionId !== row.sessionId) {
+    // External events keep their own status and original contents on one row.
+    // A webhook can be queued for reasons other than a pause.
+    if (message.senderOrigin !== "webhook" && message.sourceSessionId !== row.sessionId) {
       if (message.state === "queued") {
         this.#waiting.set(key, message);
         this.#queue ??= this.#rows.length;
@@ -116,7 +118,8 @@ export class SessionToolRows {
       if (message.state !== "delivered" && message.state !== "replied") return row;
     }
     const known = this.#messages.get(key);
-    if (known === undefined && message.content === undefined) return row;
+    if (known === undefined && message.content === undefined && message.senderOrigin !== "webhook")
+      return row;
     const position = known ?? this.#callPosition(row, message);
     const previous = this.#rows.at(position)?.sessionTool?.message;
     this.#messages.set(key, position);

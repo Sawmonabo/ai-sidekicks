@@ -10,7 +10,8 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{
-    SessionMessageKind, SessionMessageState, SessionMessageUpdatedPayload,
+    SessionMessageKind, SessionMessageOrigin, SessionMessageState, SessionMessageUpdatedPayload,
+    SessionWebhookId,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
@@ -41,14 +42,75 @@ pub trait PausedMessages: Send + Sync {
     fn resume(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), ContinuedMessagesError>>;
 }
 
+/// A queue address identifies either a session peer or a single incoming webhook grant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageSource {
+    /// A local session whose log receives progress.
+    Hosted(SessionId),
+    /// A provider's own terminal address with no local sending log.
+    Terminal(SessionId),
+    /// An incoming route with no session, tool or answer address.
+    Webhook(SessionWebhookId),
+}
+
+impl MessageSource {
+    /// The original peer the directory chose for an outgoing message.
+    pub fn peer(id: SessionId, terminal: bool) -> Self {
+        if terminal {
+            Self::Terminal(id)
+        } else {
+            Self::Hosted(id)
+        }
+    }
+
+    /// Restore only the kind of sender recorded at admission.
+    pub fn restore(
+        address: &str,
+        origin: SessionMessageOrigin,
+    ) -> Result<Self, sidekicks_contracts::wire::id::IdError> {
+        Ok(match origin {
+            SessionMessageOrigin::Hosted => Self::Hosted(SessionId::new(address)?),
+            SessionMessageOrigin::Terminal => Self::Terminal(SessionId::new(address)?),
+            SessionMessageOrigin::Webhook => Self::Webhook(SessionWebhookId::new(
+                address.strip_prefix("webhook:").unwrap_or_default(),
+            )?),
+        })
+    }
+
+    /// The namespace of the persisted address.
+    pub fn origin(self) -> SessionMessageOrigin {
+        match self {
+            Self::Hosted(_) => SessionMessageOrigin::Hosted,
+            Self::Terminal(_) => SessionMessageOrigin::Terminal,
+            Self::Webhook(_) => SessionMessageOrigin::Webhook,
+        }
+    }
+
+    /// The key stored beside the original delivery event.
+    pub fn address(self) -> String {
+        match self {
+            Self::Hosted(id) | Self::Terminal(id) => id.to_string(),
+            Self::Webhook(id) => format!("webhook:{id}"),
+        }
+    }
+
+    /// Only a peer can receive an answer.
+    pub fn peer_id(self) -> Option<SessionId> {
+        match self {
+            Self::Hosted(id) | Self::Terminal(id) => Some(id),
+            Self::Webhook(_) => None,
+        }
+    }
+}
+
 /// The original send, referenced by its first event even after a provider gives it back.
 pub struct HeldMessage {
     /// Provider sends reserved under the original id, including a possible lost answer.
     pub attempts: u8,
     /// Original event containing the words and attachments.
     pub source_event_id: String,
-    /// The sending session.
-    pub source_session_id: SessionId,
+    /// The sender from the original event.
+    pub source: MessageSource,
     /// True for a provider handoff still awaiting delivery or an answer.
     pub handed_over: bool,
     /// The delivery record.
@@ -58,7 +120,7 @@ pub struct HeldMessage {
 /// Append this hold with the queued event. The target's counter advances in the writer.
 pub fn enqueue_statement(
     target: SessionId,
-    source: SessionId,
+    source: MessageSource,
     source_event_id: &str,
     recovering: bool,
 ) -> WriteStatement {
@@ -74,7 +136,7 @@ pub fn enqueue_statement(
         ),
         bindings: StatementBindings::Named(vec![
             text_binding("@target", target.text().as_str()),
-            text_binding("@source", source.text().as_str()),
+            text_binding("@source", &source.address()),
             text_binding("@event", source_event_id),
             ("@recovering".into(), i64::from(recovering).into()),
             text_binding("@now", WireInstant::now().as_str()),
@@ -100,7 +162,7 @@ pub fn attempt_statement(held: &HeldMessage, reserve: bool) -> WriteStatement {
         ),
         bindings: StatementBindings::Named(vec![
             text_binding("@target", held.send.target_session_id.text().as_str()),
-            text_binding("@source", held.source_session_id.text().as_str()),
+            text_binding("@source", &held.source.address()),
             text_binding("@event", &held.source_event_id),
             ("@previous".into(), previous.into()),
             ("@next".into(), next.into()),
@@ -192,7 +254,7 @@ fn check_route(
         || first.source_session_id != latest.source_session_id
         || first.target_session_id != latest.target_session_id
         || first.receiver_conversation != latest.receiver_conversation
-        || first.is_terminal_caller != latest.is_terminal_caller
+        || first.sender_origin != latest.sender_origin
         || first.is_terminal_target != latest.is_terminal_target
         || first.by_person != latest.by_person
     {
@@ -307,13 +369,14 @@ pub fn next_held(reader: &Connection, target: SessionId) -> rusqlite::Result<Opt
         .optional()
 }
 
-/// Both directions of a pair's outstanding sends, or all of a session's for a purge.
+/// Both directions of a pair's outstanding sends, an external sender's deliveries,
+/// or all of a session's for a purge. Fails on a store error.
 pub fn held_for(
     reader: &Connection,
     session_id: SessionId,
-    peer: Option<SessionId>,
+    source: Option<MessageSource>,
 ) -> rusqlite::Result<Vec<HeldMessage>> {
-    let peer = peer.map(|id| id.to_string());
+    let peer = source.map(MessageSource::address);
     reader
         .prepare_cached(
             "SELECT q.source_event_id, q.source_session_id,
@@ -341,12 +404,16 @@ pub fn queued_targets(reader: &Connection) -> rusqlite::Result<Vec<SessionId>> {
 }
 
 fn held_message(row: &Row<'_>) -> rusqlite::Result<HeldMessage> {
+    let send: SessionMessageUpdatedPayload =
+        text_column(row, 2, |text| serde_json::from_str(&text))?;
     Ok(HeldMessage {
         source_event_id: row.get(0)?,
         handed_over: row.get(3)?,
         attempts: row.get(4)?,
-        source_session_id: text_column(row, 1, |text| SessionId::new(&text))?,
-        send: text_column(row, 2, |text| serde_json::from_str(&text))?,
+        source: text_column(row, 1, |text| {
+            MessageSource::restore(&text, send.sender_origin)
+        })?,
+        send,
     })
 }
 

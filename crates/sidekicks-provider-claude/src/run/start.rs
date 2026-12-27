@@ -16,6 +16,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionWebhookId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -111,10 +112,11 @@ pub(crate) enum ClaudeDaemonTurnOpening {
         inbox: std::path::PathBuf,
         /// The complete user frame under the sender's own id.
         frame: serde_json::Value,
+        /// The subscription and delivery to check against the opened process.
+        webhook: Option<(SessionWebhookId, QueueItemId)>,
     },
-    /// Words the daemon tells the session's live, awake process only: with none live or the
-    /// session asleep, the turn is refused `NoLiveSession` before anything wakes, opens or is
-    /// written, and so is one whose process is let go before its binding, which opens none.
+    /// Only the live, awake initiating process can receive this narration.
+    /// An absent process fails before any wake or write.
     Narration {
         /// The process and account that started the command.
         target: ClaudeNarrationTarget,

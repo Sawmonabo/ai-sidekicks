@@ -6,13 +6,12 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Request, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse as _, Response},
     routing::post,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -52,13 +51,19 @@ use crate::engine::WorkflowEngine;
 use crate::engine::ports::PortError;
 use crate::not_found::WorkflowNotFound;
 
-mod intake;
+pub(super) mod intake;
 mod receipts;
 
-use intake::{Payload, WebhookDigest};
+use intake::{Payload, SessionHookOutcome, SessionHooks, WebhookDigest};
 pub(super) use receipts::Receipt;
 
 type Reply = (StatusCode, Json<Value>);
+
+#[derive(Clone, Copy)]
+enum Route {
+    Workflow,
+    Session,
+}
 
 struct Target {
     id: WorkflowDefinitionId,
@@ -78,6 +83,7 @@ pub(super) struct Call {
 #[derive(Clone)]
 pub(super) struct Endpoint {
     engine: Arc<WorkflowEngine>,
+    sessions: Arc<dyn SessionHooks>,
     commands: mpsc::Sender<Command>,
     pool: Arc<DatabaseReadPool>,
     finished: watch::Receiver<()>,
@@ -97,6 +103,7 @@ impl Endpoint {
     ) -> Self {
         Self {
             engine: Arc::clone(&services.engine),
+            sessions: Arc::clone(&services.session_hooks),
             pool: Arc::clone(&services.pool),
             commands,
             finished,
@@ -144,7 +151,14 @@ pub(super) async fn listen<Configuration: Send + Sync + 'static>(
                     ..endpoint.clone()
                 };
                 let app = Router::new()
-                    .route("/hooks/{id}", post(receive))
+                    .route(
+                        "/hooks/{id}",
+                        post(receive).layer(Extension(Route::Workflow)),
+                    )
+                    .route(
+                        "/session-hooks/{id}",
+                        post(receive).layer(Extension(Route::Session)),
+                    )
                     .with_state(Arc::new(active));
                 let serve = axum::serve(listener, app)
                     .with_graceful_shutdown(shutdown.clone().cancelled_owned());
@@ -220,18 +234,19 @@ pub(super) async fn listen<Configuration: Send + Sync + 'static>(
 
 async fn receive(
     State(endpoint): State<Arc<Endpoint>>,
+    Extension(route): Extension<Route>,
     Path(id): Path<String>,
     request: Request,
 ) -> Response {
     let unavailable = || empty(StatusCode::SERVICE_UNAVAILABLE);
     let reply = tokio::select! {
         ()=endpoint.stop.cancelled()=>unavailable(),
-        response=respond(&endpoint,id,request)=>match response{
+        response=respond(&endpoint,route,id,request)=>match response{
             Ok(reply)=>reply,
             Err(error)=>{
                 tracing::error!(
                     error = error.as_ref() as &(dyn Error + 'static),
-                    "a workflow webhook could not answer"
+                    "a webhook could not answer"
                 );
                 unavailable()
             }
@@ -250,11 +265,45 @@ fn empty(status: StatusCode) -> Reply {
     (status, Json(json!({})))
 }
 
-async fn respond(endpoint: &Endpoint, id: String, request: Request) -> Result<Reply, PortError> {
-    let Ok(intake) = endpoint.requests.try_acquire() else {
+async fn respond(
+    endpoint: &Endpoint,
+    route: Route,
+    id: String,
+    request: Request,
+) -> Result<Reply, PortError> {
+    let Ok(intake) = Arc::clone(&endpoint.requests).try_acquire_owned() else {
         return Ok(empty(StatusCode::TOO_MANY_REQUESTS));
     };
     let digest = WebhookDigest::from_headers(request.headers());
+    if let Route::Session = route {
+        let Some(deliver) = Arc::clone(&endpoint.sessions)
+            .authenticate(&id, &digest)
+            .await?
+        else {
+            return Ok(empty(StatusCode::UNAUTHORIZED));
+        };
+        let payload = match intake::read(request).await {
+            Ok(payload) => payload,
+            Err(status) => return Ok(empty(status)),
+        };
+        let Some(key) = payload.delivery.filter(|_| payload.input.is_object()) else {
+            return Ok(empty(StatusCode::BAD_REQUEST));
+        };
+        // A disconnect or port change must not separate a committed message from
+        // its wake. The same admission bound covers the entire handoff.
+        let outcome = tokio::spawn(async move {
+            let _intake = intake;
+            deliver(key, payload.input).await
+        })
+        .await??;
+        return Ok(empty(match outcome {
+            SessionHookOutcome::Queued => StatusCode::ACCEPTED,
+            SessionHookOutcome::Duplicate => StatusCode::OK,
+            SessionHookOutcome::Conflict => StatusCode::CONFLICT,
+            SessionHookOutcome::Refused => StatusCode::FORBIDDEN,
+            SessionHookOutcome::Invalid => StatusCode::BAD_REQUEST,
+        }));
+    }
     let Some(target) = endpoint.authenticate(id, digest).await? else {
         return Ok(unauthorized());
     };
@@ -329,11 +378,7 @@ pub(super) async fn rotate(
     request: WorkflowWebhookTokenRotateRequest,
 ) -> Result<WorkflowWebhookTokenRotateResponse, HandlerError> {
     let definition_id = request.definition_id;
-    let mut random = [0; 32];
-    getrandom::fill(&mut random)
-        .map_err(|error| HandlerError::Internal(error.to_string().into()))?;
-    let token = URL_SAFE_NO_PAD.encode(random);
-    let digest = WebhookDigest::of(&token);
+    let (token, digest) = WebhookDigest::issue().map_err(HandlerError::Internal)?;
     let created_at = WireInstant::now();
     let generation_id = WorkflowWebhookGenerationId::try_from(mint_uuid_v7())
         .expect("a minted UUID is a webhook generation id");

@@ -14,6 +14,7 @@ pub mod paused_queue;
 pub mod reminders;
 pub mod schema;
 pub mod waits;
+pub mod webhooks;
 
 /// Why a messaging store did not read or keep what it was asked; a refused write keeps nothing.
 #[derive(Debug, thiserror::Error)]

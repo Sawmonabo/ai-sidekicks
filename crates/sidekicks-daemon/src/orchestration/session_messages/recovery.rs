@@ -12,6 +12,7 @@ use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, Termin
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
 };
+use sidekicks_session::messaging::paused_queue::MessageSource;
 use sidekicks_session::messaging::paused_queue::receiver_record;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -70,7 +71,7 @@ impl SessionMessageService {
     pub(super) async fn recover_sends(&self) -> Result<(), SessionSendError> {
         let mut pending = Vec::new();
         for send in self.outstanding().await? {
-            let sender = SessionId::new(&send.source_session_id)
+            let sender = MessageSource::restore(&send.source_session_id, send.sender_origin)
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
             let context = self.restore_sender(sender, &send).await?;
             if !send.is_terminal_target
@@ -113,7 +114,10 @@ impl SessionMessageService {
                             }
                         }
                     }
-                    if send.state == SessionMessageState::Delivered && send.starts_turn {
+                    if send.state == SessionMessageState::Delivered
+                        && send.starts_turn
+                        && matches!(send.content, Some(SessionMessageKind::Message { .. }))
+                    {
                         if let Some(run) = send.receiver_run_id
                             && let Some(SessionMessageKind::Message { hop_chain, .. }) =
                                 &send.content
@@ -194,6 +198,9 @@ impl SessionMessageService {
         }
         let receipt = match receipt {
             Some(receipt) => receipt,
+            None if !self.sender_allowed(&context, send, id).await? => {
+                SessionMessageReceipt::Absent
+            }
             None => self.provider_receipt(&context, kind, id, opening).await?,
         };
         let reading = match receipt {

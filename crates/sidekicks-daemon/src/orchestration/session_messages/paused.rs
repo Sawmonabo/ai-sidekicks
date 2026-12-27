@@ -1,6 +1,7 @@
 //! A session's pause, delivery and resume share a gate. New sends cannot pass the queue's
 //! head, and a provider reading cannot overtake the event declaring the send.
 
+mod drain;
 mod events;
 
 use std::sync::Arc;
@@ -16,8 +17,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
     SessionMessageTarget,
@@ -27,9 +26,9 @@ use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::links::recorded::{RecordedSessionLink, recorded_session_link_statement};
 use sidekicks_session::messaging::exchanges::{composer_statements, count_message_statement};
 use sidekicks_session::messaging::paused_queue::{
-    HeldMessage, PausedMessages, attempt_statement, delivered_statement, enqueue_statement,
-    has_message_body, held_for, is_open_send, next_held, open_send_statement, open_sends,
-    queued_targets, read_open_send,
+    HeldMessage, MessageSource, PausedMessages, delivered_statement, enqueue_statement,
+    has_message_body, held_for, is_open_send, open_send_statement, open_sends, queued_targets,
+    read_open_send,
 };
 use sidekicks_session::queue_store::{session_takes_messages, session_takes_messages_statement};
 use sidekicks_session::run::read::{LiveRun, RunStateReader};
@@ -51,8 +50,8 @@ use crate::orchestration::session_directory::{SessionDirectoryEntry, SessionDire
 pub(super) type MessageAppend = (UnsequencedEventEnvelope, EventLogAppendOptions);
 
 #[derive(Clone, Copy)]
-enum Progress<'a> {
-    Initial(Option<&'a WriteStatement>),
+pub(super) enum Progress<'a> {
+    Initial(&'a [WriteStatement]),
     Pending(&'a ToolSender),
     Continued(&'a HeldMessage),
     Reading(&'a str),
@@ -92,7 +91,7 @@ impl SessionMessageService {
             })
             .await?;
         for send in &sends {
-            let source = SessionId::new(&send.source_session_id)
+            let source = MessageSource::restore(&send.source_session_id, send.sender_origin)
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
             self.publish_progress(
                 &SendContext::restored(source, send),
@@ -129,7 +128,7 @@ impl SessionMessageService {
                     .filter(|item| !item.handed_over && item.send.target_session_id == target)
                 {
                     self.publish_progress(
-                        &SendContext::restored(held.source_session_id, &held.send),
+                        &SendContext::restored(held.source, &held.send),
                         SessionMessageState::Queued,
                         None,
                         true,
@@ -213,13 +212,12 @@ impl SessionMessageService {
         }
         // The result belongs to the calling session, even for a question on another session.
         let context = SendContext {
-            sender_session_id: session,
+            source: MessageSource::Hosted(session),
             target_session_id: session,
             sender_name: delivery.sender_name.clone(),
             target_name: session.to_string(),
             selected_conversation: None,
             is_terminal_target: false,
-            is_terminal_caller: false,
             run_id: Some(run),
             tool_call_id: None,
             waiting: false,
@@ -227,8 +225,13 @@ impl SessionMessageService {
             composer_attachments: Vec::new(),
         };
         let send = payload_of(delivery, &context, SessionMessageState::Queued, None);
-        self.write_move(send, &context, None, Progress::Initial(receipt))
-            .await?;
+        self.write_move(
+            send,
+            &context,
+            None,
+            Progress::Initial(receipt.map_or(&[], std::slice::from_ref)),
+        )
+        .await?;
         if !self.paused(session).await? {
             self.drain_running(session).await?;
             let _subscribers = self.incoming.send(session);
@@ -294,7 +297,11 @@ impl SessionMessageService {
         // After the driver accepts the message its receipt belongs to the delivery.
         let progress = match sender {
             Some(held) if result != SessionMessageSent::Sent => Progress::Pending(held),
-            _ => Progress::Initial(sender.and_then(|sender| sender.wait.as_ref())),
+            _ => Progress::Initial(
+                sender
+                    .and_then(|sender| sender.wait.as_ref())
+                    .map_or(&[], std::slice::from_ref),
+            ),
         };
         let created_at = self.write_move(send, context, None, progress).await?;
         if result == SessionMessageSent::Queued {
@@ -325,7 +332,10 @@ impl SessionMessageService {
                     .selected_conversation
                     .is_none_or(|reference| entry.reference() == Some(reference))
                 && (!matches!(kind, SessionMessageKind::Message { .. })
-                    || !entry.identifies(&context.sender_session_id))
+                    || context
+                        .source
+                        .peer_id()
+                        .is_some_and(|source| !entry.identifies(&source)))
         })
     }
 
@@ -339,12 +349,13 @@ impl SessionMessageService {
         let target = context.target_session_id;
         let listing = self.directory.read_entries().await?;
         if new_message && context.composer_mentions.is_some() {
-            self.require_writer(context.sender_session_id).await?;
+            self.require_writer(context.source.peer_id().ok_or(SessionSendError::Denied)?)
+                .await?;
         }
         if !context.is_terminal_target {
             if new_message {
                 self.require_writer(target).await?;
-            } else if !self.can_drain(target).await? {
+            } else if !self.can_drain(target, context.source).await? {
                 return Ok(SessionMessageSent::Queued);
             }
         }
@@ -371,141 +382,6 @@ impl SessionMessageService {
         Ok(result)
     }
 
-    async fn drain(&self, target: SessionId) -> Result<(), SessionSendError> {
-        if self.accepting(target).await? && !self.paused(target).await? {
-            self.drain_running(target).await?;
-        }
-        Ok(())
-    }
-
-    pub(super) async fn drain_running(&self, target: SessionId) -> Result<(), SessionSendError> {
-        while !self.stop.is_cancelled() {
-            let next = self
-                .directory
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    next_held(reader, target).map_err(SessionSendError::from)
-                })
-                .await?;
-            let Some(held) = next else { break };
-            if held.send.target_session_id != target
-                || held.send.source_session_id != held.source_session_id.text().as_str()
-            {
-                return Err(SessionSendError::Internal(
-                    "The queued message belongs to another exchange.".into(),
-                ));
-            }
-            if !self.can_drain(target).await? {
-                break;
-            }
-            let context = self
-                .restore_sender(held.source_session_id, &held.send)
-                .await?;
-            let delivery = SessionMessageDelivery {
-                target: SessionMessageTarget::Hosted(target),
-                message_id: QueueItemId::new(&held.send.message_id)
-                    .map_err(|error| SessionSendError::Internal(Box::new(error)))?,
-                sender: context.sender(),
-                sender_name: held.send.source_name.clone(),
-                attachments: held.send.attachments.clone(),
-                kind: held.send.content.clone().ok_or_else(|| {
-                    SessionSendError::Internal("a queued send has no contents".into())
-                })?,
-            };
-            let mut send = held.send.clone();
-            if held.attempts > 0 {
-                // A restart can lose a provider answer even before the handoff
-                // event commits. Never treat a failed lookup as an absent id.
-                let listing = self.directory.read_entries().await?;
-                let Some(entry) = Self::recipient(&listing, &context, &delivery.kind) else {
-                    if !self.can_drain(target).await? {
-                        break;
-                    }
-                    send.state = SessionMessageState::NotDelivered;
-                    send.reason =
-                        Some("The original receiving conversation could not be verified.".into());
-                    self.write_move(send, &context, None, Progress::Continued(&held))
-                        .await?;
-                    continue;
-                };
-                let driver = self.directory.providers.lookup(&entry.provider)?;
-                let lookup = driver
-                    .find_taken_messages(FindTakenMessagesParams {
-                        session_id: target,
-                        run_id: send.receiver_run_id,
-                        message_ids: vec![delivery.message_id],
-                    })
-                    .await;
-                match lookup {
-                    Ok(result) if result.taken == [delivery.message_id] => {
-                        send.state = SessionMessageState::Delivered;
-                    }
-                    Ok(result)
-                        if result.unreadable.is_empty()
-                            && result.taken.is_empty()
-                            && held.attempts == 1 => {}
-                    Ok(_) => {
-                        send.state = SessionMessageState::NotDelivered;
-                        send.reason = Some("The provider could not confirm delivery.".to_owned());
-                    }
-                    Err(error) => {
-                        tracing::warn!(error = &error as &(dyn std::error::Error + 'static), session_id = %target, "could not verify a queued message");
-                        send.state = SessionMessageState::NotDelivered;
-                        send.reason = Some("The provider could not confirm delivery.".to_owned());
-                    }
-                }
-                if matches!(
-                    send.state,
-                    SessionMessageState::Delivered | SessionMessageState::NotDelivered
-                ) {
-                    self.write_move(send, &context, None, Progress::Continued(&held))
-                        .await?;
-                    continue;
-                }
-                if !self.can_drain(target).await? {
-                    break;
-                }
-            }
-            self.writer
-                .write(vec![attempt_statement(&held, true)])
-                .await
-                .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
-            self.states.open(&delivery, context.clone(), None);
-            match self.hand_over(delivery, &context, None, false).await {
-                Ok(SessionMessageSent::Queued) => {
-                    self.states.close(&send.message_id);
-                    self.writer
-                        .write(vec![attempt_statement(&held, false)])
-                        .await
-                        .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
-                    break;
-                }
-                Ok(result) => (send.state, send.reason) = initial_state(&result),
-                Err(error @ SessionSendError::Driver(DriverError::Unanswered(_))) => {
-                    // A transport failure can come after the provider took the message.
-                    // Keep its original id for the history check on the next drain.
-                    self.states.close(&send.message_id);
-                    tracing::warn!(
-                        error = &error as &(dyn std::error::Error + 'static),
-                        session_id = %target,
-                        "could not confirm a message, leaving it queued"
-                    );
-                    break;
-                }
-                Err(error) => {
-                    send.state = SessionMessageState::NotDelivered;
-                    send.reason = Some(error.to_string());
-                }
-            }
-            if send.state != SessionMessageState::Sent {
-                self.states.close(&send.message_id);
-            }
-            self.write_move(send, &context, None, Progress::Continued(&held))
-                .await?;
-        }
-        Ok(())
-    }
-
     /// Record an answer a provider's held call consumed without starting another turn.
     pub(super) async fn record_held_reply(
         &self,
@@ -514,7 +390,7 @@ impl SessionMessageService {
     ) -> Result<(), SessionSendError> {
         let _hold = self.deliveries.acquire(context.target_session_id).await;
         let send = payload_of(delivery, context, SessionMessageState::Delivered, None);
-        self.write_move(send, context, None, Progress::Initial(None))
+        self.write_move(send, context, None, Progress::Initial(&[]))
             .await?;
         Ok(())
     }
@@ -530,7 +406,7 @@ impl SessionMessageService {
         let target = context.target_session_id;
         let _hold = self
             .deliveries
-            .acquire_all([context.sender_session_id, target])
+            .acquire_all(context.source.peer_id().into_iter().chain([target]))
             .await;
         let message_id = change.message_id.clone();
         let pending = self
@@ -542,7 +418,9 @@ impl SessionMessageService {
             .await?;
         let Some((event_id, mut send)) = pending else {
             // A reply still in flight when an exchange was interrupted cannot restart it.
-            return Ok(context.is_terminal_caller && context.is_terminal_target);
+            return Ok(
+                matches!(context.source, MessageSource::Terminal(_)) && context.is_terminal_target
+            );
         };
         send.state = change.state;
         send.reason.clone_from(&change.reason);
@@ -553,10 +431,10 @@ impl SessionMessageService {
             send.turn_record.clone_from(&change.turn_record);
         }
         if send.target_session_id != target
-            || send.source_session_id != context.sender_session_id.to_string()
+            || send.source_session_id != context.source.address()
             || send.receiver_conversation != context.selected_conversation
             || send.is_terminal_target != context.is_terminal_target
-            || send.is_terminal_caller != context.is_terminal_caller
+            || send.sender_origin != context.source.origin()
         {
             return Ok(false);
         }
@@ -569,14 +447,18 @@ impl SessionMessageService {
         Ok(true)
     }
 
-    async fn write_move(
+    pub(super) async fn write_move(
         &self,
-        send: SessionMessageUpdatedPayload,
+        mut send: SessionMessageUpdatedPayload,
         context: &SendContext,
         receiver_run_id: Option<RunId>,
         progress: Progress<'_>,
     ) -> Result<WireInstant, SessionSendError> {
-        let source = context.sender_session_id;
+        if matches!(context.source, MessageSource::Webhook(_)) && send.reason.is_some() {
+            // Provider diagnostics can contain an echo of the external payload.
+            send.reason = Some("The original conversation could not accept this event.".into());
+        }
+        let source = context.source.peer_id();
         let target = context.target_session_id;
         let initial = matches!(progress, Progress::Initial(_) | Progress::Pending(_));
         let arrival = (!initial
@@ -591,7 +473,10 @@ impl SessionMessageService {
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, SessionSendError>((
-                    session_exists(reader, &source)?,
+                    match source {
+                        Some(id) => session_exists(reader, &id)?,
+                        None => false,
+                    },
                     session_exists(reader, &target)?,
                     match arrival {
                         Some(id) => has_message_body(reader, target, &id)?,
@@ -600,9 +485,9 @@ impl SessionMessageService {
                 ))
             })
             .await?;
-        let sender = !context.is_terminal_caller && sender_exists;
+        let sender = matches!(context.source, MessageSource::Hosted(_)) && sender_exists;
         let receiver =
-            !context.is_terminal_target && receiver_exists && (!sender || source != target);
+            !context.is_terminal_target && receiver_exists && (!sender || source != Some(target));
         let mut events = self.delivery_events(
             &send,
             sender,
@@ -612,9 +497,12 @@ impl SessionMessageService {
             already_recorded,
         )?;
         let Some((envelope, options)) = events.first_mut() else {
-            if context.is_terminal_caller
+            if matches!(context.source, MessageSource::Webhook(_)) {
+                return Err(SessionSendError::Denied);
+            }
+            if matches!(context.source, MessageSource::Terminal(_))
                 && context.is_terminal_target
-                && let Progress::Initial(Some(wait)) = progress
+                && let Progress::Initial([wait]) = progress
             {
                 self.writer
                     .write(vec![wait.clone()])
@@ -631,6 +519,7 @@ impl SessionMessageService {
                 send.state,
                 SessionMessageState::Sent | SessionMessageState::Queued
             )
+            && let Some(source) = source
             && let Some(mentions) = &context.composer_mentions
         {
             let occurred_at = created_at.as_str();
@@ -660,7 +549,7 @@ impl SessionMessageService {
         }
         let event_id = match progress {
             Progress::Initial(receipt) => {
-                writes.extend(receipt.cloned());
+                writes.extend_from_slice(receipt);
                 envelope.id.as_str()
             }
             Progress::Pending(tool) => {
@@ -686,7 +575,7 @@ impl SessionMessageService {
             // Only recovery of a lost answer transfers a pending reservation.
             writes.push(enqueue_statement(
                 target,
-                source,
+                context.source,
                 event_id,
                 matches!(progress, Progress::Recovering(_)),
             ));
@@ -714,7 +603,12 @@ impl SessionMessageService {
             ) => true,
             _ => false,
         };
-        if count && sender && receiver && !send.by_person {
+        if count
+            && sender
+            && receiver
+            && !send.by_person
+            && let Some(source) = source
+        {
             writes.push(count_message_statement(
                 source,
                 target,
@@ -738,7 +632,7 @@ impl SessionMessageService {
                 EventAppendError::Canceled => SessionSendError::Denied,
                 other => SessionSendError::Event(other.into()),
             })?;
-        self.list_feed.refresh([source, target]);
+        self.list_feed.refresh(source.into_iter().chain([target]));
         if sender {
             if matches!(progress, Progress::Continued(_))
                 && matches!(
@@ -774,10 +668,12 @@ impl SessionMessageService {
         initial: bool,
         open: bool,
     ) {
-        if let (Some(run_id), Some(tool_call_id)) = (context.run_id, &context.tool_call_id) {
+        if let (MessageSource::Hosted(session_id), Some(run_id), Some(tool_call_id)) =
+            (context.source, context.run_id, &context.tool_call_id)
+        {
             self.run_states.publish_session_send(
                 RunSessionSend {
-                    session_id: context.sender_session_id,
+                    session_id,
                     run_id,
                     tool_call_id: tool_call_id.clone(),
                     peer_session_id: context.target_session_id,
@@ -824,7 +720,7 @@ fn initial_state(result: &SessionMessageSent) -> (SessionMessageState, Option<St
     }
 }
 
-fn payload_of(
+pub(super) fn payload_of(
     delivery: SessionMessageDelivery,
     context: &SendContext,
     state: SessionMessageState,
@@ -832,12 +728,12 @@ fn payload_of(
 ) -> SessionMessageUpdatedPayload {
     SessionMessageUpdatedPayload {
         message_id: delivery.message_id.to_string(),
-        source_session_id: context.sender_session_id.to_string(),
+        source_session_id: context.source.address(),
         target_session_id: context.target_session_id,
         source_name: context.sender_name.clone(),
         target_name: context.target_name.clone(),
         waiting: context.waiting,
-        is_terminal_caller: context.is_terminal_caller,
+        sender_origin: context.source.origin(),
         receiver_conversation: context.selected_conversation,
         is_terminal_target: context.is_terminal_target,
         starts_turn: false,

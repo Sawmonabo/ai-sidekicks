@@ -3,6 +3,7 @@
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionMessageOrigin;
 use sidekicks_contracts::session::messaging::{
     SessionMessageKind, SessionMessageState, SessionMessageUpdatedPayload,
 };
@@ -46,7 +47,7 @@ impl SessionMessageService {
             source_name: arrival.from_name.unwrap_or(arrival.from),
             target_session_id: target,
             target_name: target.to_string(),
-            is_terminal_caller: true,
+            sender_origin: SessionMessageOrigin::Terminal,
             is_terminal_target: false,
             starts_turn: arrival.is_turn_start,
             receiver_run_id: arrival.run_id,

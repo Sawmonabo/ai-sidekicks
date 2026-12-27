@@ -261,6 +261,16 @@ impl QueueItemReader<'_> {
             .optional()
     }
 
+    /// An event arriving from outside may only open a fresh daemon turn. The
+    /// same checks run atomically when that turn is queued.
+    pub fn can_start_daemon_turn(&self, session_id: &SessionId) -> rusqlite::Result<bool> {
+        Ok(self.read_live_lead_run(session_id)?.is_none()
+            && !self
+                .reader
+                .prepare(&CONTINUE_WAITING_SQL)?
+                .exists([session_id.text().as_str()])?)
+    }
+
     /// The session's current lead run and its state: its newest, but one whose start failed before
     /// it ran leaves the run before it current; `None` before its first run.
     pub fn read_current_lead_run(

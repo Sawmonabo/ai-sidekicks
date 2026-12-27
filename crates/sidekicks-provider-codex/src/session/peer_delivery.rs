@@ -25,7 +25,8 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingResolver, DaemonTurnProcess, RunToolBoundary, SteerTurnEndedError,
 };
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSent, message_with_files,
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
+    message_with_files, webhook_text,
 };
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::port::run_host::RunHost;
@@ -52,6 +53,41 @@ use crate::session::controls::IdleApproval;
 use crate::session::errors::CodexError;
 use crate::session::inbound::CodexSessionCall;
 use crate::session::slots::CodexSessionSlots;
+
+/// The grant stays with this exact input through every turn admission wait.
+#[derive(Clone)]
+pub(crate) struct CodexWebhook {
+    readings: Arc<dyn SessionMessageReadingPublisher>,
+    subscription_id: sidekicks_contracts::session::messaging::SessionWebhookId,
+    message_id: QueueItemId,
+}
+
+impl CodexWebhook {
+    /// Recheck the final thread and payer after any account switch or configuration fork.
+    pub(crate) fn verify(
+        &self,
+        record: &crate::session::state::CodexSessionRecord,
+        run_id: RunId,
+    ) -> futures::future::BoxFuture<'_, Result<(), CodexError>> {
+        let allowed = self.readings.verify_webhook(
+            sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff {
+                subscription_id: self.subscription_id,
+                message_id: self.message_id,
+                session_id: record.session_id,
+                account_id: record.provider_account_id.clone(),
+                native: record.thread_id.clone(),
+            },
+        );
+        async move {
+            if allowed.await.map_err(CodexError::Driver)? {
+                Ok(())
+            } else {
+                Err(CodexError::TurnWithdrawn { run_id })
+            }
+        }
+        .boxed()
+    }
+}
 
 /// What the delivery acts through, all shared by every session of the driver.
 pub(crate) struct CodexPeerDeliveryDependencies {
@@ -129,16 +165,20 @@ impl CodexPeerDelivery {
         delivery: SessionMessageDelivery,
     ) -> Result<SessionMessageSent, DriverError> {
         let message = Arc::new(delivery);
+        let webhook = matches!(message.sender, SessionMessageSender::Webhook(_));
         let is_behind_held = {
             let mut held = lock(&self.held);
             // A delivery comes only once the session's pause is over.
-            if let Some(session) = held.get_mut(&session_id) {
+            if !webhook && let Some(session) = held.get_mut(&session_id) {
                 session.is_paused = false;
             }
             held.get(&session_id)
                 .is_some_and(|session| !session.messages.is_empty() || session.is_awaiting_idle)
         };
         // Kept in send order: a message never overtakes one held before it.
+        if is_behind_held && webhook {
+            return Ok(SessionMessageSent::Queued);
+        }
         if is_behind_held {
             self.hold(session_id, VecDeque::from([message]), HeldPlace::Last);
             return Ok(SessionMessageSent::Sent);
@@ -148,6 +188,9 @@ impl CodexPeerDelivery {
             .await
         {
             Ok(_run_id) => Ok(SessionMessageSent::Sent),
+            Err(CodexError::SessionTurnInFlight { .. }) if webhook => {
+                Ok(SessionMessageSent::Queued)
+            }
             Err(CodexError::SessionTurnInFlight { .. }) => {
                 self.hold(session_id, VecDeque::from([message]), HeldPlace::Last);
                 Ok(SessionMessageSent::Sent)
@@ -438,6 +481,7 @@ impl CodexPeerDelivery {
                     admission.execution_posture,
                 )
             };
+        let readings = Arc::clone(&self.dependencies.readings);
         let sent = Arc::clone(&self.dependencies.sent);
         let bindings = Arc::clone(&self.dependencies.daemon_turn_bindings);
         let run_start = Arc::clone(&self.dependencies.run_start);
@@ -453,6 +497,7 @@ impl CodexPeerDelivery {
                 let run_start = Arc::clone(&run_start);
                 let sent = Arc::clone(&sent);
                 let input = input.clone();
+                let readings = Arc::clone(&readings);
                 async move {
                     let process = match &input {
                         IdleTurn::Message(_) => DaemonTurnProcess::OpenWhenAbsent,
@@ -469,6 +514,17 @@ impl CodexPeerDelivery {
                                 .map_err(DriverError::from)?;
                         }
                         IdleTurn::Message(message) => {
+                            let webhook = if let SessionMessageSender::Webhook(subscription_id) =
+                                &message.sender
+                            {
+                                Some(CodexWebhook {
+                                    readings: Arc::clone(readings.require_port()?),
+                                    subscription_id: *subscription_id,
+                                    message_id: message.message_id,
+                                })
+                            } else {
+                                None
+                            };
                             sent.track(session_id, run_id, Arc::clone(&message), true);
                             run_start
                                 .start_run(
@@ -489,7 +545,11 @@ impl CodexPeerDelivery {
                                                 skills: Vec::new(),
                                             },
                                         },
-                                        origin: OutboundTextOrigin::HumanText,
+                                        origin: if webhook.is_some() {
+                                            OutboundTextOrigin::SystemNarration
+                                        } else {
+                                            OutboundTextOrigin::HumanText
+                                        },
                                         model: None,
                                         larger_window: None,
                                         effort: None,
@@ -502,6 +562,7 @@ impl CodexPeerDelivery {
                                         step_bound: binding.step_bound,
                                     },
                                     None,
+                                    webhook,
                                 )
                                 .await
                                 .inspect_err(|_| {
@@ -581,6 +642,7 @@ pub(crate) fn compose_codex_message(
             compose_codex_answer_text(name, sender.expect("an answer names its session"), body)
         }
         SessionMessageKind::TaskResult { body } => body.clone(),
+        SessionMessageKind::Webhook(event) => webhook_text(name, event),
         SessionMessageKind::WakeUp(end) => {
             compose_codex_wake_up_text(name, sender.expect("a wait names its session"), end)
         }

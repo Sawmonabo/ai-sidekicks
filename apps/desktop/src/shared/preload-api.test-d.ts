@@ -140,6 +140,7 @@ type Offenders<T> = Exclude<ContainsForbidden<AllKeys<T>>, CredentialFreeKeys>;
 
 /** Only the person setting up a webhook sees its new token or signing secret. */
 interface ShownOnceKeys {
+  "session.webhooks.create": "token";
   "workflow.webhookToken.rotate": "token";
   "attention.webAddress.update": "signingSecret";
   "attention.webAddress.secret.rotate": "signingSecret";

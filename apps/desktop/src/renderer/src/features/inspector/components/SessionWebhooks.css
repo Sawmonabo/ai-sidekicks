@@ -1,0 +1,22 @@
+.meridian-session-webhooks {
+  overflow-wrap: anywhere;
+}
+
+.meridian-session-webhooks__group,
+.meridian-session-webhooks__group label {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--meridian-space-1);
+}
+
+.meridian-session-webhooks__group {
+  padding-block: var(--meridian-space-2);
+}
+
+.meridian-session-webhooks__group button {
+  justify-self: start;
+}
+
+.meridian-session-webhooks__group code {
+  user-select: text;
+}

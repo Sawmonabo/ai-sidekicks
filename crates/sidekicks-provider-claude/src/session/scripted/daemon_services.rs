@@ -333,6 +333,13 @@ impl MessageTakenListener for RecordingPorts {
 }
 
 impl SessionMessageReadingPublisher for RecordingPorts {
+    fn verify_webhook(
+        &self,
+        _: sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff,
+    ) -> BoxFuture<'_, Result<bool, DriverError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn route_inbox(
         &self,
         _: SessionId,

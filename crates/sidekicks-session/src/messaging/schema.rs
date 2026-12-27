@@ -43,6 +43,28 @@ CREATE TABLE session_exchanges (
 
 CREATE INDEX idx_session_exchanges_peer ON session_exchanges(peer_session_id);
 
+-- Incoming webhooks never share credentials or receivers with workflow triggers.
+-- Replacing a subscription always issues a new id. Only its verifier survives creation.
+CREATE TABLE session_webhooks (
+  id                 TEXT PRIMARY KEY,
+  session_id         TEXT NOT NULL,
+  token_hash         TEXT NOT NULL,
+  source             TEXT NOT NULL,
+  events             TEXT NOT NULL CHECK(json_valid(events)),
+  target             TEXT NOT NULL CHECK(json_valid(target))
+) STRICT;
+
+CREATE INDEX idx_session_webhooks_session ON session_webhooks(session_id);
+
+-- One immutable receipt per accepted key. The original event owns the only body.
+CREATE TABLE session_webhook_receipts (
+  subscription_id    TEXT NOT NULL REFERENCES session_webhooks(id) ON DELETE CASCADE,
+  key_hash           TEXT NOT NULL,
+  payload_hash       TEXT NOT NULL,
+  message_id         TEXT NOT NULL UNIQUE,
+  PRIMARY KEY(subscription_id, key_hash)
+) STRICT;
+
 -- Every message addressed to a paused session, in arrival order, delivered one at a time in that
 -- order when it continues; each row is deleted in the write that records its delivery, so the
 -- table is empty whenever nothing is held.
@@ -51,9 +73,8 @@ CREATE TABLE session_paused_message_queue (
   -- Arrival order at the daemon, per target: a counter, never a time, so two arrivals in one
   -- millisecond keep their order.
   arrival_sequence   INTEGER NOT NULL CHECK (arrival_sequence >= 1),
-  source_session_id  TEXT NOT NULL,     -- the sending session
-  -- The send's own tool event in the sending session's log, which holds the words; no body
-  -- column, so the words are never kept twice.
+  source_session_id  TEXT NOT NULL,     -- the original sender address
+  -- The original event holds the words, on the recipient for external sources.
   source_event_id    TEXT NOT NULL,
   arrived_at         TEXT NOT NULL,
   attempts           INTEGER NOT NULL DEFAULT 0 CHECK (attempts BETWEEN 0 AND 2),

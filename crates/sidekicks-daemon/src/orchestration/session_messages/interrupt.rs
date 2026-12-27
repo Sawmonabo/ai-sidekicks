@@ -13,6 +13,7 @@ use sidekicks_contracts::run::intervention::{
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::messaging::SessionWebhookId;
 use sidekicks_contracts::session::messaging::{SessionExchangeEndedPayload, SessionMessageState};
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -21,8 +22,12 @@ use sidekicks_session::interventions::mint_client_key;
 use sidekicks_session::interventions::service::{
     InterruptAdmission, InterventionError, InterventionReceipt, InterventionService,
 };
+use sidekicks_session::messaging::SessionMessagingError;
 use sidekicks_session::messaging::exchanges::{ExchangePeer, exchanges_of};
-use sidekicks_session::messaging::paused_queue::{HeldMessage, delivered_statement, held_for};
+use sidekicks_session::messaging::paused_queue::{
+    HeldMessage, MessageSource, delivered_statement, held_for,
+};
+use sidekicks_session::messaging::webhooks::Subscription;
 use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::read::{RunStateReader, safe_run_version};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -463,7 +468,11 @@ impl SessionMessageService {
                 if !check.is_current(reader, session)? {
                     return Ok::<_, SessionSendError>(None);
                 }
-                Ok(Some(held_for(reader, session, Some(other))?))
+                Ok(Some(held_for(
+                    reader,
+                    session,
+                    Some(MessageSource::Hosted(other)),
+                )?))
             })
             .await?;
         let Some(held) = held else {
@@ -508,7 +517,7 @@ impl SessionMessageService {
     async fn held_messages(
         &self,
         session: SessionId,
-        peer: Option<SessionId>,
+        peer: Option<MessageSource>,
     ) -> Result<Vec<HeldMessage>, SessionSendError> {
         self.directory
             .pool
@@ -529,6 +538,47 @@ impl SessionMessageService {
             .await
     }
 
+    /// Cancel only work still in the daemon queue. A previously dispatched message
+    /// might already have arrived. Its existing provider receipt remains authoritative.
+    pub(super) async fn withdraw_webhook(
+        &self,
+        session: SessionId,
+        id: SessionWebhookId,
+    ) -> Result<(), SessionSendError> {
+        let pending = self
+            .held_messages(session, Some(MessageSource::Webhook(id)))
+            .await?;
+        let mut events = Vec::new();
+        let mut withdrawal = vec![Subscription::revoke(session, id)];
+        for held in pending.into_iter().filter(|held| {
+            held.source == MessageSource::Webhook(id)
+                && held.send.target_session_id == session
+                && !held.handed_over
+                && held.attempts == 0
+        }) {
+            let mut send = held.send.clone();
+            send.state = SessionMessageState::NotDelivered;
+            send.reason = Some("This webhook was removed.".into());
+            let mut changes = self.delivery_events(&send, false, true, false, None, true)?;
+            withdrawal.push(delivered_statement(&held));
+            events.append(&mut changes);
+        }
+        if let Some((_, options)) = events.first_mut() {
+            options.transactional_prelude.extend(withdrawal);
+            self.log
+                .append_together(events)
+                .await
+                .map_err(SessionEventAppendError::from)?;
+            self.list_feed.refresh([session]);
+        } else {
+            self.writer
+                .write(withdrawal)
+                .await
+                .map_err(SessionMessagingError::from)?;
+        }
+        Ok(())
+    }
+
     async fn discard(
         &self,
         held: Vec<HeldMessage>,
@@ -546,8 +596,8 @@ impl SessionMessageService {
                 }
                 continue;
             }
-            let context = SendContext::restored(message.source_session_id, &message.send);
-            let sender = !context.is_terminal_caller && purged != Some(context.sender_session_id);
+            let context = SendContext::restored(message.source, &message.send);
+            let sender = matches!(context.source, MessageSource::Hosted(id) if purged != Some(id));
             let receiver = !context.is_terminal_target && purged != Some(context.target_session_id);
             let mut send = message.send.clone();
             send.state = SessionMessageState::NotDelivered;
@@ -575,9 +625,9 @@ impl SessionMessageService {
                 .map_err(SessionEventAppendError::from)?;
         }
         for message in held {
-            let context = SendContext::restored(message.source_session_id, &message.send);
+            let context = SendContext::restored(message.source, &message.send);
             self.states.close(&message.send.message_id);
-            if !context.is_terminal_caller && purged != Some(context.sender_session_id) {
+            if matches!(context.source, MessageSource::Hosted(id) if purged != Some(id)) {
                 let delivered = message.send.state == SessionMessageState::Delivered;
                 self.publish_progress(
                     &context,

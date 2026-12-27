@@ -271,7 +271,10 @@ impl CodexDriver {
         } else {
             None
         };
-        parts.run_start.start_run(params, agent_opening).await?;
+        parts
+            .run_start
+            .start_run(params, agent_opening, None)
+            .await?;
         if let Some(goal) = self.agents.take_goal(run_id) {
             let result = parts
                 .goals

@@ -100,6 +100,8 @@ pub(crate) enum CodexTurnKind {
 pub(crate) struct CodexTurnBegin {
     /// A guardian approval can only continue its original conversation.
     pub(crate) approval: Option<Arc<IdleApproval>>,
+    /// The exact external message whose grant must still apply at dispatch.
+    pub(crate) webhook: Option<crate::session::peer_delivery::CodexWebhook>,
     /// The independent opening recorded before any last-minute repair.
     pub(crate) agent_opening: Option<Arc<ProviderSessionHandle>>,
     /// An opening's gate and receipt. Turns of an existing run have no new opening.
@@ -214,14 +216,8 @@ pub(crate) struct CodexRunCallDependencies {
     pub(crate) disposal: Arc<dyn CodexSessionDisposal>,
 }
 
-/// Takes a turn's start on the record, on the session's task: refuses a turn its run withdrew, any
-/// other once the session's close began, so no turn starts between the close's interrupts and its
-/// let-go, one while a turn Codex started by itself runs as a run's or is owed its run's opening,
-/// and a turn the daemon starts while any turn is in flight, since Codex would fold it in; owes a
-/// wait for a held account switch to land, whose login would cut the turn, a wait for the person's
-/// compaction to end, a wait or a fork first where one is owed; else adopts the run's binding,
-/// resolves the turn's output speed against the model's tier list and puts the run first among the
-/// runs whose turn is starting.
+/// Wait out switches, compactions and stopping turns, then adopt the binding and
+/// verify the request against the prepared thread before allowing dispatch.
 pub(crate) async fn begin_codex_turn_start(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexRunCallDependencies,
@@ -399,8 +395,13 @@ pub(crate) async fn begin_codex_turn_start(
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(error);
     }
-    // The account, fork, settings and binding waits have all settled. Only the
-    // authority of this run can release this request, including on a retained agent.
+    // All binding waits have settled. Check the webhook on this exact thread under its payer.
+    if let Some(grant) = begin.webhook
+        && let Err(error) = grant.verify(record, begin.run_id).await
+    {
+        dependencies.adoptions.undo(record, adoption);
+        return CodexTurnBeginAnswer::Refused(error);
+    }
     if !delivery.confirm(begin.run_id, &record.running_posture()) {
         dependencies.adoptions.undo(record, adoption);
         return CodexTurnBeginAnswer::Refused(CodexError::TurnWithdrawn {

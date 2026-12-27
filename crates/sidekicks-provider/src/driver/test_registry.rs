@@ -560,6 +560,13 @@ impl MessageGivenBackListener for RecordedQueue {
 }
 
 impl SessionMessageReadingPublisher for RecordedQueue {
+    fn verify_webhook(
+        &self,
+        _: crate::port::session_message_reading_publisher::WebhookHandoff,
+    ) -> BoxFuture<'_, Result<bool, DriverError>> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn route_inbox(
         &self,
         _: SessionId,

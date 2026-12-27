@@ -184,13 +184,22 @@ pub fn runtime_payer_guard(
     }
 }
 
-/// A fork must still address the selected branch and its exact native handle.
-/// Another branch on this provider can have a newer binding of its own.
-pub(crate) fn fork_binding_guard(
+/// Which properties of a selected binding must remain unchanged through the write.
+pub enum BindingMatch {
+    /// Keep the exact revision used to prepare a provider fork.
+    Revision,
+    /// Keep the account and native handle across harmless metadata updates.
+    Destination,
+}
+
+/// Require the selected branch, account and native handle to still match.
+/// A different branch can have a newer binding on the same provider.
+pub fn selected_binding_guard(
     session_id: &SessionId,
     lead: &SessionLead,
     bound: i64,
     selected: &RuntimeBinding,
+    expected: BindingMatch,
 ) -> WriteStatement {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
@@ -204,7 +213,7 @@ pub(crate) fn fork_binding_guard(
                         WHERE id = @binding)
                  ORDER BY created_at DESC, id DESC LIMIT 1)
              SELECT 1 FROM latest WHERE id = @binding AND payer = @account
-               AND resume_handle = @handle AND updated_at = @updated",
+               AND resume_handle = @handle AND (@updated IS NULL OR updated_at = @updated)",
             *SELECT_AGENT_RUN_IDS_SQL,
         )
     });
@@ -221,7 +230,13 @@ pub(crate) fn fork_binding_guard(
                 selected.spawn_config.provider_account_id.as_str(),
             ),
             nullable_text_binding("@handle", selected.resume_handle.as_deref()),
-            text_binding("@updated", &selected.updated_at),
+            nullable_text_binding(
+                "@updated",
+                match expected {
+                    BindingMatch::Revision => Some(&selected.updated_at),
+                    BindingMatch::Destination => None,
+                },
+            ),
         ]),
         expected_row_count: Some(1),
     }

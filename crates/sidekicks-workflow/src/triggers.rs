@@ -52,6 +52,9 @@ pub(crate) mod schedule;
 mod store;
 mod webhook;
 pub(crate) use store::{disarm_statements, trigger_config_hash};
+pub use webhook::intake::{
+    SessionHookDelivery, SessionHookOutcome, SessionHooks, WebhookDeliveryId, WebhookDigest,
+};
 
 /// Cached reads of definitions, runs, events, held fires, pending cards, paused starts and webhooks.
 pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 10;
@@ -60,6 +63,8 @@ pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 10;
 pub struct TriggerServices {
     /// The daemon's one set of channels to the distributions that own watched paths.
     pub spawner: sidekicks_platforms::Spawner,
+    /// Session subscriptions authenticate and receive events separately from workflow starts.
+    pub session_hooks: Arc<dyn SessionHooks>,
     /// The engine owning this daemon's run admission and start policy.
     pub engine: Arc<WorkflowEngine>,
     /// The durable definitions, cursors and event log.

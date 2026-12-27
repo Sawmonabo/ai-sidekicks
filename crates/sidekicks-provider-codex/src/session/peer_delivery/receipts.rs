@@ -128,7 +128,9 @@ impl CodexPeerMessages {
                 ),
                 Vec::new(),
             ),
-            SessionMessageKind::Reminder { .. } | SessionMessageKind::TaskResult { .. } => {
+            SessionMessageKind::Webhook(_)
+            | SessionMessageKind::Reminder { .. }
+            | SessionMessageKind::TaskResult { .. } => {
                 self.publish(SessionMessageReading::Delivered {
                     message_id,
                     turn_record: None,
@@ -137,9 +139,9 @@ impl CodexPeerMessages {
             }
         };
         let (from, sender_message_id) = match &message.sender {
-            SessionMessageSender::Session(_) | SessionMessageSender::Person(_) => {
-                (&message.sender_name, &message_id)
-            }
+            SessionMessageSender::Session(_)
+            | SessionMessageSender::Person(_)
+            | SessionMessageSender::Webhook(_) => (&message.sender_name, &message_id),
             SessionMessageSender::External {
                 address,
                 message_id,

@@ -47,6 +47,7 @@ mod reminders;
 pub(crate) mod send;
 pub(crate) mod states;
 pub(crate) mod waits;
+pub(crate) mod webhooks;
 
 /// A shared sender and intake for the providers' asynchronous delivery readings.
 pub(crate) struct SessionMessageService {
@@ -66,6 +67,7 @@ pub(crate) struct SessionMessageService {
     pub(crate) deliveries: KeyedLock<SessionId>,
     open_sessions: Arc<OpenSessions>,
     sessions: Weak<ProviderSessions>,
+    queue: Weak<sidekicks_queue::service::RunQueue>,
     waiting_for_writer: std::sync::Mutex<BTreeSet<SessionId>>,
     /// Interrupts an exchange without keeping the session controls alive.
     pub(crate) interventions: Weak<InterventionService>,
@@ -118,6 +120,7 @@ impl SessionMessageService {
             deliveries: KeyedLock::new(),
             open_sessions: Arc::clone(&session.open_sessions),
             sessions: Arc::downgrade(&session.provider_sessions),
+            queue: Arc::downgrade(&session.queue),
             waiting_for_writer: std::sync::Mutex::default(),
             states: SendStates::default(),
             alarm: ArmedInstant::new(scheduler, "session reminders", "session reminders retry"),
@@ -181,9 +184,12 @@ impl SessionMessageService {
             self.follow_delivery(&change.message_id, context, change.turn_record.clone())
                 .await?;
         }
+        let Some(sender) = context.source.peer_id() else {
+            return Ok(());
+        };
         if self.finish_wait(&change).await?
             || context.waiting
-            || context.sender_session_id == context.target_session_id
+            || sender == context.target_session_id
         {
             return Ok(());
         }
@@ -193,7 +199,7 @@ impl SessionMessageService {
             _ => return Ok(()),
         };
         self.arrive(
-            context.sender_session_id,
+            sender,
             context.target_session_id,
             context.target_name.clone(),
             SessionMessageKind::Answer { body },
@@ -207,6 +213,33 @@ impl SessionMessageService {
 }
 
 impl SessionMessageReadingPublisher for SessionMessageService {
+    fn verify_webhook(
+        &self,
+        handoff: sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<bool, sidekicks_provider::driver::contract::error::DriverError>,
+    > {
+        Box::pin(async move {
+            use sidekicks_provider::driver::contract::error::DriverError;
+            let session_id = handoff.session_id;
+            let allowed = self
+                .verify_destination(handoff)
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            // Undo can take the lead while the driver reopens the conversation.
+            if allowed
+                && self
+                    .lead_release(session_id)
+                    .map_err(|error| DriverError::Internal(Box::new(error)))?
+                    .is_some()
+            {
+                return Err(DriverError::SessionTurnInFlight { session_id });
+            }
+            Ok(allowed && !self.stop.is_cancelled())
+        })
+    }
+
     fn route_inbox(
         &self,
         session_id: SessionId,
@@ -243,18 +276,31 @@ impl SessionMessageReadingPublisher for SessionMessageService {
     }
 
     fn publish(&self, reading: SessionMessageReading) {
-        if let SessionMessageReading::Arrived(arrival) = &reading {
-            if let Some(context) = self.states.context(&arrival.message_id)
-                && context.target_session_id != arrival.session_id
+        let reading = if let SessionMessageReading::Arrived(arrival) = reading {
+            let context = self.states.context(&arrival.message_id);
+            if context
+                .as_ref()
+                .is_some_and(|context| context.target_session_id != arrival.session_id)
             {
                 return;
             }
-            crate::daemon::terminal_bridge::verify_arrival(arrival);
-            if let Some(run) = arrival.run_id {
-                self.track_chain(arrival.session_id, run, arrival.hop_chain.clone());
+            if context.is_some_and(|context| context.source.peer_id().is_none()) {
+                // An external event neither answers a wait nor starts a peer exchange.
+                SessionMessageReading::Delivered {
+                    message_id: arrival.message_id,
+                    turn_record: None,
+                }
+            } else {
+                crate::daemon::terminal_bridge::verify_arrival(&arrival);
+                if let Some(run) = arrival.run_id {
+                    self.track_chain(arrival.session_id, run, arrival.hop_chain.clone());
+                }
+                let _subscribers = self.incoming.send(arrival.session_id);
+                SessionMessageReading::Arrived(arrival)
             }
-            let _subscribers = self.incoming.send(arrival.session_id);
-        }
+        } else {
+            reading
+        };
         let Some(service) = self.own.upgrade() else {
             return;
         };

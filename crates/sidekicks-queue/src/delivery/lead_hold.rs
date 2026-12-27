@@ -243,7 +243,7 @@ impl QueueDelivery {
 
     /// The signal of the holds on the lead of `session_id`, which sends nothing and closes once
     /// the last of them let go; `None` when none holds it.
-    pub(crate) fn lead_release(&self, session_id: SessionId) -> Option<watch::Receiver<()>> {
+    pub fn lead_release(&self, session_id: SessionId) -> Option<watch::Receiver<()>> {
         self.lock_state()
             .lead_holds
             .get(&session_id)

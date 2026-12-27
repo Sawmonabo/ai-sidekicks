@@ -1,6 +1,7 @@
 //! A send's later results travel with the sender's next provider input. The durable queue is
 //! written with the event. Only the senders that have work need a read at a tool boundary.
 
+use sidekicks_session::messaging::paused_queue::MessageSource;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -87,7 +88,7 @@ impl SessionMessageService {
                 "INSERT INTO session_delivery_notes (session_id, note) VALUES (@sessionId, @note)",
             ),
             bindings: StatementBindings::Named(vec![
-                text_binding("@sessionId", context.sender_session_id.text().as_str()),
+                text_binding("@sessionId", context.source.peer_id()?.text().as_str()),
                 text_binding("@note", &result.to_string()),
             ]),
             expected_row_count: Some(1),
@@ -100,7 +101,9 @@ impl SessionMessageService {
             state,
             SessionMessageState::Sent | SessionMessageState::Replied
         ) {
-            self.notes.mark(context.sender_session_id);
+            if let MessageSource::Hosted(sender) = context.source {
+                self.notes.mark(sender);
+            }
         }
     }
 

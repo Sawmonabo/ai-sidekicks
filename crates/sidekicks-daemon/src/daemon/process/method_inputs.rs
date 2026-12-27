@@ -362,6 +362,7 @@ pub(crate) async fn register_method_inputs(
             records: Arc::clone(&orphan_guard) as _,
             execution_postures: Arc::clone(&providers.execution_postures),
         }),
+        session_messages.clone(),
     )
     .map_err(MethodInputsError::WorkflowEngine)?;
     workflows

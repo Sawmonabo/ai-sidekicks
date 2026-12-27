@@ -60,7 +60,7 @@ use crate::run::agent::{SessionLead, lead_binding_guard, read_lead_revision};
 use crate::run::conversation_anchors::{ConversationAnchorsReadError, ConversationRuns};
 use crate::run::ids::read_agent_run_ids;
 use crate::run::read::read_run_provider;
-use crate::run::stored_leg::{fork_binding_guard, read_lead_binding_on};
+use crate::run::stored_leg::{BindingMatch, read_lead_binding_on, selected_binding_guard};
 use crate::service::{SessionReadRecord, read_session_record_and_permission};
 use crate::transcript::turn_attribution::{RunTurnReads, SessionTurnAttribution};
 
@@ -211,7 +211,13 @@ impl SessionForks {
                 };
                 let mut guards = vec![
                     lead_binding_guard(&id, selection.current, bound),
-                    fork_binding_guard(&id, &stored.lead, bound, &original),
+                    selected_binding_guard(
+                        &id,
+                        &stored.lead,
+                        bound,
+                        &original,
+                        BindingMatch::Revision,
+                    ),
                     fork_checkpoint_guard(&pressed, before, bound, reply),
                     level_guard(id, level),
                     credential,

@@ -1,6 +1,7 @@
 //! Sending one session's message to another: the target resolved by the directory, the named
 //! files read all or none and staged as the receiving session's own attachments, and the message
 //! handed to the receiving driver, whose `sent` opens the send's entry.
+use sidekicks_session::messaging::paused_queue::MessageSource;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -309,9 +310,10 @@ impl SessionMessageService {
         let kind = SessionMessageKind::Message {
             body: send.body,
             sender_level: send.sender_level,
-            hop_chain: self
-                .states
-                .hop_chain(context.sender_session_id, context.run_id),
+            hop_chain: self.states.hop_chain(
+                context.source.peer_id().ok_or(SessionSendError::Denied)?,
+                context.run_id,
+            ),
         };
         let (created_at, outcome) = self
             .dispatch(context, message_id, kind, attachments, sender)
@@ -352,15 +354,17 @@ impl SessionMessageService {
             )));
         };
         let context = SendContext {
-            sender_session_id: sender,
             target_session_id: target,
             sender_name,
             target_name: entry.name.clone().unwrap_or_else(|| entry.id.clone()),
             selected_conversation: entry.reference(),
             is_terminal_target: !hosted(entry) && entry.origin.is_typed_in_terminal(),
-            is_terminal_caller: listing.entries.iter().any(|entry| {
-                entry.recipient() == Some(sender) && entry.origin.is_typed_in_terminal()
-            }),
+            source: MessageSource::peer(
+                sender,
+                listing.entries.iter().any(|entry| {
+                    entry.recipient() == Some(sender) && entry.origin.is_typed_in_terminal()
+                }),
+            ),
             run_id: None,
             tool_call_id: None,
             waiting: false,
@@ -391,15 +395,17 @@ impl SessionMessageService {
             return Ok(());
         };
         let context = SendContext {
-            sender_session_id: source,
             target_session_id: key.0,
             sender_name: name.clone(),
             target_name: target.name.clone().unwrap_or_else(|| target.id.clone()),
             selected_conversation: target.reference(),
             is_terminal_target: false,
-            is_terminal_caller: listing.entries.iter().any(|entry| {
-                entry.recipient() == Some(source) && entry.origin.is_typed_in_terminal()
-            }),
+            source: MessageSource::peer(
+                source,
+                listing.entries.iter().any(|entry| {
+                    entry.recipient() == Some(source) && entry.origin.is_typed_in_terminal()
+                }),
+            ),
             run_id: None,
             tool_call_id: Some(key.1.clone()),
             waiting: false,
@@ -459,7 +465,7 @@ impl SessionMessageService {
         if !same_target
             || send.message_id != message_id.to_string()
             || send.source_session_id != source.text().as_str()
-            || send.is_terminal_caller != terminal_caller
+            || send.sender_origin != MessageSource::peer(source, terminal_caller).origin()
             || send.by_person != matches!(sender, SessionMessageSender::Person(_))
         {
             return Err(SessionSendError::Refused(
@@ -497,14 +503,17 @@ impl SessionMessageService {
                 SessionMessageTarget::Hosted(context.target_session_id)
             },
             sender_name: context.sender_name.clone(),
-            sender: context.sender(),
+            sender: context.peer_sender().ok_or(SessionSendError::Denied)?,
             kind,
             attachments,
         };
         let target = context.target_session_id;
         let _hold = self
             .deliveries
-            .acquire_all([context.sender_session_id, target])
+            .acquire_all([
+                context.source.peer_id().ok_or(SessionSendError::Denied)?,
+                target,
+            ])
             .await;
         if (context.composer_mentions.is_some() || context.tool_call_id.is_none())
             && let Some(previous) = self
@@ -512,14 +521,15 @@ impl SessionMessageService {
                     message_id,
                     &delivery.sender,
                     &delivery.target,
-                    context.is_terminal_caller,
+                    matches!(context.source, MessageSource::Terminal(_)),
                 )
                 .await?
         {
             return Ok(previous);
         }
         if context.composer_mentions.is_some() {
-            self.require_writer(context.sender_session_id).await?;
+            self.require_writer(context.source.peer_id().ok_or(SessionSendError::Denied)?)
+                .await?;
         }
         if !context.is_terminal_target
             && matches!(delivery.kind, SessionMessageKind::Message { .. })

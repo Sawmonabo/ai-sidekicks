@@ -5,12 +5,50 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::free_form_string::FilesystemPath;
+use crate::internal::branded::branded_uuid_id;
 use crate::provider::tool_call::ToolCallId;
 use crate::run::id::RunId;
 use crate::session::controls::methods::PermissionLevel;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::web_address::HttpsAddress;
 use crate::wire::integer::SafeInt;
+use crate::wire::text::FreeFormText;
+
+branded_uuid_id! {
+    /// One session's incoming webhook grant. Never a session or a reply address.
+    SessionWebhookId
+}
+
+/// Distinguishes the kinds of sender even on status updates without a body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionMessageOrigin {
+    /// A hosted session with its own transcript.
+    Hosted,
+    /// A peer in a terminal.
+    Terminal,
+    /// A session-specific subscription without a reply route.
+    Webhook,
+}
+
+/// A relay's external data. The receiving subscription supplies the source, never the relay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionWebhookEvent {
+    /// One exact event name the person selected.
+    pub event: FreeFormText<64>,
+    /// Untrusted plain text.
+    pub body: FreeFormText<8192>,
+    /// An external link, opened only on an explicit press.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "HttpsAddress<2048>")]
+    pub link: Option<HttpsAddress<2048>>,
+}
 
 /// What a delivery carries into the receiving session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -30,6 +68,8 @@ pub enum SessionMessageKind {
         /// The reply chain the message carries on, oldest first.
         hop_chain: Vec<String>,
     },
+    /// A bounded event from a verified subscription, never a request from the person.
+    Webhook(SessionWebhookEvent),
     /// A turn's answer, which starts no further exchange.
     Answer {
         /// The turn's final reply or failure.
@@ -107,12 +147,12 @@ pub enum SessionMessageState {
 pub struct SessionMessageUpdatedPayload {
     /// The message id, supplied by its provider for an incoming terminal message.
     pub message_id: String,
-    /// The sending session or terminal address.
+    /// The original sender address, interpreted only according to sender_origin.
     pub source_session_id: String,
     /// Whether the caller is waiting for an answer.
     pub waiting: bool,
-    /// A terminal has no local sending log, so the receiver holds the first event.
-    pub is_terminal_caller: bool,
+    /// Which sender owns this address and whether a reply is possible.
+    pub sender_origin: SessionMessageOrigin,
     /// A terminal receives the message through the provider's own address.
     pub is_terminal_target: bool,
     /// The receiver's conversation in its original provider home and execution place.
@@ -228,6 +268,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/messaging",
     doc: "Delivery of messages between sessions and the end of an exchange.",
     definitions: &[
+        Definition::read::<SessionWebhookId>(),
+        Definition::read::<SessionMessageOrigin>(),
+        Definition::read::<SessionWebhookEvent>(),
         Definition::read::<SessionMessageKind>(),
         Definition::read::<SessionWaitEnd>(),
         Definition::read::<SessionMessageState>(),

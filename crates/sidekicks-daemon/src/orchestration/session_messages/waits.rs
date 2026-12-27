@@ -1,6 +1,7 @@
 //! Each call registers all of its targets before delivery. One completion wins the call,
 //! cancels its other observations and either answers the held call or wakes its session.
 
+use sidekicks_session::messaging::paused_queue::MessageSource;
 use std::collections::HashMap;
 use std::sync::{Mutex, Weak};
 
@@ -53,7 +54,7 @@ pub(super) fn wait_receipt(
         return None;
     }
     Some(sidekicks_session::messaging::waits::receive_statement(
-        context.sender_session_id,
+        context.source.peer_id()?,
         context.tool_call_id.as_ref()?,
         context.run_id,
         context.target_session_id,
@@ -305,10 +306,9 @@ impl SessionMessageService {
                 && send.waiting
                 && send.source_session_id == sender.text().as_str()
                 && send.target_session_id == session
-                && send.is_terminal_caller == caller.is_none()
+                && send.sender_origin == MessageSource::peer(sender, caller.is_none()).origin()
                 && send.is_terminal_target == target.terminal_provider.is_some()
-                && (send.is_terminal_caller
-                    || (send.run_id == caller && send.tool_call_id == Some(call)))
+                && (caller.is_none() || (send.run_id == caller && send.tool_call_id == Some(call)))
                 && let Some(end) = delivery_failure(send.state, send.reason.as_deref())
             {
                 return Ok(Some(end));
@@ -385,11 +385,11 @@ impl SessionMessageService {
     /// call id, never the receiving run that stored the arrival.
     pub(super) async fn restore_sender(
         &self,
-        source: SessionId,
+        source: MessageSource,
         send: &SessionMessageUpdatedPayload,
     ) -> Result<SendContext, SessionSendError> {
         let mut context = SendContext::restored(source, send);
-        if context.is_terminal_caller && context.waiting {
+        if matches!(source, MessageSource::Terminal(_)) && context.waiting {
             context.tool_call_id = self
                 .waits_for(&send.message_id, &context)
                 .await?
@@ -408,13 +408,14 @@ impl SessionMessageService {
         }
         Ok(self
             .waits
-            .waits_of(context.sender_session_id)
+            .waits_of(context.source.peer_id().ok_or(SessionSendError::Denied)?)
             .await?
             .into_iter()
             .find(|row| {
                 row.target.caller_run == context.run_id
                     && (context.tool_call_id.as_ref() == Some(&row.tool_call_id)
-                        || (context.is_terminal_caller && context.tool_call_id.is_none()))
+                        || (matches!(context.source, MessageSource::Terminal(_))
+                            && context.tool_call_id.is_none()))
                     && row.target.session_id == context.target_session_id
                     && row
                         .target
@@ -434,7 +435,7 @@ impl SessionMessageService {
             return Ok(());
         };
         // Two terminals have no hosted receipt event to carry the original turn.
-        if context.is_terminal_caller
+        if matches!(context.source, MessageSource::Terminal(_))
             && context.is_terminal_target
             && let Some(receipt) = wait_receipt(context, id, turn.as_deref())
         {

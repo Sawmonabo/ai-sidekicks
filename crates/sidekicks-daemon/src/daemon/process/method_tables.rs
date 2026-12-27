@@ -129,6 +129,7 @@ use crate::ipc::handlers::session::snapshots::{
     SessionSnapshotSources, register_session_snapshots,
 };
 use crate::ipc::handlers::session::tags::register_session_tags;
+use crate::ipc::handlers::session::webhooks::register_session_webhooks;
 use crate::ipc::handlers::session::working_folder::register_session_working_folder;
 use crate::ipc::handlers::terminal::{register_terminal_methods, register_terminal_write};
 use crate::ipc::handlers::transcript::register_transcript_reads;
@@ -434,6 +435,7 @@ pub(crate) fn register_method_tables(
         services.session_goals,
         Arc::clone(&services.session_controls.provider_sessions),
     )?;
+    register_session_webhooks(builder, Arc::clone(&services.runs.queue.messages))?;
     register_session_controls(
         builder,
         services.session_controls,

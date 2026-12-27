@@ -1,5 +1,6 @@
 //! A send, including a new session's first prompt, and a stop scoped to its caller.
 
+use sidekicks_session::messaging::paused_queue::MessageSource;
 use std::sync::Arc;
 
 use sidekicks_agent::tools::session::send::{SessionSendArguments, SessionSendResult};
@@ -75,13 +76,12 @@ impl SessionToolExecutor {
         let started = prompt.started.is_some();
         let message_id = QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
         let context = SendContext {
-            sender_session_id: call.session_id,
+            source: MessageSource::peer(call.session_id, call.terminal.is_some()),
             target_session_id,
             sender_name: listing
                 .caller(call)
                 .map_or_else(|| call.session_id.to_string(), SessionDirectoryEntry::label),
             target_name: target.label(),
-            is_terminal_caller: call.terminal.is_some(),
             selected_conversation: target.reference(),
             is_terminal_target: target.origin.is_typed_in_terminal(),
             run_id: call.terminal.is_none().then_some(call.run_id),

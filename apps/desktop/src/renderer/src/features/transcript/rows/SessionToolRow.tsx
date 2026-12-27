@@ -1,6 +1,7 @@
 import { useContext } from "react";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
+import { WebLink } from "#renderer/components/Markdown/WebLink.js";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
@@ -26,14 +27,18 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const clockLocale = useClockLocale();
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(usePlatformBridge()),
-    waiting !== undefined || (message !== undefined && message.content?.kind !== "reminder"),
+    waiting !== undefined ||
+      (message !== undefined &&
+        message.senderOrigin !== "webhook" &&
+        message.content?.kind !== "reminder"),
   );
   const { word, subject, result, body, failed, files, reply } = sessionToolReading(
     row,
     directory,
     clockLocale,
   );
-  const inlineMessage = message !== undefined && message.content?.kind !== "wakeUp";
+  const webhook = message?.content?.kind === "webhook" ? message.content : undefined;
+  const inlineMessage = !webhook && message !== undefined && message.content?.kind !== "wakeUp";
   const { subjectLine, clipped } = useClippedSubject(subject, inlineMessage);
   const fullRequest = reply && (clipped || reply.request.includes("\n")) ? reply.request : "";
   const fullReads = useContext(FullBodyReadsContext);
@@ -71,6 +76,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
         });
       }
     }
+    if (webhook) return { text: [word, subject, result, body].filter(Boolean).join("\n") };
     if (reply) return { text: [reply.firstLine, body].filter(Boolean).join("\n") };
     return {
       text: [failed || resultWithBody ? result : "", body, ...files].filter(Boolean).join("\n"),
@@ -131,7 +137,21 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
           rowKey={row.id}
           className="meridian-transcript-session-tool__body"
         >
-          {body}
+          {webhook ? (
+            <>
+              {webhook.body}
+              {webhook.link ? (
+                <>
+                  {"\n"}
+                  <WebLink address={webhook.link} labelText={webhook.link} isOutput>
+                    {webhook.link}
+                  </WebLink>
+                </>
+              ) : null}
+            </>
+          ) : (
+            body
+          )}
         </OutputHeightCut>
       )}
       {files.length === 0 ? null : (

@@ -35,6 +35,7 @@ import { ProviderInspection } from "./ProviderInspection.js";
 import { RelatedSection } from "./RelatedSection.js";
 import { SessionActions } from "./SessionActions.js";
 import { SessionSnapshots } from "./SessionSnapshots.js";
+import { SessionWebhooks } from "./SessionWebhooks.js";
 import "./InspectorPaneBody.css";
 
 /** An Inspector needs an open session to identify both its workspace and its live lead. */
@@ -151,6 +152,7 @@ function SessionDetails({
       ) : null}
       {registry.failure && <InlineRefusal {...registry.failure} />}
       <RelatedSection sessionId={sessionId} />
+      <SessionWebhooks key={sessionId} session={session} sessionId={sessionId} />
       <ProviderInspection
         session={session}
         frameStore={frameStore}

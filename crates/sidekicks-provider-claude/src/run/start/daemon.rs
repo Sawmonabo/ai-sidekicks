@@ -79,7 +79,33 @@ impl ClaudeRunStart {
                     .await
                     .inspect_err(|_| self.routes.unbind_run(run_id))?;
                 live.record_served_binding(run.binding_id);
-                if let ClaudeDaemonTurnOpening::Peer { inbox, frame } = opening {
+                if let ClaudeDaemonTurnOpening::Peer {
+                    inbox,
+                    frame,
+                    webhook,
+                } = opening
+                {
+                    if let Some((subscription_id, message_id)) = webhook {
+                        let handoff = sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff {
+                            subscription_id, message_id, session_id, account_id:live.admitted_provider_account_id(),
+                            native:live.provider_session_id.clone(),
+                        };
+                        let allowed = self
+                            .restarts
+                            .ports
+                            .session_message_readings
+                            .require_port()
+                            .inspect_err(|_| self.routes.unbind_run(run_id))?
+                            .verify_webhook(handoff)
+                            .await
+                            .inspect_err(|_| self.routes.unbind_run(run_id))?;
+                        if !allowed {
+                            self.routes.unbind_run(run_id);
+                            return Err(
+                                "The webhook no longer belongs to this conversation.".into()
+                            );
+                        }
+                    }
                     crate::inbox::deliver::write_frame(
                         &crate::inbox::deliver::ClaudeInboxReceiver::Hosted {
                             inbox: &inbox,

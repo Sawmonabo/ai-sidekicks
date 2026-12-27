@@ -284,7 +284,9 @@ impl ClaudeHostedMessages {
                     }
                     SessionMessageKind::Answer { body }
                     | SessionMessageKind::TaskResult { body } => item.body = Some(body),
-                    SessionMessageKind::WakeUp(_) | SessionMessageKind::Reminder { .. } => {}
+                    SessionMessageKind::Webhook(_)
+                    | SessionMessageKind::WakeUp(_)
+                    | SessionMessageKind::Reminder { .. } => {}
                 }
             }
             if item.run_id.is_some() {

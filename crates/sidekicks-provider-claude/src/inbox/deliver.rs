@@ -134,6 +134,14 @@ pub(crate) async fn deliver_claude_session_message(
         SessionMessageKind::Answer { body } | SessionMessageKind::TaskResult { body } => {
             (Cow::Borrowed(body.as_str()), PermissionLevel::Ask, &[][..])
         }
+        SessionMessageKind::Webhook(event) => (
+            Cow::Owned(sidekicks_provider::driver::session_messages::webhook_text(
+                &delivery.sender_name,
+                event,
+            )),
+            PermissionLevel::Ask,
+            &[][..],
+        ),
         SessionMessageKind::WakeUp(end) => (
             Cow::Owned(compose_claude_wait_end_text(&delivery.sender_name, end)),
             PermissionLevel::Ask,
@@ -187,12 +195,28 @@ pub(crate) async fn deliver_claude_session_message(
                 .routes
                 .lead_run_on(*session_id)
                 .map(|lead| lead.run_id);
+            let webhook = match &delivery.sender {
+                SessionMessageSender::Webhook(id) => {
+                    if run_id.is_some() {
+                        return Ok(SessionMessageSent::Queued);
+                    }
+                    Some((*id, delivery.message_id))
+                }
+                _ => None,
+            };
             inboxes.hosted.sending(*session_id, run_id, delivery);
-            let Some(live) = start.slots.live_session(*session_id) else {
+            // Webhooks require an idle admission even on a live process. The daemon
+            // owns the only copy waiting behind an active turn.
+            let Some(live) = start
+                .slots
+                .live_session(*session_id)
+                .filter(|_| webhook.is_none())
+            else {
                 let from = format!("{SOCKET_ADDRESS_PREFIX}{}", daemon_inbox.as_str());
                 let opening = ClaudeDaemonTurnOpening::Peer {
                     inbox: PathBuf::from(inbox.as_str()),
                     frame: compose_message_frame(&from, &message),
+                    webhook,
                 };
                 start
                     .start_daemon_turn(*session_id, opening)
@@ -367,6 +391,7 @@ fn compose_message_element(from: &str, message: &ClaudePeerMessage<'_>) -> Strin
         SessionMessageSender::Session(id) | SessionMessageSender::Person(id) => {
             (from, format!(" from-session=\"{id}\""))
         }
+        SessionMessageSender::Webhook(_) => ("webhook", String::new()),
         SessionMessageSender::External { address, .. } => (address.as_str(), String::new()),
     };
     let hop_chain = if message.hop_chain.is_empty() {

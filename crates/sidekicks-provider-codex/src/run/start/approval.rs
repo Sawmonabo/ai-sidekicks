@@ -51,6 +51,7 @@ impl CodexRunStart {
         };
         let inbound = target.inbound.clone();
         let begin = CodexTurnBegin {
+            webhook: None,
             approval: Some(target),
             agent_opening: None,
             delivery: Some(binding.delivery.clone()),

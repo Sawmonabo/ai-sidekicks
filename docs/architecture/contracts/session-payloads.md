@@ -7,36 +7,27 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 ```ts
 // SessionCreate
 interface SessionCreateRequest {
-  // A UUID. A create retried with a key the daemon already recorded answers the session that key made,
-  // as it stands now, and makes nothing.
+  // A UUID. A create retried with a key the daemon already recorded answers the session that key made, as it stands now, and makes nothing.
   clientIdempotencyKey: string;
-  // Where the new session works, bound in this same call, so no session exists unbound and its shape is
-  // known from its first record.
+  // Where the new session works, bound in this same call, so no session exists unbound and its shape is known from its first record.
   binding: SessionBinding;
-  // Without a definition, supply a complete SessionLead. The daemon chooses the current account.
-  // With a definition, supply only the settings to change in its selected binding.
+  // Without a definition, supply a complete SessionLead. The daemon chooses the current account. With a definition, supply only the settings to change in its selected binding.
   lead?: SessionLead | AgentBindingOverrides;
-  // A fresh draft with no picked or remembered model can let the provider select it.
-  // Its modelId is then a preview. Omit largerWindow and leadDefinitionId.
+  // A fresh draft with no picked or remembered model can let the provider select it. Its modelId is then a preview. Omit largerWindow and leadDefinitionId.
   // A chosen effort or speed still applies to the provider's selection.
   useProviderModel?: true;
-  // A draft can choose either control. Activation takes each missing value from the provider.
-  // The service records these choices with the key while the project is still cloning.
+  // A draft can choose either control. Activation takes each missing value from the provider. The service records these choices with the key while the project is still cloning.
   permissionLevel?: PermissionLevel;
   sessionMode?: SessionMode;
-  // The saved definition this session's LEAD runs under: a request that spells its axes out in full
-  // names none, and one naming a definition need not respell the axes the definition supplies. It is how
+  // The saved definition this session's LEAD runs under: a request that spells its axes out in full names none, and one naming a definition need not respell the axes the definition supplies. It is how
   // Try it starts a scratch session led by the definition under test, and it is the same daemon path a
   // workflow node and the cross-provider bridge already need — not a choose-your-lead surface. What it
   // resolved to comes back as the reply's `resolvedConfiguration` (`AgentResolvedConfiguration`, agent-definition-payloads.md §Plan-024).
   leadDefinitionId?: AgentDefinitionId;
-  // A Try-it scratch session for the definition `leadDefinitionId` names. It requires that member and a
-  // `chat` binding, so it has no repo. The daemon keeps at most one open scratch session per definition,
-  // so a request for a definition that already has one returns that session instead of a second; the
-  // session stays in the sessions list, named, until the person closes it.
+  // A Try-it scratch session for the definition `leadDefinitionId` names. It requires that member and a `chat` binding, so it has no repo. The daemon keeps at most one open scratch session per definition,
+  // so a request for a definition that already has one returns that session instead of a second; the session stays in the sessions list, named, until the person closes it.
   scratch?: true;
-  // `New session in group`: the new session is filed in this group of its project. Only with a
-  // `project` binding naming the group's project.
+  // `New session in group`: the new session is filed in this group of its project. Only with a `project` binding naming the group's project.
   groupId?: SessionGroupId;
 }
 
@@ -856,10 +847,17 @@ interface SessionTagListResponse {
 
 ### Session Method-Name Registry
 
+The inspector opts one hosted session into an incoming webhook with `sessionId`, a `source` label and one to sixteen distinct case-sensitive `events`. Each name and the label hold up to 64 characters. Only creation returns the bearer `token`. A list returns each `subscriptionId`, label, event selection and destination availability. Revoke with the session and subscription IDs. Each grant covers only the original conversation and account generation.
+
+A local relay sends `POST /session-hooks/{subscriptionId}` on the shared loopback listener with `Authorization: Bearer <token>`, one `Idempotency-Key` of 1–128 visible ASCII characters without spaces and JSON containing `event`, plain-text `body` (up to 8,192 characters) and optional HTTPS `link` (up to 2,048 characters). Keep credentials out of the URL and body. HTTP 202 means queued, 200 an accepted retry and 409 a reused key with different content. The original event remains untrusted data. The sender has no session address, approval rights or reply route.
+
 The console's `session.*` operations beyond the [Plan-005](../../plans/005-local-ipc-and-daemon-control.md) Phase 3 rows registered in local-ipc-payloads.md §JSON-RPC Method-Name Registry. Names follow the [wire-name grammar](./local-ipc-payloads.md#wire-name-grammar). These ride the **daemon JSON-RPC transport only**: a session's name, its working folder, its draft, its staged files and its mute are machine-local state the terminal-owning daemon is the record authority for, so no control-plane route sibling exists — the `repoMount.*` / `project.*` / `worktree.*` / `workspace.*` / `approval.*` posture. Method strings stay imperative and disjoint-by-form from the past-participle [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md) durable event names (`session.renamed`, `session.goal.updated`, `session.muted`).
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
+| `session.webhooks.list` | `query` | `SessionAddressedRequest` | `SessionWebhookListResponse` |
+| `session.webhooks.create` | `mutation` | `SessionWebhookCreateRequest` | `SessionWebhookCreateResponse` |
+| `session.webhooks.revoke` | `mutation` | `SessionWebhookRevokeRequest` | `SessionAcknowledgment` |
 | `session.rename` | `mutation` | `SessionRenameRequest` | `SessionRenameResponse` |
 | `session.fork` | `mutation` | `SessionForkRequest` | `SessionForkResponse` |
 | `session.workingFolder.update` | `mutation` | `SessionWorkingFolderUpdateRequest` | `SessionWorkingFolderUpdateResponse` |

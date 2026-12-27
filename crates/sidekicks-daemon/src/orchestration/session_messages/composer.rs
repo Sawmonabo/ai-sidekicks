@@ -18,6 +18,7 @@ use sidekicks_provider::driver::session_messages::{
     SessionMessageSender, SessionMessageSent, SessionMessageTarget,
 };
 use sidekicks_queue::service::RunQueue;
+use sidekicks_session::messaging::paused_queue::MessageSource;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::SessionMessageService;
@@ -88,13 +89,12 @@ impl SessionMessageService {
                 .map_err(send_error)?;
             let ids = request.attachments.map_or_else(Vec::new, |files| files.0);
             let context = SendContext {
-                sender_session_id: sender,
+                source: MessageSource::Hosted(sender),
                 target_session_id: target,
                 sender_name,
                 target_name,
                 selected_conversation: entry.reference(),
                 is_terminal_target: entry.origin.is_typed_in_terminal(),
-                is_terminal_caller: false,
                 run_id: None,
                 tool_call_id: None,
                 waiting: false,

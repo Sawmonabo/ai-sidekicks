@@ -419,6 +419,26 @@ impl SessionDirectory {
         Ok(Some(SavedLead { snapshot, scope }))
     }
 
+    /// The saved lead with its provider-qualified address, without reading unrelated terminals.
+    pub(crate) fn addressed_lead(
+        &self,
+        reader: &rusqlite::Connection,
+        id: SessionId,
+    ) -> Result<Option<(LeadBinding, SessionId)>, SessionDirectoryError> {
+        let Some(saved) = Self::saved_lead(
+            reader,
+            id,
+            &self.providers,
+            &self.read_damaged_from_sequence,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(saved
+            .scope
+            .map(|(conversation, _)| (saved.snapshot, conversation.reference)))
+    }
+
     // The hosted sessions with a lead, each with its lead's provider and model, in one read.
     async fn read_hosted_sessions(&self) -> Result<Vec<HostedSession>, SessionDirectoryError> {
         let providers = Arc::clone(&self.providers);

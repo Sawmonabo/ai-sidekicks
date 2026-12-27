@@ -1,5 +1,6 @@
 //! Read a bounded delivery only after authenticating its bearer on the selected route.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{
@@ -7,16 +8,62 @@ use axum::{
     extract::{FromRequest as _, Request},
     http::{HeaderMap, StatusCode, header},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures::future::BoxFuture;
 use serde_json::Value;
 use sidekicks_contracts::canonical_json::check_json_depth;
 use subtle::ConstantTimeEq as _;
 
+use crate::engine::ports::PortError;
+
 const BODY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The session service authenticates a subscription before the listener reads any body.
+pub trait SessionHooks: Send + Sync {
+    /// Returns a delivery bound to the verified sender and recipient, or none for a mismatch.
+    fn authenticate<'a>(
+        self: Arc<Self>,
+        subscription: &'a str,
+        presented: &'a WebhookDigest,
+    ) -> BoxFuture<'a, Result<Option<SessionHookDelivery>, PortError>>;
+}
+
+/// Rechecks the authenticated subscription at queue admission. Payload fields are untrusted.
+pub type SessionHookDelivery = Box<
+    dyn FnOnce(
+            WebhookDeliveryId,
+            Value,
+        ) -> BoxFuture<'static, Result<SessionHookOutcome, PortError>>
+        + Send,
+>;
+
+/// The result of an authenticated request to deliver an event to one session.
+pub enum SessionHookOutcome {
+    /// The event entered the recipient's queue.
+    Queued,
+    /// This event was already accepted.
+    Duplicate,
+    /// The key already identifies a different delivery.
+    Conflict,
+    /// The sender or recipient no longer permits delivery.
+    Refused,
+    /// The submitted body does not describe a supported event.
+    Invalid,
+}
 
 /// A presented or newly generated bearer. The token never enters the queue.
 pub struct WebhookDigest(blake3::Hash);
 
 impl WebhookDigest {
+    /// Issues a new bearer and its verifier. Only the verifier belongs in storage.
+    pub fn issue() -> Result<(String, Self), PortError> {
+        let mut random = [0; 32];
+        getrandom::fill(&mut random).map_err(|error| error.to_string())?;
+        let token = URL_SAFE_NO_PAD.encode(random);
+        let digest = Self::of(&token);
+        Ok((token, digest))
+    }
+
     /// Hashes a bearer for verification or storage.
     pub fn of(token: &str) -> Self {
         Self(blake3::hash(token.as_bytes()))

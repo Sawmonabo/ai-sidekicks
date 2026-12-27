@@ -118,6 +118,17 @@ function deliveryOf(
       files: [],
     };
   }
+  if (message.senderOrigin === "webhook") {
+    const event = message.content?.kind === "webhook" ? message.content : undefined;
+    return {
+      word: "Webhook",
+      subject: [message.sourceName, event?.event].filter(Boolean).join(" · "),
+      result: message.state === "queued" ? "Queued" : stateWords(message, message.sourceName),
+      body: event ? wordsOf(event, message.sourceName) : "",
+      failed: message.state === "refused" || message.state === "notDelivered",
+      files: [],
+    };
+  }
   const receiving = message.sourceSessionId !== row.sessionId;
   const name = receiving ? message.sourceName : message.targetName;
   const id = receiving ? message.sourceSessionId : message.targetSessionId;
@@ -232,6 +243,8 @@ function wordsOf(content: SessionMessageKind | undefined, peer: string): string 
     case undefined:
     case "taskResult":
       return "";
+    case "webhook":
+      return [content.body, content.link].filter(Boolean).join("\n");
     case "message":
     case "answer":
       return content.body;

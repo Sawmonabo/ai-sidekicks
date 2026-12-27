@@ -13,7 +13,7 @@ use sidekicks_workflow::engine::{WorkflowEngine, WorkflowEngineServices};
 use sidekicks_workflow::runs::deletion::WorkflowRunDeletion;
 use sidekicks_workflow::secrets::records::WorkflowSecretRecords;
 use sidekicks_workflow::secrets::store::WorkflowSecretStore;
-use sidekicks_workflow::triggers::{TriggerServices, WorkflowTriggers};
+use sidekicks_workflow::triggers::{SessionHooks, TriggerServices, WorkflowTriggers};
 use sidekicks_workspace::run_setup_gates::execution_root::context::SessionRunBinder;
 use tokio::task::JoinHandle;
 
@@ -122,6 +122,7 @@ pub(crate) fn prepare_workflows(
     OfferedSessionTools,
     Arc<dyn SessionRunBinder>,
     Arc<dyn StepToolCaller>,
+    Arc<dyn SessionHooks>,
 ) -> WorkflowLaunchResult
 + use<> {
     let git = start.git.clone();
@@ -174,7 +175,7 @@ pub(crate) fn prepare_workflows(
         snapshots: Arc::clone(&start.repo.snapshots),
         data_folder: data_folder.clone(),
     });
-    move |session, offered, binder, tool_calls| {
+    move |session, offered, binder, tool_calls, session_hooks| {
         let ports = EnginePorts {
             file_writes: session.edit_checkpoints.file_writes.clone(),
             process_captures: snapshot_points.clone(),
@@ -232,6 +233,7 @@ pub(crate) fn prepare_workflows(
         let (triggers, trigger_task) = WorkflowTriggers::launch(
             TriggerServices {
                 spawner,
+                session_hooks,
                 engine: Arc::clone(&engine),
                 pool: Arc::clone(&pool),
                 writer,
