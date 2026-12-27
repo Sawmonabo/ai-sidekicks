@@ -225,8 +225,7 @@ impl ProviderAccountReader for FolderContexts {
         &self,
         _provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<CredentialGeneration, Box<dyn std::error::Error + Send + Sync>>> {
-        async { Err("the scripted sessions read no account's credential generation".into()) }
-            .boxed()
+        async { Ok(CredentialGeneration::new(1).expect("the registered generation")) }.boxed()
     }
 
     fn read_observed_auth_mode(

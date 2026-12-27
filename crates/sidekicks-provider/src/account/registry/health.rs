@@ -45,6 +45,8 @@ static RECORD_HEALTH_SQL: LazyLock<String> = LazyLock::new(|| {
                                            THEN sign_in_needed_at_estimate END,
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0
+     AND (@observed_generation IS NULL OR credential_generation = @observed_generation)
+     AND (NOT @paid OR token_check_pending_at IS NOT NULL)
      AND (@generation IS NULL OR (
           credential_generation = @generation AND provider = @provider
           AND credential_home_path = @home AND credential_home_identity = @identity
@@ -109,8 +111,31 @@ impl ProviderAccountRegistry {
         observation: &HealthObservation,
         observer: HealthObserver,
     ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {
-        self.write_health(account_id, observation, observer, None)
+        self.write_health(account_id, observation, observer, None, None)
             .await
+    }
+
+    /// Store an observer reading only for its original sign-in. A paid answer keeps the
+    /// reservation on a health crossing until the figures have also been recorded.
+    /// Fail if the credential or reservation was lost, or either write fails.
+    pub(in crate::account) async fn record_observer_health(
+        &self,
+        account: &RegisteredAccount,
+        observation: &HealthObservation,
+        observer: HealthObserver,
+        paid: bool,
+    ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {
+        self.write_health(
+            &account.account_id,
+            observation,
+            observer,
+            None,
+            Some((
+                account.credential_generation,
+                paid && observation.state == ProviderAccountHealthState::Authenticated,
+            )),
+        )
+        .await
     }
 
     /// Admits a browser login with its provider's identity and the time the flow finished.
@@ -150,6 +175,7 @@ impl ProviderAccountRegistry {
                 completed_at,
                 sign_in,
             }),
+            None,
         )
         .await
     }
@@ -160,7 +186,9 @@ impl ProviderAccountRegistry {
         observation: &HealthObservation,
         observer: HealthObserver,
         completion: Option<Completion<'_>>,
+        reading: Option<(CredentialGeneration, bool)>,
     ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {
+        let paid = reading.is_some_and(|(_, paid)| paid);
         let login_details = completion
             .as_ref()
             .map(|login| sign_in_details(account_id, login.completed_at, login.sign_in));
@@ -177,6 +205,13 @@ impl ProviderAccountRegistry {
             bindings: StatementBindings::Named(vec![
                 text_binding("@account_id", account_id.as_str()),
                 text_binding("@health_state", observation.state.into()),
+                (
+                    Cow::Borrowed("@observed_generation"),
+                    reading.map_or(Value::Null, |(generation, _)| {
+                        Value::Integer(generation.into())
+                    }),
+                ),
+                (Cow::Borrowed("@paid"), Value::Integer(i64::from(paid))),
                 (
                     Cow::Borrowed("@generation"),
                     original.map_or(Value::Null, |account| {
@@ -215,6 +250,21 @@ impl ProviderAccountRegistry {
             ]),
             expected_row_count: Some(1),
         }];
+        if paid {
+            // The generation trigger retires the old sign-in's marks. In the same
+            // transaction, protect this turn even if recording its windows later fails.
+            statements.push(WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE provider_accounts SET token_check_pending_at = @at
+                     WHERE account_id = @id AND removal_intent = 0",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@id", account_id.as_str()),
+                    text_binding("@at", observation.observed_at.as_str()),
+                ]),
+                expected_row_count: Some(1),
+            });
+        }
         statements.extend(login_details);
         let results = match original {
             Some(_) => self

@@ -42,6 +42,7 @@ use crate::driver::contract::account::{
 };
 use crate::driver::contract::error::DriverError;
 use crate::driver::ports::HeldRequest;
+use crate::port::usage_sink::QuotaReport;
 
 mod resets;
 pub(super) mod schedule;
@@ -426,7 +427,7 @@ impl ObserverShared {
                     .record_quota_windows(
                         account.provider.clone(),
                         account.account_id.clone(),
-                        updates,
+                        QuotaReport::push(account.credential_generation, updates),
                     )
                     .await
                     .map_err(ProviderAccountObserverError::WindowsNotRecorded)?;

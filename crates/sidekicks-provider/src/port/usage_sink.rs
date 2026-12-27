@@ -13,7 +13,7 @@ use futures::future::BoxFuture;
 use jiff::Timestamp;
 use sidekicks_contracts::event::usage::UsageCostSource;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
@@ -24,6 +24,69 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 
 use crate::usage_delta_accountant::{MeteredUsageDelta, UsageAxisCounts};
+
+/// Which omitted meters a quota report retires.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QuotaCoverage {
+    /// The account's entire set, including an explicit empty set.
+    #[default]
+    Whole,
+    /// A complete list for one kind of scoped meter. Other meters are sparse.
+    Scoped(&'static str),
+    /// A partial account read only confirms the windows it includes.
+    PartialProbe,
+    /// Each named meter in a turn update stands alone.
+    Sparse,
+}
+
+impl QuotaCoverage {
+    /// Whether omitted meters in the reported scope must be retired.
+    #[must_use]
+    pub fn replaces_set(self) -> bool {
+        matches!(self, Self::Whole | Self::Scoped(_))
+    }
+}
+
+/// Evidence of the credential that produced a reading.
+pub enum QuotaCredential {
+    /// Captured before launch or returned by the guarded account observation.
+    Generation(CredentialGeneration),
+    /// The live service's original login checks the generation at intake.
+    Login(Box<dyn FnOnce(CredentialGeneration) -> bool + Send + Sync>),
+}
+
+impl QuotaCredential {
+    /// Check the existing account snapshot before filing any window.
+    #[must_use]
+    pub fn matches(self, generation: CredentialGeneration) -> bool {
+        match self {
+            Self::Generation(original) => original == generation,
+            Self::Login(check) => check(generation),
+        }
+    }
+}
+
+/// A single provider reading, bound to the credential that produced it.
+pub struct QuotaReport {
+    /// The original launch, login or probe.
+    pub credential: QuotaCredential,
+    /// Which omitted windows the provider confirmed are gone.
+    pub coverage: QuotaCoverage,
+    /// The windows the provider supplied.
+    pub windows: Vec<ProviderQuotaWindow>,
+}
+
+impl QuotaReport {
+    /// A turn push only updates named meters on the original credential.
+    #[must_use]
+    pub fn push(generation: CredentialGeneration, windows: Vec<ProviderQuotaWindow>) -> Self {
+        Self {
+            credential: QuotaCredential::Generation(generation),
+            coverage: QuotaCoverage::Sparse,
+            windows,
+        }
+    }
+}
 
 /// One quota window a provider reported for an account: the provider's own name for the limit, the
 /// window's length in minutes or, where the provider sent none, the label it is named by, the
@@ -156,25 +219,13 @@ pub trait UsageSink: Send + Sync {
         request: PricedRequest,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 
-    /// Records the quota windows `provider` reported for `provider_account_id`'s account. The set
-    /// is sparse: it names the windows that moved, no others. Fails as the windows cannot be
-    /// written.
+    /// Record a report while its credential still owns the account. Fails if the windows
+    /// cannot be written.
     fn record_quota_windows(
         &self,
         provider: ProviderId,
         provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
-
-    /// Records the whole set of quota windows the account's own limits read answered for
-    /// `provider_account_id`'s account: each window is marked with the set, so a stored window the
-    /// set does not name is gone. An empty set clears prior windows. Fails as the windows cannot be
-    /// written.
-    fn record_whole_quota_windows(
-        &self,
-        provider: ProviderId,
-        provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
+        report: QuotaReport,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
 
     /// The cumulative counts the daemon already reported under `thread_id` on `session_id`, each

@@ -66,7 +66,7 @@ use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublishe
 use sidekicks_provider::port::tool_traces::ToolTraces;
 use sidekicks_provider::port::tool_traces::test_port::KeptToolTraces;
 use sidekicks_provider::port::usage_sink::{
-    MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
+    MeteredUsage, PricedRequest, ProviderQuotaWindow, QuotaReport, RecordedUsage, UsageSink,
 };
 use sidekicks_provider::run::posture::{ExecutionPostureService, RunDelivery};
 use sidekicks_provider::runtime_binding::store::{RuntimeBindingMove, RuntimeBindingRebind};
@@ -491,19 +491,10 @@ impl UsageSink for RecordingUsage {
         &self,
         _provider: ProviderId,
         provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
+        report: QuotaReport,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.quota_windows).push((provider_account_id, windows));
+        lock(&self.quota_windows).push((provider_account_id, report.windows));
         ready(Ok(())).boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        provider: ProviderId,
-        provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        self.record_quota_windows(provider, provider_account_id, windows)
     }
 }
 

@@ -197,7 +197,7 @@ pub(crate) struct ClaudePermissionModeRecord {
     unknown_reports: Mutex<OnceReportedDiagnostics>,
 }
 
-// Only the credential that started this process can use its Auto declaration.
+// The credential captured before launch owns this process's Auto declaration and quota.
 struct LaunchLogin {
     account: ProviderAccountId,
     generation: CredentialGeneration,
@@ -256,6 +256,18 @@ impl ClaudePermissionModeRecord {
                 accounts: Arc::downgrade(accounts),
             });
         }
+    }
+
+    /// The generation bound before reading the launch credential. Output for a
+    /// different account cannot borrow this process's generation.
+    pub(crate) fn launch_generation(
+        &self,
+        account: &ProviderAccountId,
+    ) -> Option<CredentialGeneration> {
+        self.login
+            .as_ref()
+            .filter(|login| &login.account == account)
+            .map(|login| login.generation)
     }
 
     /// A sign-in on the same account still requires a new initialization.

@@ -27,7 +27,9 @@ use serde::Deserialize as _;
 use sidekicks_contracts::event::envelope::{DAEMON_SCOPE_SENTINEL_SESSION_ID, EventEnvelope};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::event::usage::{UsageRateLimitUpdatedPayload, UsageRateLimitWindowKey};
+use sidekicks_contracts::event::usage::{
+    UsageRateLimitUpdatedPayload, UsageRateLimitWindowKey, compose_scoped_limit_id,
+};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::{
     PROVIDER_QUOTA_DEFAULT_LIMIT_ID, ProviderAccountId, ProviderAccountUsageWindow,
@@ -59,6 +61,10 @@ use crate::account::usage_turns::credential_generation_binding;
 // place where it has none, as the table's key names it.
 const DELETE_UNNAMED_WINDOWS_SQL: &str = "DELETE FROM provider_account_usage_windows
  WHERE account_id = @account_id
+   AND (@prefix IS NULL OR instr(limit_id, @prefix) = 1)
+   AND EXISTS (SELECT 1 FROM provider_accounts
+                WHERE account_id = @account_id AND removal_intent = 0
+                  AND credential_generation = @observed_credential_generation)
    AND observed_at <= @observed_at
    AND observed_credential_generation <= @observed_credential_generation
    AND NOT EXISTS (SELECT 1 FROM json_each(@whole_set) AS named
@@ -77,7 +83,8 @@ static WRITE_WINDOW_SQL: LazyLock<String> = LazyLock::new(|| {
 SELECT account_id, @limit_id, @window_mins, @label, @used_percent, @resets_at,
   @resets_at, @observed_at,
   @observed_credential_generation, @source
-FROM provider_accounts WHERE account_id = @account_id
+FROM provider_accounts WHERE account_id = @account_id AND removal_intent = 0
+ AND credential_generation = @observed_credential_generation
 ON CONFLICT (account_id, limit_id, IFNULL(window_mins, label)) DO UPDATE
    SET label = excluded.label,
        used_percent = excluded.used_percent,
@@ -225,6 +232,10 @@ fn push_window_statements(
 ) {
     let account_id = updated.provider_account_id.as_str();
     if let Some(whole_set) = &updated.whole_set {
+        let prefix = updated
+            .whole_set_scope
+            .as_ref()
+            .map(|kind| compose_scoped_limit_id(kind.as_str(), ""));
         statements.push(WriteStatement {
             sql: Cow::Borrowed(DELETE_UNNAMED_WINDOWS_SQL),
             bindings: StatementBindings::Named(vec![
@@ -234,6 +245,7 @@ fn push_window_statements(
                     "@observed_credential_generation",
                     updated.credential_generation,
                 ),
+                nullable_text_binding("@prefix", prefix.as_deref()),
                 text_binding("@whole_set", &compose_named_windows(whole_set)),
             ]),
             expected_row_count: None,
@@ -249,7 +261,7 @@ fn push_window_statements(
     if !is_named || used_percent < 0.0 {
         return;
     }
-    let source = if updated.whole_set.is_some() {
+    let source = if updated.whole_set.is_some() || updated.partial_probe {
         ProviderAccountUsageWindowSource::Probe
     } else {
         ProviderAccountUsageWindowSource::Run

@@ -819,15 +819,15 @@ impl ObserverShared {
                 state,
                 observed_at: reading.read_at.clone(),
             };
+            let paid = self.token_limits_legs_of(account).is_some();
             self.registry
-                .record_health(account_id, &observation, writer)
+                .record_observer_health(account, &observation, writer, paid)
                 .await?
         } else {
             account.credential_generation
         };
-        // A successful manual check can itself advance the generation. File its figures under
-        // that generation so a newly repaired sign-in does not immediately read as stale.
-        // Even a failed window write must let the already committed health reach subscribers.
+        // Use the resulting generation even when this check repaired a sign-in.
+        // Publish committed health even if recording windows fails.
         let figures = async {
             if let Some(ProviderObservation::Figures(figures)) = &reading.observation {
                 self.store_figures(account, generation, figures, &reading.read_at)

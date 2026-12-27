@@ -13,7 +13,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
 use sidekicks_provider::driver::test_registry::new_session_id;
 use sidekicks_provider::port::usage_sink::{
-    MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
+    MeteredUsage, PricedRequest, QuotaReport, RecordedUsage, UsageSink,
 };
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
@@ -129,16 +129,7 @@ impl UsageSink for StoredRows {
         &self,
         _provider: ProviderId,
         _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
-    ) -> Answer<'_, ()> {
-        unreachable!("the rollout check records nothing")
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        _provider: ProviderId,
-        _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
+        _report: QuotaReport,
     ) -> Answer<'_, ()> {
         unreachable!("the rollout check records nothing")
     }

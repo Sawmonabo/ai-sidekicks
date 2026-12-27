@@ -47,9 +47,7 @@ use crate::driver::CurrentProviderAccount;
 use crate::driver::contract::account::WindowTurnSpend;
 use crate::driver::ports::{HeldRequest, RequestHeldListener as _};
 use crate::driver::test_registry::TestProviderAccounts;
-use crate::port::usage_sink::{
-    MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
-};
+use crate::port::usage_sink::{MeteredUsage, PricedRequest, QuotaReport, RecordedUsage, UsageSink};
 use crate::pricing::list::PriceTable;
 use crate::pricing::rule::{RequestPricer, RequestPricing};
 use crate::pricing::store::HeldPriceList;
@@ -340,16 +338,7 @@ impl UsageSink for CostRecord {
         &self,
         _provider: ProviderId,
         _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxedAnswer<'_, ()> {
-        async { Err("the cost record keeps no window".into()) }.boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        _provider: ProviderId,
-        _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
+        _report: QuotaReport,
     ) -> BoxedAnswer<'_, ()> {
         async { Err("the cost record keeps no window".into()) }.boxed()
     }

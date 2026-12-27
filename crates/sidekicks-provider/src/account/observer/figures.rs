@@ -1,11 +1,6 @@
-//! What a limits read that answered figures leaves: its quota windows recorded as the account's
-//! whole set, or, from a pasted token's turn, which names only the windows it was charged to, as a
-//! partial set, and on the account's row when the read was taken, the identity the provider
-//! reported and when it last renewed the home's sign-in, each reported column written only where
-//! the provider reported it, so an absent one keeps what an earlier read stored. The read's time is
-//! state on the row rather than an event, so a read that changed no window still says when its
-//! windows were read without growing the log; each of the account's windows then goes out as read
-//! then. Neither moves the account's generation.
+//! Record quota windows for the observed login. A complete account read confirms all
+//! stored readings even when nothing changed. Partial reads and turns refresh only the
+//! meters they report. A paid turn also settles the durable check reservation.
 
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
@@ -28,11 +23,12 @@ use crate::account::observer::{ObserverShared, ProviderAccountObserverError, log
 use crate::account::registry::{RegisteredAccount, refusal_or_failure};
 use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::contract::account::ProviderAccountFigures;
+use crate::port::usage_sink::{QuotaCoverage, QuotaCredential, QuotaReport};
 
 static RECORD_READ_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
-     SET limits_read_at = @read_at,
+     SET limits_read_at = COALESCE(@read_at, limits_read_at),
          token_check_read_at = @token_read_at,
          token_check_pending_at = NULL,
          observed_account_email = COALESCE(@email, observed_account_email),
@@ -59,29 +55,34 @@ impl ObserverShared {
         figures: &ProviderAccountFigures,
         read_at: &WireInstant,
     ) -> Result<(), ProviderAccountObserverError> {
-        let (provider, account_id, windows) = (
-            account.provider.clone(),
-            account.account_id.clone(),
-            figures.windows.clone(),
-        );
-        let is_whole = self.token_limits_legs_of(account).is_none();
-        let recorded = if is_whole {
-            self.usage
-                .record_whole_quota_windows(provider, account_id, windows)
-                .await
+        let paid = self.token_limits_legs_of(account).is_some();
+        let coverage = if paid {
+            QuotaCoverage::Sparse
         } else {
-            self.usage
-                .record_quota_windows(provider, account_id, windows)
-                .await
+            figures.coverage
         };
-        recorded.map_err(ProviderAccountObserverError::WindowsNotRecorded)?;
+        self.usage
+            .record_quota_windows(
+                account.provider.clone(),
+                account.account_id.clone(),
+                QuotaReport {
+                    credential: QuotaCredential::Generation(generation),
+                    coverage,
+                    windows: figures.windows.clone(),
+                },
+            )
+            .await
+            .map_err(ProviderAccountObserverError::WindowsNotRecorded)?;
         let mut bindings = figures.identity.bindings();
         bindings.extend([
             text_binding("@account_id", account.account_id.as_str()),
             credential_generation_binding("@generation", generation),
             // A sparse read says nothing about windows the provider omitted.
-            nullable_text_binding("@read_at", is_whole.then_some(read_at.as_str())),
-            nullable_text_binding("@token_read_at", (!is_whole).then_some(read_at.as_str())),
+            nullable_text_binding(
+                "@read_at",
+                (coverage == QuotaCoverage::Whole).then_some(read_at.as_str()),
+            ),
+            nullable_text_binding("@token_read_at", paid.then_some(read_at.as_str())),
             nullable_text_binding(
                 "@refreshed_at",
                 figures.refreshed_at.as_ref().map(WireInstant::as_str),
@@ -95,7 +96,7 @@ impl ObserverShared {
             }])
             .await
             .map_err(refusal_or_failure)?;
-        if is_whole {
+        if coverage.replaces_set() {
             let _publication = self.registry.publication().await;
             self.publish_windows(&account.account_id, None).await?;
         }

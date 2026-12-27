@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use jiff::Timestamp;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::wsl::guest_folders;
 use sidekicks_platforms::{Spawner, check_mount_path, entry_identity, file_facts_of, real_path};
@@ -25,7 +25,7 @@ use sidekicks_provider::driver::contract::account::{
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::rules::RuleFileRequest;
-use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
+use sidekicks_provider::port::usage_sink::{ProviderQuotaWindow, QuotaCoverage};
 use sidekicks_provider::wsl::{GuestHome, GuestTarget, RegisteredFolder};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use uuid::Uuid;
@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 use crate::DESCRIPTOR;
 use crate::account::ClaudeAccountLegs;
 use crate::lifecycle::internal;
-use crate::rate_limit_windows::ClaudeLimit;
+use crate::rate_limit_windows::{ClaudeLimit, WEEKLY_SCOPED};
 use crate::session::errors::ClaudeSessionError;
 use crate::session::process::{CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken};
 use crate::session::rules::FileRequest;
@@ -61,7 +61,8 @@ enum UsageReading {
     Limits {
         windows: Vec<ProviderQuotaWindow>,
         plan: Option<String>,
-        scoped_model: Option<String>,
+        scoped_model: ScopedModel,
+        coverage: QuotaCoverage,
     },
     /// Plan limits apply and the reply carried none: the usage endpoint refused the read.
     Fieldless,
@@ -69,6 +70,33 @@ enum UsageReading {
     SignedOut,
     /// Claude Code refused the request, or the reply is one no rule above reads.
     Unread,
+}
+
+// A cached flat reading can omit any knowledge of the account's model meters.
+#[derive(Debug, PartialEq)]
+enum ScopedModel {
+    Unknown,
+    Reported(Option<String>),
+}
+
+impl ClaudeAccountLegs {
+    /// Missing generation evidence disables the optional model hint, never the provider read.
+    pub(super) async fn quota_generation(
+        &self,
+        id: &ProviderAccountId,
+    ) -> Option<CredentialGeneration> {
+        let accounts = self.ports.provider_accounts.port()?;
+        match accounts.read_credential_generation(id.clone()).await {
+            Ok(generation) => Some(generation),
+            Err(error) => {
+                tracing::warn!(
+                    error = &*error as &(dyn std::error::Error + 'static),
+                    "Claude quota model could not be bound to a sign-in"
+                );
+                None
+            }
+        }
+    }
 }
 
 // Reads `provider_account_id`'s limits through `get_usage`, in a folder of the read's own over
@@ -80,7 +108,8 @@ async fn observe_claude_limits(
     provider_account_id: ProviderAccountId,
     folders: ProviderAccountFolders,
 ) -> Result<ProviderObservation, DriverError> {
-    let mut weekly_model = None;
+    let generation = legs.quota_generation(&provider_account_id).await;
+    let mut weekly_model = ScopedModel::Unknown;
     let observation = legs
         .read_on_account_store(
             &folders,
@@ -118,10 +147,12 @@ async fn observe_claude_limits(
                         windows,
                         plan,
                         scoped_model,
+                        coverage,
                     } => {
                         weekly_model = scoped_model;
                         ProviderObservation::Figures(ProviderAccountFigures {
                             windows,
+                            coverage,
                             identity: ObservedAccountIdentity {
                                 plan: plan.and_then(|plan| FreeFormText::new(plan).ok()),
                                 ..ObservedAccountIdentity::default()
@@ -148,13 +179,12 @@ async fn observe_claude_limits(
             },
         )
         .await?;
-    if let Some(model) = weekly_model {
-        legs.usage_probe_models.note(provider_account_id, model);
-    } else if matches!(
-        observation,
-        ProviderObservation::Figures(_) | ProviderObservation::SignInGone { .. }
-    ) {
-        legs.usage_probe_models.forget(&provider_account_id);
+    if matches!(observation, ProviderObservation::SignInGone { .. }) {
+        weekly_model = ScopedModel::Reported(None);
+    }
+    if let (Some(generation), ScopedModel::Reported(model)) = (generation, weekly_model) {
+        legs.usage_probe_models
+            .note(provider_account_id, generation, model);
     }
     Ok(observation)
 }
@@ -217,49 +247,92 @@ fn read_usage_reply(reply: Option<&RawValue>) -> UsageReading {
         Some(false) | None => UsageReading::Unread,
         Some(true) => match reply.get("rate_limits").and_then(Value::as_object) {
             None => UsageReading::Fieldless,
-            Some(rate_limits) => {
-                let Some(windows) = read_limit_windows(rate_limits) else {
-                    return UsageReading::Unread;
-                };
-                let scoped_model = if rate_limits.get("limits").is_some_and(Value::is_array) {
-                    // A turn's scoped header has no name. Never guess among several meters.
-                    let mut models = windows.iter().filter_map(|window| window.label.as_ref());
-                    models.next().filter(|_| models.next().is_none()).cloned()
-                } else {
-                    read_scoped_model(rate_limits)
-                };
-                UsageReading::Limits {
-                    windows,
-                    plan,
-                    scoped_model,
-                }
-            }
+            Some(rate_limits) => read_limit_windows(rate_limits, plan),
         },
     }
 }
 
-// Only an explicit empty list retires every meter. A missing list can still carry
+// An explicit limits list is authoritative. A missing list can still carry
 // flat readings. A nonempty list with no usable rows is not evidence of a clear.
-fn read_limit_windows(rate_limits: &Map<String, Value>) -> Option<Vec<ProviderQuotaWindow>> {
-    let windows: Vec<_> = match rate_limits.get("limits") {
-        Some(Value::Array(rows)) if rows.is_empty() => return Some(Vec::new()),
-        Some(Value::Array(rows)) => rows
-            .iter()
-            .filter_map(|row| read_limit_row(row.as_object()?))
-            .collect(),
-        Some(Value::Null) | None => [
-            ("five_hour", ClaudeLimit::Session),
-            ("seven_day", ClaudeLimit::Weekly),
-        ]
-        .into_iter()
-        .filter_map(|(key, limit)| {
-            let window = rate_limits.get(key)?.as_object()?;
-            Some(limit.window(read_percent(window.get("utilization"))?, read_reset(window)))
-        })
-        .collect(),
-        Some(_) => return None,
-    };
-    (!windows.is_empty()).then_some(windows)
+fn read_limit_windows(rate_limits: &Map<String, Value>, plan: Option<String>) -> UsageReading {
+    match rate_limits.get("limits") {
+        Some(Value::Array(rows)) => {
+            let windows: Vec<_> = rows
+                .iter()
+                .filter_map(|row| read_limit_row(row.as_object()?))
+                .collect();
+            if !rows.is_empty() && windows.is_empty() {
+                return UsageReading::Unread;
+            }
+            // A turn's scoped header has no name. Never guess among several meters.
+            let mut models = rows
+                .iter()
+                .filter(|row| row.get("kind").and_then(Value::as_str) == Some(WEEKLY_SCOPED));
+            let name = models
+                .next()
+                .filter(|_| models.next().is_none())
+                .and_then(|row| model_name(row.get("scope")?.get("model")?));
+            return UsageReading::Limits {
+                windows,
+                plan,
+                coverage: QuotaCoverage::Whole,
+                scoped_model: ScopedModel::Reported(name.map(str::to_owned)),
+            };
+        }
+        Some(Value::Null) | None => {}
+        Some(_) => return UsageReading::Unread,
+    }
+    let mut windows: Vec<_> = [
+        ("five_hour", ClaudeLimit::Session),
+        ("seven_day", ClaudeLimit::Weekly),
+    ]
+    .into_iter()
+    .filter_map(|(key, limit)| flat_window(limit, rate_limits.get(key)?))
+    .collect();
+    let mut coverage = QuotaCoverage::PartialProbe;
+    let mut scoped_model = ScopedModel::Unknown;
+    if let Some(rows) = rate_limits.get("model_scoped").and_then(Value::as_array) {
+        let single = match rows.as_slice() {
+            [row] => model_name(row).map(str::to_owned),
+            _ => None,
+        };
+        scoped_model = ScopedModel::Reported(single);
+        let general = windows.len();
+        windows.extend(
+            rows.iter()
+                .filter_map(|row| flat_window(ClaudeLimit::Model(model_name(row)?), row)),
+        );
+        // A null utilization is not zero and cannot retire a previous reading.
+        if windows.len() - general == rows.len() {
+            coverage = QuotaCoverage::Scoped(WEEKLY_SCOPED);
+        }
+    }
+    if windows.is_empty() && coverage == QuotaCoverage::PartialProbe {
+        return UsageReading::Unread;
+    }
+    UsageReading::Limits {
+        windows,
+        plan,
+        coverage,
+        scoped_model,
+    }
+}
+
+fn model_name(row: &Value) -> Option<&str> {
+    row.get("display_name")?
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+}
+
+fn flat_window(limit: ClaudeLimit<'_>, row: &Value) -> Option<ProviderQuotaWindow> {
+    let window = row.as_object()?;
+    Some(
+        limit.window(
+            read_percent(window.get("utilization"))
+                .or_else(|| read_percent(window.get("utilization_precise")))?,
+            read_reset(window),
+        ),
+    )
 }
 
 // Classify by kind alone. Scoped rows need their provider-reported display name.
@@ -267,13 +340,7 @@ fn read_limit_row(row: &Map<String, Value>) -> Option<ProviderQuotaWindow> {
     let limit = match row.get("kind")?.as_str()? {
         "session" => ClaudeLimit::Session,
         "weekly_all" => ClaudeLimit::Weekly,
-        "weekly_scoped" => ClaudeLimit::Model(
-            row.get("scope")?
-                .get("model")?
-                .get("display_name")?
-                .as_str()
-                .filter(|name| !name.trim().is_empty())?,
-        ),
+        WEEKLY_SCOPED => ClaudeLimit::Model(model_name(row.get("scope")?.get("model")?)?),
         _ => return None,
     };
     Some(limit.window(read_percent(row.get("percent"))?, read_reset(row)))
@@ -292,17 +359,6 @@ fn read_reset(window: &Map<String, Value>) -> Option<Timestamp> {
         .get("resets_at")
         .and_then(Value::as_str)
         .and_then(|reset| reset.parse().ok())
-}
-
-// A cached reply can name a single scoped model separately from its flat meters.
-fn read_scoped_model(rate_limits: &Map<String, Value>) -> Option<String> {
-    let [row] = rate_limits.get("model_scoped")?.as_array()?.as_slice() else {
-        return None;
-    };
-    row.get("display_name")?
-        .as_str()
-        .filter(|name| !name.trim().is_empty())
-        .map(str::to_owned)
 }
 
 // Whether the read's debug log names a 401 from the bootstrap or the profile fetch, a sign-in

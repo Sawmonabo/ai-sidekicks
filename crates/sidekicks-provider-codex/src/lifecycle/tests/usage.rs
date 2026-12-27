@@ -27,7 +27,7 @@ use sidekicks_provider::driver::ports::{
 use sidekicks_provider::driver::test_registry::TestProviderAccounts;
 use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountReader};
 use sidekicks_provider::port::usage_sink::{
-    MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
+    MeteredUsage, PricedRequest, QuotaReport, RecordedUsage, UsageSink,
 };
 use sidekicks_provider::pricing::test_fixture::started_list;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
@@ -408,16 +408,7 @@ impl UsageSink for GatedUsage {
         &self,
         _provider: ProviderId,
         _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async { Ok(()) }.boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        _provider: ProviderId,
-        _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
+        _report: QuotaReport,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async { Ok(()) }.boxed()
     }

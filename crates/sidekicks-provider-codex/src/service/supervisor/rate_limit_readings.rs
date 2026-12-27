@@ -50,6 +50,8 @@ pub(super) struct CodexRateLimitReadings {
 pub(crate) struct CodexRateLimitReading {
     /// The account the service ran on when the readings were taken.
     pub(crate) provider_account_id: Option<ProviderAccountId>,
+    /// The login that supplied these readings, even if the service has since moved.
+    pub(crate) credential: Option<Arc<CatalogCredential>>,
     /// The readings.
     pub(crate) observation: CodexRateLimitObservation,
     /// How many changes the service's readings had taken; a larger one is newer.
@@ -239,6 +241,7 @@ impl CodexService {
         let routing = self.lock_routing();
         CodexRateLimitReading {
             provider_account_id: self.provider_account_id(),
+            credential: routing.rate_limits.credential.clone(),
             observation: routing.rate_limits.observation.clone(),
             arrival: routing.rate_limits.arrival,
         }

@@ -79,6 +79,7 @@ impl ClaudeProcessAccount {
             admission: Arc::new(()),
             moved: Default::default(),
             provider_account_id,
+            truncated: false,
             moves: VecDeque::new(),
         })))
     }

@@ -113,6 +113,20 @@ impl CatalogCredential {
                 .is_some_and(|homes| !homes.is_signing_in(account))
     }
 
+    /// A fixed process cannot borrow a more recent login from another service.
+    /// A switching service carries the login captured with the reading.
+    pub(crate) fn owns_reading(
+        self: &Arc<Self>,
+        service: &CodexService,
+        account: &ProviderAccountId,
+    ) -> bool {
+        self.available(service, account)
+            && (service.uses_handed_login()
+                || service
+                    .catalog_credential()
+                    .is_none_or(|original| Arc::ptr_eq(&original, self)))
+    }
+
     /// Check the generation read for this payer against the original login. A delayed
     /// failure can outlive the service that received it, but never a replacement login.
     pub(crate) fn matches_generation(&self, current: CredentialGeneration) -> bool {

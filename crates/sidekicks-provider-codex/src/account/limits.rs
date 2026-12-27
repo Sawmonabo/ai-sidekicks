@@ -93,6 +93,7 @@ pub(super) async fn observe_codex_limits(
                     .and_then(|file| file.last_refresh)
                     .and_then(WireInstant::from_timestamp),
                 windows: read.windows,
+                coverage: Default::default(),
             }),
             Some(read.reset_credits.map(|summary| summary.available_count)),
             None,

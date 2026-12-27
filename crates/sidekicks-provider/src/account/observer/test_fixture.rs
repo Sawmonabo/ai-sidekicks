@@ -61,7 +61,8 @@ use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, ProviderAccountFolders, ProviderAccountReader,
 };
 use crate::port::usage_sink::{
-    MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
+    MeteredUsage, PricedRequest, ProviderQuotaWindow, QuotaCoverage, QuotaReport, RecordedUsage,
+    UsageSink,
 };
 use crate::usage_delta_accountant::UsageAxisCounts;
 
@@ -480,19 +481,15 @@ impl UsageSink for RecordedQuotaSets {
         &self,
         _provider: ProviderId,
         provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
+        report: QuotaReport,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.partial).push((provider_account_id, windows));
-        async { Ok(()) }.boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        _provider: ProviderId,
-        provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        lock(&self.whole).push((provider_account_id, windows));
+        let sets = match report.coverage {
+            QuotaCoverage::Whole => &self.whole,
+            QuotaCoverage::Sparse | QuotaCoverage::Scoped(_) | QuotaCoverage::PartialProbe => {
+                &self.partial
+            }
+        };
+        lock(sets).push((provider_account_id, report.windows));
         async { Ok(()) }.boxed()
     }
 

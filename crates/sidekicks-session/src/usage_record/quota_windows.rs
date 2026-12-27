@@ -2,6 +2,7 @@
 //! answered becomes one `usage.rateLimit.updated` row under the machine's sentinel session.
 
 use sidekicks_contracts::event::usage::{UsageRateLimitUpdatedPayload, UsageRateLimitWindowKey};
+use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, PROVIDER_QUOTA_DEFAULT_LIMIT_ID, PROVIDER_QUOTA_LABEL_MAX_LEN,
     ProviderAccountId,
@@ -11,7 +12,7 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeSignedInt;
 use sidekicks_contracts::wire::number::Number;
 use sidekicks_contracts::wire::text::{BoundedText, FreeFormText};
-use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
+use sidekicks_provider::port::usage_sink::{ProviderQuotaWindow, QuotaCoverage, QuotaReport};
 use sidekicks_provider::run::delivery::{InboundDelivery, MachineScopedRow};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -21,21 +22,34 @@ use crate::usage_record::reads::{
 use crate::usage_record::{UsageRecord, UsageRecordError};
 
 impl UsageRecord {
-    // Files each window as one row under the machine's sentinel session, stamped with the
-    // account's credential generation read now, each marked with every window of the set where
-    // the set is the account's whole one. A whole set that says nothing the stored windows do not
-    // files nothing, so a read every few minutes grows the log only when a figure moved.
+    // Keep the launch generation across the dispatch queue. A complete account read also
+    // refreshes the account timestamp, so identical whole sets need no additional rows.
     pub(super) async fn record_windows(
         &self,
         provider: ProviderId,
         provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
-        is_whole_set: bool,
+        report: QuotaReport,
     ) -> Result<(), UsageRecordError> {
-        if windows.is_empty() && !is_whole_set {
+        let QuotaReport {
+            credential,
+            coverage,
+            windows,
+        } = report;
+        let complete = coverage.replaces_set();
+        if windows.is_empty() && !complete {
             return Ok(());
         }
-        let whole_set = if is_whole_set {
+        let whole_set_scope = match coverage {
+            QuotaCoverage::Scoped(kind) => {
+                Some(BoundedText::new(kind.to_owned()).ok_or_else(|| {
+                    UsageRecordError::QuotaWindowUnfit {
+                        limit_id: kind.to_owned(),
+                    }
+                })?)
+            }
+            QuotaCoverage::PartialProbe | QuotaCoverage::Sparse | QuotaCoverage::Whole => None,
+        };
+        let whole_set = if complete {
             Some(whole_set_keys(&windows)?)
         } else {
             None
@@ -44,7 +58,7 @@ impl UsageRecord {
         let (credential_generation, stored) = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                let stored = if is_whole_set {
+                let stored = if coverage == QuotaCoverage::Whole {
                     Some(read_stored_windows(reader, &read_account_id)?)
                 } else {
                     None
@@ -55,6 +69,9 @@ impl UsageRecord {
                 ))
             })
             .await?;
+        if !credential.matches(credential_generation) {
+            return Ok(());
+        }
         let mut rows = windows
             .into_iter()
             .map(|window| {
@@ -64,6 +81,8 @@ impl UsageRecord {
                     provider_account_id.clone(),
                     credential_generation,
                     whole_set.clone(),
+                    whole_set_scope.clone(),
+                    coverage == QuotaCoverage::PartialProbe,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -77,6 +96,8 @@ impl UsageRecord {
                 provider_account_id,
                 credential_generation,
                 whole_set,
+                whole_set_scope,
+                partial_probe: false,
                 limit_id: None,
                 window_mins: None,
                 label: None,
@@ -171,6 +192,8 @@ fn quota_window_row(
     provider_account_id: ProviderAccountId,
     credential_generation: CredentialGeneration,
     whole_set: Option<Vec<UsageRateLimitWindowKey>>,
+    whole_set_scope: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
+    partial_probe: bool,
 ) -> Result<UsageRateLimitUpdatedPayload, UsageRecordError> {
     let (window_mins, label) = window_name(&window)?;
     let ProviderQuotaWindow {
@@ -196,5 +219,7 @@ fn quota_window_row(
         resets_at,
         limit_id: Some(BoundedText::new(limit_id.clone()).ok_or_else(unfit)?),
         whole_set,
+        whole_set_scope,
+        partial_probe,
     })
 }

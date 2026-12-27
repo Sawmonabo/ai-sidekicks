@@ -10,9 +10,12 @@ use std::sync::Mutex;
 use jiff::Timestamp;
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::compose_scoped_limit_id;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
 use sidekicks_std::mutex_lock::lock;
+
+/// The provider's kind for each weekly model meter.
+pub(crate) const WEEKLY_SCOPED: &str = "weekly_scoped";
 
 /// The same meter must keep its identity and display name on both usage reads and turns.
 pub(crate) enum ClaudeLimit<'a> {
@@ -36,7 +39,7 @@ impl ClaudeLimit<'_> {
             Self::Session => ("session".to_owned(), 5 * 60, None),
             Self::Weekly => ("weekly_all".to_owned(), WEEK, None),
             Self::Model(name) => (
-                compose_scoped_limit_id("weekly_scoped", name),
+                compose_scoped_limit_id(WEEKLY_SCOPED, name),
                 WEEK,
                 Some(name.to_owned()),
             ),
@@ -54,12 +57,26 @@ impl ClaudeLimit<'_> {
 /// The model display name each account's latest limits read named for its weekly window over one
 /// model, which every process on the account reads its events' windows by.
 #[derive(Default)]
-pub(crate) struct ClaudeUsageProbeModels(Mutex<HashMap<ProviderAccountId, String>>);
+pub(crate) struct ClaudeUsageProbeModels(
+    Mutex<HashMap<ProviderAccountId, (CredentialGeneration, Option<String>)>>,
+);
 
 impl ClaudeUsageProbeModels {
-    /// Keeps `display_name` as the model `account`'s latest limits read named.
-    pub(crate) fn note(&self, account: ProviderAccountId, display_name: String) {
-        lock(&self.0).insert(account, display_name);
+    /// A clear or ambiguous list invalidates the name for this login. An older
+    /// reading must never replace the new login's answer.
+    pub(crate) fn note(
+        &self,
+        account: ProviderAccountId,
+        generation: CredentialGeneration,
+        display_name: Option<String>,
+    ) {
+        let mut records = lock(&self.0);
+        if records
+            .get(&account)
+            .is_none_or(|(stored, _)| *stored <= generation)
+        {
+            records.insert(account, (generation, display_name));
+        }
     }
 
     /// Drops the model `account`'s limits reads named, once the account is removed.
@@ -68,8 +85,15 @@ impl ClaudeUsageProbeModels {
     }
 
     /// The display name for a turn that reports the scoped meter without its model name.
-    pub(crate) fn model_of(&self, account: &ProviderAccountId) -> Option<String> {
-        lock(&self.0).get(account).cloned()
+    pub(crate) fn model_of(
+        &self,
+        account: &ProviderAccountId,
+        generation: CredentialGeneration,
+    ) -> Option<String> {
+        lock(&self.0)
+            .get(account)
+            .filter(|(stored, _)| *stored == generation)
+            .and_then(|(_, name)| name.clone())
     }
 }
 

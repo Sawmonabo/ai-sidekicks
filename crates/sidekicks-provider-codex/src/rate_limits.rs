@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::mem;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
@@ -19,7 +19,9 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::run_host::{
     LowerCreditModel, LowerCreditModelOffer, RunHost, RunHostError,
 };
-use sidekicks_provider::port::usage_sink::{ProviderQuotaWindow, UsageSink};
+use sidekicks_provider::port::usage_sink::{
+    ProviderQuotaWindow, QuotaCoverage, QuotaCredential, QuotaReport, UsageSink,
+};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -34,7 +36,7 @@ use crate::auth_status::{
 use crate::capabilities::{LOWER_CREDIT_MODEL, RESERVE_MODEL, read_usage_model};
 use crate::config_read::OPENAI_PROVIDER_ID;
 use crate::delivery::frames::CodexTurnMove;
-use crate::service::command::catalog::CatalogLogin;
+use crate::service::command::catalog::{CatalogCredential, CatalogLogin};
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::{SettledTurnSelection, call_codex_session};
 use crate::session::errors::CodexError;
@@ -256,9 +258,15 @@ pub(crate) struct CodexRateLimitFiling {
 // came from, and whether a reading with no account to record under was logged.
 #[derive(Default)]
 struct FiledRateLimits {
-    windows_by_account: HashMap<ProviderAccountId, Vec<ProviderQuotaWindow>>,
-    arrival_by_account: HashMap<ProviderAccountId, (CodexServiceId, u64)>,
+    accounts: HashMap<ProviderAccountId, FiledAccountLimits>,
     is_unfiled_reading_logged: bool,
+}
+
+// Identical numbers on a replacement credential are still a new reading.
+struct FiledAccountLimits {
+    credential: Weak<CatalogCredential>,
+    windows: Vec<ProviderQuotaWindow>,
+    arrival: Option<(CodexServiceId, u64)>,
 }
 
 /// What one whole read of an account's rate limits answered: every window it named, the plan its
@@ -504,22 +512,29 @@ impl CodexRateLimitFiling {
         // Held through the recording, so a reading one clone is recording is not recorded again
         // by another, and one taken earlier is not recorded after it.
         let _filing = self.filings.acquire(provider_account_id.clone()).await;
+        let Some(credential) = reading
+            .credential
+            .filter(|login| login.owns_reading(service, &provider_account_id))
+        else {
+            return;
+        };
+        let login = Arc::downgrade(&credential);
         let arrival = (service.id(), reading.arrival);
         let windows = compose_codex_quota_windows(&reading.observation);
         let changed = {
             let filed = lock(&self.filed);
-            if filed
-                .arrival_by_account
+            let prior = filed
+                .accounts
                 .get(&provider_account_id)
-                .is_some_and(|filed| is_not_newer(arrival, *filed))
+                .filter(|row| row.credential.ptr_eq(&login));
+            if prior
+                .and_then(|row| row.arrival)
+                .is_some_and(|filed| is_not_newer(arrival, filed))
             {
                 return;
             }
             select_changed_codex_quota_windows(
-                filed
-                    .windows_by_account
-                    .get(&provider_account_id)
-                    .map_or(&[], Vec::as_slice),
+                prior.map_or(&[], |row| row.windows.as_slice()),
                 &windows,
             )
         };
@@ -532,7 +547,13 @@ impl CodexRateLimitFiling {
                     .record_quota_windows(
                         DESCRIPTOR.provider_id(),
                         provider_account_id.clone(),
-                        changed,
+                        QuotaReport {
+                            credential: QuotaCredential::Login(Box::new(move |generation| {
+                                credential.matches_generation(generation)
+                            })),
+                            coverage: QuotaCoverage::Sparse,
+                            windows: changed,
+                        },
                     )
                     .await
             }
@@ -545,19 +566,23 @@ impl CodexRateLimitFiling {
             );
         }
         let mut filed = lock(&self.filed);
-        if recorded.is_ok() {
-            filed
-                .arrival_by_account
-                .insert(provider_account_id.clone(), arrival);
+        let prior = filed
+            .accounts
+            .entry(provider_account_id)
+            .or_insert_with(|| FiledAccountLimits {
+                credential: login.clone(),
+                windows: Vec::new(),
+                arrival: None,
+            });
+        if !prior.credential.ptr_eq(&login) {
+            prior.credential = login;
+            prior.windows.clear();
+            prior.arrival = None;
         }
-        keep_recorded_codex_quota_windows(
-            filed
-                .windows_by_account
-                .entry(provider_account_id)
-                .or_default(),
-            windows,
-            recorded.is_ok(),
-        );
+        if recorded.is_ok() {
+            prior.arrival = Some(arrival);
+        }
+        keep_recorded_codex_quota_windows(&mut prior.windows, windows, recorded.is_ok());
     }
 }
 

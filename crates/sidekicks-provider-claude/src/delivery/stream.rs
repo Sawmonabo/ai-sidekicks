@@ -23,6 +23,7 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
 use sidekicks_provider::port::running_command_publisher::RunningCommandPublisher as _;
+use sidekicks_provider::port::usage_sink::QuotaReport;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::{
@@ -809,8 +810,7 @@ impl ClaudeDeliveryStream {
         running_model
     }
 
-    // The quota windows the account's limits frame reports, recorded on the account the process
-    // runs on; a refused record is reported.
+    // A frame belongs only to the sign-in the process opened.
     async fn record_quota_windows(
         &self,
         session: &ClaudeSessionStream,
@@ -819,14 +819,21 @@ impl ClaudeDeliveryStream {
         let Some(sink) = self.dependencies.usage.port() else {
             return;
         };
-        let provider_account_id = session.provider_account_id();
+        let account = session.provider_account_id();
+        let Some(generation) = session.permission_mode().launch_generation(&account) else {
+            return;
+        };
         let model = self
             .dependencies
             .usage_probe_models
-            .model_of(&provider_account_id);
+            .model_of(&account, generation);
         let windows = read_claude_quota_windows(members, model.as_deref());
         if let Err(error) = sink
-            .record_quota_windows(DESCRIPTOR.provider_id(), provider_account_id, windows)
+            .record_quota_windows(
+                DESCRIPTOR.provider_id(),
+                account,
+                QuotaReport::push(generation, windows),
+            )
             .await
         {
             report_engine_failure(session, "the quota windows", &*error);

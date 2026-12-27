@@ -417,7 +417,7 @@ mod tests {
     };
     use crate::driver::test_registry::fixed_session_id;
     use crate::port::usage_sink::{
-        MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
+        MeteredUsage, PricedRequest, QuotaReport, RecordedUsage, UsageSink,
     };
     use crate::pricing::list::PriceTable;
     use crate::pricing::quote::{RequestTokenCounts, RequestUsage, quote_request_rows};
@@ -519,16 +519,7 @@ mod tests {
             &self,
             _provider: ProviderId,
             _provider_account_id: ProviderAccountId,
-            _windows: Vec<ProviderQuotaWindow>,
-        ) -> BoxedAnswer<'_, ()> {
-            async { Err("the test keeps no window".into()) }.boxed()
-        }
-
-        fn record_whole_quota_windows(
-            &self,
-            _provider: ProviderId,
-            _provider_account_id: ProviderAccountId,
-            _windows: Vec<ProviderQuotaWindow>,
+            _report: QuotaReport,
         ) -> BoxedAnswer<'_, ()> {
             async { Err("the test keeps no window".into()) }.boxed()
         }

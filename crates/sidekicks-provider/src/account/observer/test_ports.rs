@@ -12,9 +12,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 
 use crate::account::observer::AccountLiveTurns;
-use crate::port::usage_sink::{
-    MeteredUsage, PricedRequest, ProviderQuotaWindow, RecordedUsage, UsageSink,
-};
+use crate::port::usage_sink::{MeteredUsage, PricedRequest, QuotaReport, RecordedUsage, UsageSink};
 use crate::usage_delta_accountant::UsageAxisCounts;
 
 /// A usage record no test reads, for an observer over providers with no limits read or window
@@ -43,16 +41,7 @@ impl UsageSink for UnreadUsage {
         &self,
         _provider: ProviderId,
         _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async { Err("no window is read here".into()) }.boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        _provider: ProviderId,
-        _provider_account_id: ProviderAccountId,
-        _windows: Vec<ProviderQuotaWindow>,
+        _report: QuotaReport,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async { Err("no window is read here".into()) }.boxed()
     }

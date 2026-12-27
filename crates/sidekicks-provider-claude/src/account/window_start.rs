@@ -35,7 +35,7 @@ use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::stream::CLAUDE_LOGIN_REFUSAL;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::pricing::stated_figure;
-use crate::rate_limit_windows::read_claude_quota_windows;
+use crate::rate_limit_windows::{WEEKLY_SCOPED, read_claude_quota_windows};
 use crate::session::process::{
     CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken, ClaudeProcessEnd, ClaudeProcessListener,
     ClaudeProcessOutput, ClaudeStreamFrame,
@@ -271,7 +271,7 @@ impl ProviderWindowTurnLegs for ClaudeAccountLegs {
         match limit_id {
             "session" | "weekly_all" => Some(WindowScope::Account),
             scoped => {
-                let display = scoped.strip_prefix("weekly_scoped:")?;
+                let display = scoped.strip_prefix(WEEKLY_SCOPED)?.strip_prefix(':')?;
                 WINDOW_MODELS
                     .into_iter()
                     .find(|model| model.eq_ignore_ascii_case(display))
@@ -408,9 +408,13 @@ async fn run_claude_smallest_turn(
             arguments.push(CLAUDE_WINDOW_TURN_LINE.to_owned());
             let scoped_model = match receipt.scope() {
                 WindowScope::Model(display) => Some(display.clone()),
-                WindowScope::Account if token.is_none() => {
-                    legs.usage_probe_models.model_of(provider_account_id)
-                }
+                WindowScope::Account if token.is_none() => legs
+                    .quota_generation(provider_account_id)
+                    .await
+                    .and_then(|generation| {
+                        legs.usage_probe_models
+                            .model_of(provider_account_id, generation)
+                    }),
                 WindowScope::Account => None,
             };
             let turn = Arc::new(SmallestTurn {

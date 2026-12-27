@@ -2,10 +2,7 @@
 //! window (the three metered readings), an account's quota snapshot, a provider's retry, the
 //! provider's compaction of a session's conversation, and its move of a turn onto another model.
 //!
-//! The metered readings share the members the session, the run, the model and the subagent the
-//! provider attributes a reading to; each adds its own. Every payload that names a run takes the
-//! epoch stamp, and only with its run; the quota snapshot belongs to an account, names no run and
-//! takes none.
+//! Only readings that name a run carry its epoch stamp. Quota readings belong to an account.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -456,9 +453,7 @@ pub struct UsageContextWindowUpdatedPayload {
     pub source_position: Option<SourcePosition>,
 }
 
-/// One window of an account's whole set of quota readings: its limit, absent naming the default
-/// limit, and what names the window within it, its length in minutes or, where the provider sent
-/// none, its label.
+/// The limit and its window length, or its label when no length is known.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UsageRateLimitWindowKey {
@@ -488,15 +483,13 @@ pub struct UsageRateLimitWindowKey {
     pub label: Option<FreeFormText<PROVIDER_QUOTA_LABEL_MAX_LEN>>,
 }
 
-/// The `limitId` of an account limit scoped to one model: the limit's kind, a colon, then the
-/// model's display name, as in `weekly_scoped:Opus`, so every reader of one window keys it alike.
+/// The shared key for a model meter, e.g. `weekly_scoped:Opus`.
 #[must_use]
 pub fn compose_scoped_limit_id(kind: &str, model_display_name: &str) -> String {
     format!("{kind}:{model_display_name}")
 }
 
-/// A quota reading or the account's explicit empty set, recorded on the machine's sentinel
-/// session. The envelope's `occurredAt` is when the quota was read.
+/// A quota reading or explicit empty set, timed by the sentinel event's `occurredAt`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -507,14 +500,13 @@ pub fn compose_scoped_limit_id(kind: &str, model_display_name: &str) -> String {
     "then": { "properties": { "usedPercent": false, "limitId": false,
         "windowMins": false, "label": false, "resetsAt": false }},
     "else": { "required": ["usedPercent"] }
-}]))]
+}], "dependentRequired" = {"wholeSetScope": ["wholeSet"]}))]
 pub struct UsageRateLimitUpdatedPayload {
     /// The provider.
     pub provider: ProviderId,
     /// The account the quota belongs to.
     pub provider_account_id: ProviderAccountId,
-    /// The account's credential generation when the reading was taken, so a reading from before a
-    /// sign-in again reads as stale.
+    /// The credential generation that supplied this reading.
     pub credential_generation: CredentialGeneration,
     /// Which of the account's limits this is; absent names the default limit.
     #[serde(
@@ -524,8 +516,7 @@ pub struct UsageRateLimitUpdatedPayload {
     )]
     #[schemars(with = "BoundedText<1, EVENT_FIELD_MAX_LEN>")]
     pub limit_id: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
-    /// The quota's window in minutes as the provider gave it, absent where it gave none; a reader
-    /// drops a window at or below zero.
+    /// The provider's window length in minutes. Readers drop nonpositive lengths.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -533,8 +524,7 @@ pub struct UsageRateLimitUpdatedPayload {
     )]
     #[schemars(with = "SafeSignedInt")]
     pub window_mins: Option<SafeSignedInt>,
-    /// The window's label, present on a window the provider sent with no length, which it names;
-    /// a reader drops a window with neither.
+    /// The name of a window without a duration. Readers skip windows with neither.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -550,6 +540,9 @@ pub struct UsageRateLimitUpdatedPayload {
     )]
     #[schemars(with = "Number")]
     #[garde(custom(|used: &Option<Number>, (): &()| {
+        if self.whole_set_scope.is_some() && self.whole_set.is_none() {
+            return Err(garde::Error::new("a quota scope requires a complete set"));
+        }
         let empty = self.whole_set.as_ref().is_some_and(Vec::is_empty);
         if empty == used.is_some() || (empty && (self.limit_id.is_some()
             || self.window_mins.is_some() || self.label.is_some() || self.resets_at.is_some())) {
@@ -567,8 +560,7 @@ pub struct UsageRateLimitUpdatedPayload {
     #[schemars(with = "WireInstant")]
     #[garde(dive)]
     pub resets_at: Option<WireInstant>,
-    /// A complete read retires omitted windows. An empty list retires them all.
-    /// A sparse turn update omits this field.
+    /// Retire omitted windows in scope. Sparse updates omit this field.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -576,6 +568,17 @@ pub struct UsageRateLimitUpdatedPayload {
     )]
     #[schemars(with = "Vec<UsageRateLimitWindowKey>")]
     pub whole_set: Option<Vec<UsageRateLimitWindowKey>>,
+    /// A sparse limits read, as distinct from an update sent by a turn.
+    #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+    pub partial_probe: bool,
+    /// When supplied, only retire windows of this scoped limit kind.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "BoundedText<1, EVENT_FIELD_MAX_LEN>")]
+    pub whole_set_scope: Option<BoundedText<1, EVENT_FIELD_MAX_LEN>>,
 }
 
 /// Why a provider retried a request mid-run, in the vocabulary every provider's retry is read

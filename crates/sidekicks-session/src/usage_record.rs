@@ -42,8 +42,8 @@ use sidekicks_provider::account::usage_turns::sightings::{
 };
 use sidekicks_provider::driver::run_control::HelperStopParams;
 use sidekicks_provider::port::usage_sink::{
-    MeteredUsage, MeteredUsageOwner, PricedRequest, PricedUsageRow, ProviderQuotaWindow,
-    RecordedReading, RecordedUsage, UsageSink,
+    MeteredUsage, MeteredUsageOwner, PricedRequest, PricedUsageRow, QuotaReport, RecordedReading,
+    RecordedUsage, UsageSink,
 };
 use sidekicks_provider::run::delivery::{
     DeliveryBinding, InboundDelivery, InboundOutcome, LateAppendableRow, SessionScopedRow,
@@ -611,24 +611,10 @@ impl UsageSink for UsageRecord {
         &self,
         provider: ProviderId,
         provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
+        report: QuotaReport,
     ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
-            self.record_windows(provider, provider_account_id, windows, false)
-                .await
-                .map_err(Into::into)
-        }
-        .boxed()
-    }
-
-    fn record_whole_quota_windows(
-        &self,
-        provider: ProviderId,
-        provider_account_id: ProviderAccountId,
-        windows: Vec<ProviderQuotaWindow>,
-    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
-        async move {
-            self.record_windows(provider, provider_account_id, windows, true)
+            self.record_windows(provider, provider_account_id, report)
                 .await
                 .map_err(Into::into)
         }

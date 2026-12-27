@@ -40,7 +40,7 @@ use crate::account::credential_home::CredentialHome;
 use crate::account::registry::{HealthObservation, ProviderAccountRegistry, RegisteredAccount};
 use crate::driver::ProviderAccountFolders;
 use crate::driver::contract::error::DriverError;
-use crate::port::usage_sink::ProviderQuotaWindow;
+use crate::port::usage_sink::{ProviderQuotaWindow, QuotaCoverage};
 use crate::wsl::{GuestDispatch, GuestHome};
 
 pub mod usage_actions;
@@ -497,13 +497,15 @@ pub enum ProviderObservation {
     Unanswered,
 }
 
-/// What a limits read that answered carried: the account's whole set of quota windows, the
+/// What a limits read that answered carried: the reported quota windows, the
 /// identity the provider reported with it, and when the provider last renewed the home's sign-in,
 /// each part empty or absent where the provider said nothing of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProviderAccountFigures {
     /// All windows on a complete read, including an explicit empty set. Token turns are sparse.
     pub windows: Vec<ProviderQuotaWindow>,
+    /// Which windows the provider confirmed it reported completely.
+    pub coverage: QuotaCoverage,
     /// Who the provider says the account is.
     pub identity: ObservedAccountIdentity,
     /// When the provider last renewed the home's sign-in, read from its own durable mark.
