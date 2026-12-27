@@ -129,7 +129,7 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
             }),
             &mut timeout,
             &cancel,
-            keep_end,
+            Option::as_ref,
         )
         .await?
     {
@@ -144,11 +144,9 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
                     .map_err(process_failure),
                 &mut timeout,
                 &cancel,
-                |prepared| {
-                    matches!(
-                        prepared,
-                        StepToolPreparation::Ended(StepToolCallEnd::Stopping)
-                    )
+                |prepared| match prepared {
+                    StepToolPreparation::Ready { .. } => None,
+                    StepToolPreparation::Ended(end) => Some(end),
                 },
             ))
             .await?;
@@ -161,7 +159,7 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
                         dispatch.map_err(process_failure),
                         &mut timeout,
                         &cancel,
-                        keep_end,
+                        Option::as_ref,
                     ))
                     .await?
                 {
@@ -172,21 +170,12 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
     }
 }
 
-// A timeout cannot turn an unconfirmed cancellation into a retryable step.
-// Shutdown likewise leaves the receipt in flight for recovery.
-fn keep_end(end: &Option<StepToolCallEnd>) -> bool {
-    matches!(
-        end,
-        Some(StepToolCallEnd::Unknown | StepToolCallEnd::Stopping)
-    )
-}
-
 // Opening and dispatch share one deadline across reapprovals. Waiting for the person is free.
 async fn timed<T>(
     call: impl Future<Output = Result<T, StepFailure>>,
     timeout: &mut Option<(u64, Duration)>,
     cancel: &CancellationToken,
-    keep: impl FnOnce(&T) -> bool,
+    end: impl FnOnce(&T) -> Option<&StepToolCallEnd>,
 ) -> Result<T, StepFailure> {
     if let Some((limit, budget)) = timeout {
         let started = tokio::time::Instant::now();
@@ -200,7 +189,16 @@ async fn timed<T>(
         // Let the client's own cancellation race settle its receipt before the next item.
         cancel.cancel();
         let settled = call.await?;
-        return if keep(&settled) {
+        // An answer may already be committed while we wait to read it. Turning
+        // that answer or an uncertain stop into a timeout could rerun the tool.
+        return if matches!(
+            end(&settled),
+            Some(
+                StepToolCallEnd::Answered { .. }
+                    | StepToolCallEnd::Unknown
+                    | StepToolCallEnd::Stopping
+            )
+        ) {
             Ok(settled)
         } else {
             Err(step_timed_out(*limit))

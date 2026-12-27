@@ -439,7 +439,7 @@ impl McpServerConnection {
                     if revision_2025_11_25::matches_task(&reply, mcp_task_id)
                         && reply
                             .get("status")
-                            .is_none_or(|status| status == "cancelled") =>
+                            .is_some_and(|status| status == "cancelled") =>
                 {
                     Ok(McpTaskCancelOutcome::Taken)
                 }

@@ -172,9 +172,9 @@ pub(super) async fn read_task(
     })
 }
 
-/// A response to a task request may omit the id but cannot name another task.
+/// Both a status read and a cancellation must identify the requested task.
 pub(super) fn matches_task(reply: &Map<String, Value>, mcp_task_id: &str) -> bool {
-    reply.get("taskId").is_none_or(|id| id == mcp_task_id)
+    reply.get("taskId").is_some_and(|id| id == mcp_task_id)
 }
 
 /// The end of task `mcp_task_id` from one `tasks/get`, as its follow reads a terminal status;
