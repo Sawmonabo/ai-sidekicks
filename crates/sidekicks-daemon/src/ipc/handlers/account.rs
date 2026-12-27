@@ -1,4 +1,4 @@
-//! The hosted account's local methods expose the public identity and sign-in state.
+//! The hosted account's sign-in, public identity and verified device operations.
 
 use std::sync::Arc;
 
@@ -9,6 +9,7 @@ use sidekicks_contracts::account::sign_in::{
     AccountSignInAttemptCancel, AccountSignInAttemptCancelResponse, AccountSignInCodeSubmit,
     AccountSignInCodeSubmitResponse, AccountSignInSubscribe, AccountSignOut,
 };
+use sidekicks_contracts::device::{DeviceStatementApply, DeviceTrustedList};
 use sidekicks_contracts::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
@@ -16,7 +17,7 @@ use sidekicks_ipc::stream::latest_value::watch_values;
 
 use crate::hosted_account::HostedSignIn;
 
-/// Register account, name and sign-in operations. Refuse a duplicate method.
+/// Register account and device operations. Refuse a duplicate method.
 pub(crate) fn register(
     registry: &mut MethodRegistryBuilder,
     account: Arc<HostedSignIn>,
@@ -40,6 +41,26 @@ pub(crate) fn register(
     registry.register::<AccountPasskeyRemove, _>(move |request, context| {
         let account = Arc::clone(&remove);
         async move { account.remove_passkey(request, &context.cancellation).await }.boxed()
+    })?;
+    let trusted = Arc::clone(&account);
+    registry.register::<DeviceTrustedList, _>(move |_, context| {
+        let account = Arc::clone(&trusted);
+        async move {
+            account
+                .trusted_devices(context.origin, context.cancellation)
+                .await
+        }
+        .boxed()
+    })?;
+    let apply = Arc::clone(&account);
+    registry.register::<DeviceStatementApply, _>(move |request, context| {
+        let account = Arc::clone(&apply);
+        async move {
+            account
+                .apply_statements(context.origin, request, &context.cancellation)
+                .await
+        }
+        .boxed()
     })?;
     let sign_in = Arc::clone(&account);
     registry.register::<AccountSignIn, _>(move |request, context| {

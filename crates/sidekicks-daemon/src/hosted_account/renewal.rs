@@ -34,7 +34,16 @@ impl InstantJob for HostedSignIn {
                     );
                 }
             } else if session.signed_in() {
-                if let Err(error) = self.trade(&mut session).await {
+                // A rotation already saved for this renewal is not repeated just
+                // because the issuer's statement read failed.
+                let retry = session.retry;
+                let continuing = retry != 0
+                    && session.credentials.as_ref().is_some_and(|pair| {
+                        pair.trust_due
+                            && !pair.needs_write
+                            && pair.expires_at > self.services.clock.now()
+                    });
+                if !continuing && let Err(error) = self.trade(&mut session).await {
                     tracing::warn!(
                         error = error.as_ref() as &dyn std::error::Error,
                         "the hosted sign-in could not be renewed"
@@ -45,6 +54,17 @@ impl InstantJob for HostedSignIn {
                         .await
                     && !self.services.stop.is_cancelled()
                 {
+                    if session.signed_in()
+                        && session
+                            .credentials
+                            .as_ref()
+                            .is_some_and(|pair| pair.trust_due && !pair.needs_write)
+                    {
+                        // Even a fresh access token may outlive several failed reads.
+                        // Keep the original retry count if it expired in between.
+                        session.retry = retry;
+                        self.retry_renewal(&mut session);
+                    }
                     tracing::warn!(
                         error = &error as &dyn std::error::Error,
                         "could not refresh the hosted account and its trust statements"

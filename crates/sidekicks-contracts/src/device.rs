@@ -525,14 +525,14 @@ methods! {
             mutating: true,
             params: DeviceStatementApplyRequest,
             result: EmptyPayload,
-            refusals: [],
+            refusals: [AccountNotSignedIn, AuthCallerRefused, DeviceStatementRefused],
         },
         /// This machine's verified view of the trusted devices.
         DeviceTrustedList = query "device.trusted.list" {
             mutating: false,
             params: EmptyPayload,
             result: DeviceTrustedListResponse,
-            refusals: [],
+            refusals: [AccountNotSignedIn, AuthCallerRefused, DeviceStatementRefused],
         },
         /// A device's own switches and push keys.
         DeviceNotificationSettingsUpdate = mutation "device.notificationSettings.update" {

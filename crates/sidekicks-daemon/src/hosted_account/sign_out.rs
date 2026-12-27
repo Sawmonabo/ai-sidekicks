@@ -4,26 +4,36 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::account::sign_in::{AccountSelection, AccountSignOutCause};
+use sidekicks_contracts::session::id::UserId;
+use sidekicks_contracts::webauthn::ceremony::RefreshToken;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::machine::hosted_account::record_hosted_sign_out;
+use sidekicks_store::machine::registry::trust::TrustedSuffix;
 use tokio_util::sync::CancellationToken;
 
+use super::owed_revoke::OriginalToken;
 use super::profile::call_failure;
 use super::retry_waits::retry_wait;
 use super::token_trade::{AccountError, KEY_ITEM, stored_refresh_token};
 use super::{HostedSignIn, Session};
 
 /// Whether the issuer still needs to receive a revoke after local credentials are removed.
-#[derive(Clone, Copy)]
 pub(super) enum SignOut {
     /// Sign out here and revoke the family when the issuer is reachable.
     Local,
     /// The current machine cannot use its retained identity.
-    Untrusted(AccountSignOutCause),
+    Untrusted(AccountSignOutCause, Option<TrustedSuffix>),
     /// The issuer confirmed deletion here or reported it on renewal.
     Deleted(Option<AccountSignOutCause>),
     /// The issuer has already ended this grant.
     Revoked(Option<AccountSignOutCause>),
+}
+
+/// A failed writer retry retains the selected account and any verified removal.
+pub(super) struct PendingSignOut {
+    user: UserId,
+    reason: SignOut,
+    token: Option<RefreshToken>,
 }
 
 impl HostedSignIn {
@@ -76,7 +86,7 @@ impl HostedSignIn {
         reason: SignOut,
     ) -> Result<(), AccountError> {
         let mut failure = None;
-        if matches!(reason, SignOut::Local | SignOut::Untrusted(_)) {
+        if matches!(reason, SignOut::Local) {
             let origin = session
                 .origin()
                 .ok_or("the signed-in account has no issuer")?;
@@ -86,23 +96,39 @@ impl HostedSignIn {
                 None => stored_refresh_token(keychain).await?,
             };
             keychain.remove(KEY_ITEM).await?;
-            failure = self.revocations.retire(origin, token).await.err();
+            let original = token.map_or(OriginalToken::Remove, |token| OriginalToken::Transfer {
+                origin,
+                token: Some(token),
+            });
+            failure = self.revocations.retire(original).await.err();
         }
-        session.credentials = None;
+        let token = session
+            .credentials
+            .take()
+            .filter(|_| matches!(reason, SignOut::Untrusted(..)))
+            .map(|pair| pair.refresh_token);
         self.schedule(session, None);
         let record = session
             .record
             .as_mut()
             .expect("a signed-in account has a record");
-        record.user = None;
+        let user = record
+            .user
+            .take()
+            .expect("the selected account was signed in")
+            .user_id;
         record.signed_out_cause = match reason {
             SignOut::Local => None,
-            SignOut::Untrusted(cause) => Some(cause),
+            SignOut::Untrusted(cause, _) => Some(cause),
             SignOut::Deleted(cause) | SignOut::Revoked(cause) => cause,
         };
         session.retry = 0;
         session.name_unsaved = false;
-        session.pending_sign_out = Some(reason);
+        session.pending_sign_out = Some(PendingSignOut {
+            user,
+            reason,
+            token,
+        });
         self.state.send_replace(session.state(None));
         self.flush_sign_out(session).await?;
         failure.map_or(Ok(()), Err)
@@ -112,17 +138,25 @@ impl HostedSignIn {
         self: &Arc<Self>,
         session: &mut Session,
     ) -> Result<(), AccountError> {
-        let Some(reason) = session.pending_sign_out else {
+        let Some(pending) = &session.pending_sign_out else {
             return Ok(());
         };
-        let cause = session
+        let record = session
             .record
             .as_ref()
-            .and_then(|record| record.signed_out_cause);
+            .expect("a sign-out retains its issuer");
+        let origin = record.relay_origin.clone();
+        let trust = match &pending.reason {
+            SignOut::Untrusted(_, trust) => trust.as_ref(),
+            SignOut::Local | SignOut::Deleted(_) | SignOut::Revoked(_) => None,
+        };
         if let Err(error) = record_hosted_sign_out(
             &self.services.writer,
-            cause,
-            matches!(reason, SignOut::Deleted(_)),
+            &origin,
+            pending.user,
+            record.signed_out_cause,
+            matches!(pending.reason, SignOut::Deleted(_)),
+            trust,
         )
         .await
         {
@@ -133,18 +167,30 @@ impl HostedSignIn {
             }
             return Err(Box::new(error));
         }
-        session.pending_sign_out = None;
+        let pending = session
+            .pending_sign_out
+            .take()
+            .expect("the pending sign-out committed");
         session.retry = 0;
         self.schedule(session, None);
-        if matches!(reason, SignOut::Deleted(_) | SignOut::Revoked(_)) {
-            let origin = session
-                .origin()
-                .expect("a signed-out record retains its issuer");
-            let removed = self.services.keychain.remove(KEY_ITEM).await;
-            let retired = self.revocations.retire(origin, None).await;
-            removed?;
-            retired?;
+        let original = match pending.reason {
+            SignOut::Local => return Ok(()),
+            SignOut::Untrusted(..) => OriginalToken::Transfer {
+                origin,
+                token: pending.token,
+            },
+            SignOut::Deleted(_) | SignOut::Revoked(_) => OriginalToken::Remove,
+        };
+        let revoke = matches!(original, OriginalToken::Transfer { .. });
+        let removed = self.services.keychain.remove(KEY_ITEM).await;
+        let retired = self.revocations.retire(original).await;
+        if revoke {
+            let owed = Arc::clone(&self.revocations);
+            self.finishing
+                .spawn(async move { owed.send_pending().await });
         }
+        removed?;
+        retired?;
         Ok(())
     }
 
@@ -156,7 +202,8 @@ impl HostedSignIn {
         let token = session
             .credentials
             .take()
-            .map(|credentials| credentials.refresh_token);
+            .map(|credentials| credentials.refresh_token)
+            .or_else(|| session.pending_sign_out.as_mut()?.token.take());
         drop(session);
         self.revocations.erase(origin, token).await;
     }

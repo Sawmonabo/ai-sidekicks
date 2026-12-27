@@ -1,4 +1,4 @@
-//! Verify the account's first passkey or the assertion admitting this machine before saving a grant.
+//! Verify the account's opening or a continuation of this machine's retained trust.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -20,7 +20,7 @@ use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::trust::canonical::{bound_challenge, canonical_bytes, statement_hash};
-use sidekicks_contracts::trust::chain::{EndedKey, check_chain, passkey_checks};
+use sidekicks_contracts::trust::chain::{EndedKey, VerifiedChain, check_chain, passkey_checks};
 use sidekicks_contracts::trust::passkey::{AuthenticationCheck, CredentialCheck};
 use sidekicks_contracts::trust_statement::{
     AccountPasskeyAddedKind, ChainStatement, ChannelPublicKey, MachineAddedKind,
@@ -31,13 +31,13 @@ use sidekicks_contracts::webauthn::ceremony::{AuthenticationResponse, PublicKeyC
 use sidekicks_contracts::wire::base64::{Base64Array, Base64Text};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::record::JsonRecord;
+use sidekicks_ipc::registry::CallOrigin;
 use sidekicks_store::machine::identity_key::{IdentityKeyError, MachineIdentity};
 use sidekicks_store::machine::registry::trust::{TrustReadError, TrustedSuffix};
 
 use super::HostedSignInStart;
 use super::credential_provider::SignedCalls;
-use super::oauth_client::RelayOAuthError;
-use super::passkeys::VerifiedPasskeys;
+use super::oauth_client::{RelayOAuthClient, RelayOAuthError};
 use crate::passkey_check::verify_passkey;
 
 /// Verify the signed user before opening the chain. The first machine supplies
@@ -131,16 +131,19 @@ pub(super) async fn verify_sign_in(
     };
     let VerifiedTrust { suffix, ended, .. } = verify_trust(
         services,
-        calls,
         origin,
         user.user_id,
-        opening,
-        reply.sidekicks_machine_added.as_ref(),
+        TrustSource::Account {
+            calls,
+            opening: opening.as_ref(),
+            added: reply.sidekicks_machine_added.as_ref(),
+        },
+        |_, _, _| (),
     )
     .await
     .map_err(|error| match error {
         TrustError::Relay(error) => error.reason(),
-        TrustError::Invalid => Failure::PasskeyNotVerified,
+        TrustError::Invalid | TrustError::Caller => Failure::PasskeyNotVerified,
         TrustError::Identity(IdentityKeyError::Lost | IdentityKeyError::Changed) => {
             Failure::MachineKeyChanged
         }
@@ -164,56 +167,109 @@ pub(super) enum TrustError {
     /// Reading the retained prefix failed.
     #[error(transparent)]
     History(#[from] TrustReadError),
+    /// A caller must already be trusted before handing in a continuation.
+    #[error("the caller is not trusted at the retained head")]
+    Caller,
     /// A link, signature or enrollment failed verification.
     #[error("the account's statement history did not verify")]
     Invalid,
 }
 
-/// One walk supplies the durable changes, this machine's status and active passkeys.
-pub(super) struct VerifiedTrust {
+/// An authenticated account read can establish an opening. A device can only continue it.
+pub(super) enum TrustSource<'a> {
+    Account {
+        calls: &'a SignedCalls,
+        opening: Option<&'a AccountChainOpenRequest>,
+        added: Option<&'a MachineAddedStatement>,
+    },
+    Retained {
+        client: &'a RelayOAuthClient,
+        caller: CallOrigin,
+        updates: Vec<TrustStatement>,
+    },
+}
+
+/// One walk supplies the durable changes, this machine's status and the requested view.
+pub(super) struct VerifiedTrust<T> {
     /// Only the new statements, for the conditional append.
     pub(super) suffix: TrustedSuffix,
     /// Whether the account ended this machine's key.
     pub(super) ended: Option<AccountSignOutCause>,
-    /// Active passkeys at this same head.
-    pub(super) passkeys: VerifiedPasskeys,
+    /// The caller's selection at this same head.
+    pub(super) view: T,
 }
 
 /// Check the entire history against the pinned issuer, current keys and any
 /// addition the sign-in approved. Refuse forks and invalid proof. A verified change
 /// that ends this machine's own key belongs in history even as its sign-in ends.
-pub(super) async fn verify_trust(
+pub(super) async fn verify_trust<T>(
     services: &HostedSignInStart,
-    calls: &SignedCalls,
     origin: &SiteOrigin,
     user_id: UserId,
-    opening: Option<AccountChainOpenRequest>,
-    added: Option<&MachineAddedStatement>,
-) -> Result<VerifiedTrust, TrustError> {
-    if calls.client.relay.origin().ascii_serialization() != origin.as_str() {
+    source: TrustSource<'_>,
+    project: impl FnOnce(VerifiedChain<'_>, &[TrustStatement], MachineIdentityKey) -> T,
+) -> Result<VerifiedTrust<T>, TrustError> {
+    let (client, added) = match source {
+        TrustSource::Account { calls, added, .. } => (calls.client.as_ref(), added),
+        TrustSource::Retained { client, .. } => (client, None),
+    };
+    if client.relay.origin().ascii_serialization() != origin.as_str() {
         return Err(TrustError::Invalid);
     }
-    let relying_party = calls.client.relay.host_str().ok_or(TrustError::Invalid)?;
+    let relying_party = client.relay.host_str().ok_or(TrustError::Invalid)?;
     let origins = [origin.as_str().to_owned()];
     let mut statements = services.machines.read_trust(origin, user_id).await?;
     let retained = statements.len();
     let after = statements.last().map(statement_hash);
-    if let Some(opening) = opening {
-        if !statements.is_empty() {
-            return Err(TrustError::Invalid);
+    let mut caller = None;
+    match source {
+        TrustSource::Account {
+            calls,
+            opening: Some(opening),
+            ..
+        } => {
+            if !statements.is_empty() {
+                return Err(TrustError::Invalid);
+            }
+            calls.call::<AccountChainOpen>(opening).await?;
+            statements.extend([
+                TrustStatement::from(opening.machine_added.clone()),
+                opening.passkey_added.clone().into(),
+            ]);
         }
-        calls.call::<AccountChainOpen>(&opening).await?;
-        statements.extend([
-            TrustStatement::from(opening.machine_added),
-            opening.passkey_added.into(),
-        ]);
-    } else {
-        let newer = calls
-            .call::<DeviceStatementList>(&DeviceStatementListRequest {
-                after: after.clone(),
-            })
-            .await?;
-        statements.extend(newer.statements);
+        TrustSource::Account {
+            calls,
+            opening: None,
+            ..
+        } => {
+            let newer = calls
+                .call::<DeviceStatementList>(&DeviceStatementListRequest {
+                    after: after.clone(),
+                })
+                .await?;
+            statements.extend(newer.statements);
+        }
+        TrustSource::Retained {
+            caller: from,
+            updates,
+            ..
+        } => {
+            caller = Some(from);
+            if statements.is_empty() {
+                return Err(TrustError::Invalid);
+            }
+            // An already received prefix is a no-op only for identical signed statements.
+            // Any gap or competing continuation still fails the common chain check.
+            let start = updates
+                .first()
+                .and_then(|first| statements.iter().rposition(|item| item == first))
+                .unwrap_or(retained);
+            let overlap = (retained - start).min(updates.len());
+            if statements[start..start + overlap] != updates[..overlap] {
+                return Err(TrustError::Invalid);
+            }
+            statements.extend(updates.into_iter().skip(overlap));
+        }
     }
     let mut verified = BTreeSet::new();
     for signature in passkey_checks(&statements, relying_party, &origins) {
@@ -224,6 +280,11 @@ pub(super) async fn verify_trust(
     }
     let trusted = check_chain(&statements, &verified).map_err(|_broken| TrustError::Invalid)?;
     let machine_id = &services.machines.local_machine().machine_id;
+    if let Some(caller) = caller
+        && !super::devices::trusted_caller(&caller, machine_id, &trusted, retained)
+    {
+        return Err(TrustError::Caller);
+    }
     let latest = trusted
         .latest_machine_added
         .get(machine_id)
@@ -255,14 +316,14 @@ pub(super) async fn verify_trust(
         Some(_) => Some(AccountSignOutCause::MachineKeyChanged),
         None => Some(AccountSignOutCause::MachineRemoved),
     };
-    let passkeys = VerifiedPasskeys::from_chain(trusted, &statements, keys.identity_key);
+    let view = project(trusted, &statements, keys.identity_key);
     Ok(VerifiedTrust {
         suffix: TrustedSuffix {
             after,
             statements: statements.split_off(retained),
         },
         ended,
-        passkeys,
+        view,
     })
 }
 

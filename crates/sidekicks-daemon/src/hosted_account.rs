@@ -24,6 +24,7 @@ use url::Url;
 mod attempt;
 mod callback_owner;
 mod credential_provider;
+mod devices;
 mod oauth_client;
 mod owed_revoke;
 mod passkeys;
@@ -81,7 +82,7 @@ struct Session {
     credentials: Option<Credentials>,
     due: Option<SystemTime>,
     retry: usize,
-    pending_sign_out: Option<sign_out::SignOut>,
+    pending_sign_out: Option<sign_out::PendingSignOut>,
     name_unsaved: bool,
 }
 

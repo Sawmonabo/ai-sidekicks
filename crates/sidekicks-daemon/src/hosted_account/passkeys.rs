@@ -147,15 +147,53 @@ impl HostedSignIn {
         if cancellation.is_cancelled() || self.services.stop.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
-        // The relay also acknowledges an already absent key. Keep its actual
-        // continuation on the next read, never an assumed local continuation.
+        // The relay also acknowledges an already absent key. Verify its actual
+        // continuation under this same grant, even if the window has closed.
         pair.trust_due = true;
-        pair.calls
+        let result = pair
+            .calls
             .call::<WebAuthnCredentialRevoke>(&WebAuthnCredentialRevokeRequest::Statement(
                 statement.sign(signature),
             ))
-            .await
-            .map_err(call_failure)
+            .await;
+        let confirmed = match result {
+            Err(error) => Err(call_failure(error)),
+            Ok(receipt) => {
+                let account = &request.account;
+                self.refresh_trust(
+                    &mut session,
+                    &account.expected_relay_origin,
+                    account.expected_user_id,
+                    &self.services.stop,
+                )
+                .await
+                .and_then(|keys| {
+                    if keys
+                        .entries
+                        .iter()
+                        .any(|(_, entry)| entry.addition == request.addition)
+                    {
+                        Err(DomainError::new(
+                            "Removal unconfirmed · Check the list",
+                            RefusalCode::DeviceStatementRefused,
+                        )
+                        .into())
+                    } else {
+                        Ok(receipt)
+                    }
+                })
+            }
+        };
+        // A missing reply can follow a successful removal. Retry only the read.
+        if session
+            .credentials
+            .as_ref()
+            .is_some_and(|pair| pair.trust_due)
+            && !self.services.stop.is_cancelled()
+        {
+            self.retry_renewal(&mut session);
+        }
+        confirmed
     }
 }
 

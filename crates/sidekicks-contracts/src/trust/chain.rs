@@ -97,6 +97,8 @@ pub struct TrustedMachine<'a> {
 /// A device the chain trusts at its head.
 #[derive(Clone, Copy, Debug)]
 pub struct TrustedDevice<'a> {
+    /// Position of the link that admitted this key, unchanged by a rename.
+    pub position: usize,
     /// The device.
     pub device_id: &'a DeviceId,
     /// Its identity key.
@@ -107,6 +109,17 @@ pub struct TrustedDevice<'a> {
     pub name: &'a TrustName,
     /// Its platform.
     pub platform: &'a PlatformDescription,
+}
+
+/// A device whose latest link ended. It remains visible but grants no access.
+#[derive(Clone, Copy, Debug)]
+pub struct RevokedDevice<'a> {
+    /// The device at the time of the revocation.
+    pub device: TrustedDevice<'a>,
+    /// Position of the statement that withdrew the link.
+    pub position: usize,
+    /// Time signed into the revocation.
+    pub revoked_at: &'a WireInstant,
 }
 
 /// A passkey the chain trusts at its head.
@@ -156,6 +169,8 @@ pub struct VerifiedChain<'a> {
     pub machines: Vec<TrustedMachine<'a>>,
     /// The devices trusted at the head.
     pub devices: Vec<TrustedDevice<'a>>,
+    /// The devices whose latest links were revoked, for display only.
+    pub revoked_devices: Vec<RevokedDevice<'a>>,
     /// The passkeys trusted at the head.
     pub passkeys: Vec<TrustedPasskey<'a>>,
     /// Every key the chain ended, in chain order.
@@ -270,11 +285,8 @@ struct MachineEntry<'a> {
 
 // A device id's entry.
 struct DeviceEntry<'a> {
-    identity_key: &'a IdentityPublicKey,
-    channel_key: &'a ChannelPublicKey,
-    name: &'a TrustName,
-    platform: &'a PlatformDescription,
-    is_trusted: bool,
+    device: TrustedDevice<'a>,
+    revoked: Option<(usize, &'a WireInstant)>,
 }
 
 // A passkey id's entry.
@@ -385,12 +397,12 @@ impl<'a> ChainWalk<'a> {
                     let entry = self
                         .devices
                         .get(device_id)
-                        .filter(|entry| entry.is_trusted)
+                        .filter(|entry| entry.revoked.is_none())
                         .ok_or(ChainBreak::Signer)?;
                     verify_statement_signature(
                         bytes.as_bytes(),
                         signature,
-                        StatementSignerKey::Device(entry.identity_key),
+                        StatementSignerKey::Device(entry.device.identity_key),
                     )
                     .map_err(ChainBreak::Signature)?;
                 }
@@ -479,7 +491,7 @@ impl<'a> ChainWalk<'a> {
                 let is_live = self
                     .devices
                     .get(device_id)
-                    .is_some_and(|entry| entry.is_trusted);
+                    .is_some_and(|entry| entry.revoked.is_none());
                 if is_live {
                     return Err(ChainBreak::KeyReused);
                 }
@@ -487,11 +499,15 @@ impl<'a> ChainWalk<'a> {
                 self.devices.insert(
                     device_id,
                     DeviceEntry {
-                        identity_key,
-                        channel_key,
-                        name,
-                        platform,
-                        is_trusted: true,
+                        device: TrustedDevice {
+                            position,
+                            device_id,
+                            identity_key,
+                            channel_key,
+                            name,
+                            platform,
+                        },
+                        revoked: None,
                     },
                 );
             }
@@ -501,20 +517,27 @@ impl<'a> ChainWalk<'a> {
                 let entry = self
                     .devices
                     .get_mut(device_id)
-                    .filter(|entry| entry.is_trusted)
+                    .filter(|entry| entry.revoked.is_none())
                     .ok_or(ChainBreak::NotTrusted)?;
-                entry.name = name;
+                entry.device.name = name;
             }
-            TrustStatement::DeviceRevoked { device_id, .. } => {
+            TrustStatement::DeviceRevoked {
+                device_id,
+                issued_at,
+                ..
+            } => {
                 let entry = self
                     .devices
                     .get_mut(device_id)
-                    .filter(|entry| entry.is_trusted)
+                    .filter(|entry| entry.revoked.is_none())
                     .ok_or(ChainBreak::NotTrusted)?;
-                entry.is_trusted = false;
-                self.ended_keys.push(EndedKey::Device(entry.identity_key));
-                self.revoked_devices
-                    .insert(device_key_bytes(entry.identity_key), entry.name);
+                entry.revoked = Some((position, issued_at));
+                self.ended_keys
+                    .push(EndedKey::Device(entry.device.identity_key));
+                self.revoked_devices.insert(
+                    device_key_bytes(entry.device.identity_key),
+                    entry.device.name,
+                );
             }
             TrustStatement::AccountPasskeyAdded {
                 passkey_id,
@@ -543,7 +566,7 @@ impl<'a> ChainWalk<'a> {
                         };
                         self.devices
                             .get(device_id)
-                            .map(|device| device_key_bytes(device.identity_key))
+                            .map(|entry| device_key_bytes(entry.device.identity_key))
                     })
                     .collect();
                 self.passkeys.insert(
@@ -594,19 +617,21 @@ impl<'a> ChainWalk<'a> {
             })
             .collect();
         machines.sort_by(|left, right| left.machine_id.cmp(right.machine_id));
-        let mut devices: Vec<TrustedDevice<'a>> = self
-            .devices
-            .into_iter()
-            .filter(|(_, entry)| entry.is_trusted)
-            .map(|(device_id, entry)| TrustedDevice {
-                device_id,
-                identity_key: entry.identity_key,
-                channel_key: entry.channel_key,
-                name: entry.name,
-                platform: entry.platform,
-            })
-            .collect();
-        devices.sort_by(|left, right| left.device_id.cmp(right.device_id));
+        let mut devices = Vec::new();
+        let mut revoked_devices = Vec::new();
+        for DeviceEntry { device, revoked } in self.devices.into_values() {
+            if let Some((position, revoked_at)) = revoked {
+                revoked_devices.push(RevokedDevice {
+                    device,
+                    position,
+                    revoked_at,
+                });
+            } else {
+                devices.push(device);
+            }
+        }
+        devices.sort_by_key(|device| device.device_id);
+        revoked_devices.sort_by_key(|entry| entry.device.device_id);
         let mut passkeys: Vec<TrustedPasskey<'a>> = self
             .passkeys
             .into_iter()
@@ -628,6 +653,7 @@ impl<'a> ChainWalk<'a> {
             head_hash,
             machines,
             devices,
+            revoked_devices,
             passkeys,
             ended_keys: self.ended_keys,
             latest_machine_added: self.latest_machine_added,

@@ -96,17 +96,22 @@ impl HostedSignIn {
             {
                 self.clear_sign_in(session, decision).await?;
             } else if session.signed_in() {
-                let delay = if let Some(delay) = retry_wait(session.retry) {
-                    session.retry += 1;
-                    delay
-                } else {
-                    session.retry = 0;
-                    RENEW_AFTER
-                };
-                self.schedule(session, Some(self.services.clock.now() + delay));
+                self.retry_renewal(session);
             }
         }
         result
+    }
+
+    /// Retry the outstanding part of renewal on the same bounded schedule.
+    pub(super) fn retry_renewal(self: &Arc<Self>, session: &mut Session) {
+        let delay = if let Some(delay) = retry_wait(session.retry) {
+            session.retry += 1;
+            delay
+        } else {
+            session.retry = 0;
+            RENEW_AFTER
+        };
+        self.schedule(session, Some(self.services.clock.now() + delay));
     }
 
     async fn refresh(self: &Arc<Self>, session: &mut Session) -> Result<(), AccountError> {

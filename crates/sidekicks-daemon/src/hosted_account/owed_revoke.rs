@@ -38,7 +38,8 @@ struct Pending {
     original: Option<OriginalToken>,
 }
 
-enum OriginalToken {
+/// What must happen to the original credential slot before accepting a new grant.
+pub(super) enum OriginalToken {
     // After a restart the original item must be read from the keychain.
     Transfer {
         origin: SiteOrigin,
@@ -84,24 +85,32 @@ impl Revocations {
     /// An issuer-confirmed sign-out only needs to remove the old item.
     pub(super) async fn retire(
         self: &Arc<Self>,
-        origin: SiteOrigin,
-        token: Option<RefreshToken>,
+        original: OriginalToken,
     ) -> Result<(), AccountError> {
         let mut pending = self.pending.lock().await;
         pending.retry = 0;
-        if let Some(token) = token
-            && let Err(error) = self.keep(&origin, &token).await
-        {
-            tracing::warn!(
-                error = error.as_ref() as &dyn Error,
-                "the revoke still needs the original token"
-            );
-            pending.original = Some(OriginalToken::Transfer {
-                origin,
-                token: Some(token),
-            });
-            self.schedule(&mut pending, true);
-            return Ok(());
+        if let OriginalToken::Transfer { origin, token } = &original {
+            // A removal can arrive before the first token read. Keep the same
+            // obligation as a restart so a failed read cannot lose its issuer.
+            let kept = if let Some(token) = token {
+                match self.keep(origin, token).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = error.as_ref() as &dyn Error,
+                            "the revoke still needs the original token"
+                        );
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if !kept {
+                pending.original = Some(original);
+                self.schedule(&mut pending, true);
+                return Ok(());
+            }
         }
         pending.original = Some(OriginalToken::Remove);
         let result = self.recover_original(&mut pending).await;

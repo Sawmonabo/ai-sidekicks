@@ -54,18 +54,18 @@ impl TrustedSuffix {
     /// Append these changes to the caller's transaction. A different head or signed-in
     /// account makes the conditional insert affect no row, aborting the entire write.
     pub(in crate::machine) fn append_to(
-        self,
+        &self,
         writes: &mut Vec<WriteStatement>,
         origin: &SiteOrigin,
         user: UserId,
     ) {
-        let mut previous = self.after;
-        for statement in self.statements {
-            let hash = statement_hash(&statement);
+        let mut previous = self.after.clone();
+        for statement in &self.statements {
+            let hash = statement_hash(statement);
             let kind = serde_json::to_value(statement.kind())
                 .expect("a statement kind serializes as text");
             let bytes =
-                serde_json::to_vec(&statement).expect("a verified statement serializes to JSON");
+                serde_json::to_vec(statement).expect("a verified statement serializes to JSON");
             writes.push(WriteStatement {
                 sql: Cow::Borrowed(INSERT_STATEMENT),
                 bindings: StatementBindings::Named(vec![

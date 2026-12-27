@@ -509,8 +509,10 @@ Every desktop ↔ backend operation below has its name, its owning spec and its 
 | Method and members | What it serves | Spec | Plan |
 | --- | --- | --- | --- |
 | `device.notificationSettings.update {notifyOutsideTheApp, countOnAppIcon, kinds, pushKey, webPushKeys?}` | Hand each machine a device's notification switches and push keys | [Spec-027](../../specs/027-remote-control.md) | [Plan-025](../../plans/025-remote-control.md) Phase 5 |
-| `device.statement.apply {statements}` | Hand a machine the statements a device has seen | [Spec-027](../../specs/027-remote-control.md) | [Plan-025](../../plans/025-remote-control.md) Phase 2 |
-| `device.trusted.list` | A machine's own verified view of the trusted devices | [Spec-027](../../specs/027-remote-control.md) | [Plan-025](../../plans/025-remote-control.md) Phase 2 |
+| `device.statement.apply {statements}` | Verify and retain statements against the signed-in account's chain. Returns `{}` | [Spec-027](../../specs/027-remote-control.md) | [Plan-025](../../plans/025-remote-control.md) Phase 2 |
+| `device.trusted.list {}` | Read `{devices}` from this machine's verified chain for the signed-in account | [Spec-027](../../specs/027-remote-control.md) | [Plan-025](../../plans/025-remote-control.md) Phase 2 |
+
+Both methods use the caller identity and origin supplied by the gateway. A forwarded caller must already be trusted before the supplied statements take effect. A missing sign-in returns `account.notSignedIn`, an unauthorized caller receives `auth.callerRefused`, and failed statement verification returns `device.statement.refused`.
 
 ### `git.*`
 

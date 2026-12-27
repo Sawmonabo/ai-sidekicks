@@ -35,7 +35,7 @@ const RECORD_HOSTED_SIGN_IN_SQL: &str =
 
 const UPDATE_HOSTED_SIGN_OUT_SQL: &str =
     "UPDATE hosted_account SET user_id = NULL, display_name = NULL, signed_out_cause = @cause
-     WHERE singleton = 1";
+     WHERE singleton = 1 AND relay_origin = @origin AND user_id = @user";
 
 const UPDATE_HOSTED_NAME_SQL: &str = "UPDATE hosted_account SET display_name = @displayName
      WHERE singleton = 1 AND relay_origin = @relayOrigin AND user_id = @userId";
@@ -168,13 +168,15 @@ fn identity_bindings(relay_origin: &SiteOrigin, user: &AccountReadResponse) -> S
     ])
 }
 
-/// Records this machine as signed out, with the relay's `cause` kept until the next sign-in, or
-/// none for the person's own sign-out; the relay stays. Fails as the write does, and when no relay
-/// was recorded first. Only confirmed account deletion also drops its retained trust.
+/// End the selected sign-in together with any statements that withdrew this machine's key.
+/// A changed account or head refuses the write. Only account deletion removes history.
 pub async fn record_hosted_sign_out(
     writer: &DatabaseWriter,
+    origin: &SiteOrigin,
+    user: UserId,
     cause: Option<AccountSignOutCause>,
     account_deleted: bool,
+    trust: Option<&TrustedSuffix>,
 ) -> Result<(), WriteError> {
     let cause =
         cause.map(|cause| serde_json::to_value(cause).expect("a sign-out cause writes as JSON"));
@@ -182,6 +184,9 @@ pub async fn record_hosted_sign_out(
         .as_ref()
         .map(|cause| cause.as_str().expect("a sign-out cause writes as one word"));
     let mut writes = Vec::new();
+    if let Some(trust) = trust {
+        trust.append_to(&mut writes, origin, user);
+    }
     if account_deleted {
         writes.push(WriteStatement {
             sql: Cow::Borrowed(
@@ -195,7 +200,11 @@ pub async fn record_hosted_sign_out(
     }
     writes.push(WriteStatement {
         sql: Cow::Borrowed(UPDATE_HOSTED_SIGN_OUT_SQL),
-        bindings: StatementBindings::Named(vec![nullable_text_binding("@cause", cause)]),
+        bindings: StatementBindings::Named(vec![
+            nullable_text_binding("@cause", cause),
+            text_binding("@origin", origin.as_str()),
+            text_binding("@user", user.text().as_str()),
+        ]),
         expected_row_count: Some(1),
     });
     writer.write(writes).await?;

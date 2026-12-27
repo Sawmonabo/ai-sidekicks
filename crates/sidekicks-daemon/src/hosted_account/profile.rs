@@ -21,10 +21,10 @@ use sidekicks_store::machine::identity_key::IdentityKeyError;
 use tokio_util::sync::CancellationToken;
 
 use super::credential_provider::SignedCalls;
-use super::oauth_client::{CALL_TIMEOUT, RelayOAuthError};
+use super::oauth_client::{CALL_TIMEOUT, RelayOAuthClient, RelayOAuthError};
 use super::passkeys::VerifiedPasskeys;
 use super::sign_out::SignOut;
-use super::statements::{TrustError, verify_trust};
+use super::statements::{TrustError, TrustSource, VerifiedTrust, verify_trust};
 use super::token_trade::AccountError;
 use super::{HostedSignIn, Session};
 
@@ -179,11 +179,7 @@ impl HostedSignIn {
         if cancellation.is_cancelled() || self.services.stop.is_cancelled() {
             return Err(HandlerError::Canceled);
         }
-        let record = session.record.as_ref().ok_or_else(not_signed_in)?;
-        let signed_in = record.user.as_ref().ok_or_else(not_signed_in)?;
-        if &record.relay_origin != origin || signed_in.user_id != user_id {
-            return Err(account_changed());
-        }
+        session.selected_client(origin, user_id)?;
         self.ensure_credentials(session).await.map_err(|error| {
             if matches!(&*self.state.borrow(), AccountSignInState::SignedOut { .. }) {
                 not_signed_in()
@@ -233,37 +229,73 @@ impl HostedSignIn {
         cancellation: &CancellationToken,
     ) -> Result<VerifiedPasskeys, HandlerError> {
         let pair = session.credentials.as_mut().expect("the grant is current");
+        let retrying = pair.trust_due && session.retry != 0;
         pair.trust_due = true;
+        let check = verify_trust(
+            &self.services,
+            origin,
+            user_id,
+            TrustSource::Account {
+                calls: &pair.calls,
+                opening: None,
+                added: None,
+            },
+            VerifiedPasskeys::from_chain,
+        );
         let result = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(HandlerError::Canceled),
             () = self.services.stop.cancelled() => return Err(HandlerError::Canceled),
-            result = verify_trust(&self.services, &pair.calls, origin, user_id, None, None) => result,
+            result = check => result,
         };
-        let ended = match result {
-            Ok(trust) => {
-                self.services
-                    .machines
-                    .extend_trust(origin, user_id, trust.suffix)
-                    .await
-                    .map_err(|error| HandlerError::Internal(Box::new(error)))?;
-                let Some(cause) = trust.ended else {
-                    pair.trust_due = false;
-                    return Ok(trust.passkeys);
-                };
-                cause
-            }
+        let trust = match result {
+            Ok(trust) => trust,
             Err(TrustError::Relay(error)) => return Err(call_failure(error)),
             Err(TrustError::Identity(IdentityKeyError::Lost | IdentityKeyError::Changed)) => {
-                AccountSignOutCause::MachineKeyChanged
+                self.clear_sign_in(
+                    session,
+                    SignOut::Untrusted(AccountSignOutCause::MachineKeyChanged, None),
+                )
+                .await
+                .map_err(HandlerError::Internal)?;
+                return Err(not_signed_in());
             }
             Err(error) => return Err(HandlerError::Internal(Box::new(error))),
         };
-        self.clear_sign_in(session, SignOut::Untrusted(ended))
+        let Some(keys) = self.keep_trust(session, trust).await? else {
+            return Err(not_signed_in());
+        };
+        session
+            .credentials
+            .as_mut()
+            .expect("the verified grant is current")
+            .trust_due = false;
+        if retrying {
+            self.renewed(session);
+        }
+        Ok(keys)
+    }
+
+    /// Commit the verified continuation under the same account lock. A machine removal
+    /// and its local sign-out are one change and grant no access to the new view.
+    pub(super) async fn keep_trust<T>(
+        self: &Arc<Self>,
+        session: &mut Session,
+        trust: VerifiedTrust<T>,
+    ) -> Result<Option<T>, HandlerError> {
+        if let Some(cause) = trust.ended {
+            self.clear_sign_in(session, SignOut::Untrusted(cause, Some(trust.suffix)))
+                .await
+                .map_err(HandlerError::Internal)?;
+            return Ok(None);
+        }
+        let (origin, user_id) = self.selected_account()?;
+        self.services
+            .machines
+            .extend_trust(&origin, user_id, trust.suffix)
             .await
-            .map_err(HandlerError::Internal)?;
-        self.revocations.send_pending().await;
-        Err(not_signed_in())
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        Ok(Some(trust.view))
     }
 
     async fn publish_name(&self, session: &mut Session, user: &AccountReadResponse) {
@@ -291,7 +323,24 @@ impl HostedSignIn {
     }
 }
 
-fn not_signed_in() -> HandlerError {
+impl Session {
+    /// Require the account captured before waiting for the lock, even for offline reads.
+    pub(super) fn selected_client(
+        &self,
+        origin: &SiteOrigin,
+        user_id: UserId,
+    ) -> Result<&RelayOAuthClient, HandlerError> {
+        let record = self.record.as_ref().ok_or_else(not_signed_in)?;
+        let signed_in = record.user.as_ref().ok_or_else(not_signed_in)?;
+        if &record.relay_origin != origin || signed_in.user_id != user_id {
+            return Err(account_changed());
+        }
+        self.client.as_deref().ok_or_else(not_signed_in)
+    }
+}
+
+/// Refuse an account operation after the selected sign-in has ended.
+pub(super) fn not_signed_in() -> HandlerError {
     DomainError::new(
         "This computer is signed out.",
         RefusalCode::AccountNotSignedIn,
