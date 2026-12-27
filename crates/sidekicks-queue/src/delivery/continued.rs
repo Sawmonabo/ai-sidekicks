@@ -28,12 +28,14 @@ use sidekicks_provider::driver::run_control::WaitingMessage;
 use sidekicks_provider::port::run_pause::{
     ContinuedMessages, ContinuedMessagesError, ContinuedRead, SessionOpening,
 };
+use sidekicks_session::driver_resolution::read_run_driver;
 use sidekicks_session::queue_store::{QueueItemRecord, RecordedQueueItemState};
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
+use crate::delivery::bridge::bridge_grant;
 use crate::delivery::run_end::{failed_delivery, not_delivered_ends};
 use crate::delivery::state::{
     HandReply, HandRoute, HandedMessage, PendingReceipt, is_kept_by_process,
@@ -95,22 +97,58 @@ impl QueueDelivery {
         // Taken before the read, which leaves a reserved item out as an opening.
         let reserved = self.shared.deps.openings.take_reserved(run_id);
         let process = self.shared.deps.processes.process_identity(&session_id);
-        let items = {
+        let route = HandRoute::Continue {
+            is_kept: false,
+            waits_for_hook: false,
+            handing,
+        };
+        let (items, scoped) = {
             let (mut waiting, mut state) = self.lead_waiting_under_lock(run_id).await?;
             waiting.retain(|item| item.body.as_message().is_some());
             let mut lead_waiting = reordered_of(&waiting, reserved).unwrap_or(waiting);
-            // Resuming the run can release its pause, but cannot set the speed of a message.
-            // Leave the first such message and everything behind it for admission.
-            if let Some(end) = lead_waiting.iter().position(needs_speed_opening) {
+            // A deferred continue carries words before registration. Leave a
+            // scoped message and those behind it queued for a live hand instead.
+            if let Some(end) = lead_waiting.iter().position(|item| {
+                needs_speed_opening(item) || (process.is_none() && bridge_grant(item).is_some())
+            }) {
                 lead_waiting.truncate(end);
             }
             let items = state.unhanded_of(lead_waiting, true);
-            let route = HandRoute::Continue {
-                is_kept: false,
-                waits_for_hook: false,
-                handing,
-            };
+            let scoped = items.iter().any(|item| bridge_grant(item).is_some());
+            if !scoped {
+                state.mark_handed(&items, run_id, route, process);
+            }
+            (items, scoped)
+        };
+        let items = if scoped {
+            let deps = &self.shared.deps;
+            let driver =
+                read_run_driver::<DeliveryError>(&deps.pool, &deps.providers, run_id).await?;
+            let recipient = self.bridge_recipient(session_id, run_id).await;
+            let mut accepted = Vec::new();
+            for item in items {
+                if let Some(grant) = bridge_grant(&item)
+                    && let Err(error) = recipient.check(grant, driver.as_ref())
+                {
+                    let outcome = failed_delivery(
+                        QueueItemDeliveryFailureCause::ContinueFailed,
+                        Some(&error),
+                    );
+                    deps.recorder
+                        .record_outcome(&item, outcome, &WireInstant::now())
+                        .await?;
+                    self.forget_hand(item.id);
+                } else {
+                    accepted.push(item);
+                }
+            }
+            // The session hold and delivery chain cover the read. Recheck hands
+            // after the recipient lookup before assigning a shared write key.
+            let mut state = self.lock_state();
+            let items = state.unhanded_of(accepted, true);
             state.mark_handed(&items, run_id, route, process);
+            items
+        } else {
             items
         };
         Ok(ContinuedRead::Messages(

@@ -23,6 +23,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -48,7 +49,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 
 use super::{Placed, QueueAdmission};
 use crate::agent_switch::{
-    OpeningAnswer, RunTarget, SettledRunBinding, finish_opening, send_opening,
+    OpeningAnswer, OpeningInput, RunTarget, SettledRunBinding, finish_opening, send_opening,
 };
 use crate::changes::{QueueChangeSignals, QueueKey};
 use crate::delivery::OpeningMessages;
@@ -81,6 +82,7 @@ struct OpeningsTable {
 /// Compactions finish before a turn opens.
 #[derive(Clone)]
 pub(super) struct DriverOpening {
+    grant: Option<Box<BridgeGrant>>,
     id: QueueItemId,
     origin: OutboundTextOrigin,
     /// Only the lead resolves a queued seed, on its actual receiving filesystem.
@@ -497,6 +499,7 @@ impl QueueAdmission {
     ) -> Result<OpeningAnswer, QueueError> {
         let DriverOpening {
             id: opening_id,
+            grant,
             origin: opening_origin,
             item,
             output_speed_for_turn,
@@ -621,8 +624,11 @@ impl QueueAdmission {
             self.deps.delivery.clone(),
             driver,
             Arc::clone(&self.deps.provider_sessions),
-            params,
-            checked_seed.is_some(),
+            OpeningInput {
+                params,
+                grant,
+                is_seed: checked_seed.is_some(),
+            },
             recovery,
         )
         .await
@@ -641,6 +647,7 @@ impl DriverOpening {
     /// A brief sent alone has the daemon's own message id and no words from the person.
     pub(super) fn for_brief() -> Self {
         Self {
+            grant: None,
             id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
             origin: OutboundTextOrigin::HumanText,
             item: OpeningItem::Ready(RunOpeningItem::Message {
@@ -676,6 +683,7 @@ impl DriverOpening {
         };
         Some(Self {
             id: opening.id,
+            grant: None,
             origin: OutboundTextOrigin::HumanText,
             item,
             output_speed_for_turn: None,
@@ -690,6 +698,7 @@ impl DriverOpening {
         Self {
             id,
             origin: message.provider_origin(),
+            grant: message.bridge_grant().cloned().map(Box::new),
             item: OpeningItem::Ready(RunOpeningItem::Message {
                 attachments: message.attachment_ids(),
                 skills: message.skills.clone().unwrap_or_default(),

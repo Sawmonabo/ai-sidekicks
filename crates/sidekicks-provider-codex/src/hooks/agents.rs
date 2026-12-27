@@ -603,11 +603,10 @@ impl CodexAgentHooks {
             return Ok(Value::Null);
         }
         let allowed = helper.and_then(|name| self.helpers.get(name)?.tools.as_deref());
-        let tools = AgentHookTools::capture(&handlers, allowed, |name| {
-            if allowed.is_some() && !self.proxy.upgrade()?.is_server_name(name) {
-                return None;
-            }
-            self.external.upgrade()?.connection(name)
+        let tools = AgentHookTools::capture(&handlers, |name, _| match allowed {
+            Some(names) if !names.iter().any(|tool| tool == name) => None,
+            Some(_) if !self.proxy.upgrade()?.is_server_name(name) => None,
+            _ => self.external.upgrade()?.connection(name),
         });
         input.insert("hook_event_name".to_owned(), Value::from(event));
         let runner = service

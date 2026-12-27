@@ -79,6 +79,8 @@ pub enum AgentToolLongCall {
 }
 
 /// The destination selected by the authenticated entry and its current registration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum AgentToolTarget {
     /// A named daemon tool.
     Callback(String),

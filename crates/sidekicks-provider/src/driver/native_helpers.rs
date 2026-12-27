@@ -10,6 +10,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{
     AgentDefinitionId, AgentDefinitionOrigin, AgentId, AgentNativeAccess, AgentNativeRole, ToolName,
 };
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_DESCRIPTION_MAX_LEN;
@@ -352,7 +353,12 @@ pub trait NativeHelpers {
 
     /// Keep a rule for this server. Without a rule, qualify a whole server
     /// that the destination's own native role names explicitly.
-    fn native_server_rule(&self, _server: &str, _rule: Option<&str>) -> Option<String> {
+    fn native_server_rule(
+        &self,
+        _binding: &McpServerBindingRef,
+        _role: Option<&AgentNativeRole>,
+        _rule: Option<&str>,
+    ) -> Option<String> {
         None
     }
 

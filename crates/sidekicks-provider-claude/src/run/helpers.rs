@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::{AgentId, AgentNativeAccess, AgentNativeRole};
+use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, MessageText};
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -114,7 +115,9 @@ impl NativeHelpers for ClaudeDriver {
             return None;
         }
         let payer = live.account.watch_admission()?;
-        let current = live.bridge_server_check(&lock(&live.mcp_server_readings));
+        let tools = crate::tools::BridgeTools::for_call(&live.spawn_bound_legs, None);
+        let current =
+            live.bridge_server_check(&lock(&live.mcp_server_readings), tools.needs_unique_name());
         let live = Arc::downgrade(&live);
         let parts = Arc::downgrade(&parts);
         Some(Arc::new(move |target| {
@@ -125,28 +128,32 @@ impl NativeHelpers for ClaudeDriver {
                 && parts.run_start.is_live(&live)
                 && match target {
                     AgentToolTarget::Server(binding) => current(binding),
-                    AgentToolTarget::Callback(name) => live
-                        .spawn_bound_legs
-                        .callback_tools
-                        .iter()
-                        .flatten()
-                        .any(|tool| &tool.name == name),
+                    AgentToolTarget::Callback(name) => {
+                        crate::tools::BridgeTools::for_call(&live.spawn_bound_legs, None)
+                            .allows_callback(name)
+                    }
                     AgentToolTarget::Page => false,
                 }
         }))
     }
 
-    fn native_server_rule(&self, server: &str, rule: Option<&str>) -> Option<String> {
-        let name = crate::session::rules::compose_claude_tool_server_name(server);
+    fn native_server_rule(
+        &self,
+        binding: &McpServerBindingRef,
+        role: Option<&AgentNativeRole>,
+        rule: Option<&str>,
+    ) -> Option<String> {
+        let reported = crate::mcp::precedence::claude_reported_server_name(binding);
+        let name = crate::session::rules::compose_claude_tool_server_name(&reported);
         if name == sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME {
             return None;
         }
         match rule {
             Some(rule) => crate::session::rules::is_claude_tool_server_rule(rule, &name)
                 .then(|| rule.to_owned()),
-            None => {
-                Some(sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name(&name, "*"))
-            }
+            None => role?.servers.as_ref()?.contains(&reported).then(|| {
+                sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name(&name, "*")
+            }),
         }
     }
 

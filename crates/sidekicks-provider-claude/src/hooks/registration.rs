@@ -15,14 +15,13 @@ use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use crate::event_normalizer::CLAUDE_QUESTION_TOOL_NAME;
 use crate::hooks::command_capture::{CLAUDE_BASH_TOOLS, compose_command_capture_matcher};
-use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::rules::compose_claude_tool_server_name;
 use crate::session::transport::control::{
     ClaudeAgentDefinition, ClaudeAgentEffort, ClaudeControlRequest, ClaudeHookMatcher, ClaudeHooks,
     ClaudeSdkMcpServerConfig,
 };
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
-use crate::tools::{CLAUDE_BUILT_IN_TOOLS, ClaudeAgentTools};
+use crate::tools::{ClaudeAgentTools, PortableTool, portable_tool, server_name};
 
 /// Claude Code's own cap on a wait it times, in milliseconds: about 24.8 days.
 const CLAUDE_CODE_TIMEOUT_CAP_MILLISECONDS: u64 = 2_147_483_647;
@@ -116,31 +115,29 @@ impl HelperServers<'_> {
                 .iter()
                 .chain(self.rejected)
                 .any(|off| off == name)
-            && tools.is_none_or(|scope| scope.allows_server(name))
+            && tools.is_none_or(|scope| {
+                self.bindings
+                    .iter()
+                    .find(|(key, _)| key.as_str() == name)
+                    .map_or_else(
+                        || scope.allows_server(name),
+                        |(_, binding)| scope.allows_binding(self.bindings, binding),
+                    )
+            })
     }
 
     // The app picker selects a whole server. Only a unique provider binding can
     // supply its qualified rule, including any plugin prefix or connector folding.
     fn selected_rule(&self, name: &str, tools: Option<&ClaudeAgentTools<'_>>) -> Option<String> {
-        let mut matches = self
+        let selected = self
             .bindings
             .values()
-            .filter(|binding| binding.server_name().as_str() == name);
-        let selected = matches.next()?;
-        if matches.next().is_some() {
+            .find(|binding| binding.server_name().as_str() == name)?;
+        let reported = server_name(self.bindings, selected, true)?;
+        if !self.allowed(reported.as_str(), tools) {
             return None;
         }
-        let reported = claude_reported_server_name(selected);
-        let server = compose_claude_tool_server_name(&reported);
-        if !self.allowed(&reported, tools)
-            || self.bindings.values().any(|binding| {
-                binding != selected
-                    && compose_claude_tool_server_name(&claude_reported_server_name(binding))
-                        == server
-            })
-        {
-            return None;
-        }
+        let server = compose_claude_tool_server_name(reported.as_str());
         Some(compose_tool_server_tool_name(&server, "*"))
     }
 
@@ -452,18 +449,15 @@ fn compose_claude_agents(
                         names
                             .iter()
                             .filter_map(|name| {
-                                if CLAUDE_BUILT_IN_TOOLS
-                                    .iter()
-                                    .any(|(tool, _)| *tool == name.as_str())
-                                {
-                                    Some(name.clone())
-                                } else if callbacks.contains(name) {
-                                    Some(compose_tool_server_tool_name(
+                                match portable_tool(name, callbacks.iter().map(String::as_str)) {
+                                    PortableTool::Builtin => Some(name.clone()),
+                                    PortableTool::Callback => Some(compose_tool_server_tool_name(
                                         DAEMON_TOOL_SERVER_NAME,
                                         name,
-                                    ))
-                                } else {
-                                    servers?.selected_rule(name, tools.as_ref())
+                                    )),
+                                    PortableTool::Server => {
+                                        servers?.selected_rule(name, tools.as_ref())
+                                    }
                                 }
                             })
                             .collect()

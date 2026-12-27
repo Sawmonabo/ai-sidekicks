@@ -228,6 +228,7 @@ impl WorkflowTurn {
             .await?;
         let workflow_run_id = self.opening.step.workflow_run_id;
         let turn = Arc::new(AgentStart {
+            task_grant: None,
             admission: Arc::clone(&self.admission),
             driver: Arc::clone(&self.driver),
             session_id: self.session_id,

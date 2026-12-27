@@ -33,13 +33,13 @@ use crate::mcp::loads::ClaudeMcpRestrictions;
 use crate::run::start::ClaudeRunStart;
 use crate::session::arrivals::ClaudeRoutedFrame;
 use crate::session::permission_level::claude_level_of_mode;
-use crate::session::rules::compose_claude_tool_server_name;
 use crate::session::state::{
     CLAUDE_THREAD_FRAME_ROUTER_CONFIG, ClaudeToolCallThread, LiveClaudeSession,
 };
 use crate::session::transport::channel::ClaudeControlGuard;
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::session::transport::declarations::ClaudeMcpTool;
+use crate::tools::server_name;
 
 /// Repeating a frame does not create a new opening. Only this entry owns its lifetime.
 #[derive(Debug)]
@@ -409,13 +409,21 @@ impl LiveClaudeSession {
                         .iter()
                         .filter(|(name, binding)| {
                             readings.declarations.is_some()
-                                && name.as_str() == binding.server_name().as_str()
-                                && limits.allows_server(name.as_str())
+                                && limits.allows_server(binding, None)
+                                && server_name(
+                                    &readings.bindings,
+                                    binding,
+                                    limits.needs_unique_name(),
+                                )
+                                .is_some()
                                 && readings.switched_on(name) == Some(true)
                         })
                         .map(|(_, binding)| binding.clone())
                         .collect();
-                    (servers, self.bridge_server_check(&readings))
+                    (
+                        servers,
+                        self.bridge_server_check(&readings, limits.needs_unique_name()),
+                    )
                 };
                 standing.bridge_scope = Some(Arc::new(BridgeScope::new(
                     &crate::DESCRIPTOR,
@@ -468,6 +476,7 @@ impl LiveClaudeSession {
     pub(crate) fn bridge_server_check(
         self: &Arc<Self>,
         readings: &ClaudeMcpServerReadings,
+        portable: bool,
     ) -> impl Fn(&McpServerBindingRef) -> bool + Send + Sync + use<> {
         let declarations = readings.declarations.clone();
         let lifetimes = readings.lifetimes.clone();
@@ -475,18 +484,18 @@ impl LiveClaudeSession {
         move |binding| {
             live.upgrade().is_some_and(|live| {
                 let readings = lock(&live.mcp_server_readings);
-                let name = binding.server_name();
-                let selector = compose_claude_tool_server_name(name.as_str());
+                let Some(name) = server_name(&readings.bindings, binding, portable) else {
+                    return false;
+                };
                 declarations.is_some()
+                    && crate::tools::ClaudeAgentTools::of(&live.spawn_bound_legs)
+                        .is_none_or(|tools| tools.allows_binding(&readings.bindings, binding))
                     && readings.is_current(&declarations)
-                    && readings.same_binding(name, Some(binding), lifetimes.get(name))
+                    && readings.same_binding(&name, Some(binding), lifetimes.get(&name))
                     && lifetimes
-                        .get(name)
+                        .get(&name)
                         .is_some_and(McpBindingLifetime::is_current)
-                    && readings.switched_on(name) == Some(true)
-                    && !readings.bindings.keys().any(|other| {
-                        other != name && compose_claude_tool_server_name(other.as_str()) == selector
-                    })
+                    && readings.switched_on(&name) == Some(true)
             })
         }
     }

@@ -178,6 +178,7 @@ pub fn resolve_discussion(
     Ok(Some(Discussion {
         route: AgentMessageRoute {
             sender_run_id: caller,
+            grant: None,
             sender: native.unwrap_or_else(|| agent_queue_handle(sender.agent_id)),
             recipient: recipient.clone(),
         },

@@ -97,7 +97,8 @@ pub fn read_claude_agent_file(
                 })
                 .collect::<Result<Vec<_>, _>>()
         })
-        .transpose()?;
+        .transpose()?
+        .filter(|rules| !rules.is_empty());
     let effort = match read.effort {
         Some(ClaudeEffort::Name(level)) => Some(level),
         Some(ClaudeEffort::Tokens(count)) => Some(

@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::AgentHooks;
 use sidekicks_contracts::jsonrpc::framing::MAX_MESSAGE_BYTES;
-use sidekicks_contracts::mcp::server::McpServerName;
+use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -150,34 +150,43 @@ pub fn block(event: &str, reason: &str) -> Value {
     }
 }
 
+type ToolGrants = BTreeMap<String, Weak<dyn FrontedConnection>>;
+
 /// The grants held by this event's conversation when the driver received it.
-pub struct AgentHookTools(BTreeMap<String, Weak<dyn FrontedConnection>>);
+pub struct AgentHookTools(BTreeMap<String, ToolGrants>);
 
 impl AgentHookTools {
     /// Captures only the servers named by matching tool handlers. A later replacement
     /// of the same name cannot answer an earlier event.
     pub fn capture(
         handlers: &[JsonRecord],
-        helper_tools: Option<&[String]>,
-        connection: impl Fn(&str) -> Option<Weak<dyn FrontedConnection>>,
+        connection: impl Fn(&str, &str) -> Option<Weak<dyn FrontedConnection>>,
     ) -> Self {
-        let mut grants = BTreeMap::new();
+        let mut grants = Self(BTreeMap::new());
         for handler in handlers {
             let fields = handler.as_map();
             if fields.get("type").and_then(|value| value.0.as_str()) == Some("mcp_tool")
                 && let Some(name) = fields.get("server").and_then(|value| value.0.as_str())
-                && helper_tools.is_none_or(|tools| tools.iter().any(|tool| tool == name))
-                && let Some(grant) = connection(name)
+                && let Some(tool) = fields.get("tool").and_then(|value| value.0.as_str())
+                && let Some(grant) = connection(name, tool)
             {
-                grants.insert(name.to_owned(), grant);
+                grants
+                    .0
+                    .entry(name.to_owned())
+                    .or_default()
+                    .insert(tool.to_owned(), grant);
             }
         }
-        Self(grants)
+        grants
     }
 
-    /// The original grant, if the conversation still holds it.
-    pub fn connection(&self, name: &McpServerName) -> Option<Arc<dyn FrontedConnection>> {
-        self.0.get(name.as_str())?.upgrade()
+    /// A sibling handler on the same server cannot lend its own tool grant.
+    pub fn connection(
+        &self,
+        name: &McpServerName,
+        tool: &McpToolName,
+    ) -> Option<Arc<dyn FrontedConnection>> {
+        self.0.get(name.as_str())?.get(tool.as_str())?.upgrade()
     }
 }
 

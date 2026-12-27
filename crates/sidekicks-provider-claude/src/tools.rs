@@ -7,9 +7,11 @@
 //! repeat is safe when it is not. No entry is `compensable` (no built-in tool accepts a dedupe key)
 //! or carries a description (that column holds the provider's own).
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::{AgentNativeAccess, ToolName};
-use sidekicks_contracts::mcp::server::McpServerStatus;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::driver::tools::{
     IdempotencyClass, ProviderToolMetadata, SessionCallbackTool,
 };
@@ -24,6 +26,7 @@ use sidekicks_provider::mcp::tool_name::{TOOL_SERVER_TOOL_PREFIX, compose_tool_s
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
 use crate::hooks::registration::CLAUDE_HELPER_TOOL_NAME;
+use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::rules::{compose_claude_tool_server_name, is_claude_tool_server_rule};
 use crate::session::transport::mcp_status::{ClaudeMcpServerStatus, ClaudeMcpStatusReply};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
@@ -51,6 +54,57 @@ pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 13] = [
     ("WebSearch", "WebSearch"),
     (CLAUDE_HELPER_TOOL_NAME, "Agent"),
 ];
+
+/// A bare picker name has exactly one meaning at registration and at dispatch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PortableTool {
+    /// A tool Claude Code provides itself.
+    Builtin,
+    /// A callback on the in-process daemon server.
+    Callback,
+    /// A configured external server.
+    Server,
+}
+
+/// Use Claude Code's own tools first, then the callbacks offered on this process.
+pub(crate) fn portable_tool<'a>(
+    name: &str,
+    mut callbacks: impl Iterator<Item = &'a str>,
+) -> PortableTool {
+    if CLAUDE_BUILT_IN_TOOLS.iter().any(|&(own, _)| own == name) {
+        PortableTool::Builtin
+    } else if callbacks.any(|own| own == name) {
+        PortableTool::Callback
+    } else {
+        PortableTool::Server
+    }
+}
+
+/// Resolve the provider's actual registration. A portable name also needs a
+/// unique bare label, even if plugin names have distinct provider prefixes.
+pub(crate) fn server_name(
+    bindings: &HashMap<McpServerName, McpServerBindingRef>,
+    binding: &McpServerBindingRef,
+    portable: bool,
+) -> Option<McpServerName> {
+    let name = McpServerName::new(claude_reported_server_name(binding)).ok()?;
+    let selector = compose_claude_tool_server_name(name.as_str());
+    (bindings.get(&name) == Some(binding)
+        && selector != DAEMON_TOOL_SERVER_NAME
+        && !bindings.iter().any(|(other, candidate)| {
+            other != &name
+                && ((portable && candidate.server_name() == binding.server_name())
+                    || compose_claude_tool_server_name(other.as_str()) == selector)
+        }))
+    .then_some(name)
+}
+
+fn restricted(has_list: bool, access: Option<&AgentNativeAccess>) -> bool {
+    has_list
+        || access
+            .and_then(|access| access.disallowed_tools.as_ref())
+            .is_some_and(|rules| !rules.is_empty())
+}
 
 /// A native selector is meaningful only on the provider that read the source.
 pub(crate) fn native_access(agent: &AgentSettings) -> Option<&AgentNativeAccess> {
@@ -111,11 +165,7 @@ impl<'a> ClaudeAgentTools<'a> {
     /// No list or exclusions leaves the provider's default tools intact.
     pub(crate) fn of(legs: &'a ClaudeSpawnBoundLegs) -> Option<Self> {
         let agent = legs.agent_settings.as_ref()?;
-        if agent.tool_allowlist.is_none()
-            && native_access(agent)
-                .and_then(|access| access.disallowed_tools.as_ref())
-                .is_none()
-        {
+        if !restricted(agent.tool_allowlist.is_some(), native_access(agent)) {
             return None;
         }
         Some(Self {
@@ -124,16 +174,17 @@ impl<'a> ClaudeAgentTools<'a> {
         })
     }
 
+    fn selection(&self, name: &str) -> PortableTool {
+        portable_tool(name, self.callbacks.iter().map(|tool| tool.name.as_str()))
+    }
+
     fn selected_servers(&self) -> impl Iterator<Item = &str> {
         self.agent
             .tool_allowlist
             .iter()
             .flatten()
             .map(ToolName::as_str)
-            .filter(|name| {
-                !CLAUDE_BUILT_IN_TOOLS.iter().any(|(tool, _)| tool == name)
-                    && !self.callbacks.iter().any(|tool| tool.name == *name)
-            })
+            .filter(|name| self.selection(name) == PortableTool::Server)
     }
 
     /// Whether to consult this process's existing server sources.
@@ -165,6 +216,23 @@ impl<'a> ClaudeAgentTools<'a> {
         self.selected_servers().any(|server| server == name)
     }
 
+    /// Portable lists use the selected declaration's short name. Native rules
+    /// use the name including any plugin prefix from Claude Code's status.
+    pub(crate) fn allows_binding(
+        &self,
+        bindings: &HashMap<McpServerName, McpServerBindingRef>,
+        binding: &McpServerBindingRef,
+    ) -> bool {
+        let portable = native_access(self.agent).is_none();
+        server_name(bindings, binding, portable).is_some_and(|reported| {
+            self.allows_server(if portable {
+                binding.server_name().as_str()
+            } else {
+                reported.as_str()
+            })
+        })
+    }
+
     /// Managed servers and connectors can load independently of the process's command line.
     pub(crate) fn allows(&self, name: &str) -> bool {
         if let Some(access) = native_access(self.agent) {
@@ -182,9 +250,8 @@ impl<'a> ClaudeAgentTools<'a> {
         }
         self.callbacks.iter().any(|tool| {
             compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, &tool.name) == name
+                && self.selection(&tool.name) == PortableTool::Callback
                 && self.agent.allows_callback(&tool.name)
-        }) || self.selected_servers().any(|server| {
-            is_claude_tool_server_rule(name, &compose_claude_tool_server_name(server))
         })
     }
 }
@@ -194,6 +261,7 @@ impl<'a> ClaudeAgentTools<'a> {
 pub(crate) struct BridgeTools<'a> {
     conversation: Option<ClaudeAgentTools<'a>>,
     helper: Option<&'a SubagentDefinition>,
+    callbacks: Vec<String>,
 }
 
 impl<'a> BridgeTools<'a> {
@@ -205,6 +273,7 @@ impl<'a> BridgeTools<'a> {
         Self {
             conversation: ClaudeAgentTools::of(legs),
             helper,
+            callbacks: crate::agent_list::bridge_listing(legs, None).callbacks,
         }
     }
 
@@ -212,18 +281,14 @@ impl<'a> BridgeTools<'a> {
     pub(crate) fn restricted(&self) -> bool {
         self.conversation.is_some()
             || self.helper.is_some_and(|role| {
-                role.tools.is_some()
-                    || role.native.as_ref().is_some_and(|native| {
-                        native
-                            .access
-                            .disallowed_tools
-                            .as_ref()
-                            .is_some_and(|list| !list.is_empty())
-                    })
+                restricted(
+                    role.tools.is_some(),
+                    role.native.as_ref().map(|native| &native.access),
+                )
             })
     }
 
-    fn helper_allows(&self, shared: &str, wire: &str) -> bool {
+    fn helper_allows(&self, kind: PortableTool, shared: &str, wire: &str) -> bool {
         self.helper.is_none_or(|role| match &role.native {
             Some(native) => {
                 !excluded(&native.access, wire)
@@ -232,17 +297,18 @@ impl<'a> BridgeTools<'a> {
                         .as_ref()
                         .is_none_or(|rules| rules.iter().any(|rule| selects(rule, wire)))
             }
-            None => role
-                .tools
-                .as_ref()
-                .is_none_or(|tools| tools.iter().any(|tool| tool == shared)),
+            None => role.tools.as_ref().is_none_or(|tools| {
+                portable_tool(shared, self.callbacks.iter().map(String::as_str)) == kind
+                    && tools.iter().any(|tool| tool == shared)
+            }),
         })
     }
 
     /// The daemon's own registration, distinct from a similarly named external tool.
     pub(crate) fn allows_callback(&self, name: &str) -> bool {
         let wire = compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, name);
-        self.helper_allows(name, &wire)
+        self.callbacks.iter().any(|callback| callback == name)
+            && self.helper_allows(PortableTool::Callback, name, &wire)
             && self
                 .conversation
                 .as_ref()
@@ -273,7 +339,7 @@ impl<'a> BridgeTools<'a> {
                 .iter()
                 .find_map(|&(own, effect)| (own == tool).then_some(effect))
         };
-        self.helper_allows(name, name)
+        self.helper_allows(PortableTool::Builtin, name, name)
             && self
                 .conversation
                 .as_ref()
@@ -283,19 +349,37 @@ impl<'a> BridgeTools<'a> {
             })
     }
 
-    /// The receiving picker names a whole server. One named tool or a
-    /// partially excluded group cannot authorize the rest of that server.
-    pub(crate) fn allows_server(&self, name: &str) -> bool {
-        let server = compose_claude_tool_server_name(name);
-        let all = compose_tool_server_tool_name(&server, "*");
-        self.helper_allows(name, &all)
-            && self
+    /// A hook consumes one qualified tool. A bridge grants a whole server, so
+    /// any partial exclusion also rules out that broader delegation.
+    pub(crate) fn allows_server(&self, binding: &McpServerBindingRef, tool: Option<&str>) -> bool {
+        let reported = claude_reported_server_name(binding);
+        let server = compose_claude_tool_server_name(&reported);
+        let wire = compose_tool_server_tool_name(&server, tool.unwrap_or("*"));
+        let name = binding.server_name().as_str();
+        server != DAEMON_TOOL_SERVER_NAME
+            && is_claude_tool_server_rule(&wire, &server)
+            && self.helper_allows(PortableTool::Server, name, &wire)
+            && self.conversation.as_ref().is_none_or(|tools| {
+                if native_access(tools.agent).is_some() {
+                    tools.allows(&wire)
+                } else {
+                    tools.allows_server(name)
+                }
+            })
+            && (tool.is_some()
+                || !self
+                    .exclusions()
+                    .any(|rule| is_claude_tool_server_rule(rule, &server)))
+    }
+
+    /// Portable roles identify servers by their unqualified picker name.
+    pub(crate) fn needs_unique_name(&self) -> bool {
+        self.helper
+            .is_some_and(|role| role.native.is_none() && role.tools.is_some())
+            || self
                 .conversation
                 .as_ref()
-                .is_none_or(|tools| tools.allows_server(name) && tools.allows(&all))
-            && !self
-                .exclusions()
-                .any(|rule| is_claude_tool_server_rule(rule, &server))
+                .is_some_and(|tools| native_access(tools.agent).is_none())
     }
 }
 

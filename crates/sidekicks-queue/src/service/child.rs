@@ -551,13 +551,17 @@ impl RunQueue {
         };
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         let cancel = match (scope, cancel) {
-            (Some(scope), Some(cancel)) => Some(scope.guard(
-                &self.providers,
-                &dispatch.agent,
-                target.map(|_| session_id),
-                Some(&dispatch.prepared.create_params),
-                cancel,
-            )?),
+            (Some(scope), Some(cancel)) => {
+                let (cancel, grant) = scope.guard(
+                    &self.providers,
+                    &dispatch.agent,
+                    target.map(|_| session_id),
+                    Some(&dispatch.prepared.create_params),
+                    cancel,
+                )?;
+                task.as_mut().ok_or(QueueError::Canceled)?.grant = Some(Box::new(grant));
+                Some(cancel)
+            }
             (_, cancel) => cancel,
         };
         let parent_run_id = Some(parent);

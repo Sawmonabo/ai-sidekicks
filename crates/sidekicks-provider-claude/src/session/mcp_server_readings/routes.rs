@@ -220,7 +220,7 @@ impl LiveClaudeSession {
             if blocked.contains(&name)
                 || agent
                     .as_ref()
-                    .is_some_and(|tools| !tools.allows_server(name.as_str()))
+                    .is_some_and(|tools| !tools.allows_binding(&bindings, binding))
             {
                 continue;
             }

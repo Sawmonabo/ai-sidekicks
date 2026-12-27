@@ -39,13 +39,13 @@ use crate::hooks::plan_resupply::ClaudePlanRequest;
 use crate::hooks::registration::{
     CLAUDE_HELPER_TOOL_NAME, CLAUDE_MESSAGE_TOOL_NAME, ClaudeHookCallback as RegisteredHook,
 };
+use crate::session::state::LiveClaudeSession;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::inbound::{
     ClaudeHookCallback, ClaudeInboundAnswer, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
     ClaudeInboundRequestId, raw_answer,
 };
 use crate::session::transport::user_message::{ClaudeWriteAttempt, ClaudeWriteDelivery};
-use crate::tools::ClaudeAgentTools;
 
 mod copy;
 pub(crate) mod helper_calls;
@@ -330,12 +330,11 @@ pub(crate) fn route_claude_request(
     event: ClaudeInboundRequestEvent,
     session_id: &SessionId,
     level: Option<PermissionLevel>,
-    legs: Option<&crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs>,
+    live: Option<&LiveClaudeSession>,
     pauses: &mut ClaudeRunPauses,
     helper_steers: &mut ClaudeHelperSteers,
     caller: impl FnOnce(Option<&str>) -> (Option<RunId>, bool),
 ) -> (ClaudeRequestRoute, Option<ClaudeHelperEffort>) {
-    let agent_tools = legs.and_then(ClaudeAgentTools::of);
     let request = match event {
         ClaudeInboundRequestEvent::Cancel { request_id } => {
             pauses.withdraw_callback(session_id, &request_id);
@@ -356,11 +355,8 @@ pub(crate) fn route_claude_request(
         .then(|| read_hook_input(callback))
         .flatten();
     if matches!(hook, RegisteredHook::PauseBeforeTool)
-        && let Some(tools) = agent_tools
-        && !input
-            .as_ref()
-            .and_then(|input| input.tool_name.as_deref())
-            .is_some_and(|name| tools.allows(name))
+        && let Some(live) = live
+        && !live.allows_tool(input.as_ref().and_then(|input| input.tool_name.as_deref()))
     {
         let route = ClaudeRequestRoute::Answer {
             request_id: request.request_id,
@@ -439,7 +435,7 @@ pub(crate) fn route_claude_request(
                     call_id.as_deref(),
                     input.as_ref(),
                     agent_id.as_deref(),
-                    legs,
+                    live.map(|live| &live.spawn_bound_legs),
                     executing_run_id,
                 );
                 route_before_tool(

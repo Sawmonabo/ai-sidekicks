@@ -399,7 +399,7 @@ impl ClaudeSessionTask {
             event,
             &session_id,
             self.level(),
-            Some(&self.live.spawn_bound_legs),
+            Some(&self.live),
             &mut lock(&services.pauses),
             &mut lock(&services.helper_steers),
             |helper| {

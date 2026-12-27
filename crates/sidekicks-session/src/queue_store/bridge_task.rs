@@ -10,6 +10,7 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId, QueueItemState, QueuedAgentPick};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::native_helpers::PackAgent;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_store::database::sql_list::sql_list_of;
@@ -66,6 +67,9 @@ pub struct BridgeTask {
     pub effort: Option<ProviderToken>,
     /// The provider's schema for the final answer.
     pub output_schema: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The tool registrations approved for this opening and any restart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Box<BridgeGrant>>,
     /// A previous task on the same conversation which must finish first.
     pub after_run_id: Option<RunId>,
 }
@@ -92,9 +96,29 @@ pub struct AgentMessageRoute {
     pub sender: ChildHandle,
     /// The selected conversation, including a helper's individual handle.
     pub recipient: ChildHandle,
+    /// The tool registrations approved when this steer was queued.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grant: Option<Box<BridgeGrant>>,
+}
+
+impl AgentMessageRoute {
+    /// A retry returns the original receipt without refreshing its grant.
+    pub fn same_address(&self, other: &Self) -> bool {
+        self.sender_run_id == other.sender_run_id
+            && self.sender == other.sender
+            && self.recipient == other.recipient
+    }
 }
 
 impl QueueMessageBody {
+    /// A new run stores the grant with its task. A steer carries it on the route.
+    pub fn bridge_grant(&self) -> Option<&BridgeGrant> {
+        self.bridge_task
+            .as_ref()
+            .and_then(|task| task.grant.as_deref())
+            .or_else(|| self.agent_message.as_ref()?.grant.as_deref())
+    }
+
     /// An agent's words arrive in a daemon-composed envelope, never a person's input.
     pub fn provider_origin(&self) -> OutboundTextOrigin {
         if self.agent_message.is_some() {

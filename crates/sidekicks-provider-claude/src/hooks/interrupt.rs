@@ -109,7 +109,7 @@ impl ClaudeInterruptHooks {
             "hook_event_name":"Interrupt", "source":"user", "reason":"stop", "via":"client"
         });
         let mut model = None;
-        let mut helper_tools = None;
+        let mut helper_role = None;
         let hooks = match helper {
             None => legs
                 .agent_settings
@@ -125,7 +125,7 @@ impl ClaudeInterruptHooks {
                 });
                 input["agent_id"] = Value::from(route.agent_id.as_str());
                 input["agent_type"] = Value::from(role);
-                helper_tools = definition.and_then(|definition| definition.tools.as_deref());
+                helper_role = definition;
                 model = definition
                     .and_then(|definition| definition.model.as_ref())
                     .map(|model| model.as_str().to_owned());
@@ -165,14 +165,14 @@ impl ClaudeInterruptHooks {
             helper_event = Some(event);
             helper_stream = Some(original);
         }
+        let tools = crate::tools::BridgeTools::for_call(legs, helper_role);
         let request = AgentHookRequest {
             session_id: live.session_id,
             run_id,
             binding_id,
             expanded_arguments: None,
-            tools: AgentHookTools::capture(&handlers, helper_tools, |name| {
-                let grant = live.tool_servers.as_ref()?.connection(name)?;
-                Some(Arc::downgrade(&grant))
+            tools: AgentHookTools::capture(&handlers, |name, tool| {
+                live.hook_tool(&tools, name, tool)
             }),
             provider: crate::DESCRIPTOR.provider_id(),
             provider_account_id,

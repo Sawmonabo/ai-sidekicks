@@ -120,6 +120,64 @@ impl ClaudeMcpServerReadings {
 }
 
 impl LiveClaudeSession {
+    /// For a portable picker entry, match the qualified name of the actual
+    /// registration, including a plugin prefix and the provider's folding.
+    pub(crate) fn allows_tool(&self, name: Option<&str>) -> bool {
+        let Some(tools) = crate::tools::ClaudeAgentTools::of(&self.spawn_bound_legs) else {
+            return true;
+        };
+        let Some(name) = name else {
+            return false;
+        };
+        if tools.allows(name) {
+            return true;
+        }
+        if !name.starts_with(sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX)
+            || self
+                .spawn_bound_legs
+                .agent_settings
+                .as_ref()
+                .and_then(crate::tools::native_access)
+                .is_some()
+        {
+            return false;
+        }
+        let readings = lock(&self.mcp_server_readings);
+        readings.bindings.iter().any(|(reported, binding)| {
+            crate::session::rules::is_claude_tool_server_rule(
+                name,
+                &crate::session::rules::compose_claude_tool_server_name(reported.as_str()),
+            ) && tools.allows_binding(&readings.bindings, binding)
+                && readings.switched_on(reported) == Some(true)
+        })
+    }
+
+    /// Check the handler's own qualified tool on this process before capturing
+    /// the connection. A short picker name alone cannot select between plugins.
+    pub(crate) fn hook_tool(
+        &self,
+        tools: &crate::tools::BridgeTools<'_>,
+        name: &str,
+        tool: &str,
+    ) -> Option<std::sync::Weak<dyn FrontedConnection>> {
+        let grant = self.tool_servers.as_ref()?.connection(name)?;
+        if tools.restricted() {
+            let readings = lock(&self.mcp_server_readings);
+            let reported = crate::tools::server_name(
+                &readings.bindings,
+                grant.binding(),
+                tools.needs_unique_name(),
+            )?;
+            if reported.as_str() != name
+                || readings.switched_on(&reported) != Some(true)
+                || !tools.allows_server(grant.binding(), Some(tool))
+            {
+                return None;
+            }
+        }
+        Some(Arc::downgrade(&grant))
+    }
+
     /// The exact declaration on this leg and whether it is switched on. Switching it
     /// back on still needs the original binding.
     pub(crate) fn mcp_binding(&self, name: &McpServerName) -> Option<(McpServerBindingRef, bool)> {

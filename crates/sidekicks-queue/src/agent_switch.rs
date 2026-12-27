@@ -12,6 +12,7 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
@@ -185,9 +186,20 @@ pub(crate) enum OpeningAnswer {
     ReceiptOnly(DriverError),
 }
 
+/// The original input and its delivery constraints persist across retries.
+pub(crate) struct OpeningInput {
+    /// The exact opening the provider will receive.
+    pub(crate) params: StartRunParams,
+    /// A scoped send must still reach the recipient approved at enqueue.
+    pub(crate) grant: Option<Box<BridgeGrant>>,
+    /// A seed requires a fresh destination check before another attempt.
+    pub(crate) is_seed: bool,
+}
+
 // Each gateway owns one run start, including the files and skills on the original message.
 struct OpeningGateway {
     delivery: QueueDelivery,
+    grant: Option<Box<BridgeGrant>>,
     is_seed: bool,
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
@@ -213,20 +225,31 @@ impl OpeningGateway {
     // The original params retain the id, attachments, turn settings and first
     // attempt. A retry gets a fresh posture and must fit the durable allowance.
     async fn attempt(&self) -> Result<StartRunParams, QueueError> {
-        let retry = {
+        let (session_id, run_id, agent_id, retry) = {
             let params = lock(&self.params);
-            params
-                .delivery
-                .is_some()
-                .then_some((params.opening.session_id, params.opening.message_id))
+            (
+                params.opening.session_id,
+                params.run_id,
+                params.opening.agent_id,
+                params
+                    .delivery
+                    .is_some()
+                    .then_some(params.opening.message_id),
+            )
         };
-        if let Some((session_id, id)) = retry
+        if let Some(id) = retry
             && !self.delivery.allow_delivery_retry(session_id, id).await?
         {
             return Err(DriverError::Internal(
                 "The provider could not confirm the retried message.".into(),
             )
             .into());
+        }
+        if let Some(grant) = &self.grant {
+            let recipient = self.delivery.bridge_recipient(session_id, run_id).await;
+            if recipient.check(grant, self.driver.as_ref())? != agent_id {
+                return Err(QueueError::Canceled);
+            }
         }
         let mut params = lock(&self.params);
         prepare_delivery(&self.sessions, &mut params)?;
@@ -357,14 +380,19 @@ pub(crate) async fn send_opening(
     delivery: QueueDelivery,
     driver: Arc<dyn ProviderDriver>,
     sessions: Arc<ProviderSessions>,
-    params: StartRunParams,
-    is_seed: bool,
+    input: OpeningInput,
     recovery: Option<&RecoveryHandOver>,
 ) -> Result<OpeningAnswer, QueueError> {
+    let OpeningInput {
+        params,
+        grant,
+        is_seed,
+    } = input;
     let Some(brief) = brief else {
         let message = matches!(params.opening.item, RunOpeningItem::Message { .. });
         let gateway = OpeningGateway {
             delivery,
+            grant,
             is_seed,
             driver,
             sessions,
@@ -403,6 +431,7 @@ pub(crate) async fn send_opening(
     let destination = params.opening.binding_id.as_str().to_owned();
     let gateway = Arc::new(OpeningGateway {
         delivery,
+        grant,
         is_seed,
         driver,
         sessions,

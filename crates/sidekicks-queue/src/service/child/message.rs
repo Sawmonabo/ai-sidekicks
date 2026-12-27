@@ -70,7 +70,7 @@ impl RunQueue {
             .await?;
         if !current.is_some_and(|current| {
             current.run_id == expected.run_id
-                && current.route == expected.route
+                && current.route.same_address(&expected.route)
                 && current.agent == expected.agent
                 && current.participant == expected.participant
                 && (current.state == expected.state
@@ -85,7 +85,7 @@ impl RunQueue {
     /// turn. A retry after its turn ends still returns the first receipt.
     pub async fn message_peer(
         &self,
-        target: Discussion,
+        mut target: Discussion,
         message: BridgeMessage,
         scope: Option<Arc<BridgeScope>>,
         cancel: AppendCancellation,
@@ -136,7 +136,10 @@ impl RunQueue {
         self.check_discussion(&target).await?;
         let cancel = if let Some(scope) = scope {
             let entry = compose_agent_entry(target.agent.clone(), ObservedBinding::default());
-            scope.guard(&self.providers, &entry, Some(session_id), None, cancel)?
+            let (cancel, grant) =
+                scope.guard(&self.providers, &entry, Some(session_id), None, cancel)?;
+            target.route.grant = Some(Box::new(grant));
+            cancel
         } else {
             cancel
         };
@@ -222,7 +225,7 @@ impl RunQueue {
                 .body
                 .as_message()
                 .and_then(|body| body.agent_message.as_deref())
-                != Some(&target.route)
+                .is_none_or(|route| !route.same_address(&target.route))
         {
             return Err(queue_item_not_found(item.id).into());
         }

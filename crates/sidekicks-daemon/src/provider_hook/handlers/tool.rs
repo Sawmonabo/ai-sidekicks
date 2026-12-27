@@ -27,7 +27,7 @@ impl HookServices {
     ) -> Result<Value, Failure> {
         let grant = request
             .tools
-            .connection(&server)
+            .connection(&server, &tool)
             .ok_or("This conversation has no active grant for the hook’s server.")?;
         let (_, run_id) = Self::binding(&self.pool, request).await?;
         if let Some(expanded) = &request.expanded_arguments {

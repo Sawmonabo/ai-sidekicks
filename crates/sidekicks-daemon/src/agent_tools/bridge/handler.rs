@@ -290,6 +290,7 @@ impl AgentBridge {
                 model: request.model.filter(|_| peer.is_some()),
                 effort: request.effort.filter(|_| peer.is_some()),
                 output_schema: request.output_schema,
+                grant: None,
                 after_run_id: None,
             },
         );

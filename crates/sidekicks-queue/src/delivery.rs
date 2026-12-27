@@ -65,6 +65,7 @@ use crate::recorder::{QueueRecordError, QueueRecorder};
 use crate::refusals::UnreturnedReason;
 use crate::session_lock::QueueSessionLock;
 
+mod bridge;
 mod chain;
 mod continued;
 mod interrupt;

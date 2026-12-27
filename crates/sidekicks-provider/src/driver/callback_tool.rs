@@ -32,7 +32,7 @@ use crate::driver::native_helpers::PackAgent;
 use crate::run::posture::PendingToolAccess;
 
 mod delegation;
-pub use delegation::BridgeScope;
+pub use delegation::{BridgeGrant, BridgeScope};
 
 /// An admitted native retry can read its own receipt, never start the work again.
 #[derive(Clone)]

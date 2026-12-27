@@ -20,7 +20,7 @@ use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_provider::driver::callback_tool::BridgeScope;
+use sidekicks_provider::driver::callback_tool::{BridgeGrant, BridgeScope};
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -122,6 +122,8 @@ pub(super) struct AgentStart {
     pub(super) workflow_run_id: Option<WorkflowRunId>,
     pub(super) origin: OutboundTextOrigin,
     pub(super) message: QueueItemRecord,
+    /// An interrupted run may resume with a different first waiting message.
+    pub(super) task_grant: Option<Box<BridgeGrant>>,
     pub(super) working_folder: PathBuf,
     pub(super) prepared: Arc<SessionProviderOpening>,
 }
@@ -579,6 +581,12 @@ impl QueueAdmission {
                 OutboundTextOrigin::HumanText,
                 QueueMessageBody::provider_origin,
             ),
+            task_grant: task.and_then(|task| task.grant).filter(|_| {
+                message
+                    .body
+                    .as_message()
+                    .is_none_or(|message| message.bridge_task.is_none())
+            }),
             message,
             working_folder,
             prepared,
@@ -686,6 +694,15 @@ impl AgentStart {
         Ok(())
     }
 
+    fn grants(&self) -> impl Iterator<Item = &BridgeGrant> {
+        self.task_grant.as_deref().into_iter().chain(
+            self.message
+                .body
+                .as_message()
+                .and_then(QueueMessageBody::bridge_grant),
+        )
+    }
+
     async fn open(&self, origin: RecoveryOrigin) -> Result<ExecutionPosture, PortError> {
         let deps = &self.admission.deps;
         let prepared = &self.prepared;
@@ -695,6 +712,9 @@ impl AgentStart {
         else {
             return Err("a plan hand-off must open on the lead".into());
         };
+        for grant in self.grants() {
+            grant.verify_opening(&self.agent, &prepared.create_params)?;
+        }
         let binding_id = deps
             .provider_sessions
             .open_agent(
@@ -745,6 +765,14 @@ impl AgentStart {
             step_bound,
         };
         let delivery = prepare_delivery(&deps.provider_sessions, &mut params)?;
+        for grant in self.grants() {
+            grant.verify_live(
+                &deps.providers,
+                self.driver.as_ref(),
+                self.session_id,
+                &self.agent,
+            )?;
+        }
         self.driver.start_run(params).await?;
         Ok(delivery.sent().ok_or(ProviderSessionError::NoPosture {
             session_id: self.session_id,
