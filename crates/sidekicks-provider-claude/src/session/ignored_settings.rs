@@ -321,16 +321,14 @@ impl ClaudeIgnoredSettings {
                     tracing::warn!(
                         kind = ?error.kind(), "could not confirm protected server retirement"
                     );
-                    if !matches!(
-                        error.kind(),
-                        std::io::ErrorKind::NotConnected | std::io::ErrorKind::NotFound
-                    ) && start.is_live(live)
-                        && live.process_exit.get().is_none()
-                    {
+                    // A missing guest endpoint can precede its owner's shutdown.
+                    // Only stop the original, still-live process. Never acknowledge
+                    // an unconfirmed revocation, including during replacement.
+                    if start.is_live(live) && live.process_exit.get().is_none() {
                         live.channel.terminate().await;
                         start.restarts.start_owed_relaunch(live);
-                        return;
                     }
+                    return;
                 }
                 None
             }
