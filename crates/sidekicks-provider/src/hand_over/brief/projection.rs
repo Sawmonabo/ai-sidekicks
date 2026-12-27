@@ -9,12 +9,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::provider::driver::declared_loss::DeclaredLossKind;
 
 use crate::hand_over::canonical_transcript::{
-    CanonicalToolResultOutcome, CanonicalTranscriptProjection, CanonicalTranscriptRole,
-    CanonicalTranscriptSegment, CanonicalTranscriptTurn, shown_tool_result_body,
+    CanonicalTranscriptProjection, CanonicalTranscriptRole, CanonicalTranscriptSegment,
+    CanonicalTranscriptTurn,
 };
 use crate::hand_over::transform_pipeline::{
     order_declared_losses, segment_content_is_unavailable, transform_transcript,
@@ -393,28 +392,12 @@ pub(crate) fn one_line_arguments(arguments: &str, max_chars: Option<usize>) -> S
     one_line
 }
 
-/// How a call ended, read off its result `result`: `succeeded`, `failed`, `failed: <why>` where it
-/// ended with no result, or that no result was recorded.
+/// The same ending as the full transcript, or a missing result.
 pub(crate) fn tool_call_ending(result: Option<&CanonicalTranscriptSegment>) -> String {
-    let Some(CanonicalTranscriptSegment::ToolResult {
-        outcome, end_cause, ..
-    }) = result
-    else {
+    let Some(CanonicalTranscriptSegment::ToolResult { outcome, .. }) = result else {
         return NO_RESULT_ENDING.to_owned();
     };
-    ending_of(*outcome, *end_cause)
-}
-
-/// `outcome`'s word, with why the call ended with no result where `end_cause` says.
-fn ending_of(outcome: CanonicalToolResultOutcome, end_cause: Option<ToolCallEndCause>) -> String {
-    match end_cause {
-        Some(end_cause) => format!(
-            "{}: {}",
-            outcome.as_str(),
-            shown_tool_result_body("", Some(end_cause))
-        ),
-        None => outcome.as_str().to_owned(),
-    }
+    outcome.as_str().to_owned()
 }
 
 #[cfg(test)]

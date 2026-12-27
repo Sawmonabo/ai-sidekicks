@@ -90,7 +90,6 @@ fn exchange(history: &mut BriefHistory, number: u64, call: Option<&str>) {
                 tool_call_id: call.to_owned(),
                 outcome: CanonicalToolResultOutcome::Succeeded,
                 provenance: CanonicalToolResultProvenance::Provider,
-                end_cause: None,
                 text: format!("output {number}"),
                 is_content_unavailable: false,
             })

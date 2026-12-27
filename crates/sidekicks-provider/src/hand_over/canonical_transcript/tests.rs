@@ -6,6 +6,7 @@ use serde_json::json;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::declared_loss::DeclaredLossKind;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -19,8 +20,8 @@ use sidekicks_store::events::test_log::SessionTestLog;
 
 use super::{
     CanonicalToolResultOutcome, CanonicalToolResultProvenance, CanonicalTranscriptProjection,
-    CanonicalTranscriptRole, CanonicalTranscriptSegment, CanonicalTranscriptTurn,
-    TranscriptExportBound, fold_canonical_transcript, shown_tool_result_body,
+    CanonicalTranscriptRole, CanonicalTranscriptSegment, CanonicalTranscriptTurn, RowBody,
+    ToolResultRow, TranscriptExportBound, fold_canonical_transcript,
 };
 use crate::driver::schema::schema_parts;
 use crate::hand_over::transform_pipeline::transform_transcript;
@@ -198,7 +199,6 @@ fn a_row_stored_in_pieces_folds_as_one_segment_with_its_whole_body() {
                     tool_call_id: "call-1".to_owned(),
                     outcome: CanonicalToolResultOutcome::Succeeded,
                     provenance: CanonicalToolResultProvenance::Provider,
-                    end_cause: None,
                     text: body,
                     is_content_unavailable: false,
                 },
@@ -239,7 +239,7 @@ fn call(sequence: i64) -> CanonicalTranscriptSegment {
 // Killed by the failed row read as `ToolActivityPayload`, which refuses `endCause`, so the fold
 // fails with `Payload`; and by a bodiless row with an end cause folded as an unavailable body.
 #[test]
-fn a_failed_row_with_an_end_cause_folds_as_its_calls_failed_result() {
+fn a_failed_row_with_an_end_cause_keeps_its_calls_ending() {
     let log = SessionTestLog::new(schema_parts());
     let invoked = log.tool_row("agent.toolCall.invoked", "call-1", &json!({}), Some("{}"));
     let failed = log.tool_row(
@@ -259,9 +259,8 @@ fn a_failed_row_with_an_end_cause_folds_as_its_calls_failed_result() {
                 CanonicalTranscriptSegment::ToolResult {
                     position: position(failed),
                     tool_call_id: "call-1".to_owned(),
-                    outcome: CanonicalToolResultOutcome::Failed,
+                    outcome: CanonicalToolResultOutcome::NoResult(ToolCallEndCause::Stopped),
                     provenance: CanonicalToolResultProvenance::Provider,
-                    end_cause: Some(ToolCallEndCause::Stopped),
                     text: String::new(),
                     is_content_unavailable: false,
                 },
@@ -317,7 +316,6 @@ fn a_held_call_answers_with_its_stand_in_until_a_close_follows(#[case] do_closes
                     tool_call_id: "call-1".to_owned(),
                     outcome: CanonicalToolResultOutcome::Succeeded,
                     provenance: CanonicalToolResultProvenance::Provider,
-                    end_cause: None,
                     text: result_text.to_owned(),
                     is_content_unavailable: false,
                 },
@@ -342,15 +340,21 @@ fn a_held_call_answers_with_its_stand_in_until_a_close_follows(#[case] do_closes
 #[test]
 fn unknown_outcomes_warn_before_the_call_is_repeated() {
     assert_eq!(
-        shown_tool_result_body("", Some(ToolCallEndCause::DaemonRestart)),
+        CanonicalToolResultOutcome::NoResult(ToolCallEndCause::DaemonRestart).as_str(),
         "Service restarted: outcome unknown; check before redoing"
     );
     assert_eq!(
-        shown_tool_result_body("", Some(ToolCallEndCause::DaemonStop)),
+        CanonicalToolResultOutcome::NoResult(ToolCallEndCause::DaemonStop).as_str(),
         "Service stopped: outcome unknown; check before redoing"
     );
-    assert_eq!(
-        shown_tool_result_body("denied", Some(ToolCallEndCause::DaemonStop)),
-        "denied"
-    );
+    let row = ToolResultRow {
+        tool_call_id: Some(ToolCallId::new("call-1".to_owned()).expect("a tool call id")),
+        outcome: CanonicalToolResultOutcome::NoResult(ToolCallEndCause::DaemonStop),
+    };
+    let CanonicalTranscriptSegment::ToolResult { text, .. } =
+        row.segment(1, RowBody::Whole("denied".to_owned()))
+    else {
+        panic!("the row keeps its result");
+    };
+    assert_eq!(text, "denied");
 }

@@ -27,7 +27,7 @@ use sidekicks_platforms::{
 use sidekicks_provider::hand_over::PLANNING_TRANSCRIPT_FILE_NAME;
 use sidekicks_provider::hand_over::canonical_transcript::{
     CanonicalToolResultOutcome, CanonicalToolResultProvenance, CanonicalTranscriptFoldError,
-    CanonicalTranscriptRole, CanonicalTranscriptSegment, shown_tool_result_body,
+    CanonicalTranscriptRole, CanonicalTranscriptSegment,
 };
 use sidekicks_provider::hand_over::session_transcript::{
     SessionTranscriptError, SessionTranscriptSink, stream_session_transcript,
@@ -449,17 +449,12 @@ impl<Out: Write> PlainTranscript<Out> {
 
     /// Writes `segment` whole.
     fn segment(&mut self, segment: &CanonicalTranscriptSegment) -> io::Result<()> {
-        self.open_segment(segment, false)?;
+        self.open_segment(segment)?;
         self.end_line()
     }
 
-    /// Writes `segment`'s label and its text so far, leaving the line open for its body's frames
-    /// where `is_body_following`.
-    fn open_segment(
-        &mut self,
-        segment: &CanonicalTranscriptSegment,
-        is_body_following: bool,
-    ) -> io::Result<()> {
+    /// Writes the label and the text so far, leaving the line open for any following frames.
+    fn open_segment(&mut self, segment: &CanonicalTranscriptSegment) -> io::Result<()> {
         if !self.is_turn_start {
             self.raw("\n")?;
         }
@@ -487,18 +482,12 @@ impl<Out: Write> PlainTranscript<Out> {
             CanonicalTranscriptSegment::ToolResult {
                 outcome,
                 provenance,
-                end_cause,
                 text,
                 is_content_unavailable,
                 ..
             } => {
                 self.line(&tool_result_line(*outcome, *provenance))?;
-                let shown = if is_body_following {
-                    text.as_str()
-                } else {
-                    shown_tool_result_body(text, *end_cause)
-                };
-                (shown, *is_content_unavailable)
+                (text.as_str(), *is_content_unavailable)
             }
         };
         if is_content_unavailable {
@@ -617,7 +606,7 @@ impl SessionTranscriptSink for TranscriptFileSink<'_> {
         &mut self,
         head: CanonicalTranscriptSegment,
     ) -> Result<(), TranscriptRenderError> {
-        Ok(self.text.open_segment(&head, true)?)
+        Ok(self.text.open_segment(&head)?)
     }
 
     fn body_frame(&mut self, frame: &str) -> Result<(), TranscriptRenderError> {

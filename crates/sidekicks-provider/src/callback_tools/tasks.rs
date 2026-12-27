@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::driver::session_messages::SessionWaitEnd;
-use crate::hand_over::canonical_transcript::shown_tool_result_body;
+use crate::hand_over::canonical_transcript::CanonicalToolResultOutcome;
 use crate::port::held_tool_calls::HeldToolCall;
 use crate::run::delivery::{InboundDelivery, LateAppendableRow};
 use crate::tool_call_action::{tool_duration_ms, tool_word};
@@ -451,12 +451,10 @@ impl BackgroundResult {
                 format!("{name} has an unknown outcome. Check before retrying.\n{body}")
             }
             Self::Stopped(ToolCallEndCause::Stopped) => format!("{name} stopped."),
-            Self::Stopped(cause) => {
-                format!(
-                    "{name} stopped.\n{}",
-                    shown_tool_result_body("", Some(*cause))
-                )
-            }
+            Self::Stopped(cause) => format!(
+                "{name} · {}",
+                CanonicalToolResultOutcome::NoResult(*cause).as_str()
+            ),
         }
     }
 

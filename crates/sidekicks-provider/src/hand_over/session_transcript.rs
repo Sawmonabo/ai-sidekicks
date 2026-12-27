@@ -656,7 +656,6 @@ mod tests {
                         tool_call_id: "call-1".to_owned(),
                         outcome: CanonicalToolResultOutcome::Succeeded,
                         provenance: CanonicalToolResultProvenance::Provider,
-                        end_cause: None,
                         text: String::new(),
                         is_content_unavailable: false,
                     })
@@ -736,7 +735,6 @@ mod tests {
                     tool_call_id: "call-1".to_owned(),
                     outcome: CanonicalToolResultOutcome::Succeeded,
                     provenance: CanonicalToolResultProvenance::Provider,
-                    end_cause: None,
                     text: "done".to_owned(),
                     is_content_unavailable: false,
                 }),

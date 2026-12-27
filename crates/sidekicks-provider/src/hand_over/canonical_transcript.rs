@@ -69,14 +69,26 @@ pub enum CanonicalToolResultOutcome {
     Succeeded,
     /// The tool failed.
     Failed,
+    /// The call ended without a result. Any accompanying text is additional detail.
+    NoResult(ToolCallEndCause),
 }
 
 impl CanonicalToolResultOutcome {
-    /// The outcome's word in a rendered tool line: `succeeded` or `failed`.
+    /// The outcome carried in the heading, even when the body follows in separate frames.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
+            Self::NoResult(cause) => match cause {
+                ToolCallEndCause::Stopped | ToolCallEndCause::ProcessExit => cause.label(),
+                ToolCallEndCause::OutcomeUnknown => "Outcome unknown. Check before retrying.",
+                ToolCallEndCause::DaemonRestart => {
+                    "Service restarted: outcome unknown; check before redoing"
+                }
+                ToolCallEndCause::DaemonStop => {
+                    "Service stopped: outcome unknown; check before redoing"
+                }
+            },
         }
     }
 }
@@ -138,8 +150,6 @@ pub enum CanonicalTranscriptSegment {
         outcome: CanonicalToolResultOutcome,
         /// Where the result came from.
         provenance: CanonicalToolResultProvenance,
-        /// Why the call ended with no result, on a failed result that says so.
-        end_cause: Option<ToolCallEndCause>,
         /// The result's body; empty when `is_content_unavailable`.
         text: String,
         /// Whether the body could not be read.
@@ -445,7 +455,6 @@ enum RowFold {
 struct ToolResultRow {
     tool_call_id: Option<ToolCallId>,
     outcome: CanonicalToolResultOutcome,
-    end_cause: Option<ToolCallEndCause>,
 }
 
 impl<'fold, 'reader> TurnFold<'fold, 'reader> {
@@ -631,7 +640,6 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
                     let result = ToolResultRow {
                         tool_call_id: Some(moved.tool_call_id),
                         outcome: CanonicalToolResultOutcome::Succeeded,
-                        end_cause: None,
                     };
                     assistant(Some(result.segment(position, body)), true)
                 }
@@ -643,7 +651,6 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
                     let result = ToolResultRow {
                         tool_call_id: tool.tool_call_id,
                         outcome: CanonicalToolResultOutcome::Succeeded,
-                        end_cause: None,
                     };
                     assistant(Some(result.segment(position, body)), true)
                 }
@@ -659,8 +666,10 @@ impl<'fold, 'reader> TurnFold<'fold, 'reader> {
                     };
                     let result = ToolResultRow {
                         tool_call_id: tool.tool_call_id,
-                        outcome: CanonicalToolResultOutcome::Failed,
-                        end_cause: tool.end_cause,
+                        outcome: tool.end_cause.map_or(
+                            CanonicalToolResultOutcome::Failed,
+                            CanonicalToolResultOutcome::NoResult,
+                        ),
                     };
                     assistant(Some(result.segment(position, body)), true)
                 }
@@ -796,12 +805,7 @@ impl ToolResultRow {
                 || unavailable_text_segment(position),
                 |body| {
                     let heading = format!("[tool result {}]", self.outcome.as_str());
-                    let shown = if is_streamed {
-                        &body
-                    } else {
-                        shown_tool_result_body(&body, self.end_cause)
-                    };
-                    text_segment(position, tool_line(heading, shown, is_streamed))
+                    text_segment(position, tool_line(heading, &body, is_streamed))
                 },
             );
         };
@@ -810,30 +814,9 @@ impl ToolResultRow {
             tool_call_id: tool_call_id.into_string(),
             outcome: self.outcome,
             provenance: CanonicalToolResultProvenance::Provider,
-            end_cause: self.end_cause,
             is_content_unavailable: body.is_none(),
             text: body.unwrap_or_default(),
         }
-    }
-}
-
-/// A tool result's body as a reader shows it whole: its text, or, for a result with no body whose
-/// call ended with no result, its cause's label, a service's restart or stop adding that what the
-/// call did is unknown. A reader handing a body on in frames shows its frames instead.
-pub fn shown_tool_result_body(text: &str, end_cause: Option<ToolCallEndCause>) -> &str {
-    match end_cause {
-        Some(end_cause) if text.is_empty() => match end_cause {
-            ToolCallEndCause::Stopped => "Stopped",
-            ToolCallEndCause::OutcomeUnknown => "Outcome unknown. Check before retrying.",
-            ToolCallEndCause::ProcessExit => "Process exited",
-            ToolCallEndCause::DaemonRestart => {
-                "Service restarted: outcome unknown; check before redoing"
-            }
-            ToolCallEndCause::DaemonStop => {
-                "Service stopped: outcome unknown; check before redoing"
-            }
-        },
-        Some(_) | None => text,
     }
 }
 
