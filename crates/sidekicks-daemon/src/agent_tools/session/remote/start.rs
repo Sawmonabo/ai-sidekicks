@@ -17,6 +17,7 @@ use sidekicks_contracts::session::peer::start::{
     PeerOpening, SessionPeerStartRequest, SessionPeerStartResponse,
 };
 use sidekicks_contracts::session::peer::{PeerTarget, SessionPeerStart};
+use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
@@ -97,6 +98,7 @@ impl SessionToolExecutor {
         request: &SessionStartArguments,
         id: QueueItemId,
         hash: &str,
+        mut row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult<Option<String>> {
         if request.computer.is_none() && request.from_session.is_none() {
             return Ok(None);
@@ -200,7 +202,13 @@ impl SessionToolExecutor {
                         LevelOrigin::CopiedSession { name }
                     }),
                 };
-                (started.to_string(), Ok((target, started.name, *opening)))
+                let label = listing
+                    .labels(&super::Reports::default())
+                    .label((&started.id, &started.name));
+                if let Some(row) = row.as_deref_mut() {
+                    super::super::transcript::address(row, label.clone());
+                }
+                (started.to_string(), Ok((target, label, *opening)))
             }
         };
         let wait = request.wait.unwrap_or_default();
@@ -251,7 +259,11 @@ impl SessionToolExecutor {
         match answer {
             Ok(answer) if wait => Ok(Some(answer)),
             Ok(answer) => Ok(Some(format!("{created}\n{answer}"))),
-            Err(error) => Err(super::super::start::prompt_error(Some(&created), error)),
+            Err(error) => Err(super::super::start::prompt_error(
+                Some(&created),
+                error,
+                row,
+            )),
         }
     }
 
@@ -463,7 +475,7 @@ impl Peers {
             {
                 Ok(())
             } else {
-                Err(checkout_changed(session))
+                Err(checkout_changed())
             };
         };
         let request = SessionWorkingFolderUpdateRequest {
@@ -472,7 +484,7 @@ impl Peers {
                 .map_err(|error| SessionSendError::Internal(Box::new(error)))?,
         };
         if opening.checkout.as_ref() != Some(&digest(&request)?) {
-            return Err(checkout_changed(session));
+            return Err(checkout_changed());
         }
         FirstCheckout {
             folders: Arc::clone(&executor.actions.folders),

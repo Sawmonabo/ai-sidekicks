@@ -8,6 +8,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_contracts::session::methods::UNTITLED_PROJECT_NAME;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
@@ -42,7 +43,9 @@ impl SessionMessageService {
         let delivery = message.map(|message| SessionMessageDelivery {
             target: SessionMessageTarget::Hosted(target),
             message_id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted delivery id"),
-            sender_name: message.from_name.unwrap_or_else(|| message.from.clone()),
+            sender_name: message
+                .from_name
+                .unwrap_or_else(|| UNTITLED_PROJECT_NAME.to_owned()),
             sender: SessionMessageSender::External {
                 address: message.from,
                 message_id: message.message_id,

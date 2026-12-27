@@ -42,7 +42,7 @@ impl SessionToolExecutor {
                         session_id,
                         target_session_id,
                     },
-                    other.label_or(authority.display_id(target_session_id).text().as_str()),
+                    other.label().to_owned(),
                     adding,
                 ));
             }
@@ -56,7 +56,7 @@ impl SessionToolExecutor {
             });
             renamed
         } else {
-            session.label_or(&id)
+            session.label().to_owned()
         };
         if let Some(archived) = request.archived {
             authority

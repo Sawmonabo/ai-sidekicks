@@ -36,11 +36,8 @@ import {
   ComposerControlsContext,
   useComposerControls,
 } from "#renderer/hooks/useComposerControls.js";
-import {
-  commandScope,
-  commandUnavailable,
-  resolveCommand,
-} from "./command-list/console/recognizer.js";
+import { commandScope, resolveCommand } from "./command-list/console/recognizer.js";
+import { firstLineRefusal } from "./command-list/console/executor.js";
 import { applyComposerControl, applySpeedCommand } from "./command-list/console/lead.js";
 import { readSlashCommandName, splitFirstWord } from "./slash-command-syntax.js";
 import { CommandChoices, CommandList } from "./command-list/components/CommandList.js";
@@ -521,16 +518,9 @@ function FirstMessage(
       : undefined;
     const argument = splitFirstWord(text).rest.trim();
     setFailure(undefined);
-    if (
-      line &&
-      spelling &&
-      (command?.kind === "blocked" ||
-        command?.kind === "answer" ||
-        (command?.kind === "control" && command.word === "new"))
-    ) {
-      const reason =
-        command.kind === "blocked" ? command.reason : "Open a session to use this command";
-      setFailure({ line, refusal: commandUnavailable(spelling, reason).refusal });
+    const blocked = spelling && command && firstLineRefusal(spelling, command);
+    if (line && blocked) {
+      setFailure({ line, refusal: blocked.refusal });
       return;
     }
     const action =

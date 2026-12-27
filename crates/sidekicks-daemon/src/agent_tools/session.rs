@@ -5,6 +5,7 @@ use std::sync::Arc;
 use sidekicks_agent::tools::session::SessionReference;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::UNTITLED_PROJECT_NAME;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_queue::provider_session::ProviderSessions;
@@ -95,6 +96,12 @@ impl SessionDirectoryListing {
             .map_err(AgentToolError::Refused)
     }
 
+    fn sender_label(&self, call: &CallbackToolInvocation) -> String {
+        self.caller(call)
+            .map_or(UNTITLED_PROJECT_NAME, SessionDirectoryEntry::label)
+            .to_owned()
+    }
+
     fn caller(&self, call: &CallbackToolInvocation) -> Option<&SessionDirectoryEntry> {
         self.entries
             .iter()
@@ -103,20 +110,6 @@ impl SessionDirectoryListing {
 }
 
 impl SessionDirectoryEntry {
-    /// The name, preview or id shown on the owning computer.
-    pub(crate) fn label(&self) -> String {
-        self.label_or(&self.id)
-    }
-
-    // A machine peer sees a scoped id in place of this computer's local id.
-    fn label_or(&self, id: &str) -> String {
-        self.name
-            .as_deref()
-            .or(self.preview.as_deref())
-            .unwrap_or(id)
-            .to_owned()
-    }
-
     fn session_id(&self) -> ToolResult<SessionId> {
         self.recipient().ok_or_else(|| {
             AgentToolError::Refused("The receiving conversation has no verified owner.".into())

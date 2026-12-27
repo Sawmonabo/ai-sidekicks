@@ -109,7 +109,7 @@ impl SessionMessageService {
             route,
             terminal,
             format!("{} on {}", message.name, endpoint.name),
-            target.label(),
+            target.label().to_owned(),
         );
         let delivery = SessionMessageDelivery {
             target: if terminal {

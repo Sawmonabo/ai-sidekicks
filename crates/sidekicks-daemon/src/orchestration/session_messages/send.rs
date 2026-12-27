@@ -84,7 +84,7 @@ impl FirstCheckout {
             .disposition(&self.request, self.branch.as_deref(), self.fork_tree)
             .await
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-        require_checkout(self.request.session_id, disposition)
+        require_checkout(disposition)
     }
 }
 
@@ -174,24 +174,23 @@ pub(crate) enum SessionSendAnswer {
 }
 
 /// The new session remains available if the branch or folder changed.
-pub(crate) fn checkout_changed(session: SessionId) -> SessionSendError {
-    SessionSendError::Refused(format!(
-        "Session {session} created · First message not sent\nThe selected folder or branch changed"
-    ))
+pub(crate) fn checkout_changed() -> SessionSendError {
+    SessionSendError::Refused(
+        "First message not sent · The selected folder or branch changed".into(),
+    )
 }
 
 /// Refuse an unapplied selection without losing the newly created session.
 pub(crate) fn require_checkout(
-    session: SessionId,
     disposition: SessionWorkingFolderDisposition,
 ) -> Result<(), SessionSendError> {
     let reason = match disposition {
         SessionWorkingFolderDisposition::Applied => return Ok(()),
         SessionWorkingFolderDisposition::Pending => "The folder change is still pending",
-        SessionWorkingFolderDisposition::Dropped => return Err(checkout_changed(session)),
+        SessionWorkingFolderDisposition::Dropped => return Err(checkout_changed()),
     };
     Err(SessionSendError::Refused(format!(
-        "Session {session} created · First message not sent\n{reason}"
+        "First message not sent · {reason}"
     )))
 }
 
@@ -491,14 +490,14 @@ impl SessionMessageService {
             if !terminal && !self.accepting(target).await? {
                 return Ok(());
             }
-            return Err(SessionSendError::Refused(format!(
-                "The original receiving session {target} could not be verified."
-            )));
+            return Err(SessionSendError::Refused(
+                "The original receiving session could not be verified.".into(),
+            ));
         };
         let context = SendContext {
             target_session_id: target,
             sender_name,
-            target_name: entry.name.clone().unwrap_or_else(|| entry.id.clone()),
+            target_name: entry.label().to_owned(),
             selected_conversation: entry.reference(),
             is_terminal_target: terminal,
             terminal_receiver: entry.terminal_receiver(),
@@ -536,7 +535,7 @@ impl SessionMessageService {
         let context = SendContext {
             target_session_id: key.0,
             sender_name: name.clone(),
-            target_name: target.name.clone().unwrap_or_else(|| target.id.clone()),
+            target_name: target.label().to_owned(),
             selected_conversation: target.reference(),
             is_terminal_target: false,
             terminal_receiver: None,

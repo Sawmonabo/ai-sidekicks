@@ -273,7 +273,7 @@ function readToolResult(
       : undefined);
   const line = toolRowHeadingText(reading, counts);
   const body = rowBodyOf(row, sources);
-  const live = sources.reveal.publishedTextFor(row.id);
+  const live = allowsToolOutput(row) ? sources.reveal.publishedTextFor(row.id) : undefined;
   const stored = reading.outputId === undefined ? undefined : storedBodyOf(row.content);
   const summary =
     body === undefined || reading.failed || reading.outcome !== undefined

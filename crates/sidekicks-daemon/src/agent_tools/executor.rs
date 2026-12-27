@@ -25,7 +25,7 @@ use crate::agent_tools::AgentToolError;
 use crate::agent_tools::session::list::{SessionLineReads, list_sessions};
 use crate::agent_tools::session::options::list_session_options;
 use crate::agent_tools::session::read::output::LineCursorKey;
-use crate::agent_tools::session::read::read_session;
+use crate::agent_tools::session::read::{ReadCall, read_session};
 use crate::agent_tools::session::search::search_sessions;
 use crate::agent_tools::session::{SessionActions, acting_level};
 use crate::orchestration::session_directory::SessionDirectory;
@@ -289,7 +289,11 @@ impl SessionToolExecutor {
                 key,
                 caller,
                 self.reports(call).await?,
-                call.standing.as_ref(),
+                Some(ReadCall {
+                    executor: self,
+                    call,
+                    row,
+                }),
                 arguments,
             )
             .await;
@@ -322,22 +326,25 @@ impl SessionToolExecutor {
         }
         if let Some(origins) = stop_origins {
             return self
-                .stop(call, &listing, arguments_of(arguments)?, origins)
+                .stop(call, &listing, arguments_of(arguments)?, origins, row)
                 .await;
         }
         match name {
             name if name == session::update::DESCRIPTION.name => {
-                self.update(call, &listing, arguments_of(arguments)?).await
+                self.update(call, &listing, arguments_of(arguments)?, row)
+                    .await
             }
             name if name == session::group::DESCRIPTION.name => {
-                self.group(call, &listing, arguments_of(arguments)?).await
+                self.group(call, &listing, arguments_of(arguments)?, row)
+                    .await
             }
             name if name == session::ask::DESCRIPTION.name => {
                 self.ask(call, &listing, arguments_of(arguments)?, links, row)
                     .await
             }
             name if name == session::wait::DESCRIPTION.name => {
-                self.wait(call, &listing, arguments_of(arguments)?).await
+                self.wait(call, &listing, arguments_of(arguments)?, row)
+                    .await
             }
             _ => Err(AgentToolError::Refused(format!("Unknown tool: {name}"))),
         }

@@ -7,6 +7,7 @@ use sidekicks_contracts::session::messaging::SessionMessageOrigin;
 use sidekicks_contracts::session::messaging::{
     SessionMessageKind, SessionMessageState, SessionMessageUpdatedPayload,
 };
+use sidekicks_contracts::session::methods::UNTITLED_PROJECT_NAME;
 use sidekicks_contracts::session::tool::SessionToolUpdate;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::port::session_message_reading_publisher::SessionMessageArrival;
@@ -44,7 +45,9 @@ impl SessionMessageService {
             receiver_conversation: None,
             message_id: arrival.message_id,
             source_session_id: arrival.from_session.unwrap_or_else(|| arrival.from.clone()),
-            source_name: arrival.from_name.unwrap_or(arrival.from),
+            source_name: arrival
+                .from_name
+                .unwrap_or_else(|| UNTITLED_PROJECT_NAME.to_owned()),
             target_session_id: target,
             target_name: target.to_string(),
             sender_origin: SessionMessageOrigin::Terminal,

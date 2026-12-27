@@ -7,6 +7,7 @@ import {
   lastSessionListing,
   type SessionDirectoryState,
 } from "#renderer/store/session/directory/state.js";
+import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import { toolResultLine, toolRowHeadingOf } from "./tool-heading.js";
 import type {
@@ -109,7 +110,11 @@ function deliveryOf(
   const { message, waiting, call } = row.sessionTool!;
   if (waiting !== undefined) {
     const senders = peerLabels(
-      waiting.map(({ sourceName: name, sourceSessionId: sessionId }) => ({ name, sessionId })),
+      waiting.map(({ sourceName: name, sourceSessionId: sessionId, senderOrigin }) => ({
+        name,
+        sessionId,
+        hosted: senderOrigin === "hosted",
+      })),
       directory,
     );
     const paused = waiting.every((item) => item.queuedForResume);
@@ -150,10 +155,11 @@ function deliveryOf(
       files: [],
     };
   }
-  const receiving = message.sourceSessionId !== row.sessionId;
+  const receiving = message.senderOrigin !== "hosted" || message.sourceSessionId !== row.sessionId;
   const name = receiving ? message.sourceName : message.targetName;
   const id = receiving ? message.sourceSessionId : message.targetSessionId;
-  const peer = peerLabels([{ name, sessionId: id }], directory)[0]!;
+  const hosted = receiving ? message.senderOrigin === "hosted" : !message.isTerminalTarget;
+  const peer = peerLabels([{ name, sessionId: id, hosted }], directory)[0]!;
   const body = wordsOf(message.content, peer);
   const files = message.attachments;
   const count =
@@ -200,24 +206,32 @@ function deliveryOf(
   };
 }
 
-// Messages remember names at send time. Two distinct senders can share one even before
-// the directory arrives or after one of them has left it. Repeated sends alone are unique.
+// The directory may arrive after the message or omit a peer, including an archived one.
+// Keep the delivered title for absent peers. Repeated sends from one peer are unambiguous.
 function peerLabels(
-  peers: readonly { readonly name: string; readonly sessionId: string }[],
+  peers: readonly { readonly name: string; readonly sessionId: string; readonly hosted: boolean }[],
   directory: SessionDirectoryState | undefined,
 ): string[] {
-  const onlyId = new Map<string, string | undefined>();
-  for (const { name, sessionId } of peers) {
-    if (!onlyId.has(name)) onlyId.set(name, sessionId);
-    else if (onlyId.get(name) !== sessionId) onlyId.set(name, undefined);
-  }
   const listed = directory && lastSessionListing(directory);
-  for (const { name, sessionId } of listed?.sessions ?? []) {
-    if (name !== undefined && onlyId.has(name) && onlyId.get(name) !== sessionId)
-      onlyId.set(name, undefined);
+  const titles = new Map<string, string>();
+  const onlyId = new Map<string, string | undefined>();
+  function remember(title: string, id: string): void {
+    if (!onlyId.has(title)) onlyId.set(title, id);
+    else if (onlyId.get(title) !== id) onlyId.set(title, undefined);
   }
-  return peers.map(({ name, sessionId }) =>
-    onlyId.get(name) === undefined ? `@${name} · ${sessionId}` : `@${name}`,
+  for (const entry of listed?.sessions ?? []) {
+    const title = sessionDisplayTitleOf(entry).text;
+    titles.set(entry.sessionId, title);
+    remember(title, entry.sessionId);
+  }
+  const labels = peers.map(({ name, sessionId, hosted }) => {
+    // A terminal address is not proof of a local session's identity.
+    const title = hosted ? (titles.get(sessionId) ?? name) : name;
+    remember(title, sessionId);
+    return title;
+  });
+  return labels.map((title, index) =>
+    onlyId.get(title) === undefined ? `@${title} · ${peers[index]!.sessionId}` : `@${title}`,
   );
 }
 

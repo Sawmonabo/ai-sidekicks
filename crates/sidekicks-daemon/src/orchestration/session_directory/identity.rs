@@ -88,7 +88,6 @@ pub(super) fn join_conversations(
                 owner.owner_unverified |= entry.owner_unverified;
                 owner.origin = entry.origin;
                 owner.folder = entry.folder;
-                owner.preview = entry.preview;
                 continue;
             }
             owners.insert(conversation.reference, joined.len());
@@ -187,8 +186,7 @@ pub(crate) fn resolve_session_reference<'directory>(
             entries
                 .iter()
                 .find(|entry| entry.identifies(caller))
-                .and_then(|entry| entry.name.as_deref())
-                .unwrap_or(reference),
+                .map_or(THIS_SESSION, SessionDirectoryEntry::label),
         ));
     }
     let this = policy.names_caller(reference);
@@ -204,7 +202,7 @@ pub(crate) fn resolve_session_reference<'directory>(
         .collect();
     if matches.is_empty() {
         if this {
-            return Err(caller_unlisted(&caller.to_string()));
+            return Err(caller_unlisted());
         }
         matches.extend(entries.iter().filter(|entry| entry.matches_name(reference)));
     }
@@ -219,9 +217,12 @@ pub(crate) fn resolve_session_reference<'directory>(
             if let CallerReference::Refused(refusal) = policy
                 && only.identifies(caller)
             {
-                return Err(refusal(only.name.as_deref().unwrap_or(&only.id)));
+                return Err(refusal(only.label()));
             }
             Ok(only)
+        }
+        [] if unread.is_empty() && SessionId::new(reference).is_ok() => {
+            Err("That session could not be found.".into())
         }
         [] if unread.is_empty() => Err(no_session_named(reference)),
         [] => {

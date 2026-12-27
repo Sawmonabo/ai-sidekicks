@@ -42,8 +42,15 @@ pub struct PeerTarget {
 pub struct ReportedSession {
     /// Identity to recheck at use.
     pub target: PeerTarget,
-    /// Only real names can serve as references, never message previews.
-    pub named: bool,
+    /// Only an actual name can address this session. A terminal alias may
+    /// differ from the owning app's displayed title.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub route_name: Option<String>,
     /// Whether to show the line in the archive.
     pub archived: bool,
     /// The owner's group for this session.

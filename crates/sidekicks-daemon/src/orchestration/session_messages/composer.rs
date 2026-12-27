@@ -8,9 +8,7 @@ use sidekicks_contracts::run::queue::{
     AgentQueueItemCreateRequest, AgentQueueItemCreateResponse, QueueItemId,
 };
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::{
-    SessionShape, SessionState, UNTITLED_CHAT_NAME, UNTITLED_PROJECT_NAME,
-};
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
@@ -27,6 +25,7 @@ use sidekicks_store::database::connection::read_pool::ReadLength;
 use super::SessionMessageService;
 use super::send::{SessionMessageSend, SessionSendAnswer, SessionSendError};
 use super::states::SendContext;
+use crate::orchestration::session_directory::title::DISPLAY_TITLE;
 
 impl SessionMessageService {
     /// Under the submission hold, match both endpoints and the exact request before reading
@@ -221,19 +220,14 @@ impl SessionMessageService {
 // Read only the two hosted sessions. Terminal discovery would probe every running provider
 // on each press and cannot contribute an entry to the composer.
 fn live_name(reader: &Connection, session: SessionId) -> Result<String, SessionSendError> {
-    let query =
-        "SELECT coalesce(name, first_message_preview, CASE WHEN shape = ?2 THEN ?3 ELSE ?4 END)
-                 FROM sessions WHERE id = ?1 AND state = ?5";
+    let query = format!(
+        "SELECT {} FROM sessions WHERE id = ?1 AND state = ?2",
+        *DISPLAY_TITLE
+    );
     reader
-        .prepare_cached(query)?
+        .prepare_cached(&query)?
         .query_row(
-            [
-                session.text().as_str(),
-                <&str>::from(SessionShape::Chat),
-                UNTITLED_CHAT_NAME,
-                UNTITLED_PROJECT_NAME,
-                <&str>::from(SessionState::Active),
-            ],
+            [session.text().as_str(), <&str>::from(SessionState::Active)],
             |row| row.get(0),
         )
         .optional()?

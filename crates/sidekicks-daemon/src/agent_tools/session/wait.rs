@@ -36,6 +36,7 @@ impl SessionDirectoryEntry {
     pub(super) fn wait_target(
         &self,
         call: &CallbackToolInvocation,
+        name: String,
         message_id: Option<QueueItemId>,
         started: bool,
     ) -> ToolResult<WaitTarget> {
@@ -45,7 +46,7 @@ impl SessionDirectoryEntry {
             remote: None,
             result: None,
             session_id: self.session_id()?,
-            name: self.label(),
+            name,
             terminal_provider: self
                 .origin
                 .is_typed_in_terminal()
@@ -63,6 +64,7 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         listing: &SessionDirectoryListing,
         request: SessionWaitArguments,
+        row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
     ) -> ToolResult {
         let Some(references) = request.sessions else {
             let rows = self
@@ -108,11 +110,18 @@ impl SessionToolExecutor {
                 selected.push((id, target));
             }
         }
-        let lookups = stream::iter(selected.iter().copied())
-            .map(|(id, target)| async move {
+        // The durable wait keeps the same display labels through settlement and restart.
+        let labels = listing.labels(&reports);
+        let names = selected
+            .iter()
+            .map(|(_, target)| labels.label(target.title()))
+            .collect::<Vec<_>>();
+        self.address_row(call, row, names.join(", @")).await?;
+        let lookups = stream::iter(selected.iter().copied().zip(names))
+            .map(|((id, target), name)| async move {
                 match target {
-                    Selected::Local(entry) => entry.wait_target(call, None, false),
-                    Selected::Peer(choice) => choice.wait_target(call, id).await,
+                    Selected::Local(entry) => entry.wait_target(call, name, None, false),
+                    Selected::Peer(choice) => choice.wait_target(call, id, name).await,
                 }
             })
             .buffered(MAX_CALLS_IN_FLIGHT)

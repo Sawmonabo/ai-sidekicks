@@ -60,7 +60,7 @@ impl SessionToolExecutor {
                 };
                 let current = selected(session);
                 if fork_tree.is_some() && current.and_then(|row| row.worktree_id) != fork_tree {
-                    return Err(send_error(checkout_changed(session)));
+                    return Err(send_error(checkout_changed()));
                 }
                 let current =
                     current.map_or_else(|| root.canonical_root.clone(), |row| row.folder.clone());
@@ -83,7 +83,7 @@ impl SessionToolExecutor {
         let worktree = request.worktree.as_ref().map(FreeFormText::as_str);
         let Some((repo, current, parent)) = checkout else {
             if fork_tree.is_some() {
-                return Err(send_error(checkout_changed(session)));
+                return Err(send_error(checkout_changed()));
             }
             if branch.is_some() || worktree.is_some() {
                 return Err(AgentToolError::Refused(
@@ -208,7 +208,7 @@ impl SessionToolExecutor {
                         .map_err(folder_error)
                 })
                 .await?;
-            require_checkout(session, result.disposition).map_err(send_error)?;
+            require_checkout(result.disposition).map_err(send_error)?;
         }
         Ok((selected_branch, Some(update)))
     }

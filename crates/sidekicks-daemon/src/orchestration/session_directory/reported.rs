@@ -54,7 +54,7 @@ impl SessionDirectoryListing {
                 if by_id {
                     row.line.id == text
                 } else {
-                    row.named && row.line.name == text
+                    row.route_name.as_deref() == Some(text)
                 }
             })
             .peekable();

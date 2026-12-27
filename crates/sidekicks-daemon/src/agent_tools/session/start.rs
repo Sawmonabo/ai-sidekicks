@@ -122,7 +122,7 @@ impl SessionToolExecutor {
             let messages = &self.actions.messages;
             if prior.is_none()
                 && let Some(answer) = self
-                    .start_elsewhere(call, listing, &request, id, &digest)
+                    .start_elsewhere(call, listing, &request, id, &digest, row.as_mut())
                     .await?
             {
                 return Ok(answer);
@@ -234,11 +234,18 @@ impl SessionToolExecutor {
                     target,
                 )
             };
+            let recipient = listing
+                .labels(&super::remote::Reports::default())
+                .label(super::Selected::Local(&target).title());
+            if let Some(row) = row.as_mut() {
+                super::transcript::address(row, recipient.clone());
+            }
             self.prompt(
                 call,
                 listing,
                 &target,
                 Prompt {
+                    recipient,
                     hold,
                     digest,
                     body: request.message.into_string(),
@@ -251,7 +258,7 @@ impl SessionToolExecutor {
             .await
         }
         .await;
-        outcome.map_err(|error| prompt_error(created.as_deref(), error))
+        outcome.map_err(|error| prompt_error(created.as_deref(), error, row.as_mut()))
     }
 
     /// Resolve model inheritance at the caller. Never export its account, home or checkout.
@@ -407,7 +414,7 @@ impl SessionToolExecutor {
             *confirmed = Some(id);
             if self.stored_level(id).await? != level {
                 origin = LevelOrigin::CopiedSession {
-                    name: source.label_or(&authority.display_id(session_id).to_string()),
+                    name: source.label().to_owned(),
                 };
             }
             // Keep the fork's tree unless the caller expressly chooses another checkout.
@@ -523,7 +530,7 @@ impl SessionToolExecutor {
         };
         let display_id = authority.display_id(id).to_string();
         let result = SessionStartResult {
-            name: target.label_or(&display_id),
+            name: target.label().to_owned(),
             id: display_id,
             provider: self
                 .providers
@@ -677,8 +684,22 @@ impl SessionToolExecutor {
 
 /// Once creation succeeded, a failure to send the first prompt must
 /// still tell the original caller which session was created.
-pub(super) fn prompt_error(created: Option<&str>, error: AgentToolError) -> AgentToolError {
+pub(super) fn prompt_error(
+    created: Option<&str>,
+    error: AgentToolError,
+    row: Option<&mut SessionToolUpdatedPayload>,
+) -> AgentToolError {
     let Some(created) = created else { return error };
+    // The creation receipt contains an address for the model. Keep it out of
+    // the failure displayed below the session title.
+    if let Some(row) = row.filter(|row| !row.failed) {
+        row.failed = true;
+        row.result = Some("Session created".into());
+        row.body = Some(match &error {
+            AgentToolError::Denied(words) | AgentToolError::Refused(words) => words.clone(),
+            AgentToolError::Failed(_) => "Could not confirm the first message.".into(),
+        });
+    }
     match error {
         AgentToolError::Denied(words) => AgentToolError::Denied(format!("{created}\n{words}")),
         AgentToolError::Refused(words) => AgentToolError::Refused(format!("{created}\n{words}")),

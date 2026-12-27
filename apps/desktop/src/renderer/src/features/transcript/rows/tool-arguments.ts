@@ -1,6 +1,6 @@
 import { parseTree, type Node, type ParseError } from "jsonc-parser";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
-import { holdsToolInput } from "./tool-heading.js";
+import { holdsToolInput, isSessionTool } from "./tool-heading.js";
 
 /** Each value on its own line, or a large input awaiting the person's press. */
 export type ToolArguments =
@@ -9,6 +9,7 @@ export type ToolArguments =
 
 /** The invocation stays on the opening event when a result replaces the row's body. */
 export function toolArguments(row: ProjectedTranscriptRow): ToolArguments | undefined {
+  if (isSessionTool(row)) return undefined;
   if (row.editedAction !== undefined) return { kind: "text", text: row.editedAction };
   const source = holdsToolInput(row) ? row.content : row.toolResult?.arguments;
   if (source?.status === "large") {

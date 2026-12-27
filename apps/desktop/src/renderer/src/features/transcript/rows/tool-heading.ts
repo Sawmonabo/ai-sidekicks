@@ -73,11 +73,13 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false
       row.toolResult?.failed === true ||
       ending?.ending === "failed");
   const decision = row.toolDecision;
+  const label = toolLabelOf(input, result, row.toolHandoff, ending ? "Command" : "Tool");
   return {
-    ...toolLabelOf(input, result, row.toolHandoff, ending ? "Command" : "Tool"),
+    ...label,
     originalName,
     isFileRead: action?.kind === "fileRead",
-    argument,
+    // A provider opening can precede the daemon's verified session titles.
+    argument: label.family === "session" ? (row.sessionTool?.call?.subject ?? "") : argument,
     file,
     cell: action?.notebookCellId,
     patchCall,
@@ -117,8 +119,18 @@ export function toolRowHeadingOf(row: ProjectedTranscriptRow, isChanging = false
   };
 }
 
-/** A review can block one action within a command that still reports its own result. */
+/** The provider invocation can precede the daemon's display row or outlive its page. */
+export function isSessionTool(row: ProjectedTranscriptRow): boolean {
+  const input = projectedPayload(row) as unknown as ToolActivityPayload;
+  return (
+    row.sessionTool !== undefined ||
+    toolLabelOf(input, row.toolResult?.payload, row.toolHandoff).family === "session"
+  );
+}
+
+/** Session tools project their own results separately from model-facing output. */
 export function allowsToolOutput(row: ProjectedTranscriptRow): boolean {
+  if (isSessionTool(row)) return false;
   return !row.toolDecision || (row.toolDecision.kind === "blocked" && row.commandEnd !== undefined);
 }
 

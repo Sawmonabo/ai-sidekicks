@@ -42,6 +42,7 @@ use sidekicks_workspace::wsl::distribution_place;
 mod identity;
 mod ownership;
 pub(crate) mod reported;
+pub(crate) mod title;
 pub(crate) use identity::resolve_session_reference;
 use identity::{Conversation, ConversationHome, join_conversations};
 
@@ -57,11 +58,12 @@ const NO_PROJECT: &str = "no project";
 static HOSTED_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT hosted.id, hosted.name, hosted.state,
-                (SELECT owning.name FROM projects AS owning WHERE owning.id = {})
+                (SELECT owning.name FROM projects AS owning WHERE owning.id = {}), {}
            FROM sessions AS hosted
           WHERE hosted.state <> '{}'
           ORDER BY hosted.rowid",
         session_project_sql("hosted.id"),
+        *title::DISPLAY_TITLE,
         <&'static str>::from(SessionState::PurgeRequested),
     )
 });
@@ -100,10 +102,9 @@ pub(crate) struct SessionDirectoryEntry {
     conversation: Option<Conversation>,
     conflicting_owners: bool,
     owner_unverified: bool,
-    /// Its name; `None` while it is unnamed, which only its id reaches.
+    /// Its routing name, including any terminal alias. Only an id reaches an unnamed entry.
     pub(crate) name: Option<String>,
-    /// The start of an unnamed session typed in a terminal's first message, which a listing shows
-    /// in place of a name but no reference reaches; `None` for a hosted session.
+    /// An unnamed session's display title. Never an address.
     pub(crate) preview: Option<String>,
     /// The provider it runs on.
     pub(crate) provider: ProviderId,
@@ -196,6 +197,7 @@ struct HostedSession {
     conversation: Option<Conversation>,
     owner_unverified: bool,
     name: Option<String>,
+    title: String,
     state: SessionState,
     project: Option<String>,
     provider: ProviderId,
@@ -232,8 +234,8 @@ impl SessionDirectory {
                 conversation: session.conversation,
                 owner_unverified: session.owner_unverified,
                 conflicting_owners: false,
+                preview: session.name.is_none().then_some(session.title),
                 name: session.name,
-                preview: None,
                 provider: session.provider,
                 model: Some(session.model),
                 project: session.project,
@@ -269,8 +271,7 @@ impl SessionDirectory {
                     let (name, preview) = if session.is_named {
                         (Some(shown), None)
                     } else {
-                        // An unnamed session lists by the start of its first message, or by
-                        // its id where it has none, and only its id reaches it.
+                        // The provider may put its private thread id in place of a preview.
                         (None, (shown != session.thread_id.as_str()).then_some(shown))
                     };
                     SessionDirectoryEntry {
@@ -477,11 +478,12 @@ impl SessionDirectory {
                             row.get::<_, Option<String>>(1)?,
                             text_column(row, 2, closed_word::<SessionState>)?,
                             row.get::<_, Option<String>>(3)?,
+                            row.get::<_, String>(4)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let mut sessions = Vec::with_capacity(rows.len());
-                for (id, name, state, project) in rows {
+                for (id, name, state, project, title) in rows {
                     let Some(SavedLead { snapshot, scope }) =
                         Self::saved_lead(reader, id, &providers, &*damage)?
                     else {
@@ -494,6 +496,7 @@ impl SessionDirectory {
                         owner_unverified: snapshot.binding.is_some() && conversation.is_none(),
                         conversation,
                         name,
+                        title,
                         state,
                         project,
                         provider: lead.binding.provider_name,
@@ -507,8 +510,7 @@ impl SessionDirectory {
 }
 
 impl SessionDirectoryLookup for SessionDirectory {
-    /// Every session in the directory whose id or name is `target`, in the directory's order, an
-    /// unnamed one named by its id. Fails as [`SessionDirectory::read_entries`] does.
+    /// Titles and addresses for matches, in directory order. Fails as [`Self::read_entries`] does.
     fn sessions_named(
         &self,
         target: String,
@@ -524,7 +526,7 @@ impl SessionDirectoryLookup for SessionDirectory {
                 .into_iter()
                 .filter(|entry| entry.matches_id(&target) || entry.matches_name(&target))
                 .map(|entry| DirectoryMatch {
-                    name: entry.name.unwrap_or_else(|| entry.id.clone()),
+                    name: entry.label().to_owned(),
                     id: entry.id,
                 })
                 .collect())
@@ -546,12 +548,9 @@ impl SessionOrigin {
     }
 }
 
-// The refusal of `"this"` from a caller, `caller_id`, the directory does not list, which only a
-// session whose lead has not started yet is.
-fn caller_unlisted(caller_id: &str) -> String {
-    format!(
-        "\"this\" is session {caller_id}, which cannot be acted on until its first turn starts."
-    )
+// The lead of an unlisted caller has not started yet.
+fn caller_unlisted() -> String {
+    "This session cannot be acted on until its first turn starts.".to_owned()
 }
 
 #[cfg(test)]
@@ -667,7 +666,7 @@ mod tests {
                 CallerReference::ThisNamesCaller,
             )
             .map(|entry| entry.id.clone()),
-            Err(caller_unlisted(&unlisted.to_string()))
+            Err(caller_unlisted())
         );
         // A name one session has resolves; one two share is refused with both, never picked.
         assert_eq!(resolve("solo", waits), Ok("s-77aa".to_owned()));

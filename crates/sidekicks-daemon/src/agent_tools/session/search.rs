@@ -67,7 +67,7 @@ async fn combined(
     executor: &SessionToolExecutor,
     call: &CallbackToolInvocation,
     mut arguments: SessionSearchArguments,
-    row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
+    mut row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
 ) -> ToolResult {
     let caller = call.session_id;
     let ListedSessions {
@@ -88,7 +88,15 @@ async fn combined(
             entries: listed.iter().map(|s| s.entry.clone()).collect(),
             unread,
         };
-        match listing.select(&reports, &caller, reference, CallerReference::AnySession)? {
+        let selected = listing.select(&reports, &caller, reference, CallerReference::AnySession)?;
+        executor
+            .address_row(
+                call,
+                row.as_deref_mut(),
+                listing.labels(&reports).label(selected.title()),
+            )
+            .await?;
+        match selected {
             Selected::Peer(choice) => {
                 let rows = reports
                     .by_owner()

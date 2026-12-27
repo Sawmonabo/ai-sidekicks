@@ -1,6 +1,8 @@
 //! The visible part of an approved session tool. Provider tool events keep their native ids,
 //! allowing the transcript to update the existing row when the answer arrives.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 use sidekicks_agent::tools::session::{self, ask, send, start, update, wait};
 use sidekicks_contracts::event::session::SessionEvent;
@@ -11,7 +13,8 @@ use sidekicks_provider::tool_call_action::tool_word;
 use sidekicks_session::directory::lookups::session_exists_statement;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
-use super::{SessionToolExecutor, ToolResult};
+use super::remote::Reports;
+use super::{Selected, SessionDirectoryListing, SessionToolExecutor, ToolResult};
 use crate::agent_tools::AgentToolError;
 
 impl SessionToolExecutor {
@@ -43,10 +46,41 @@ impl SessionToolExecutor {
         };
         // The previous call can already have an answer. A send writes
         // this opening only after checking its immutable delivery receipt.
-        if name != send::DESCRIPTION.name && name != start::DESCRIPTION.name {
+        // Addressed calls open once selection supplies actual titles. A failed
+        // lookup ends with the same input text, never the requested address.
+        if name != send::DESCRIPTION.name
+            && name != start::DESCRIPTION.name
+            && ![
+                "session",
+                "sessions",
+                "related_to",
+                "project_session",
+                "add",
+                "remove",
+            ]
+            .iter()
+            .any(|key| call.arguments.contains_key(*key))
+        {
             self.write_row(call, row.clone()).await?;
         }
         Ok(Some(row))
+    }
+
+    /// Keep the user words independent of routing. A delivery can arrive long after
+    /// the call and a refusal may be the only ending for this opening.
+    pub(super) async fn address_row(
+        &self,
+        call: &CallbackToolInvocation,
+        row: Option<&mut SessionToolUpdatedPayload>,
+        labels: String,
+    ) -> ToolResult<()> {
+        if let Some(row) = row {
+            address(row, labels);
+            self.write_row(call, row.clone())
+                .await
+                .map_err(AgentToolError::Failed)?;
+        }
+        Ok(())
     }
 
     /// Keep a handler's visible result when its reply to the agent includes extra details.
@@ -105,6 +139,15 @@ impl SessionToolExecutor {
     }
 }
 
+/// Preserve the input words while adding the selected sessions to the heading.
+pub(super) fn address(row: &mut SessionToolUpdatedPayload, labels: String) {
+    row.subject = if row.subject.is_empty() {
+        format!("@{labels}")
+    } else {
+        format!("@{labels} · {}", row.subject)
+    };
+}
+
 /// The first line remains visible while the rest can be opened and copied.
 pub(super) fn record_result(row: &mut SessionToolUpdatedPayload, result: &str) {
     if let Some((first, rest)) = result.split_once('\n') {
@@ -116,30 +159,51 @@ pub(super) fn record_result(row: &mut SessionToolUpdatedPayload, result: &str) {
 }
 
 fn subject(arguments: &Map<String, Value>) -> String {
-    if let Some(sessions) = arguments.get("sessions").and_then(Value::as_array) {
-        return sessions
-            .iter()
-            .filter_map(Value::as_str)
-            .map(|name| format!("@{name}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-    }
-    if let Some(to) = arguments.get("to").and_then(Value::as_str) {
-        return addressed(to, arguments.get("message").and_then(Value::as_str));
-    }
-    if let Some(session) = arguments.get("session").and_then(Value::as_str) {
-        return addressed(session, arguments.get("question").and_then(Value::as_str));
-    }
-    ["note", "name", "group", "project", "query", "message"]
-        .into_iter()
-        .find_map(|field| arguments.get(field)?.as_str())
-        .unwrap_or_default()
-        .to_owned()
+    [
+        "question", "message", "note", "group", "project", "query", "name",
+    ]
+    .into_iter()
+    .find_map(|field| arguments.get(field)?.as_str())
+    .unwrap_or_default()
+    .to_owned()
 }
 
-fn addressed(name: &str, words: Option<&str>) -> String {
-    match words {
-        Some(words) => format!("@{name} · {words}"),
-        None => format!("@{name}"),
+impl<'a> Selected<'a, 'a> {
+    /// Keep the selected identity for disambiguation only.
+    pub(super) fn title(self) -> (&'a str, &'a str) {
+        match self {
+            Self::Local(entry) => (&entry.id, entry.label()),
+            Self::Peer(choice) => (&choice.session.line.id, &choice.session.line.name),
+        }
+    }
+}
+
+/// Distinguish title collisions against the same snapshot that selected the target.
+pub(super) struct SessionLabels<'a>(HashMap<&'a str, Option<&'a str>>);
+
+impl SessionDirectoryListing {
+    /// Index the identities behind titles in this lookup.
+    pub(super) fn labels<'a>(&'a self, reports: &'a Reports) -> SessionLabels<'a> {
+        let mut titles = HashMap::new();
+        let local = self.entries.iter().map(Selected::Local);
+        let remote = reports.sessions.iter().map(Selected::Peer);
+        for (id, title) in local.chain(remote).map(Selected::title) {
+            let only = titles.entry(title).or_insert(Some(id));
+            if *only != Some(id) {
+                *only = None;
+            }
+        }
+        SessionLabels(titles)
+    }
+}
+
+impl SessionLabels<'_> {
+    /// A newly created session or offline destination may not be in the original listing.
+    pub(super) fn label(&self, (id, title): (&str, &str)) -> String {
+        if self.0.get(title).is_some_and(|only| *only != Some(id)) {
+            format!("{title} · {id}")
+        } else {
+            title.to_owned()
+        }
     }
 }

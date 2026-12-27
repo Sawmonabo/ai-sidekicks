@@ -33,28 +33,16 @@ pub(super) struct PeerPrompt {
 }
 
 impl SessionToolExecutor {
-    /// A repeated provider operation reads only its own receipt, even if a
-    /// different computer now advertises a session by the same name.
+    /// Send only to the destination selected after checking the immutable receipt.
     pub(in crate::agent_tools::session) async fn send_elsewhere(
         &self,
         call: &CallbackToolInvocation,
         listing: &SessionDirectoryListing,
-        request: &SessionSendArguments,
+        request: SessionSendArguments,
         message_id: QueueItemId,
-        hash: &str,
-    ) -> ToolResult<Option<String>> {
-        let messages = Arc::clone(&self.actions.messages);
-        if messages.peers.get().is_none() {
-            return Ok(None);
-        }
-        acting_level(call)?;
-        let Some(destination) = self
-            .reports(call)
-            .await?
-            .destination(listing, &request.to)?
-        else {
-            return Ok(None);
-        };
+        hash: String,
+        destination: super::directory::Destination,
+    ) -> ToolResult {
         let row = destination.session;
         let route = PeerRoute {
             message_id,
@@ -62,7 +50,7 @@ impl SessionToolExecutor {
             target: row.target,
         };
         let files = self
-            .message_files(call, request.files.clone().unwrap_or_default())
+            .message_files(call, request.files.unwrap_or_default())
             .await?;
         self.send_to_peer(
             call,
@@ -72,15 +60,14 @@ impl SessionToolExecutor {
                 grant: destination.grant,
                 route,
                 name: row.line.name,
-                digest: hash.into(),
-                body: request.message.clone(),
+                digest: hash,
+                body: request.message,
                 files,
                 wait: request.wait.unwrap_or_default(),
                 opening: None,
             },
         )
         .await
-        .map(Some)
     }
 
     /// Admit either an ordinary message or a new session's first message on the same route.
@@ -108,9 +95,7 @@ impl SessionToolExecutor {
         let started = opening.is_some();
         let message = PeerMessage {
             route,
-            name: listing
-                .caller(call)
-                .map_or_else(|| call.session_id.to_string(), SessionDirectoryEntry::label),
+            name: listing.sender_label(call),
             mode,
             body,
             opening,

@@ -38,6 +38,7 @@ pub(super) struct Prompt<'a> {
     pub(super) body: String,
     pub(super) files: Vec<FilesystemPath>,
     pub(super) wait: bool,
+    pub(super) recipient: String,
     pub(super) started: Option<Opening>,
 }
 
@@ -82,7 +83,7 @@ impl SessionToolExecutor {
                 .await
                 .map(Submission::Replay)
                 .map_err(|error| {
-                    super::start::prompt_error(saved.created.as_deref(), send_error(error))
+                    super::start::prompt_error(saved.created.as_deref(), send_error(error), None)
                 });
         }
         if let Some(saved) = &prior
@@ -112,14 +113,18 @@ impl SessionToolExecutor {
             return Ok(Submission::Replay(result));
         }
         if let Some(opening) = opening {
-            self.write_row(call, opening.clone())
-                .await
-                .map_err(|error| {
-                    super::start::prompt_error(
-                        prior.as_ref().and_then(|saved| saved.created.as_deref()),
-                        AgentToolError::Failed(error),
-                    )
-                })?;
+            // A send waits for the resolved target before publishing the opening.
+            if call.tool_name.as_str() == sidekicks_agent::tools::session::start::DESCRIPTION.name {
+                self.write_row(call, opening.clone())
+                    .await
+                    .map_err(|error| {
+                        super::start::prompt_error(
+                            prior.as_ref().and_then(|saved| saved.created.as_deref()),
+                            AgentToolError::Failed(error),
+                            None,
+                        )
+                    })?;
+            }
             *row = Some(opening);
         }
         Ok(Submission::Submit {
@@ -162,14 +167,29 @@ impl SessionToolExecutor {
                 "This request already belongs to another action.".into(),
             ));
         }
-        if let Some(answer) = self
-            .send_elsewhere(call, listing, &request, id, &digest)
-            .await?
+        super::acting_level(call)?;
+        let reports = self.reports(call).await?;
+        if self.actions.messages.peers.get().is_some()
+            && let Some(mut destination) = reports.destination(listing, &request.to)?
         {
-            return Ok(answer);
+            let line = &mut destination.session.line;
+            line.name = listing.labels(&reports).label((&line.id, &line.name));
+            let subject = line.name.clone();
+            drop(reports);
+            self.address_row(call, row.as_mut(), subject).await?;
+            return self
+                .send_elsewhere(call, listing, request, id, digest, destination)
+                .await;
         }
         let target = listing.resolve(&call.session_id, &request.to, policy)?;
+        let recipient = listing
+            .labels(&reports)
+            .label(Selected::Local(target).title());
+        drop(reports);
+        self.address_row(call, row.as_mut(), recipient.clone())
+            .await?;
         let prompt = Prompt {
+            recipient,
             hold,
             digest,
             body: request.message.into_string(),
@@ -207,10 +227,8 @@ impl SessionToolExecutor {
         let context = SendContext {
             source: MessageSource::peer(call.session_id, call.terminal.is_some()),
             target_session_id,
-            sender_name: listing
-                .caller(call)
-                .map_or_else(|| call.session_id.to_string(), SessionDirectoryEntry::label),
-            target_name: target.label(),
+            sender_name: listing.sender_label(call),
+            target_name: target.label().to_owned(),
             selected_conversation: target.reference(),
             is_terminal_target: target.origin.is_typed_in_terminal(),
             terminal_receiver: target.terminal_receiver(),
@@ -224,7 +242,7 @@ impl SessionToolExecutor {
             Some(
                 self.begin_wait(
                     call,
-                    &[target.wait_target(call, Some(message_id), started)?],
+                    &[target.wait_target(call, prompt.recipient, Some(message_id), started)?],
                 )
                 .await?,
             )
@@ -363,14 +381,18 @@ impl SessionToolExecutor {
         listing: &SessionDirectoryListing,
         request: SessionStopArguments,
         origins: StopOrigins,
+        row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult {
         let reports = self.reports(call).await?;
-        let other = match listing.select(
+        let selected = listing.select(
             &reports,
             &call.session_id,
             &request.session,
             CallerReference::Refused(not_stopped_self),
-        )? {
+        )?;
+        self.address_row(call, row, listing.labels(&reports).label(selected.title()))
+            .await?;
+        let other = match selected {
             Selected::Peer(choice) => return choice.stop(call, &origins).await,
             Selected::Local(other) => other,
         };
@@ -387,7 +409,7 @@ impl SessionToolExecutor {
     ) -> ToolResult {
         let messages = Arc::clone(&self.actions.messages);
         let target = other.session_id()?;
-        let name = other.label_or(&authority.display_id(target).to_string());
+        let name = other.label().to_owned();
         authority
             .settle_action(move |cancel| async move {
                 Ok(messages

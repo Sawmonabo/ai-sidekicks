@@ -36,6 +36,7 @@ impl Choice {
         &self,
         call: &CallbackToolInvocation,
         session_id: SessionId,
+        name: String,
     ) -> ToolResult<WaitTarget> {
         let owner = self.owner();
         let target = self.session.target;
@@ -49,7 +50,7 @@ impl Choice {
             caller_run: call.terminal.is_none().then_some(call.run_id),
             wake_id: crate::agent_tools::session::wait::wake_id(),
             session_id,
-            name: self.session.line.name.clone(),
+            name,
             terminal_provider: None,
             remote: Some(PeerWait {
                 machine: owner.endpoint.machine.clone(),

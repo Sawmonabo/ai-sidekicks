@@ -68,7 +68,6 @@ pub(crate) struct ListedSession {
 // One hosted session's list facts as the statement reads them.
 struct HostedFacts {
     group: Option<String>,
-    first_message_preview: Option<String>,
     // The opening of the session's newest reply; `None` for a session that never answered.
     last_reply: Option<String>,
     // The person's newest message to the session.
@@ -187,7 +186,6 @@ impl SessionLineReads {
         let facts_sql = format!(
             "WITH facts AS (
                SELECT s.id AS id, {activity} AS activity, g.name AS group_name,
-                      s.first_message_preview AS preview,
                       (SELECT CASE WHEN json_valid(event.payload)
                                    THEN json_extract(event.payload, '$.message') END
                          FROM {events} AS event
@@ -200,7 +198,7 @@ impl SessionLineReads {
                  FROM json_each(@sessionIds) AS wanted
                  JOIN sessions AS s ON s.id = wanted.value
                  LEFT JOIN session_groups AS g ON g.id = s.group_id)
-             SELECT facts.id, facts.group_name, facts.preview, facts.last_message,
+             SELECT facts.id, facts.group_name, facts.last_message,
                     CASE WHEN facts.activity = '{running}' THEN COALESCE(
                       (SELECT CASE WHEN json_valid(event.payload)
                                    THEN json_extract(event.payload, '$.toolName') END
@@ -249,13 +247,12 @@ impl SessionLineReads {
                         row.get::<_, String>(0)?,
                         HostedFacts {
                             group: row.get(1)?,
-                            first_message_preview: row.get(2)?,
-                            last_reply: StoredBodyColumns::read(row, 6)?
-                                .decode_stretch(6, 0, LAST_REPLY_PREVIEW_BYTES)?
+                            last_reply: StoredBodyColumns::read(row, 5)?
+                                .decode_stretch(5, 0, LAST_REPLY_PREVIEW_BYTES)?
                                 .map(|stretch| stretch.text),
-                            last_message: row.get(3)?,
-                            doing: row.get(4)?,
-                            waiting_on: row.get(5)?,
+                            last_message: row.get(2)?,
+                            doing: row.get(3)?,
+                            waiting_on: row.get(4)?,
                         },
                     ))
                 })?
@@ -311,8 +308,8 @@ fn line_of(
     provider: &str,
     facts: Option<HostedFacts>,
 ) -> SessionListLine {
-    let (state, last_message, preview) = match facts {
-        None => (terminal_state_of(&entry.origin), None, None),
+    let (state, last_message) = match facts {
+        None => (terminal_state_of(&entry.origin), None),
         Some(facts) => (
             if entry.origin.is_typed_in_terminal() {
                 terminal_state_of(&entry.origin)
@@ -324,16 +321,10 @@ fn line_of(
                 .filter(|reply| !reply.trim().is_empty())
                 .or(facts.last_message)
                 .map(|message| one_line(&message)),
-            facts.first_message_preview,
         ),
     };
     SessionListLine {
-        name: entry
-            .name
-            .clone()
-            .or(preview)
-            .or_else(|| entry.preview.clone())
-            .unwrap_or_else(|| entry.id.clone()),
+        name: entry.label().to_owned(),
         id: entry.id.clone(),
         provider: provider.to_owned(),
         model: entry.model.clone(),

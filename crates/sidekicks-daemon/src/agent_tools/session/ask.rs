@@ -28,7 +28,7 @@ impl SessionToolExecutor {
         listing: &SessionDirectoryListing,
         request: SessionAskArguments,
         links: &mut Vec<CallbackToolSessionLink>,
-        row: Option<&mut SessionToolUpdatedPayload>,
+        mut row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult {
         let reports = if request.session.as_str() == call.session_id.text().as_str() {
             super::remote::Reports::default()
@@ -38,12 +38,19 @@ impl SessionToolExecutor {
         let caller = self.actions.tasks.caller_of(call).await?;
         // The same copy id becomes the handle if this question outlives its call.
         let copy_id = SideQuestionId::try_from(mint_uuid_v7()).expect("a minted question id");
-        let (name, copy, link) = match listing.select(
+        let selected = listing.select(
             &reports,
             &call.session_id,
             &request.session,
             CallerReference::Refused(not_asked_self),
-        )? {
+        )?;
+        self.address_row(
+            call,
+            row.as_deref_mut(),
+            listing.labels(&reports).label(selected.title()),
+        )
+        .await?;
+        let (name, copy, link) = match selected {
             Selected::Peer(selected) => {
                 let name = selected.session.line.name.clone();
                 let copy = selected.clone().ask_copy(request.question);
@@ -58,7 +65,7 @@ impl SessionToolExecutor {
                 } else {
                     None
                 };
-                (other.label(), Either::Right(copy), link)
+                (other.label().to_owned(), Either::Right(copy), link)
             }
         };
         // A background task retains only its chosen computer. Its cancellation drops

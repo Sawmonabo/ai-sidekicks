@@ -17,6 +17,7 @@ use sidekicks_agent::tools::session::read::{
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_contracts::transcript::content::{TranscriptBodyReadResponse, TranscriptRowContent};
 use sidekicks_contracts::transcript::operations::{TranscriptReadRequest, TranscriptReadResponse};
 use sidekicks_contracts::transcript::row::TranscriptReadRow;
@@ -98,30 +99,55 @@ enum RowContent<'row> {
     Unavailable,
 }
 
+/// A hosted or terminal tool call supplies the live standing for a peer and a
+/// transcript opening where the caller has one.
+pub(in crate::agent_tools) struct ReadCall<'a> {
+    /// Publishes the selected title before reading the other session.
+    pub(in crate::agent_tools) executor: &'a super::SessionToolExecutor,
+    /// The original approved call.
+    pub(in crate::agent_tools) call: &'a super::CallbackToolInvocation,
+    /// Only a hosted invocation records the call.
+    pub(in crate::agent_tools) row: Option<&'a mut SessionToolUpdatedPayload>,
+}
+
 /// `session_read` for a call `caller` makes, its line cursors drawn under `cursor_key`. Refuses,
 /// in the text the model reads, a name the directory does not resolve to one session, or an
 /// output, hit or cursor the session does not hold. Provider records remain read-only.
-pub(crate) async fn read_session(
+pub(in crate::agent_tools) async fn read_session(
     directory: &SessionDirectory,
     sessions: &SessionService,
     cursor_key: &LineCursorKey,
     caller: &SessionId,
     peers: super::remote::Reports,
-    standing: Option<&super::CallbackToolStanding>,
+    activity: Option<ReadCall<'_>>,
     arguments: SessionReadArguments,
 ) -> Result<String, AgentToolError> {
     let listing = directory
         .read_entries()
         .await
         .map_err(AgentToolError::failed)?;
-    match listing.select(
+    let selected = listing.select(
         &peers,
         caller,
         &arguments.session,
         CallerReference::Refused(|name| {
             format!("{name} is this session. Choose another session to read.")
         }),
-    )? {
+    )?;
+    let standing = if let Some(activity) = activity {
+        activity
+            .executor
+            .address_row(
+                activity.call,
+                activity.row,
+                listing.labels(&peers).label(selected.title()),
+            )
+            .await?;
+        activity.call.standing.as_ref()
+    } else {
+        None
+    };
+    match selected {
         super::Selected::Peer(choice) => choice.read(arguments, standing).await,
         super::Selected::Local(target) => {
             read_selected(directory, sessions, cursor_key, target, arguments).await
@@ -137,7 +163,7 @@ pub(super) async fn read_selected(
     target: &super::SessionDirectoryEntry,
     arguments: SessionReadArguments,
 ) -> Result<String, AgentToolError> {
-    let name = target.name.clone().unwrap_or_else(|| target.id.clone());
+    let name = target.label().to_owned();
     let include = arguments
         .include
         .iter()

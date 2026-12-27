@@ -28,10 +28,10 @@ use crate::remote::relay::client::{RemoteClient, State};
 
 pub(super) type Known = std::collections::HashMap<MachineId, (Endpoint, Vec<ReportedSession>)>;
 
-pub(super) struct Destination {
+pub(in crate::agent_tools::session) struct Destination {
     pub(super) endpoint: Endpoint,
     pub(super) grant: RemoteGrant,
-    pub(super) session: ReportedSession,
+    pub(in crate::agent_tools::session) session: ReportedSession,
 }
 
 /// Only for this lookup. Unavailable peers are never represented by local sessions.
@@ -143,9 +143,6 @@ impl SessionToolExecutor {
                             let mut row = choice.session.clone();
                             row.line.last_message = None;
                             row.line.state = SessionListState::NotReachable;
-                            if !row.named {
-                                row.line.name.clone_from(&row.line.id);
-                            }
                             row
                         })
                         .collect();
@@ -193,8 +190,8 @@ impl Reports {
     }
 
     // A stored id, never an old display name, can address a disconnected computer.
-    pub(super) fn destination(
-        self,
+    pub(in crate::agent_tools::session) fn destination(
+        &self,
         listing: &SessionDirectoryListing,
         reference: &SessionReference,
     ) -> ToolResult<Option<Destination>> {
@@ -337,9 +334,6 @@ impl Owner {
                 after = Some(id);
                 let reference =
                     scoped_id(&self.endpoint.machine, self.endpoint.key, id).to_string();
-                if !session.named && session.line.name == session.line.id {
-                    session.line.name.clone_from(&reference);
-                }
                 session.line.id = reference;
                 session.line.computer.clone_from(&self.endpoint.name);
                 session.line.is_calling_session = false;

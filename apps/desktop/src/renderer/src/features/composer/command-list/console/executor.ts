@@ -98,6 +98,22 @@ export function createConsoleCommandExecutor(options: {
   };
 }
 
+/** An empty draft has no session, reply or conversation to copy. */
+export function firstLineRefusal(
+  spelling: string,
+  command: CommandResolution,
+): Extract<CommandOutcome, { status: "refused" }> | undefined {
+  if (command.kind === "blocked") return commandUnavailable(spelling, command.reason);
+  if (
+    command.kind === "answer" ||
+    (command.kind === "control" &&
+      (command.word === "new" || command.word === "copy" || command.word === "fork"))
+  ) {
+    return commandUnavailable(spelling, "Open a session to use this command");
+  }
+  return undefined;
+}
+
 /** Run a first line with the new session's handlers even before its palette rows mount. */
 export function firstLineCommand(
   bridge: PlatformBridge,
@@ -111,6 +127,12 @@ export function firstLineCommand(
   if (commandName === undefined || commandName.length === 0) {
     return undefined;
   }
+  const resolve = (name: string) =>
+    resolveCommand(name, commandScope(provider?.provider, provider));
+  const command = resolve(commandName);
+  if (command.kind === "typed") return undefined;
+  const refusal = firstLineRefusal(commandName, command);
+  if (refusal) return () => Promise.resolve(refusal);
   const handlers = new Map(
     composerLineHandlers(
       { operations: workflowStartOperationsOver(bridge), sessionId, target: { ...target, bridge } },
@@ -119,9 +141,6 @@ export function firstLineCommand(
   );
   const actions = sessionActions({ bridge, sessionId, lead, sessionStore: target.sessionStore });
   for (const [word, handler] of actions) handlers.set(word, handler);
-  const resolve = (name: string) =>
-    resolveCommand(name, commandScope(provider?.provider, provider));
-  if (resolve(commandName).kind === "typed") return undefined;
   const execute = createConsoleCommandExecutor({
     resolve,
     readCommands: () => {

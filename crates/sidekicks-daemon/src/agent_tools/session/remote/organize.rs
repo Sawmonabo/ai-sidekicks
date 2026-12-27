@@ -10,6 +10,7 @@ use sidekicks_contracts::session::peer::organize::{SessionGroupArguments, Sessio
 use sidekicks_contracts::session::peer::{
     PeerTarget, SessionPeerAnswer, SessionPeerGroup, SessionPeerUpdate,
 };
+use sidekicks_contracts::session::tool::SessionToolUpdatedPayload;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::driver::callback_tool::{
     CallbackToolInvocation, CallbackToolStanding, CallbackWrite,
@@ -123,8 +124,9 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         listing: &SessionDirectoryListing,
         request: SessionUpdateArguments,
+        row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult {
-        self.organize(call, listing, Operation::Update(request))
+        self.organize(call, listing, Operation::Update(request), row)
             .await
     }
 
@@ -134,8 +136,9 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         listing: &SessionDirectoryListing,
         request: SessionGroupArguments,
+        row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult {
-        self.organize(call, listing, Operation::Group(request))
+        self.organize(call, listing, Operation::Group(request), row)
             .await
     }
 
@@ -144,6 +147,7 @@ impl SessionToolExecutor {
         call: &CallbackToolInvocation,
         listing: &SessionDirectoryListing,
         request: Operation<SessionReference>,
+        row: Option<&mut SessionToolUpdatedPayload>,
     ) -> ToolResult {
         let reports = if request.needs_reports() {
             self.reports(call).await?
@@ -152,6 +156,8 @@ impl SessionToolExecutor {
         };
         let mut owner = None;
         let mixed = request.mixed();
+        let labels = listing.labels(&reports);
+        let mut names = Vec::new();
         let selected = request.resolve(|reference| {
             let selected = listing.select(
                 &reports,
@@ -162,8 +168,12 @@ impl SessionToolExecutor {
             if let Selected::Peer(choice) = selected {
                 owner.get_or_insert(choice);
             }
+            names.push(labels.label(selected.title()));
             Ok(selected)
         })?;
+        if !names.is_empty() {
+            self.address_row(call, row, names.join(", @")).await?;
+        }
         if let Some(peer) = owner {
             let request = selected.resolve(|item| match item {
                 Selected::Peer(row) if peer.same_owner(row) => Ok(row.session.target),

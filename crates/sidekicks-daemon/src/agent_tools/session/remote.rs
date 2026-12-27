@@ -45,7 +45,7 @@ pub(crate) struct Peers {
     pub(crate) files: crate::orchestration::session_messages::peers::files::Incoming,
     account: Weak<HostedSignIn>,
     pub(crate) control: Weak<RemoteControl>,
-    /// Only the latest ids and names, never provider text or transport handles.
+    /// Only the latest addresses and displayed titles, never last replies or transport handles.
     known: std::sync::Mutex<directory::Known>,
     /// Contact or a newly admitted outbound message can release the next delivery.
     pub(crate) outbox: tokio::sync::watch::Sender<()>,
@@ -306,7 +306,7 @@ impl SessionToolExecutor {
             }
             sessions.push(ReportedSession {
                 target,
-                named: listed.entry.name.is_some(),
+                route_name: listed.entry.name,
                 archived: listed.entry.is_archived,
                 group: listed.group,
                 line: listed.line,
