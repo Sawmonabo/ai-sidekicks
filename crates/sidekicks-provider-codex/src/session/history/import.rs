@@ -2,6 +2,7 @@
 
 mod timeline;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::import::terminal::{TerminalPage, TerminalRead, TurnPosition};
 use sidekicks_provider::driver::import::{
     ConversationListing, ConversationRead, ConversationReader, ConversationSource,
-    ImportedConversation, ImportedTurn, StoredConversation,
+    ImportedConversation, ImportedRow, ImportedTurn, StoredConversation,
 };
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::wsl::GuestHome;
@@ -85,8 +86,10 @@ impl ConversationReader for CodexDriver {
             };
             selected.recorded.load_items(&connection, &native).await?;
             // The ordinary mapper needs a lead and binding. No run or event is stored.
+            let speech = timeline::terminal(&connection, &native, &selected.recorded).await?;
             let turn = mapped_turn(
                 &mut selected,
+                speech,
                 request.reference,
                 AgentId::try_from(mint_uuid_v7()).expect("a minted UUID identifies a lead"),
                 mint_runtime_binding_id(),
@@ -312,6 +315,7 @@ async fn terminal_turn(
 
 fn mapped_turn(
     source: &mut RecordedTurn,
+    mut speech: HashMap<usize, Vec<ImportedRow>>,
     session_id: SessionId,
     agent_id: AgentId,
     binding_id: RuntimeBindingId,
@@ -329,8 +333,12 @@ fn mapped_turn(
         run_id: turn.run_id,
         binding_id,
     };
-    for item in source.recorded.items.drain(..) {
-        map_item(&mut turn, &item, &run, shells)?;
+    for (index, item) in source.recorded.items.drain(..).enumerate() {
+        if let Some(rows) = speech.remove(&index) {
+            turn.rows.extend(rows);
+        } else {
+            map_item(&mut turn, &item, &run, shells)?;
+        }
     }
     Ok(turn)
 }

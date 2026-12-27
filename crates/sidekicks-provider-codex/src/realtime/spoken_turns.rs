@@ -12,6 +12,10 @@ use crate::app_server_protocol::{
 const MAX_SPEECH_TOKENS: usize = 990;
 const HANDOFF: &str = "<realtime_delegation>";
 const TRANSCRIPT: &str = "<transcript_delta>";
+// The native writer uses this complete instruction only for an end-of-call flush.
+const TAIL_INSTRUCTION: &str = "The user just ended their realtime session. Here is the \
+    remaining handoff/transcript tail. You probably do not have to do anything; acknowledge \
+    the handoff unless the transcript itself asks for something.";
 
 /// Raw diagnostics must exclude even a quoted handoff in a nested history result.
 /// The service normally sends literal delimiters. Check decoded strings when a
@@ -190,6 +194,11 @@ pub(crate) fn delegation(item: &Map<String, Value>) -> Option<Handoff<'_>> {
                 .strip_suffix("</transcript_delta>")?,
         ))
     };
+    if tail.is_some()
+        && (input != TAIL_INSTRUCTION || transcript.as_deref().is_none_or(str::is_empty))
+    {
+        return None;
+    }
     Some(Handoff {
         envelope,
         input: decode(input),
