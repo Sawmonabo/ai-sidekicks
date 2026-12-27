@@ -14,6 +14,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::connection::{
     MachineConnectionState, MachineConnectionSubscribeRequest,
 };
+use sidekicks_contracts::wire::text::NonEmptyText;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use super::{DaemonClient, wire_error};
@@ -77,22 +78,20 @@ impl DaemonClient {
                     loop {
                         let state = match selected.next_state().await {
                             Some(Ok(state)) => state,
-                            failure => {
-                                let code = failure
+                            failure => MachineConnectionState::Refused {
+                                code: failure
                                     .and_then(Result::err)
                                     .and_then(|error| {
-                                        wire_error(&error)["data"]["type"]
-                                            .as_str()
-                                            .map(str::to_owned)
+                                        sidekicks_client::untyped_call::wire_error(&error).data
                                     })
+                                    .and_then(|data| NonEmptyText::new(data.refusal))
                                     .unwrap_or_else(|| {
-                                        RefusalCode::ConnectionUnavailable.as_str().to_owned()
-                                    });
-                                let _closed = on_state
-                                    .call_async(serde_json::json!({"state":"refused","code":code}))
-                                    .await;
-                                break;
-                            }
+                                        NonEmptyText::new(
+                                            RefusalCode::ConnectionUnavailable.as_str().to_owned(),
+                                        )
+                                        .expect("a refusal code has text")
+                                    }),
+                            },
                         };
                         let refused = matches!(state, MachineConnectionState::Refused { .. });
                         let event =

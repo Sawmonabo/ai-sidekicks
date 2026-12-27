@@ -28,7 +28,7 @@ use sidekicks_client::daemon_ending::{
 };
 use sidekicks_client::error::ClientError;
 use sidekicks_client::terminal_write::{PaneWrite, ShellInput, ShellTarget, WriteNotice};
-use sidekicks_client::transport::json_rpc::{JsonRpcClient, RawReply, RawRequest};
+use sidekicks_client::transport::json_rpc::{CallScope, JsonRpcClient, RawReply, RawRequest};
 use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_client::untyped_call;
 use sidekicks_contracts::daemon::idle_restart::DaemonIdleRestartSubscribe;
@@ -257,11 +257,12 @@ impl DaemonClient {
         let answer = checked.map(|request| {
             let cancel = CancellationToken::new();
             lock(&self.calls).insert(call_id, cancel.clone());
-            if current_link_only == Some(true) {
-                futures::future::Either::Left(self.client.call_raw_current(request, &cancel))
+            let scope = if current_link_only == Some(true) {
+                CallScope::CurrentLink
             } else {
-                futures::future::Either::Right(self.client.call_raw(request, &cancel))
-            }
+                CallScope::Client
+            };
+            self.client.call_raw(scope, request, &cancel)
         });
         let calls = Arc::clone(&self.calls);
         AsyncBlockBuilder::new(async move {

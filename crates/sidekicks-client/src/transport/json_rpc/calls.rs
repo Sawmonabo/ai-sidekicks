@@ -46,6 +46,21 @@ enum Phase {
     InFlight { generation: u64 },
 }
 
+/// Which limits apply when this call enters flight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallSlot {
+    Ordinary,
+    ControlPlane,
+}
+
+/// What to do if a caller withdraws after its request has left.
+pub(super) enum Withdrawal {
+    /// Request cancellation and leave the reply available to the caller.
+    Cancel,
+    /// The caller dropped its future. Forget the resend without sending a cancel.
+    Drop,
+}
+
 /// Who a call's answer goes to.
 pub(crate) enum Answer {
     /// A caller waiting for the reply.
@@ -64,8 +79,8 @@ pub(crate) enum Answer {
 /// One call the client holds or has in flight.
 struct Call {
     method: &'static str,
-    /// Whether it counts against the call cap.
-    takes_slot: bool,
+    /// Calls exempt from the cap take no slot.
+    slot: Option<CallSlot>,
     /// A keyed call's request, kept so a dropped link's call can be sent again under a new id;
     /// dropped once the caller went away.
     resend: Option<RawRequest>,
@@ -173,9 +188,9 @@ impl ClientState {
     }
 
     fn can_send(&self, call: &Call) -> bool {
-        !call.takes_slot
+        call.slot.is_none()
             || (self.slots_in_use < MAX_CALLS_IN_FLIGHT
-                && (call.method != ControlPlaneCall::DESCRIPTOR.method
+                && (call.slot != Some(CallSlot::ControlPlane)
                     || self.control_plane_in_use < MAX_CONTROL_PLANE_CALLS))
     }
 
@@ -213,9 +228,9 @@ impl ClientState {
                 }
             }
         };
-        if call.takes_slot {
+        if let Some(slot) = call.slot {
             self.slots_in_use += 1;
-            if call.method == ControlPlaneCall::DESCRIPTOR.method {
+            if slot == CallSlot::ControlPlane {
                 self.control_plane_in_use += 1;
             }
         }
@@ -362,7 +377,13 @@ impl ClientShared {
         let key = CallKey(id);
         let method = request.descriptor.method;
         let current = answer.current_only();
-        let takes_slot = (pinned.is_none() || current) && request.descriptor.takes_call_slot;
+        let slot = if !request.descriptor.takes_call_slot || (pinned.is_some() && !current) {
+            None
+        } else if method == ControlPlaneCall::DESCRIPTOR.method {
+            Some(CallSlot::ControlPlane)
+        } else {
+            Some(CallSlot::Ordinary)
+        };
         let resend = (request.descriptor.keyed && !current).then(|| request.clone());
         let message = match encode_request(id, request, route) {
             Ok(message) => message,
@@ -373,7 +394,7 @@ impl ClientShared {
         };
         let call = Call {
             method,
-            takes_slot,
+            slot,
             resend,
             first_loss: None,
             replay_until: None,
@@ -436,49 +457,32 @@ impl ClientShared {
         Ok(key)
     }
 
-    /// Cancels the call `key`: a held one leaves the client with nothing sent, answering true; one
-    /// in flight gets its one `$/cancelRequest` and keeps waiting for its answer.
-    pub(crate) fn cancel(&self, key: CallKey) -> bool {
+    /// Remove a held call unsent and return true. A call in flight keeps its slot
+    /// until its answer, even when the caller will no longer read that answer.
+    pub(super) fn withdraw(&self, key: CallKey, action: Withdrawal) -> bool {
         let mut guard = self.lock();
         let state = &mut *guard;
         let Some(call) = state.calls.get_mut(&key) else {
             return false;
         };
-        match call.phase {
-            Phase::Held => {
-                state.calls.remove(&key);
-                state.held.retain(|held| *held != key);
-                true
-            }
-            Phase::InFlight { generation } => {
-                if !call.is_cancel_sent {
-                    call.is_cancel_sent = true;
-                    if let LinkStatus::Open(link) = &state.link
-                        && link.generation() == generation
-                    {
-                        send_cancel_request(link, call.id);
-                    }
-                }
-                false
-            }
-        }
-    }
-
-    /// Withdraws the call `key`, as its caller went away: a held one leaves the client unsent, and
-    /// one in flight keeps its slot until its answer but is never sent again after a drop.
-    pub(crate) fn withdraw(&self, key: CallKey) {
-        let mut guard = self.lock();
-        let state = &mut *guard;
-        let Some(call) = state.calls.get_mut(&key) else {
-            return;
+        let Phase::InFlight { generation } = call.phase else {
+            state.calls.remove(&key);
+            state.held.retain(|held| *held != key);
+            return true;
         };
-        match call.phase {
-            Phase::Held => {
-                state.calls.remove(&key);
-                state.held.retain(|held| *held != key);
+        match action {
+            Withdrawal::Drop => call.resend = None,
+            Withdrawal::Cancel if !call.is_cancel_sent => {
+                call.is_cancel_sent = true;
+                if let LinkStatus::Open(link) = &state.link
+                    && link.generation() == generation
+                {
+                    send_cancel_request(link, call.id);
+                }
             }
-            Phase::InFlight { .. } => call.resend = None,
+            Withdrawal::Cancel => {}
         }
+        false
     }
 
     /// Settles the call answered under `id` on `link`; a freed slot sends the next held call. A
@@ -515,9 +519,9 @@ impl ClientShared {
             if outcome.is_ok() && call.answer.opens_lane() {
                 link.admit_lane();
             }
-            if call.takes_slot {
+            if let Some(slot) = call.slot {
                 state.slots_in_use -= 1;
-                if call.method == ControlPlaneCall::DESCRIPTOR.method {
+                if slot == CallSlot::ControlPlane {
                     state.control_plane_in_use -= 1;
                 }
                 state.drain(&self.next_id);

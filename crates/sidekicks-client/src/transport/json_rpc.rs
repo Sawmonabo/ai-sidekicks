@@ -29,7 +29,7 @@ use tokio::time::timeout;
 use tokio_util::codec::{FramedRead, FramedWrite};
 use tokio_util::sync::CancellationToken;
 
-use self::calls::{Answer, CallKey, ClientShared};
+use self::calls::{Answer, CallKey, ClientShared, Withdrawal};
 use super::daemon_requests::{DaemonRequest, DaemonRequestAnswer};
 use super::link::{self, Link, LinkShared};
 use super::subscription::{Subscription, read_raw_value, read_typed_value};
@@ -55,6 +55,15 @@ pub struct ChannelEndpoint {
 enum Destination {
     Local,
     Channel(ChannelEndpoint),
+}
+
+/// Which responder may receive a raw call.
+#[derive(Clone, Copy, Debug)]
+pub enum CallScope {
+    /// Use this client's normal holding and keyed resend policy.
+    Client,
+    /// Wait for a slot only on this link. Never send to a replacement responder.
+    CurrentLink,
 }
 
 /// A request as sent: the method's contract, its params' JSON, and the params' attachments.
@@ -361,31 +370,20 @@ impl JsonRpcClient {
         self.issue_typed::<M>(params, Answer::Current, None, Some(link))
     }
 
-    /// The untyped call, registered now, with `call_until`'s cancel; the reply is passed on
-    /// unread.
+    /// Register now with `call_until`'s cancellation and return the reply unread.
     pub fn call_raw(
         &self,
+        scope: CallScope,
         request: RawRequest,
         cancel: &CancellationToken,
     ) -> impl Future<Output = Result<RawReply, ClientError>> + Send + 'static + use<> {
+        let answer = match scope {
+            CallScope::Client => Answer::Call,
+            CallScope::CurrentLink => Answer::Current,
+        };
         self.issue(
             Ok(request),
-            Answer::Call,
-            Some(Cancellation::Explicit(cancel.clone())),
-            None,
-        )
-    }
-
-    /// Read from the current responder within the normal call cap. A missing or lost
-    /// link fails even an unsent read, so the next responder never sees the request.
-    pub fn call_raw_current(
-        &self,
-        request: RawRequest,
-        cancel: &CancellationToken,
-    ) -> impl Future<Output = Result<RawReply, ClientError>> + Send + 'static + use<> {
-        self.issue(
-            Ok(request),
-            Answer::Current,
+            answer,
             Some(Cancellation::Explicit(cancel.clone())),
             None,
         )
@@ -628,7 +626,7 @@ impl PendingCall {
                 answer = &mut receiver => return received(answer),
                 () = cancel.cancelled() => {}
             }
-            if self.client.cancel(self.key) {
+            if self.client.withdraw(self.key, Withdrawal::Cancel) {
                 return Err(ClientError::Canceled);
             }
         }
@@ -641,9 +639,9 @@ impl Drop for PendingCall {
         if matches!(self.cancel, Some(Cancellation::AlsoOnDrop(_))) {
             // A current-only call cannot replay. The table already ignores a settled key
             // and coalesces this with a cancellation sent while the token was being watched.
-            self.client.cancel(self.key);
+            self.client.withdraw(self.key, Withdrawal::Cancel);
         } else {
-            self.client.withdraw(self.key);
+            self.client.withdraw(self.key, Withdrawal::Drop);
         }
     }
 }
@@ -691,7 +689,7 @@ fn received<T>(
 
 /// `M`'s request for `params`, written with its attachments; fails as `ClientError::Request` where
 /// the params' own `Serialize` fails.
-pub(crate) fn typed_request<M: Method>(params: &M::Params) -> Result<RawRequest, ClientError> {
+pub fn typed_request<M: Method>(params: &M::Params) -> Result<RawRequest, ClientError> {
     let descriptor = const { &M::DESCRIPTOR };
     let request_error = |source: serde_json::Error| ClientError::Request {
         method: descriptor.method.to_owned(),

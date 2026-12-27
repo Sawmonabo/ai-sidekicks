@@ -1,10 +1,10 @@
 //! The local transport owns the selection. Pass only the requested operation
 //! over its authenticated channel. Each leg keeps its own ids and flow control.
 
-use futures::future::{BoxFuture, Either, ready};
+use futures::future::{BoxFuture, ready};
 use futures::{FutureExt as _, StreamExt as _};
 use sidekicks_client::error::{ClientError, LinkFault};
-use sidekicks_client::transport::json_rpc::{RawReply, RawRequest};
+use sidekicks_client::transport::json_rpc::{CallScope, RawReply, RawRequest};
 use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_client::untyped_call::wire_error;
 use sidekicks_contracts::jsonrpc::message::MachineRoute;
@@ -141,11 +141,12 @@ pub(super) fn dispatch(
         .boxed();
     }
     let cancel = context.cancellation.child_token();
-    let answer = if route.current_link_only || released.is_some() {
-        Either::Left(rpc.call_raw_current(request, &cancel))
+    let scope = if route.current_link_only || released.is_some() {
+        CallScope::CurrentLink
     } else {
-        Either::Right(rpc.call_raw(request, &cancel))
+        CallScope::Client
     };
+    let answer = rpc.call_raw(scope, request, &cancel);
     async move {
         tokio::pin!(answer);
         let result = tokio::select! {

@@ -12,10 +12,10 @@ use anyhow::Context as _;
 use clap::Args;
 use garde::Validate as _;
 use serde::Deserialize;
-use serde_json::value::{RawValue, to_raw_value};
+use serde_json::value::RawValue;
 use sidekicks_client::daemon_connection::DaemonConnection;
 use sidekicks_client::error::ClientError;
-use sidekicks_client::transport::json_rpc::RawRequest;
+use sidekicks_client::transport::json_rpc::{CallScope, typed_request};
 use sidekicks_contracts::channel::direct_path::ChannelPath;
 use sidekicks_contracts::daemon::recovery::{
     DaemonRecoverySession, DaemonRecoverySessionState, DaemonRecoveryState, DaemonRecoveryStatus,
@@ -29,7 +29,6 @@ use sidekicks_contracts::daemon::status::{
 };
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::machine::settings::MachineSettingsRead;
-use sidekicks_contracts::method::Method;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_platforms::service::{
@@ -219,12 +218,11 @@ async fn read_status(
     cancel: &CancellationToken,
     show_switch: bool,
 ) -> anyhow::Result<StatusReply> {
-    let request = RawRequest {
-        descriptor: const { &<DaemonStatusRead as Method>::DESCRIPTOR },
-        params: Some(to_raw_value(&EmptyPayload {})?),
-        attachments: Vec::new(),
-    };
-    let reply = connection.client().call_raw(request, cancel).await?;
+    let request = typed_request::<DaemonStatusRead>(&EmptyPayload {})?;
+    let reply = connection
+        .client()
+        .call_raw(CallScope::Client, request, cancel)
+        .await?;
     let handshake = connection.initialize_response();
     Ok(if handshake.compatible {
         // A degraded service can still report its status when settings are unavailable.

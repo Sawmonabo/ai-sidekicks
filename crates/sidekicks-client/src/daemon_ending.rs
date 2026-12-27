@@ -35,7 +35,7 @@ use crate::daemon_connection::{
 };
 use crate::error::{ClientError, LinkFault};
 use crate::service_status::{PendingStop, remove_stale_stopping};
-use crate::transport::json_rpc::{JsonRpcClient, RawReply, typed_request};
+use crate::transport::json_rpc::{CallScope, JsonRpcClient, RawReply, typed_request};
 use crate::transport::link::LinkShared;
 use crate::transport::subscription::Subscription;
 use crate::{DAEMON_FLUSH_WAIT, DAEMON_KILL_GRACE};
@@ -512,7 +512,11 @@ async fn read_status<T: serde::de::DeserializeOwned>(
     let request = typed_request::<DaemonStatusRead>(&EmptyPayload {})?;
     let reply = match link {
         Some(link) => client.call_raw_on(request, link).await?,
-        None => client.call_raw(request, &CancellationToken::new()).await?,
+        None => {
+            client
+                .call_raw(CallScope::Client, request, &CancellationToken::new())
+                .await?
+        }
     };
     serde_json::from_str(reply.json.get()).map_err(DaemonEndingError::Identity)
 }

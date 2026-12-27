@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use sidekicks_client::error::ClientError;
-use sidekicks_client::transport::json_rpc::JsonRpcClient;
+use sidekicks_client::transport::json_rpc::{CallScope, JsonRpcClient};
 use sidekicks_contracts::daemon::lifecycle::{DaemonPing, DaemonStop};
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -30,6 +30,7 @@ async fn calls_past_the_cap_wait_while_slotless_calls_pass_them() {
     let mut in_flight = Vec::new();
     for call in 0..MAX_CALLS_IN_FLIGHT {
         in_flight.push(client.call_raw(
+            CallScope::Client,
             raw_request(&SessionRead::DESCRIPTOR, &json!({ "call": call })),
             &never,
         ));
@@ -46,10 +47,12 @@ async fn calls_past_the_cap_wait_while_slotless_calls_pass_them() {
 
     let cancel = CancellationToken::new();
     let canceled = client.call_raw(
+        CallScope::Client,
         raw_request(&SessionRead::DESCRIPTOR, &json!({ "call": "canceled" })),
         &cancel,
     );
     let waiting = client.call_raw(
+        CallScope::Client,
         raw_request(&SessionRead::DESCRIPTOR, &json!({ "call": "waiting" })),
         &never,
     );
@@ -57,8 +60,13 @@ async fn calls_past_the_cap_wait_while_slotless_calls_pass_them() {
 
     let _stop = client.call::<DaemonStop>(&EmptyPayload {});
     let _ping = client.call::<DaemonPing>(&EmptyPayload {});
-    let _write = client.call_raw(raw_request(&TerminalWrite::DESCRIPTOR, &json!({})), &never);
+    let _write = client.call_raw(
+        CallScope::Client,
+        raw_request(&TerminalWrite::DESCRIPTOR, &json!({})),
+        &never,
+    );
     let _subscription_cancel = client.call_raw(
+        CallScope::Client,
         raw_request(
             &SubscriptionCancel::DESCRIPTOR,
             &json!({ "subscriptionId": "unknown" }),

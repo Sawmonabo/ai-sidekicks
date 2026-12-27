@@ -5,7 +5,9 @@ use std::sync::Arc;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_browser::page_link::{PageLink as _, PageLinkError};
-use sidekicks_client::transport::json_rpc::{HandshakeAnswer, JsonRpcClient, RawRequest};
+use sidekicks_client::transport::json_rpc::{
+    CallScope, HandshakeAnswer, JsonRpcClient, RawRequest,
+};
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::jsonrpc::negotiation::{
     CONNECTION_INITIALIZE_METHOD, CURRENT_PROTOCOL_VERSION, ConnectionInitializeRequest,
@@ -48,7 +50,7 @@ async fn a_stand_in_main_on_the_client_answers_a_daemon_request_and_the_daemon_r
         ),
         attachments: Vec::new(),
     };
-    within(main.call_raw(report, &CancellationToken::new()))
+    within(main.call_raw(CallScope::Client, report, &CancellationToken::new()))
         .await
         .expect("the report makes the connection the page host");
 

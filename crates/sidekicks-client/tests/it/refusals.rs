@@ -3,7 +3,7 @@
 
 use serde_json::json;
 use sidekicks_client::error::ClientError;
-use sidekicks_client::transport::json_rpc::JsonRpcClient;
+use sidekicks_client::transport::json_rpc::{CallScope, JsonRpcClient};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::refusal::category::RefusalCategory;
 use sidekicks_contracts::method::Method;
@@ -17,7 +17,11 @@ async fn an_unknown_category_settles_the_call_and_the_link_stays_open() {
     let client = JsonRpcClient::new();
     let (_link, mut daemon) = open_link(&client).await;
     let never = CancellationToken::new();
-    let refused = client.call_raw(raw_request(&SessionRead::DESCRIPTOR, &json!({})), &never);
+    let refused = client.call_raw(
+        CallScope::Client,
+        raw_request(&SessionRead::DESCRIPTOR, &json!({})),
+        &never,
+    );
     let request = daemon.next_message().await;
     daemon
         .refuse_as(
@@ -34,7 +38,11 @@ async fn an_unknown_category_settles_the_call_and_the_link_stays_open() {
         "{refusal:?}"
     );
 
-    let answered = client.call_raw(raw_request(&SessionRead::DESCRIPTOR, &json!({})), &never);
+    let answered = client.call_raw(
+        CallScope::Client,
+        raw_request(&SessionRead::DESCRIPTOR, &json!({})),
+        &never,
+    );
     let request = daemon.next_message().await;
     daemon.answer(&request["id"], json!({ "read": true })).await;
     assert!(answered.await.is_ok(), "the link carries the next call");

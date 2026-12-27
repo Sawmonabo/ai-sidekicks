@@ -4,7 +4,7 @@
 
 use serde_json::json;
 use sidekicks_client::error::ClientError;
-use sidekicks_client::transport::json_rpc::JsonRpcClient;
+use sidekicks_client::transport::json_rpc::{CallScope, JsonRpcClient};
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::session::directory::SessionEventSubscribe;
 use sidekicks_contracts::session::methods::SessionRead;
@@ -35,7 +35,11 @@ async fn a_lane_whose_acknowledgment_did_not_read_cancels_its_subscription() {
     assert_eq!(cancel["params"]["subscriptionId"], SUBSCRIPTION_ID);
 
     let never = CancellationToken::new();
-    let _next = client.call_raw(raw_request(&SessionRead::DESCRIPTOR, &json!({})), &never);
+    let _next = client.call_raw(
+        CallScope::Client,
+        raw_request(&SessionRead::DESCRIPTOR, &json!({})),
+        &never,
+    );
     assert_eq!(
         daemon.next_message().await["method"],
         "session.read",

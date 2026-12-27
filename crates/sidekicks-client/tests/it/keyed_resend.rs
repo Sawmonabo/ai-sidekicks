@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use sidekicks_client::error::ClientError;
-use sidekicks_client::transport::json_rpc::JsonRpcClient;
+use sidekicks_client::transport::json_rpc::{CallScope, JsonRpcClient};
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::session::directory::SessionCreate;
 use sidekicks_contracts::session::methods::SessionRead;
@@ -23,14 +23,17 @@ async fn a_reconnect_replays_live_keyed_calls_once_before_held_work() {
     let first_params = json!({ "clientIdempotencyKey": "key-1", "title": "kept" });
     let second_params = json!({ "clientIdempotencyKey": "key-2" });
     let mut first = pin!(client.call_raw(
+        CallScope::Client,
         raw_request(&SessionCreate::DESCRIPTOR, &first_params),
         &never,
     ));
     let second = client.call_raw(
+        CallScope::Client,
         raw_request(&SessionCreate::DESCRIPTOR, &second_params),
         &never,
     );
     let abandoned = client.call_raw(
+        CallScope::Client,
         raw_request(
             &SessionCreate::DESCRIPTOR,
             &json!({ "clientIdempotencyKey": "abandoned" }),
@@ -38,6 +41,7 @@ async fn a_reconnect_replays_live_keyed_calls_once_before_held_work() {
         &never,
     );
     let unkeyed = client.call_raw(
+        CallScope::Client,
         raw_request(&SessionRead::DESCRIPTOR, &json!({ "sessionId": "s" })),
         &never,
     );
@@ -63,7 +67,11 @@ async fn a_reconnect_replays_live_keyed_calls_once_before_held_work() {
     );
 
     let held_params = json!({ "held": true });
-    let held = client.call_raw(raw_request(&SessionRead::DESCRIPTOR, &held_params), &never);
+    let held = client.call_raw(
+        CallScope::Client,
+        raw_request(&SessionRead::DESCRIPTOR, &held_params),
+        &never,
+    );
     let (_second_link, mut daemon) = open_link(&client).await;
     let first_replay = daemon.next_message().await;
     let second_replay = daemon.next_message().await;

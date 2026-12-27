@@ -21,6 +21,7 @@ use sidekicks_client::daemon_connection::{
     HANDSHAKE_DEADLINE, LINK_REOPEN_BACKOFF_MS, LINK_REOPEN_WINDOW,
 };
 use sidekicks_client::error::{ClientError, LinkFault};
+use sidekicks_client::transport::json_rpc::CallScope;
 use sidekicks_contracts::jsonrpc::message::ConnectionUnavailableReason;
 use sidekicks_contracts::jsonrpc::negotiation::{CURRENT_PROTOCOL_VERSION, NegotiationText};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -176,6 +177,7 @@ async fn a_lost_link_reopens_on_the_schedule_until_its_window_passes_then_only_a
     let never = CancellationToken::new();
     let call = |marker: &str| {
         connection.client().call_raw(
+            CallScope::Client,
             raw_request(&SessionRead::DESCRIPTOR, &json!({ "held": marker })),
             &never,
         )
@@ -334,6 +336,7 @@ async fn a_call_that_never_left_is_not_connected_and_one_lost_past_its_resend_un
     let never = CancellationToken::new();
     let keyed_params = json!({ "clientIdempotencyKey": "key-1" });
     let keyed = connection.client().call_raw(
+        CallScope::Client,
         raw_request(&SessionCreate::DESCRIPTOR, &keyed_params),
         &never,
     );
@@ -349,6 +352,7 @@ async fn a_call_that_never_left_is_not_connected_and_one_lost_past_its_resend_un
     assert_eq!(daemon.next_message().await["params"], keyed_params);
     let second_params = json!({ "clientIdempotencyKey": "key-2" });
     let second = connection.client().call_raw(
+        CallScope::Client,
         raw_request(&SessionCreate::DESCRIPTOR, &second_params),
         &never,
     );
@@ -360,6 +364,7 @@ async fn a_call_that_never_left_is_not_connected_and_one_lost_past_its_resend_un
     // and a call made now is held. Once the reopen window passes the keyed call settles as one
     // that left, and the held call, never sent, as not connected, as does a call made while down.
     let held = connection.client().call_raw(
+        CallScope::Client,
         raw_request(&SessionRead::DESCRIPTOR, &json!({ "held": true })),
         &never,
     );
@@ -369,6 +374,7 @@ async fn a_call_that_never_left_is_not_connected_and_one_lost_past_its_resend_un
     let while_down = connection
         .client()
         .call_raw(
+            CallScope::Client,
             raw_request(&SessionRead::DESCRIPTOR, &json!({ "held": false })),
             &never,
         )
@@ -380,6 +386,7 @@ async fn a_call_that_never_left_is_not_connected_and_one_lost_past_its_resend_un
     let (connector, mut daemons) = memory_daemons();
     let (connection, mut daemon, _) = connect(connector, &mut daemons).await;
     let keyed = connection.client().call_raw(
+        CallScope::Client,
         raw_request(&SessionCreate::DESCRIPTOR, &keyed_params),
         &never,
     );
@@ -387,6 +394,7 @@ async fn a_call_that_never_left_is_not_connected_and_one_lost_past_its_resend_un
     drop(daemon);
     let (mut replacement, _) = daemons.accept().await;
     let held = connection.client().call_raw(
+        CallScope::Client,
         raw_request(&SessionRead::DESCRIPTOR, &json!({ "held": true })),
         &never,
     );
