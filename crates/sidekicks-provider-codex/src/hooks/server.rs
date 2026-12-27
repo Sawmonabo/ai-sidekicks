@@ -102,10 +102,6 @@ pub(crate) struct CodexHookOwner {
 
 /// One tool hook call as the dispatch point reads it: the hook event's members the row's template
 /// carries, and the conversation from the call's `_meta`.
-#[expect(
-    dead_code,
-    reason = "the pauses read the call's root conversation, and the post-tool reads its answer"
-)]
 #[derive(Debug)]
 pub(crate) struct CodexHookInput {
     /// The session identified by the service that received the hook.
@@ -124,8 +120,6 @@ pub(crate) struct CodexHookInput {
     pub(crate) tool_use_id: Option<String>,
     /// The tool's arguments, as Codex sent them.
     pub(crate) tool_input: Option<Box<RawValue>>,
-    /// What the tool answered, on a post-tool call.
-    pub(crate) tool_response: Option<Box<RawValue>>,
     /// The folder the call runs in, which a patch's relative file paths are read against.
     pub(crate) cwd: Option<String>,
 }
@@ -213,13 +207,8 @@ pub(super) enum HookInputError {
     NoConversation,
 }
 
-/// The arguments of a hook row's tool call, as the row's `input` template fills them. Codex fills
-/// each `${name}` from the hook event and fails the hook on a name the event lacks, so the
-/// template names only members both tool events always carry: every row's template maps
-/// `hook_event_name`, `session_id`, `turn_id`, `tool_name`, `tool_use_id`, `tool_input` and `cwd`
-/// each to the event member of the same name (`"tool_input": "${tool_input}"`), and the post-tool
-/// row's adds `tool_response`. The conversation is never a template member: the lead's event
-/// carries no `agent_id`, so it is read from the call's `_meta.threadId`.
+/// The daemon's tool hooks need the call and its origin. Leave native tool results
+/// with Codex. The lead event has no agent ID, so the call's metadata supplies the thread.
 #[derive(Deserialize)]
 struct HookCallArguments {
     hook_event_name: String,
@@ -228,7 +217,6 @@ struct HookCallArguments {
     tool_name: Option<String>,
     tool_use_id: Option<String>,
     tool_input: Option<Box<RawValue>>,
-    tool_response: Option<Box<RawValue>>,
     cwd: Option<String>,
 }
 
@@ -459,7 +447,6 @@ fn read_hook_input(
         tool_name: filter_non_empty(arguments.tool_name),
         tool_use_id: filter_non_empty(arguments.tool_use_id),
         tool_input: arguments.tool_input,
-        tool_response: arguments.tool_response,
         cwd: filter_non_empty(arguments.cwd),
     })
 }

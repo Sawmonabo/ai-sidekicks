@@ -366,7 +366,6 @@ mod tests {
                 RawValue::from_string(json!({ "target": target, "message": "go on" }).to_string())
                     .expect("a JSON input"),
             ),
-            tool_response: None,
             cwd: None,
         }
     }

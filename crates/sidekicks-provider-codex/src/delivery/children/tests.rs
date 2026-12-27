@@ -363,7 +363,6 @@ fn pre_tool_call(
         tool_name: None,
         tool_use_id: None,
         tool_input: None,
-        tool_response: None,
         cwd: None,
     }
 }

@@ -2,11 +2,13 @@
 //! session reaches by its socket, with the app-server protocol types the build script generates
 //! from the vendored schema bundle. Only the daemon builds it, from its table of providers.
 
-use crate::lifecycle::CodexDriver;
+use std::sync::Arc;
+
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::account::HelperModeAccountLegs;
 use sidekicks_provider::driver::{DriverServices, HelperModeServices};
-use std::sync::Arc;
+
+use crate::lifecycle::CodexDriver;
 
 mod account;
 mod agent_list;
@@ -32,7 +34,6 @@ mod hooks;
 mod input_limit;
 mod intervention;
 mod lifecycle;
-pub use service::registry::steps::guest_steps;
 mod mcp;
 mod messages;
 mod model_windows;
@@ -78,6 +79,7 @@ pub use self::calibration::store::CODEX_CALIBRATION_STATEMENT_CAPACITY;
 pub use self::descriptor::DESCRIPTOR;
 pub use self::hooks::command::select_agent_command;
 pub use self::rules::serve_rule_files;
+pub use self::service::registry::steps::guest_steps;
 pub use self::service::{has_recorded_services, stop_recorded_services};
 
 /// Builds the Codex driver over the shared services; it stores handles and does no I/O.

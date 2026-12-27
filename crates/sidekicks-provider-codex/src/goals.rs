@@ -33,12 +33,13 @@ use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
-pub(crate) use self::controls::ThreadGoalSetParams;
-use self::controls::{ClearIntent, Command, GoalBudget, clear_goal};
+use self::controls::{
+    ClearIntent, Command, GoalBudget, ThreadGoalSetParams, clear_goal, read_goal,
+};
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     THREAD_GOAL_GET_METHOD, THREAD_GOAL_SET_METHOD, THREAD_GOAL_UPDATED_METHOD,
-    ThreadGoalGetParams, ThreadGoalMutationOrigin, ThreadGoalStatus,
+    ThreadGoalMutationOrigin, ThreadGoalStatus,
 };
 use crate::run::control::interrupt_codex_run;
 use crate::run::routes::{CodexGoalReplace, CodexGoalReplaceEnd, CodexRunBinding, CodexRunRoutes};
@@ -52,9 +53,7 @@ use crate::session::inbound::{
     CodexNotification, CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender,
 };
 use crate::session::slots::{CodexSessionSlots, no_live_session_refusal};
-use crate::transport::connection::{
-    CodexAppServerConnection, CodexRequests, read_codex_object, unreadable_reply,
-};
+use crate::transport::connection::CodexAppServerConnection;
 
 mod controls;
 mod edit;
@@ -69,12 +68,6 @@ pub(crate) struct CodexSessionGoals {
     run_routes: Arc<CodexRunRoutes>,
     engine: Arc<dyn RunHost>,
     daemon_turn_bindings: Arc<dyn DaemonTurnBindingResolver>,
-}
-
-// A missing goal is not the explicit null that confirms an empty thread.
-#[derive(Deserialize)]
-struct ThreadGoalAnswer {
-    goal: Value,
 }
 
 // A cold goal can claim its turn, encounter a turn already started, or time out.
@@ -806,33 +799,6 @@ pub(crate) async fn check_goal_before_resume(
         }
         Err(error) => Err(error),
     }
-}
-
-// The conversation's goal, or `None` when it has none. Fails as the request fails, and with
-// `CodexError::Transport` when the answer does not read as a goal.
-async fn read_goal<'a>(
-    connection: impl Into<CodexRequests<'a>>,
-    thread_id: &str,
-) -> Result<Option<HeldGoal>, CodexError> {
-    let answer = connection
-        .into()
-        .request(
-            THREAD_GOAL_GET_METHOD,
-            &ThreadGoalGetParams {
-                thread_id: thread_id.to_owned(),
-            },
-        )
-        .await?;
-    let unreadable = || unreadable_reply(THREAD_GOAL_GET_METHOD);
-    let raw = read_codex_object::<ThreadGoalAnswer>(answer.get())
-        .ok_or_else(unreadable)?
-        .goal;
-    if raw.is_null() {
-        return Ok(None);
-    }
-    HeldGoal::read(&raw, thread_id)
-        .map(Some)
-        .ok_or_else(unreadable)
 }
 
 // An active put-back can dispatch. Preserve a previous objective and budget

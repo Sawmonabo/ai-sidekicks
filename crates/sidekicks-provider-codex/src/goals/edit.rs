@@ -12,8 +12,11 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::session_control::{DriverGoalResult, SessionGoalTarget};
 use tokio::time::Instant;
 
-use super::controls::{GoalBudget, can_dispatch, confirmed_goal, goal_refused, matches_set};
-use super::{HeldGoal, ThreadGoalSetParams, files, not_applied, read_goal};
+use super::controls::{
+    GoalBudget, ThreadGoalSetParams, can_dispatch, confirmed_goal, goal_refused, matches_set,
+    read_goal,
+};
+use super::{HeldGoal, files, not_applied};
 use crate::app_server_protocol::{
     THREAD_GOAL_SET_METHOD, ThreadGoalMutationOrigin, ThreadGoalStatus,
 };

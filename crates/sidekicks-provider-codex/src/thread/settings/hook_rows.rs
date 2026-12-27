@@ -10,7 +10,7 @@ use sidekicks_provider::driver::session_control::SubagentPolicy;
 use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 
 use crate::hooks::command::shared_event;
-use crate::hooks::server::{CodexHook, CodexHookEvent};
+use crate::hooks::server::CodexHook;
 use crate::service::command_line::CODEX_HOOK_TIMEOUT;
 use crate::session::errors::CodexError;
 
@@ -39,9 +39,6 @@ const REQUEST_EVENT_MEMBERS: [&str; 6] = [
     "request_id",
     "attempt_number",
 ];
-
-/// The member only the post-tool event carries.
-const TOOL_RESPONSE_MEMBER: &str = "tool_response";
 
 /// One hook row of a conversation: the event it runs on, the tools it matches and its handler as
 /// the config writes it.
@@ -85,12 +82,6 @@ pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
                 .collect();
             if event == CodexHook::PostModelRequest {
                 input.insert("status".to_owned(), Value::from("${status}"));
-            }
-            if event == CodexHook::Tool(CodexHookEvent::PostToolUse) {
-                input.insert(
-                    TOOL_RESPONSE_MEMBER.to_owned(),
-                    Value::from(format!("${{{TOOL_RESPONSE_MEMBER}}}")),
-                );
             }
             let handler = Map::from_iter([
                 ("type".to_owned(), Value::from("mcp_tool")),

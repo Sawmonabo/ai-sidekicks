@@ -19,10 +19,10 @@ use sidekicks_provider::run::delivery::GoalObservation;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use tokio::time::Instant;
 
-use super::{CodexSessionGoals, HeldGoal, ThreadGoalAnswer, not_applied, prepare_goal, read_goal};
+use super::{CodexSessionGoals, HeldGoal, not_applied, prepare_goal};
 use crate::app_server_protocol::{
     THREAD_GOAL_CLEAR_METHOD, THREAD_GOAL_GET_METHOD, THREAD_GOAL_SET_METHOD,
-    ThreadGoalClearParams, ThreadGoalMutationOrigin, ThreadGoalStatus,
+    ThreadGoalClearParams, ThreadGoalGetParams, ThreadGoalMutationOrigin, ThreadGoalStatus,
 };
 use crate::config_read::read_feature_switch;
 use crate::delivery::frames::CodexFrameDelivery;
@@ -42,7 +42,7 @@ use crate::transport::connection::{
 /// Codex distinguishes an omitted budget (keep) from a null edit budget (use current policy).
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ThreadGoalSetParams {
+pub(super) struct ThreadGoalSetParams {
     /// The original conversation.
     pub(super) thread_id: String,
     /// Only an explicit user action authorizes an objective.
@@ -397,6 +397,43 @@ impl HeldGoal {
     }
 }
 
+/// Read the original thread's goal. Only an explicit null confirms its absence.
+pub(super) async fn read_goal<'a>(
+    connection: impl Into<CodexRequests<'a>>,
+    thread_id: &str,
+) -> Result<Option<HeldGoal>, CodexError> {
+    let params = ThreadGoalGetParams {
+        thread_id: thread_id.to_owned(),
+    };
+    let answer = connection
+        .into()
+        .request(THREAD_GOAL_GET_METHOD, &params)
+        .await?;
+    read_goal_answer(&answer, thread_id, THREAD_GOAL_GET_METHOD)
+}
+
+fn read_goal_answer(
+    answer: &RawValue,
+    thread_id: &str,
+    method: &str,
+) -> Result<Option<HeldGoal>, CodexError> {
+    #[derive(Deserialize)]
+    struct ThreadGoalAnswer {
+        goal: serde_json::Value,
+    }
+
+    let unreadable = || unreadable_reply(method);
+    let raw = read_codex_object::<ThreadGoalAnswer>(answer.get())
+        .ok_or_else(unreadable)?
+        .goal;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    HeldGoal::read(&raw, thread_id)
+        .map(Some)
+        .ok_or_else(unreadable)
+}
+
 fn read_result(goal: Option<HeldGoal>) -> Result<DriverGoalResult, CodexError> {
     let text = goal.map_or_else(
         || "No goal set".to_owned(),
@@ -427,8 +464,9 @@ async fn set_status<'a>(
         status,
     };
     let goal = match requests().request(THREAD_GOAL_SET_METHOD, &params).await {
-        Ok(answer) => read_codex_object::<ThreadGoalAnswer>(answer.get())
-            .and_then(|answer| HeldGoal::read(&answer.goal, thread_id)),
+        Ok(answer) => read_goal_answer(&answer, thread_id, THREAD_GOAL_SET_METHOD)
+            .ok()
+            .flatten(),
         Err(CodexError::Unanswered { .. }) => None,
         Err(error)
             if matches!(
@@ -526,8 +564,7 @@ pub(super) async fn clear_goal(
 
 /// A set or put-back must answer for the requested thread and values it can restore.
 pub(super) fn confirmed_goal(params: &ThreadGoalSetParams, answer: &RawValue) -> Option<HeldGoal> {
-    let raw = read_codex_object::<ThreadGoalAnswer>(answer.get())?.goal;
-    let goal = HeldGoal::read(&raw, &params.thread_id)?;
+    let goal = read_goal_answer(answer, &params.thread_id, THREAD_GOAL_SET_METHOD).ok()??;
     matches_set(&goal, params).then_some(goal)
 }
 

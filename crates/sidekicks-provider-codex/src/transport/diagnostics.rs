@@ -64,10 +64,6 @@ pub(crate) enum CodexGoalDropReason {
 }
 
 /// A port the daemon wired that the driver hands deliveries to.
-#[expect(
-    dead_code,
-    reason = "the Codex deliveries report the port a delivery failed at"
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
 #[strum(serialize_all = "camelCase")]
 pub(crate) enum CodexDeliveryPort {
@@ -81,8 +77,6 @@ pub(crate) enum CodexDeliveryPort {
     Question,
     /// Codex's own reviewer denying a call.
     ReviewerDenial,
-    /// The service's own prompts.
-    ServerPrompts,
     /// A run's output speed.
     OutputSpeed,
     /// The run engine opening a turn Codex started.
@@ -95,10 +89,6 @@ pub(crate) enum CodexDeliveryPort {
 
 /// Everything the Codex transport, service and deliveries could not route or carry out, and the
 /// notices only the service log keeps; `report` logs one.
-#[expect(
-    dead_code,
-    reason = "the Codex connection, service, sessions and deliveries report what they could not do"
-)]
 #[derive(Debug)]
 pub(crate) enum CodexTransportDiagnostic {
     /// A message that is no JSON-RPC message, by why and how long it was.
@@ -351,11 +341,6 @@ pub(crate) enum CodexTransportDiagnostic {
         /// The interrupt's failure.
         error: DiagnosticCause,
     },
-    /// A hook input the daemon could not read or answer; a pre-tool one was denied.
-    HookAnswerFailed {
-        /// The failure.
-        error: DiagnosticCause,
-    },
 }
 
 impl CodexTransportDiagnostic {
@@ -586,10 +571,6 @@ impl CodexTransportDiagnostic {
                 session_id = %session_id,
                 error = &**error as &(dyn Error + 'static),
                 "the interrupt of a turn Codex started failed; the turn runs on"
-            ),
-            Self::HookAnswerFailed { error } => tracing::warn!(
-                error = &**error as &(dyn Error + 'static),
-                "a Codex hook input could not be read or answered"
             ),
         }
     }
