@@ -6,6 +6,7 @@ use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::cloud::{CloudSession, CloudTaskUpdatedPayload, CloudWork};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
@@ -68,6 +69,8 @@ pub struct SessionImport {
     pub directory: PathBuf,
     /// A supplied title takes precedence over the first message.
     pub title: Option<String>,
+    /// A hosted origin whose successful pull must commit alongside the new session.
+    pub cloud: Option<CloudSession>,
 }
 
 /// Why the new session could not be imported. No session or transcript was written.
@@ -269,6 +272,20 @@ impl SessionCreation {
         for turn in turns {
             lead.append_turn(turn, &mut appends)
                 .map_err(SessionCreateError::Draft)?;
+        }
+        if let Some(cloud) = import.cloud {
+            let source = cloud.session_id;
+            let pulled = SessionEvent::CloudTaskUpdated(CloudTaskUpdatedPayload {
+                task: CloudWork::Session(cloud),
+                imported_session_id: Some(session_id),
+                released_snapshot_id: None,
+                retained_file_count: None,
+            });
+            appends.push((
+                SessionEventDraft::of_session(source, &pulled)
+                    .map_err(SessionCreateError::Draft)?,
+                SessionEventLinkage::default(),
+            ));
         }
         self.appender
             .append_together(appends)

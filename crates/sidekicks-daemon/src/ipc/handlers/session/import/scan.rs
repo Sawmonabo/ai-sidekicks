@@ -227,6 +227,7 @@ impl SessionImports {
                             repo_mount_id: project.mount.repo_mount_id,
                             directory: directory.clone(),
                             title: conversation.title,
+                            cloud: None,
                         },
                         &mut leads,
                     )

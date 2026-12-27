@@ -43,7 +43,7 @@ branded_text! {
 /// One attempt of a cloud task, counted from 1.
 pub type CloudTaskAttempt = BoundedInt<1, CLOUD_TASK_ATTEMPTS_MAX>;
 
-/// The event id of the latest claim, or of the submitting message before the first claim.
+/// The event id of the last patch claim, conversation import or original submission.
 pub type CloudTaskRevision = FreeFormText<EVENT_FIELD_MAX_LEN>;
 
 /// The label of a cloud environment, as the account's tasks name it or as typed.
@@ -474,6 +474,14 @@ pub struct CloudTaskCheckpointedPayload {
 pub struct CloudTaskUpdatedPayload {
     /// The work.
     pub task: CloudWork,
+    /// The new local conversation, committed atomically with this successful pull.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub imported_session_id: Option<SessionId>,
     /// The claim released after verifying that no file changed.
     #[serde(
         default,

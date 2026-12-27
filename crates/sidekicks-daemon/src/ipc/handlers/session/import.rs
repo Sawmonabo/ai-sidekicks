@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
+use sidekicks_contracts::cloud::CloudSession;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::project::ProjectId;
@@ -85,13 +86,12 @@ impl SessionImports {
     /// A missing or unrelated tree and any failed copy leave no new session.
     pub(crate) async fn import_worktree(
         &self,
-        source: SessionId,
+        cloud: CloudSession,
         worktree: CreatedWorktree,
-        provider: ProviderId,
         account: ProviderAccountId,
         provider_session_id: String,
-        title: String,
     ) -> Result<SessionId, HandlerError> {
+        let source = cloud.session_id;
         let tree = worktree.worktree_id;
         let root = worktree.fs_root.to_string_lossy().into_owned();
         let (project_id, repo_mount_id, source_place) = self
@@ -118,14 +118,15 @@ impl SessionImports {
         self.creation
             .import_conversation(
                 SessionImport {
-                    provider,
+                    provider: cloud.provider.clone(),
                     provider_session_id,
                     source: ConversationSource::Account(account),
                     source_place,
                     project_id,
                     repo_mount_id,
                     directory: worktree.fs_root,
-                    title: Some(title),
+                    title: Some(cloud.title.as_str().to_owned()),
+                    cloud: Some(cloud),
                 },
                 &mut ImportLeads::default(),
             )

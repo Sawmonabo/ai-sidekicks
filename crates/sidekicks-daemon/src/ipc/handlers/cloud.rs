@@ -45,6 +45,7 @@ use sidekicks_session::auto_title::message_first_words;
 use sidekicks_session::driver_resolution::{read_session_driver, resolve_admitted_account};
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::log_service::admission::StartingWork;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
@@ -221,6 +222,17 @@ pub(crate) fn register_cloud(
 }
 
 impl CloudMethods {
+    /// Keep an admitted local launch and its receipt together across a service update.
+    fn begin_action(&self) -> Result<StartingWork, HandlerError> {
+        self.poller.appender.begin_start().ok_or_else(|| {
+            DomainError::new(
+                "The service is restarting.",
+                RefusalCode::ProviderUnavailable,
+            )
+            .into()
+        })
+    }
+
     /// Keep this daemon's claims out of recovery. An offline checkout can delay its own
     /// reconciliation without holding up startup or another task's apply.
     pub(crate) async fn recover(self: &Arc<Self>, stop: &CancellationToken) {
@@ -443,6 +455,7 @@ impl CloudMethods {
         request: CloudTaskStartRequest,
         device: DeviceId,
     ) -> Result<CloudTaskStartResponse, HandlerError> {
+        let _admission = self.begin_action()?;
         let session = request.session_id;
         let Destination {
             target,
@@ -609,6 +622,7 @@ fn update(session: SessionId, task: CloudWork) -> Result<SessionEventDraft, Hand
         session,
         &SessionEvent::CloudTaskUpdated(CloudTaskUpdatedPayload {
             task,
+            imported_session_id: None,
             released_snapshot_id: None,
             retained_file_count: None,
         }),

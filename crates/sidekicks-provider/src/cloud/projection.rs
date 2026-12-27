@@ -108,7 +108,7 @@ impl SessionProjectionFold for CloudTasksProjection {
         } else if let SessionEvent::CloudTaskCheckpointed(checkpoint) = event {
             statements.push(claim(envelope.session_id, envelope.id.as_str(), checkpoint));
         } else if let SessionEvent::CloudTaskUpdated(update) = event {
-            statements.push(report(envelope.session_id, update));
+            statements.push(report(envelope.session_id, envelope.id.as_str(), update));
         } else if let SessionEvent::SessionRestoreCompleted(restored) = event {
             statements.extend(undo(envelope.session_id, restored));
         }
@@ -140,6 +140,7 @@ pub fn cloud_statement(
     } else if kind == SessionEventType::CloudTaskUpdated {
         return Ok(Some(report(
             envelope.session_id(),
+            envelope.id.as_str(),
             &CloudTaskUpdatedPayload::deserialize(envelope.payload())?,
         )));
     } else if kind == SessionEventType::SessionRestoreCompleted {
@@ -219,14 +220,22 @@ fn claim(
 
 // A late poll can only advance a task still awaiting a provider result. An application
 // can only change bringBack on the report that owns this exact checkpoint.
-fn report(session_id: SessionId, update: &CloudTaskUpdatedPayload) -> WriteStatement {
+fn report(
+    session_id: SessionId,
+    event_id: &str,
+    update: &CloudTaskUpdatedPayload,
+) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(
             "UPDATE cloud_tasks SET work = @work, submission = NULL, bring_back_claim = NULL,
+                    revision = coalesce(@import,revision),
                     retained_file_count = @retained
              WHERE task_id = json_extract(@work, '$.taskId')
                AND session_id = @session AND session_id = json_extract(@work, '$.sessionId')
                AND CASE
+                 WHEN @import IS NOT NULL THEN
+                   state = 'submitted' AND work = @work AND bring_back_claim IS NULL
+                   AND @release IS NULL AND @retained IS NULL
                  WHEN bring_back_claim IS NULL THEN
                    (work IS NULL OR state = 'pending')
                    AND @release IS NULL AND @retained IS NULL
@@ -239,6 +248,7 @@ fn report(session_id: SessionId, update: &CloudTaskUpdatedPayload) -> WriteState
                END",
         ),
         bindings: StatementBindings::Named(vec![
+            nullable_text_binding("@import", update.imported_session_id.map(|_| event_id)),
             text_binding(
                 "@work",
                 &serde_json::to_string(&update.task)

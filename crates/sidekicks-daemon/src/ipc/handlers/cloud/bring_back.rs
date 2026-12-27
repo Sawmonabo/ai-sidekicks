@@ -148,6 +148,7 @@ impl CloudMethods {
         &self,
         selection: CloudTaskApplyRequest,
     ) -> Result<CloudTaskApplyResponse, HandlerError> {
+        let _admission = self.begin_action()?;
         let request = selection.target;
         let (account, work, revision) = self.work(request.task_id.clone(), WorkUse::Apply).await?;
         if selection.revision != revision {
@@ -158,7 +159,18 @@ impl CloudMethods {
         let task = match work {
             CloudWork::Task(task) => task,
             CloudWork::FailedTask(_) => return Err(not_ready().into()),
-            CloudWork::Session(session) => return self.pull(account, session).await,
+            CloudWork::Session(session) => {
+                if request.attempt.is_some() {
+                    return Err(apply_failed("A cloud conversation has no attempts."));
+                }
+                let _transition = self.active_session(session.session_id).await?;
+                // A pull may have committed while this window waited for the session.
+                let (_, _, current) = self.work(request.task_id, WorkUse::Apply).await?;
+                if current != revision {
+                    return Err(apply_failed("This conversation was already brought back."));
+                }
+                return self.pull(account, session).await;
+            }
         };
         if task.bring_back.is_some() {
             return Err(apply_failed(
@@ -294,6 +306,7 @@ impl CloudMethods {
             task.session_id,
             &SessionEvent::CloudTaskUpdated(CloudTaskUpdatedPayload {
                 task: CloudWork::Task(task),
+                imported_session_id: None,
                 released_snapshot_id,
                 retained_file_count,
             }),
@@ -537,21 +550,14 @@ impl CloudMethods {
                 .pull(
                     self.terminal.clone(),
                     target,
-                    session.task_id,
+                    session.task_id.clone(),
                     worktree.fs_root.clone(),
                 )
                 .await
                 .map_err(|error| unavailable(&session.provider, error))?;
             self.bring_back
                 .imports
-                .import_worktree(
-                    session.session_id,
-                    worktree,
-                    session.provider,
-                    account,
-                    local_id,
-                    session.title.as_str().to_owned(),
-                )
+                .import_worktree(session, worktree, account, local_id)
                 .await
         }
         .await;
