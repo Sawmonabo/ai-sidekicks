@@ -7,7 +7,7 @@ import type { PlatformBridge } from "../platform/bridge.js";
 /** A recording's service failure or the window's local capture or permission failure. */
 export type VoiceFailure =
   | VoiceDictationFailure
-  | { reason: "microphone" | "notEntitled" | "notOn" };
+  | { reason: "microphone" | "notEntitled" | "notOn" | "unavailable" | "tooLong" };
 
 /** A voice operation is tied to its originating conversation through every asynchronous step. */
 export interface RecordingTarget {
@@ -27,6 +27,8 @@ export function startFailure(code: string): VoiceFailure {
       return { reason: "notEntitled" };
     case "voice.notOn":
       return { reason: "notOn" };
+    case "provider.capability.unsupported":
+      return { reason: "unavailable" };
     case "provider.account.notAuthenticated":
       return { reason: "signInRefused" };
     default:

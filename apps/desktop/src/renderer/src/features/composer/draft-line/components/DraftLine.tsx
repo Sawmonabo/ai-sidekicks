@@ -27,7 +27,7 @@ export interface DraftLineProps extends ComposerProps {
   /** Send, drawn at the line's right end. */
   readonly send: React.ReactNode;
   readonly voice?:
-    | Pick<Parameters<typeof useVoiceControls>[0], "sessionId" | "region" | "send" | "caret">
+    | Pick<Parameters<typeof useVoiceControls>[0], "sessionId" | "region" | "toggleVoice" | "caret">
     | undefined;
 }
 

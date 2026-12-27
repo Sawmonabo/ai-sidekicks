@@ -75,11 +75,10 @@ export class Dictation {
     await this.#start();
   }
 
-  stop(): boolean {
-    if (this.#stopping || this.#ended) return false;
+  stop(): void {
+    if (this.#stopping || this.#ended) return;
     this.#stopping = true;
     this.#microphone.stop();
-    return true;
   }
 
   cancel(): void {
@@ -141,7 +140,9 @@ export class Dictation {
     this.#release?.();
     const { bridge, clock } = this.#target;
     this.#reconnectDeadline ??= clock.scheduleTimeout(() => this.#end({ reason: "notSent" }), 3000);
-    this.#release = bridge.transportReconnect.subscribe(() => this.#listen());
+    this.#release = bridge.transportReconnect.subscribe(() => {
+      if (!this.#ended) this.#listen();
+    });
     // The port can already have reconnected by the time the failed write reaches us.
     if (
       this.#immediateRetryAt !== this.#next &&

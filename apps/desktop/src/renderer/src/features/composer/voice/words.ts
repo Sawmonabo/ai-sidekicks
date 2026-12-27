@@ -19,12 +19,3 @@ export function insertSpeech(
   const after = (right && !/^[\s,.;:!?]/u.test(right) && (words || interim) ? " " : "") + right;
   return { before, interim, after, text: before + interim + after };
 }
-
-const segments = new Intl.Segmenter(undefined, { granularity: "word" });
-
-/** Count whole words even when the language has no space between them. */
-export function hasThreeWords(text: string): boolean {
-  let count = 0;
-  for (const part of segments.segment(text)) if (part.isWordLike && ++count === 3) return true;
-  return false;
-}

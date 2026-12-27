@@ -175,6 +175,7 @@ function ComposerBody({
       ? `Exit Claude in the terminal to resume here · ${terminalStatus(lock)}`
       : undefined;
   const draftScrollerRef = useRef<HTMLDivElement | null>(null);
+  const toggleVoice = useRef<(() => void) | undefined>(undefined);
   const composing = useRef<EventTarget | null>(null);
   const mayFocusApproval = useCallback(() => {
     const region = regionRef.current;
@@ -361,13 +362,13 @@ function ComposerBody({
           draftStore={draftStore}
           scrollerRef={draftScrollerRef}
           voice={
-            wireSessionId === undefined
+            locked || wireSessionId === undefined
               ? undefined
               : {
                   sessionId: wireSessionId,
                   region: regionRef,
                   caret: lineCaret,
-                  send: sendController.send,
+                  toggleVoice,
                 }
           }
           send={
@@ -424,6 +425,7 @@ function ComposerBody({
               voice={
                 <VoiceStrip
                   bridge={props.bridge}
+                  toggleVoice={toggleVoice}
                   sessionId={wireSessionId}
                   frameStore={props.frameStore}
                 />

@@ -16,6 +16,7 @@ export class Conversation {
   readonly #context = new AudioContext({ sampleRate: CALL_RATE });
   readonly #output: MediaStreamAudioDestinationNode;
   readonly #queue: Request[];
+  readonly #onConnected: () => void;
   readonly #ended: (failure: VoiceFailure | undefined, held: HeldSpeech[]) => void;
   #peer: CallPeer | undefined;
   #connected = false;
@@ -28,6 +29,7 @@ export class Conversation {
   constructor(
     target: RecordingTarget,
     held: HeldSpeech[],
+    onConnected: () => void,
     ended: (failure: VoiceFailure | undefined, held: HeldSpeech[]) => void,
   ) {
     try {
@@ -37,6 +39,7 @@ export class Conversation {
       throw error;
     }
     this.#target = target;
+    this.#onConnected = onConnected;
     this.#queue = held.map((speech) => ({ speech }));
     this.#ended = ended;
   }
@@ -47,6 +50,7 @@ export class Conversation {
       this.#peer = new CallPeer(this.#target, this.#output, {
         connected: () => {
           this.#connected = true;
+          this.#onConnected();
           this.#playNext();
         },
         ended: (failure) => this.#finish(failure),
@@ -109,11 +113,13 @@ export class Conversation {
   }
 
   stop(): void {
-    this.#microphone?.stop();
+    if (this.#mode === "tap") this.cancel();
+    else this.#microphone?.stop();
   }
 
   cancel(): void {
-    if (this.#mode !== "hold") return;
+    // Muting a tap disconnects its worklet immediately, including any backlog before the
+    // peer became ready. An abandoned hold must never join the release queue.
     if (!this.#peer) this.#finish();
     else this.#clearCapture();
   }
@@ -124,6 +130,7 @@ export class Conversation {
     this.#clearCapture();
     this.#peer?.dispose();
     for (const { playback } of this.#queue) playback?.dispose();
+    this.#queue.length = 0;
     for (const track of this.#output.stream.getTracks()) track.stop();
     void this.#context.close();
   }
@@ -135,7 +142,8 @@ export class Conversation {
         if (frame.samples) this.#hold?.speech.add(frame.samples, frame.level);
         break;
       case "limit":
-        this.stop();
+        this.cancel();
+        this.#target.onFailure({ reason: "tooLong" });
         break;
       case "noSound":
         if (!this.#peer) this.#finish({ reason: "noSound" });
@@ -200,8 +208,9 @@ export class Conversation {
 
   #finish(failure?: VoiceFailure): void {
     if (this.#disposed) return;
-    const held = this.#queue.map((request) => request.speech);
-    if (this.#hold?.speech.heard) held.push(this.#hold.speech);
+    // Only an intentional release can be retried. Never replay a request that may already
+    // have reached the peer, or one the person was still holding.
+    const held = this.#queue.slice(this.#playing ? 1 : 0).map((request) => request.speech);
     this.dispose();
     this.#ended(failure, held);
   }

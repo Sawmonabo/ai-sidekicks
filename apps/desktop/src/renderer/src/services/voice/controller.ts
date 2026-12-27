@@ -36,10 +36,10 @@ export interface SpeechPress {
   readonly mode: VoiceMode;
   readonly clock: Clock;
   readonly composer: string;
-  readonly line: HTMLTextAreaElement;
   readonly binding: string;
   readonly insert: SpokenInsertion;
-  readonly commit: (words: string | undefined, send: boolean) => void;
+  readonly isCurrent: () => boolean;
+  readonly commit: (words: string | undefined) => void;
 }
 
 /** The line only shows a refusal in the session that made the request. */
@@ -50,15 +50,17 @@ export interface VoiceReading {
   readonly selection: VoiceState;
   readonly press: SpeechPress | undefined;
   readonly listening: VoiceMode | undefined;
+  readonly call: "connecting" | "connected" | undefined;
   readonly committed: string;
   readonly interim: string;
-  readonly notice: { sessionId: SessionId; value: VoiceNotice } | undefined;
+  readonly notice: { sessionId: SessionId; value: VoiceNotice; retryable: boolean } | undefined;
 }
 
 const IDLE: VoiceReading = {
   selection: { state: "off" },
   press: undefined,
   listening: undefined,
+  call: undefined,
   committed: "",
   interim: "",
   notice: undefined,
@@ -74,7 +76,6 @@ export class VoiceController {
   #level = 0;
   #dictation: Dictation | undefined;
   #binding: string | undefined;
-  #sendOnRelease = false;
   #call: Conversation | undefined;
   #retry: (() => void) | undefined;
   #commands: Promise<VoiceState | undefined> | undefined;
@@ -169,11 +170,11 @@ export class VoiceController {
       const failure = startFailure(answer.refusal.code);
       this.report(
         sessionId,
-        failure.reason === "notSent"
+        failure.reason === "notSent" || failure.reason === "unavailable"
           ? {
               reason: "notice",
               words:
-                answer.refusal.code === "provider.capability.unsupported"
+                failure.reason === "unavailable"
                   ? `${VOICE_ACTIONS[kind].label} isn’t available in this session`
                   : refusedActWords(off ? "turn off voice" : "prepare voice", answer.refusal),
             }
@@ -187,7 +188,7 @@ export class VoiceController {
 
   report(sessionId: SessionId, value: VoiceNotice, retry?: () => void): void {
     this.#retry = retry;
-    this.#publish({ notice: { sessionId, value } });
+    this.#publish({ notice: { sessionId, value, retryable: !!retry } });
   }
 
   dismiss(sessionId: SessionId): void {
@@ -197,7 +198,7 @@ export class VoiceController {
     }
   }
 
-  checkBinding(sessionId: SessionId, binding: string): void {
+  checkBinding(sessionId: SessionId, binding: string | undefined): void {
     if (!this.kindFor(sessionId) || !this.#binding || binding === this.#binding) return;
     // A live peer and audio retained for retry must never cross an account change.
     this.#close();
@@ -205,7 +206,13 @@ export class VoiceController {
   }
 
   begin(press: SpeechPress, previous?: readonly Uint8Array[]): void {
-    if (this.#disposed || this.kindFor(press.sessionId) !== press.kind || this.#reading.press)
+    if (
+      this.#disposed ||
+      this.#stateFailure ||
+      this.kindFor(press.sessionId) !== press.kind ||
+      this.#reading.press ||
+      !press.isCurrent()
+    )
       return;
     this.checkBinding(press.sessionId, press.binding);
     this.#binding = press.binding;
@@ -227,34 +234,46 @@ export class VoiceController {
               return;
             }
             const frames = recording.recorded;
-            this.report(press.sessionId, failure, () => {
-              if (frames.length) this.begin(press, frames);
-              else press.line.focus();
-            });
+            this.report(
+              press.sessionId,
+              failure,
+              frames.length
+                ? () => {
+                    if (press.isCurrent()) this.begin(press, frames);
+                    else
+                      this.report(press.sessionId, {
+                        reason: "notice",
+                        words: "The draft changed. Dictate again to add words.",
+                      });
+                  }
+                : undefined,
+            );
           },
         },
         (words) => {
-          const current = this.#dictation === recording;
-          const send = current && this.#sendOnRelease;
-          if (current) {
-            this.#dictation = undefined;
-            this.#publish({ press: undefined, committed: "", interim: "" });
-          }
-          press.commit(words, send);
+          if (this.#dictation !== recording) return;
+          this.#dictation = undefined;
+          this.#publish({ press: undefined, committed: "", interim: "" });
+          press.commit(words);
         },
       );
-      this.#sendOnRelease = previous !== undefined;
       this.#dictation = recording;
       void recording.begin(press.mode, previous);
     } catch (error) {
       this.#publish({ press: undefined });
       this.report(press.sessionId, captureFailure(error));
-      press.commit(undefined, false);
+      press.commit(undefined);
     }
   }
 
-  retry(sessionId: SessionId): void {
-    if (this.#reading.notice?.sessionId !== sessionId) return;
+  retry(sessionId: SessionId, binding: string | undefined): void {
+    if (
+      this.#stateFailure ||
+      this.#reading.notice?.sessionId !== sessionId ||
+      !binding ||
+      this.#binding !== binding
+    )
+      return;
     const retry = this.#retry;
     this.dismiss(sessionId);
     if (!this.kindFor(sessionId)) return;
@@ -269,14 +288,22 @@ export class VoiceController {
     if (this.kindFor(sessionId) === "call") this.#call?.silence();
   }
 
-  stop(send = false): void {
-    if (this.#dictation?.stop()) this.#sendOnRelease = send;
+  stop(press: SpeechPress): void {
+    if (this.#reading.press !== press) return;
+    this.#dictation?.stop();
     this.#call?.stop();
   }
 
-  cancel(): void {
+  cancel(press: SpeechPress): void {
+    if (this.#reading.press !== press) return;
     this.#dictation?.cancel();
     this.#call?.cancel();
+  }
+
+  endCall(sessionId: SessionId): void {
+    if (this.kindFor(sessionId) !== "call" || !this.#call) return;
+    this.#close();
+    this.#publish({ ...IDLE, selection: this.#reading.selection });
   }
 
   dispose(): void {
@@ -379,20 +406,30 @@ export class VoiceController {
     if (this.#call) return this.#call;
     const press = { sessionId, clock, kind };
     const target = this.#target(press, () => this.#call === call);
-    const call: Conversation = new Conversation(target, held, (failure, requests) => {
-      if (this.#call !== call) return;
-      this.#call = undefined;
-      this.#publish({ interim: "", press: undefined, listening: undefined });
-      if (failure?.reason === "notSent") {
-        this.report(press.sessionId, failure, () => this.#conversation(press, requests).connect());
-      } else if (failure) this.report(press.sessionId, failure);
-    });
+    const call: Conversation = new Conversation(
+      target,
+      held,
+      () => {
+        if (this.#call === call) this.#publish({ call: "connected" });
+      },
+      (failure, requests) => {
+        if (this.#call !== call) return;
+        this.#call = undefined;
+        this.#publish({ interim: "", press: undefined, listening: undefined, call: undefined });
+        if (failure?.reason === "notSent") {
+          this.report(press.sessionId, failure, () =>
+            this.#conversation(press, requests).connect(),
+          );
+        } else if (failure) this.report(press.sessionId, failure);
+      },
+    );
     this.#call = call;
+    this.#publish({ call: "connecting" });
     return call;
   }
 }
 
-/** The one voice owner shared by the session, composer and inspector on this bridge. */
+/** The one voice owner shared by the session and composer on this bridge. */
 export const voices: KeyBoundHolder<PlatformBridge, VoiceController> = new KeyBoundHolder(
   (bridge) => new VoiceController(bridge),
 );

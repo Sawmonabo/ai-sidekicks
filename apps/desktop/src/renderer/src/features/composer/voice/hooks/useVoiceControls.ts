@@ -2,15 +2,17 @@ import { isElement } from "@floating-ui/utils/dom";
 import { useEffect, useId } from "react";
 import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import { VOICE_HOLD_HINT, VOICE_TAP_HINT } from "@ai-sidekicks/contracts/transcript/search";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import { draftLineIn } from "../../draft-line/caret.js";
 import { composerDraftKey } from "../../draft-line/draft-key.js";
 import type { DraftLineCaret } from "../../draft-line/send/controller-contract.js";
 import type { SpokenInsertion } from "#renderer/services/voice/controller.js";
-import { hasThreeWords, insertSpeech } from "../words.js";
+import { insertSpeech } from "../words.js";
 import { useVoice } from "./useVoice.js";
 
 /** The active voice line, including a tentative overlay that never reaches the draft store. */
@@ -26,21 +28,20 @@ export function useVoiceControls(
   props: Pick<ComposerProps, "bridge" | "draftStore"> & {
     readonly sessionId: SessionId;
     readonly region: React.RefObject<HTMLElement | null>;
-    readonly send: () => Promise<void>;
+    readonly toggleVoice: React.RefObject<(() => void) | undefined>;
     readonly caret: DraftLineCaret;
   },
 ): SpeechLine | undefined {
-  const { sessionId, bridge, region, draftStore, caret } = props;
-  const { value, state, active, kind, mode, provider, accountId, ready } = useVoice(
+  const { sessionId, bridge, region, draftStore, caret, toggleVoice } = props;
+  const { value, state, active, kind, mode, binding, ready, resolving } = useVoice(
     bridge,
     sessionId,
   );
-  const providerName = provider?.provider;
-  const binding = JSON.stringify([providerName, accountId, kind]);
+  const { isFocused } = useSessionViews();
   const composer = useId();
   const owner = useOwnerWindow();
   const clock = useClock();
-  const destination = useLatestRef({ sessionId, draftStore, binding, send: props.send });
+  const destination = useLatestRef({ sessionId, draftStore, binding, isFocused });
   const key = composerDraftKey(sessionId);
 
   useEffect(() => {
@@ -48,8 +49,8 @@ export function useVoiceControls(
     if (!container || !value) return;
     const line = draftLineIn(container);
     if (!line) return;
-    if (active && providerName) value.checkBinding(sessionId, binding);
-    if (!kind || !active || !ready) {
+    if (active && !resolving) value.checkBinding(sessionId, binding);
+    if (!kind || !active || !ready || !binding || !isFocused) {
       const dismiss = (): void => value.dismiss(sessionId);
       line.addEventListener("input", dismiss);
       return () => line.removeEventListener("input", dismiss);
@@ -58,17 +59,32 @@ export function useVoiceControls(
     let touch: number | undefined;
     let held = false;
     let escaped = false;
+    let touched = false;
+    let mounted = true;
     const current = (): SpokenInsertion => ({
       text: draftStore.read(key)?.text ?? "",
       start: line.selectionStart,
       end: line.selectionEnd,
     });
     const begin = (picked: VoiceMode, insert: SpokenInsertion): void => {
-      if (value.snapshot().press || !line.isConnected || !owner.document.hasFocus()) return;
+      const here = () =>
+        mounted &&
+        line.isConnected &&
+        !container.inert &&
+        destination.current.isFocused &&
+        destination.current.sessionId === sessionId &&
+        destination.current.draftStore === draftStore &&
+        destination.current.binding === binding;
+      if (
+        value.snapshot().press ||
+        !here() ||
+        !owner.document.hasFocus() ||
+        value.kindFor(sessionId) !== kind
+      )
+        return;
       value.silence(sessionId);
-      draftStore.write(key, insert.text);
+      const original = draftStore.read(key);
       value.begin({
-        line,
         binding,
         composer,
         clock,
@@ -76,34 +92,36 @@ export function useVoiceControls(
         sessionId,
         mode: picked,
         insert,
-        commit: (words, send) => {
-          const here =
-            line.isConnected &&
-            destination.current.sessionId === sessionId &&
-            destination.current.draftStore === draftStore &&
-            destination.current.binding === binding;
-          const now = draftStore.read(key)?.text ?? "";
-          const changed = now !== insert.text;
-          const insertion = changed ? { text: now, start: now.length, end: now.length } : insert;
-          if (words === undefined) {
-            if (!changed && here)
-              caret.place({
-                selectionStart: insert.start,
-                selectionEnd: insert.end,
-                textLength: insert.text.length,
-              });
-            return;
+        isCurrent: () => here() && (kind === "call" || draftStore.read(key) === original),
+        commit: (words) => {
+          if (!here() || kind !== "dictation") return;
+          const now = draftStore.read(key);
+          let { start, end } = insert;
+          if (now !== original) {
+            if (!words || !now || !original || now.text === original.text) return;
+            // Keep material added around the original line. A cleared or replaced line
+            // cannot receive a late recording, even in the same session.
+            const offset = now.text.indexOf(original.text);
+            if (offset < 0 || offset !== now.text.lastIndexOf(original.text)) return;
+            start += offset;
+            end += offset;
           }
-          const { before, text } = insertSpeech(insertion, words, "");
-          draftStore.write(key, text);
-          if (!here) return;
-          if (send && !changed && hasThreeWords(text)) void destination.current.send();
-          else
-            caret.place({
-              selectionStart: before.length,
-              selectionEnd: before.length,
-              textLength: text.length,
-            });
+          if (words) {
+            const { before, text } = insertSpeech({ text: now?.text ?? "", start, end }, words, "");
+            draftStore.write(key, text);
+            start = before.length;
+            end = start;
+          }
+          const updated = draftStore.read(key);
+          caret.place(() =>
+            here() && draftStore.read(key) === updated && owner.document.hasFocus()
+              ? {
+                  selectionStart: start,
+                  selectionEnd: end,
+                  textLength: updated?.text.length ?? 0,
+                }
+              : undefined,
+          );
         },
       });
     };
@@ -120,7 +138,7 @@ export function useVoiceControls(
         consume(event);
         first = undefined;
         escaped = true;
-        if (!event.repeat) value.cancel();
+        if (!event.repeat && press) value.cancel(press);
         return;
       }
       if (event.target !== line || (press && press.composer !== composer)) return;
@@ -135,8 +153,9 @@ export function useVoiceControls(
         return;
       }
       if (press) {
+        if (press.kind === "call" && !held && line.value !== "") return;
         consume(event);
-        if (press.mode === "tap" && !event.repeat) value.stop(true);
+        if (press.mode === "tap" && !event.repeat) value.stop(press);
         return;
       }
       if (mode === "tap") {
@@ -147,38 +166,70 @@ export function useVoiceControls(
         return;
       }
       if (!event.repeat) {
-        value.silence(sessionId);
         first = current();
         return;
       }
       if (!first) return;
       consume(event);
-      held = true;
       const starting = first;
       first = undefined;
       const ordinary =
         starting.text.slice(0, starting.start) + " " + starting.text.slice(starting.end);
-      if (line.value === ordinary || line.value === starting.text) begin("hold", starting);
+      if (
+        line.value !== ordinary ||
+        draftStore.read(key)?.text !== ordinary ||
+        line.selectionStart !== starting.start + 1 ||
+        line.selectionEnd !== line.selectionStart
+      )
+        return;
+      held = true;
+      draftStore.write(key, starting.text);
+      if (kind === "call") {
+        const restored = draftStore.read(key);
+        caret.place(() =>
+          mounted && draftStore.read(key) === restored && owner.document.activeElement === line
+            ? {
+                selectionStart: starting.start,
+                selectionEnd: starting.end,
+                textLength: starting.text.length,
+              }
+            : undefined,
+        );
+      }
+      begin("hold", starting);
     };
-    const release = (send: boolean): void => {
+    const release = (): void => {
       held = false;
       first = undefined;
       const press = value.snapshot().press;
-      if (press?.composer === composer && press.mode === "hold") value.stop(send);
+      if (press?.composer === composer && press.mode === "hold") value.stop(press);
     };
     const blur = (): void => {
       escaped = false;
       held = false;
       first = undefined;
       touch = undefined;
-      if (value.snapshot().press?.composer === composer) value.stop();
+      const press = value.snapshot().press;
+      if (press?.composer === composer) value.cancel(press);
     };
     const keyUp = (event: KeyboardEvent): void => {
       if (!event.isTrusted) return;
       if (event.key === "Escape") escaped = false;
-      if ((event.code === "Space" || event.key === " ") && touch === undefined) release(true);
+      if ((event.code === "Space" || event.key === " ") && touch === undefined) {
+        if (held) release();
+        else first = undefined;
+      }
     };
     const touchStart = (event: PointerEvent): void => {
+      touched = false;
+      if (
+        isElement(event.target) &&
+        event.target.closest(".meridian-composer__send-icon--regular") &&
+        value.snapshot().press?.kind === "dictation"
+      ) {
+        consume(event);
+        return;
+      }
       if (
         !event.isTrusted ||
         event.pointerType !== "touch" ||
@@ -190,8 +241,9 @@ export function useVoiceControls(
       const button = event.target.closest(
         ".meridian-composer__send-icon--regular[data-empty]:enabled",
       );
-      if (!button) return;
+      if (!button?.isConnected) return;
       consume(event);
+      touched = true;
       touch = event.pointerId;
       button.setPointerCapture(touch);
       begin("hold", current());
@@ -199,16 +251,35 @@ export function useVoiceControls(
     const touchEnd = (event: PointerEvent): void => {
       if (event.pointerId !== touch) return;
       touch = undefined;
-      release(event.type === "pointerup");
+      if (event.type === "pointerup") release();
+      else blur();
     };
     const click = (event: MouseEvent): void => {
       if (
         isElement(event.target) &&
         event.target.closest(".meridian-composer__send-icon--regular") &&
-        (value.snapshot().press?.kind === "dictation" || event.target.closest("[data-empty]"))
+        ((touched && event.detail > 0) ||
+          value.snapshot().press?.kind === "dictation" ||
+          event.target.closest("[data-empty]"))
       )
         consume(event);
+      touched = false;
     };
+    toggleVoice.current = () => {
+      const press = value.snapshot().press;
+      if (!press) begin(mode, current());
+      else if (press.composer === composer) value.stop(press);
+    };
+    const leave = (event: FocusEvent): void => {
+      if (
+        isElement(event.relatedTarget) &&
+        container.contains(event.relatedTarget) &&
+        (event.relatedTarget === line || event.relatedTarget.closest(".meridian-composer-voice"))
+      )
+        return;
+      blur();
+    };
+    container.addEventListener("focusout", leave);
     owner.addEventListener("keydown", keyDown, true);
     owner.addEventListener("keyup", keyUp, true);
     owner.addEventListener("blur", blur);
@@ -219,7 +290,10 @@ export function useVoiceControls(
     container.addEventListener("pointercancel", touchEnd, true);
     container.addEventListener("click", click, true);
     return () => {
+      mounted = false;
+      toggleVoice.current = undefined;
       blur();
+      container.removeEventListener("focusout", leave);
       owner.removeEventListener("keydown", keyDown, true);
       owner.removeEventListener("keyup", keyUp, true);
       owner.removeEventListener("blur", blur);
@@ -237,7 +311,9 @@ export function useVoiceControls(
     kind,
     composer,
     binding,
-    providerName,
+    resolving,
+    isFocused,
+    toggleVoice,
     ready,
     owner,
     mode,
@@ -256,8 +332,8 @@ export function useVoiceControls(
     state.listening === "tap"
       ? "Tap Space to stop"
       : mode === "tap"
-        ? "Tap Space to talk"
-        : "Hold Space to talk";
+        ? VOICE_TAP_HINT
+        : VOICE_HOLD_HINT;
   const spoken = insertion ? insertSpeech(insertion, committed, interim) : undefined;
   return {
     placeholder,

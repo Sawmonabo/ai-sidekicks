@@ -5,9 +5,15 @@ import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 import { useSyncExternalStore } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { useKeyBoundValue } from "#renderer/hooks/useKeyBoundValue.js";
+import { accountIdentity } from "#renderer/lib/provider-accounts/listing.js";
 import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import {
+  useProviderAccountRead,
+  type ProviderAccountReadHold,
+} from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import { voices, type VoiceController } from "#renderer/services/voice/controller.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { findSessionLead } from "#renderer/store/agents/list.js";
@@ -25,6 +31,9 @@ export function useVoice(
   kind: VoiceKind | undefined;
   provider: ProviderSection | undefined;
   accountId: ProviderAccountId | undefined;
+  registry: ProviderAccountReadHold;
+  binding: string | undefined;
+  resolving: boolean;
   active: boolean;
 } {
   const { value, subscribe } = useKeyBoundValue(voices, bridge, start);
@@ -34,14 +43,40 @@ export function useVoice(
   const lead = findSessionLead(agents)?.binding;
   const provider = useProviderSections().find((section) => section.provider === lead?.providerName);
   const kind = value?.kindFor(sessionId);
+  const offered = kind && provider?.voiceKinds.includes(kind) ? kind : undefined;
+  const reason = state?.notice?.sessionId === sessionId ? state.notice.value.reason : undefined;
+  const registry = useProviderAccountRead(
+    bridge,
+    useClock(),
+    kind !== undefined || reason === "notEntitled" || reason === "signInRefused",
+  );
+  const identity =
+    lead && registry.state.kind === "loaded"
+      ? accountIdentity(registry.state.value, lead).find(
+          (row) => row.provider === lead.providerName,
+        )
+      : undefined;
+  const binding =
+    identity?.credentialGeneration !== undefined && offered
+      ? JSON.stringify([
+          identity.provider,
+          lead?.providerAccountId,
+          identity.accountId,
+          identity.credentialGeneration,
+          offered,
+        ])
+      : undefined;
   return {
     state,
     value,
-    ready: snapshot.reading !== undefined,
+    ready: snapshot.reading !== undefined && binding !== undefined,
     mode: settings.voice.mode,
-    kind: kind && provider?.voiceKinds.includes(kind) ? kind : undefined,
+    kind: offered,
+    resolving: agents.status === "reading" || registry.state.kind === "not-loaded",
     provider,
-    accountId: lead?.providerAccountId ?? undefined,
+    accountId: identity?.accountId ?? lead?.providerAccountId ?? undefined,
+    binding,
+    registry,
     active: kind !== undefined,
   };
 }

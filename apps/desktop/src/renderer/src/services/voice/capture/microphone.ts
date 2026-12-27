@@ -1,7 +1,7 @@
 import moduleUrl from "./processor.ts?worker&url";
 import { CAPTURE_PROCESSOR, type CaptureMessage, type CaptureTarget } from "./frames.js";
 
-/** A microphone feeds one request. A closing tap drains its captured audio before finishing. */
+/** A microphone feeds one request. Only a deliberate recording finish drains the last frames. */
 export class Microphone {
   readonly #context: AudioContext;
   readonly #receive: (frame: CaptureMessage) => void;

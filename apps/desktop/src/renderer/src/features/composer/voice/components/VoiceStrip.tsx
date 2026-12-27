@@ -1,15 +1,14 @@
 import { useSyncExternalStore } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { providerSentences } from "#renderer/lib/code-words.js";
 import { listedAccount } from "#renderer/lib/provider-accounts/listing.js";
-import { voiceHint } from "#renderer/lib/voice.js";
+import { VOICE_ACTIONS, voiceHint } from "#renderer/lib/voice.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { signInRequests } from "#renderer/registries/screens/provider-settings.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import type { VoiceController, VoiceNotice } from "#renderer/services/voice/controller.js";
 import { useVoice } from "../hooks/useVoice.js";
 import "./VoiceStrip.css";
@@ -19,30 +18,55 @@ export function VoiceStrip({
   bridge,
   sessionId,
   frameStore,
+  toggleVoice,
 }: Pick<ComposerProps, "bridge" | "frameStore"> & {
   readonly sessionId: SessionId;
+  readonly toggleVoice: React.RefObject<(() => void) | undefined>;
 }): React.JSX.Element | null {
-  const { value, state, active, provider, accountId, kind, mode } = useVoice(bridge, sessionId);
-  const clock = useClock();
-  const issue = state?.notice?.sessionId === sessionId ? state.notice.value : undefined;
-  const needsAccount = issue?.reason === "notEntitled" || issue?.reason === "signInRefused";
-  const registry = useProviderAccountRead(bridge, clock, needsAccount);
+  const {
+    value,
+    state,
+    active,
+    provider,
+    accountId,
+    kind,
+    mode,
+    ready,
+    binding,
+    registry,
+    resolving,
+  } = useVoice(bridge, sessionId);
+  const notice = state?.notice?.sessionId === sessionId ? state.notice : undefined;
+  const issue = notice?.value;
   if (!state || !value || (!active && !issue)) return null;
   const accounts = registry.state.kind === "loaded" ? registry.state.value : undefined;
-  const selected =
-    accountId ??
-    accounts?.readiness.find((entry) => entry.provider === provider?.provider)?.resolvedAccountId;
-  const account = accounts?.accounts.find((entry) => entry.accountId === selected);
+  const account = accounts?.accounts.find((entry) => entry.accountId === accountId);
   const name = account && provider ? listedAccount(account, provider)?.label : undefined;
   const settings = bridge.app.microphoneSettings;
   const listening = active && state.listening !== undefined;
-  const line = issue
-    ? describeNotice(issue, name ?? provider?.name ?? "this account")
-    : listening
-      ? "Listening…"
-      : kind
-        ? voiceHint(kind, mode)
-        : "Voice isn’t available in this session";
+  const call = active ? state.call : undefined;
+  const mic = listening ? "Mic on" : "Muted";
+  const action = kind ? VOICE_ACTIONS[kind].label : "Voice";
+  const status =
+    call && kind
+      ? `${listening ? action : voiceHint(kind, mode)} · ${call === "connecting" ? "Connecting… · " : ""}${mic}`
+      : listening
+        ? `${action} · Listening…`
+        : resolving
+          ? "Checking voice…"
+          : kind && ready
+            ? voiceHint(kind, mode)
+            : "Voice isn’t available in this session";
+  const failure = issue && describeNotice(issue, name ?? provider?.name ?? "this account", kind);
+  const line = failure && active ? `${status} · ${failure}` : (failure ?? status);
+  const pressed = active && state.press !== undefined;
+  const toggle = pressed
+    ? kind === "call" && state.press?.mode === "tap"
+      ? "Mute"
+      : "Stop"
+    : call
+      ? "Unmute"
+      : "Start";
   return (
     <AnnouncedLine
       element="span"
@@ -51,9 +75,30 @@ export function VoiceStrip({
       politeness={issue && issue.reason !== "notice" ? "assertive" : "polite"}
     >
       {listening ? <Level controller={value} /> : null}
-      {line}
-      {issue?.reason === "notSent" ? (
-        <TryAgainButton onPress={() => value.retry(sessionId)} />
+      {kind && ready ? (
+        <button
+          type="button"
+          className="meridian-clickable-word"
+          aria-label={`${toggle} · ${status}`}
+          onClick={() => toggleVoice.current?.()}
+        >
+          {status}
+        </button>
+      ) : active ? (
+        status
+      ) : null}
+      {failure}
+      {call ? (
+        <button
+          type="button"
+          className="meridian-clickable-word"
+          onClick={() => value.endCall(sessionId)}
+        >
+          End call
+        </button>
+      ) : null}
+      {notice?.retryable && ready ? (
+        <TryAgainButton onPress={() => value.retry(sessionId, binding)} />
       ) : null}
       {issue?.reason === "microphone" && settings ? (
         <button
@@ -71,10 +116,10 @@ export function VoiceStrip({
           Open settings
         </button>
       ) : null}
-      {issue?.reason === "signInRefused" && selected ? (
+      {issue?.reason === "signInRefused" && account ? (
         <TryAgainButton
           word="Sign in again"
-          onPress={() => signInRequests.open(frameStore, selected)}
+          onPress={() => signInRequests.open(frameStore, account.accountId)}
         />
       ) : null}
       {registry.failure && <InlineRefusal {...registry.failure} />}
@@ -82,7 +127,7 @@ export function VoiceStrip({
   );
 }
 
-function describeNotice(notice: VoiceNotice, account: string): string {
+function describeNotice(notice: VoiceNotice, account: string, kind: VoiceKind | undefined): string {
   switch (notice.reason) {
     case "notice":
       return notice.words;
@@ -91,7 +136,11 @@ function describeNotice(notice: VoiceNotice, account: string): string {
     case "noSpeech":
       return "No speech heard";
     case "notSent":
-      return "Couldn't send dictation";
+      return kind === "call" ? "Live call disconnected" : "Couldn't send dictation";
+    case "unavailable":
+      return "This voice action isn’t available";
+    case "tooLong":
+      return "Hold ended after two minutes. Try a shorter message.";
     case "notOn":
       return "Voice is off";
     case "notEntitled":
@@ -99,7 +148,7 @@ function describeNotice(notice: VoiceNotice, account: string): string {
     case "microphone":
       return "Microphone access is off for this app";
     case "signInRefused":
-      return `Dictation couldn't sign in to ${account}`;
+      return `Couldn’t sign in to ${account}`;
     case "serviceError":
       return providerSentences(notice.message);
   }
