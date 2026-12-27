@@ -93,42 +93,48 @@ struct DatabaseHeldBindings {
     _database: Arc<TestDatabase>,
 }
 
+// What the live turn's eventual end must settle.
+enum TurnState {
+    Running,
+    Retriable,
+    RecoveredPause,
+}
+
 impl LiveCodexSession {
     /// The session with `steers` sent into its turn and not yet echoed.
     pub(super) async fn start(steers: &[QueueItemId]) -> Self {
-        Self::open(None, &[TEST_TURN], steers, false).await
+        Self::open(None, &[TEST_TURN], steers, TurnState::Running).await
     }
 
     /// The session with `steers` sent into its turn and not yet echoed, and the turn's input
     /// kept, so a faster-model retry can stop the turn and send that input again.
     pub(super) async fn retriable(steers: &[QueueItemId]) -> Self {
-        Self::open(None, &[TEST_TURN], steers, true).await
+        Self::open(None, &[TEST_TURN], steers, TurnState::Retriable).await
     }
 
     /// The session with its run open on each of `turns`, none of them started yet.
     pub(super) async fn on_turns(turns: &[&str]) -> Self {
-        Self::open(None, turns, &[], false).await
+        Self::open(None, turns, &[], TurnState::Running).await
     }
 
     /// The session with no turn running, its run bound but not started.
     pub(super) async fn idle() -> Self {
-        Self::open(None, &[], &[], false).await
+        Self::open(None, &[], &[], TurnState::Running).await
     }
 
     /// The session on `scripted`'s service, which the driver's registry holds as the daemon's
     /// stop finds it, its run open on each of `turns`.
     pub(super) async fn on_held_service(scripted: ScriptedCodexService, turns: &[&str]) -> Self {
-        Self::open(Some(scripted), turns, &[], false).await
+        Self::open(Some(scripted), turns, &[], TurnState::Running).await
     }
 
     // The session on `held`'s service, which the driver's registry holds, or else on a scripted
-    // service of its own; its run open on each of `turns` with `steers` unechoed in [`TEST_TURN`],
-    // that turn's input kept for a retry where `is_retriable`.
+    // service of its own; its run open on each of `turns` with `steers` unechoed in [`TEST_TURN`].
     async fn open(
         held: Option<ScriptedCodexService>,
         turns: &[&str],
         steers: &[QueueItemId],
-        is_retriable: bool,
+        state: TurnState,
     ) -> Self {
         let is_held = held.is_some();
         let scripted = held.unwrap_or_else(start_scripted_codex_service);
@@ -233,7 +239,12 @@ impl LiveCodexSession {
                 let _receipt = unechoed.register(*steer, CodexSteerContent::Message);
             }
         }
-        if is_retriable {
+        if matches!(state, TurnState::RecoveredPause) {
+            record
+                .paused_run_id_by_interrupted_turn_id
+                .insert(TEST_TURN.to_owned(), run_id);
+        }
+        if matches!(state, TurnState::Retriable) {
             record.delivery.safety_hold_run_by_turn_id.insert(
                 TEST_TURN.to_owned(),
                 (

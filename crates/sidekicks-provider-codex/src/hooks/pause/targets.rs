@@ -1,12 +1,11 @@
-//! The helper a Codex collaboration call aims at, by the call's `target`, resolved as Codex
+//! The helper a Codex collaboration call aims at, by the call's `target` or `id`, resolved as Codex
 //! resolves it: a target that reads as a thread id names that thread; `/root` names the lead; a
 //! path from `/` names the node there; any other reference names the node at the caller's path
 //! joined with it, the lead's path being `/root`. A spawn or a wait names no helper. A call aimed
-//! at a helper a pause holds, the person's or an interrupt's, is denied before the caller's own
-//! hold, since a held call is later let go with no second check.
+//! at a helper a pause holds, the person's or an interrupt's, is checked when it can proceed.
 use std::error::Error;
 
-use serde::Deserialize;
+use serde_json::Value;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::hook_pauses::{HELD_TARGET_REASON, PausedRole};
 use sidekicks_provider::driver::native_helpers::side_question_denial;
@@ -22,29 +21,33 @@ use crate::service::supervisor::CodexService;
 use crate::transport::connection::read_codex_object;
 
 /// The tool Codex names a message to another agent by at its hooks.
-pub(crate) const CODEX_SEND_MESSAGE_TOOL: &str = "collaborationsend_message";
+pub(crate) const CODEX_SEND_MESSAGE_TOOL: &str = "send_message";
 
 /// The tool Codex names a follow-up task for another agent by at its hooks.
-pub(crate) const CODEX_FOLLOWUP_TASK_TOOL: &str = "collaborationfollowup_task";
+pub(crate) const CODEX_FOLLOWUP_TASK_TOOL: &str = "followup_task";
 
 /// The tool Codex names an interrupt of another agent by at its hooks.
-pub(crate) const CODEX_INTERRUPT_AGENT_TOOL: &str = "collaborationinterrupt_agent";
+const CODEX_INTERRUPT_AGENT_TOOL: &str = "interrupt_agent";
+
+/// V1's namespaced follow-up, flattened for the hook.
+pub(crate) const CODEX_SEND_INPUT_TOOL: &str = "multi_agent_v1send_input";
+
+/// Only V1's resume takes an `id`. The other calls take a `target`.
+pub(crate) const CODEX_RESUME_AGENT_TOOL: &str = "multi_agent_v1resume_agent";
 
 /// Collaboration calls a read-only copy must check before acting on the session's helpers.
-pub(crate) const AIMED_TOOLS: [&str; 3] = [
+pub(crate) const AIMED_TOOLS: [&str; 7] = [
     CODEX_SEND_MESSAGE_TOOL,
     CODEX_FOLLOWUP_TASK_TOOL,
     CODEX_INTERRUPT_AGENT_TOOL,
+    "stop_agent",
+    CODEX_SEND_INPUT_TOOL,
+    CODEX_RESUME_AGENT_TOOL,
+    "multi_agent_v1close_agent",
 ];
 
 /// The path Codex gives the session's lead.
 const ROOT_PATH: &str = "/root";
-
-// The member of a collaboration call's input that names the agent it aims at.
-#[derive(Deserialize)]
-struct CollaborationCall {
-    target: Option<String>,
-}
 
 // What a collaboration call's target names, before any read.
 enum AimedTarget {
@@ -77,7 +80,11 @@ impl CodexRunPauses {
         if !is_copy && !self.holds_helper_of(session_id) {
             return None;
         }
-        let lookup = self.agent_tree.port()?;
+        let Some(lookup) = self.agent_tree.port() else {
+            return Some(CodexHookAnswer::Deny {
+                reason: target_unread_reason("the agent list is unavailable"),
+            });
+        };
         let found = target.resolve(lookup.as_ref(), input).await;
         match found {
             Ok(Some(helper)) => {
@@ -129,10 +136,21 @@ fn aimed_target(input: &CodexHookInput) -> Option<AimedTarget> {
     if !is_aimed {
         return None;
     }
-    let target = read_codex_object::<CollaborationCall>(input.tool_input.as_deref()?.get())?
-        .target
-        .filter(|target| !target.is_empty() && target != ROOT_PATH)?;
-    Some(AimedTarget::parse(target))
+    let call = read_codex_object::<Value>(input.tool_input.as_deref()?.get())?;
+    let target = target_name(input, &call)?;
+    Some(AimedTarget::parse(target.to_owned()))
+}
+
+/// Read only the identity field the selected native tool actually consumes.
+pub(crate) fn target_name<'a>(input: &CodexHookInput, call: &'a Value) -> Option<&'a str> {
+    let field = if input.tool_name.as_deref()? == CODEX_RESUME_AGENT_TOOL {
+        "id"
+    } else {
+        "target"
+    };
+    call[field]
+        .as_str()
+        .filter(|target| !target.is_empty() && *target != ROOT_PATH)
 }
 
 impl AimedTarget {
@@ -341,8 +359,8 @@ mod tests {
     #[case::send_to_a_running_child_by_thread(CODEX_SEND_MESSAGE_TOOL, RUNNING_CHILD, false)]
     #[case::send_to_a_running_child_by_path(CODEX_SEND_MESSAGE_TOOL, "other", false)]
     #[case::interrupt_of_a_running_child(CODEX_INTERRUPT_AGENT_TOOL, "/root/caller/other", false)]
-    #[case::spawn("collaborationspawn_agent", "worker", false)]
-    #[case::wait("collaborationwait_agent", HELD_CHILD, false)]
+    #[case::spawn("spawn_agent", "worker", false)]
+    #[case::wait("wait_agent", HELD_CHILD, false)]
     #[tokio::test(start_paused = true)]
     async fn a_collaboration_call_aimed_at_a_held_child_is_denied(
         #[case] tool_name: &str,

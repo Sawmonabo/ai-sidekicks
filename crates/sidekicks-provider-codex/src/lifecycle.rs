@@ -305,7 +305,7 @@ impl CodexSessions {
             Arc::clone(&run_routes),
             Arc::clone(&ports.run_engine),
         ));
-        let helper_pauses = Arc::new(CodexRunPauses::for_runs(ports, &run_routes, tasks));
+        let helper_pauses = Arc::new(CodexRunPauses::for_runs(ports, &run_routes, &slots));
         let call_checks = Arc::new(CodexCallChecks::new(CodexCallChecksDependencies {
             agent,
             agent_tree: Arc::clone(&ports.agent_tree_lookup),

@@ -22,8 +22,6 @@ const SETTLED_TURNS_KEPT: usize = 64;
 pub(crate) struct TurnFrame {
     /// The thread the frame is on.
     pub(crate) thread_id: Option<String>,
-    /// The turn an item frame names.
-    pub(crate) turn_id: Option<String>,
     /// The turn a `turn/started` or `turn/completed` carries.
     pub(crate) turn: Option<FrameTurn>,
 }

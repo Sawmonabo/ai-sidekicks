@@ -46,6 +46,13 @@ impl CodexChangeAdmission {
 /// A driver call on a session's record. When a call expects an answer, a dropped
 /// `reply` means the session's task let the record go first.
 pub(crate) enum CodexLifecycleCall {
+    /// Confirm a parked call after processing the tools in flight before it.
+    HookHeld {
+        /// The conversation whose operation is waiting.
+        thread_id: String,
+        /// The provider turn issuing the call.
+        turn_id: String,
+    },
     /// Respond on the same actor that handles automatic moves.
     AnswerUsage {
         /// The session still belongs to this request when the actor takes it.

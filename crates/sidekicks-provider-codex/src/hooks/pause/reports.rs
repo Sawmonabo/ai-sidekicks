@@ -1,28 +1,23 @@
-//! The first held call reports the run paused. A callback taking words settles each queue item.
+//! A parked hook reports to the session task, in order with its other tools and turn end.
 
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::state::RunState;
-use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
 use sidekicks_provider::driver::native_helpers::HelperMessages;
 use sidekicks_provider::driver::ports::{DriverPorts, MessageTakenListener};
-use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
-use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery};
-use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_std::port_registration::PortRegistration;
-use tokio_util::task::TaskTracker;
 
-use super::{CodexHookPause, CodexPauseRunControl, CodexRunPauses};
-use crate::DESCRIPTOR;
-use crate::hooks::server::CodexHookEvent;
+use super::{CodexPauseRunControl, CodexRunPauses, Conversation};
 use crate::run::routes::CodexRunRoutes;
+use crate::session::inbound::CodexSessionInbound;
+use crate::session::lifecycle_call::CodexLifecycleCall;
+use crate::session::slots::CodexSessionSlots;
 
 struct PauseReports {
     routes: Arc<CodexRunRoutes>,
-    dispatch: Arc<PortRegistration<Arc<dyn InboundDispatch>>>,
+    slots: Arc<CodexSessionSlots>,
     message_taken: Arc<PortRegistration<Arc<dyn MessageTakenListener>>>,
-    tasks: TaskTracker,
 }
 
 impl CodexRunPauses {
@@ -30,14 +25,13 @@ impl CodexRunPauses {
     pub(crate) fn for_runs(
         ports: &DriverPorts,
         routes: &Arc<CodexRunRoutes>,
-        tasks: &TaskTracker,
+        slots: &Arc<CodexSessionSlots>,
     ) -> Self {
         Self::new(
             Arc::new(PauseReports {
                 routes: Arc::clone(routes),
-                dispatch: Arc::clone(&ports.inbound_dispatch),
+                slots: Arc::clone(slots),
                 message_taken: Arc::clone(&ports.message_taken),
-                tasks: tasks.clone(),
             }),
             Arc::clone(&ports.agent_tree_lookup),
             Arc::clone(&routes.helper_holds),
@@ -46,37 +40,25 @@ impl CodexRunPauses {
 }
 
 impl CodexPauseRunControl for PauseReports {
-    fn on_took_effect(&self, pause: &CodexHookPause) {
-        let run_id = pause.run_id;
-        let Some(route) = self.routes.helper_route(run_id) else {
-            return;
-        };
-        let Some(dispatch) = self.dispatch.port().cloned() else {
-            return;
-        };
-        self.tasks.spawn(async move {
-            dispatch_delivery(
-                &*dispatch,
-                DeliveryOrigin {
-                    provider: DESCRIPTOR.provider_id(),
-                    provider_account_id: Some(route.provider_account_id),
-                    raw_wire_type: Some(CodexHookEvent::PreToolUse.config_name()),
-                },
-                InboundDelivery::RunLifecycle {
-                    binding: DeliveryBinding {
-                        binding_id: route.binding_id,
-                        operation: None,
+    fn on_took_effect<'a>(
+        &'a self,
+        owner: &'a Conversation,
+        turn_id: &'a str,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // During adoption the hook route can become ready before the session queue does.
+            let Ok((inbound, _hold)) = self.slots.require_live_settled(owner.0).await else {
+                return;
+            };
+            let _closed = inbound
+                .push(CodexSessionInbound::Lifecycle(
+                    CodexLifecycleCall::HookHeld {
+                        thread_id: owner.1.clone(),
+                        turn_id: turn_id.to_owned(),
                     },
-                    change: RunStateReport {
-                        expected_state: Some(RunState::Pausing),
-                        ..RunStateReport::new(run_id, RunStateEntry::Paused)
-                    },
-                    turn_end: None,
-                    is_daemon_interrupt_end: false,
-                },
-            )
-            .await;
-        });
+                ))
+                .is_err();
+        })
     }
 
     fn on_messages_taken(&self, messages: &HelperMessages) {
@@ -85,7 +67,7 @@ impl CodexPauseRunControl for PauseReports {
         }
     }
 
-    fn owns_run(&self, owner: &super::Conversation, run_id: RunId, turn: Option<&str>) -> bool {
+    fn owns_run(&self, owner: &Conversation, run_id: RunId, turn: Option<&str>) -> bool {
         self.routes
             .hook_run(owner.0, &owner.1, turn)
             .is_some_and(|run| run.run_id == run_id)

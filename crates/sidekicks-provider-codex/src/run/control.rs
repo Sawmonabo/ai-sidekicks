@@ -2,9 +2,8 @@
 //! run. An interrupt, the person's or the daemon's, marks its turn so no later steer goes into it,
 //! lets every steer sent before it reach Codex first, and once the turn's end arrived answers the
 //! steers Codex dropped unechoed, which the queue gives back. A steer goes out with its files as
-//! soon as it is handed over, behind the conversation's steer before it. A pause interrupts its
-//! turn at the next step's end, its run paused once that turn ended; a continue steers into a
-//! turn still running, waits for a pause on its way, or starts the paused run's next turn.
+//! soon as it is handed over, behind the conversation's steer before it. Pauses park individual
+//! pre-tool requests. Only recovery of an interrupted pause needs a fresh turn.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -31,13 +30,16 @@ use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_pause::{ContinuedMessages, RunPauses};
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::task::TaskTracker;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{TURN_COMPLETED_METHOD, UserInput};
 use crate::attachments::{compose_codex_message_input, resolve_codex_turn_message};
+use crate::delivery::frames::CodexFrameEffects;
 use crate::hooks::pause::{CodexHookPause, CodexRunPauses};
+use crate::hooks::server::CodexHookEvent;
 use crate::intervention::{CodexSteerAcknowledgment, CodexSteerRunRequest};
 use crate::run::control::record::{CodexContinuePlace, CodexRunControlCall};
 use crate::run::faster_model_retry::CodexFasterModelRetries;
@@ -55,7 +57,6 @@ use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
 use crate::session::state::{CodexSessionRecord, CodexSteerContent, CodexTurnMessage};
-use crate::transport::diagnostics::CodexTransportDiagnostic;
 
 pub(crate) mod record;
 
@@ -67,7 +68,7 @@ pub(crate) struct CodexRunControlDependencies {
     pub(crate) config_forks: Arc<CodexConfigForks>,
     /// The driver's run routes.
     pub(crate) run_routes: Arc<CodexRunRoutes>,
-    /// Native helpers stop on a hook while the parent's turn continues.
+    /// Each lead and helper holds its own pre-tool callbacks.
     pub(crate) helper_pauses: Arc<CodexRunPauses>,
     /// The run start, which a continue starts its turn through and an interrupt withdraws a
     /// start in flight from.
@@ -82,8 +83,7 @@ pub(crate) struct CodexRunControlDependencies {
     pub(crate) run_pauses: Arc<PortRegistration<Arc<dyn RunPauses>>>,
     /// The messages waiting for paused runs, as the queue holds them.
     pub(crate) continued_messages: Arc<PortRegistration<Arc<dyn ContinuedMessages>>>,
-    /// The driver's tracked tasks: a pause's interrupt and a continue started off the session's
-    /// task.
+    /// Pause reporting and continuation starts run off the session's task.
     pub(crate) tasks: TaskTracker,
 }
 
@@ -167,10 +167,7 @@ impl CodexRunControl {
         .await
     }
 
-    /// Pauses the run at its live turn's next step end, where its turn is interrupted; the run is
-    /// reported paused once that turn ended. Fails with `CodexError::Transport` for a run with no
-    /// live turn on the session. A native helper pauses at its next tool call
-    /// or refuses the request when its runtime has no hooks.
+    /// Hold the selected run's next callback. Refuse when its route or hooks are unavailable.
     pub(crate) async fn pause_run(&self, params: PauseRunParams) -> Result<(), DriverError> {
         let inbound = self.dependencies.slots.require_live(params.session_id)?;
         if let Some(route) = self.dependencies.run_routes.helper_route(params.run_id) {
@@ -196,10 +193,7 @@ impl CodexRunControl {
             self.dependencies.helper_pauses.pause(
                 &route.thread_id,
                 sidekicks_provider::driver::hook_pauses::PausedRole::Helper,
-                CodexHookPause {
-                    session_id: params.session_id,
-                    run_id: params.run_id,
-                },
+                CodexHookPause::helper(params.session_id, params.run_id),
                 false,
             )?;
             return Ok(());
@@ -214,12 +208,8 @@ impl CodexRunControl {
         Ok(())
     }
 
-    /// Continues a run with the messages that waited for it, files and all: a pause not yet taken
-    /// effect is dropped and the messages steered into the turn still running, one whose
-    /// interrupt is on its way continues once that turn ended, and a paused run starts its next
-    /// turn with them, after Codex's continuation words where the daemon's restart cut the run's
-    /// turn while it was pausing, so the cut work is taken up first. Fails as the steer or the
-    /// turn's start fails. A native helper releases its calls and reports any lost hold.
+    /// Release live calls once or continue an interrupted pause. A failed steer leaves
+    /// the hold in place. Report lost callbacks without repeating the original operation.
     pub(crate) async fn resume_run(
         &self,
         params: ResumeRunParams,
@@ -249,7 +239,18 @@ impl CodexRunControl {
         .await?;
         let continued = match place {
             CodexContinuePlace::SteerInto { turn_id, params } => {
-                self.steer_waiting(&inbound, &turn_id, params).await
+                let run_id = params.run_id;
+                let steered = !params.messages.is_empty();
+                self.steer_waiting(&inbound, &turn_id, params).await?;
+                return call_codex_session(&inbound, |reply| {
+                    CodexSessionCall::RunControl(CodexRunControlCall::ReleasePause {
+                        run_id,
+                        turn_id,
+                        steered,
+                        reply,
+                    })
+                })
+                .await?;
             }
             CodexContinuePlace::AwaitsPause { resolved } => {
                 resolved.await.unwrap_or_else(|_let_go| {
@@ -269,50 +270,43 @@ impl CodexRunControl {
         continued.map(|()| ResumeRunOutcome::default())
     }
 
-    /// Acts on the end of a step of the turn `turn_id`, on the session's task: a pause waiting
-    /// for it interrupts the turn, its answer settled off the task. The pause's mark holds until
-    /// the turn's end, which a continue asked for meanwhile waits for, whatever Codex answered.
-    /// Never fails; what fails is reported.
-    pub(crate) fn observe_step_end(
+    /// Confirm an actual held request after any overlapping calls settle. Neither
+    /// a completion on its own nor a yield from a code cell can pause a run.
+    pub(crate) fn confirm_pause(
         self: &Arc<Self>,
-        record: &mut CodexSessionRecord,
-        turn_id: &str,
+        record: &CodexSessionRecord,
+        thread: &str,
+        turn: &str,
+        effects: &dyn CodexFrameEffects,
     ) {
-        let Some(run_id) = record.pause_run_id_by_turn_id.remove(turn_id) else {
+        let routes = &self.dependencies.run_routes;
+        let Some(hook) = routes.hook_run(record.session_id, thread, Some(turn)) else {
             return;
         };
-        // Marked before the interrupt goes out, so a continue meanwhile waits for the turn's end.
-        record
-            .paused_run_id_by_interrupted_turn_id
-            .insert(turn_id.to_owned(), run_id);
-        record.interrupting_turn_ids.insert(turn_id.to_owned());
-        let inbound = record.inbound.clone();
-        let connection = record.service.connection();
-        let thread_id = record.thread_id.clone();
-        let turn_id = turn_id.to_owned();
-        // Codex answers the interrupt once the turn aborted, while the session's frames go on.
+        let run_id = hook.run_id;
+        let (binding, account) = if let Some(helper) = routes.helper_route(run_id) {
+            (helper.binding_id, helper.provider_account_id)
+        } else if let Some(binding) = routes.binding_for(run_id) {
+            (binding.binding_id, record.provider_account_id.clone())
+        } else {
+            return;
+        };
+        if !lock(&routes.helper_holds).confirm(record, thread, turn, run_id) {
+            return;
+        }
+        if thread == record.thread_id {
+            effects.on_turn_paused(record.session_id);
+        }
+        let control = Arc::clone(self);
         self.dependencies.tasks.spawn(async move {
-            let interrupted = match connection {
-                Ok(connection) => interrupt_codex_turn(&connection, &thread_id, &turn_id).await,
-                Err(error) => Err(error),
-            };
-            let answer = match interrupted {
-                Ok(answer) => Some(answer),
-                Err(error) => {
-                    CodexTransportDiagnostic::PauseInterruptFailed {
-                        thread_id,
-                        error: Box::new(error),
-                    }
-                    .report();
-                    None
-                }
-            };
-            // A session whose task ended keeps no turn to settle.
-            let _unheard = inbound
-                .push(CodexSessionInbound::Call(CodexSessionCall::RunControl(
-                    CodexRunControlCall::SettlePauseInterrupt { turn_id, answer },
-                )))
-                .is_ok();
+            control
+                .report_pause(
+                    run_id,
+                    binding,
+                    account,
+                    CodexHookEvent::PreToolUse.config_name(),
+                )
+                .await;
         });
     }
 
@@ -353,6 +347,22 @@ impl CodexRunControl {
         let Some(binding) = self.dependencies.run_routes.binding_for(run_id) else {
             return;
         };
+        self.report_pause(
+            run_id,
+            binding.binding_id,
+            provider_account_id,
+            TURN_COMPLETED_METHOD,
+        )
+        .await;
+    }
+
+    async fn report_pause(
+        &self,
+        run_id: RunId,
+        binding_id: RuntimeBindingId,
+        provider_account_id: ProviderAccountId,
+        method: &'static str,
+    ) {
         let change = RunStateReport {
             expected_state: Some(RunState::Pausing),
             ..RunStateReport::new(run_id, RunStateEntry::Paused)
@@ -362,11 +372,11 @@ impl CodexRunControl {
             DeliveryOrigin {
                 provider: DESCRIPTOR.provider_id(),
                 provider_account_id: Some(provider_account_id),
-                raw_wire_type: Some(TURN_COMPLETED_METHOD),
+                raw_wire_type: Some(method),
             },
             InboundDelivery::RunLifecycle {
                 binding: DeliveryBinding {
-                    binding_id: binding.binding_id,
+                    binding_id,
                     operation: None,
                 },
                 change,

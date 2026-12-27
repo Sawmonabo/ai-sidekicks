@@ -106,6 +106,14 @@ pub(crate) async fn apply_codex_routed_frames(
         ));
     }
     for dispatch in routed.dispatches {
+        if let Some((thread, turn)) = dispatch.tool_finished {
+            intake.run_control.confirm_pause(
+                record,
+                &thread,
+                &turn,
+                &*intake.delivery.dependencies.effects,
+            );
+        }
         if let Some(publisher) = intake.ports.turn_readings.port() {
             for tasks in dispatch.turn_tasks {
                 publisher.publish_turn_tasks(session_id, tasks);

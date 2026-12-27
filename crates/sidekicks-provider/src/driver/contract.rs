@@ -127,8 +127,7 @@ pub type ServiceWake = Box<
         + Send,
 >;
 
-/// The provider operations, with [`DriverError::Refused`] for refusals. The daemon checks
-/// required capability flags before dispatch.
+/// The daemon checks capabilities before dispatch. Drivers refuse via [`DriverError::Refused`].
 #[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
 pub trait ProviderDriver:
     hook_command::HookCommandAnswering
@@ -187,11 +186,16 @@ pub trait ProviderDriver:
         params: CreateSessionParams,
     ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>>;
 
-    /// Resumes a session in a fresh process. A failed resume returns `Failed` without replacement.
+    /// Reopens a session. A failed resume returns `Failed` without replacement.
     fn resume_session(
         &self,
         params: ResumeSessionParams,
     ) -> BoxFuture<'_, Result<DriverResumeResult, DriverError>>;
+
+    /// Whether a turn can survive daemon restart. Fails if the host cannot be read.
+    fn may_keep_turn(&self, _session: SessionId) -> BoxFuture<'_, Result<bool, DriverError>> {
+        Box::pin(async { Ok(false) })
+    }
 
     /// Ends kept turns. The returned handle settles after cleanup under `params.stop`.
     fn end_kept_turns(
@@ -199,8 +203,7 @@ pub trait ProviderDriver:
         params: EndKeptTurnsParams,
     ) -> BoxFuture<'_, Result<KeptTurnsEnding, DriverError>>;
 
-    /// Waits for a stable process before opening a run binding. The caller bounds the wait.
-    /// Refuses `provider.unavailable` once the process reads down.
+    /// Waits within the caller's deadline for a stable process. Refuses when down.
     fn settle_session(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Starts one run's turn.

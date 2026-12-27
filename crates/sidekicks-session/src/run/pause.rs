@@ -76,8 +76,7 @@ static SELECT_NEWEST_TURN_END_IS_RESTART_CUT_SQL: LazyLock<String> = LazyLock::n
     )
 });
 
-// Whether the run's newest lifecycle event is its move from `paused` to `running`: a continue that
-// started no turn since.
+// Whether the run's newest lifecycle event is its move from `paused` to `running`.
 static SELECT_NEWEST_IS_CONTINUE_SQL: LazyLock<String> = LazyLock::new(|| {
     let paused = serde_json::to_value(RunState::Paused).expect("a closed word serializes");
     format!(
@@ -838,8 +837,8 @@ pub fn owes_continuation(reader: &Connection, run_id: &RunId) -> rusqlite::Resul
     Ok(is_restart_cut.unwrap_or(false))
 }
 
-/// Whether `run_id` reads as a person's continue left it before any turn started: its newest
-/// lifecycle event its move from `paused` to `running`. Fails as the read fails.
+/// Whether a continue left the run waiting for a turn. A continue on the original live turn
+/// needs no new turn start. Fails as the read fails.
 pub fn read_is_continued_with_no_turn(
     reader: &Connection,
     run_id: &RunId,
@@ -850,7 +849,10 @@ pub fn read_is_continued_with_no_turn(
             row.get::<_, bool>(0)
         })
         .optional()?;
-    Ok(is_continue.unwrap_or(false))
+    Ok(is_continue.unwrap_or(false)
+        && RunStateReader::new(reader)
+            .read_open_turn(run_id)?
+            .is_none())
 }
 
 // Gives the messages a failed resume read back, answering `failure`, or the give-back's failure

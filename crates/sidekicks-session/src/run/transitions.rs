@@ -61,7 +61,7 @@ fn next_states(from: RunState) -> &'static [RunStateChangeState] {
             Next::Failed,
             Next::Stopped,
         ],
-        RunState::WaitingForApproval | RunState::Paused => &[
+        RunState::WaitingForApproval => &[
             Next::Running,
             Next::Interrupted,
             Next::Failed,
@@ -75,7 +75,17 @@ fn next_states(from: RunState) -> &'static [RunStateChangeState] {
             Next::Failed,
             Next::Stopped,
         ],
+        // A provider can finish without another tool call, or after losing the held call.
+        RunState::Paused => &[
+            Next::Running,
+            Next::Completed,
+            Next::Interrupted,
+            Next::Failed,
+            Next::WaitingForInput,
+            Next::Stopped,
+        ],
         RunState::Pausing => &[
+            Next::Completed,
             Next::WaitingForInput,
             Next::Paused,
             Next::Running,

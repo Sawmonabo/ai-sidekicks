@@ -1,19 +1,21 @@
-//! The calls Codex run control makes on a session's record, each run on the session's task: an
-//! interrupt marked before it goes and settled once Codex answered it, the steers its turn still
-//! held unechoed, a pause marked for its turn's next step end and settled once its interrupt was
-//! answered, and a continue placed by how its run's pause stands.
+//! Serialize turn interrupts, live hook holds and continuation placement with session frames.
 
 use std::sync::Arc;
 
 use futures::future::{BoxFuture, Shared};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::run_control::ResumeRunParams;
+use sidekicks_provider::driver::run_control::{
+    ResumeRunOutcome, ResumeRunParams, SteerTurnEndedError,
+};
+use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 
+use crate::run::routes::CodexRunRoutes;
 use crate::run::start::record::CodexRunCallDependencies;
-use crate::run::turn_interrupt::CodexTurnInterrupt;
 use crate::session::errors::CodexError;
 use crate::session::state::{CodexSessionRecord, CodexWaitingContinue};
 use crate::transport::connection::CodexAppServerConnection;
@@ -47,12 +49,12 @@ pub(crate) enum CodexRunControlCall {
         /// Where the steered messages' ids go, in send order.
         reply: oneshot::Sender<Vec<QueueItemId>>,
     },
-    /// Marks the run's newest live turn to pause at its next step's end.
+    /// Hold the next calls on the run's newest live turn.
     MarkPause {
         /// The run.
         run_id: RunId,
         /// Where the refusal of a run with no live turn goes.
-        reply: oneshot::Sender<Result<(), CodexError>>,
+        reply: oneshot::Sender<Result<(), DriverError>>,
     },
     /// Places a continue by how its run's pause stands.
     PlaceContinue {
@@ -61,14 +63,16 @@ pub(crate) enum CodexRunControlCall {
         /// Where its place goes.
         reply: oneshot::Sender<CodexContinuePlace>,
     },
-    /// Settles a pause's interrupt with Codex's answer: a turn Codex stopped leaves its run's
-    /// routes; one that already ended, or that runs on past a refused interrupt, keeps its route
-    /// and the pause's mark for its own end to settle.
-    SettlePauseInterrupt {
-        /// The paused turn.
+    /// Commit a continue only after Codex accepted the person's steers.
+    ReleasePause {
+        /// The run.
+        run_id: RunId,
+        /// The original paused turn.
         turn_id: String,
-        /// How Codex answered, `None` when the interrupt failed.
-        answer: Option<CodexTurnInterrupt>,
+        /// Instructions supersede the held work.
+        steered: bool,
+        /// The result, including any lost callback.
+        reply: oneshot::Sender<Result<ResumeRunOutcome, DriverError>>,
     },
 }
 
@@ -87,8 +91,7 @@ pub(crate) struct CodexInterruptSend {
 
 /// Where a continue goes, by how its run's pause stands.
 pub(crate) enum CodexContinuePlace {
-    /// The pause had not taken effect and is dropped: the messages are steered into the turn that
-    /// still runs.
+    /// The original turn is live. Keep the hold through steer admission.
     SteerInto {
         /// The turn.
         turn_id: String,
@@ -146,11 +149,19 @@ pub(crate) fn run_codex_run_control_call(
         CodexRunControlCall::PlaceContinue { params, reply } => {
             let _unheard = reply.send(place_continue(record, params));
         }
-        CodexRunControlCall::SettlePauseInterrupt { turn_id, answer } => {
-            record.interrupting_turn_ids.remove(&turn_id);
-            if answer == Some(CodexTurnInterrupt::Stopped) {
-                dependencies.run_routes.retire_turn_route(record, &turn_id);
-            }
+        CodexRunControlCall::ReleasePause {
+            run_id,
+            turn_id,
+            steered,
+            reply,
+        } => {
+            let _unheard = reply.send(release_pause(
+                record,
+                dependencies,
+                run_id,
+                &turn_id,
+                steered,
+            ));
         }
     }
 }
@@ -215,33 +226,71 @@ fn forget_ended_turn_steers(record: &mut CodexSessionRecord, turn_id: &str) {
     }
 }
 
-// A pause of the lead's live turn, taken at its next step's end. A helper's run, which holds no
-// turn of the session's own conversation, pauses only through the daemon's pre-tool hook.
+// A hook can arrive on its own connection while the session is handling this request.
 fn mark_pause(
     record: &mut CodexSessionRecord,
     dependencies: &CodexRunCallDependencies,
     run_id: RunId,
-) -> Result<(), CodexError> {
-    let turn_id = record
+) -> Result<(), DriverError> {
+    let turn = record
         .newest_active_turn_for_run(run_id)
-        .filter(|_| dependencies.run_routes.binding_for(run_id).is_some())
-        .map(str::to_owned);
-    let Some(turn_id) = turn_id else {
-        return Err(CodexError::Transport {
-            detail: format!(
-                "Run \"{run_id}\" has no live Codex turn on session \"{}\" that a pause can stop; \
-                 a helper's run pauses only through the daemon's pre-tool hook.",
-                record.session_id
-            ),
-            cause: None,
-        });
-    };
-    record.pause_run_id_by_turn_id.insert(turn_id, run_id);
+        .filter(|turn| !record.interrupting_turn_ids.contains(*turn))
+        .filter(|turn| {
+            dependencies
+                .run_routes
+                .hook_run(record.session_id, &record.thread_id, Some(turn))
+                .is_some_and(|owner| owner.run_id == run_id)
+        })
+        .ok_or(SteerTurnEndedError { run_id })?
+        .to_owned();
+    if !record.has_tool_hooks() {
+        return Err(DomainError::new(
+            "This conversation cannot pause without a tool hook",
+            RefusalCode::ProviderCapabilityUnsupported,
+        )
+        .into());
+    }
+    arm_lead_pause(record, &dependencies.run_routes, &turn, run_id, false);
     Ok(())
 }
 
-// A pause not yet taken effect is dropped, its messages steered into the turn still running; one
-// whose interrupt is on its way keeps the continue for its turn's end; a paused run starts again.
+/// The same turn guard applies when recovering a pause on a still-running conversation.
+pub(crate) fn arm_lead_pause(
+    record: &mut CodexSessionRecord,
+    routes: &CodexRunRoutes,
+    turn: &str,
+    run_id: RunId,
+    lost_callback: bool,
+) {
+    lock(&routes.helper_holds).arm_lead(record, turn, run_id, lost_callback);
+    record
+        .pause_run_id_by_turn_id
+        .retain(|_, run| *run != run_id);
+    record
+        .pause_run_id_by_turn_id
+        .insert(turn.to_owned(), run_id);
+}
+
+fn release_pause(
+    record: &mut CodexSessionRecord,
+    dependencies: &CodexRunCallDependencies,
+    run_id: RunId,
+    turn: &str,
+    steered: bool,
+) -> Result<ResumeRunOutcome, DriverError> {
+    if record.active_turn_run(turn) != Some(run_id)
+        || record.interrupting_turn_ids.contains(turn)
+        || record.pause_run_id_by_turn_id.get(turn) != Some(&run_id)
+    {
+        return Err(SteerTurnEndedError { run_id }.into());
+    }
+    let is_hold_lost =
+        lock(&dependencies.run_routes.helper_holds).release_lead(record, turn, run_id, steered)?;
+    record.pause_run_id_by_turn_id.remove(turn);
+    Ok(ResumeRunOutcome { is_hold_lost })
+}
+
+// Only the interrupted recovery path opens a replacement turn.
 fn place_continue(record: &mut CodexSessionRecord, params: ResumeRunParams) -> CodexContinuePlace {
     let pausing_turn_id = record
         .pause_run_id_by_turn_id
@@ -249,7 +298,6 @@ fn place_continue(record: &mut CodexSessionRecord, params: ResumeRunParams) -> C
         .find(|(_, run_id)| **run_id == params.run_id)
         .map(|(turn_id, _)| turn_id.clone());
     if let Some(turn_id) = pausing_turn_id {
-        record.pause_run_id_by_turn_id.remove(&turn_id);
         return CodexContinuePlace::SteerInto { turn_id, params };
     }
     let is_pause_on_its_way = record

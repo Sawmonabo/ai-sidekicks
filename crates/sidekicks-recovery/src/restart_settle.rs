@@ -26,6 +26,7 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::delivery::QueueDelivery;
@@ -41,7 +42,9 @@ use sidekicks_session::run::pause::read_is_continued_with_no_turn;
 use sidekicks_session::run::provider_choice::run_end::{
     read_ended_runs_with_open_choices, settle_open_choices_of_ended_run,
 };
-use sidekicks_session::run::read::{LiveRun, RunRead, RunStateReader, SessionRun};
+use sidekicks_session::run::read::{
+    LiveRun, RunRead, RunStateReader, SessionRun, read_run_provider,
+};
 use sidekicks_session::run::restart::{read_has_own_stop, read_is_run_stopping};
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
@@ -62,9 +65,9 @@ use crate::resumed_runs::receipts::WaitingMessages;
 /// choice, an ended run's choice settle (its row, the newest request of each dialog and whether it
 /// was settled since), the row of a run a resume took that has ended since, whether a running
 /// lead's newest move is a continue, and the messages waiting for a lead the person's stop of the
-/// service ends with the provider it runs on; the every-session listing of the live runs that stop
+/// service ends with the provider it runs on, and a paused lead's open turn. The listing that stop
 /// settles is the start's, counted there.
-pub const RESTART_SETTLE_STATEMENT_CAPACITY: usize = 12;
+pub const RESTART_SETTLE_STATEMENT_CAPACITY: usize = 13;
 
 /// What the restart settle reads and writes through.
 pub struct RestartSettleDeps {
@@ -107,7 +110,7 @@ pub(crate) struct RestartTally {
 
 /// A session's live runs past their queue at a restart: those in progress, a pausing run among
 /// them, each re-armed, the ones among them a pending stop of their own wins over, and those the
-/// person paused. A paused lead keeps its grant without opening the session.
+/// person paused. A paused lead's open turn can still be running on a lasting service.
 #[derive(Debug, Default)]
 pub(crate) struct RearmedRuns {
     /// The runs in progress, re-armed from the log.
@@ -115,7 +118,7 @@ pub(crate) struct RearmedRuns {
     /// The runs in progress a stop of their own waits on, which no resume continues; a helper
     /// beneath a stopping lead is not among them, since its resume settles it.
     pub(crate) stopping: BTreeSet<RunId>,
-    /// The runs `paused`.
+    /// Paused runs that do not need their own provider check.
     pub(crate) paused_run_ids: Vec<RunId>,
 }
 
@@ -149,6 +152,9 @@ pub enum RestartSettleError {
     /// The read pool failed the read.
     #[error("what the restart left could not be read")]
     Pool(#[from] DatabaseReadError),
+    /// A paused lead's host could not be read.
+    #[error("could not check the paused conversation's host")]
+    Host(#[source] DriverError),
     /// A pending request's settlement broke a check of its event.
     #[error("a pending request's settlement could not be drafted")]
     RetryDraft(#[from] SessionEventDraftError),
@@ -242,11 +248,14 @@ impl RestartSettle {
                 | RunState::Interrupted
                 | RunState::Stopped
                 | RunState::Failed => {}
-                RunState::Paused => {
+                RunState::Paused
+                    if !live_run.is_lead() || !self.may_keep_turn(&live_run).await? =>
+                {
                     rearmed.paused_run_ids.push(live_run.run_id);
                     paused.push(live_run);
                 }
-                RunState::Starting
+                RunState::Paused
+                | RunState::Starting
                 | RunState::Running
                 | RunState::WaitingForApproval
                 | RunState::WaitingForInput
@@ -589,6 +598,36 @@ impl RestartSettle {
                 Ok::<_, RestartSettleError>(read(reader)?)
             })
             .await
+    }
+
+    // Reopen a paused lead only to check a recorded turn that could still be running.
+    async fn may_keep_turn(&self, run: &LiveRun) -> Result<bool, RestartSettleError> {
+        let run_id = run.run_id;
+        let provider = self
+            .read(move |reader| {
+                if RunStateReader::new(reader)
+                    .read_open_turn(&run_id)?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                Ok(read_run_provider(reader, &run_id)?.map(|bound| bound.provider))
+            })
+            .await?;
+        let Some(provider) = provider else {
+            return Ok(false);
+        };
+        let driver = match self.deps.providers.lookup(&provider) {
+            Ok(driver) => driver,
+            Err(error) => {
+                tracing::warn!(%run_id, %error, "no driver can check this paused turn");
+                return Ok(false);
+            }
+        };
+        driver
+            .may_keep_turn(run.run.session_id)
+            .await
+            .map_err(RestartSettleError::Host)
     }
 
     async fn read_live_runs(

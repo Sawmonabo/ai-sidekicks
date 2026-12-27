@@ -41,6 +41,14 @@ impl CodexSessionIntake {
         };
         let parts = Arc::clone(&self.parts);
         match call {
+            CodexLifecycleCall::HookHeld { thread_id, turn_id } => {
+                parts.run_control.confirm_pause(
+                    record,
+                    &thread_id,
+                    &turn_id,
+                    &*parts.delivery.dependencies.effects,
+                );
+            }
             CodexLifecycleCall::AnswerUsage {
                 admission,
                 answer,

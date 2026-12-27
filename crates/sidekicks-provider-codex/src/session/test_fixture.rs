@@ -312,11 +312,7 @@ impl TestCodexSession {
         ));
         assert!(ports.inbound_dispatch.register(engine.clone()).is_ok());
         let run_control = Arc::new(CodexRunControl::new(CodexRunControlDependencies {
-            helper_pauses: Arc::new(CodexRunPauses::for_runs(
-                &ports,
-                &run_routes,
-                &TaskTracker::new(),
-            )),
+            helper_pauses: Arc::new(CodexRunPauses::for_runs(&ports, &run_routes, &slots)),
             slots: Arc::clone(&slots),
             config_forks: Arc::clone(&calls.runs.config_forks),
             run_routes: Arc::clone(&run_routes),

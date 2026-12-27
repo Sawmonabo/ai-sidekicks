@@ -101,7 +101,7 @@ impl CodexRunControl {
         }
         let ended = self.dependencies.helper_pauses.resume(
             &route.thread_id,
-            &CodexHookPause { session_id, run_id },
+            &CodexHookPause::helper(session_id, run_id),
             messages,
             rank,
         )?;
@@ -168,10 +168,7 @@ impl CodexRunControl {
         if let Err(ended) = self.dependencies.helper_pauses.pause(
             &route.thread_id,
             PausedRole::Helper,
-            CodexHookPause {
-                session_id: route.session_id,
-                run_id,
-            },
+            CodexHookPause::helper(route.session_id, run_id),
             true,
         ) {
             routes.end_helper_interrupt(run_id, route);

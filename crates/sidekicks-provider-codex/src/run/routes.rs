@@ -380,8 +380,13 @@ impl CodexRunRoutes {
             output_schemas,
             ..
         } = &mut *routes;
-        turn_runs.retain(|(owner, _), (_, turn)| {
-            *owner != session || bindings.get(&turn.run_id) != Some(expected)
+        let mut released = Vec::new();
+        turn_runs.retain(|(owner, _), (thread, turn)| {
+            let retire = *owner == session && bindings.get(&turn.run_id) == Some(expected);
+            if retire {
+                released.push((turn.run_id, thread.clone()));
+            }
+            !retire
         });
         bindings.retain(|run, binding| {
             if binding != expected {
@@ -392,7 +397,6 @@ impl CodexRunRoutes {
             self.background_tasks.end_run(*run);
             false
         });
-        let mut released = Vec::new();
         helpers.retain(|run, helper| {
             if helper.session_id != session || helper.binding_id != expected.binding_id {
                 return true;
@@ -419,9 +423,7 @@ impl CodexRunRoutes {
         self.lock().sessions.get(&run_id).copied()
     }
 
-    /// Retires one turn's route, and the run's session route only when that turn was the run's
-    /// last: dropping it earlier would strand the steer and interrupt paths of the run's other
-    /// live turn.
+    /// Retire only this turn's hold. Keep the session while another turn still needs its route.
     pub(crate) fn retire_turn_route(&self, record: &mut CodexSessionRecord, turn_id: &str) {
         let Some(run_id) = record.remove_active_turn(turn_id) else {
             return;
@@ -434,11 +436,11 @@ impl CodexRunRoutes {
             routes.sessions.remove(&run_id);
         }
         drop(routes);
+        lock(&self.helper_holds).forget_turn(record.session_id, &record.thread_id, turn_id);
         self.hook_ready.notify_waiters();
     }
 
-    /// Adds the live lead turn `turn_id` to `record`, the newest, and routes it to `run_id` here
-    /// in the same step, so a hook call naming the turn finds its run until the route is retired.
+    /// Bind a new lead turn before any hook can identify it as the newest.
     pub(crate) fn add_active_turn(
         &self,
         record: &mut CodexSessionRecord,
@@ -622,15 +624,13 @@ impl CodexRunRoutes {
         }
     }
 
-    /// Routes a helper's child run to the helper's own conversation `thread_id`, until the helper
-    /// ends.
+    /// Route a child run to its helper's conversation until that helper ends.
     pub(crate) fn bind_helper_run(&self, run_id: RunId, route: CodexHelperRoute) {
         self.lock().helpers.insert(run_id, route);
         self.hook_ready.notify_waiters();
     }
 
-    /// A spawned helper can be bound before its first turn starts. Never use an
-    /// earlier or later run of that same helper to answer a turn-scoped call.
+    /// A helper binding can precede the first turn. Attach that exact turn to this run.
     pub(crate) fn note_helper_turn(&self, run_id: RunId, turn_id: &str) {
         if let Some(route) = self.lock().helpers.get_mut(&run_id) {
             route.turn_id = Some(turn_id.to_owned());

@@ -366,26 +366,30 @@ impl CodexFrameDelivery {
                 duration_ms,
             };
             self.complete_item(record, finished, &row).await;
+            if is_codex_tool_item(&item)
+                && let Some(turn) = &turn_id
+            {
+                dispatch.tool_finished = Some((thread_id.clone(), turn.clone()));
+            }
         }
         // A tool call of the session's own thread that ended inside its live turn is a step
         // boundary. A helper takes no direct input, a command ending after its turn has no turn to
-        // join, and a turn a pause interrupts at this step takes no more messages.
+        // join, and a turn awaiting its hold takes no automatic steers.
         let Some(turn_id) = turn_id else {
             return;
         };
         let Some(run_id) = record.active_turn_run(&turn_id) else {
             return;
         };
-        if thread_id != record.thread_id
-            || record.pause_run_id_by_turn_id.contains_key(&turn_id)
-            || !is_codex_tool_item(&item)
-        {
+        if thread_id != record.thread_id || !is_codex_tool_item(&item) {
             return;
         }
-        self.dependencies.effects.on_tool_boundary(RunToolBoundary {
-            session_id: record.session_id,
-            run_id,
-        });
+        if !record.pause_run_id_by_turn_id.contains_key(&turn_id) {
+            self.dependencies.effects.on_tool_boundary(RunToolBoundary {
+                session_id: record.session_id,
+                run_id,
+            });
+        }
         if let Err(error) = self.dependencies.engine.count_step(run_id).await {
             CodexTransportDiagnostic::PortDeliveryFailed {
                 provider_account_id: Some(record.provider_account_id.clone()),

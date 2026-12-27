@@ -1,5 +1,5 @@
-//! Native helper pauses hold the next pre-tool call until the person continues. Words supplied
-//! on continue are the reason for denying that call. Other messages ride the next post-tool hook.
+//! Each paused turn holds its own pre-tool calls. A lead takes instructions through turn/steer.
+//! Helpers take them in a denial of the held call, or through their next post-tool hook.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::hooks::server::{CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput};
 use crate::session::errors::CodexError;
+use crate::session::state::CodexSessionRecord;
 
 mod reports;
 pub(crate) mod targets;
@@ -30,15 +31,32 @@ pub(crate) mod targets;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexHookPause {
     /// The session the conversation belongs to.
-    pub(crate) session_id: SessionId,
+    session_id: SessionId,
     /// The run the pause stops.
-    pub(crate) run_id: RunId,
+    run_id: RunId,
+    /// A lead pauses one live turn. A helper may be paused before its first turn.
+    lead_turn: Option<String>,
+    // A persisted hook hold on this same live lead turn lost its previous callback.
+    lost_callback: bool,
+}
+
+impl CodexHookPause {
+    /// A helper's hold can precede the first turn on its thread.
+    pub(crate) fn helper(session_id: SessionId, run_id: RunId) -> Self {
+        Self {
+            session_id,
+            run_id,
+            lead_turn: None,
+            lost_callback: false,
+        }
+    }
 }
 
 /// What the pauses tell run control and ask of it.
 pub(crate) trait CodexPauseRunControl: Send + Sync {
     /// Reports the pause on the first held call.
-    fn on_took_effect(&self, pause: &CodexHookPause);
+    fn on_took_effect<'a>(&'a self, owner: &'a Conversation, turn_id: &'a str)
+    -> BoxFuture<'a, ()>;
 
     /// Reports a message when a live hook takes its answer.
     fn on_messages_taken(&self, messages: &HelperMessages);
@@ -49,10 +67,20 @@ pub(crate) trait CodexPauseRunControl: Send + Sync {
 
 type Conversation = (SessionId, String);
 
-/// A held pre-tool call: answered through it, or let go when it is dropped.
-type HeldCall = oneshot::Sender<HeldAnswer>;
+struct HeldCall {
+    turn_id: String,
+    token: CancellationToken,
+    reply: oneshot::Sender<HeldAnswer>,
+}
+
+impl HeldCall {
+    fn is_closed(&self) -> bool {
+        self.token.is_cancelled() || self.reply.is_closed()
+    }
+}
 
 enum HeldAnswer {
+    Release,
     Interrupt,
     Steer {
         reason: String,
@@ -60,7 +88,7 @@ enum HeldAnswer {
     },
 }
 
-/// The pauses in force, the paused leads whose turn's interrupt was sent, and the words waiting,
+/// The pauses in force, the turns whose interrupt was sent, and the words waiting,
 /// keyed by the session and thread together.
 #[derive(Default)]
 pub(crate) struct PauseState {
@@ -116,23 +144,18 @@ impl CodexRunPauses {
     ) -> Result<(), SteerTurnEndedError> {
         let owner = (pause.session_id, thread_id.to_owned());
         let mut state = self.lock();
-        if !self.run_control.owns_run(&owner, pause.run_id, None) {
+        if !self
+            .run_control
+            .owns_run(&owner, pause.run_id, pause.lead_turn.as_deref())
+        {
             return Err(SteerTurnEndedError {
                 run_id: pause.run_id,
             });
         }
-        if state
-            .pauses
-            .get(&owner)
-            .is_some_and(|old| old.detail() != &pause)
-        {
-            state.retire_pause(&owner);
-        }
-        state
-            .pauses
-            .pause(owner.clone(), pause.session_id, role, pause);
+        state.arm(&owner, role, pause);
         if is_interrupted {
             state.pauses.mark_taken_effect(&owner);
+            let _already_interrupted = state.pauses.report_effect(&owner);
         }
         Ok(())
     }
@@ -141,7 +164,7 @@ impl CodexRunPauses {
     pub(crate) fn thread_paused_for(&self, run_id: &RunId) -> Option<String> {
         self.lock()
             .pauses
-            .find(|pause| pause.detail().run_id == *run_id)
+            .find(|pause| pause.role() == PausedRole::Helper && pause.detail().run_id == *run_id)
             .map(|(_, thread)| thread.clone())
     }
 
@@ -185,7 +208,10 @@ impl CodexRunPauses {
         // Retirement removes the route before clearing the hold. Check it under the same lock
         // so a slow attachment read can never leave words behind on a later run of the helper.
         let owner = (run.session_id, thread_id.to_owned());
-        if !self.run_control.owns_run(&owner, run.run_id, None) {
+        if !self
+            .run_control
+            .owns_run(&owner, run.run_id, run.lead_turn.as_deref())
+        {
             return Err(SteerTurnEndedError { run_id: run.run_id });
         }
         if state
@@ -213,9 +239,7 @@ impl CodexRunPauses {
             }
         }
         if let Some(session_id) = state.pauses.get(&owner).map(|pause| *pause.session_id()) {
-            state
-                .pauses
-                .withdraw_held(&session_id, oneshot::Sender::is_closed);
+            state.pauses.withdraw_held(&session_id, HeldCall::is_closed);
         }
         let Some(EndedHookPause {
             held,
@@ -226,25 +250,20 @@ impl CodexRunPauses {
         else {
             return Ok(CodexEndedPause::default());
         };
-        // Dropping a sender lets the call go on to the next answerer, including the policy checks.
-        if has_words
-            && !held.is_empty()
-            && let Some(messages) = state.words.remove(&owner)
-            && let Some(reason) = messages.words()
-        {
-            // Parallel tools all receive the denial. Only the first live callback settles the ids.
-            let receipt = Arc::new(Mutex::new(Some(messages)));
-            for call in held {
-                if call
-                    .send(HeldAnswer::Steer {
-                        reason: reason.clone(),
-                        receipt: Arc::clone(&receipt),
-                    })
-                    .is_err()
-                {
-                    had_lost_hold = true;
-                }
-            }
+        // Parallel tools all receive the denial. Only the first live callback settles the ids.
+        let steering = (has_words && !held.is_empty())
+            .then(|| state.words.remove(&owner))
+            .flatten()
+            .and_then(|messages| Some((messages.words()?, Arc::new(Mutex::new(Some(messages))))));
+        for call in held {
+            let answer = match &steering {
+                Some((reason, receipt)) => HeldAnswer::Steer {
+                    reason: reason.clone(),
+                    receipt: Arc::clone(receipt),
+                },
+                None => HeldAnswer::Release,
+            };
+            had_lost_hold |= call.is_closed() || call.reply.send(answer).is_err();
         }
         Ok(CodexEndedPause {
             had_taken_effect,
@@ -267,12 +286,19 @@ impl CodexRunPauses {
         token: &CancellationToken,
     ) -> Option<CodexHookAnswer> {
         let owner = (input.owner.session_id, input.thread_id.clone());
-        let (held_call, answered) = oneshot::channel();
+        let turn_id = input.turn_id.as_deref()?;
+        let (reply, answered) = oneshot::channel();
         let took_effect = {
             let mut state = self.lock();
             let pause = state.pauses.get(&owner)?;
             let run_id = pause.detail().run_id;
-            if !self.owns_call(&owner, run_id, input) {
+            if pause
+                .detail()
+                .lead_turn
+                .as_deref()
+                .is_some_and(|turn| turn != turn_id)
+                || !self.owns_call(&owner, run_id, input)
+            {
                 return None;
             }
             let session_id = *pause.session_id();
@@ -280,25 +306,35 @@ impl CodexRunPauses {
                 return Some(paused_denial());
             }
             // Calls that stopped waiting leave the hold, so a long pause keeps only live ones.
-            state
+            state.pauses.withdraw_held(&session_id, HeldCall::is_closed);
+            let first = !state
                 .pauses
-                .withdraw_held(&session_id, oneshot::Sender::is_closed);
-            let is_taking_effect = state.pauses.hold(&owner, held_call)?;
-            if is_taking_effect {
-                state.pauses.get(&owner).map(|pause| pause.detail().clone())
-            } else {
-                None
-            }
+                .get(&owner)?
+                .held()
+                .iter()
+                .any(|call| call.turn_id == turn_id);
+            state.pauses.hold(
+                &owner,
+                HeldCall {
+                    turn_id: turn_id.to_owned(),
+                    token: token.clone(),
+                    reply,
+                },
+            )?;
+            first && state.pauses.reported(&owner).is_none()
         };
-        if let Some(pause) = &took_effect {
-            self.run_control.on_took_effect(pause);
-        }
         // The hold ends by an answer, by the call no longer waiting, or by its pause letting go;
         // never by a timer, and the pause stays recorded against its run.
         tokio::select! {
             biased;
             () = token.cancelled() => None,
-            answer = answered => match answer.ok()? {
+            answer = async {
+                if took_effect {
+                    self.run_control.on_took_effect(&owner, turn_id).await;
+                }
+                answered.await
+            } => match answer.unwrap_or(HeldAnswer::Interrupt) {
+                HeldAnswer::Release => None,
                 HeldAnswer::Interrupt => Some(paused_denial()),
                 HeldAnswer::Steer { reason, receipt } => {
                     let messages = lock(&receipt).take();
@@ -333,6 +369,99 @@ impl CodexRunPauses {
 }
 
 impl PauseState {
+    /// Arm the selected lead before the session accepts any further frames.
+    pub(crate) fn arm_lead(
+        &mut self,
+        record: &CodexSessionRecord,
+        turn: &str,
+        run_id: RunId,
+        lost_callback: bool,
+    ) {
+        self.arm(
+            &(record.session_id, record.thread_id.clone()),
+            PausedRole::Lead,
+            CodexHookPause {
+                session_id: record.session_id,
+                run_id,
+                lead_turn: Some(turn.to_owned()),
+                lost_callback,
+            },
+        );
+    }
+
+    /// A parked call and the last parallel completion can arrive in either order.
+    /// A lost callback or a stale turn can never confirm another hold.
+    pub(crate) fn confirm(
+        &mut self,
+        record: &CodexSessionRecord,
+        thread: &str,
+        turn: &str,
+        run: RunId,
+    ) -> bool {
+        let owner = (record.session_id, thread.to_owned());
+        self.pauses.get(&owner).is_some_and(|pause| {
+            pause.detail().run_id == run
+                && pause
+                    .held()
+                    .iter()
+                    .any(|call| call.turn_id == turn && !call.is_closed())
+        }) && !record.delivery.has_open_tool(thread, turn, run)
+            && self.pauses.report_effect(&owner).is_some()
+    }
+
+    /// Release only this turn. Directed instructions already went through turn/steer.
+    /// Return whether a parked callback stopped waiting before the release.
+    pub(crate) fn release_lead(
+        &mut self,
+        record: &CodexSessionRecord,
+        turn: &str,
+        run_id: RunId,
+        steered: bool,
+    ) -> Result<bool, SteerTurnEndedError> {
+        let owner = (record.session_id, record.thread_id.clone());
+        let ended = SteerTurnEndedError { run_id };
+        if !self.pauses.get(&owner).is_some_and(|pause| {
+            pause.detail().run_id == run_id && pause.detail().lead_turn.as_deref() == Some(turn)
+        }) {
+            return Err(ended);
+        }
+        let pause = self.end_pause(&owner).ok_or(ended)?;
+        let mut lost = pause.had_lost_hold || pause.detail.lost_callback;
+        for call in pause.held {
+            let answer = if steered {
+                HeldAnswer::Interrupt
+            } else {
+                HeldAnswer::Release
+            };
+            lost |= call.is_closed() || call.reply.send(answer).is_err();
+        }
+        Ok(lost)
+    }
+
+    /// An ended lead turn can no longer release its parked calls.
+    pub(crate) fn forget_turn(&mut self, session: SessionId, thread: &str, turn: &str) {
+        let owner = (session, thread.to_owned());
+        if self
+            .pauses
+            .get(&owner)
+            .is_some_and(|pause| pause.detail().lead_turn.as_deref() == Some(turn))
+        {
+            self.retire_pause(&owner);
+        }
+    }
+
+    fn arm(&mut self, owner: &Conversation, role: PausedRole, pause: CodexHookPause) {
+        if self
+            .pauses
+            .get(owner)
+            .is_some_and(|old| old.detail() != &pause)
+        {
+            self.retire_pause(owner);
+        }
+        self.pauses
+            .pause(owner.clone(), pause.session_id, role, pause);
+    }
+
     /// A helper's queued messages and held calls end with its own run.
     pub(crate) fn forget_thread(&mut self, session: SessionId, thread_id: &str, run: RunId) {
         let owner = (session, thread_id.to_owned());
@@ -373,11 +502,13 @@ impl CodexHookAnswerer for CodexRunPauses {
     ) -> BoxFuture<'a, Result<Option<CodexHookAnswer>, CodexError>> {
         match input.event {
             CodexHookEvent::PreToolUse => async move {
-                let denial = self.answer_aimed_call(input).await;
-                if denial.is_some() || input.owner.is_side_question {
-                    return Ok(denial);
+                if !input.owner.is_side_question
+                    && let Some(answer) = self.hold_call(input, token).await
+                {
+                    return Ok(Some(answer));
                 }
-                Ok(self.hold_call(input, token).await)
+                // The target can itself have been paused while the caller waited.
+                Ok(self.answer_aimed_call(input).await)
             }
             .boxed(),
             CodexHookEvent::PostToolUse if input.owner.is_side_question => {
@@ -413,7 +544,7 @@ impl PauseState {
 // Each held call receives its own answer. No provider request runs under the pause lock.
 fn deny_parked(thread_id: &str, parked: Vec<HeldCall>) {
     for call in parked {
-        if call.send(HeldAnswer::Interrupt).is_err() {
+        if call.reply.send(HeldAnswer::Interrupt).is_err() {
             tracing::debug!(thread_id, "a parked Codex hook call stopped waiting");
         }
     }
@@ -463,8 +594,13 @@ pub(super) mod tests {
     impl CodexPauseRunControl for RecordingRunControl {
         fn on_messages_taken(&self, _messages: &super::HelperMessages) {}
 
-        fn on_took_effect(&self, _pause: &CodexHookPause) {
+        fn on_took_effect<'a>(
+            &'a self,
+            _: &'a super::Conversation,
+            _: &'a str,
+        ) -> super::BoxFuture<'a, ()> {
             self.took_effect.fetch_add(1, Ordering::SeqCst);
+            Box::pin(std::future::ready(()))
         }
 
         fn owns_run(&self, _: &super::Conversation, _: RunId, _: Option<&str>) -> bool {
@@ -478,10 +614,7 @@ pub(super) mod tests {
 
     /// The pause of a run of the fixed session.
     pub(super) fn pause() -> CodexHookPause {
-        CodexHookPause {
-            session_id: fixed_session_id(),
-            run_id: run_id(),
-        }
+        CodexHookPause::helper(fixed_session_id(), run_id())
     }
 
     /// Pauses over `agent_tree`, every call in the fixed session, with the run control they tell.

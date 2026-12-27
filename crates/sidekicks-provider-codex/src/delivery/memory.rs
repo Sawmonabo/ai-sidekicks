@@ -473,6 +473,14 @@ impl CodexDeliveryMemory {
         }
     }
 
+    /// A held callback does not stop tools already executing in the same turn.
+    pub(crate) fn has_open_tool(&self, thread: &str, turn: &str, run: RunId) -> bool {
+        self.tool_openings
+            .values()
+            .flatten()
+            .any(|call| call.thread_id == thread && call.turn_id == turn && call.run.run_id == run)
+    }
+
     /// The item on exactly this execution.
     pub(super) fn tool_opening(
         &mut self,

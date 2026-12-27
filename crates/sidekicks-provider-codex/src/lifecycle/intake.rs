@@ -17,8 +17,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::app_server_protocol::{
-    ITEM_COMPLETED_METHOD, SKILLS_CHANGED_METHOD, THREAD_SETTINGS_UPDATED_METHOD,
-    TURN_COMPLETED_METHOD, TURN_STARTED_METHOD,
+    SKILLS_CHANGED_METHOD, THREAD_SETTINGS_UPDATED_METHOD, TURN_COMPLETED_METHOD,
+    TURN_STARTED_METHOD,
 };
 use crate::delivery::failure_cause::settle_window_cuts;
 use crate::lifecycle::CodexDriverParts;
@@ -533,9 +533,6 @@ impl CodexSessionIntake {
         for settled in observe_codex_output_speed_frame(record, method, params) {
             parts.run_start.record_settled_output_speed(settled).await;
         }
-        let step_turn_id = (method == ITEM_COMPLETED_METHOD)
-            .then(|| read_step_turn_id(params))
-            .flatten();
         let routed = self
             .routing
             .route_notification(&parts.delivery, record, frame)
@@ -543,9 +540,6 @@ impl CodexSessionIntake {
         self.apply(routed).await;
         // After the frames its completion released apply, so their readings count toward it.
         self.settle_turn(settled);
-        if let (Some(turn_id), Some(record)) = (step_turn_id, self.record.as_mut()) {
-            parts.run_control.observe_step_end(record, &turn_id);
-        }
     }
 
     // A turn a frame settled: its settle, as it stands once its released frames applied, goes to
@@ -816,11 +810,4 @@ fn arm_export_check(record: &CodexSessionRecord, settled: &CodexSettledTurn) {
         settled.made_request,
         settled.started_at,
     );
-}
-
-// The turn an `item/completed` names, whose step it ended.
-fn read_step_turn_id(params: &RawValue) -> Option<String> {
-    read_codex_object::<TurnFrame>(params.get())?
-        .turn_id
-        .filter(|turn_id| !turn_id.is_empty())
 }

@@ -100,7 +100,7 @@ pub(crate) fn bind_codex_helper_run(
                 binding_id: child.binding_id.clone(),
                 provider_account_id: record.provider_account_id.clone(),
                 tools,
-                has_hooks: record.has_daemon_hook_rows || record.service.hook_commands().is_some(),
+                has_hooks: record.has_tool_hooks(),
                 is_interrupted_by_daemon: false,
             },
         );

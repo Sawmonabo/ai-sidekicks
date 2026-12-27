@@ -32,6 +32,7 @@ use super::{CodexEstablishedSession, CodexHandleResume, CodexSessionEstablishmen
 use crate::app_server_protocol::TurnItemsView;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, HelperAdmission};
 use crate::exec_relay::session_environments::SessionEnvironment;
+use crate::run::control::record::arm_lead_pause;
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::turn_interrupt::interrupt_codex_running_turn;
 use crate::service::home::CodexConversationHome;
@@ -59,8 +60,7 @@ use crate::transport::connection::CodexAppServerConnection;
 
 pub(crate) mod registration;
 
-/// A helper an adopted conversation holds again: its conversation, its newest turn, and what was
-/// already metered on it, which its usage is based on.
+/// The adopted helper, its newest turn and its metered usage.
 pub(crate) struct CodexRestoredHelper {
     /// The helper's conversation, whose id is the helper's own.
     pub(crate) thread_id: String,
@@ -548,7 +548,7 @@ impl CodexSessionEstablishment {
             };
             let is_bound = match answer.turn {
                 ProviderTurnAnswer::StillRunning | ProviderTurnAnswer::EndedByProvider => {
-                    bind_open_turns(record, run, listed_turns)
+                    bind_open_turns(record, run_routes, run, listed_turns)
                 }
                 ProviderTurnAnswer::Waiting => {
                     record.held_lead_run_id = Some(run.run_id);
@@ -644,11 +644,10 @@ fn answer_turns(
     }
 }
 
-// Binds each open turn of lead `run` that `listed_turns` names to the run, numbered and started
-// as its log recorded it, and marks a pausing run's turn listed running to pause at its next step
-// end. Answers whether any turn is bound.
+// Bind listed lead turns and restore the hold before their tools can reach the new route.
 fn bind_open_turns(
     record: &mut CodexSessionRecord,
+    routes: &CodexRunRoutes,
     run: &LiveRunResume,
     listed_turns: &[CodexListedTurn],
 ) -> bool {
@@ -668,10 +667,13 @@ fn bind_open_turns(
                 event_id: turn.started_event_id.clone(),
             },
         );
-        if run.run_state == RunState::Pausing && is_codex_turn_in_progress(&listed.turn) {
-            record
-                .pause_run_id_by_turn_id
-                .insert(turn_id.to_owned(), run.run_id);
+        if matches!(run.run_state, RunState::Pausing | RunState::Paused)
+            && !run.is_stopping
+            && is_codex_turn_in_progress(&listed.turn)
+        {
+            // Only this original, still-running turn could have lost a confirmed hook.
+            let lost = run.run_state == RunState::Paused;
+            arm_lead_pause(record, routes, turn_id, run.run_id, lost);
         }
         is_bound = true;
     }
@@ -785,11 +787,8 @@ async fn read_helper_newest_turns(
     Ok(())
 }
 
-// Each live run's answer. A lead whose turns the service's end cut answers `Waiting` where it is
-// held on the person, so its cut turn stays unbound until the person's answer continues it, and
-// `Gone` where it is pausing with no stop pending, so the daemon ends the cut turn as the pause
-// owes; any other lead answers from its open turns as Codex lists them. A helper answers
-// `Waiting` where it is held on the person, else from its newest turn.
+// Preserve waits and cuts before binding the turns Codex lists as live. A paused lead
+// whose turn was cut waits for Continue, and a stopped run settles through its stop.
 fn answer_live_runs(
     live_runs: &[LiveRunResume],
     resumed: &CodexResumedThread,
@@ -818,7 +817,10 @@ fn answer_live_runs(
                     is_conversation_read && read_cut_turns(run, &resumed.listed_turns).is_some();
                 if is_cut && run.is_held(live_runs) {
                     ProviderTurnAnswer::Waiting
-                } else if is_cut && run.run_state == RunState::Pausing && !run.is_stopping {
+                } else if is_cut
+                    && matches!(run.run_state, RunState::Pausing | RunState::Paused)
+                    && !run.is_stopping
+                {
                     ProviderTurnAnswer::Gone
                 } else {
                     let turn_ids: Vec<&str> = run

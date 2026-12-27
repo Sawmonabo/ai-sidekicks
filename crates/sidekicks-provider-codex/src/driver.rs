@@ -174,6 +174,10 @@ impl ProviderDriver for CodexDriver {
         self.resume_session(params).boxed()
     }
 
+    fn may_keep_turn(&self, session: SessionId) -> BoxFuture<'_, Result<bool, DriverError>> {
+        self.registry.can_rejoin(session).boxed()
+    }
+
     fn end_kept_turns(
         &self,
         params: EndKeptTurnsParams,

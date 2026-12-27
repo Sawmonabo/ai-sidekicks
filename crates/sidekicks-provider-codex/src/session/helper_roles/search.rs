@@ -14,7 +14,10 @@ use crate::config_read::{
     CodexConfigRead, FeatureRequirements, OPENAI_PROVIDER_ID, read_codex_requirements,
     read_feature_switch,
 };
-use crate::hooks::pause::targets::helper_target;
+use crate::hooks::pause::targets::{
+    CODEX_FOLLOWUP_TASK_TOOL, CODEX_RESUME_AGENT_TOOL, CODEX_SEND_INPUT_TOOL,
+    CODEX_SEND_MESSAGE_TOOL, helper_target, target_name,
+};
 use crate::hooks::server::CodexHookInput;
 use crate::mcp::proxy::CodexProxy;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
@@ -250,7 +253,6 @@ enum Role {
 pub(crate) enum SearchCall {
     Spawn,
     Message,
-    Resume,
 }
 
 impl SearchCall {
@@ -258,8 +260,10 @@ impl SearchCall {
     pub(crate) fn read(input: &CodexHookInput) -> Option<Self> {
         match input.tool_name.as_deref()? {
             "spawn_agent" => Some(Self::Spawn),
-            "send_message" | "followup_task" => Some(Self::Message),
-            "multi_agent_v1resume_agent" | "multi_agent_v1send_input" => Some(Self::Resume),
+            CODEX_SEND_MESSAGE_TOOL
+            | CODEX_FOLLOWUP_TASK_TOOL
+            | CODEX_SEND_INPUT_TOOL
+            | CODEX_RESUME_AGENT_TOOL => Some(Self::Message),
             _ => None,
         }
     }
@@ -317,20 +321,11 @@ impl SearchCheck {
         let connection = service.connection()?;
         let mut parent = &input.thread_id;
         let mut target = None;
-        if !matches!(call, SearchCall::Spawn) {
-            let field = if matches!(call, SearchCall::Resume) {
-                "id"
-            } else {
-                "target"
-            };
-            let Some(name) = args[field].as_str() else {
+        if let SearchCall::Message = call {
+            let Some(name) = target_name(input, &args) else {
                 return Ok(None);
             };
-            if name.is_empty()
-                || name == "/root"
-                || input.root_thread_id.as_deref() == Some(name)
-                || name == input.thread_id
-            {
+            if input.root_thread_id.as_deref() == Some(name) || name == input.thread_id {
                 return Ok(None);
             }
             let id = helper_target(&service, lookup, input, name.to_owned())

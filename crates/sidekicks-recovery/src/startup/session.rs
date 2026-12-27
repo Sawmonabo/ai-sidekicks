@@ -166,7 +166,7 @@ impl StartupRecovery {
 
     // Re-arms the session's runs in progress and resumes its conversation through the provider
     // sessions, which settle each run the resume names as the provider answers for it; a session
-    // with no run in progress, its paused runs included, or whose runs in progress each wait on a
+    // with no potentially live turn, or whose runs in progress each wait on a
     // pending stop of their own, is not opened, so no process is started for work the person
     // stopped, and neither is a session the stop intent names. Answers the runs the resume took, a
     // paused one among them staying paused, and the provider's refusal where it refused; a session

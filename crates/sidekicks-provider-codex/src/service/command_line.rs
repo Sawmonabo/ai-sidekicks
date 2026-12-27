@@ -1,8 +1,7 @@
 //! The command line a Codex service the daemon starts runs: the listener and the `-c` switches
 //! every conversation on it shares, which its kind decides; and the two command hooks the terminal
 //! service on the person's own Codex folder runs while the daemon's program dispatches its hook
-//! mode, which run that program. Each `-c` value is TOML, whose integers are 64-bit, so the holds
-//! below exceed what a JSON number keeps exactly.
+//! mode, which run that program.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,8 +23,8 @@ use crate::thread::settings::hook_rows::CodexHookRow;
 
 /// The hold of a daemon hook, 10^12 seconds, which no call outlasts and Codex runs without fault:
 /// a hook command's `timeout` on the terminal service, a hook row's on the account services, and
-/// the hooks entry's tool timeout, since Codex cuts a row's call at the smaller of the two; the
-/// code-mode yield takes the same hold in milliseconds, 10^15.
+/// the hooks entry's tool timeout, since Codex cuts a row's call at the smaller of the two.
+/// A cell can yield while its individual hooks keep waiting.
 pub(crate) const CODEX_HOOK_TIMEOUT: Duration = Duration::from_secs(1_000_000_000_000);
 
 /// How long a conversation no client holds stays loaded, so a moved one is free to resume soon.
@@ -145,10 +144,7 @@ pub(crate) fn read_terminal_service_hooks(
 /// the input's. A conversation on a managed account home gets its hooks from its own start, so no
 /// hook switch is composed here.
 pub(crate) fn compose_codex_service_arguments(input: &CodexServiceCommandLineInput) -> Vec<String> {
-    let mut overrides = vec![format!(
-        "features.code_mode.default_exec_yield_time_ms={}",
-        CODEX_HOOK_TIMEOUT.as_millis()
-    )];
+    let mut overrides = Vec::new();
     if matches!(
         input.kind,
         CodexServiceKind::Account | CodexServiceKind::Transient

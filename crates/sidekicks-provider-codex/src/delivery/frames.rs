@@ -194,6 +194,8 @@ pub(crate) struct CodexTurnMove {
 /// What one frame told the rest of the driver.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CodexFrameDispatch {
+    /// A tool finished on this conversation and turn. Its parallel calls may still be open.
+    pub(crate) tool_finished: Option<(String, String)>,
     /// A context-window failure awaiting the cut on the session's task.
     pub(crate) window_cut: Option<Box<crate::delivery::failure_cause::CodexWindowCut>>,
     /// The steers Codex took into a turn.

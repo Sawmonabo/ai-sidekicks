@@ -226,7 +226,7 @@ pub(crate) struct CodexSessionRecord {
     /// The newest steer sent on the conversation, settled either way; the next waits for it, so
     /// steers reach Codex one at a time in the order they were handed over.
     pub(crate) last_steer_send: Option<Shared<BoxFuture<'static, ()>>>,
-    /// Runs asked to pause whose turn has a step in flight, by that turn's id.
+    /// Lead turns awaiting or holding a tool hook, until Continue, stop or turn end.
     pub(crate) pause_run_id_by_turn_id: HashMap<String, RunId>,
     /// Turns Codex continued a lead's cut work in while the lead waited on the person: each ends
     /// as the daemon's, never its run's, until a steer of the person's words reaches it. A helper
@@ -450,6 +450,11 @@ impl CodexSessionRecord {
             }
         }
         Some(proxy)
+    }
+
+    /// A daemon tool hook on this conversation or a verified service command hook.
+    pub(crate) fn has_tool_hooks(&self) -> bool {
+        self.has_daemon_hook_rows || self.service.hook_commands().is_some()
     }
 
     /// The run of the live turn `turn_id`, if it is live.

@@ -18,6 +18,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::record_reading::WrittenItems;
 use sidekicks_provider::driver::session_control::ResumedRunHalt;
+use sidekicks_std::mutex_lock::lock;
 use tokio::time::Instant;
 
 use crate::delivery::frames::CodexFrameDelivery;
@@ -267,7 +268,10 @@ impl CodexResumedDeliveryHold {
             }
         }
         if let Some(turn) = turn {
-            record.pause_run_id_by_turn_id.remove(&turn);
+            if thread == record.thread_id {
+                record.pause_run_id_by_turn_id.remove(&turn);
+                lock(&routes.helper_holds).forget_turn(session_id, &thread, &turn);
+            }
             record.held_continuation_turn_ids.insert(turn);
         }
         Ok(interrupted)

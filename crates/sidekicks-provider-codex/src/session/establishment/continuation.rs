@@ -4,8 +4,8 @@
 //! turn, as Codex's own recovery does for itself; the run then answers still running. On a service
 //! the daemon only joined, Codex continued the cut turn itself before the daemon came back and
 //! sends it no start of that turn, so the daemon ends the cut turns in the log and holds the turn
-//! the resume's page shows continuing them as the run's next, marked to pause at its next step
-//! end where the lead was pausing, or ended as the pause's turn where it is already over. A lead
+//! the resume's page shows continuing them as the run's next, held at its next tool hook
+//! where the lead was pausing, or ended as the pause's turn where it is already over. A lead
 //! held on the person is not continued at the start, nor a pausing lead on its own service.
 //! A joined service's continuation of a lead held on the person is marked held, so its end is
 //! written as the daemon's and the lead keeps waiting for the person's answer.
@@ -44,6 +44,7 @@ use super::CodexSessionEstablishment;
 use super::answer_steer::{CodexAnswerSteer, CodexAnswerTarget};
 use super::resumed_thread::{CodexResumedThread, ReopenTarget};
 use crate::app_server_protocol::{TURN_START_METHOD, TurnItemsView};
+use crate::run::control::record::arm_lead_pause;
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::start::record::{
     CodexAcceptedRunTurn, CodexTurnAuthority, CodexTurnRequest, CodexTurnStartOutcome,
@@ -161,11 +162,13 @@ impl CodexSessionEstablishment {
             record.session_id,
             self.dependencies.continue_given_back.port(),
         );
-        let mut continued = Continuations::default();
-        if !record.service.kind().is_daemons_own() {
-            continued.runs = self
+        let mut continued = Continuations {
+            runs: self
                 .adopt_continued_turns(record, live_runs, resumed, binding)
-                .await;
+                .await,
+            ..Continuations::default()
+        };
+        if !record.service.kind().is_daemons_own() {
             return continued;
         }
         // A thread not idle would fold the turn into the one it runs.
@@ -390,20 +393,10 @@ impl CodexSessionEstablishment {
         answer_steer
     }
 
-    // Adopts, on a service the daemon only joined, the turn Codex continued each lead's cut turns
-    // in before the daemon came back, since Codex sends a client that joins later no start of
-    // it: a lead with no parent, running, pausing or waiting on the person, whose continuation the
-    // resume's page shows. A continuation still running ends the cut turns in the log, is held as
-    // the run's turn on `binding` and opened after their end, and answers `StillRunning`; a
-    // pausing lead's is marked to pause at its next step end, as the pause asked of it would. One
-    // already over, on a running or waiting lead with no stop pending, is held unopened, so its
-    // listed end, routed as the session opens, opens it and ends the run, and answers
-    // `EndedByProvider`; on a pausing lead it is opened as the pause's turn, so its listed end
-    // pauses the run. A lead held on the person, its own ask or a helper's beneath it, has its
-    // continuation marked held, so either end of it, live or listed, is written as the daemon's
-    // and leaves the run waiting for the answer: one already over answers `Waiting`. A stopping
-    // lead's ended continuation, a run whose cut turn's end could not be written, and a lead with
-    // no continuation are not taken.
+    // A joined service can have continued a cut turn before the daemon returned. Match
+    // the original root and restore the hold before binding a running continuation.
+    // A lead waiting for an answer keeps its wait even if the continuation already ended.
+    // A paused lead with no continuation keeps its pause and owes the cut work on Continue.
     async fn adopt_continued_turns(
         &self,
         record: &mut CodexSessionRecord,
@@ -418,6 +411,7 @@ impl CodexSessionEstablishment {
             return Vec::new();
         }
         let run_routes = &self.dependencies.run_routes;
+        let joined = !record.service.kind().is_daemons_own();
         let mut continued = Vec::new();
         for run in live_runs {
             let is_lead = run.is_lead();
@@ -425,16 +419,23 @@ impl CodexSessionEstablishment {
                 run.run_state,
                 RunState::Running
                     | RunState::Pausing
+                    | RunState::Paused
                     | RunState::WaitingForApproval
                     | RunState::WaitingForInput
             );
-            if !is_lead || !is_live {
+            if !is_lead || !is_live || (!joined && run.run_state != RunState::Paused) {
                 continue;
             }
             let Some(cut) = read_cut_turns(run, &resumed.listed_turns) else {
                 continue;
             };
-            let Some(continuation) = find_continuation_turn(run, &cut, resumed) else {
+            let continuation = joined
+                .then(|| find_continuation_turn(run, &cut, resumed))
+                .flatten();
+            let Some(continuation) = continuation else {
+                if run.run_state == RunState::Paused && !run.is_stopping {
+                    self.end_cut_turns(record, run, &cut.turn_numbers).await;
+                }
                 continue;
             };
             let is_running = is_codex_turn_in_progress(&continuation.turn);
@@ -445,6 +446,12 @@ impl CodexSessionEstablishment {
             {
                 continue;
             }
+            if is_running
+                && matches!(run.run_state, RunState::Pausing | RunState::Paused)
+                && !run.is_stopping
+            {
+                arm_lead_pause(record, run_routes, &continuation.id, run.run_id, false);
+            }
             run_routes.add_active_turn(record, continuation.id.clone(), run.run_id);
             run_routes.bind_run(run.run_id, record.session_id);
             run_routes.bind_run_delivery(run.run_id, binding.clone());
@@ -454,11 +461,6 @@ impl CodexSessionEstablishment {
                     .insert(continuation.id.clone());
             }
             let turn = if is_running {
-                if run.run_state == RunState::Pausing {
-                    record
-                        .pause_run_id_by_turn_id
-                        .insert(continuation.id.clone(), run.run_id);
-                }
                 self.dependencies
                     .delivery
                     .open_started_turn(record, &continuation.id)

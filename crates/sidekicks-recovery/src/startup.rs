@@ -3,7 +3,7 @@
 //! restart left in every session, and records the pass on the service's own session. A session
 //! whose runs were in progress has them re-armed from the log and its conversation resumed through
 //! the provider sessions, which settle each run the resume names as the provider answers for it;
-//! every other session is not opened, a session whose live runs are all paused among them. Before
+//! a paused lead needs this check only for a turn its provider could have kept running. Before
 //! any session resumes, the calls each session held in the background are settled through the
 //! provider sessions, a stale session's once it is rebuilt. The runs no resume took are then
 //! settled: failed as no provider session came back, or with the provider's own words where it

@@ -274,13 +274,6 @@ pub(crate) enum CodexTransportDiagnostic {
         /// The item.
         item_id: String,
     },
-    /// A pause's interrupt at the step boundary failed, so the turn runs on until its own end.
-    PauseInterruptFailed {
-        /// The conversation.
-        thread_id: String,
-        /// The interrupt's failure.
-        error: DiagnosticCause,
-    },
     /// The account read that classifies a failed resume failed, so the resume needs recovery.
     ResumeAuthClassificationFailed {
         /// The read's failure.
@@ -519,11 +512,6 @@ impl CodexTransportDiagnostic {
                 None,
                 "the item's final text does not continue its streamed pieces, which stand",
                 [("threadId", json!(thread_id)), ("itemId", json!(item_id))],
-            ),
-            Self::PauseInterruptFailed { thread_id, error } => tracing::warn!(
-                thread_id = thread_id.as_str(),
-                error = &**error as &(dyn Error + 'static),
-                "a Codex pause's interrupt failed; the turn runs on"
             ),
             Self::ResumeAuthClassificationFailed { error } => tracing::warn!(
                 error = &**error as &(dyn Error + 'static),
