@@ -39,6 +39,7 @@ use secrecy::{ExposeSecret as _, SecretBox, SecretString};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
@@ -541,7 +542,10 @@ impl McpCredentialStore {
         if held.grant.is_none() {
             Arc::make_mut(&mut held).grant = Some(mint_uuid_v7());
             if let Err(error) = self.write_held(&held).await {
-                tracing::warn!(%error, "the tool server's sign-in identity could not be saved");
+                tracing::warn!(
+                    error = &RedactedError::new(&error) as &(dyn std::error::Error + 'static),
+                    "the tool server's sign-in identity could not be saved"
+                );
             }
             *state = HeldState::Read(Some(Arc::clone(&held)));
         }

@@ -44,6 +44,7 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::sign_in_attempt::{SignInAttemptCancelStatus, SignInCodeSubmitStatus};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::random_hex::random_hex;
@@ -451,7 +452,10 @@ impl AccountsInFlight {
         {
             // Local media has ended even if the provider missed the stop. The new default
             // already committed, so continue the account move and never replay the change.
-            tracing::warn!(%error, "could not confirm the previous account's voice stop");
+            tracing::warn!(
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "could not confirm the previous account's voice stop"
+            );
         }
     }
 

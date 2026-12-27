@@ -2,9 +2,11 @@
 //! URL queries, absolute paths and the cap on length, shared by a workspace's `lastError`, the
 //! error responses, the crash reports and a provider's failure text.
 
+use std::error::Error;
 use std::sync::LazyLock;
 
 use regex::{Captures, NoExpand, Regex};
+use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::wire::text::ECMASCRIPT_WHITESPACE_CLASS;
 use sidekicks_std::text_cut::cut_to_code_points;
 
@@ -123,6 +125,42 @@ pub static DRIVE_PATH: LazyLock<Regex> = LazyLock::new(|| {
         .expect("the pattern is a valid regex")
 });
 
+/// A diagnostic for tracing. Both the message and every source use the sign-in scrub so the
+/// logger can follow the chain without seeing the original provider or keychain failure.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct RedactedError {
+    message: String,
+    #[source]
+    source: Option<Box<Self>>,
+}
+
+impl RedactedError {
+    /// Copies the error and its causes, bounding even a cyclic source chain.
+    pub fn new(error: &(dyn Error + 'static)) -> Self {
+        const MAX_CAUSES: usize = 32;
+        Self::copy_chain(error, MAX_CAUSES)
+    }
+
+    fn copy_chain(error: &(dyn Error + 'static), remaining: usize) -> Self {
+        let message = sanitize_sign_in_failure_reason(
+            &error.to_string().replace('\0', ""),
+            ERROR_MESSAGE_MAX_LEN,
+        );
+        let source = error.source().map(|cause| {
+            Box::new(if remaining == 0 {
+                Self {
+                    message: TRUNCATION_MARKER.to_owned(),
+                    source: None,
+                }
+            } else {
+                Self::copy_chain(cause, remaining - 1)
+            })
+        });
+        Self { message, source }
+    }
+}
+
 /// `raw_detail` with its credential material replaced by `***`. Redacting too much is the
 /// accepted direction (`token: not found` becomes `token: ***`); redacting too little would put a
 /// live credential on the wire.
@@ -219,10 +257,7 @@ pub fn sanitize_sign_in_failure_reason(raw: &str, max_code_points: usize) -> Str
 
 /// `error` and each of its causes joined by `: `, any NUL dropped, then made safe as
 /// [`sanitize_failure_reason`] makes a failure text and capped at `max_code_points`.
-pub fn sanitize_failure_chain(
-    error: &(dyn std::error::Error + 'static),
-    max_code_points: usize,
-) -> String {
+pub fn sanitize_failure_chain(error: &(dyn Error + 'static), max_code_points: usize) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
     while let Some(cause) = source {

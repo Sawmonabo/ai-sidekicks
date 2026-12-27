@@ -1,11 +1,13 @@
 //! Follow the terminal installation on a live distribution, including custom provider homes.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::wsl::request_if_running;
 use sidekicks_provider::driver::plugin::{PluginInventory, ProviderPlugins};
@@ -85,7 +87,12 @@ impl SkillLibrary {
             match result {
                 Ok(modified) => changed |= modified,
                 Err(error) => {
-                    tracing::warn!(%error,provider=id.as_str(),distro=home.place.distro.as_str(),"Cannot refresh installed plugins")
+                    tracing::warn!(
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        provider = id.as_str(),
+                        distro = home.place.distro.as_str(),
+                        "Cannot refresh installed plugins"
+                    );
                 }
             }
         }

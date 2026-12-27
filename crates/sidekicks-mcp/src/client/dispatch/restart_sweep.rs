@@ -16,6 +16,7 @@ use std::sync::{Arc, Weak};
 use rusqlite::Connection;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -264,7 +265,10 @@ async fn sweep_receipt(
             .complete_at_session_close(receipt_id, dispatched.outcome)
             .await
         {
-            tracing::warn!(%error, "a closed session's background call could not be settled");
+            tracing::warn!(
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "a closed session's background call could not be settled"
+            );
         }
         return;
     }

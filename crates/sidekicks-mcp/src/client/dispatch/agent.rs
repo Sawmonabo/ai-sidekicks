@@ -1,6 +1,7 @@
 //! Agent tool calls use the same receipt and task follow as workflow calls. Their caller
 //! decides whether the result goes back inline or is owed a notification.
 
+use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +16,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::callback_tools::tasks::BackgroundResult;
 use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::port::tool_call_status_publisher::ToolCallStatusPublisher;
@@ -340,7 +342,10 @@ fn canceled() -> ErrorData {
 }
 
 fn write_failed(error: sidekicks_store::database::writer::WriteError) -> ErrorData {
-    tracing::error!(%error, "the tool call receipt could not be written");
+    tracing::error!(
+        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+        "the tool call receipt could not be written"
+    );
     ErrorData::internal_error("The tool call receipt could not be written", None)
 }
 
@@ -637,7 +642,10 @@ impl AgentDispatch {
             && !receipt.0.background.load(Ordering::Acquire)
             && let Err(error) = receipt.complete().await
         {
-            tracing::error!(%error, "a disconnected call could not be settled");
+            tracing::error!(
+                error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                "a disconnected call could not be settled"
+            );
         }
     }
 }

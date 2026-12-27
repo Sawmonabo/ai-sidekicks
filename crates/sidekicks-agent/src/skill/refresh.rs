@@ -1,10 +1,12 @@
 //! One watch cursor consumes the latest complete list. A busy driver accumulates one pending
 //! revision, and sessions compare the revision of their own pack before doing any work.
 
+use std::error::Error;
 use std::sync::{Arc, Weak};
 
 use futures::future::join_all;
 use sidekicks_contracts::skill::SkillListResponse;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::HandlerError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -48,19 +50,29 @@ pub(crate) async fn watch_changes(
                     None => Err(internal("The registry stopped.")),
                 };
                 if let Err(error) = definitions {
-                    tracing::error!(%error, "Could not refresh saved agents");
+                    tracing::error!(
+                        error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                        "Could not refresh saved agents"
+                    );
                     failure.get_or_insert(error);
                 }
             }
             // Deliver successful edits even if another file failed. Changes made during a
             // driver call stay pending, and neither registry lock crosses the call.
             changed.borrow_and_update();
-            let deliveries = library.providers().drivers().map(|(provider, driver)| async move {
-                driver.refresh_skills(force_reload).await.map_err(|error| {
-                    tracing::error!(%provider, %error, "Could not refresh the running sessions' packs");
-                    internal(error)
-                })
-            });
+            let deliveries = library
+                .providers()
+                .drivers()
+                .map(|(provider, driver)| async move {
+                    driver.refresh_skills(force_reload).await.map_err(|error| {
+                        tracing::error!(
+                            %provider,
+                            error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                            "Could not refresh the running sessions' packs"
+                        );
+                        internal(error)
+                    })
+                });
             for result in join_all(deliveries).await {
                 if let Err(error) = result {
                     failure.get_or_insert(error);
@@ -93,7 +105,10 @@ pub(super) async fn observe_providers(
                 break;
             };
             if let Err(error) = library.refresh(false).await {
-                tracing::error!(%error, "could not read updated provider skills");
+                tracing::error!(
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "could not read updated provider skills"
+                );
             }
         }
     };
