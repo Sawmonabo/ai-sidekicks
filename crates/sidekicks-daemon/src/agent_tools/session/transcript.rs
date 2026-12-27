@@ -28,8 +28,7 @@ impl SessionToolExecutor {
         {
             return Ok(None);
         }
-        let waiting = call.arguments.get("wait").and_then(Value::as_bool) == Some(true)
-            || (name == wait::DESCRIPTION.name && call.arguments.contains_key("sessions"));
+        let waiting = wait::registers_wait(name, &call.arguments);
         let row = SessionToolUpdatedPayload {
             run_id: call.run_id,
             tool_call_id: call.tool_call_id.clone(),

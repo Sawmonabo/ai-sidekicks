@@ -6,6 +6,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 
 use crate::tools::gate::CallbackToolGate;
@@ -43,6 +44,13 @@ pub struct SessionWaitArguments {
     )]
     #[schemars(with = "Vec<SessionReference>")]
     pub sessions: Option<Vec<SessionReference>>,
+}
+
+/// Whether this call registers a durable wait. Listing pending waits registers none.
+pub fn registers_wait(name: &str, arguments: &Map<String, Value>) -> bool {
+    (name == DESCRIPTION.name && arguments.contains_key("sessions"))
+        || ((name == super::send::DESCRIPTION.name || name == super::start::DESCRIPTION.name)
+            && arguments.get("wait").and_then(Value::as_bool) == Some(true))
 }
 
 /// The refusal to wait on the calling session itself, a turn that would wait on its own end.

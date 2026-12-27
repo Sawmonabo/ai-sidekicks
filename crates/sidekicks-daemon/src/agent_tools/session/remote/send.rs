@@ -170,11 +170,12 @@ impl SessionToolExecutor {
                 .as_mut()
                 .and_then(|held| held.ticket.registration.take()),
         };
-        settle_action(call, move |cancel| async move {
+        let ticket = settle_action(call, move |cancel| async move {
             messages
                 .admit_outbound(submission, cancel)
                 .await
-                .map_err(send_error)
+                .map_err(send_error)?;
+            Ok(ticket)
         })
         .await?;
         if let Some(ticket) = ticket {

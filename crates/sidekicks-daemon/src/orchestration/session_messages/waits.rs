@@ -15,7 +15,7 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_provider::driver::agent_tools::AgentToolWait;
-use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolStanding};
 use sidekicks_provider::driver::import::terminal::TurnPosition;
 use sidekicks_provider::driver::session_messages::{
     SessionWaitEnd, SessionWaitWording, TerminalTurn,
@@ -108,10 +108,11 @@ pub(super) struct Pending {
 /// The active subscriptions belonging to each waiting call.
 pub(super) type PendingCalls = Mutex<HashMap<WaitKey, Pending>>;
 
-/// A wait whose tool call still owns it. A closed response cancels the observation.
+/// A wait whose tool call still owns it. Withdrawal retires its durable observation.
 pub(crate) struct WaitTicket {
     key: WaitKey,
     owner: Weak<SessionMessageService>,
+    standing: Option<CallbackToolStanding>,
     held: Option<oneshot::Receiver<WaitResult>>,
     names: Vec<String>,
     /// Only a successful send writes its wait. A standalone wait is already registered.
@@ -124,6 +125,24 @@ pub(crate) struct WaitTicket {
 impl WaitTicket {
     /// Transfer an immediate answer's wait to the daemon, or hold until the first outcome.
     pub(crate) async fn answer(mut self) -> WaitResult {
+        if let Some(caller) = self.standing.clone() {
+            tokio::select! {
+                biased;
+                () = caller.until_lost() => {
+                    if let Some((service, wake)) = self.detach() {
+                        let key = &self.key;
+                        service.waits.remove_call(&key.0, &key.1, key.2, wake).await?;
+                    }
+                    Err(SessionSendError::Denied)
+                }
+                result = self.receive() => result,
+            }
+        } else {
+            self.receive().await
+        }
+    }
+
+    async fn receive(&mut self) -> WaitResult {
         if let Some(target) = self.after_send.take()
             && let Some(service) = self.owner.upgrade()
         {
@@ -146,35 +165,44 @@ impl WaitTicket {
         self.attached = false;
         result
     }
+
+    // A committed winner can have replaced the ticket's first target. The guarded
+    // delete must name that winner even if its selection is still in the writer.
+    fn detach(&mut self) -> Option<(Arc<SessionMessageService>, QueueItemId)> {
+        if !std::mem::take(&mut self.attached) {
+            return None;
+        }
+        let service = self.owner.upgrade()?;
+        let pending = service.take_call(&self.key, self.wake)?;
+        pending.stop.cancel();
+        // A shutdown alone leaves the wait for recovery. A withdrawal that already
+        // won still removes it, even when the service is starting to stop.
+        if service.stop.is_cancelled()
+            && !self
+                .standing
+                .as_ref()
+                .is_some_and(CallbackToolStanding::is_withdrawn)
+        {
+            return None;
+        }
+        let wake = pending.winner.map_or(self.wake, |(id, _)| id);
+        Some((service, wake))
+    }
 }
 
 impl Drop for WaitTicket {
     fn drop(&mut self) {
-        if !self.attached {
-            return;
-        }
-        let Some(service) = self.owner.upgrade() else {
+        let Some((service, wake)) = self.detach() else {
             return;
         };
-        let key = self.key.clone();
-        let wake = self.wake;
-        if let Some(pending) = service.take_call(&key, wake) {
-            pending.stop.cancel();
-            let wake = pending.winner.map_or(wake, |(id, _)| id);
-            if !service.stop.is_cancelled() {
-                tokio::spawn(async move {
-                    // The caller can disappear during a handoff. If already accepted,
-                    // remove the registration only after its receipt has committed.
-                    let _delivery = service.deliveries.acquire(key.0).await;
-                    if let Err(error) = service.waits.remove_call(&key.0, &key.1, key.2, wake).await
-                    {
-                        tracing::error!(
-                            error = &error as &(dyn std::error::Error + 'static),
-                            "canceling a session wait failed"
-                        );
-                    }
-                });
-            }
+        let key = &self.key;
+        // A dropped terminal task has no response to hold. Queue before returning
+        // so the writer drains this removal in order with the registration.
+        if let Err(error) = service.waits.enqueue_removal(&key.0, &key.1, key.2, wake) {
+            tracing::error!(
+                error = &error as &(dyn std::error::Error + 'static),
+                "canceling a session wait failed"
+            );
         }
     }
 }
@@ -203,6 +231,14 @@ impl SessionMessageService {
         };
         let stop = self.stop.child_token();
         let child = self.child_wait(&key, first.wake_id).await?;
+        if stop.is_cancelled()
+            || call
+                .standing
+                .as_ref()
+                .is_some_and(|caller| !caller.is_current())
+        {
+            return Err(SessionSendError::Denied);
+        }
         {
             let mut pending = lock(&self.pending);
             let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(key.clone())
@@ -222,6 +258,7 @@ impl SessionMessageService {
         let ticket = WaitTicket {
             key: key.clone(),
             owner: self.own.clone(),
+            standing: call.standing.clone(),
             held,
             names: targets.iter().map(|target| target.name.clone()).collect(),
             wake: first.wake_id,
@@ -233,8 +270,14 @@ impl SessionMessageService {
             self.waits
                 .record(&key.0, &key.1, form, targets, call.terminal.is_some())
                 .await?;
-            for target in targets {
-                self.follow(key.clone(), stop.clone(), target.clone(), None, false);
+            if !call
+                .standing
+                .as_ref()
+                .is_some_and(CallbackToolStanding::is_withdrawn)
+            {
+                for target in targets {
+                    self.follow(key.clone(), stop.clone(), target.clone(), None, false);
+                }
             }
         }
         Ok(ticket)

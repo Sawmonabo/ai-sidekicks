@@ -23,7 +23,8 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{closed_word, text_column};
-use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::database::writer::messages::WriteJob;
+use sidekicks_store::database::writer::{DatabaseWriter, PendingWrite};
 
 use crate::directory::lookups::session_exists_statement;
 use crate::messaging::SessionMessagingError;
@@ -310,36 +311,46 @@ impl SessionWaitStore {
         self.read_waits(SELECT_EVERY_SQL, None).await
     }
 
-    /// Removes every row of `session_id`'s call `tool_call_id`, once it is answered or canceled,
-    /// and answers how many it removed. Fails with [`SessionMessagingError::Write`] when the write
-    /// is not kept.
+    /// Removes every row of this exact call once it is answered or canceled. Fails with
+    /// [`SessionMessagingError::Write`] when the write is not kept.
     pub async fn remove_call(
         &self,
         session_id: &SessionId,
         tool_call_id: &ToolCallId,
         caller_run: Option<RunId>,
         wake: QueueItemId,
-    ) -> Result<usize, SessionMessagingError> {
-        let mut results = self
-            .writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(DELETE_CALL_SQL),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@sessionId", session_id.text().as_str()),
-                    text_binding("@toolCallId", tool_call_id.as_str()),
-                    nullable_text_binding(
-                        "@callerRun",
-                        caller_run.map(|id| id.to_string()).as_deref(),
-                    ),
-                    text_binding("@wake", wake.text().as_str()),
-                ]),
-                expected_row_count: None,
-            }])
+    ) -> Result<(), SessionMessagingError> {
+        self.enqueue_removal(session_id, tool_call_id, caller_run, wake)?
             .await?;
-        Ok(results
-            .pop()
-            .expect("a committed write answers for its one statement")
-            .row_count)
+        Ok(())
+    }
+
+    /// Queue the same guarded removal synchronously when no caller remains to await it.
+    /// Fails immediately when the writer cannot accept the request.
+    pub fn enqueue_removal(
+        &self,
+        session_id: &SessionId,
+        tool_call_id: &ToolCallId,
+        caller_run: Option<RunId>,
+        wake: QueueItemId,
+    ) -> Result<PendingWrite, SessionMessagingError> {
+        let statement = WriteStatement {
+            sql: Cow::Borrowed(DELETE_CALL_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", session_id.text().as_str()),
+                text_binding("@toolCallId", tool_call_id.as_str()),
+                nullable_text_binding("@callerRun", caller_run.map(|id| id.to_string()).as_deref()),
+                text_binding("@wake", wake.text().as_str()),
+            ]),
+            expected_row_count: None,
+        };
+        Ok(self.writer.enqueue(
+            WriteJob {
+                statements: vec![statement],
+                events: Vec::new(),
+            },
+            None,
+        )?)
     }
 
     // The waits `sql` selects, its `@sessionId` bound to `session_id` where it takes one.

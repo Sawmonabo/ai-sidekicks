@@ -116,10 +116,16 @@ impl AgentTool {
     }
 
     /// Withdrawal belongs to just one owner after approval.
-    pub(super) fn execution(&self) -> CallbackExecution {
+    pub(super) fn execution(&self, request: &CallToolRequestParams) -> CallbackExecution {
         let name = self.description.name;
+        // A waiting call must retire its durable registration before it answers withdrawal.
+        let waiting = request
+            .arguments
+            .as_ref()
+            .is_some_and(|arguments| wait::registers_wait(name, arguments));
         if name == super::bridge::ATTACHED_TOOL.description.name
             || (name != AGENT_LIST && BRIDGE_TOOLS.contains(&name))
+            || waiting
         {
             CallbackExecution::Settle
         } else if CANCELABLE_SESSION_TOOLS.contains(&name) {

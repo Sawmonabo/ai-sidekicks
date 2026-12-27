@@ -90,7 +90,9 @@ impl AgentToolServer {
             .copied();
         let lifetime = Caller::new(
             &context,
-            tool.map_or(CallbackExecution::Cancelable, |tool| tool.execution()),
+            tool.map_or(CallbackExecution::Cancelable, |tool| {
+                tool.execution(&request)
+            }),
         );
         let answer = self.answer_call(&route, tool, request, &context, &lifetime);
         Self::hold_call(&route, &context, &lifetime, answer).await

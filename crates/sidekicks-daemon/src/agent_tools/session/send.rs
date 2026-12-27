@@ -224,14 +224,20 @@ impl SessionToolExecutor {
             .as_mut()
             .and_then(|waiting| waiting.ticket.registration.take());
         let terminal = call.terminal.clone();
-        let answer = super::settle_action(call, move |cancel| async move {
+        // Keep the ticket with the handoff. Even a terminal caller abandoned during
+        // delivery can only retire its wait after the receipt has settled.
+        let (answer, ticket) = super::settle_action(call, move |cancel| async move {
             let sender = ToolSender {
                 terminal,
                 cancel,
                 checkout,
                 wait,
             };
-            messages.send(send, Some(&sender)).await.map_err(send_error)
+            let answer = messages
+                .send(send, Some(&sender))
+                .await
+                .map_err(send_error)?;
+            Ok((answer, ticket))
         })
         .await?;
         drop(prompt.hold);
