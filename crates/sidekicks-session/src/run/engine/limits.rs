@@ -12,6 +12,7 @@ use std::sync::{Arc, LazyLock, Weak};
 use futures::future::join_all;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::machine::settings::ProviderKnobValues;
 use sidekicks_contracts::orchestration::InterruptReason;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::events::RunStateChangeState;
@@ -137,6 +138,20 @@ pub(super) fn limit_run_end(limit: RunLimit) -> RunStateEntry {
 }
 
 impl RunEngine {
+    /// Current provider settings for delegation. With provider defaults the
+    /// drivers need neither a session hold nor a tree read.
+    pub fn delegation_limits(&self) -> Option<ProviderKnobValues> {
+        let settings = self.live_settings.borrow();
+        let knobs = &settings.provider_knobs;
+        knobs
+            .as_map()
+            .values()
+            .any(|provider| {
+                provider.helpers_at_once_limit().is_some() || provider.helper_depth().is_some()
+            })
+            .then(|| knobs.clone())
+    }
+
     /// Stops `run_id` at the session's spend limit, the interrupt handed to the interventions
     /// service. Fails as the stop fails; the caller calls again at the next usage report, which
     /// sends the interrupt again unless the spend limit's interrupt of the run is still pending.

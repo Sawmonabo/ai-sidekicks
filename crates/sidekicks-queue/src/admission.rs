@@ -67,6 +67,7 @@ use crate::session_lock::QueueSessionLock;
 pub(crate) mod agent;
 pub(crate) mod compactions;
 mod continues;
+mod delegation;
 mod gate;
 pub(crate) mod next_lead_run;
 mod opening;
@@ -179,6 +180,7 @@ pub struct QueueAdmission {
     switches: PortRegistration<Arc<dyn AgentSwitchBoundary>>,
     spend: PortRegistration<Arc<dyn spend_hold::SpendHold>>,
     state: Mutex<AdmissionState>,
+    native_starts: delegation::NativeStarts,
     tasks: TaskTracker,
     // Each session's run and process changes, which a held compaction refused for now waits on.
     run_changes: SessionRunChanges,
@@ -198,6 +200,7 @@ impl QueueAdmission {
             switches: PortRegistration::new("agent switches"),
             spend: PortRegistration::new("session spend"),
             state: Mutex::new(AdmissionState::default()),
+            native_starts: Default::default(),
             tasks: TaskTracker::new(),
             run_changes: SessionRunChanges::default(),
             spend_changes: SessionRunChanges::default(),

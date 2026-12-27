@@ -22,17 +22,13 @@ pub(crate) fn bridge_listing(
     BridgeListing::for_spawn(
         legs.callback_tools.as_deref().unwrap_or_default(),
         |name| {
-            if name == AGENT_RUN
-                && matches!(legs.subagent_policy, Some(SubagentPolicy::Disabled {}))
-            {
-                return false;
-            }
-            scope.as_ref().is_none_or(|tools| {
-                tools.allows(&compose_tool_server_tool_name(
-                    DAEMON_TOOL_SERVER_NAME,
-                    name,
-                ))
-            })
+            SubagentPolicy::allows_callback(legs.subagent_policy.as_ref(), name)
+                && scope.as_ref().is_none_or(|tools| {
+                    tools.allows(&compose_tool_server_tool_name(
+                        DAEMON_TOOL_SERVER_NAME,
+                        name,
+                    ))
+                })
         },
         legs.agent_settings
             .as_ref()
@@ -72,7 +68,15 @@ pub(crate) async fn refresh_agents(
             )
             .await?;
     }
-    let agents = source.agents(session_id, DESCRIPTOR.provider_id()).await?;
+    let agents = if bridge_listing(legs, None)
+        .callbacks
+        .iter()
+        .any(|name| name == AGENT_RUN)
+    {
+        source.agents(session_id, DESCRIPTOR.provider_id()).await?
+    } else {
+        Vec::new()
+    };
     if !live.launch_held.update_agents(
         &live.requested_spawn.agent_pack,
         agents,

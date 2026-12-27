@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_provider::driver::native_helpers::{
     AGENT_CLOSE, AGENT_LIST, AGENT_MESSAGE, AGENT_RUN, AGENT_STOP, AGENT_WAIT, WORKFLOW_TOOL,
@@ -20,14 +21,14 @@ use super::session::ToolDescription;
 /// Longest wait for an answer or a steer, so a caller can keep taking messages.
 pub const AGENT_WAIT_MAX: Duration = Duration::from_secs(10);
 
-/// Starts a conversation by name, or a new task in one the caller already opened.
+/// Starts a saved or general-purpose subagent, or assigns another task to an open one.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 #[garde(custom(|arguments: &Self, (): &()| arguments.check_target()))]
 #[schemars(transform = require_target)]
 pub struct AgentRunArguments {
-    /// The agent's name, such as sidekicks:claude-reviewer.
+    /// One saved subagent reference. Supply exactly one of agent, provider or handle.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -35,7 +36,15 @@ pub struct AgentRunArguments {
     )]
     #[schemars(with = "String")]
     pub agent: Option<String>,
-    /// Give an agent from an earlier `agent_run` in this session a new task in the same conversation.
+    /// A different provider's id for a general-purpose subagent without a saved role.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    #[schemars(with = "ProviderId")]
+    pub provider: Option<ProviderId>,
+    /// Give a subagent from an earlier `agent_run` a new task in the same conversation.
     /// Use its handle to change `output_schema`. To only say more, use `agent_message`.
     #[serde(
         default,
@@ -54,7 +63,7 @@ pub struct AgentRunArguments {
     )]
     #[schemars(with = "ProviderToken")]
     pub model: Option<ProviderToken>,
-    /// Reasoning effort override for this run. Omit to use the definition's own.
+    /// Reasoning effort override for this run. Omit to use the target's default.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -62,8 +71,7 @@ pub struct AgentRunArguments {
     )]
     #[schemars(with = "ProviderToken")]
     pub effort: Option<ProviderToken>,
-    /// A JSON Schema the agent's final answer must fit. `agent_wait` then returns that object as the
-    /// output. Omit for a plain-text answer.
+    /// A JSON Schema for the answer returned by `agent_wait`. Omit for a plain-text answer.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -75,8 +83,13 @@ pub struct AgentRunArguments {
 
 impl AgentRunArguments {
     fn check_target(&self) -> garde::Result {
-        if self.agent.is_some() == self.handle.is_some() {
-            return Err(garde::Error::new("supply exactly one of agent or handle"));
+        if !matches!(
+            (&self.agent, &self.provider, &self.handle),
+            (Some(_), None, None) | (None, Some(_), None) | (None, None, Some(_))
+        ) {
+            return Err(garde::Error::new(
+                "supply exactly one of agent, provider or handle",
+            ));
         }
         Ok(())
     }
@@ -85,7 +98,7 @@ impl AgentRunArguments {
 fn require_target(schema: &mut Schema) {
     schema.insert(
         "oneOf".to_owned(),
-        json!([{"required":["agent"]},{"required":["handle"]}]),
+        json!([{"required":["agent"]},{"required":["provider"]},{"required":["handle"]}]),
     );
 }
 
@@ -142,7 +155,10 @@ pub const ATTACHED_TOOL: AgentTool = AgentTool::of::<WorkflowToolArguments>(
     ToolDescription {
         name: WORKFLOW_TOOL,
         summary: "Call a tool attached to this workflow step and wait for its result.",
-        body: r#"For a sidekick send {"task":"your complete request"} in input. For other tools send the input item."#,
+        body: concat!(
+            r#"For a subagent send {"task":"your complete request"} in input. "#,
+            "For other tools send the input item.",
+        ),
     },
     CallbackToolGate::Level,
 );
@@ -154,22 +170,28 @@ pub const TOOLS: [AgentTool; 6] = [
     AgentTool::of::<AgentRunArguments>(
         ToolDescription {
             name: AGENT_RUN,
-            summary: "Start an agent that runs on another provider, by its name, with a first \
-                      message. It answers at once with a handle. Get the answer with agent_wait.",
-            body: r#"{"agent": "sidekicks:claude-reviewer", "message": "Review the diff on this branch for security problems. Report each finding with its file and line."}
-{"agent": "sidekicks:claude-reviewer", "message": "List the files you would change.", "output_schema": {"type": "object", "properties": {"files": {"type": "array", "items": {"type": "string"}}}, "required": ["files"]}}
-
-The agent reads only the message you send, never your conversation, so make it self-contained and say what to send back. It works at this session's permission level, and the person sees it under you. Its provider, account and model come from its saved definition. Set model or effort only when asked.
-
-The agent keeps working between waits and after your turn ends. Use agent_stop to interrupt its work or agent_close to end its conversation."#,
+            summary: "Start a subagent on another provider when requested or configured. \
+                      Use your native subagent tools for ordinary delegation. For another task \
+                      in an existing conversation, use its handle.",
+            body: concat!(
+                "Choose one saved reference (agent), another provider's id (provider), or an ",
+                "open handle. A provider id uses that provider's defaults. A saved reference ",
+                "uses its own binding. Set model or effort only when asked.\n\n",
+                r#"{"handle":"h-3","message":"List files to change.","output_schema":{"#,
+                r#""type":"array","items":{"type":"string"}}}"#,
+                "\n\nSend a self-contained task. The subagent receives only your message. ",
+                "Use the returned handle with agent_wait for the answer. Work continues ",
+                "between waits and after your turn ends. Use agent_stop to interrupt it ",
+                "or agent_close to end its conversation.",
+            ),
         },
         CallbackToolGate::Level,
     ),
     AgentTool::of::<AgentMessageArguments>(
         ToolDescription {
             name: AGENT_MESSAGE,
-            summary: "Send a message to an agent you started with agent_run. While it works, the \
-                      message reaches it at its next step and steers what it is doing. After it has \
+            summary: "Send a message to a subagent you started with agent_run. While it works, the \
+                      message steers it at its next step. After it has \
                       finished, the message starts a new turn in the same conversation, with its \
                       memory intact.",
             body: "{\"handle\": \"h-3\", \"message\": \"Also check the token refresh path.\"}\n\n\
@@ -180,7 +202,7 @@ The agent keeps working between waits and after your turn ends. Use agent_stop t
     AgentTool::of::<AgentWaitArguments>(
         ToolDescription {
             name: AGENT_WAIT,
-            summary: "Wait for an agent you started with agent_run and get what it has produced. \
+            summary: "Wait for a subagent you started with agent_run and get what it has produced. \
                       Each call returns within 10 seconds with the agent still working and its \
                       output so far, or with how it ended and its answer.",
             body: "{\"handle\": \"h-3\"}\n\n\
@@ -193,7 +215,7 @@ The agent keeps working between waits and after your turn ends. Use agent_stop t
     AgentTool::of::<AgentHandleArguments>(
         ToolDescription {
             name: AGENT_STOP,
-            summary: "Stop what an agent you started is doing now. It keeps its conversation. \
+            summary: "Stop what a subagent you started is doing now. It keeps its conversation. \
                       agent_message gives it more work, agent_close ends it. Stopping never undoes \
                       anything it already did.",
             body: HANDLE_EXAMPLE,
@@ -203,7 +225,7 @@ The agent keeps working between waits and after your turn ends. Use agent_stop t
     AgentTool::of::<AgentHandleArguments>(
         ToolDescription {
             name: AGENT_CLOSE,
-            summary: "Close an agent you started once you no longer need it. Any work in progress \
+            summary: "Close a subagent you no longer need. Any work in progress \
                       stops and its conversation ends, so it can no longer be messaged.",
             body: HANDLE_EXAMPLE,
         },
@@ -212,8 +234,8 @@ The agent keeps working between waits and after your turn ends. Use agent_stop t
     AgentTool::of::<EmptyPayload>(
         ToolDescription {
             name: AGENT_LIST,
-            summary: "List the agents started with agent_run in this session that are still open.",
-            body: "Get each one's handle, name, and whether it is running, finished, interrupted or failed.",
+            summary: "List your open subagents started with agent_run.",
+            body: "Get each handle, name and status, including finished or interrupted work.",
         },
         CallbackToolGate::Read,
     ),

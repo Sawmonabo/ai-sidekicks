@@ -282,7 +282,7 @@ pub async fn resolve_agent(
         Some(stored) => (
             stored.fields.name.clone(),
             Some(AgentResolvedConfiguration {
-                resolved_from_definition_id: stored.definition_id,
+                resolved_from_definition_id: Some(stored.definition_id),
                 native_role: capture_native_role(providers, &stored)?,
                 native_access: stored.fields.native.map(|native| native.access),
                 resolved_binding: binding.clone(),
@@ -458,7 +458,7 @@ pub async fn check_agent_tools<'a>(
     if let Some(missing) = find_unlisted_tools(allowlist, descriptor, callbacks, &servers) {
         return Err(AgentResolutionError::Refused(
             WorkflowStepAgentResolutionRefusedDetails::AllowlistUnrealizable {
-                definition_id: Some(definition),
+                definition_id: definition,
                 tool_names: missing.tool_names,
                 supported_tool_names: missing.supported_tool_names,
             },

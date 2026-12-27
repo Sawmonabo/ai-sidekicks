@@ -146,13 +146,14 @@ impl CodexHookTools {
         agent
             .as_deref()
             .unwrap_or(self)
-            .answer_tool(event, call, run, token)
+            .answer_tool(service, event, call, run, token)
             .await
             .map_or_else(String::new, |answer| answer.to_hook_output(event))
     }
 
     async fn answer_tool(
         &self,
+        service: &CodexService,
         event: CodexHookEvent,
         call: CodexHookCall,
         run: Option<CodexHookRun>,
@@ -162,7 +163,26 @@ impl CodexHookTools {
             return (!token.is_cancelled())
                 .then(|| self.dispatch.deny_refused_helper(call, run_id));
         }
-        self.dispatch.answer(event, call, token).await
+        if event != CodexHookEvent::PreToolUse {
+            return self.dispatch.answer(event, call, token).await;
+        }
+        let input = match checked_input(event, call) {
+            Ok(input) => input,
+            Err(answer) => return (!token.is_cancelled()).then_some(answer),
+        };
+        let answer = self.dispatch.answer_checked(&input, token).await?;
+        if matches!(answer, CodexHookAnswer::Pass) {
+            tokio::select! {
+                biased;
+                () = token.cancelled() => return None,
+                result = self.routes.reserve_helper(service, &input, run) => {
+                    if let Err(reason) = result {
+                        return Some(CodexHookAnswer::Deny { reason });
+                    }
+                }
+            }
+        }
+        Some(answer)
     }
 
     /// The hooks entry a spawn of `session_id` on `service` opens, which reads the owner of each
@@ -418,7 +438,11 @@ impl HookToolServer for CodexSessionHookTools {
                 meta: call.meta,
             };
             if event == CodexHookEvent::PreToolUse {
-                return match self.tools.answer_tool(event, call, run, token).await {
+                return match self
+                    .tools
+                    .answer_tool(&self.service, event, call, run, token)
+                    .await
+                {
                     Some(answer) => HookToolAnswer::Answered(answer.to_hook_output(event)),
                     None => HookToolAnswer::Canceled,
                 };

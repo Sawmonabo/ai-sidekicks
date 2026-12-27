@@ -32,7 +32,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_ipc::not_found::session::session_not_found;
-use sidekicks_provider::driver::callback_tool::{BridgeScope, BridgeTarget};
+use sidekicks_provider::driver::callback_tool::BridgeScope;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
 use sidekicks_session::agent_tree::controls::ChildRunControlError;
@@ -46,8 +46,7 @@ use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::queue_store::limits::LimitRelease;
 use sidekicks_session::queue_store::{
-    BridgeTask, HelperFollowup, NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord,
-    QueueMessageBody,
+    HelperFollowup, NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::read::{RunStateReader, read_run_through};
@@ -66,24 +65,9 @@ use crate::recorder::{SendRoute, session_agent_queued};
 use crate::refusals::queue_item_not_found;
 use crate::send::{QueueSendItem, QueueSendMessage, SendTarget};
 
-/// A person's dispatch writes a user message. An agent's task comes from its tool call.
-pub enum AgentRunSender {
-    /// The person at this device.
-    Device(DeviceId),
-    /// A direct task admitted together with its conversation handle.
-    Bridge {
-        /// The instructions and per-task choices.
-        task: BridgeTask,
-        /// The original operation when its provider gave us a stable call id.
-        request_digest: Option<Sha256Hex>,
-        /// The approved saved destination, absent on an existing conversation.
-        destination: Option<Arc<BridgeTarget>>,
-        /// The tools available to this caller, if restricted.
-        scope: Option<Arc<BridgeScope>>,
-        /// The original calling turn and its permissions.
-        cancel: AppendCancellation,
-    },
-}
+mod start;
+pub use start::{AgentRunStart, BridgeRecipient};
+use start::{BridgeAdmission, check_destination};
 
 /// A message from a calling agent, addressed to an open conversation.
 pub struct BridgeMessage {
@@ -273,8 +257,7 @@ impl RunQueue {
             });
             let (_, saved) = self
                 .dispatch(
-                    request,
-                    AgentRunSender::Device(device_id),
+                    AgentRunStart::Device { request, device_id },
                     Some(ChildFollowup {
                         previous: run_id,
                         release,
@@ -441,48 +424,87 @@ impl RunQueue {
     /// instruction. A repeated call answers the run kept by the first write.
     pub async fn create_agent_run(
         &self,
-        request: AgentRunCreateRequest,
-        sender: AgentRunSender,
+        request: AgentRunStart,
     ) -> Result<AgentRunCreateResponse, QueueError> {
-        let (created, _) = self.dispatch(request, sender, None).await?;
+        let (created, _) = self.dispatch(request, None).await?;
         Ok(created)
     }
 
     async fn dispatch(
         &self,
-        request: AgentRunCreateRequest,
-        sender: AgentRunSender,
+        request: AgentRunStart,
         followup: Option<ChildFollowup>,
     ) -> Result<(AgentRunCreateResponse, QueueItemRecord), QueueError> {
-        let (session_id, target, definition, requested_parent, config, content, key) = match request
-        {
-            AgentRunCreateRequest::Agent(request) => (
-                request.session_id,
-                Some(request.target_agent_id),
-                None,
-                request.parent_run_id,
-                request.config,
-                request.content,
-                request.client_idempotency_key,
-            ),
-            AgentRunCreateRequest::Definition(request) => (
-                request.session_id,
-                None,
-                Some((request.target_definition_id, request.binding)),
-                request.parent_run_id,
-                request.config,
-                request.content,
-                request.client_idempotency_key,
-            ),
-        };
-        let key = match &sender {
-            AgentRunSender::Device(_) => SendKey::internal(key),
-            AgentRunSender::Bridge { request_digest, .. } => SendKey {
-                id: key,
-                digest: request_digest.clone(),
+        let (
+            session_id,
+            target,
+            definition,
+            requested_parent,
+            config,
+            content,
+            key,
+            device_id,
+            bridge,
+        ) = match request {
+            AgentRunStart::Device { request, device_id } => match request {
+                AgentRunCreateRequest::Agent(request) => (
+                    request.session_id,
+                    Some(request.target_agent_id),
+                    None,
+                    request.parent_run_id,
+                    request.config,
+                    request.content,
+                    SendKey::internal(request.client_idempotency_key),
+                    Some(device_id),
+                    None,
+                ),
+                AgentRunCreateRequest::Definition(request) => (
+                    request.session_id,
+                    None,
+                    Some((request.target_definition_id, request.binding)),
+                    request.parent_run_id,
+                    request.config,
+                    request.content,
+                    SendKey::internal(request.client_idempotency_key),
+                    Some(device_id),
+                    None,
+                ),
             },
+            AgentRunStart::Bridge {
+                session_id,
+                caller,
+                recipient,
+                message,
+                task,
+                scope,
+                cancel,
+            } => {
+                let (target, destination) = match recipient {
+                    BridgeRecipient::Open(id) => (Some(id), None),
+                    BridgeRecipient::New(destination) => (None, Some(destination)),
+                };
+                (
+                    session_id,
+                    target,
+                    None,
+                    Some(caller),
+                    None,
+                    message.content,
+                    SendKey {
+                        id: message.key,
+                        digest: message.request_digest,
+                    },
+                    None,
+                    Some(BridgeAdmission {
+                        task,
+                        destination,
+                        scope,
+                        cancel,
+                    }),
+                )
+            }
         };
-        let from_device = matches!(&sender, AgentRunSender::Device(_));
+        let from_device = device_id.is_some();
         if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
             return Ok(saved);
         }
@@ -492,27 +514,26 @@ impl RunQueue {
             requested_parent,
             target,
             definition,
-            &sender,
+            bridge.as_ref(),
             followup.as_ref().map(|followup| followup.previous),
         );
-        // Account, model and tool discovery can each suspend inside the resolver.
-        // Stop polling it on caller loss, but always settle an admitted queue write.
-        let prepared = match &sender {
-            AgentRunSender::Bridge { cancel, .. } => cancel
+        // Stop polling preparation on caller loss, but always settle an admitted queue write.
+        let prepared = match &bridge {
+            Some(grant) => grant
+                .cancel
                 .prepare(preparation)
                 .await
                 .ok_or(QueueError::Canceled)?,
-            AgentRunSender::Device(_) => preparation.await,
+            None => preparation.await,
         };
-        let (device_id, mut task, cancel, destination, scope) = match sender {
-            AgentRunSender::Device(id) => (Some(id), None, None, None, None),
-            AgentRunSender::Bridge {
-                task,
-                destination,
-                scope,
-                cancel,
-                ..
-            } => (None, Some(task), Some(cancel), destination, scope),
+        let (mut task, cancel, destination, scope) = match bridge {
+            Some(grant) => (
+                Some(grant.task),
+                Some(grant.cancel),
+                grant.destination,
+                grant.scope,
+            ),
+            None => (None, None, None, None),
         };
         let hold = self.session_lock.hold_checked(session_id).await?;
         if let Some(saved) = self.saved_dispatch(session_id, &key, from_device).await? {
@@ -527,6 +548,14 @@ impl RunQueue {
         {
             return Err(RunRefusal::NotFound { run_id: end.run_id }.into());
         }
+        let prepared = match prepared {
+            Ok((parent, dispatch)) => self
+                .admission
+                .check_child_start(&hold, parent, target)
+                .await
+                .map(|()| (parent, dispatch)),
+            Err(error) => Err(error),
+        };
         let (parent, dispatch) = match prepared {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -565,25 +594,6 @@ impl RunQueue {
             }
         };
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
-        if let Some(destination) = destination
-            && let Some(opening) = destination.picked_on
-        {
-            // The session lock spans this read and the child receipt. Concurrent
-            // calls cannot both spend the same choice before either commits.
-            let available = self
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    Ok::<_, QueueError>(QueueItemReader::new(reader).available_agent_pick(
-                        session_id,
-                        parent,
-                        &destination.agent,
-                    )?)
-                })
-                .await?;
-            if available != Some(opening) {
-                return Err(QueueError::Canceled);
-            }
-        }
         let cancel = match (scope, cancel) {
             (Some(scope), Some(cancel)) => {
                 Some(scope.guard(&self.providers, &dispatch.agent, cancel)?)
@@ -647,6 +657,9 @@ impl RunQueue {
         let attempted = item.id;
         if let QueueItemBody::Message(message) = &mut item.body {
             message.bridge_task = task.map(Box::new);
+        }
+        if let Some(destination) = destination {
+            check_destination(&self.pool, session_id, parent, &dispatch, destination).await?;
         }
         let saved = self
             .sends
@@ -734,7 +747,7 @@ impl RunQueue {
         requested_parent: Option<RunId>,
         target: Option<AgentId>,
         definition: Option<(AgentDefinitionId, Option<AgentBindingOverrides>)>,
-        sender: &AgentRunSender,
+        bridge: Option<&BridgeAdmission>,
         previous: Option<RunId>,
     ) -> Result<(RunId, Dispatch), QueueError> {
         let (parent, ancestry, agent) = self
@@ -785,57 +798,38 @@ impl RunQueue {
                 Ok((parent, ancestry, agent))
             })
             .await?;
-        let (task, destination, cancel, narrow) = match sender {
-            AgentRunSender::Bridge {
-                task,
-                destination,
-                cancel,
-                scope,
-                ..
-            } => (
-                Some(task),
-                destination.as_deref(),
-                Some(cancel),
-                scope.as_deref().filter(|_| target.is_none()),
-            ),
-            AgentRunSender::Device(_) => (None, None, None, None),
-        };
+        let cancel = bridge.map(|grant| &grant.cancel);
         QueueError::check_admission(cancel)?;
         let agent = if let Some(agent) = agent {
             agent
         } else {
-            let (definition, binding) =
-                definition.expect("a run without a live agent targets a definition");
-            let mut agent = resolve_agent(
-                &self.pool,
-                &self.providers,
-                if task.is_some() {
-                    let selected = &destination.ok_or(QueueError::Canceled)?.agent;
-                    if definition != selected.definition_id {
-                        return Err(QueueError::Canceled);
-                    }
-                    AgentResolutionTarget::Bridge(
-                        session_id,
-                        definition,
-                        selected.updated_at.clone(),
-                    )
-                } else {
-                    AgentResolutionTarget::Run(session_id, Some(definition))
-                },
-                binding,
-            )
-            .await
-            .map_err(AgentResolutionError::into_refusal)?
-            .agent;
-            QueueError::check_admission(cancel)?;
-            if destination
-                .is_some_and(|selected| selected.agent.provider != agent.binding.provider_name)
-            {
-                return Err(QueueError::Canceled);
-            }
+            let mut agent = if let Some(grant) = bridge {
+                grant
+                    .destination
+                    .as_ref()
+                    .ok_or(QueueError::Canceled)?
+                    .resolved
+                    .clone()
+            } else {
+                let (definition, binding) =
+                    definition.expect("a device names a live agent or a saved definition");
+                resolve_agent(
+                    &self.pool,
+                    &self.providers,
+                    AgentResolutionTarget::Run(session_id, Some(definition)),
+                    binding,
+                )
+                .await
+                .map_err(AgentResolutionError::into_refusal)?
+                .agent
+            };
             agent.ancestry = ancestry;
             agent
         };
+        let task = bridge.map(|grant| &grant.task);
+        let narrow = bridge
+            .filter(|_| target.is_none())
+            .and_then(|grant| grant.scope.as_deref());
         self.lost_folders
             .refuse_lost_folder(session_id, None)
             .await?;

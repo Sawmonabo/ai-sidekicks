@@ -576,8 +576,14 @@ pub struct AgentNativeRole {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentResolvedConfiguration {
-    /// The definition the agent came from.
-    pub resolved_from_definition_id: AgentDefinitionId,
+    /// Absent for a general-purpose subagent with a delegated tool restriction.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "AgentDefinitionId")]
+    pub resolved_from_definition_id: Option<AgentDefinitionId>,
     /// The binding it resolved to.
     pub resolved_binding: AgentProviderBinding,
     /// The definition's chosen hue, which the agent wears for the session's life.

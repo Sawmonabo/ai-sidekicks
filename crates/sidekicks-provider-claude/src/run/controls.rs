@@ -394,7 +394,10 @@ impl ClaudeRunControls {
             let is_hold_lost = answer_released_callbacks(
                 (
                     self.edit_checkpoint.port(),
-                    self.start.streams.get(session_id),
+                    self.start
+                        .streams
+                        .get(session_id)
+                        .map(|stream| (stream, &self.start)),
                 ),
                 &self.command_windows,
                 &*live.channel,

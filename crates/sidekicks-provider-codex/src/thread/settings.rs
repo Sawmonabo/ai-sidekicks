@@ -691,7 +691,7 @@ pub(crate) fn disable_web_search(config: &mut Map<String, Value>) {
     config.insert(key.to_owned(), json!(value));
 }
 
-// Codex counts the lead as one thread. It refuses zero, so disable the feature for no helpers.
+// V1 counts helpers. V2 and V3 count the lead too. Zero disables delegation.
 fn compose_helper_limit(policy: Option<&SubagentPolicy>) -> Map<String, Value> {
     let mut members = Map::new();
     match policy {
@@ -704,6 +704,10 @@ fn compose_helper_limit(policy: Option<&SubagentPolicy>) -> Map<String, Value> {
         }) => {
             let mut feature = json!({"enabled": true});
             if let Some(helpers) = helpers_at_once {
+                members.insert(
+                    "agents.max_concurrent_threads_per_session".to_owned(),
+                    json!(helpers.get()),
+                );
                 feature["max_concurrent_threads_per_session"] = json!(helpers.get() + 1);
             }
             members.insert("features.multi_agent_v2".to_owned(), feature);

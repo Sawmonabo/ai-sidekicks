@@ -88,7 +88,7 @@ mod agent_picks;
 pub mod answer_continue;
 mod cancel;
 mod child;
-pub use child::{AgentRunSender, BridgeMessage};
+pub use child::{AgentRunStart, BridgeMessage, BridgeRecipient};
 pub mod compaction;
 mod interrupt;
 mod lead_hold;

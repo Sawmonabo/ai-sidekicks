@@ -89,8 +89,7 @@ pub struct AgentSubscribeEntry {
     #[schemars(with = "crate::agent::provider_binding::AgentBindingSwitchPending")]
     #[garde(dive)]
     pub pending_switch: Option<crate::agent::provider_binding::AgentBindingSwitchPending>,
-    /// Present exactly when the agent started from a saved definition, which names it on
-    /// screen.
+    /// The saved definition or the tool restrictions applied to a general-purpose subagent.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

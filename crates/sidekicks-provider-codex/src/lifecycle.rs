@@ -298,7 +298,7 @@ impl CodexSessions {
         );
         let stopped_helpers = Arc::new(CodexStoppedHelpers::new(tasks.clone()));
         let run_routes = Arc::new(CodexRunRoutes::new(
-            Arc::clone(&ports.background_tasks),
+            ports,
             agent.as_ref().map(|agent| agent.agent_id),
         ));
         let runs = Arc::new(CodexEngineCallRuns::new(

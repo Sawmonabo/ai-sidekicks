@@ -164,6 +164,7 @@ impl CodexSessionEstablishment {
         let callbacks = crate::agent_list::CodexCallbackTools::new(
             params.callback_tools.as_deref(),
             &params.agent_pack,
+            composed.thread_settings.subagent_policy.as_ref(),
             params.agent_settings.as_ref(),
             params.on_mcp_server_status.clone(),
         );

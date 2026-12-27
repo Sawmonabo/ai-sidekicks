@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use sidekicks_contracts::agent::definition::ToolName;
+use sidekicks_contracts::agent::definition::{AgentResolvedConfiguration, ToolName};
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
@@ -68,11 +68,24 @@ impl BridgeScope {
         opening: &CreateSessionParams,
     ) -> Result<(), DomainError> {
         let selected = self.select(providers, agent, Some(opening))?;
-        let saved = agent
-            .resolved_configuration
-            .as_mut()
-            .ok_or_else(out_of_scope)?;
-        saved.tool_allowlist = Some(selected.tools);
+        let configuration =
+            agent
+                .resolved_configuration
+                .get_or_insert_with(|| AgentResolvedConfiguration {
+                    resolved_from_definition_id: None,
+                    resolved_binding: agent.binding.clone(),
+                    accent_hue: None,
+                    tool_allowlist: None,
+                    native_access: None,
+                    native_role: None,
+                    hooks: None,
+                    memory_scope: None,
+                    memory_name: None,
+                    turn_cap: None,
+                    instructions: String::new(),
+                    goal: None,
+                });
+        configuration.tool_allowlist = Some(selected.tools);
         Ok(())
     }
 
@@ -111,14 +124,10 @@ impl BridgeScope {
                     .all(|&(other, via)| via != effect || self.effects.contains(other))
         };
         let driver = providers.lookup(provider)?;
-        let saved = agent
-            .resolved_configuration
-            .as_ref()
-            .ok_or_else(out_of_scope)?;
-        let rules = saved.tool_allowlist.as_deref();
+        let saved = agent.resolved_configuration.as_ref();
+        let rules = saved.and_then(|configuration| configuration.tool_allowlist.as_deref());
         let native = saved
-            .native_access
-            .as_ref()
+            .and_then(|configuration| configuration.native_access.as_ref())
             .filter(|access| &access.provider_name == provider)
             .zip(driver.native_callback_selector());
         let registered = opening
@@ -135,7 +144,10 @@ impl BridgeScope {
                     selected.add(name);
                 }
             }
-            if let Some(role) = saved.native_role.as_ref().filter(|_| native.is_some()) {
+            if let Some(role) = saved
+                .and_then(|configuration| configuration.native_role.as_ref())
+                .filter(|_| native.is_some())
+            {
                 for name in role.servers.iter().flatten() {
                     if self.servers.iter().any(|binding| {
                         binding.server_name().as_str() == name.as_str() && (self.current)(binding)

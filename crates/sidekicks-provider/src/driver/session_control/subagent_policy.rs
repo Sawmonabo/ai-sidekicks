@@ -112,6 +112,13 @@ impl SubagentDefinition {
 }
 
 impl SubagentPolicy {
+    /// Zero hides new cross-provider starts. Calls controlling existing work
+    /// keep their own permissions and do not require an opening.
+    pub fn allows_callback(policy: Option<&Self>, name: &str) -> bool {
+        name != crate::driver::native_helpers::AGENT_RUN
+            || !matches!(policy, Some(Self::Disabled {}))
+    }
+
     /// Reads a newly enabled helper's index, keeping the instructions captured at launch.
     pub async fn enable_memory(
         &mut self,

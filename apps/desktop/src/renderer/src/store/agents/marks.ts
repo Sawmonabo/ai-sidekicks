@@ -49,7 +49,7 @@ export function indexChildMarks(
   if (agents.status === "served") {
     for (const agent of agents.agents) {
       const binding = agent.resolvedConfiguration;
-      if (binding === undefined) continue;
+      if (binding?.resolvedFromDefinitionId === undefined) continue;
       const definition = byId.get(binding.resolvedFromDefinitionId);
       byAgent.set(
         agent.agentId,

@@ -435,6 +435,7 @@ impl CodexSessionEstablishment {
                 CodexCallbackTools::new(
                     params.callback_tools.as_deref(),
                     &params.agent_pack,
+                    settings.subagent_policy.as_ref(),
                     settings.agent_settings.as_ref(),
                     params.on_mcp_server_status.clone(),
                 ),

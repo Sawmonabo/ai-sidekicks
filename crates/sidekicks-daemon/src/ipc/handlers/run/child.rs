@@ -19,7 +19,7 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_queue::service::AgentRunSender;
+use sidekicks_queue::service::AgentRunStart;
 use sidekicks_session::agent_tree::controls::ChildRunControls;
 use sidekicks_session::agent_tree::read::read_agent_tree;
 use sidekicks_session::budget::spend::read_session_spend;
@@ -67,7 +67,7 @@ pub(crate) fn register_child_run_controls(
         async move {
             let device_id = context.calling_device(AgentRunCreate::DESCRIPTOR.method)?;
             Ok(queue
-                .create_agent_run(request, AgentRunSender::Device(device_id))
+                .create_agent_run(AgentRunStart::Device { request, device_id })
                 .await?)
         }
         .boxed()

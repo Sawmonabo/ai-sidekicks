@@ -309,16 +309,18 @@ fn compose_opening(
                 .compose_opening(session_id, lead, provider_account_id, tool_servers)
                 .await?;
             let providers = providers.ok_or("the provider registry has stopped")?;
-            opening.create_params.agent_pack = providers
-                .session_packs
-                .require_port()?
-                .agents(session_id, opening.provider.clone())
-                .await?;
             if let Some(sidekicks_provider::driver::session_control::SubagentPolicy::Enabled {
                 definitions,
                 ..
             }) = &mut opening.create_params.subagent_policy
             {
+                if opening.create_params.callback_tools.iter().flatten().any(|tool| tool.name == sidekicks_provider::driver::native_helpers::AGENT_RUN) {
+                    opening.create_params.agent_pack = providers
+                        .session_packs
+                        .require_port()?
+                        .agents(session_id, opening.provider.clone())
+                        .await?;
+                }
                 *definitions =
                     sidekicks_session::directory::provider_port::agents::read_spawn_subagent_definitions(
                         &reads,

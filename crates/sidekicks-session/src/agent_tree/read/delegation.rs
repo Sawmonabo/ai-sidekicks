@@ -1,0 +1,165 @@
+//! Admission against the session's live tree. Native helpers share their
+//! caller's provider. A bridge child adds a provider and keeps its ancestors.
+
+use std::collections::{HashMap, HashSet};
+
+use rusqlite::Connection;
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::tree::AgentTreeMember;
+use sidekicks_contracts::machine::settings::ProviderKnobValues;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::run_control::NativeHelperStart;
+
+use super::{AgentTreeReadError, AncestryWalk, SessionTree};
+use crate::agents::projection::read_agent_row;
+use crate::run::agent::{RunAgentReader, read_session_lead};
+
+/// A start under the queue's session hold. Only a native call needs a place
+/// between permission and registration. Direct starts record their run under the hold.
+pub enum ChildStart {
+    /// A new conversation or another turn of an existing one.
+    Direct {
+        /// The caller's own run, including a native helper's run.
+        parent: RunId,
+        /// The existing conversation, if any.
+        target: Option<AgentId>,
+    },
+    /// A provider tool call about to be allowed.
+    Native(NativeHelperStart),
+}
+
+/// Whether this start needs a reservation, or why it cannot start.
+pub enum Capacity {
+    /// A running recipient or a start without a cap needs no reservation.
+    Unmetered,
+    /// A new helper may start.
+    Available,
+    /// An applicable limit was reached.
+    Full(&'static str),
+}
+
+/// Check the caller and each ancestor against the same snapshot as the
+/// currently running children. Fails if a required relationship cannot be read.
+pub fn child_capacity(
+    reader: &Connection,
+    session_id: SessionId,
+    read_bound: i64,
+    limits: &ProviderKnobValues,
+    pending: &[NativeHelperStart],
+    start: ChildStart,
+) -> Result<Capacity, AgentTreeReadError> {
+    let tree = SessionTree::read(reader, &session_id, read_bound)?;
+    let mut ancestry = AncestryWalk {
+        tree: &tree,
+        agents: RunAgentReader::new(reader),
+        session_id: &session_id,
+        agent_of_run: HashMap::new(),
+    };
+    let mut path = |parent| -> Result<_, AgentTreeReadError> {
+        if let Some(run_id) = parent {
+            return ancestry.run_ancestry(run_id);
+        }
+        let lead = read_session_lead(reader, &session_id, read_bound)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        Ok(vec![AgentTreeMember::Agent {
+            agent_id: lead.agent_id,
+        }])
+    };
+    let caller = path(match &start {
+        ChildStart::Direct { parent, .. } => Some(*parent),
+        ChildStart::Native(call) => call.parent,
+    })?;
+    let mut applying_exception =
+        matches!(&start, ChildStart::Native(call) if call.exempt_from_parallel_limit);
+    let mut remaining = HashMap::new();
+    let mut depth_exceeded = false;
+    for (index, member) in caller.iter().enumerate().rev() {
+        if let AgentTreeMember::Agent { agent_id } = member {
+            let agent = read_agent_row(reader, agent_id)?
+                .filter(|agent| agent.session_id == session_id)
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let knobs = limits.knobs_of(&agent.binding.provider_name);
+            if let Some(limit) = knobs.helpers_at_once_limit() {
+                if limit.get() == 0 && matches!(&start, ChildStart::Direct { .. }) {
+                    return Ok(Capacity::Full(
+                        "Sidekick delegation is turned off for this provider.",
+                    ));
+                }
+                if !applying_exception || limit.get() == 0 {
+                    remaining.insert(*agent_id, limit.get());
+                }
+            }
+            // A native exception never lifts a different conversation's cap.
+            applying_exception = false;
+            if let Some(depth) = knobs.helper_depth() {
+                depth_exceeded |= (caller.len() - index) as u64 > depth.get();
+            }
+        }
+    }
+    if remaining.is_empty() && !depth_exceeded {
+        return Ok(Capacity::Unmetered);
+    }
+
+    let mut count = |parents: Vec<AgentTreeMember>| {
+        for parent in parents {
+            if let AgentTreeMember::Agent { agent_id } = parent
+                && let Some(places) = remaining.get_mut(&agent_id)
+            {
+                *places = places.saturating_sub(1);
+            }
+        }
+    };
+    // Snapshot pending calls before reading the tree. A start recorded in
+    // between belongs to the tree alone, even if its run has already ended.
+    for call in pending {
+        if let Some(run_id) = call.parent
+            && tree.nodes.iter().enumerate().any(|(place, node)| {
+                node.start_call_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == call.call_id)
+                    && tree.carrying_run(place).ok() == Some(run_id)
+            })
+        {
+            continue;
+        }
+        count(path(call.parent)?);
+    }
+
+    // Repeated sends to one conversation can have multiple queued runs.
+    // Workflow steps have their own trees and do not consume a helper place.
+    let mut active = HashSet::new();
+    for (&run_id, run) in &tree.runs {
+        if run.state.is_terminal() || run.reached_by != Some(ChildRunProvenance::BridgeRun) {
+            continue;
+        }
+        let agent = ancestry.agents.read_agent(&session_id, &run_id)?;
+        if matches!(&start, ChildStart::Direct { target:Some(id), .. } if *id == agent) {
+            return Ok(Capacity::Unmetered);
+        }
+        if active.insert(agent) {
+            count(ancestry.run_ancestry(super::own_run_parent(run.parent_run_id)?)?);
+        }
+    }
+    for (place, node) in tree.nodes.iter().enumerate() {
+        if tree.run(node.own_run_id)?.state.is_terminal() {
+            continue;
+        }
+        if let ChildStart::Native(call) = &start
+            && let Some((provider, id)) = &call.recipient
+            && *provider == node.provider_name
+            && id == node.subagent_id.as_str()
+        {
+            return Ok(Capacity::Unmetered);
+        }
+        count(ancestry.node_ancestry(place)?);
+    }
+    Ok(if depth_exceeded {
+        Capacity::Full("This Sidekick has reached the maximum Sidekick depth.")
+    } else if remaining.values().any(|slots| *slots == 0) {
+        Capacity::Full("This session has reached its limit on parallel Sidekicks.")
+    } else {
+        Capacity::Available
+    })
+}

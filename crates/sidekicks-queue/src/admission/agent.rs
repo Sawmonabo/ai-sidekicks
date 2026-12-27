@@ -103,7 +103,8 @@ pub(crate) struct Dispatch {
     /// The account that will run it.
     pub(crate) account: ProviderAccountId,
     workflow_run_id: Option<WorkflowRunId>,
-    working_folder: PathBuf,
+    /// The directory used to prepare this exact opening.
+    pub(crate) working_folder: PathBuf,
     prepared: Arc<SessionProviderOpening>,
 }
 

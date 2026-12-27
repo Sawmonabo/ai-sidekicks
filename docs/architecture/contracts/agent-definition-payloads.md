@@ -203,7 +203,8 @@ type AgentHooks = Record<
 // tints the agent with the step its definition chose, read off the event that brought the agent in
 // rather than off a registry row that may since have moved.
 type AgentResolvedConfiguration = {
-  resolvedFromDefinitionId: AgentDefinitionId;
+  // A general-purpose subagent can carry a caller's tool restrictions without a saved definition.
+  resolvedFromDefinitionId?: AgentDefinitionId;
   resolvedBinding: AgentProviderBinding;
   memoryName: string | null;
   nativeAccess?: {

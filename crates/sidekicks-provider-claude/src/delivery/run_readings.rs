@@ -45,7 +45,7 @@ use crate::delivery::stream::resumes::ClaudeHelperResumes;
 use crate::delivery::streamed_blocks::{ClaudeStreamedBlockKey, ClaudeStreamedBlocks};
 use crate::delivery::turn_end::ClaudeTurnEnd;
 use crate::delivery::turn_readings::ClaudeTurnReadings;
-use crate::hooks::callbacks::ClaudeHelperCall;
+use crate::hooks::callbacks::helper_calls::ClaudeHelperOpening;
 use crate::hooks::peer_send::ClaudeTurnSenders;
 use crate::run::routes::ClaudeRunRoutes;
 use crate::session::state::CLAUDE_THREAD_FRAME_ROUTER_CONFIG;
@@ -297,7 +297,7 @@ pub(crate) struct ClaudeStreamSession {
     /// Each helper call that names a model or an effort, by call id, from its pre-tool hook until
     /// its helper's start takes it, a hook of it is withdrawn, a held call is denied, the call
     /// fails or its caller's turn ends.
-    pub(crate) helper_calls: HashMap<String, ClaudeHelperCall>,
+    pub(crate) helper_calls: HashMap<String, ClaudeHelperOpening>,
 }
 
 /// A turn's end on its run's binding, held for a daemon decision, a pending message or

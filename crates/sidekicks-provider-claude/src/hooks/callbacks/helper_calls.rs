@@ -9,7 +9,7 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::native_helpers::side_question_denial;
-use sidekicks_provider::driver::run_control::HelperStopReason;
+use sidekicks_provider::driver::run_control::{HelperOpening, HelperStopReason, NativeHelperStart};
 use sidekicks_provider::driver::session_messages::target_unread_reason;
 use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
 use sidekicks_provider::port::edit_checkpoint::EditCheckpoint;
@@ -20,8 +20,8 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
 use super::{
-    ClaudeRequestRoute, ClaudeToolCapture, answer_claude_request, hook_agent_id, message_recipient,
-    read_hook_input, route_before_tool,
+    ClaudeHelperCall, ClaudeRequestRoute, ClaudeToolCapture, answer_claude_request, hook_agent_id,
+    message_recipient, read_hook_input, route_before_tool,
 };
 use crate::DESCRIPTOR;
 use crate::delivery::stream::ClaudeSessionStream;
@@ -29,6 +29,7 @@ use crate::hooks::command_capture::ClaudeCommandWindows;
 use crate::hooks::edit_checkpoint::keep_copy_then_answer;
 use crate::hooks::pause::{ClaudeHookAnswer, ClaudeResumedHelper, ClaudeRunPauses};
 use crate::hooks::registration::ClaudeHookCallback;
+use crate::run::start::ClaudeRunStart;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::inbound::{ClaudeInboundRequestBody, ClaudeInboundRequestId};
 
@@ -79,6 +80,7 @@ pub(crate) async fn route_helper_start(
     session_id: &SessionId,
     request_id: ClaudeInboundRequestId,
     agent_id: Option<String>,
+    call: Option<ClaudeHelperCall>,
 ) -> ClaudeRequestRoute {
     if let Some(posture) = posture
         && let Err(rejection) = resolve_posture(posture).await
@@ -95,9 +97,91 @@ pub(crate) async fn route_helper_start(
         session_id,
         request_id,
         agent_id,
-        None,
+        Some(ClaudeToolCapture::Helper(call.map(Box::new))),
         None,
     )
+}
+
+/// Kept from the pre-tool answer until the task start or the call's withdrawal.
+#[derive(Debug)]
+pub(crate) struct ClaudeHelperOpening {
+    pub(crate) call: ClaudeHelperCall,
+    pub(crate) opening: Option<Box<dyn HelperOpening>>,
+}
+
+/// Answer only after the effective caller has a place. A pause can outlast
+/// the original limit or an earlier child, so held calls also enter here.
+pub(crate) async fn answer_helper_call(
+    session: Option<(&ClaudeSessionStream, &ClaudeRunStart)>,
+    channel: &dyn ClaudeProcessChannel,
+    session_id: SessionId,
+    provider_account_id: &ProviderAccountId,
+    request: ClaudeInboundRequestId,
+    call: Option<Box<ClaudeHelperCall>>,
+) -> bool {
+    let unavailable = || ClaudeHookAnswer::Deny {
+        reason: "The calling agent is no longer available.".to_owned(),
+    };
+    let request_id = request.wire.clone();
+    let answer = match session {
+        None => unavailable(),
+        Some((stream, start)) => {
+            let opening = async {
+                let Some(gate) = start.bindings.helper_admission() else {
+                    return Ok(None);
+                };
+                let call = call.as_ref().ok_or_else(unavailable)?;
+                let caller = || match call.caller_agent_id.as_deref() {
+                    Some(id) => start
+                        .routes
+                        .child_route_for(session_id, id)
+                        .filter(|(_, route)| !route.is_refused)
+                        .map(|(run_id, _)| run_id),
+                    None => start.routes.lead_run_on(session_id).map(|lead| lead.run_id),
+                };
+                let parent = caller().ok_or_else(unavailable)?;
+                let live = start.live_session(session_id).map_err(|_| unavailable())?;
+                let exempt_from_parallel_limit = lock(&live.settings)
+                    .ultracode
+                    .is_some_and(|value| value.is_on);
+                let place = gate
+                    .reserve_helper(NativeHelperStart {
+                        session_id,
+                        parent: Some(parent),
+                        call_id: call.call_id.clone(),
+                        recipient: None,
+                        exempt_from_parallel_limit,
+                    })
+                    .await
+                    .map_err(|reason| ClaudeHookAnswer::Deny {
+                        reason: reason.message,
+                    })?;
+                if caller() != Some(parent) || request.withdrawn.is_cancelled() {
+                    return Err(unavailable());
+                }
+                Ok(place)
+            }
+            .await;
+            match opening {
+                Ok(opening) => {
+                    if let Some(call) = call {
+                        stream.record_helper_call(ClaudeHelperOpening {
+                            call: *call,
+                            opening,
+                        });
+                    }
+                    ClaudeHookAnswer::Pass
+                }
+                Err(denial) => denial,
+            }
+        }
+    };
+    let reached =
+        answer_claude_request(channel, &session_id, provider_account_id, request, &answer).await;
+    if !reached && let Some((stream, _)) = session {
+        stream.forget_helper_call_of_request(&request_id);
+    }
+    reached
 }
 
 // The reason a refused helper start gives the agent, `cause` saying why the level cannot run.
@@ -170,7 +254,7 @@ pub(crate) async fn route_message_target(
 pub(crate) async fn answer_released_callbacks(
     (edit_checkpoint, stream): (
         Option<&Arc<dyn EditCheckpoint>>,
-        Option<Arc<ClaudeSessionStream>>,
+        Option<(Arc<ClaudeSessionStream>, &ClaudeRunStart)>,
     ),
     command_windows: &ClaudeCommandWindows,
     channel: &dyn ClaudeProcessChannel,
@@ -186,6 +270,19 @@ pub(crate) async fn answer_released_callbacks(
             continue;
         }
         let reached = match callback.capture {
+            Some(ClaudeToolCapture::Helper(call)) => {
+                answer_helper_call(
+                    stream
+                        .as_ref()
+                        .map(|(stream, start)| (stream.as_ref(), *start)),
+                    channel,
+                    *session_id,
+                    provider_account_id,
+                    callback.request_id,
+                    call,
+                )
+                .await
+            }
             Some(ClaudeToolCapture::Command(target)) => {
                 let opening = command_windows.begin_open(*session_id, process, target);
                 command_windows
@@ -198,7 +295,7 @@ pub(crate) async fn answer_released_callbacks(
                     channel,
                     provider_account_id,
                     callback.request_id,
-                    edit.begin(stream.as_ref().map(|stream| &stream.file_tool_writes)),
+                    edit.begin(stream.as_ref().map(|(stream, _)| &stream.file_tool_writes)),
                 )
                 .await
             }

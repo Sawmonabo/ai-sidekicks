@@ -180,6 +180,8 @@ pub(crate) enum ClaudeRequestRoute {
 /// What a pre-tool hook's call takes before it is let run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeToolCapture {
+    /// A native launch waits for capacity at release, never while paused.
+    Helper(Option<Box<ClaudeHelperCall>>),
     /// The copy of the file the call changes.
     Edit(ClaudeEdit),
     /// The window of the command the call runs with no wrapper, or the note of the shell call
@@ -286,7 +288,7 @@ pub(crate) enum ClaudeShellCall {
 
 /// What a helper's `Agent` call asked for, read from its pre-tool hook: the ask it hands the
 /// helper, and the model and effort it names, by its call id.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeHelperCall {
     /// The call's id, which its helper's start names.
     pub(crate) call_id: String,
@@ -694,9 +696,8 @@ pub(crate) async fn answer_claude_request(
     false
 }
 
-// What the helper call `call_id` asks for: `None` where it names no call id, or names no ask and no
-// model or effort the contract holds. A fork runs on its caller's model and effort, so only its
-// ask is read.
+// Keep the call id even if the provider omitted its description. A fork
+// uses the caller's model and effort, so only its ask is read.
 fn read_helper_call(
     call_id: Option<String>,
     input: Option<&HookInput>,
@@ -716,9 +717,6 @@ fn read_helper_call(
         } else {
             (token(&tool_input.model), token(&tool_input.effort))
         };
-    if ask.is_none() && model_id.is_none() && effort.is_none() {
-        return None;
-    }
     Some(ClaudeHelperCall {
         call_id,
         request_id: request_id.to_owned(),

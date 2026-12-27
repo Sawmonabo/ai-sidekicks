@@ -38,6 +38,7 @@ use crate::run::read::RunStateReader;
 use super::{agent_queue_handle, can_steer_native};
 
 mod ancestry;
+pub mod delegation;
 pub mod head;
 pub(crate) mod interruptions;
 

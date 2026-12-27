@@ -299,7 +299,7 @@ impl AgentToolServer {
                         Arc::new(attached.input_schema.clone()),
                     )
                 } else {
-                    list_tool(tool, route.entry.bridge.agents.as_deref())
+                    list_tool(tool, &route, &self.providers)
                 };
                 tools.push(match mark {
                     Some(meta_key) if group.loading == ToolGroupLoading::UpFront => listed
@@ -629,22 +629,40 @@ fn no_such_tool(name: &str) -> McpError {
 }
 
 // `tool` as a listing shows it, from its declared description and its arguments' schema.
-fn list_tool(tool: &AgentTool, agents: Option<&str>) -> Tool {
+fn list_tool(tool: &AgentTool, route: &AdmittedRoute, providers: &ProviderRegistry) -> Tool {
     let SessionCallbackTool {
         name,
         description,
         mut input_schema,
     } = tool.callback_tool();
-    if name == AGENT_RUN
-        && let Some(agents) = agents
-    {
-        let description = &mut input_schema
+    if name == AGENT_RUN {
+        let fields = input_schema
             .get_mut("properties")
-            .expect("agent_run has fields")["agent"]["description"];
-        let summary = description
-            .as_str()
-            .expect("agent_run describes its agent field");
-        *description = Value::String(format!("{summary}\n\n{agents}"));
+            .expect("agent_run has fields");
+        let mut describe = |field: &str, choices: &str| {
+            let text = &mut fields[field]["description"];
+            let summary = text.as_str().expect("agent_run describes each destination");
+            *text = Value::String(format!("{summary}\n\n{choices}"));
+        };
+        if let Some(agents) = route.entry.bridge.agents.as_deref() {
+            describe("agent", agents);
+        }
+        // Only registered names are public here. The caller and the actual
+        // payer are checked when the tool is invoked.
+        let choices = providers
+            .drivers()
+            .filter(|(id, _)| *id != route.entry.provider())
+            .filter_map(|(id, _)| providers.descriptor(id).ok())
+            .map(|driver| format!("{} ({})", driver.name, driver.id))
+            .collect::<Vec<_>>();
+        if choices.is_empty() {
+            describe("provider", "No other provider is registered.");
+        } else {
+            describe(
+                "provider",
+                &format!("Registered providers and ids: {}", choices.join(", ")),
+            );
+        }
     }
     Tool::new(name, description, Arc::new(input_schema))
 }

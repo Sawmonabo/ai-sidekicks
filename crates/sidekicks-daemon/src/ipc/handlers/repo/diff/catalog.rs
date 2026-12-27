@@ -490,7 +490,7 @@ fn commit_maker(
         name: label(agent.name.into_string())?,
         definition_id: saved
             .as_ref()
-            .map(|binding| binding.resolved_from_definition_id),
+            .and_then(|binding| binding.resolved_from_definition_id),
         accent_hue: saved.and_then(|binding| binding.accent_hue),
     }))
 }

@@ -38,12 +38,14 @@ impl CodexCallbackTools {
     pub(crate) fn new(
         tools: Option<&[SessionCallbackTool]>,
         agents: &[PackAgent],
+        policy: Option<&SubagentPolicy>,
         caller: Option<&AgentSettings>,
         status: Option<sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer>,
     ) -> Self {
         let tools: Vec<_> = tools
             .unwrap_or_default()
             .iter()
+            .filter(|tool| SubagentPolicy::allows_callback(policy, &tool.name))
             .filter(|tool| caller.is_none_or(|agent| agent.allows_callback(&tool.name)))
             .cloned()
             .collect();

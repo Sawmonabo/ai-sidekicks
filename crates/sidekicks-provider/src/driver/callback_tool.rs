@@ -8,11 +8,14 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared, select};
 use serde_json::{Map, Value};
+use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::canonical_json::{CanonicalizationRefusal, digest_canonical_json};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::preview::page::PreviewPageId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
+use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -21,20 +24,61 @@ use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_workspace::working_folder::SessionWorkingFolder;
 use tokio_util::sync::CancellationToken;
 
+use crate::account::registry::RegisteredAccount;
 use crate::driver::native_helpers::PackAgent;
 use crate::run::posture::PendingToolAccess;
 
 mod delegation;
 pub use delegation::BridgeScope;
 
-/// One saved cross-provider destination, fixed before the permission wait.
-pub struct BridgeTarget {
-    /// The exact definition and provider binding to recheck at admission.
-    pub agent: PackAgent,
-    /// The opening that grants this one start, absent when the person decides on a card.
-    pub picked_on: Option<QueueItemId>,
+/// An admitted native retry can read its own receipt, never start the work again.
+#[derive(Clone)]
+pub enum BridgeTarget {
+    /// A new task with an explicit destination.
+    New(Arc<BridgeOpening>),
+    /// The exact opening run previously admitted under this provider call key.
+    Receipt(RunId),
+}
+
+/// One destination fixed before the permission wait. The recipient never
+/// chooses the account or folder, and a retry cannot substitute new defaults.
+pub struct BridgeOpening {
+    /// The original destination on the admitted route.
+    pub choice: BridgeChoice,
+    /// The original native operation, independent of changes to General defaults.
+    pub request_digest: Option<Sha256Hex>,
+    /// The fully resolved independent run, before applying the caller's tool limits.
+    pub resolved: AgentSubscribeEntry,
+    /// The sign-in that would pay for this choice.
+    pub payer: RegisteredAccount,
+    /// The session's working folder and placement at selection.
+    pub folder: SessionWorkingFolder,
+}
+
+/// Only an exact saved reference can spend a structured composer choice.
+pub enum BridgeChoice {
+    /// A binding published to the caller by its pack.
+    Saved {
+        /// The definition and provider binding to recheck at admission.
+        agent: Box<PackAgent>,
+        /// The opening that grants this start, absent when the person decides on a card.
+        picked_on: Option<QueueItemId>,
+    },
+    /// An explicit provider with no saved role. Requires a one-use decision.
+    General,
+}
+
+impl BridgeChoice {
+    /// The saved binding used for both the permission and the queue receipt.
+    pub fn saved(&self) -> Option<&PackAgent> {
+        match self {
+            BridgeChoice::Saved { agent, .. } => Some(agent),
+            BridgeChoice::General => None,
+        }
+    }
 }
 
 /// Who handles explicit caller withdrawal after an approval.
@@ -56,7 +100,7 @@ pub struct CallbackToolStanding {
     /// The live document or registration covered by the browser approval.
     pub browser_target: Option<BrowserTarget>,
     /// A new conversation's destination. Existing conversations use their own handles.
-    pub bridge_target: Option<Arc<BridgeTarget>>,
+    pub bridge_target: Option<BridgeTarget>,
     /// Stable queue identity for a provider-authored delegation call, never a transport id.
     pub bridge_request_key: Option<ClientUuid>,
     /// Only a caller with restricted tools narrows a peer's available effects.
@@ -319,6 +363,22 @@ pub struct CallbackToolInvocation {
 }
 
 impl CallbackToolInvocation {
+    /// Identify the original call across lost replies. A consumed pick or
+    /// subsequently changed default never changes the operation it authorized.
+    /// Refuse input that cannot be written in canonical form.
+    pub fn bridge_digest(
+        &self,
+        saved: Option<&PackAgent>,
+    ) -> Result<Sha256Hex, CanonicalizationRefusal> {
+        let destination =
+            saved.map(|agent| (agent.definition_id, &agent.provider, &agent.updated_at));
+        digest_canonical_json(&serde_json::json!([
+            self.tool_name.as_str(),
+            self.arguments,
+            destination
+        ]))
+    }
+
     /// Only a current acting grant may supply a level to a downstream action.
     pub fn acting_level(&self) -> Option<PermissionLevel> {
         if let Some(terminal) = &self.terminal {

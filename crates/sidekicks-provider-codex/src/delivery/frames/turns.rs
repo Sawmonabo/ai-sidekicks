@@ -155,8 +155,10 @@ impl CodexFrameDelivery {
         let Some(turn_id) = read_completed_turn_id(members) else {
             return;
         };
-        // A change its turn's end cut off, an interrupt's among them and a helper's, gets no item
-        // end.
+        self.dependencies
+            .run_routes
+            .release_helper_turn(record.session_id, &thread_id, &turn_id);
+        // Interrupted file changes can lack an item end.
         self.settle_open_file_changes_unread(record, Some(&turn_id));
         // A command the turn started that still runs, a helper's included, no longer holds it.
         self.move_unchecked_commands_to_background(
@@ -296,10 +298,8 @@ impl CodexFrameDelivery {
     }
 
     /// Ends a held helper's turn, the `turn/completed` whose params are `turn_params` on its
-    /// conversation
-    /// `helper_thread_id`, as a held continuation ends: the daemon's end written on the helper's
-    /// child run, which stays live and waiting, and its binding and route gone. Answers `false`,
-    /// ending nothing, for a turn not marked held or a helper with no bound child run.
+    /// conversation `helper_thread_id`. Keep the child run waiting and release
+    /// its route. Returns false for a turn with no hold or no bound child run.
     pub(crate) async fn end_held_helper_turn(
         &self,
         record: &mut CodexSessionRecord,

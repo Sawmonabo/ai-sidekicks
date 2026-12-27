@@ -19,6 +19,7 @@ use sidekicks_contracts::provider::driver::methods::{
     PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_REASON_MAX_LEN,
 };
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::provider_choice::{RunRefusalChoice, RunUsageCreditsChoice};
@@ -577,8 +578,41 @@ pub enum DaemonTurnBindingError {
     },
 }
 
+/// One native call that can consume a new place in the session's agent tree.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeHelperStart {
+    /// The session of the verified caller.
+    pub session_id: SessionId,
+    /// The calling run, or the session lead for a side question without a run.
+    pub parent: Option<RunId>,
+    /// The provider's tool call, also named by a helper start when available.
+    pub call_id: String,
+    /// The provider and helper id when a message can wake an existing conversation.
+    pub recipient: Option<(ProviderId, String)>,
+    /// The provider confirmed an exception to its own positive concurrency limit.
+    /// The caller's depth, disabled delegation and ancestor limits still apply.
+    pub exempt_from_parallel_limit: bool,
+}
+
+/// Held from permission to start until registration or a failed call. The normal
+/// tree owns active helpers, including those recovered after a restart.
+pub trait HelperOpening: std::fmt::Debug + Send + Sync {}
+
+/// Applies the same explicit limits to native and direct starts.
+pub trait HelperAdmission: Send + Sync {
+    /// Refuses a start outside the caller's allowance. A message to a running
+    /// helper needs no place. Drop the place if this call will no longer start.
+    fn reserve_helper(
+        &self,
+        start: NativeHelperStart,
+    ) -> BoxFuture<'_, Result<Option<Box<dyn HelperOpening>>, DomainError>>;
+}
+
 /// Opens the binding of a turn the daemon starts on a session itself; the run queue serves it.
 pub trait DaemonTurnBindingResolver: Send + Sync {
+    /// The gate for native calls while an explicit delegation limit is set.
+    fn helper_admission(&self) -> Option<&dyn HelperAdmission>;
+
     /// The binding `run_id` runs on in `session_id`, and the session's lead agent. Under
     /// [`DaemonTurnProcess::OpenWhenAbsent`], a session whose process this daemon has not opened
     /// is opened for the run first, as an admitted run's is:

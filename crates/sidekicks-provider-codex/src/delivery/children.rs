@@ -494,6 +494,13 @@ impl CodexFrameDelivery {
         helper_start: CodexHelperStart,
         method: &str,
     ) -> Option<CodexBoundChildRun> {
+        // Keep a granted start through the append. A resumed thread can
+        // identify the recipient even when Codex omitted the message id.
+        let _opening = self.dependencies.run_routes.take_helper_opening(
+            parent_run_id,
+            child.parent_tool_call_id.as_deref(),
+            child_thread_id,
+        );
         let start = InboundDelivery::ChildRun {
             binding: DeliveryBinding {
                 binding_id: child.binding_id.clone(),
@@ -503,7 +510,6 @@ impl CodexFrameDelivery {
                 }),
             },
             parent_run_id,
-            // Codex names no start call: the spawn call stays the `subagent.started` row's.
             subagent: ChildRunSubagent {
                 subagent_id: child.subagent_id.clone(),
                 parent_subagent_id,
@@ -513,7 +519,7 @@ impl CodexFrameDelivery {
                 ask: helper_start.ask,
                 model_id: helper_start.model_id,
                 effort: helper_start.effort,
-                start_call_id: None,
+                start_call_id: start_call_id(child),
             },
         };
         child.admission = None;
@@ -581,6 +587,13 @@ impl CodexFrameDelivery {
     }
 }
 
+fn start_call_id(child: &CodexChildRun) -> Option<ToolCallId> {
+    child
+        .parent_tool_call_id
+        .clone()
+        .and_then(|id| ToolCallId::new(id).ok())
+}
+
 // A helper's `subagent.*` row, on the run it was started beneath, naming its own run
 // `child_run_id` where the engine started one.
 fn subagent_row(
@@ -595,10 +608,7 @@ fn subagent_row(
         provider: DESCRIPTOR.provider_id(),
         subagent_id: child.subagent_id.clone(),
         child_run_id,
-        parent_tool_call_id: child
-            .parent_tool_call_id
-            .clone()
-            .and_then(|tool_call_id| ToolCallId::new(tool_call_id).ok()),
+        parent_tool_call_id: start_call_id(child),
         source_epoch: None,
         source_position: None,
     }

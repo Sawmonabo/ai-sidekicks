@@ -36,6 +36,12 @@ struct OpeningBindings {
 }
 
 impl DaemonTurnBindingResolver for OpeningBindings {
+    fn helper_admission(
+        &self,
+    ) -> Option<&dyn sidekicks_provider::driver::run_control::HelperAdmission> {
+        self.bindings.helper_admission()
+    }
+
     fn open_daemon_turn_binding(
         &self,
         run_id: RunId,

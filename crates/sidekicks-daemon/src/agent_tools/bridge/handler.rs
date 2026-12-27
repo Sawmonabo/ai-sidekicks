@@ -6,12 +6,7 @@ use serde_json::Value;
 use sidekicks_agent::tools::bridge::{
     AgentHandleArguments, AgentMessageArguments, AgentRunArguments, AgentWaitArguments,
 };
-use sidekicks_contracts::agent::definition::binding::{AgentBindingOverrides, ProviderToken};
-use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::orchestration::{
-    AgentRunCreateRequest, DefinitionRunCreateRequest, LiveAgentRunCreateRequest,
-};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::MessageContent;
@@ -19,14 +14,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::callback_tools::host::CallbackToolPortError;
 use sidekicks_provider::driver::callback_tool::{
-    CallbackToolInvocation, CallbackToolResult, CallbackToolStanding,
+    BridgeTarget, CallbackToolInvocation, CallbackToolResult, CallbackToolStanding,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::native_helpers::{
     AGENT_CLOSE, AGENT_LIST, AGENT_MESSAGE, AGENT_RUN, AGENT_STOP, AGENT_WAIT,
 };
 use sidekicks_queue::error::QueueError;
-use sidekicks_queue::service::{AgentRunSender, BridgeMessage};
+use sidekicks_queue::service::{AgentRunStart, BridgeMessage, BridgeRecipient};
 use sidekicks_session::interventions::mint_client_key;
 use sidekicks_session::queue_store::BridgeTask;
 use sidekicks_session::run::read::read_run_provider;
@@ -76,7 +71,6 @@ impl AgentBridge {
         }
         let session = call.session_id;
         let caller = call.run_id;
-        let arguments = Value::Object(std::mem::take(&mut call.arguments));
         let tool = call.tool_name.as_str();
         if tool == AGENT_LIST {
             let mut lines = Vec::new();
@@ -104,7 +98,8 @@ impl AgentBridge {
             }));
         }
         if tool == AGENT_WAIT {
-            let request: AgentWaitArguments = serde_json::from_value(arguments)?;
+            let request: AgentWaitArguments =
+                serde_json::from_value(Value::Object(call.arguments))?;
             let Some(number) = handle_number(&request.handle) else {
                 return Ok(unknown_handle(&request.handle));
             };
@@ -126,19 +121,23 @@ impl AgentBridge {
         if call.acting_level().is_none() {
             return Ok(CallbackToolResult::expired());
         }
-        // A retry must name the same operation and saved target. A one-use
-        // pick is consumed on admission, so its availability is not an input.
-        let request_digest = standing
-            .bridge_request_key
-            .as_ref()
-            .map(|_| {
-                let destination = standing.bridge_target.as_ref().map(|target| {
-                    let agent = &target.agent;
-                    (agent.definition_id, &agent.provider, &agent.updated_at)
-                });
-                digest_canonical_json(&serde_json::json!([tool, arguments, destination]))
-            })
-            .transpose()?;
+        let request_digest = match &standing.bridge_target {
+            Some(BridgeTarget::Receipt(run)) => {
+                let opened = opened_handle(&self.reads, session, *run).await?;
+                let peer = self.peer(session, caller, opened).await?;
+                let Some(peer) = peer.filter(|_| standing.is_current()) else {
+                    return Ok(CallbackToolResult::expired());
+                };
+                return Ok(run_answer(&peer, true, false));
+            }
+            Some(BridgeTarget::New(selected)) => selected.request_digest.clone(),
+            None => standing
+                .bridge_request_key
+                .as_ref()
+                .map(|_| call.bridge_digest(None))
+                .transpose()?,
+        };
+        let arguments = Value::Object(std::mem::take(&mut call.arguments));
         let bounded = tool == AGENT_MESSAGE;
         let deadline = WaitDeadline::from_entry(entered, None);
         let standing = standing.clone();
@@ -339,36 +338,30 @@ impl AgentBridge {
             request_digest,
             cancel,
         } = grant;
-        let (name, content, mut task, is_message) = match submission {
+        let (name, provider, content, task, is_message) = match submission {
             Submission::Task(request) => (
                 request.agent,
+                request.provider,
                 request.message,
                 BridgeTask {
-                    model: request.model,
-                    effort: request.effort,
+                    // A new target's choices are already in the approved binding.
+                    model: request.model.filter(|_| peer.is_some()),
+                    effort: request.effort.filter(|_| peer.is_some()),
                     output_schema: request.output_schema,
                     after_run_id: None,
                 },
                 false,
             ),
-            Submission::Message(message) => (None, message, BridgeTask::default(), true),
+            Submission::Message(message) => (None, None, message, BridgeTask::default(), true),
         };
-        let destination = standing.bridge_target;
         let key = standing.bridge_request_key.unwrap_or_else(mint_client_key);
-        let request = if let Some(peer) = &peer {
-            AgentRunCreateRequest::Agent(LiveAgentRunCreateRequest {
-                session_id: session,
-                target_agent_id: peer.handle.bridged_agent_id,
-                parent_run_id: Some(caller),
-                config: None,
-                content,
-                client_idempotency_key: key,
-            })
+        let recipient = if let Some(peer) = &peer {
+            BridgeRecipient::Open(peer.handle.bridged_agent_id)
         } else {
-            let Some(selected) = destination.as_deref() else {
+            let Some(BridgeTarget::New(selected)) = standing.bridge_target else {
                 return Ok(CallbackToolResult::expired());
             };
-            let provider = self
+            let caller_provider = self
                 .reads
                 .read(ReadLength::Short, move |reader| {
                     Ok::<_, CallbackToolPortError>(
@@ -378,56 +371,50 @@ impl AgentBridge {
                     )
                 })
                 .await?;
-            if cancel.is_canceled() {
+            let destination = &selected.resolved.binding.provider_name;
+            if cancel.is_canceled() || &caller_provider == destination {
                 return Ok(CallbackToolResult::expired());
             }
             let providers = self
                 .providers
                 .upgrade()
                 .ok_or("the provider registry stopped")?;
-            let pack = providers
-                .session_packs
-                .require_port()?
-                .agents(session, provider)
-                .await?;
-            let agent = &selected.agent;
-            if cancel.is_canceled()
-                || name.as_deref() != Some(agent.name.as_str())
-                || !pack.contains(agent)
+            if let Some(agent) = selected.choice.saved() {
+                let pack = providers
+                    .session_packs
+                    .require_port()?
+                    .agents(session, caller_provider)
+                    .await?;
+                if cancel.is_canceled()
+                    || name.as_deref() != Some(agent.name.as_str())
+                    || &agent.provider != destination
+                    || !pack.contains(agent)
+                {
+                    return Ok(CallbackToolResult::expired());
+                }
+            } else if provider.as_ref() != Some(destination)
+                || providers.descriptor(destination).is_err()
             {
                 return Ok(CallbackToolResult::expired());
             }
-            AgentRunCreateRequest::Definition(DefinitionRunCreateRequest {
-                session_id: session,
-                target_definition_id: agent.definition_id,
-                binding: Some(AgentBindingOverrides {
-                    provider_name: Some(
-                        ProviderToken::new(agent.provider.to_string())
-                            .expect("a provider id fits a provider token"),
-                    ),
-                    model_id: task.model.take(),
-                    effort: task.effort.take().map(Some),
-                    ..AgentBindingOverrides::default()
-                }),
-                parent_run_id: Some(caller),
-                config: None,
-                content,
-                client_idempotency_key: key,
-            })
+            BridgeRecipient::New(selected)
         };
         let queue = self.queue()?;
         // Admission records the handle with the run, even if the caller misses the reply.
         let created = match queue
-            .create_agent_run(
-                request,
-                AgentRunSender::Bridge {
-                    task,
+            .create_agent_run(AgentRunStart::Bridge {
+                session_id: session,
+                caller,
+                recipient,
+                message: BridgeMessage {
+                    content,
+                    key,
                     request_digest,
-                    destination,
-                    scope: standing.bridge_scope,
-                    cancel,
                 },
-            )
+                task,
+                scope: standing.bridge_scope,
+                cancel,
+            })
             .await
         {
             Ok(created) => created,
@@ -448,26 +435,7 @@ impl AgentBridge {
             .peer(session, caller, stored)
             .await?
             .ok_or("the admitted handle belongs to another conversation")?;
-        let handle = format!("h-{}", peer.handle.number.get());
-        // A handle becomes visible to agent_list as soon as its insert commits.
-        if peer.handle.close.is_some() {
-            return Ok(closed_handle(&handle));
-        }
-        let wait = format!("agent_wait {{\"handle\": \"{handle}\"}} for its answer.");
-        let answer = if is_message {
-            format!(
-                "{} had finished; your message started a new turn in its conversation.",
-                peer.label()
-            )
-        } else if is_new {
-            format!("Started {} · handle {handle}. Call {wait}", peer.name)
-        } else {
-            format!(
-                "Gave {} a new task in its same conversation. Call {wait}",
-                peer.label()
-            )
-        };
-        Ok(completed(answer))
+        Ok(run_answer(&peer, is_new, is_message))
     }
 
     async fn resolve(
@@ -481,6 +449,29 @@ impl AgentBridge {
         };
         self.peer(session, caller, stored).await
     }
+}
+
+fn run_answer(peer: &Peer, is_new: bool, is_message: bool) -> CallbackToolResult {
+    let handle = format!("h-{}", peer.handle.number.get());
+    // A handle becomes visible to agent_list as soon as its insert commits.
+    if peer.handle.close.is_some() {
+        return closed_handle(&handle);
+    }
+    let wait = format!("agent_wait {{\"handle\": \"{handle}\"}} for its answer.");
+    let answer = if is_message {
+        format!(
+            "{} had finished; your message started a new turn in its conversation.",
+            peer.label()
+        )
+    } else if is_new {
+        format!("Started {} · handle {handle}. Call {wait}", peer.name)
+    } else {
+        format!(
+            "Gave {} a new task in its same conversation. Call {wait}",
+            peer.label()
+        )
+    };
+    completed(answer)
 }
 
 fn handle_number(handle: &str) -> Option<SafeInt<1>> {

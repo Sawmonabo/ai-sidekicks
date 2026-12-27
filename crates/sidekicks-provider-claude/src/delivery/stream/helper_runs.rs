@@ -38,7 +38,7 @@ use crate::DESCRIPTOR;
 use crate::delivery::commands::{CLAUDE_HELPER_TASK_TYPE, ClaudeTaskFrame};
 use crate::delivery::system::{ClaudeHelperEnd, read_claude_helper_end};
 use crate::event_normalizer::{ClaudeSubagentLifecycleSignal, ClaudeSubagentSignal};
-use crate::hooks::callbacks::ClaudeHelperCall;
+use crate::hooks::callbacks::helper_calls::ClaudeHelperOpening;
 use crate::run::routes::{ClaudeBoundRun, ClaudeChildRunRoute};
 
 impl ClaudeDeliveryStream {
@@ -191,9 +191,12 @@ impl ClaudeDeliveryStream {
             ClaudeHelperStart::New => {
                 let helper_call = parent_tool_call_id
                     .and_then(|call_id| session.lock().helper_calls.remove(call_id));
-                let (ask, model_id, effort) = helper_call.map_or((None, None, None), |call| {
-                    (call.ask, call.model_id, call.effort)
-                });
+                let (ask, model_id, effort, _opening) = match helper_call {
+                    Some(ClaudeHelperOpening { call, opening }) => {
+                        (call.ask, call.model_id, call.effort, opening)
+                    }
+                    None => (None, None, None, None),
+                };
                 if model_id.is_some() {
                     model.clone_from(&model_id);
                 }
@@ -519,10 +522,10 @@ impl ClaudeSessionStream {
     /// Keeps what the helper call `helper_call` asked for until its helper's start takes it, or
     /// its caller's turn ends with no start: the lead's at its turn-ending `result`, a helper's at
     /// its own end.
-    pub(crate) fn record_helper_call(&self, helper_call: ClaudeHelperCall) {
+    pub(crate) fn record_helper_call(&self, helper_call: ClaudeHelperOpening) {
         self.lock()
             .helper_calls
-            .insert(helper_call.call_id.clone(), helper_call);
+            .insert(helper_call.call.call_id.clone(), helper_call);
     }
 
     /// Forgets a helper call that failed before starting a helper.
@@ -535,7 +538,7 @@ impl ClaudeSessionStream {
     pub(crate) fn forget_helper_call_of_request(&self, request_id: &str) {
         self.lock()
             .helper_calls
-            .retain(|_, helper_call| helper_call.request_id != request_id);
+            .retain(|_, helper_call| helper_call.call.request_id != request_id);
     }
 
     /// Forgets every helper call of the lead's that no start took by its turn's end: Claude Code
@@ -543,7 +546,7 @@ impl ClaudeSessionStream {
     pub(crate) fn forget_lead_helper_calls(&self) {
         self.lock()
             .helper_calls
-            .retain(|_, helper_call| helper_call.caller_agent_id.is_some());
+            .retain(|_, helper_call| helper_call.call.caller_agent_id.is_some());
     }
 
     // Forgets every helper call of the helper `agent_id` that no start took by its end, as the
@@ -551,7 +554,7 @@ impl ClaudeSessionStream {
     fn forget_helper_calls_of(&self, agent_id: &str) {
         self.lock()
             .helper_calls
-            .retain(|_, helper_call| helper_call.caller_agent_id.as_deref() != Some(agent_id));
+            .retain(|_, helper_call| helper_call.call.caller_agent_id.as_deref() != Some(agent_id));
     }
 }
 

@@ -39,7 +39,9 @@ use crate::delivery::stream::{ClaudeDeliveryStream, ClaudeSessionStream, ClaudeS
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::goals::ClaudeGoalCommands;
 use crate::goals::endings::ClaudeGoalEndings;
-use crate::hooks::callbacks::helper_calls::{route_helper_start, route_message_target};
+use crate::hooks::callbacks::helper_calls::{
+    answer_helper_call, route_helper_start, route_message_target,
+};
 use crate::hooks::callbacks::{
     ClaudeHelperEffort, ClaudeRequestRoute, ClaudeToolCapture, answer_background_work_check,
     answer_claude_request, route_claude_request,
@@ -489,22 +491,9 @@ impl ClaudeSessionTask {
                     &session_id,
                     request_id,
                     agent_id,
+                    helper_call,
                 )
                 .await;
-                // Kept before the hook is answered, so the start it allows finds it; a denied call
-                // starts no helper.
-                let is_denied = matches!(
-                    settled,
-                    ClaudeRequestRoute::Answer {
-                        answer: ClaudeHookAnswer::Deny { .. },
-                        ..
-                    }
-                );
-                if let Some(helper_call) = helper_call
-                    && !is_denied
-                {
-                    self.stream.record_helper_call(helper_call);
-                }
                 Box::pin(self.take_route(settled)).await;
             }
             ClaudeRequestRoute::CheckMessageTarget {
@@ -598,6 +587,20 @@ impl ClaudeSessionTask {
             ClaudeRequestRoute::Answer { request_id, answer } => {
                 answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)
                     .await;
+            }
+            ClaudeRequestRoute::CaptureBeforeTool {
+                request_id,
+                capture: ClaudeToolCapture::Helper(call),
+            } => {
+                answer_helper_call(
+                    Some((&self.stream, &services.self_started.start)),
+                    &*live.channel,
+                    session_id,
+                    account,
+                    request_id,
+                    call,
+                )
+                .await;
             }
             ClaudeRequestRoute::CaptureBeforeTool {
                 request_id,

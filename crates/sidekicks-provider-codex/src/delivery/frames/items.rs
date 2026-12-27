@@ -523,9 +523,13 @@ impl CodexFrameDelivery {
                 .effects
                 .plan_proposed(run, &prose.text, turn_id, item_id);
         }
-        if is_codex_spawn_call(item) && item.get("status").and_then(Value::as_str) == Some("failed")
-        {
-            record.settle_spawn_call(thread_id, item_id);
+        if item.get("status").and_then(Value::as_str) == Some("failed") {
+            self.dependencies
+                .run_routes
+                .release_helper_call(run.run_id, item_id);
+            if is_codex_spawn_call(item) {
+                record.settle_spawn_call(thread_id, item_id);
+            }
         }
         record.delivery.changes_by_item_id.remove(item_id);
         let opening = record
