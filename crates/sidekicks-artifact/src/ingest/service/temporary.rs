@@ -14,7 +14,7 @@ use sidekicks_contracts::artifacts::ingest::{
 };
 use sidekicks_contracts::artifacts::operations::IngestStreamInvalidReason;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
-use sidekicks_platforms::{FileFacts, HeldFolder, file_facts_of};
+use sidekicks_platforms::{DirectoryIdentity, FileFacts, HeldFolder, file_facts_of};
 use sidekicks_provider::driver::attachments::ResolvedAttachment;
 use sidekicks_store::data_folder::removal::{RemovalRoot, StoredTree};
 
@@ -28,7 +28,6 @@ use crate::validation::ArtifactPipeline;
 pub use crate::refusals::ArtifactError;
 
 struct File {
-    key: ClientUuid,
     name: String,
     declared: u64,
     opened: Instant,
@@ -36,9 +35,20 @@ struct File {
 }
 
 enum State {
-    Writing(Box<StreamProgress>),
+    Writing(Box<StreamProgress>, DirectoryIdentity),
     Dropped,
     Complete(ArtifactId, SelectedAttachment),
+}
+
+/// Where to publish a temporary selection inside its owner's private folder.
+#[derive(Clone, Copy)]
+pub enum TemporaryName<'a> {
+    /// The opaque stream id, independent of the chooser's display name.
+    Stream,
+    /// A private snapshot with one fixed leaf.
+    Fixed(&'a str),
+    /// Preserve a received basename, including duplicates, in its own child.
+    NamedChild,
 }
 
 /// The owner supplies a private temporary folder, releases it on cancellation or handoff
@@ -46,6 +56,8 @@ enum State {
 pub struct TemporaryUploads {
     folder: StoredTree,
     files: HashMap<String, File>,
+    starts: HashMap<ClientUuid, String>,
+    completed: HashMap<ArtifactId, String>,
 }
 
 impl TemporaryUploads {
@@ -63,6 +75,8 @@ impl TemporaryUploads {
         Ok(Self {
             folder,
             files: HashMap::new(),
+            starts: HashMap::new(),
+            completed: HashMap::new(),
         })
     }
 
@@ -72,13 +86,14 @@ impl TemporaryUploads {
     pub async fn start(
         &mut self,
         pipeline: &ArtifactPipeline,
-        leaf: Option<&str>,
+        destination: TemporaryName<'_>,
         key: ClientUuid,
         name: &str,
         declared: u64,
         reserve: u64,
     ) -> Result<ArtifactIngestStartResponse, ArtifactError> {
-        if let Some((id, prior)) = self.files.iter().find(|(_, file)| file.key == key) {
+        if let Some(id) = self.starts.get(&key) {
+            let prior = &self.files[id];
             if prior.name != name || prior.declared != declared {
                 return Err(ingest_start_idempotency_conflict(id).into());
             }
@@ -93,22 +108,48 @@ impl TemporaryUploads {
             .await?;
         upload.set_remaining_bytes(declared);
         let id = mint_uuid_v7().to_string();
-        let leaf = leaf.unwrap_or(&id);
+        let leaf: &str = match destination {
+            TemporaryName::Stream => &id,
+            TemporaryName::Fixed(leaf) => leaf,
+            TemporaryName::NamedChild => name,
+        };
         if leaf.contains(':') || Path::new(leaf).file_name() != Some(std::ffi::OsStr::new(leaf)) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
         }
         let leaf = PathBuf::from(leaf);
         let folder = self.folder.clone();
-        let (spool, writer) =
-            tokio::task::spawn_blocking(move || Spool::temporary(folder, leaf)).await??;
+        let child =
+            matches!(destination, TemporaryName::NamedChild).then(|| PathBuf::from(id.as_str()));
+        let (spool, writer, directory) = tokio::task::spawn_blocking(move || {
+            let folder = if let Some(child) = child {
+                let held = folder
+                    .held()?
+                    .create_held_private_child(folder.path(), child.as_os_str())?;
+                let selected = folder.descendant(&folder.path().join(child))?;
+                if held.identity()? != selected.held()?.identity()? {
+                    return Err(changed_payload());
+                }
+                selected
+            } else {
+                folder
+            };
+            let directory = DirectoryIdentity::read(folder.path())?;
+            folder.held()?.require_identity(folder.path(), directory)?;
+            let (spool, writer) = Spool::temporary(folder, leaf)?;
+            Ok((spool, writer, directory))
+        })
+        .await??;
+        self.starts.insert(key, id.clone());
         self.files.insert(
             id.clone(),
             File {
-                key,
                 name: name.to_owned(),
                 declared,
                 opened: Instant::now(),
-                state: State::Writing(Box::new(StreamProgress::new(writer, spool, upload))),
+                state: State::Writing(
+                    Box::new(StreamProgress::new(writer, spool, upload)),
+                    directory,
+                ),
             },
         );
         Ok(ArtifactIngestStartResponse {
@@ -149,7 +190,9 @@ impl TemporaryUploads {
                 ingest_stream_invalid(id, IngestStreamInvalidReason::AlreadyCompleted).into(),
             );
         }
-        let State::Writing(progress) = std::mem::replace(&mut file.state, State::Dropped) else {
+        let State::Writing(progress, directory) =
+            std::mem::replace(&mut file.state, State::Dropped)
+        else {
             return Err(ArtifactError::StreamWriteDropped);
         };
         let declared = file.declared;
@@ -167,7 +210,7 @@ impl TemporaryUploads {
         progress
             .upload
             .set_remaining_bytes(declared - progress.received_bytes);
-        file.state = State::Writing(Box::new(progress));
+        file.state = State::Writing(Box::new(progress), directory);
         Ok(reply)
     }
 
@@ -179,14 +222,16 @@ impl TemporaryUploads {
         let file = self.stream(id)?;
         match &file.state {
             State::Complete(artifact, _) => return Ok(*artifact),
-            State::Writing(progress) if progress.received_bytes != file.declared => {
+            State::Writing(progress, _) if progress.received_bytes != file.declared => {
                 return Err(
                     ingest_stream_invalid(id, IngestStreamInvalidReason::SequenceBroken).into(),
                 );
             }
             _ => {}
         }
-        let State::Writing(progress) = std::mem::replace(&mut file.state, State::Dropped) else {
+        let State::Writing(progress, directory) =
+            std::mem::replace(&mut file.state, State::Dropped)
+        else {
             return Err(ArtifactError::StreamWriteDropped);
         };
         let size = file.declared;
@@ -195,11 +240,13 @@ impl TemporaryUploads {
             let reader = progress.spool.read(size)?;
             let facts = file_facts_of(&reader)?;
             let path = progress.spool.path().to_owned();
+            folder.verify()?;
             let hash = ContentHash::of_sha256(&progress.content_hash.finalize());
             Ok::<_, io::Error>((
                 hash,
                 TemporaryFile {
                     folder,
+                    directory,
                     path,
                     facts,
                 },
@@ -216,15 +263,17 @@ impl TemporaryUploads {
                 hash,
             },
         );
+        self.completed.insert(artifact, id.to_owned());
         Ok(artifact)
     }
 
     /// Only an already completed local reference can answer this selection.
     pub fn file(&self, id: ArtifactId) -> Option<SelectedAttachment> {
-        self.files.values().find_map(|file| match &file.state {
+        let file = self.files.get(self.completed.get(&id)?)?;
+        match &file.state {
             State::Complete(done, selected) if *done == id => Some(selected.clone()),
             _ => None,
-        })
+        }
     }
 }
 
@@ -246,6 +295,7 @@ enum Source {
 
 struct TemporaryFile {
     folder: StoredTree,
+    directory: DirectoryIdentity,
     path: PathBuf,
     facts: FileFacts,
 }
@@ -293,11 +343,15 @@ impl SelectedAttachment {
         match &self.source {
             Source::Temporary(selected) => {
                 let name = selected.path.file_name().ok_or_else(changed_payload)?;
-                let (file, facts) = selected
-                    .folder
-                    .held()?
-                    .open_isolated_file(selected.folder.path(), Path::new(name))?
+                let parent = selected.path.parent().ok_or_else(changed_payload)?;
+                selected.folder.verify()?;
+                let held = HeldFolder::open_stored(selected.folder.path(), parent)?;
+                held.require_identity(parent, selected.directory)?;
+                let (file, facts) = held
+                    .open_isolated_file(parent, Path::new(name))?
                     .ok_or_else(changed_payload)?;
+                selected.folder.verify()?;
+                held.require_identity(parent, selected.directory)?;
                 if facts != selected.facts || facts.size != self.size {
                     return Err(changed_payload());
                 }

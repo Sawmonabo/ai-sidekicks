@@ -6,7 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_artifact::ingest::service::temporary::{
-    ArtifactError, SelectedAttachment, TemporaryUploads,
+    ArtifactError, SelectedAttachment, TemporaryName, TemporaryUploads,
 };
 use sidekicks_artifact::validation::ArtifactPipeline;
 use sidekicks_contracts::artifacts::ingest::{
@@ -50,8 +50,8 @@ fn outbox(data: &Path, owner: SessionId, key: &ClientUuid) -> PathBuf {
         .join(key.as_str())
 }
 
-// A newly minted private folder owns one file. Holding the directory prevents cleanup
-// on an interrupted upload from removing a replacement, even during session purge.
+// Hold one private folder per incoming message or outgoing snapshot so cleanup
+// cannot remove a replacement, even during session purge.
 struct Folder {
     path: PathBuf,
     held: Option<HeldFolder>,
@@ -125,24 +125,15 @@ impl Drop for Folder {
 // Both directions use exactly the ingest writer's admission, ordered chunks and
 // checksum. Create the exclusive leaf in the private folder once, before any
 // bytes are written. The delivery alone publishes it after verification.
-struct Upload {
+struct Uploads {
     // Close any in-progress upload before scheduling its folder's removal.
     writer: TemporaryUploads,
     folder: Folder,
-    progress: ArtifactIngestWriteResponse,
 }
 
-impl Upload {
-    async fn begin(
-        pipeline: &ArtifactPipeline,
-        data: PathBuf,
-        path: PathBuf,
-        key: ClientUuid,
-        leaf: &str,
-        name: &str,
-        size: u64,
-    ) -> Result<Self, SessionSendError> {
-        let (folder, mut writer) = tokio::task::spawn_blocking(move || {
+impl Uploads {
+    async fn new(data: PathBuf, path: PathBuf) -> Result<Self, SessionSendError> {
+        tokio::task::spawn_blocking(move || {
             let folder = Folder::create(&data, path)?;
             let writer = TemporaryUploads::new(
                 &folder.path,
@@ -151,44 +142,59 @@ impl Upload {
                     .as_ref()
                     .expect("a newly created folder is held"),
             )?;
-            Ok::<_, io::Error>((folder, writer))
+            Ok::<_, io::Error>(Self { folder, writer })
         })
         .await
         .map_err(internal)?
-        .map_err(internal)?;
-        let opened = writer
-            .start(pipeline, Some(leaf), key, name, size, 0)
+        .map_err(internal)
+    }
+
+    async fn start(
+        &mut self,
+        pipeline: &ArtifactPipeline,
+        key: ClientUuid,
+        destination: TemporaryName<'_>,
+        name: &str,
+        size: u64,
+    ) -> Result<ArtifactIngestWriteResponse, SessionSendError> {
+        let opened = self
+            .writer
+            .start(pipeline, destination, key, name, size, 0)
             .await
             .map_err(staging)?;
-        Ok(Self {
-            folder,
-            writer,
-            progress: ArtifactIngestWriteResponse {
-                ingest_id: opened.ingest_id,
-                received_bytes: sidekicks_contracts::wire::integer::SafeInt::ZERO,
-            },
+        Ok(ArtifactIngestWriteResponse {
+            ingest_id: opened.ingest_id,
+            received_bytes: sidekicks_contracts::wire::integer::SafeInt::ZERO,
         })
     }
 
-    async fn append(&mut self, part: ArtifactIngestWriteRequest) -> Result<(), SessionSendError> {
-        if part.ingest_id != self.progress.ingest_id {
+    async fn append(
+        &mut self,
+        progress: &mut ArtifactIngestWriteResponse,
+        part: ArtifactIngestWriteRequest,
+    ) -> Result<(), SessionSendError> {
+        if part.ingest_id != progress.ingest_id {
             return Err(SessionSendError::Denied);
         }
-        self.progress = self.writer.write(part).await.map_err(staging)?;
+        *progress = self.writer.write(part).await.map_err(staging)?;
         Ok(())
     }
 
-    async fn selection(&mut self) -> Result<SelectedAttachment, SessionSendError> {
-        let id = self.progress.ingest_id.as_str();
+    async fn selection(
+        &mut self,
+        progress: &ArtifactIngestWriteResponse,
+    ) -> Result<SelectedAttachment, SessionSendError> {
+        let id = progress.ingest_id.as_str();
         let artifact = self.writer.complete(id).await.map_err(staging)?;
         self.writer.file(artifact).ok_or(SessionSendError::Denied)
     }
 
     async fn finish(
         &mut self,
+        progress: &ArtifactIngestWriteResponse,
         cancel: &AppendCancellation,
     ) -> Result<NonEmptyText, SessionSendError> {
-        let source = self.selection().await?;
+        let source = self.selection(progress).await?;
         verify(&source, cancel).await?;
         Ok(
             NonEmptyText::new(source.hash().as_str().to_owned())

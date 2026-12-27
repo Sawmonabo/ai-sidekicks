@@ -1,7 +1,7 @@
 //! A sign-in has neither a session nor a publishable artifact. Only its active
 //! chooser, on the very connection that opened it, can stage temporary files.
 
-use sidekicks_artifact::ingest::service::temporary::TemporaryUploads;
+use sidekicks_artifact::ingest::service::temporary::{TemporaryName, TemporaryUploads};
 use sidekicks_artifact::validation::ArtifactPipeline;
 use sidekicks_contracts::artifacts::ingest::{
     ArtifactIngestCompleteRequest, ArtifactIngestStartResponse, ArtifactIngestWriteRequest,
@@ -71,7 +71,7 @@ impl<L: PageLink + 'static> Browser<L> {
             .files
             .start(
                 pipeline,
-                None,
+                TemporaryName::Stream,
                 request.client_idempotency_key,
                 request.file_name.as_str(),
                 request.declared_size_bytes.get(),

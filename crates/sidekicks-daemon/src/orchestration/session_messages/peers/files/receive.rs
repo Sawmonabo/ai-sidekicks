@@ -23,13 +23,13 @@ use tokio::time::Instant;
 use super::{
     AppendCancellation, ArtifactIngestWriteResponse, CHUNK, Endpoint, FilesystemPath, Folder,
     PeerFile, PeerFileWrite, PeerRoute, RemoteGrant, SessionMessageService, SessionSendError,
-    TemporaryUploads, Upload, file_path, internal, new_key, require_authorization,
+    TemporaryName, TemporaryUploads, Uploads, file_path, internal, new_key, require_authorization,
 };
 use crate::orchestration::session_directory::SessionDirectoryEntry;
 
 struct Part {
     file: PeerFile,
-    upload: Upload,
+    progress: ArtifactIngestWriteResponse,
 }
 
 struct Batch {
@@ -37,6 +37,7 @@ struct Batch {
     route: PeerRoute,
     deadline: Instant,
     descriptor_bytes: usize,
+    uploads: Uploads,
     files: HashMap<ClientUuid, Part>,
 }
 
@@ -53,9 +54,8 @@ impl Incoming {
         let records = std::mem::take(&mut *lock(&self.pending));
         if let Err(error) = tokio::task::spawn_blocking(move || {
             for batch in records.into_values() {
-                for part in batch.files.into_values() {
-                    part.upload.folder.erase();
-                }
+                drop(batch.uploads.writer);
+                batch.uploads.folder.erase();
             }
         })
         .await
@@ -134,13 +134,13 @@ pub(in super::super) struct AcceptedFiles {
     pub(in super::super) paths: Vec<FilesystemPath>,
     // Hold each verified terminal input only through live provider handoff.
     selected: Vec<std::fs::File>,
-    folders: Vec<Folder>,
+    folder: Option<Folder>,
 }
 
 impl AcceptedFiles {
     /// Let the terminal use its files after its provider has confirmed submission.
     pub(in super::super) fn keep(self) {
-        for folder in self.folders {
+        if let Some(folder) = self.folder {
             folder.keep();
         }
     }
@@ -160,22 +160,16 @@ impl SessionMessageService {
         let owner = route.target.session_id;
         let _hold = self.deliveries.acquire(owner).await;
         require_authorization(Some(&cancel))?;
-        let mut batch = match incoming.take(endpoint, route)? {
-            Some(batch) => batch,
-            None => {
-                if part.is_some() || self.delivery(route.message_id).await?.is_some() {
-                    return Err(SessionSendError::Denied);
-                }
-                Batch {
-                    endpoint: endpoint.clone(),
-                    route,
-                    deadline: Instant::now() + TemporaryUploads::LIFETIME,
-                    descriptor_bytes: 0,
-                    files: HashMap::new(),
-                }
-            }
-        };
+        let prior = incoming.take(endpoint, route)?;
+        let name = file.file_name.as_str();
         if part.is_none() {
+            if normalize_file_name(name) != file.file_name
+                || name.contains(':')
+                || Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
+                || ContentHash::from_stored(file.content_hash.as_str().to_owned()).is_err()
+            {
+                return Err(SessionSendError::Denied);
+            }
             let listing = self.directory.read_entries().await?;
             let target = listing
                 .selected(route.target)
@@ -185,36 +179,46 @@ impl SessionMessageService {
             }
         }
         require_authorization(Some(&cancel))?;
+        let mut batch = match prior {
+            Some(batch) => batch,
+            None => {
+                if part.is_some() || self.delivery(route.message_id).await?.is_some() {
+                    return Err(SessionSendError::Denied);
+                }
+                require_authorization(Some(&cancel))?;
+                let path = session_storage_folder(&self.paths.1, &owner)
+                    .join("peer-inbox")
+                    .join(new_key().as_str());
+                Batch {
+                    endpoint: endpoint.clone(),
+                    route,
+                    deadline: Instant::now() + TemporaryUploads::LIFETIME,
+                    descriptor_bytes: 0,
+                    uploads: Uploads::new(self.paths.1.clone(), path).await?,
+                    files: HashMap::new(),
+                }
+            }
+        };
         if !batch.files.contains_key(&file.key) {
-            let name = file.file_name.as_str();
             batch.descriptor_bytes += json_utf8_byte_length(&file).map_err(internal)? + 1;
-            if part.is_some()
-                || batch.descriptor_bytes > MAX_MESSAGE_BYTES
-                || normalize_file_name(name) != file.file_name
-                || name.contains(':')
-                || Path::new(name).file_name() != Some(std::ffi::OsStr::new(name))
-                || ContentHash::from_stored(file.content_hash.as_str().to_owned()).is_err()
-            {
+            if part.is_some() || batch.descriptor_bytes > MAX_MESSAGE_BYTES {
                 return Err(SessionSendError::Denied);
             }
-            let path = session_storage_folder(&self.paths.1, &owner)
-                .join("peer-inbox")
-                .join(new_key().as_str());
-            let upload = Upload::begin(
-                &self.pipeline,
-                self.paths.1.clone(),
-                path,
-                file.key.clone(),
-                name,
-                name,
-                file.size.get(),
-            )
-            .await?;
+            let progress = batch
+                .uploads
+                .start(
+                    &self.pipeline,
+                    file.key.clone(),
+                    TemporaryName::NamedChild,
+                    name,
+                    file.size.get(),
+                )
+                .await?;
             batch.files.insert(
                 file.key.clone(),
                 Part {
                     file: file.clone(),
-                    upload,
+                    progress,
                 },
             );
         }
@@ -223,7 +227,7 @@ impl SessionMessageService {
             .get_mut(&file.key)
             .filter(|slot| slot.file == file)
             .ok_or(SessionSendError::Denied)?;
-        let upload = &mut slot.upload;
+        let progress = &mut slot.progress;
         if let Some(chunk) = part {
             let offset = chunk
                 .sequence_number
@@ -234,10 +238,12 @@ impl SessionMessageService {
             if remaining == 0 || chunk.chunk.as_bytes().len() as u64 != remaining.min(CHUNK) {
                 return Err(SessionSendError::Denied);
             }
-            upload.append(chunk).await?;
+            batch.uploads.append(progress, chunk).await?;
         }
-        let ack = upload.progress.clone();
-        if ack.received_bytes == file.size && upload.finish(&cancel).await? != file.content_hash {
+        let ack = progress.clone();
+        if ack.received_bytes == file.size
+            && batch.uploads.finish(&ack, &cancel).await? != file.content_hash
+        {
             return Err(SessionSendError::Denied);
         }
         require_authorization(Some(&cancel))?;
@@ -273,8 +279,7 @@ impl SessionMessageService {
                 .files
                 .remove(&file.key)
                 .ok_or(SessionSendError::Denied)?;
-            let mut upload = part.upload;
-            let selected = upload.selection().await?;
+            let selected = batch.uploads.selection(&part.progress).await?;
             if part.file != *file || selected.hash().as_str() != file.content_hash.as_str() {
                 return Err(SessionSendError::Denied);
             }
@@ -287,7 +292,6 @@ impl SessionMessageService {
             } else {
                 attachments.push((path, StagingSource::Selected(selected)));
             }
-            accepted.folders.push(upload.folder);
         }
         if !target.origin.is_typed_in_terminal() {
             accepted.paths = self
@@ -295,6 +299,7 @@ impl SessionMessageService {
                 .await?;
         }
         require_authorization(Some(cancel))?;
+        accepted.folder = Some(batch.uploads.folder);
         Ok(accepted)
     }
 }

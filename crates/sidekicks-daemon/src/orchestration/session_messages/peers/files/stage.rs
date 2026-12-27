@@ -16,8 +16,8 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use super::{
     AppendCancellation, ArtifactIngestWriteRequest, CHUNK, CancellationToken, Delivery, Endpoint,
     FilesystemPath, Folder, HeldFolder, NonEmptyText, PeerFile, PeerFileWrite, RemoteGrant,
-    SessionId, SessionMessageService, SessionSendError, Upload, first_unreadable, internal,
-    new_key, outbox, require_authorization,
+    SessionId, SessionMessageService, SessionSendError, TemporaryName, Uploads, first_unreadable,
+    internal, new_key, outbox, require_authorization,
 };
 use crate::remote::relay::client::RemoteClient;
 
@@ -91,28 +91,29 @@ impl SessionMessageService {
                 .file_name()
                 .ok_or(SessionSendError::Denied)?;
             let name = normalize_file_name(&leaf.to_string_lossy().replace(':', "_"));
-            let mut upload = Upload::begin(
-                &self.pipeline,
-                self.paths.1.clone(),
-                outbox(&self.paths.1, owner, &key),
-                key.clone(),
-                PAYLOAD,
-                name.as_str(),
-                size.get(),
-            )
-            .await?;
-            while upload.progress.received_bytes < size {
+            let mut uploads =
+                Uploads::new(self.paths.1.clone(), outbox(&self.paths.1, owner, &key)).await?;
+            let mut progress = uploads
+                .start(
+                    &self.pipeline,
+                    key.clone(),
+                    TemporaryName::Fixed(PAYLOAD),
+                    name.as_str(),
+                    size.get(),
+                )
+                .await?;
+            while progress.received_bytes < size {
                 require_authorization(Some(cancel))?;
                 let part = read_part(
                     &mut input,
-                    &upload.progress.ingest_id,
-                    upload.progress.received_bytes.get(),
+                    &progress.ingest_id,
+                    progress.received_bytes.get(),
                     size.get(),
                 )
                 .await
                 .map_err(internal)?;
                 require_authorization(Some(cancel))?;
-                upload.append(part).await?;
+                uploads.append(&mut progress, part).await?;
             }
             let after = input.metadata().await.map_err(internal)?;
             if after.len() != before.len() || after.modified().ok() != before.modified().ok() {
@@ -121,14 +122,14 @@ impl SessionMessageService {
                     file.as_str()
                 )));
             }
-            let content_hash = upload.finish(cancel).await?;
+            let content_hash = uploads.finish(&progress, cancel).await?;
             staged.files.push(PeerFile {
                 key,
                 file_name: name,
                 size,
                 content_hash,
             });
-            staged.folders.push(upload.folder);
+            staged.folders.push(uploads.folder);
         }
         require_authorization(Some(cancel))?;
         Ok(staged)
