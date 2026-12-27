@@ -117,7 +117,13 @@ pub(crate) fn open_selected_child(
 ) -> io::Result<RegularFileOpen> {
     let (folder, name) = open_parent(root, name, false)?;
     check(&folder)?;
-    open_in_folder(&folder, name, MountPolicy::StayOnMount)
+    open_held_file(&folder, name)
+}
+
+/// Resolve the entire selection relative to a retained directory, rejecting links
+/// and changes of mount through the final open.
+pub(crate) fn open_held_file(root: &File, relative: &Path) -> io::Result<RegularFileOpen> {
+    open_in_folder(root, relative, MountPolicy::StayOnMount)
 }
 
 fn open_in_folder(

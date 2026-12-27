@@ -27,7 +27,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use crate::regular_file_open::LogAccess;
+use crate::regular_file_open::{LogAccess, RegularFileOpen};
 use crate::windows::process_user::{UserOnlyDescriptor, read_user_sid_text};
 use crate::windows::wide_text::wide_text;
 
@@ -118,6 +118,26 @@ pub(crate) fn create_file(
 /// for a missing or unreadable entry.
 pub(super) fn open_for_read(parent: &File, name: &OsStr) -> io::Result<File> {
     open_child(parent, &mut wide_text(name)?, ChildAccess::Read)
+}
+
+/// Select every component through its parent handle. Never descend through a
+/// reparse point, even when the original directory has been renamed.
+pub(crate) fn open_held_file(root: &File, relative: &Path) -> io::Result<RegularFileOpen> {
+    let name = relative.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = relative.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut held = None;
+    for part in parent.iter() {
+        let child = open_for_read(held.as_ref().unwrap_or(root), part)?;
+        let metadata = child.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(RegularFileOpen::Link);
+        }
+        if !metadata.is_dir() {
+            return Ok(RegularFileOpen::SpecialFile);
+        }
+        held = Some(child);
+    }
+    super::classify_file(open_for_read(held.as_ref().unwrap_or(root), name))
 }
 
 /// Open a log entry without following links. Fail on competing creation or refused access.

@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 
 use serde_json::json;
 use sidekicks_contracts::skill::SkillListEntry;
-use sidekicks_platforms::{HeldFolder, file_facts_of, real_path, remove_tree};
+use sidekicks_platforms::{HeldFolder, file_facts_of, remove_tree};
 use sidekicks_provider::driver::session_pack::{MARKETPLACE_PREFIX, SkillPack};
 
 use crate::skill::folder::ENTRY;
@@ -227,23 +227,25 @@ fn copy_members(
     } else {
         Path::new(skill.folder_path.as_str())
     };
-    if real_path(source).map_err(CopyError::Source)? != source
-        || !skill.files.iter().any(|file| file.path.as_str() == ENTRY)
-    {
+    if !source.is_absolute() || !skill.files.iter().any(|file| file.path.as_str() == ENTRY) {
         return Err(changed());
     }
+    // Select once through the whole absolute path. Every later read starts at
+    // this handle, even if a directory above the skill is renamed or replaced.
+    let volume = source.ancestors().last().ok_or_else(changed)?;
+    let relative = source
+        .strip_prefix(volume)
+        .expect("the volume is an ancestor");
+    let select = || {
+        HeldFolder::open_beneath(volume, relative)
+            .map_err(CopyError::Source)?
+            .ok_or_else(changed)
+    };
+    let held = select()?;
     let mut buffer = vec![0; 64 * 1024];
     for file in &skill.files {
         let path = Path::new(file.path.as_str());
-        let parent = path.parent().ok_or_else(changed)?;
-        let leaf = path.file_name().ok_or_else(changed)?;
-        let held = HeldFolder::open_beneath(source, parent)
-            .map_err(CopyError::Source)?
-            .ok_or_else(changed)?;
-        let (mut input, facts) = held
-            .open_regular_file(&source.join(parent), Path::new(leaf))
-            .map_err(CopyError::Source)?
-            .ok_or_else(changed)?;
+        let (mut input, facts) = held.open_regular_beneath(path).map_err(CopyError::Source)?;
         if facts.size != file.size.get() {
             return Err(changed());
         }
@@ -276,6 +278,11 @@ fn copy_members(
             return Err(changed());
         }
         output.set_permissions(permissions)?;
+    }
+    if select()?.identity().map_err(CopyError::Source)?
+        != held.identity().map_err(CopyError::Source)?
+    {
+        return Err(changed());
     }
     Ok(())
 }

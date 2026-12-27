@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 #[cfg(unix)]
 use crate::flush_open_file as flush_selected_file;
 #[cfg(unix)]
-use crate::posix::file_system::open_selected_child;
+use crate::posix::file_system::{open_held_file, open_selected_child};
 #[cfg(unix)]
 use crate::posix::private_folder::{
     log_needs_protection, open_log_child, protect_log, verify_private_file, verify_record_access,
@@ -16,7 +16,7 @@ use crate::posix::private_folder::{
 #[cfg(target_os = "windows")]
 use crate::windows::disk::flush_selected_file;
 #[cfg(target_os = "windows")]
-use crate::windows::file_system::children::open_log_child;
+use crate::windows::file_system::children::{open_held_file, open_log_child};
 #[cfg(target_os = "windows")]
 use crate::windows::file_system::open_selected_child;
 #[cfg(target_os = "windows")]
@@ -212,6 +212,15 @@ impl HeldFolder {
         }
         self.require_named_entry(folder)?;
         crate::entry_identity::require_named_entry(&folder.join(name), &file)
+    }
+
+    /// Open a regular file through this retained root, including nested folders.
+    /// Refuse links, special files, missing entries and paths outside the root.
+    pub fn open_regular_beneath(&self, relative: &Path) -> io::Result<(File, FileFacts)> {
+        check_stays_beneath(relative)?;
+        let opened = open_held_file(&self.folder, relative)?;
+        regular_file(opened, || io::ErrorKind::InvalidData.into())?
+            .ok_or(io::ErrorKind::NotFound.into())
     }
 
     /// Open a regular child on this folder's mount without following links.
