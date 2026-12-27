@@ -1,6 +1,7 @@
 //! Standalone service releases. Only a distribution build supplies a feed and
 //! its installed release number. There is no runtime override for either.
 
+use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,16 +9,18 @@ use std::time::Duration;
 
 use garde::Validate as _;
 use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::daemon::status::{
     DaemonProcessState, DaemonStatusRead, DaemonStatusReadResponse,
 };
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::platform::Arch;
 use sidekicks_contracts::release_manifest::{
-    RELEASE_MANIFEST_FIELD_MAX_LEN, ReleaseManifest, ReleaseManifestArtifact,
+    RELEASE_MANIFEST_FIELD_MAX_LEN, ReleaseManifest, ReleaseManifestArtifact, Sha256Hex,
 };
 use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_platforms::wsl::{self, RuntimeLibrary};
 use sidekicks_platforms::{EntryIdentity, RUNNING_ARCH, native_platform};
 pub use sidekicks_std::outbound_http::download::DownloadProgress;
 use sidekicks_std::outbound_http::download::{
@@ -32,10 +35,21 @@ use crate::error::ClientError;
 
 mod installation;
 
-pub use installation::InstalledUpdate;
+pub use installation::{InstalledUpdate, runtime_archive};
 
+const ARCH: &str = match RUNNING_ARCH {
+    Arch::X64 => "x64",
+    Arch::Arm64 => "arm64",
+};
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_PROGRAM_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimePair<T> {
+    glibc: T,
+    musl: T,
+}
 
 /// The release selected for this installation. A check can drop it without
 /// making files, changing the release record or connecting to the service.
@@ -43,6 +57,7 @@ pub struct ServiceUpdate {
     client: reqwest::Client,
     installation: Installation,
     artifact: ReleaseManifestArtifact,
+    archives: Option<RuntimePair<ReleaseManifestArtifact>>,
     version: SafeInt<1>,
 }
 
@@ -50,7 +65,8 @@ pub struct ServiceUpdate {
 pub struct PreparedUpdate {
     installation: Installation,
     release: Release,
-    download: std::fs::File,
+    download: File,
+    archives: Option<RuntimePair<File>>,
 }
 
 /// Failure before a standalone release can be installed.
@@ -98,10 +114,7 @@ impl ServiceUpdate {
         let url = option_env!("SIDEKICKS_SERVICE_MANIFEST_URL")
             .and_then(HttpsAddress::<RELEASE_MANIFEST_FIELD_MAX_LEN>::new)
             .ok_or(UpdateError::NoSource)?;
-        let base = option_env!("SIDEKICKS_SERVICE_VERSION")
-            .and_then(|number| number.parse().ok())
-            .and_then(SafeInt::new)
-            .ok_or(UpdateError::NoSource)?;
+        let base = installed_version().ok_or(UpdateError::NoSource)?;
         let installation =
             tokio::task::spawn_blocking(move || Installation::read(program, base)).await??;
         let client = outbound_client_builder(1)
@@ -129,17 +142,16 @@ impl ServiceUpdate {
         let manifest: ReleaseManifest =
             serde_json::from_slice(&bytes).map_err(|_| UpdateError::Manifest)?;
         manifest.validate().map_err(|_| UpdateError::Manifest)?;
-        let arch = match RUNNING_ARCH {
-            Arch::X64 => "x64",
-            Arch::Arm64 => "arm64",
+        let select = |target: String| {
+            manifest
+                .artifacts
+                .as_map()
+                .iter()
+                .find(|(key, _)| key.as_str() == target)
+                .map(|(_, artifact)| artifact.clone())
+                .ok_or(UpdateError::Unsupported(target))
         };
-        let target = format!("{}-{arch}", native_platform().as_ref());
-        let (_, artifact) = manifest
-            .artifacts
-            .into_map()
-            .into_iter()
-            .find(|(key, _)| key.as_str() == target)
-            .ok_or(UpdateError::Unsupported(target))?;
+        let artifact = select(format!("{}-{ARCH}", native_platform().as_ref()))?;
         let version = manifest.version;
         if version < installation.latest
             || (version == installation.latest
@@ -148,13 +160,38 @@ impl ServiceUpdate {
         {
             return Err(UpdateError::Reused);
         }
-        if version == installation.current.version {
+        if version == installation.current.version && installation.current.archives.is_none() {
             return Ok(None);
+        }
+        // Windows must remain usable offline, including for a future distribution.
+        // Never ask WSL which C libraries happen to be installed today.
+        let archives = if wsl::CAN_HOST {
+            let pair = RuntimePair {
+                glibc: select(archive_key(RuntimeLibrary::Glibc))?,
+                musl: select(archive_key(RuntimeLibrary::Musl))?,
+            };
+            if pair.glibc.sha256 == pair.musl.sha256 {
+                return Err(UpdateError::Manifest);
+            }
+            Some(pair)
+        } else {
+            None
+        };
+        if version == installation.current.version {
+            if installation.current.archives != archives.as_ref().map(RuntimePair::digests) {
+                return Err(UpdateError::Reused);
+            }
+            return Ok(None);
+        }
+        if archives.is_some() && artifact.sha256 == installation.current.digest {
+            // The same service image cannot select two different runtime pairs.
+            return Err(UpdateError::Reused);
         }
         Ok(Some(Self {
             client,
             installation,
             artifact,
+            archives,
             version,
         }))
     }
@@ -164,33 +201,43 @@ impl ServiceUpdate {
         self.version.get()
     }
 
-    /// Download to a disposable file on the same volume. Fail on a network,
+    /// Download to disposable files on the same volume. Fail on a network,
     /// write, progress or checksum error without touching the running service.
     pub async fn prepare(
         self,
-        report: impl FnMut(DownloadProgress) -> io::Result<()>,
+        mut report: impl FnMut(DownloadProgress) -> io::Result<()>,
     ) -> Result<PreparedUpdate, UpdateError> {
         let Self {
             client,
             installation,
             artifact,
+            archives,
             version,
         } = self;
-        let expected =
-            ExpectedDigest::sha256_hex(artifact.sha256.as_str()).ok_or(UpdateError::Manifest)?;
-        let (installation, temporary) = tokio::task::spawn_blocking(move || {
-            let file = installation.stage()?;
-            Ok::<_, io::Error>((installation, file))
+        let (installation, temporary, staged) = tokio::task::spawn_blocking(move || {
+            let temporary = installation.stage()?;
+            let staged = if let Some(pair) = archives {
+                Some((pair, installation.stage()?, installation.stage()?))
+            } else {
+                None
+            };
+            Ok::<_, io::Error>((installation, temporary, staged))
         })
         .await??;
-        let mut file = tokio::fs::File::from_std(temporary);
-        request_download(&client, artifact.url.as_str(), MAX_PROGRAM_BYTES)
-            .await?
-            .write_checked(&mut file, &expected, report)
-            .await?;
-        if file.metadata().await?.len() == 0 {
-            return Err(UpdateError::Manifest);
-        }
+        let download = download_artifact(&client, &artifact, temporary, &mut report).await?;
+        let release = Release {
+            version,
+            digest: artifact.sha256,
+            archives: staged.as_ref().map(|(pair, _, _)| pair.digests()),
+        };
+        let archives = if let Some((pair, glibc, musl)) = staged {
+            Some(RuntimePair {
+                glibc: download_artifact(&client, &pair.glibc, glibc, &mut report).await?,
+                musl: download_artifact(&client, &pair.musl, musl, &mut report).await?,
+            })
+        } else {
+            None
+        };
         let installation = tokio::task::spawn_blocking(move || {
             installation.verify()?;
             Ok::<_, io::Error>(installation)
@@ -198,13 +245,49 @@ impl ServiceUpdate {
         .await??;
         Ok(PreparedUpdate {
             installation,
-            release: Release {
-                version,
-                digest: artifact.sha256,
-            },
-            download: file.into_std().await,
+            release,
+            download,
+            archives,
         })
     }
+}
+
+impl RuntimePair<ReleaseManifestArtifact> {
+    fn digests(&self) -> RuntimePair<Sha256Hex> {
+        RuntimePair {
+            glibc: self.glibc.sha256.clone(),
+            musl: self.musl.sha256.clone(),
+        }
+    }
+}
+
+fn installed_version() -> Option<SafeInt<1>> {
+    option_env!("SIDEKICKS_SERVICE_VERSION")
+        .and_then(|number| number.parse().ok())
+        .and_then(SafeInt::new)
+}
+
+fn archive_key(library: RuntimeLibrary) -> String {
+    format!("linux-{ARCH}-{}", library.as_str())
+}
+
+async fn download_artifact(
+    client: &reqwest::Client,
+    artifact: &ReleaseManifestArtifact,
+    temporary: File,
+    report: &mut impl FnMut(DownloadProgress) -> io::Result<()>,
+) -> Result<File, UpdateError> {
+    let expected =
+        ExpectedDigest::sha256_hex(artifact.sha256.as_str()).ok_or(UpdateError::Manifest)?;
+    let mut file = tokio::fs::File::from_std(temporary);
+    request_download(client, artifact.url.as_str(), MAX_PROGRAM_BYTES)
+        .await?
+        .write_checked(&mut file, &expected, report)
+        .await?;
+    if file.metadata().await?.len() == 0 {
+        return Err(UpdateError::Manifest);
+    }
+    Ok(file.into_std().await)
 }
 
 /// Read the status on the answering link alone. The socket is bound before

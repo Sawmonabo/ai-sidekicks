@@ -43,6 +43,7 @@ impl OfflineRuntimes {
                 data: data.to_owned(),
                 is_isolated,
                 version: this_build_release_version(),
+                archive: sidekicks_client::service_update::runtime_archive,
                 store: store.clone(),
             },
         )?;
@@ -118,7 +119,7 @@ pub(crate) async fn remove_installations(
     let mut failures = Vec::new();
     // Discovery after a stop uses a fresh spawner, independent of the stopped host.
     let cleanup = Spawner::new(tokio::runtime::Handle::current())?;
-    for distribution in wsl::distributions(&cleanup).await? {
+    for distribution in wsl::cleanup_inventory(&cleanup).await? {
         let place = &distribution.place;
         if let Some(runtime) = installations.get(place)
             && let Err(error) = wsl::remove_storage(

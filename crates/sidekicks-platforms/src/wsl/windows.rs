@@ -182,24 +182,26 @@ fn completed(status: ExitStatus, output: String) -> io::Result<String> {
     }))
 }
 
+fn listed(status: ExitStatus, message: String) -> io::Result<Option<String>> {
+    // Only an explicit empty inventory may retire installation records. A failed list is
+    // never evidence that a distribution was unregistered.
+    if message.trim_start().lines().next().is_some_and(|line| {
+        line.trim() == "Windows Subsystem for Linux has no installed distributions."
+    }) {
+        return Ok(None);
+    }
+    completed(status, message).map(Some)
+}
+
 async fn read_list(spawner: &Spawner, arguments: &[&str], purpose: Purpose) -> io::Result<String> {
     purpose.admit(spawner)?;
     let pending = prepare_command(spawner, command(arguments)).await?;
     purpose.admit(spawner)?;
     let child = pending.resume()?;
     let (status, bytes) = capture_input(child, &[]).await?;
-    let message = decode(&bytes);
-    // Only an explicit empty inventory may retire installation records. A failed list is
-    // never evidence that a distribution was unregistered.
-    if message.lines().next().is_some_and(|line| {
-        line.trim() == "Windows Subsystem for Linux has no installed distributions."
-    }) || message
-        .lines()
-        .any(|line| line.trim() == "https://aka.ms/wslstore")
-    {
+    let Some(output) = listed(status, decode(&bytes))? else {
         return Ok(String::new());
-    }
-    let output = completed(status, message)?;
+    };
     if !output.trim().is_empty() {
         return Ok(output);
     }
@@ -214,7 +216,9 @@ async fn read_list(spawner: &Spawner, arguments: &[&str], purpose: Purpose) -> i
     }
     let mut lines = ConsoleLines::default();
     Parser::new().advance(&mut lines, &bytes);
-    let output = completed(status, lines.0)?;
+    let Some(output) = listed(status, lines.0)? else {
+        return Ok(String::new());
+    };
     if arguments == VERBOSE_LIST && output.trim().is_empty() {
         return Err(invalid_data("WSL returned no distribution list"));
     }

@@ -1,5 +1,6 @@
 //! One job owns the command in a place. A reconnect joins its current progress.
 
+use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
 
@@ -24,7 +25,9 @@ use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::watch_changes;
 use sidekicks_platforms::wsl;
 use sidekicks_provider::build_record::write_observation;
-use sidekicks_provider::installation::{native_installation, read_update, record_update};
+use sidekicks_provider::installation::{
+    native_installation, read_update, record_update, same_place,
+};
 use sidekicks_session::attention::provider_build_moment_id;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -65,6 +68,26 @@ impl Default for Job {
 }
 
 impl Installations {
+    // Stopping or rejoining an admitted job must still work if discovery has since
+    // failed, the guest was removed, or Windows gained or lost its place label.
+    fn job_key(
+        &self,
+        jobs: &HashMap<Key, Job>,
+        request: ProviderPlaceRequest,
+    ) -> Result<Key, HandlerError> {
+        self.providers.descriptor(&request.provider)?;
+        if wsl::CAN_HOST
+            && let Some((key, _)) = jobs.iter().find(|((provider, place), job)| {
+                *provider == request.provider
+                    && same_place(place.as_ref(), request.place.as_ref())
+                    && job.running.is_some()
+            })
+        {
+            return Ok(key.clone());
+        }
+        self.known_key(request)
+    }
+
     /// A replacement command has its own update history. Keep any active job visible.
     pub(super) fn clear_settled_update(&self, key: &Key) {
         if let Some(job) = lock(&self.jobs).get(key) {
@@ -194,14 +217,16 @@ impl Installations {
             move |request: ProviderPlaceRequest, _context: HandlerContext| {
                 let stopping = Arc::clone(&stopping);
                 async move {
-                    let key = stopping.key(request).await?;
-                    let finished = lock(&stopping.jobs)
-                        .get(&key)
-                        .and_then(|job| job.running.as_ref())
-                        .and_then(|running| {
-                            running.cancel.as_ref()?.cancel();
-                            Some(running.finished.clone())
-                        });
+                    let finished = {
+                        let jobs = lock(&stopping.jobs);
+                        let key = stopping.job_key(&jobs, request)?;
+                        jobs.get(&key)
+                            .and_then(|job| job.running.as_ref())
+                            .and_then(|running| {
+                                running.cancel.as_ref()?.cancel();
+                                Some(running.finished.clone())
+                            })
+                    };
                     if let Some(mut finished) = finished {
                         while finished.changed().await.is_ok() {}
                     }
@@ -217,8 +242,9 @@ impl Installations {
                   subscription_id: SubscriptionId| {
                 let installs = Arc::clone(&installs);
                 async move {
-                    let key = installs.subscription_key(request)?;
-                    let feed = progress(&lock(&installs.jobs).entry(key).or_default().install);
+                    let mut jobs = lock(&installs.jobs);
+                    let key = installs.job_key(&jobs, request)?;
+                    let feed = progress(&jobs.entry(key).or_default().install);
                     Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
                 }
                 .boxed()
@@ -231,13 +257,13 @@ impl Installations {
                   subscription_id: SubscriptionId| {
                 let updates = Arc::clone(&updates);
                 async move {
-                    let key = updates.subscription_key(request)?;
                     // A retarget can clear the old outcome while this read is in flight.
-                    let observed = lock(&updates.jobs)
-                        .entry(key.clone())
-                        .or_default()
-                        .update
-                        .subscribe();
+                    let (key, observed) = {
+                        let mut jobs = lock(&updates.jobs);
+                        let key = updates.job_key(&jobs, request)?;
+                        let job = jobs.entry(key.clone()).or_default();
+                        (key, job.update.subscribe())
+                    };
                     let outcome = updates.settled_update(&key).await?;
                     let provider = key.0.clone();
                     let mut jobs = lock(&updates.jobs);

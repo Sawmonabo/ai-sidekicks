@@ -12,10 +12,12 @@ use sidekicks_contracts::daemon::backup::{BACKUP_DATABASE_FILE_NAME, BACKUP_DEFA
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::status::{DAEMON_STATUS_TEXT_MAX_LEN, DaemonWslRollback};
 use sidekicks_contracts::place::WslPlace;
-use sidekicks_contracts::release_manifest::{ReleaseVersion, Sha256Hex};
+use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::wire::text::BoundedText;
 use tokio::fs;
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -26,8 +28,9 @@ use crate::windows::run_folder::check_isolated_path;
 use crate::wsl::client::{DistributionStopped, LaunchPolicy, Purpose};
 use crate::wsl::{
     Distribution, DistributionPath, GUEST_HOME_SUFFIX, ISOLATED_HOME_PREFIX, ISOLATED_ID_LENGTH,
-    InstalledRuntime, MARKER_PREFIX, MOUNT_FOLDER, MountChallenge, READY_DEADLINE, RuntimeConfig,
-    SERVER_MODE, StorageRemoval, data_path, invalid_data, login_home,
+    InstalledRuntime, MARKER_PREFIX, MOUNT_FOLDER, MountChallenge, READY_DEADLINE, RuntimeArchive,
+    RuntimeConfig, RuntimeLibrary, SERVER_MODE, StorageRemoval, data_path, invalid_data,
+    login_home,
 };
 use crate::{HeldFolder, PipeChild, Spawner, check_private_run_folder, real_path};
 
@@ -46,9 +49,14 @@ struct Target<'a> {
     purpose: Purpose,
 }
 
-struct Archive {
-    path: PathBuf,
-    digest: Sha256Hex,
+struct PrivateMount {
+    marker: MountChallenge,
+    pending: Option<PendingMount>,
+}
+
+struct PendingMount {
+    keep: oneshot::Sender<()>,
+    finished: JoinHandle<io::Result<()>>,
 }
 
 struct Source {
@@ -63,7 +71,7 @@ struct Profile {
     home: String,
     user: u32,
     group: u32,
-    library: String,
+    library: RuntimeLibrary,
     mounted: bool,
 }
 
@@ -98,101 +106,116 @@ where
     let profile = timeout(bound, prepare(target, &source, previous_home)).await??;
     let mount = format!("{}/{MOUNT_FOLDER}", data_path(&profile.home));
     let action = if profile.mounted { "verify" } else { "mount" };
-    let marker = Arc::new(mount_private(target, &source, &profile, &mount, action, "").await?);
-    // Digest folders are immutable. Keep the last working record through every failed step,
-    // including cancellation while the distribution starts.
-    let archive = archive(&profile.library).await;
-    let previous = installed.as_ref().filter(|old| match &archive {
-        Ok(archive) => old.digest != archive.digest,
-        Err(_) => old.version != storage.version,
-    });
-    let attempt = async {
-        let archive = archive?;
-        let current = InstalledRuntime {
-            version: storage.version.clone(),
-            digest: archive.digest.clone(),
-            home: profile.home.clone(),
-        };
-        let folder = runtime_folder(&current);
-        let bytes = fs::metadata(&archive.path).await?.len();
-        let copy_time = Duration::from_secs(bytes.div_ceil(4 * 1024 * 1024));
-        timeout(
-            READY_DEADLINE + copy_time,
-            install(target, &archive, &folder, &profile.library),
-        )
-        .await??;
-        let (child, executable) = start(target, &current).await?;
-        let channel = handshake(
-            child,
-            executable,
-            current.version.clone(),
-            Arc::clone(&marker),
-        )
-        .await?;
-        Ok::<_, io::Error>((channel, current))
-    }
-    .await;
-    let result = match (attempt, previous) {
-        (Ok((channel, current)), previous) => {
-            timeout(READY_DEADLINE, select(target, &current, previous)).await??;
-            if installed.as_ref() != Some(&current) {
-                storage.store.record(place.clone(), current).await?;
-            }
-            Ok((channel, None))
-        }
-        (Err(error), _) if policy == LaunchPolicy::RunningOnly => Err(error),
-        (Err(error), None) => Err(error),
-        (Err(error), Some(previous)) => {
-            tracing::warn!(
-                %distro, error = &error as &dyn std::error::Error,
-                version = storage.version.as_str(),
-                fallback = previous.version.as_str(), "the new WSL runtime did not start"
-            );
-            let reason = if error.kind() == io::ErrorKind::TimedOut {
-                "The new version did not start in time.".to_owned()
-            } else {
-                error
-                    .to_string()
-                    .replace('\0', "�")
-                    .chars()
-                    .take(DAEMON_STATUS_TEXT_MAX_LEN)
-                    .collect()
+    let PrivateMount { marker, pending } =
+        mount_private(target, &source, &profile, &mount, action, "").await?;
+    let marker = Arc::new(marker);
+    let result = async {
+        // Digest folders are immutable. Keep the last working record through every failed step,
+        // including cancellation while the distribution starts.
+        let resolve = storage.archive;
+        let library = profile.library;
+        let archive = tokio::task::spawn_blocking(move || resolve(library)).await?;
+        let previous = installed.as_ref().filter(|old| match &archive {
+            Ok(archive) => old.digest != archive.digest,
+            Err(_) => old.version != storage.version,
+        });
+        let attempt = async {
+            let archive = archive?;
+            let current = InstalledRuntime {
+                version: storage.version.clone(),
+                digest: archive.digest.clone(),
+                home: profile.home.clone(),
             };
-            let rollback = DaemonWslRollback {
-                attempted: storage.version.clone(),
-                restored: previous.version.clone(),
-                reason: BoundedText::new(reason).unwrap_or_else(|| {
-                    BoundedText::new("The new version did not start.".to_owned())
-                        .expect("the fallback text fits the status")
-                }),
-            };
-            // Never start an unverified path just because its name came from the store.
+            let folder = runtime_folder(&current);
+            let bytes = fs::metadata(&archive.path).await?.len();
+            let copy_time = Duration::from_secs(bytes.div_ceil(4 * 1024 * 1024));
             timeout(
-                READY_DEADLINE,
-                script(
-                    target,
-                    INSTALL,
-                    &[
-                        &runtime_folder(previous),
-                        "",
-                        previous.digest.as_str(),
-                        &profile.library,
-                    ],
-                ),
+                READY_DEADLINE + copy_time,
+                install(target, &archive, &folder, profile.library.as_str()),
             )
             .await??;
-            let (child, executable) = start(target, previous).await?;
+            let (child, executable) = start(target, &current).await?;
             let channel = handshake(
                 child,
                 executable,
-                previous.version.clone(),
+                current.version.clone(),
                 Arc::clone(&marker),
             )
             .await?;
-            timeout(READY_DEADLINE, select(target, previous, None)).await??;
-            Ok((channel, Some(rollback)))
+            Ok::<_, io::Error>((channel, current))
         }
-    };
+        .await;
+        match (attempt, previous) {
+            (Ok((channel, current)), previous) => {
+                timeout(READY_DEADLINE, select(target, &current, previous)).await??;
+                if installed.as_ref() != Some(&current) {
+                    storage.store.record(place.clone(), current).await?;
+                }
+                Ok((channel, None))
+            }
+            (Err(error), _) if policy == LaunchPolicy::RunningOnly => Err(error),
+            (Err(error), None) => Err(error),
+            (Err(error), Some(previous)) => {
+                tracing::warn!(
+                    %distro, error = &error as &dyn std::error::Error,
+                    version = storage.version.as_str(),
+                    fallback = previous.version.as_str(), "the new WSL runtime did not start"
+                );
+                let reason = if error.kind() == io::ErrorKind::TimedOut {
+                    "The new version did not start in time.".to_owned()
+                } else {
+                    error
+                        .to_string()
+                        .replace('\0', "�")
+                        .chars()
+                        .take(DAEMON_STATUS_TEXT_MAX_LEN)
+                        .collect()
+                };
+                let rollback = DaemonWslRollback {
+                    attempted: storage.version.clone(),
+                    restored: previous.version.clone(),
+                    reason: BoundedText::new(reason).unwrap_or_else(|| {
+                        BoundedText::new("The new version did not start.".to_owned())
+                            .expect("the fallback text fits the status")
+                    }),
+                };
+                // Never start an unverified path just because its name came from the store.
+                timeout(
+                    READY_DEADLINE,
+                    script(
+                        target,
+                        INSTALL,
+                        &[
+                            &runtime_folder(previous),
+                            "",
+                            previous.digest.as_str(),
+                            profile.library.as_str(),
+                        ],
+                    ),
+                )
+                .await??;
+                let (child, executable) = start(target, previous).await?;
+                let channel = handshake(
+                    child,
+                    executable,
+                    previous.version.clone(),
+                    Arc::clone(&marker),
+                )
+                .await?;
+                timeout(READY_DEADLINE, select(target, previous, None)).await??;
+                Ok((channel, Some(rollback)))
+            }
+        }
+    }
+    .await;
+    if let Some(PendingMount { keep, finished }) = pending {
+        if result.is_ok() {
+            let _ = keep.send(());
+        } else {
+            drop(keep);
+        }
+        finished.await??;
+    }
     if let Some(mut marker) = Arc::into_inner(marker) {
         marker.close()?;
     }
@@ -274,30 +297,29 @@ async fn private_source(data: &Path, is_isolated: bool) -> io::Result<Source> {
 }
 
 async fn script(target: Target<'_>, program: &str, parameters: &[&str]) -> io::Result<String> {
-    run_script(target, program, parameters, false).await
+    let child = script_child(target, parameters, false).await?;
+    let program = program.replace("\r\n", "\n");
+    let (status, bytes) = capture_input(child, program.as_bytes()).await?;
+    if !status.success() {
+        return completed(status, decode(&bytes));
+    }
+    String::from_utf8(bytes).map_err(invalid_data)
 }
 
 // The script travels through stdin. Only the fixed interpreter and positional arguments
 // pass through Windows command-line quoting, including paths with spaces or shell syntax.
-async fn run_script(
+async fn script_child(
     target: Target<'_>,
-    program: &str,
     parameters: &[&str],
     root: bool,
-) -> io::Result<String> {
-    let program = program.replace("\r\n", "\n");
+) -> io::Result<PipeChild> {
     let mut arguments = vec!["--cd", "/", "--distribution", target.distro];
     if root {
         arguments.extend(["--user", "root"]);
     }
     arguments.extend(["--exec", "/bin/sh", "-s", "--"]);
     arguments.extend_from_slice(parameters);
-    let child = target.spawn(command(&arguments)).await?;
-    let (status, bytes) = capture_input(child, program.as_bytes()).await?;
-    if !status.success() {
-        return completed(status, decode(&bytes));
-    }
-    String::from_utf8(bytes).map_err(invalid_data)
+    target.spawn(command(&arguments)).await
 }
 
 async fn prepare(target: Target<'_>, source: &Source, previous_home: &str) -> io::Result<Profile> {
@@ -329,7 +351,11 @@ fn parse_profile(output: &str, isolated: &str) -> io::Result<Profile> {
     let home = next()?.to_owned();
     let user = next()?.parse().map_err(invalid_data)?;
     let group = next()?.parse().map_err(invalid_data)?;
-    let library = next()?.to_owned();
+    let library = match next()? {
+        "glibc" => RuntimeLibrary::Glibc,
+        "musl" => RuntimeLibrary::Musl,
+        _ => return Err(invalid_data("invalid WSL library")),
+    };
     let mounted = match next()? {
         "yes" => true,
         "no" => false,
@@ -345,7 +371,6 @@ fn parse_profile(output: &str, isolated: &str) -> io::Result<Profile> {
         || (!isolated.is_empty() && isolated != home)
         || (isolated.is_empty() && crate::wsl::is_isolated_home(Path::new(login_home(&home))))
         || home.split('/').any(|part| matches!(part, "." | ".."))
-        || !matches!(library.as_str(), "musl" | "glibc")
     {
         return Err(invalid_data("invalid WSL profile"));
     }
@@ -395,7 +420,7 @@ async fn mount_private(
     mount: &str,
     action: &str,
     removal_key: &str,
-) -> io::Result<MountChallenge> {
+) -> io::Result<PrivateMount> {
     let data = PathBuf::from(&source.path);
     let parents = Arc::clone(&source.parents);
     let marker = tokio::task::spawn_blocking(move || {
@@ -421,11 +446,10 @@ async fn mount_private(
     let name = marker.name()?;
     let uid = profile.user.to_string();
     let gid = profile.group.to_string();
-    timeout(
+    let child = timeout(
         READY_DEADLINE,
-        run_script(
+        script_child(
             target,
-            MOUNT,
             &[
                 &source.path,
                 mount,
@@ -440,7 +464,56 @@ async fn mount_private(
         ),
     )
     .await??;
-    Ok(marker)
+    let script = MOUNT.replace("\r\n", "\n");
+    let pending = if action == "mount" {
+        Some(start_mount(target.spawner, child, script).await?)
+    } else {
+        let (status, bytes) =
+            timeout(READY_DEADLINE, capture_input(child, script.as_bytes())).await??;
+        completed(status, decode(&bytes))?;
+        None
+    };
+    Ok(PrivateMount { marker, pending })
+}
+
+// A dropped launch must close stdin and let the guest unmount before the Windows
+// job handle closes. The host drains this task even when the session disappears.
+async fn start_mount(
+    spawner: &Spawner,
+    mut child: PipeChild,
+    script: String,
+) -> io::Result<PendingMount> {
+    let (ready, started) = oneshot::channel();
+    let (keep, decision) = oneshot::channel();
+    let host = crate::wsl::client::host(spawner)?;
+    let finished = host.mounts.spawn(async move {
+        let mut first = [0];
+        let opening = timeout(READY_DEADLINE, async {
+            child.writer.write_all(script.as_bytes()).await?;
+            child.reader.read_exact(&mut first).await
+        })
+        .await;
+        let confirmed = matches!(opening, Ok(Ok(_)))
+            && first == [0]
+            && ready.send(()).is_ok()
+            && decision.await.is_ok();
+        let input: &[u8] = if confirmed { b"keep\n" } else { b"" };
+        let (status, bytes) = timeout(READY_DEADLINE, capture_input(child, input)).await??;
+        opening??;
+        if first != [0] {
+            return Err(invalid_data(decode(&[&first[..], &bytes].concat())));
+        }
+        let reply = completed(status, decode(&bytes))?;
+        if confirmed && reply != "kept" {
+            return Err(invalid_data("The WSL private mount was not retained."));
+        }
+        Ok(())
+    });
+    if started.await.is_err() {
+        finished.await??;
+        return Err(invalid_data("The WSL private mount did not start."));
+    }
+    Ok(PendingMount { keep, finished })
 }
 
 pub(in crate::wsl) async fn remove_storage(
@@ -517,6 +590,7 @@ pub(in crate::wsl) async fn remove_storage(
         let mount = format!("{}/{MOUNT_FOLDER}", data_path(home));
         mount_private(target, &source, &profile, &mount, "unmount", key)
             .await?
+            .marker
             .close()?;
     }
     removal[args.len()] = key;
@@ -525,40 +599,9 @@ pub(in crate::wsl) async fn remove_storage(
     held.require_named_entry(data)
 }
 
-async fn archive(library: &str) -> io::Result<Archive> {
-    let executable = tokio::task::spawn_blocking(|| real_path(&std::env::current_exe()?))
-        .await
-        .map_err(io::Error::other)??;
-    let folder = executable
-        .parent()
-        .ok_or_else(|| invalid_data("no daemon program folder"))?;
-    let architecture = match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no WSL runtime for this system",
-            ));
-        }
-    };
-    let name = format!("linux-{architecture}-{library}.tar.gz");
-    let digest_file = fs::File::open(folder.join(format!("{name}.sha256"))).await?;
-    let mut text = String::new();
-    digest_file.take(1024).read_to_string(&mut text).await?;
-    let digest = text
-        .strip_suffix(&format!("  {name}\n"))
-        .ok_or_else(|| invalid_data("the WSL archive checksum names another file"))?;
-    Ok(Archive {
-        path: folder.join(name),
-        digest: Sha256Hex::new(digest.to_owned())
-            .ok_or_else(|| invalid_data("the WSL archive has an invalid checksum"))?,
-    })
-}
-
 async fn install(
     target: Target<'_>,
-    archive: &Archive,
+    archive: &RuntimeArchive,
     folder: &str,
     library: &str,
 ) -> io::Result<()> {

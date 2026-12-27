@@ -43,11 +43,11 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use client::woke;
 pub use client::{
-    LaunchPolicy, WritePolicy, WriteStep, check_writes, configure, confirm_relocations,
-    confirm_writes, data_relative, distributions, is_isolated_host, is_live, observe, open,
-    request, request_for_check, request_if_running, request_if_running_with, rollback,
-    running_distributions, server_disconnect, statuses, stop, unavailable_since, write_request,
-    write_with_checks,
+    LaunchPolicy, WritePolicy, WriteStep, check_writes, cleanup_inventory, configure,
+    confirm_relocations, confirm_writes, data_relative, distributions, is_isolated_host, is_live,
+    observe, open, request, request_for_check, request_if_running, request_if_running_with,
+    rollback, running_distributions, server_disconnect, statuses, stop, unavailable_since,
+    write_request, write_with_checks,
 };
 #[cfg(target_os = "linux")]
 pub(crate) use guest::runtime_data;
@@ -243,6 +243,33 @@ pub async fn remove_storage(
     }
 }
 
+/// The C library found in a guest, independent of the Windows host.
+#[derive(Clone, Copy)]
+pub enum RuntimeLibrary {
+    /// GNU libc.
+    Glibc,
+    /// musl libc.
+    Musl,
+}
+
+impl RuntimeLibrary {
+    /// The archive and installer spelling for this library.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Glibc => "glibc",
+            Self::Musl => "musl",
+        }
+    }
+}
+
+/// One archive selected by the host's installed release for a guest launch.
+pub struct RuntimeArchive {
+    /// Local archive to copy into the distribution.
+    pub path: PathBuf,
+    /// Expected digest checked in the guest before extraction.
+    pub digest: Sha256Hex,
+}
+
 /// The daemon's private distribution storage and the release it is starting.
 pub struct RuntimeConfig {
     /// The host data folder the guest reads through the private mount.
@@ -251,6 +278,8 @@ pub struct RuntimeConfig {
     pub is_isolated: bool,
     /// The release supplied by the host.
     pub version: ReleaseVersion,
+    /// Resolve the local runtime for this service image off the async worker.
+    pub archive: fn(RuntimeLibrary) -> io::Result<RuntimeArchive>,
     /// Durable installation facts owned by the host.
     pub store: Arc<dyn RuntimeStore>,
 }

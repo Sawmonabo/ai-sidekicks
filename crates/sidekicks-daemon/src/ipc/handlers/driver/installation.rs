@@ -246,11 +246,6 @@ impl Installations {
         self.known_key(request)
     }
 
-    fn subscription_key(&self, request: ProviderPlaceRequest) -> Result<Key, HandlerError> {
-        self.providers.descriptor(&request.provider)?;
-        self.known_key(request)
-    }
-
     fn known_key(&self, request: ProviderPlaceRequest) -> Result<Key, HandlerError> {
         let distributions = lock(&self.distributions);
         let multiple = distributions

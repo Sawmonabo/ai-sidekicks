@@ -88,6 +88,8 @@ pub(super) struct Host {
     health: Mutex<Health>,
     inventory: Arc<AsyncMutex<Inventory>>,
     sessions: Mutex<HashMap<WslPlace, Arc<Session>>>,
+    #[cfg(windows)]
+    pub(super) mounts: tokio_util::task::TaskTracker,
     // A lost reply leaves only the exact server's retirement as evidence.
     unfinished: Mutex<HashMap<PathBuf, Vec<GuestWrites>>>,
 }
@@ -148,6 +150,8 @@ pub fn configure(spawner: &Spawner, storage: RuntimeConfig) -> io::Result<()> {
             health: Mutex::default(),
             inventory: Arc::default(),
             sessions: Mutex::default(),
+            #[cfg(windows)]
+            mounts: tokio_util::task::TaskTracker::new(),
             unfinished: Mutex::default(),
         })
         .map_err(|_duplicate| io::Error::other("the WSL host is already configured"))
@@ -183,7 +187,7 @@ pub fn data_relative(spawner: &Spawner, path: &Path) -> io::Result<PathBuf> {
     Ok(names.join("/").into())
 }
 
-fn host(spawner: &Spawner) -> io::Result<&Host> {
+pub(super) fn host(spawner: &Spawner) -> io::Result<&Host> {
     spawner
         .distributions
         .host
@@ -436,6 +440,18 @@ pub async fn distributions(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
     with_inventory(spawner, Ok).await
 }
 
+/// Read a fresh list before removing recorded installations. A missing WSL executable
+/// cannot establish that a guest was unregistered. This never starts a distribution.
+pub async fn cleanup_inventory(spawner: &Spawner) -> io::Result<Vec<Distribution>> {
+    read_distributions(spawner, Purpose::Work)
+        .await?
+        .ok_or_else(wsl_unavailable)
+}
+
+fn wsl_unavailable() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "WSL is unavailable.")
+}
+
 // Select a launch while the inventory is still current. A competing refresh
 // cannot remove and re-add the name between discovery and selecting its lifetime.
 async fn with_inventory<T>(
@@ -466,10 +482,7 @@ async fn with_inventory<T>(
                     .as_ref()
                     .is_some_and(|(_, previous)| !previous.is_empty())
             {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "WSL is unavailable.",
-                ));
+                return Err(wsl_unavailable());
             }
             Ok(rows)
         })
@@ -697,6 +710,11 @@ pub async fn stop(spawner: &Spawner, remaining: Duration) -> io::Result<()> {
     }))
     .await;
     results.into_iter().collect::<io::Result<()>>()?;
+    #[cfg(windows)]
+    {
+        host.mounts.close();
+        timeout_at(deadline, host.mounts.wait()).await?;
+    }
     // A removed registration can still own the last installation write.
     // Finish its inventory commit before handing storage to offline cleanup.
     drop(timeout_at(deadline, host.lock_inventory()).await??);

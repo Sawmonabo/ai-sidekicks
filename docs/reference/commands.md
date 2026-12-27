@@ -64,6 +64,14 @@ It rejects older releases and verifies the download’s SHA-256 before asking th
 service to restart. An update keeps the release numbers and checksums beside the
 program so the next check can identify the installed version even after a rollback.
 
+A Windows update also requires the matching Linux runtime archives in the same
+manifest. For example, `win32-x64` uses `linux-x64-glibc` and `linux-x64-musl`.
+For arm64, use `win32-arm64`, `linux-arm64-glibc` and `linux-arm64-musl`. The
+command verifies both downloads before stopping the service. Each distribution
+uses the archive for its C library at its next start, even when offline. Rolling
+the service back also selects its previous archives. Checking for an update or
+installing it never starts a distribution.
+
 ### Local sessions
 
 Run `sidekicks session list` to find the session ID, then `sidekicks session show <session-id>`

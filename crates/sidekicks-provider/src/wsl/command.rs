@@ -449,10 +449,15 @@ pub async fn run_installer(
     } else {
         GuestTarget::Current(place)
     };
-    if stop.is_cancelled() {
-        return Err(io::ErrorKind::Interrupted.into());
-    }
-    let mut stream = target.open(spawner, &request).await?;
+    // Opening ends with the request's last frame byte. Before that point cancellation
+    // can abandon discovery. After it, keep the stream and await guest cleanup below.
+    let mut stream = tokio::select! {
+        biased;
+        () = stop.cancelled() => {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Canceled."));
+        }
+        opened = target.open(spawner, &request) => opened?,
+    };
     if update {
         // The guest asks only after its queued policy read. A closed stream
         // before the grant proves no updater was dispatched.

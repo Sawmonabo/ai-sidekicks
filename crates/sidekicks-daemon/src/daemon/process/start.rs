@@ -189,6 +189,7 @@ impl DaemonProcess {
                 data: data_folder.clone(),
                 is_isolated,
                 version: version.clone(),
+                archive: sidekicks_client::service_update::runtime_archive,
                 store: Arc::new(crate::daemon::wsl::store::Runtimes {
                     pool: Arc::downgrade(&reads),
                     writer: Arc::downgrade(&writer),
