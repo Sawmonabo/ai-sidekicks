@@ -204,6 +204,7 @@ impl RunningCommandSets {
             // An unstarted line has no command ending or output to append.
             commands.rows.remove(index);
         }
+        super::SessionCommands::prune(&mut sessions, session);
         stopped
     }
 }

@@ -187,6 +187,7 @@ fn start(id: &str, name: &str) -> CommandStart {
         command_id: command(id),
         run_id: RunId::new(RUN).expect("a run id"),
         tool_call_id: None,
+        expected_invocation: None,
         binding_id: binding("binding-a"),
         name: NonEmptyText::new(name.to_owned()).expect("a name"),
         started_at: WireInstant::now(),

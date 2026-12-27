@@ -98,7 +98,7 @@ static SELECT_MESSAGE_MOVE_SQL: LazyLock<String> = LazyLock::new(|| {
 pub(crate) enum CallOccurrence {
     /// An ordinary tool update follows the newest opening in the run.
     Latest,
-    /// Use the command's committed opening or require an unambiguous call.
+    /// A command without a committed opening stays unpaired.
     Command(Option<i64>),
 }
 
@@ -113,7 +113,7 @@ static SELECT_TOOL_CALL_OPENING_SQL: LazyLock<String> = LazyLock::new(|| {
     AND json_extract(payload, '$.{TOOL_CALL_ID_PAYLOAD_KEY}') = @tool_call_id
     AND (@opening IS NULL OR sequence = @opening)
   ORDER BY sequence DESC
-  LIMIT 2",
+  LIMIT 1",
         readable_event_sql("event")
     )
 });
@@ -286,15 +286,14 @@ where
         }
     }
 
-    /// The command's opening before the read bound. If the command started without a
-    /// committed position, require a unique readable invocation of this call.
+    /// Verify this command's committed position against the readable log.
     pub fn read_tool_call_opening_sequence(
         &self,
         session_id: &SessionId,
         run_id: &RunId,
         tool_call_id: &str,
         before_sequence: i64,
-        opening_sequence: Option<i64>,
+        opening_sequence: i64,
     ) -> Result<Option<i64>, TurnAttributionError> {
         Ok(self
             .read_tool_call_opening(
@@ -302,7 +301,7 @@ where
                 run_id,
                 tool_call_id,
                 before_sequence,
-                CallOccurrence::Command(opening_sequence),
+                CallOccurrence::Command(Some(opening_sequence)),
             )?
             .map(|(sequence, _payload)| sequence))
     }
@@ -320,26 +319,24 @@ where
         let read_bound = session_read_bound(&self.read_damaged_from_sequence, session_id, None);
         let opening = match occurrence {
             CallOccurrence::Latest => None,
-            CallOccurrence::Command(sequence) => sequence,
+            CallOccurrence::Command(Some(sequence)) => Some(sequence),
+            CallOccurrence::Command(None) => return Ok(None),
         };
         let mut statement = self.reader.prepare_cached(&SELECT_TOOL_CALL_OPENING_SQL)?;
-        let mut rows = statement.query(named_params! {
-            "@opening": opening,
-            "@session_id": session_id.text().as_str(),
-            "@type": TOOL_CALL_OPENING_EVENT_TYPE,
-            "@run_id": run_id.text().as_str(),
-            "@tool_call_id": tool_call_id,
-            "@before_sequence": before_sequence,
-            "@read_bound": read_bound,
-        })?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let found = (row.get(0)?, json_object_column(row, 1)?);
-        if matches!(occurrence, CallOccurrence::Command(None)) && rows.next()?.is_some() {
-            return Ok(None);
-        }
-        Ok(Some(found))
+        Ok(statement
+            .query_row(
+                named_params! {
+                    "@opening": opening,
+                    "@session_id": session_id.text().as_str(),
+                    "@type": TOOL_CALL_OPENING_EVENT_TYPE,
+                    "@run_id": run_id.text().as_str(),
+                    "@tool_call_id": tool_call_id,
+                    "@before_sequence": before_sequence,
+                    "@read_bound": read_bound,
+                },
+                |row| Ok((row.get(0)?, json_object_column(row, 1)?)),
+            )
+            .optional()?)
     }
 
     /// The newest move after `after_sequence` of the person's message whose queue item is

@@ -348,8 +348,10 @@ impl RunningCommandSets {
 
     /// Clears the mark `apart_run_started` set, once the apart process ended its rows.
     pub fn apart_run_ended(&self, session_id: SessionId, run_id: RunId) {
-        if let Some(commands) = self.lock().get_mut(&session_id) {
+        let mut sessions = self.lock();
+        if let Some(commands) = sessions.get_mut(&session_id) {
             commands.apart_runs.remove(&run_id);
+            SessionCommands::prune(&mut sessions, session_id);
         }
     }
 
@@ -641,6 +643,7 @@ impl RunningCommandPublisher for RunningCommandSets {
         };
         if let Some(index) = commands.matching(start) {
             self.end_row(commands, index, RowEnd::Provider(end));
+            SessionCommands::prune(&mut sessions, start.session_id);
         }
     }
 
@@ -700,6 +703,7 @@ impl RunningCommandPublisher for RunningCommandSets {
                 None => Self::add_row(commands, start, RowState::Background),
             }
         }
+        SessionCommands::prune(&mut sessions, session_id);
     }
 
     fn provider_exited(&self, session_id: SessionId, previous: &[RunningCommandStart]) {
@@ -718,6 +722,7 @@ impl RunningCommandPublisher for RunningCommandSets {
                 self.end_row(commands, index, RowEnd::ProviderExited);
             }
         }
+        SessionCommands::prune(&mut sessions, session_id);
     }
 }
 
@@ -735,6 +740,19 @@ impl Default for SessionCommands {
 }
 
 impl SessionCommands {
+    // Remove the watch only after every owner has released the same session.
+    fn prune(sessions: &mut HashMap<SessionId, Self>, session: SessionId) {
+        if sessions.get(&session).is_some_and(|commands| {
+            commands.rows.is_empty()
+                && commands.unpaired.is_empty()
+                && commands.apart_runs.is_empty()
+                && commands.openings.is_empty()
+                && commands.changed.receiver_count() == 0
+        }) {
+            sessions.remove(&session);
+        }
+    }
+
     fn running_starts(&self) -> Vec<RunningCommandStart> {
         self.rows.iter().map(CommandRow::capture).collect()
     }

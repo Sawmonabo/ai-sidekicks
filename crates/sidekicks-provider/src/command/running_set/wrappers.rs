@@ -243,6 +243,7 @@ impl RunningCommandSets {
             if changed {
                 commands.publish_commands();
             }
+            super::SessionCommands::prune(&mut sessions, session_id);
         }
     }
 

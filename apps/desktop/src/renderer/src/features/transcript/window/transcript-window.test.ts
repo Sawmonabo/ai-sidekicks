@@ -150,6 +150,7 @@ describe("the transcript windows held across a session's revisions", () => {
         payload: {
           ...opening.payload,
           commandId: "command-1",
+          openingSequence: opening.sequence,
           outputId: "019b7b30-0280-79a4-8110-cca0117a0175",
           ending: "finished",
           durationMs: 12,

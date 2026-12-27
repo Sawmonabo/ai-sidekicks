@@ -78,6 +78,7 @@ impl CodexFrameDelivery {
             command_id,
             run_id: run.run_id,
             tool_call_id,
+            expected_invocation: Some(crate::app_server_protocol::COMMAND_EXECUTION_ITEM_TYPE),
             binding_id: run.binding_id.clone(),
             name,
             started_at: instant_at(started_at_ms),

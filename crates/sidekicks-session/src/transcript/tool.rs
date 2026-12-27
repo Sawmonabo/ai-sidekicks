@@ -115,12 +115,7 @@ pub(crate) fn opening_sql(update: &str) -> String {
          SELECT anchor.rowid FROM session_events AS anchor INDEXED BY {LABEL_INDEX}
           WHERE {indexed} AND anchor.type = '{OPENING}' AND {identity} AND {readable}
             AND ({update}.type <> '{ENDED}' OR
-                CASE WHEN json_extract({update}.payload, '$.{COMMAND_OPENING_SEQUENCE}') IS NOT NULL
-                  THEN anchor.sequence = json_extract({update}.payload, '$.{COMMAND_OPENING_SEQUENCE}')
-                  ELSE NOT EXISTS (SELECT 1 FROM session_events AS prior INDEXED BY {LABEL_INDEX}
-                       WHERE {prior_index} AND prior.type = '{OPENING}' AND {prior_identity}
-                         AND prior.sequence <> anchor.sequence AND prior.sequence < {update}.sequence
-                         AND {prior_readable}) END)
+                anchor.sequence = json_extract({update}.payload, '$.{COMMAND_OPENING_SEQUENCE}'))
             AND anchor.sequence <
               CASE WHEN {update}.type IN ('{COMPLETED}', '{FAILED}')
                      AND json_extract({update}.payload, '$.taskId') IS NOT NULL THEN (
@@ -132,9 +127,6 @@ pub(crate) fn opening_sql(update: &str) -> String {
                  ORDER BY held.sequence DESC LIMIT 1) ELSE {update}.sequence END
           ORDER BY anchor.sequence DESC LIMIT 1) END",
         indexed = indexed("anchor"),
-        prior_index = indexed("prior"),
-        prior_identity = same_call_sql("prior", "anchor"),
-        prior_readable = outside_skipped_ranges_sql("prior"),
         identity = same_call("anchor", update),
         readable = outside_skipped_ranges_sql("anchor"),
         held_index = indexed("held"),

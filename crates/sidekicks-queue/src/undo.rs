@@ -407,14 +407,16 @@ impl UndoStops {
                     let calls = RunTurnReads::new(reader, &*read_damaged_from_sequence);
                     let mut commands = Vec::new();
                     for start in starts {
-                        let opening = match &start.tool_call_id {
-                            Some(tool_call_id) => calls.read_tool_call_opening_sequence(
-                                &session_id,
-                                &start.run_id,
-                                tool_call_id.as_str(),
-                                read_bound,
-                                start.opening_sequence.map(i64::from),
-                            )?,
+                        let opening = match start.tool_call_id.as_ref().zip(start.opening_sequence)
+                        {
+                            Some((tool_call_id, sequence)) => calls
+                                .read_tool_call_opening_sequence(
+                                    &session_id,
+                                    &start.run_id,
+                                    tool_call_id.as_str(),
+                                    read_bound,
+                                    i64::from(sequence),
+                                )?,
                             None => None,
                         };
                         let is_after = match opening {

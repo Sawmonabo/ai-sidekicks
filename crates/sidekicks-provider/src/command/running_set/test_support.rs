@@ -87,6 +87,7 @@ impl RunningCommandSets {
             command_id: command.command_id,
             run_id: command.run_id,
             tool_call_id: command.tool_call_id,
+            expected_invocation: None,
             binding_id: test_command_binding(),
             name: NonEmptyText::new("sleep 600".to_owned()).expect("a command name"),
             started_at: command.started_at,

@@ -12,7 +12,7 @@ use sidekicks_contracts::transcript::turn_attribution::transcript_tool_call_id_o
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::events::session::followers::CommittedEvent;
 
-use super::RunningCommandSets;
+use super::{RunningCommandSets, SessionCommands};
 use crate::driver::agent_tools::SHELL_RUN;
 use crate::mcp::tool_name::compose_tool_server_tool_name;
 use crate::port::running_command_publisher::CommandStart;
@@ -28,8 +28,13 @@ static SHELL_TOOL: LazyLock<String> =
 pub(super) struct Openings(VecDeque<(RunId, String, SafeInt<0>)>);
 
 impl Openings {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(super) fn take(&mut self, start: &CommandStart) -> Option<SafeInt<0>> {
-        self.remove(start.run_id, start.tool_call_id.as_ref()?.as_str())
+        let sequence = self.remove(start.run_id, start.tool_call_id.as_ref()?.as_str())?;
+        start.expected_invocation.is_none().then_some(sequence)
     }
 
     fn remove(&mut self, run_id: RunId, id: &str) -> Option<SafeInt<0>> {
@@ -53,8 +58,10 @@ impl RunningCommandSets {
         if kind == SessionEventType::AgentRunRolledBack
             || RunStateEventType::try_from(kind).is_ok_and(|event| event.state().is_terminal())
         {
-            if let Some(commands) = self.lock().get_mut(&session) {
+            let mut sessions = self.lock();
+            if let Some(commands) = sessions.get_mut(&session) {
                 commands.openings.0.retain(|(run, _, _)| *run != run_id);
+                SessionCommands::prune(&mut sessions, session);
             }
             return;
         }
@@ -71,6 +78,8 @@ impl RunningCommandSets {
         let Some(id) = transcript_tool_call_id_of(Some(envelope.category()), payload) else {
             return;
         };
+        let tool = payload.get("toolName").and_then(|name| name.as_str());
+        let shell = tool == Some(SHELL_RUN) || tool == Some(SHELL_TOOL.as_str());
         let mut sessions = self.lock();
         if let Some(commands) = sessions.get_mut(&session) {
             commands.openings.remove(run_id, id);
@@ -79,6 +88,11 @@ impl RunningCommandSets {
                 let mut matching = commands.rows.iter_mut().filter(|row| {
                     row.start.run_id == run_id
                         && row.opening_sequence.is_none()
+                        && (row.shell.is_some() && shell
+                            || row
+                                .start
+                                .expected_invocation
+                                .is_some_and(|name| Some(name) == tool))
                         && row
                             .start
                             .tool_call_id
@@ -95,13 +109,12 @@ impl RunningCommandSets {
             }
         }
         if !opening {
+            SessionCommands::prune(&mut sessions, session);
             return;
         }
         // Only a native command or a shared shell can acquire a command row after invocation.
-        let tool = payload.get("toolName").and_then(|name| name.as_str());
         let command: &'static str = ToolCallActionKind::Command.into();
-        if tool == Some(SHELL_RUN)
-            || tool == Some(SHELL_TOOL.as_str())
+        if shell
             || payload
                 .get("action")
                 .and_then(|action| action.get("kind"))
@@ -113,6 +126,8 @@ impl RunningCommandSets {
                 pending.pop_front();
             }
             pending.push_back((run_id, id.to_owned(), event.sequence));
+        } else {
+            SessionCommands::prune(&mut sessions, session);
         }
     }
 }

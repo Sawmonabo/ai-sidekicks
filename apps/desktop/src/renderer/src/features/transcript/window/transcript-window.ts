@@ -595,7 +595,7 @@ class WindowAccumulation {
     const result = command ? undefined : (row.payload as unknown as ToolActivityPayload);
     const commandEnd = command ? (row.payload as unknown as AgentCommandEndedPayload) : undefined;
     const position = command
-      ? this.#sessionTools.commandPosition(key, commandEnd?.openingSequence)
+      ? this.#sessionTools.commandPosition(commandEnd?.openingSequence)
       : this.#sessionTools.positionOf(key, result?.taskId);
     if (position === undefined) return row;
     const opening = this.#rows.at(position)!;

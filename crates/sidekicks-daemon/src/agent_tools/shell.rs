@@ -228,6 +228,7 @@ impl ShellTools {
             run_id: run,
             command_id: id.clone(),
             tool_call_id: Some(call.tool_call_id.clone()),
+            expected_invocation: None,
             binding_id: provider.binding_id.clone(),
             name: command,
             started_at: WireInstant::now(),

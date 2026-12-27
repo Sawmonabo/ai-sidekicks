@@ -112,7 +112,7 @@ function ListEntry({
     <div className="meridian-running-command">
       <div className="meridian-running-command__line">
         <HoverLabel text={command.name} textRole="visible-text">
-          {command.toolCallId !== undefined ? (
+          {command.openingSequence !== undefined ? (
             <button type="button" className="meridian-running-command__name" onClick={onShow}>
               {name}
             </button>

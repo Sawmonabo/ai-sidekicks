@@ -107,6 +107,7 @@ async fn a_terminate_goes_to_the_owner_of_the_commands_tree() {
         command_id: command_id(),
         run_id: new_run_id(),
         tool_call_id: None,
+        expected_invocation: None,
         binding_id: RuntimeBindingId::new(mint_uuid_v7().to_string()).expect("a binding id"),
         name: NonEmptyText::new("sleep 60".to_owned()).expect("a name"),
         started_at: WireInstant::now(),

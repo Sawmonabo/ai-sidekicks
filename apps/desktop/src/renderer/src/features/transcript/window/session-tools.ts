@@ -12,8 +12,7 @@ import type { PublishedKeyedList } from "./published-keyed-list.js";
 
 /** Join the provider's timing, the tool's answer and delivery changes on one transcript row. */
 export class SessionToolRows {
-  readonly #calls = new Map<string, number | undefined>();
-  readonly #reused = new Set<string>();
+  readonly #calls = new Map<string, number>();
   readonly #invocations = new Map<number, number>();
   readonly #tasks = new Map<string, number>();
   readonly #messages = new Map<string, number>();
@@ -47,7 +46,6 @@ export class SessionToolRows {
     const key = callKey(row, run, id);
     if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
       // The provider can reuse an id within the same run. Only a new opening starts a new call.
-      if (this.#calls.has(key)) this.#reused.add(key);
       this.#calls.set(key, this.#rows.length);
       this.#invocations.set(row.sequence, this.#rows.length);
       return row;
@@ -69,15 +67,14 @@ export class SessionToolRows {
   }
 
   /** An ending can arrive after another invocation with the same provider id. */
-  public commandPosition(key: string, sequence: number | undefined): number | undefined {
-    if (sequence !== undefined) return this.#invocations.get(sequence);
-    return this.#reused.has(key) ? undefined : this.#calls.get(key);
+  public commandPosition(sequence: number | undefined): number | undefined {
+    return sequence === undefined ? undefined : this.#invocations.get(sequence);
   }
 
-  /** Keep the fact of reuse after retiring a call's last update target. */
+  /** Release only this command's invocation after the provider result and ending arrive. */
   public forget(key: string, position: number): void {
     this.#invocations.delete(this.#rows.at(position)!.sequence);
-    if (this.#calls.get(key) === position) this.#calls.set(key, undefined);
+    if (this.#calls.get(key) === position) this.#calls.delete(key);
   }
 
   #callPosition(row: Row, call: { readonly runId?: string; readonly toolCallId?: string }): number {

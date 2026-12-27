@@ -229,10 +229,10 @@ impl CommandMethodSources {
         request: AgentCommandRequest,
     ) -> Result<AgentCommandLocation, HandlerError> {
         let session_id = request.session_id;
-        let opening = self.running.selected_command(&request).and_then(|row| {
-            row.tool_call_id
-                .map(|call| (row.run_id, call, row.opening_sequence))
-        });
+        let opening = self
+            .running
+            .selected_command(&request)
+            .and_then(|row| Some((row.run_id, row.tool_call_id?, row.opening_sequence?)));
         let damaged = Arc::clone(&self.read_damaged_from_sequence);
         let sequence = self
             .pool
@@ -251,7 +251,7 @@ impl CommandMethodSources {
                             &run_id,
                             call_id.as_str(),
                             i64::MAX,
-                            position.map(i64::from),
+                            i64::from(position),
                         )?,
                     )
                 },
@@ -263,7 +263,7 @@ impl CommandMethodSources {
                     .is_some_and(|current| {
                         current
                             .opening_sequence
-                            .is_none_or(|opening| i64::from(opening) == *sequence)
+                            .is_some_and(|opening| i64::from(opening) == *sequence)
                     })
             })
             .ok_or_else(|| {

@@ -41,12 +41,19 @@ pub(super) struct OutputRing {
 pub struct RunningCommandFeed {
     sessions: Arc<Mutex<HashMap<SessionId, SessionCommands>>>,
     session_id: SessionId,
-    changed: watch::Receiver<()>,
+    changed: Option<watch::Receiver<()>>,
     sent_version: Option<u64>,
     // How far into each command's output this feed has read.
     cursors: HashMap<CommandOutputId, u64>,
     // The command whose output went last, so the next output frame goes to the one after it.
     last_output: Option<CommandOutputId>,
+}
+
+impl Drop for RunningCommandFeed {
+    fn drop(&mut self) {
+        drop(self.changed.take());
+        SessionCommands::prune(&mut lock(&self.sessions), self.session_id);
+    }
 }
 
 impl RunningCommandFeed {
@@ -58,7 +65,7 @@ impl RunningCommandFeed {
         Self {
             sessions,
             session_id,
-            changed,
+            changed: Some(changed),
             sent_version: None,
             cursors: HashMap::new(),
             last_output: None,
@@ -321,11 +328,21 @@ impl Feed for RunningCommandFeed {
                     return Ok(None);
                 }
                 // Marked seen before the read, so a change after it wakes the wait below.
-                self.changed.borrow_and_update();
+                self.changed
+                    .as_mut()
+                    .expect("the feed is live")
+                    .borrow_and_update();
                 if let Some(frame) = self.next_frame() {
                     return Ok(Some(frame));
                 }
-                if self.changed.changed().await.is_err() {
+                if self
+                    .changed
+                    .as_mut()
+                    .expect("the feed is live")
+                    .changed()
+                    .await
+                    .is_err()
+                {
                     return Ok(None);
                 }
             }

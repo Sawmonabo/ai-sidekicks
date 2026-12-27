@@ -32,6 +32,9 @@ pub struct CommandStart {
     /// The tool call that started it, where the provider named one, which its ending carries so
     /// the ending finds its opening.
     pub tool_call_id: Option<ToolCallId>,
+    /// When the provider publishes the command before its invocation, only that
+    /// native tool's upcoming event may pair with this start.
+    pub expected_invocation: Option<&'static str>,
     /// The binding of the run that started the command, which its ending is appended on.
     pub binding_id: RuntimeBindingId,
     /// The command as the agent ran it.
