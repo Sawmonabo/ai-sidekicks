@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useLayoutEffect,
   useMemo,
   useRef,
   useSyncExternalStore,
@@ -34,12 +35,14 @@ import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { approvalAnswersFor, type ApprovalDraft } from "../answers.js";
 import { useApprovalCommands } from "../hooks/useApprovalCommands.js";
 import { usePendingApprovals } from "../hooks/usePendingApprovals.js";
 import { useTerminalChoice, type TerminalChoice } from "../hooks/useTerminalChoice.js";
 import { useApprovalArrivalAnnouncement } from "../hooks/useApprovalArrivalAnnouncement.js";
+import type { DetachedApprovalTarget } from "#renderer/registries/composer/registry.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
 import { QuestionHeader } from "../../question-card/QuestionHeader.js";
 import { ApprovalCard, type ComposerAnswer } from "./ApprovalCard.js";
@@ -47,6 +50,7 @@ import { ApprovalCard, type ComposerAnswer } from "./ApprovalCard.js";
 const NO_APPROVALS: readonly ApprovalProjectionRow[] = [];
 
 interface ApprovalReading extends ApprovalCommandInput {
+  readonly detached: boolean;
   readonly terminal: TerminalChoice | undefined;
   readonly count: number;
   readonly composer: React.RefObject<ComposerAnswer | null>;
@@ -67,9 +71,10 @@ export function ApprovalProvider(props: {
   readonly frameStore: WindowStore;
   readonly sessionStore: SessionStore | undefined;
   readonly sessionId: SessionId | undefined;
+  readonly detachedChild?: DetachedApprovalTarget;
   readonly children: React.ReactNode;
 }): React.JSX.Element {
-  const { bridge, frameStore, sessionStore, sessionId } = props;
+  const { bridge, frameStore, sessionStore, sessionId, detachedChild } = props;
   const agents = useSessionAgentList(agentListFeedFor(bridge), sessionId);
   const lead = findSessionLead(agents);
   const { session, project } = useSessionProject(
@@ -108,29 +113,33 @@ export function ApprovalProvider(props: {
   );
   const first = pending[0];
   const composer = useRef<ComposerAnswer>(null);
-  const location = useMemo(
-    () =>
-      first?.holder.kind !== "run"
-        ? undefined
-        : {
-            runId: first.holder.runId,
-            reveal: () => {
-              const target = composer.current;
-              if (!target || target.id !== first.id) return;
-              const { card } = target;
-              if (card.parentElement) revealInColumn(card.parentElement, card, "row-reveal");
-              const view = card.ownerDocument.defaultView;
-              if (!view || prefersReducedMotion(view)) return;
-              card.animate([{ backgroundColor: "var(--meridian-amber-ground)", offset: 0 }], {
-                duration: 900,
-              });
-            },
-          },
-    [first],
-  );
+  const revealAfterOpen = useRef<string | undefined>(undefined);
+  const currentRun = first?.holder.kind === "run" ? first.holder.runId : undefined;
+  const visible =
+    detachedChild === undefined || (currentRun !== undefined && currentRun === detachedChild.runId);
+  const location = useMemo(() => {
+    if (!first || !currentRun) return undefined;
+    return {
+      runId: currentRun,
+      reveal: () => {
+        if (!visible && detachedChild) {
+          revealAfterOpen.current = first.id;
+          detachedChild.open(currentRun);
+        } else {
+          revealCard(composer.current, first.id);
+        }
+      },
+    };
+  }, [first, currentRun, visible, detachedChild]);
+  useLayoutEffect(() => {
+    if (visible && first && revealAfterOpen.current === first.id)
+      revealCard(composer.current, first.id);
+    if (visible || first?.id !== revealAfterOpen.current) revealAfterOpen.current = undefined;
+  }, [visible, first]);
   const resolve = useCallback(
     (request: ApprovalResolveRequest, origin: "card" | "command") => {
       if (
+        !visible ||
         sessionId === undefined ||
         read === undefined ||
         read.isDisposed ||
@@ -142,13 +151,14 @@ export function ApprovalProvider(props: {
         return;
       return answers.resolve(request, bridge, frameStore, sessionId, origin);
     },
-    [answers, bridge, frameStore, read, sessionId],
+    [answers, bridge, frameStore, read, sessionId, visible],
   );
   const failure = state?.kind === "failed" && state.retryStanding === "spent" ? state : undefined;
-  const terminal = useTerminalChoice(bridge, sessionId, first);
+  const terminal = useTerminalChoice(bridge, sessionId, visible ? first : undefined);
   const reading: ApprovalReading = {
     terminal,
-    pending: pending.slice(0, 1),
+    detached: detachedChild !== undefined,
+    pending: visible ? pending.slice(0, 1) : NO_APPROVALS,
     count: pending.length,
     composer,
     takeArrival: answers.takeArrival,
@@ -164,17 +174,20 @@ export function ApprovalProvider(props: {
     refresh: () => read?.refresh("terminal-event"),
     retry: list?.retry,
   };
-  useApprovalCommands({
-    ...reading,
-    sessionId,
-    ...(list && { holdFailure: list.holdFailure }),
-    resolve: (request) => resolve(request, "command"),
-    pending: reading.pending.filter(
-      ({ holder }) => holder.kind !== "wait" || holder.nodeId !== undefined,
-    ),
-  });
+  // A focused detached pane also targets its open session's commands. Let that session
+  // contribute the answers until this window is the only one left for it.
+  const { isOnScreen } = useSessionViews();
+  const ownsCommands = !detachedChild || (sessionId !== undefined && !isOnScreen(sessionId));
   return (
     <Approvals value={read === undefined ? undefined : reading}>
+      {ownsCommands && (
+        <ApprovalCommands
+          {...reading}
+          sessionId={sessionId}
+          {...(list && { holdFailure: list.holdFailure })}
+          resolve={(request) => resolve(request, "command")}
+        />
+      )}
       <ApprovalSession value={sessionStore}>
         <ApprovalLocation value={location}>{props.children}</ApprovalLocation>
       </ApprovalSession>
@@ -195,9 +208,10 @@ export function PendingApprovals(props: {
   const reading = useContext(Approvals);
   const pending = reading?.pending ?? NO_APPROVALS;
   useDismissCompletionOnCard(props.runId === undefined ? pending[0]?.id : undefined);
+  const ownsCard = props.runId === undefined || reading?.detached === true;
   const cardRoot = useRef<HTMLDivElement>(null);
   useApprovalArrivalAnnouncement(
-    props.runId === undefined ? pending : NO_APPROVALS,
+    ownsCard ? pending : NO_APPROVALS,
     cardRoot,
     reading?.takeArrival,
     (record) => reading?.requester(record, true),
@@ -218,6 +232,7 @@ export function PendingApprovals(props: {
   const record = pending[0];
   if (
     props.runId !== undefined &&
+    !(reading.detached && refusal && !record) &&
     (record?.holder.kind !== "run" || record.holder.runId !== props.runId)
   )
     return null;
@@ -232,7 +247,7 @@ export function PendingApprovals(props: {
           detail={refusedActWords("load approvals", refusal)}
           attempt={refusal}
           isQuiet
-          isStanding={props.runId !== undefined}
+          isStanding={!ownsCard}
           onTryAgain={retry}
         />
       )}
@@ -261,13 +276,30 @@ export function PendingApprovals(props: {
           terminal={reading.terminal}
           askedBy={requester(record, record.terminal !== undefined)}
           isResolving={resolvingApprovalIds.has(record.id)}
-          {...(props.runId === undefined
-            ? { ref: reading.composer }
-            : { mirror: reading.composer })}
+          {...(ownsCard ? { ref: reading.composer } : { mirror: reading.composer })}
           refusal={resolveRefusalByApprovalId.get(record.id)}
           onResolve={resolve}
         />
       )}
     </div>
   );
+}
+
+function ApprovalCommands(input: ApprovalCommandInput): null {
+  useApprovalCommands({
+    ...input,
+    pending: input.pending.filter(
+      ({ holder }) => holder.kind !== "wait" || holder.nodeId !== undefined,
+    ),
+  });
+  return null;
+}
+
+function revealCard(target: ComposerAnswer | null, id: string): void {
+  if (!target || target.id !== id) return;
+  const { card } = target;
+  if (card.parentElement) revealInColumn(card.parentElement, card, "row-reveal");
+  const view = card.ownerDocument.defaultView;
+  if (!view || prefersReducedMotion(view)) return;
+  card.animate([{ backgroundColor: "var(--meridian-amber-ground)", offset: 0 }], { duration: 900 });
 }

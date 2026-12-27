@@ -35,7 +35,11 @@ export interface RunControlCommandRun {
   /** The comparand every guarded mutation threads back. Wire-supplied, never guessed. */
   readonly runVersion: number;
   readonly state: RunState;
+  readonly isChild?: boolean;
 }
+
+/** A palette invocation reports to its command sink. Inline presses use the working line. */
+export type RunControlOrigin = "line" | "palette";
 
 /** What the commands act on, read at invoke time rather than captured. */
 export interface RunControlCommandInput {
@@ -47,8 +51,11 @@ export interface RunControlCommandInput {
   readonly dispatchState: RunControlDispatchState;
   /** The child view supplies the exact helper handle or independent run it controls. */
   readonly admitChild?: (act: PaletteRunControl) => RunControlAdmission;
-  /** Inline buttons own a local line. The palette takes its refusal through the command sink. */
-  readonly beginFeedback?: () => (failure: string) => void;
+  /** A child retains the reason on its control even when the palette reports the refusal. */
+  readonly beginFeedback?: (
+    control: PaletteRunControl,
+    origin: RunControlOrigin,
+  ) => (failure: string) => void;
 }
 
 /** One row per control the run offers, in the row's own order; none with no run. */
@@ -59,7 +66,7 @@ export function runControlCommandRows(
   if (run === undefined) {
     return [];
   }
-  return offeredRunControls(run.state, locked).map((control) => ({
+  return offeredRunControls(run.state, locked, run.isChild).map((control) => ({
     runId: run.runId,
     control,
     title: RUN_CONTROL_PRESENTATION[control].title,
@@ -75,18 +82,19 @@ export function runControlCommandRows(
 export async function dispatchRunControlCommand(
   row: RunControlCommandRow,
   input: RunControlCommandInput,
+  origin: RunControlOrigin = "line",
 ): Promise<void> {
   const { run, dispatchState, admitChild } = input;
   if (
     run === undefined ||
     run.runId !== row.runId ||
-    !offeredRunControls(run.state, input.locked).includes(row.control)
+    !offeredRunControls(run.state, input.locked, run.isChild).includes(row.control)
   ) {
     return;
   }
   const control = row.control;
   const admission = admitChild ? admitChild(control) : admitRunControl(dispatchState, run, control);
-  const report = admission.admitted ? input.beginFeedback?.() : undefined;
+  const report = admission.admitted ? input.beginFeedback?.(control, origin) : undefined;
   try {
     await settleRunControl(admission, control);
   } catch (error) {
@@ -97,6 +105,7 @@ export async function dispatchRunControlCommand(
         coerceToRefusal(error, admitChild ? "child-control" : "run-control"),
       ),
     );
+    if (origin === "palette") throw error;
   }
 }
 

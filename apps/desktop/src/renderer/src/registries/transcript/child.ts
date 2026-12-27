@@ -36,6 +36,8 @@ export interface ChildConversationProps {
   readonly child: ChildRunLink;
   readonly isFocused: boolean;
   readonly sessionStore: SessionStore;
+  /** Descendants still active after this child was interrupted. */
+  readonly liveChildren?: number;
   /** A steer was accepted onto this child's queue. */
   readonly onSteerQueued?: (() => void) | undefined;
   readonly messageAnchorCursor?: string | undefined;

@@ -7,6 +7,7 @@
 
 import {
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -39,7 +40,6 @@ import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
-import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
 import type { ChildRunLinksRead } from "#renderer/services/daemon/child-run-links.js";
 import type { StopAllChildRuns } from "#renderer/services/daemon/child-run-stop.js";
@@ -47,6 +47,8 @@ import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { ApprovalSession } from "#renderer/store/session/approval.js";
+import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
 import { stopsFor } from "#renderer/store/session/stops.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
 import { childRunTreeRows, parentKeyOf, type ChildRunTreeRow } from "../child-run-tree.js";
@@ -67,6 +69,11 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
   const read = useChildRunLinksLease(props.models);
   const disclosure = useChildRunDisclosure(props.models.sessionId);
   const frameStore = props.context?.frameStore;
+  const approvalSession = useContext(ApprovalSession);
+  const DetachedApprovals =
+    frameStore?.getState().detachedPane?.kind === "agents"
+      ? findComposerRenderers()?.detachedApprovals
+      : undefined;
   const sessionId = props.models.sessionId;
   const [selectedId, setSelectedId] = useState<string>();
   const previouslyShown = useRef<ChildRunLink | undefined>(undefined);
@@ -176,6 +183,7 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
         parentStore={props.models.subject.sessionStore}
         disclosure={disclosure}
         row={shown}
+        stopFailure={stopFailures.get(shown.link.childRunId)}
         isLatestRun={
           links.findLast((link) => link.childHandle === shown.link.childHandle)?.childRunId ===
           shown.link.childRunId
@@ -229,7 +237,29 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
         )
       }
     >
-      <div className="meridian-agents-pane">{body}</div>
+      <div className="meridian-agents-pane">
+        {DetachedApprovals &&
+        frameStore &&
+        approvalSession === props.models.subject.sessionStore ? (
+          <DetachedApprovals
+            bridge={props.bridge}
+            frameStore={frameStore}
+            sessionStore={approvalSession}
+            sessionId={heldIdAsWireId<SessionId>(sessionId)}
+            detachedChild={{
+              runId: failed ? undefined : shown?.link.childRunId,
+              open: (runId) => {
+                const link = links.find((candidate) => candidate.childRunId === runId);
+                if (link) open(link);
+              },
+            }}
+          >
+            {body}
+          </DetachedApprovals>
+        ) : (
+          body
+        )}
+      </div>
     </PaneFrame>
   );
 }
@@ -315,11 +345,9 @@ function ChildRunBar(props: {
   readonly onFinishedHiddenChange: (isHidden: boolean) => void;
   readonly stopAll: (targets: readonly RunId[]) => Promise<void>;
 }): React.JSX.Element {
-  const [stopRefusalLine, setStopRefusalLine] = useState<string | undefined>(undefined);
   const [asking, setAsking] = useState<string>();
   const stopButton = useRef<HTMLButtonElement>(null);
   const restore = useRef(false);
-  const announce = useAnnounce();
   const { stopAll, live, targets } = props;
   const offered = live && targets?.length ? structuralKey(targets) : undefined;
   const confirming =
@@ -337,17 +365,7 @@ function ChildRunBar(props: {
   const pressStopAll = () => {
     if (!confirming) return;
     close();
-    setStopRefusalLine(undefined);
-    stopAll(targets).catch((error: unknown) => {
-      // Anything but a refusal is a fault of the app's own, left to the window's unhandled
-      // rejection report rather than worded as a stop the daemon refused.
-      if (!(error instanceof RefusalError)) {
-        throw error;
-      }
-      const words = refusedActWords("stop", error.refusal);
-      setStopRefusalLine(words);
-      announce(words, "assertive");
-    });
+    void stopAll(targets);
   };
   return (
     <div className="meridian-child-runs__bar">
@@ -366,7 +384,6 @@ function ChildRunBar(props: {
           aria-disabled={props.isStopping}
           onClick={() => {
             if (props.isStopping) return;
-            setStopRefusalLine(undefined);
             setAsking(offered);
           }}
         >
@@ -377,25 +394,21 @@ function ChildRunBar(props: {
         type="button"
         className="meridian-clickable-word"
         aria-pressed={props.isFinishedHidden}
-        onClick={() => {
-          setStopRefusalLine(undefined);
-          props.onFinishedHiddenChange(!props.isFinishedHidden);
-        }}
+        onClick={() => props.onFinishedHiddenChange(!props.isFinishedHidden)}
       >
         {props.isFinishedHidden ? "Show finished" : "Hide finished"}
       </button>
       {props.isFinishedHidden && live === 0 ? (
         <span className="meridian-child-runs__foot">All finished</span>
       ) : null}
-      {stopRefusalLine === undefined && props.summary === undefined ? null : (
+      {props.summary === undefined ? null : (
         <p className="meridian-child-runs__failed">
-          {stopRefusalLine ?? props.summary}{" "}
+          {props.summary}{" "}
           <button
             type="button"
             className="meridian-clickable-word"
             aria-label="Dismiss this notice"
             onClick={() => {
-              setStopRefusalLine(undefined);
               props.dismiss();
               stopButton.current?.focus();
             }}

@@ -11,6 +11,7 @@ import {
   type ScratchControlProps,
 } from "#renderer/registries/composer/registry.js";
 import { ConvertToProjectForm } from "../strip/components/ConvertToProjectForm.js";
+import { ApprovalProvider } from "../approval/components/PendingApprovals.js";
 import { QuestionOptions } from "../question-card/QueuedQuestions.js";
 import { QuestionProvider, SessionPrompts } from "../question-card/SessionQuestions.js";
 import { childControls } from "#renderer/registries/transcript/child.js";
@@ -59,6 +60,7 @@ export function registerComposerView(
   registerComposer("composer", {
     draftLineIn,
     approvals: QuestionProvider,
+    detachedApprovals: ApprovalProvider,
     convert: ConvertToProjectForm,
     pending: SessionPrompts,
     questionOptions: QuestionOptions,

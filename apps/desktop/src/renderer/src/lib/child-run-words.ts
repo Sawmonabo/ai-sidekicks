@@ -1,10 +1,11 @@
-import type { ChildRunHead } from "@ai-sidekicks/contracts/orchestration";
+import type { ChildRunHead, ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { ToolCallActionKind } from "@ai-sidekicks/contracts/provider/tool-call";
 import type { RunFailureCause } from "@ai-sidekicks/contracts/run/failure-cause";
 import {
   RUNNING_CHILD_LABEL,
   RUNNING_CHILDREN_LABEL,
 } from "@ai-sidekicks/contracts/transcript/search";
+import { readWireString } from "./wire/strings.js";
 import { parseInstant } from "./instant.js";
 import { formatClockTime, formatCount } from "./wire/figures.js";
 
@@ -29,6 +30,24 @@ export function childActivityWords(activity: ChildRunHead["activity"]): string |
   const { kind, subject } = activity;
   if (subject === undefined) return kind === "search" ? "browsing…" : undefined;
   return ACTIVE_VERBS[kind] + " " + subject;
+}
+
+/** Use the same pause edge in the list and the child's working line, even after reopening. */
+export function childClockEnd(child: ChildRunLink, stateChangedAt: unknown): string | undefined {
+  return (
+    child.head.endedAt ??
+    (child.state === "pausing" || child.state === "paused" || child.state === "interrupted"
+      ? readWireString(stateChangedAt)
+      : undefined)
+  );
+}
+
+/** A reported cause takes precedence over the provider's failure detail. */
+export function childFailureWords(head: ChildRunHead, locale: string): string | undefined {
+  return (
+    runFailureWords(head.failureReason?.failureCause, locale) ??
+    head.failureReason?.providerFailureDetail
+  );
 }
 
 /** The cause on a failed run, with no action or guessed text when no cause is known. */

@@ -1,4 +1,6 @@
 import type { AgentChildRunStopAllResponse } from "@ai-sidekicks/contracts/run/children";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { quantity } from "#renderer/lib/wire/figures.js";
 import type { Announce } from "#renderer/components/LiveAnnouncer/announcer.js";
@@ -65,6 +67,12 @@ class SessionStops {
       };
       // Rows can be folded, or the pane closed. Speak once in the initiating window.
       if (next.summary) announce(next.summary, "assertive");
+    } catch (error) {
+      // Interrupt everything has its own command and turn feedback.
+      if (turn !== undefined || !(error instanceof RefusalError)) throw error;
+      const summary = refusedActWords("stop", error.refusal);
+      next = { busy: false, summary };
+      announce(summary, "assertive");
     } finally {
       this.#reading = next;
       this.#changes.emit();

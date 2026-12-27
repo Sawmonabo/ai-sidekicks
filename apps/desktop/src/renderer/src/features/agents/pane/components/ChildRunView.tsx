@@ -39,6 +39,7 @@ export function ChildRunView(props: {
   readonly disclosure: ChildRunDisclosure;
   readonly row: ChildRunTreeRow;
   readonly isLatestRun: boolean;
+  readonly stopFailure: string | undefined;
   readonly rows: readonly ChildRunTreeRow[];
   readonly hueTokenName: string | undefined;
   readonly definition: React.ComponentProps<typeof AgentMark>["definition"];
@@ -51,7 +52,18 @@ export function ChildRunView(props: {
   const ancestors = new Map<number, ChildRunLink>();
   let position = head.ancestry.length - 1;
   let parent = parentKeyOf(child);
-  for (let index = rows.indexOf(row) - 1; index >= 0; index -= 1) {
+  const selectedIndex = rows.indexOf(row);
+  let liveChildren = 0;
+  if (child.state === "interrupted") {
+    for (
+      let index = selectedIndex + 1;
+      index < rows.length && rows[index]!.depth > row.depth;
+      index += 1
+    ) {
+      if (!isRunSettled(rows[index]!.link.state)) liveChildren += 1;
+    }
+  }
+  for (let index = selectedIndex - 1; index >= 0; index -= 1) {
     const candidate = rows[index]!;
     if (candidate.key !== parent) continue;
     const key = linkMemberKeyOf(candidate.link);
@@ -74,7 +86,12 @@ export function ChildRunView(props: {
     page,
     props.isLatestRun,
   );
-  const [isFollowing, setFollowing] = useState(() => !isRunSettled(child.state));
+  const live = !isRunSettled(child.state);
+  const [isFollowing, setFollowing] = useState(live);
+  // A steer may resume the same helper without replacing this view or its run id.
+  useEffect(() => {
+    if (live) setFollowing(true);
+  }, [live]);
   const [isFocused, setFocused] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -145,6 +162,9 @@ export function ChildRunView(props: {
           <HoverLabel text={head.ask} textRole="visible-text">
             <div className="meridian-child-runs__task">{head.ask}</div>
           </HoverLabel>
+        )}
+        {props.stopFailure === undefined ? null : (
+          <span className="meridian-child-runs__failed">{props.stopFailure}</span>
         )}
         <HelperMoveFailure child={child} />
         <div className="meridian-child-runs__foot">
@@ -232,7 +252,7 @@ export function ChildRunView(props: {
       )}
       {conversation === undefined
         ? null
-        : childControls.renderer()?.({ ...conversation, onSteerQueued: followSteer })}
+        : childControls.renderer()?.({ ...conversation, liveChildren, onSteerQueued: followSteer })}
     </div>
   );
 }

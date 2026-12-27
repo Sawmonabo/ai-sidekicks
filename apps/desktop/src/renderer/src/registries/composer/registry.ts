@@ -12,6 +12,7 @@ import type {
 
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 import type { Clock } from "#renderer/lib/clock.js";
@@ -23,6 +24,12 @@ import { type SessionStore } from "#renderer/store/session/store.js";
 import { type DraftStore } from "#renderer/store/drafts.js";
 import { type AppRoute } from "#renderer/routing/routes.js";
 import { SingleEntryRegistry } from "#renderer/lib/single-entry-registry.js";
+
+/** Open the exact waiting child, and offer answers only for the child on screen. */
+export interface DetachedApprovalTarget {
+  readonly runId: RunId | undefined;
+  readonly open: (runId: RunId) => void;
+}
 
 /** The command the session menu opens and the palette lists to send one cloud message. */
 export const CLOUD_SEND_COMMAND_ID = "session.sendToCloud";
@@ -78,6 +85,15 @@ export interface ComposerRenderers {
     readonly bridge: PlatformBridge;
     readonly frameStore: WindowStore;
     readonly sessionStore: SessionStore | undefined;
+    readonly children: React.ReactNode;
+  }) => React.JSX.Element;
+  /** A separate Sidekicks window has no lead composer to host the active approval. */
+  readonly detachedApprovals: (props: {
+    readonly bridge: PlatformBridge;
+    readonly frameStore: WindowStore;
+    readonly sessionStore: SessionStore;
+    readonly sessionId: SessionId;
+    readonly detachedChild: DetachedApprovalTarget;
     readonly children: React.ReactNode;
   }) => React.JSX.Element;
   /** Session questions and approvals in a workflow session with no chat composer. */

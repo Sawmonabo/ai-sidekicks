@@ -13,6 +13,7 @@ import { useSessionDismissals } from "#renderer/registries/keybindings/hooks/use
 import { closesPane } from "../acts.js";
 import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
+import { ApprovalSession } from "#renderer/store/session/approval.js";
 import { canEditSession, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
@@ -107,21 +108,23 @@ export function DetachedPane({
                 bridge={bridge}
                 sessionStore={showCommands ? sessionStore : undefined}
               >
-                <PaneBody
-                  descriptor={descriptor}
-                  context={{
-                    ...address,
-                    paneId: windowId,
-                    isPassive,
-                    restoredReview,
-                    bridge,
-                    frameStore,
-                    sessionStore,
-                    uiStateStore,
-                    draftStore,
-                  }}
-                  isSessionOpen={sessionStore !== undefined}
-                />
+                <ApprovalSession value={showCommands ? sessionStore : undefined}>
+                  <PaneBody
+                    descriptor={descriptor}
+                    context={{
+                      ...address,
+                      paneId: windowId,
+                      isPassive,
+                      restoredReview,
+                      bridge,
+                      frameStore,
+                      sessionStore,
+                      uiStateStore,
+                      draftStore,
+                    }}
+                    isSessionOpen={sessionStore !== undefined}
+                  />
+                </ApprovalSession>
               </RunningCommands>
               {DetachedInterrupt &&
                 sessionStore &&

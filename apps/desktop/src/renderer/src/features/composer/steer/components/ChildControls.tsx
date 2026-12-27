@@ -6,9 +6,12 @@ import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
-import { readWireString } from "#renderer/lib/wire/strings.js";
-import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import { childActivityWords, runFailureWords } from "#renderer/lib/child-run-words.js";
+import { useSessionEntity } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import {
+  childActivityWords,
+  childClockEnd,
+  childFailureWords,
+} from "#renderer/lib/child-run-words.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { ChildConversationProps } from "#renderer/registries/transcript/child.js";
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
@@ -47,14 +50,22 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
   const { child, sessionStore, isFocused } = props;
   const { bridge, draftStore } = props.context;
   const { sessionId } = sessionStore;
-  const body = useSessionPartition(sessionStore, "run")[child.childRunId]?.body;
+  const body = useSessionEntity(props.context.sessionStore ?? sessionStore, {
+    kind: "run",
+    id: child.childRunId,
+  })?.body;
   const clock = useClock();
   const calls = useMemo(() => runControlCallsOver(bridge), [bridge]);
   const dispatchState = useRunControlDispatch(bridge, calls);
   const { dispatcher, dispatch } = dispatchState;
-  const run = { runId: child.childRunId, state: child.state, runVersion: child.runVersion };
+  const run = {
+    isChild: true,
+    runId: child.childRunId,
+    state: child.state,
+    runVersion: child.runVersion,
+  };
   const controls = runControlCommandRows(run);
-  const { failure, beginFeedback } = useRunControlFeedback(
+  const { failure, refused, beginFeedback } = useRunControlFeedback(
     sessionStore,
     controls.length > 0 ? child.childRunId : undefined,
   );
@@ -108,7 +119,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
       return undefined;
     });
   };
-  const input = { run, dispatchState, admitChild };
+  const input = { run, dispatchState, admitChild, beginFeedback };
   useRunControlCommands(input);
   const draftKey = steerDraftKey(sessionId, child.childHandle);
   const heldDraft = useMemo(
@@ -126,7 +137,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     draftKey,
   );
   const press = (row: RunControlCommandRow) => {
-    void dispatchRunControlCommand(row, { ...input, beginFeedback });
+    void dispatchRunControlCommand(row, input);
   };
   const interrupt = controls.find((row) => row.control === "interrupt");
   useInterruptKeybinding(
@@ -134,13 +145,16 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
     sessionStore,
     isFocused && interrupt ? () => press(interrupt) : undefined,
   );
-  const cause = runFailureWords(child.head.failureReason?.failureCause, useClockLocale());
+  const cause = childFailureWords(child.head, useClockLocale());
   const status =
     child.state === "failed"
       ? cause === undefined
         ? "Failed"
         : "Failed · " + cause
-      : (childActivityWords(child.head.activity) ?? "Thinking");
+      : child.head.stopTrigger === "tokenLimit"
+        ? "Token limit reached"
+        : (childActivityWords(child.head.activity) ??
+          (child.state === "running" ? "Thinking" : undefined));
   return (
     <footer className="meridian-run-composer__foot">
       <WorkingLine
@@ -153,9 +167,11 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
         childName={child.head.agentName ?? undefined}
         activity={status}
         startedAt={child.head.startedAt}
-        stoppedAt={child.head.endedAt ?? readWireString(body?.["stateChangedAt"])}
+        stoppedAt={childClockEnd(child, body?.["stateChangedAt"])}
+        liveChildren={props.liveChildren ?? 0}
         controls={controls.map((row) => ({
           control: row.control,
+          refusal: row.control === refused?.control ? refused.words : undefined,
           disabled: dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control)),
           press: () => press(row),
         }))}

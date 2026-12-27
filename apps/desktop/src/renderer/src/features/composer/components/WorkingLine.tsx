@@ -159,6 +159,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   if (props.confirmation) return props.confirmation;
   if (
     activity === undefined &&
+    !isChild &&
     props.switchingTo === undefined &&
     !props.questionCount &&
     warnings.length === 0
@@ -296,6 +297,7 @@ interface WorkingLineProps {
   readonly liveChildren?: number;
   readonly controls: readonly {
     readonly control: PaletteRunControl;
+    readonly refusal?: string | undefined;
     readonly disabled?: boolean;
     readonly press: () => void;
   }[];
@@ -332,9 +334,13 @@ function RunControls(props: {
     : interrupt;
   return (
     <span className="meridian-composer-run-controls">
-      {props.controls.map(({ control, disabled, press }) =>
+      {props.controls.map(({ control, disabled, press, refusal }) =>
         control === "interrupt" ? (
-          <HoverLabel key={control} text={interruptHint} textRole="description">
+          <HoverLabel
+            key={control}
+            text={refusal === undefined ? interruptHint : interruptHint + " · " + refusal}
+            textRole="description"
+          >
             <button
               type="button"
               className="meridian-clickable-word"
@@ -348,7 +354,8 @@ function RunControls(props: {
           <HoverLabel
             key="pause"
             text={
-              props.paused ? "Pause · continue working" : "Pause · finishes this step, then waits"
+              refusal ??
+              (props.paused ? "Pause · continue working" : "Pause · finishes this step, then waits")
             }
             textRole="description"
           >

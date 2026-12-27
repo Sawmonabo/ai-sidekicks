@@ -77,7 +77,7 @@ function buildRunControlCommand(
     },
     keywords: [RUN_CONTROL_PRESENTATION[row.control].label],
     run: async () => {
-      await dispatchRunControlCommand(row, inputRef.current);
+      await dispatchRunControlCommand(row, inputRef.current, "palette");
     },
   };
 }

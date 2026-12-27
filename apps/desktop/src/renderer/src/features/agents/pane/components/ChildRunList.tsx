@@ -6,7 +6,11 @@ import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
-import { childActivityWords, runFailureWords } from "#renderer/lib/child-run-words.js";
+import {
+  childActivityWords,
+  childClockEnd,
+  childFailureWords,
+} from "#renderer/lib/child-run-words.js";
 import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
 import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
@@ -22,6 +26,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
+import { useSessionPartition } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { ApprovalLocation } from "#renderer/store/session/approval.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { linkMemberKeyOf, memberKeyOf, type ChildRunTreeRow } from "../child-run-tree.js";
@@ -39,6 +44,7 @@ export function ChildRunList(props: {
   readonly onToggle?: (key: string) => void;
 }): React.JSX.Element {
   const { rows, folded, onToggle, sessionStore } = props;
+  const runs = useSessionPartition(sessionStore, "run");
   const members = useMemo(
     () =>
       folded === undefined ? new Set(rows.map((row) => linkMemberKeyOf(row.link))) : undefined,
@@ -65,6 +71,7 @@ export function ChildRunList(props: {
           hueTokenName={hueTokenNameOf(sessionStore, row.link)}
           stopFailure={props.stopFailures?.get(row.link.childRunId)}
           isDispatcherMissing={members !== undefined && isDispatcherMissing(row, members)}
+          clockEnd={childClockEnd(row.link, runs[row.link.childRunId]?.body?.["stateChangedAt"])}
           nowEpochMilliseconds={now}
         />
       ))}
@@ -135,6 +142,7 @@ function ChildRunRow(props: {
   /** The agent's step on the hue wheel as a token; absent where the window gives it none. */
   readonly hueTokenName: string | undefined;
   readonly definition: React.ComponentProps<typeof AgentMark>["definition"];
+  readonly clockEnd: string | undefined;
   readonly nowEpochMilliseconds: number;
   /** The stop's failure line for this child, absent where the stop worked. */
   readonly stopFailure: string | undefined;
@@ -169,9 +177,8 @@ function ChildRunRow(props: {
     .join(" ");
   const activityLine = childActivityWords(head.activity);
   const inBackground = link.kind === "providerChild" && link.isInBackground && !isSettled;
-  const failure =
-    runFailureWords(head.failureReason?.failureCause, clockLocale) ??
-    head.failureReason?.providerFailureDetail;
+  const failure = childFailureWords(head, clockLocale);
+  const paused = state === "paused" || state === "pausing";
   const providerName = useProviderName(head.providerName);
   const effort = head.effort === undefined ? undefined : effortWord(head.effort);
   const tuning = [providerName, head.modelId, effort].filter(Boolean).join(" · ");
@@ -230,10 +237,8 @@ function ChildRunRow(props: {
             </HoverLabel>
           ) : isSettled || inBackground || isWaiting ? null : (
             <>
-              <WorkingIndicator isPaused={state === "paused"} />
-              {state === "paused" ? null : (
-                <span className="meridian-visually-hidden">Running</span>
-              )}
+              <WorkingIndicator isPaused={paused} />
+              {paused ? null : <span className="meridian-visually-hidden">Running</span>}
             </>
           )}
         </span>
@@ -247,12 +252,12 @@ function ChildRunRow(props: {
         )}
         {head.stopTrigger === "tokenLimit" ? (
           <span className="meridian-child-runs__result">stopped · token limit reached</span>
-        ) : state === "stopped" || state === "interrupted" || state === "paused" ? (
+        ) : state === "stopped" || state === "interrupted" || paused ? (
           <span className="meridian-child-runs__result">{state}</span>
         ) : null}
         {state === "failed" ? (
           <span className="meridian-child-runs__failed">
-            {"failed" + (failure === undefined ? "" : " · " + failure)}
+            <Glyph name="close" /> {"failed" + (failure === undefined ? "" : " · " + failure)}
           </span>
         ) : head.result === null ? null : (
           <span className="meridian-child-runs__result">{head.result}</span>
@@ -266,7 +271,7 @@ function ChildRunRow(props: {
             `${formatCompactCount(head.toolCount, clockLocale)} ${head.toolCount === 1 ? "tool" : "tools"}`,
             `${formatCompactCount(head.tokens, clockLocale)} ${head.tokens === 1 ? "token" : "tokens"}`,
             formatUsdMicros(head.spendUsdMicros),
-            durationOf(link, props.nowEpochMilliseconds, clockLocale),
+            durationOf(link, props.clockEnd, props.nowEpochMilliseconds, clockLocale),
           ].join(" · ")}
         </span>
       </Row>
@@ -311,17 +316,26 @@ function isDispatcherMissing(row: ChildRunTreeRow, memberKeys: ReadonlySet<strin
 }
 
 function isLiveDuration(link: ChildRunLink): boolean {
-  return link.head.endedAt === null && !isRunSettled(link.state);
+  return (
+    link.head.endedAt === null &&
+    link.state !== "paused" &&
+    link.state !== "pausing" &&
+    !isRunSettled(link.state)
+  );
 }
 
 /** A settled row never borrows a running sibling's clock for a missing end. */
-function durationOf(link: ChildRunLink, nowEpochMilliseconds: number, locale: string): string {
+function durationOf(
+  link: ChildRunLink,
+  clockEnd: string | undefined,
+  nowEpochMilliseconds: number,
+  locale: string,
+): string {
   const startedAt = parseInstant(link.head.startedAt).epochMilliseconds;
   if (startedAt !== undefined && isLiveDuration(link)) {
     return formatElapsedClock(Math.max(0, nowEpochMilliseconds - startedAt), locale, "live");
   }
-  const endedAt =
-    link.head.endedAt === null ? undefined : parseInstant(link.head.endedAt).epochMilliseconds;
+  const endedAt = clockEnd === undefined ? undefined : parseInstant(clockEnd).epochMilliseconds;
   return formatDuration(
     startedAt === undefined || endedAt === undefined ? Number.NaN : endedAt - startedAt,
     locale,
