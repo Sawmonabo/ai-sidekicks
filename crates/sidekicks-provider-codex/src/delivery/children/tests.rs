@@ -360,6 +360,7 @@ fn pre_tool_call(
         thread_id: thread_id.to_owned(),
         root_thread_id: None,
         turn_id: None,
+        collaboration: Default::default(),
         tool_name: None,
         tool_use_id: None,
         tool_input: None,

@@ -17,10 +17,11 @@ use crate::config_read::{
     CodexConfigRead, FeatureRequirements, OPENAI_PROVIDER_ID, read_codex_requirements,
     read_feature_switch,
 };
-use crate::hooks::pause::targets::{
+use crate::hooks::collaboration::{
     CODEX_FOLLOWUP_TASK_TOOL, CODEX_RESUME_AGENT_TOOL, CODEX_SEND_INPUT_TOOL,
-    CODEX_SEND_MESSAGE_TOOL, CODEX_SPAWN_TOOL, helper_target, target_name,
+    CODEX_SEND_MESSAGE_TOOL, CODEX_SPAWN_TOOL,
 };
+use crate::hooks::pause::targets::{helper_target, target_name};
 use crate::hooks::server::CodexHookInput;
 use crate::mcp::proxy::CodexProxy;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
@@ -170,52 +171,31 @@ impl SearchGuard {
 
     // A full V1 fork rejects a role. V2 applies an explicit role on either
     // kind of fork, and applies an implicit default only with no history.
-    async fn restricts_spawn(
-        &self,
-        proxy: &CodexProxy,
-        parent: &str,
-        args: &Value,
-    ) -> Result<bool, CodexError> {
+    fn restricts_spawn(&self, input: &CodexHookInput, args: &Value) -> bool {
         if args["fork_context"] == true {
-            return Ok(false);
+            return false;
         }
         if let Some(role) = args["agent_type"]
             .as_str()
             .map(str::trim)
             .filter(|r| !r.is_empty())
         {
-            return Ok(self.roles.contains(role));
+            return self.roles.contains(role);
         }
         if !self.roles.contains(DEFAULT_ROLE) {
-            return Ok(false);
+            return false;
         }
-        let v1 = implicit_v1_default(args);
-        // V2 accepts a null legacy fork flag as omitted. V1 requires a boolean
-        // when present and ignores task_name, so only consult the switch for
-        // requests whose interpretation can differ.
-        if !args["task_name"].is_string() || !args["fork_context"].is_null() {
-            return Ok(v1);
-        }
-        let v2 = args["fork_turns"]
-            .as_str()
-            .is_some_and(|fork| fork.trim().eq_ignore_ascii_case("none"));
-        if v1 == v2 {
-            return Ok(v1);
-        }
-        let connection = proxy
-            .live_service()
-            .ok_or_else(changed_route)?
-            .connection()?;
-        // An unknown version cannot rule out the restricted default.
-        Ok(
-            match read_feature_switch(&connection, Some(parent.to_owned()), "multi_agent_v2")
-                .await?
-            {
-                Some(true) => v2,
-                Some(false) => v1,
-                None => true,
-            },
-        )
+        // V1 always reports a bare spawn and rejects an explicit null fork_context.
+        // The shared runtime requires task_name, and only applies the implicit role
+        // with fork_turns=none. A configured namespace can also yield a bare spawn,
+        // so preserve a restriction if either accepted interpretation applies.
+        let v1 = implicit_v1_default(input, args);
+        let shared = args["task_name"].is_string()
+            && args["fork_context"].is_null()
+            && args["fork_turns"]
+                .as_str()
+                .is_some_and(|fork| fork.trim().eq_ignore_ascii_case("none"));
+        v1 || shared
     }
 
     fn for_settings(settings: &CodexThreadSettings) -> Option<Self> {
@@ -290,7 +270,7 @@ pub(crate) enum SearchCall {
 impl SearchCall {
     /// Only these calls can start a helper or bring one back from disk.
     pub(crate) fn read(input: &CodexHookInput) -> Option<Self> {
-        match input.tool_name.as_deref()? {
+        match input.collaboration.name(input.tool_name.as_deref()?)? {
             CODEX_SPAWN_TOOL => Some(Self::Spawn),
             CODEX_SEND_MESSAGE_TOOL
             | CODEX_FOLLOWUP_TASK_TOOL
@@ -337,12 +317,7 @@ impl SearchCheck {
             .as_deref()
             .and_then(|raw| read_codex_object::<Value>(raw.get()))
             .ok_or_else(unavailable)?;
-        if matches!(call, SearchCall::Spawn)
-            && !self
-                .guard
-                .restricts_spawn(&self.proxy, &input.thread_id, &args)
-                .await?
-        {
+        if matches!(call, SearchCall::Spawn) && !self.guard.restricts_spawn(input, &args) {
             return Ok(None);
         }
         let service = self.proxy.live_service().ok_or_else(changed_route)?;

@@ -31,6 +31,7 @@ impl CodexLoadedServers {
                 read.layers.as_deref(),
                 &["model", "model_provider", "model_providers"],
             ),
+            collaboration: crate::hooks::collaboration::CollaborationTools::read(&read),
             helper_search: crate::session::helper_roles::search::SearchConfig::read(&read),
             window: CodexWindowConfig::deserialize(&read.config)
                 .unwrap_or_default()

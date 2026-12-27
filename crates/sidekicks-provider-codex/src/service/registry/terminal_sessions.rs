@@ -40,7 +40,7 @@ pub(crate) struct CodexHookService {
     /// Canceled on disconnect or withdrawal of this primary.
     retired: CancellationToken,
     /// A copy's hook also ends when its exact registration does.
-    pub(crate) copy: Option<Arc<CancellationToken>>,
+    pub(crate) copy: Option<crate::service::threads::CopyHook>,
 }
 
 impl CodexHookService {
@@ -49,7 +49,7 @@ impl CodexHookService {
         if let Some(copy) = &self.copy {
             tokio::select! {
                 () = self.retired.cancelled() => {}
-                () = copy.cancelled() => {}
+                () = copy.owner.cancelled() => {}
             }
         } else {
             self.retired.cancelled().await;
@@ -63,7 +63,10 @@ impl CodexHookService {
             .is_ok_and(|(connection, commands)| {
                 Arc::ptr_eq(&connection, &self.connection)
                     && commands.is_some() == (self.service.kind() == CodexServiceKind::Terminal)
-                    && self.copy.as_ref().is_none_or(|copy| !copy.is_cancelled())
+                    && self
+                        .copy
+                        .as_ref()
+                        .is_none_or(|copy| !copy.owner.is_cancelled())
             })
     }
 }
@@ -97,7 +100,7 @@ impl CodexServiceRegistry {
         &self,
         origin: &ProviderHookOrigin,
         copy_thread: Option<&str>,
-        copy_gate: bool,
+        copy_gate: Option<&str>,
     ) -> Option<CodexHookService> {
         let services = self.lock();
         if services.is_shutting_down {
@@ -129,7 +132,11 @@ impl CodexServiceRegistry {
         match (service.kind(), commands) {
             (CodexServiceKind::Terminal, Some(_)) => {}
             (CodexServiceKind::Account | CodexServiceKind::Joined, None)
-                if copy_gate && copy.is_some() => {}
+                if copy.as_ref().is_some_and(|hook| {
+                    copy_gate
+                        .and_then(|name| hook.collaboration.name(name))
+                        .is_some()
+                }) => {}
             _ => return None,
         }
         Some(CodexHookService {

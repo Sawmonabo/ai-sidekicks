@@ -45,6 +45,7 @@ use crate::delivery::memory::read_codex_error_kind;
 use crate::exec_relay::session_environments::{
     SessionEnvironment, SessionEnvironmentKind, add_codex_session_environment,
 };
+use crate::hooks::collaboration::CollaborationTools;
 use crate::mcp::session_table::{
     CodexLoadedServers, CodexSessionTableInput, compose_codex_session_table,
 };
@@ -228,10 +229,9 @@ impl CodexSideQuestions {
             settings.level = PermissionLevel::Readonly;
             let read_only_profile =
                 compose_codex_profile_name(settings.level, &settings.profile_folders);
-            let hook = ThreadHooks::for_copy(&service, &connection, &payment.admission).await?;
-            let reply = request_copy_fork(
+            let (reply, hook, names) = request_copy_fork(
                 &connection,
-                &hook,
+                &service,
                 &mut settings,
                 &record.thread_id,
                 is_project_untrusted_for(params.purpose),
@@ -239,10 +239,10 @@ impl CodexSideQuestions {
             )
             .await?;
             let copy_thread_id = read_copy_thread_id(&service, &record.thread_id, &reply)?;
-            Ok::<_, CodexError>((connection, reply, copy_thread_id, read_only_profile, hook))
+            Ok::<_, CodexError>((reply, copy_thread_id, read_only_profile, hook, names))
         }
         .await;
-        let (connection, reply, copy_thread_id, read_only_profile, hook) = match forked {
+        let (reply, copy_thread_id, read_only_profile, hook, names) = match forked {
             Ok(forked) => forked,
             Err(error) => {
                 self.remove_copy_stop(params.side_question_id);
@@ -276,7 +276,7 @@ impl CodexSideQuestions {
             assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;
             hook.confirm(&connection, &copy_thread_id, &reply).await?;
             if hook.routes_copy() {
-                service.confirm_copy_hook(&copy_thread_id, &stop, &connection);
+                service.confirm_copy_hook(&copy_thread_id, &stop, &connection, names);
             }
             let environment_id = add_codex_session_environment(
                 &service,
@@ -644,12 +644,12 @@ fn is_project_untrusted_for(purpose: SideQuestionPurpose) -> bool {
 // A copy runs unwrapped. Remove its channel grant before the first fork or a resend.
 async fn request_copy_fork(
     connection: &CodexAppServerConnection,
-    hook: &ThreadHooks,
+    service: &CodexService,
     settings: &mut CodexThreadSettings,
     thread_id: &str,
     is_project_untrusted: bool,
     guards: &[&CancellationToken],
-) -> Result<Box<RawValue>, CodexError> {
+) -> Result<(Box<RawValue>, ThreadHooks, CollaborationTools), CodexError> {
     settings.profile_folders.command_channel = None;
     let settings: &CodexThreadSettings = settings;
     let purpose = if is_project_untrusted {
@@ -664,6 +664,13 @@ async fn request_copy_fork(
         &settings.working_directory,
         purpose,
         move |loaded| async move {
+            let hook = ThreadHooks::for_copy(
+                service,
+                connection,
+                settings.hook_admission()?,
+                &loaded.collaboration,
+            )
+            .await?;
             let mut fork = compose_copy_fork(settings, thread_id.to_owned(), &loaded);
             hook.apply(&mut fork.config);
             set_codex_project_config(
@@ -674,9 +681,10 @@ async fn request_copy_fork(
                 settings.level,
             )
             .await;
-            connection
+            let reply = connection
                 .request_guarded_start(THREAD_FORK_METHOD, &fork, &hook.guards(guards))
-                .await
+                .await?;
+            Ok((reply, hook, loaded.collaboration))
         },
     )
     .await

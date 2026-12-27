@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use self::personal::PersonalHooks;
-use crate::hooks::pause::targets::COPY_TOOLS;
+use crate::hooks::collaboration::CollaborationTools;
 use crate::service::command_line::{
     CODEX_HOOK_TIMEOUT, CodexHookCommands, TerminalServiceHooks, read_terminal_service_hooks,
     write_config_override,
@@ -96,6 +96,7 @@ impl ThreadHooks {
         service: &CodexService,
         connection: &CodexAppServerConnection,
         admission: &Arc<HookAdmission>,
+        collaboration: &CollaborationTools,
     ) -> Result<Self, CodexError> {
         if let Some(mut inherited) = Self::inherited(service).await? {
             inherited.personal = PersonalHooks::prepare(service, connection, admission).await?;
@@ -104,7 +105,7 @@ impl ThreadHooks {
         let rows = match terminal_commands(service)? {
             TerminalServiceHooks::NoHooks => Vec::new(),
             TerminalServiceHooks::Daemon(commands) => {
-                vec![commands.pre_tool_gate(format!("^({})$", COPY_TOOLS.join("|")))]
+                vec![commands.pre_tool_gate(collaboration.copy_matcher())]
             }
             TerminalServiceHooks::ProgramReplaced => {
                 return Err(refusal(

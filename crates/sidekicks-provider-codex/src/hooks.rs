@@ -13,12 +13,12 @@ use sidekicks_provider::port::raw_provider_messages::RawProviderMessages;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio_util::sync::CancellationToken;
 
-use self::pause::targets::COPY_TOOLS;
 use self::server::{CodexHookEvent, HOOK_INPUT_UNREADABLE_REASON, failure_answer};
 use crate::lifecycle::CodexDriver;
 
 pub(super) mod agents;
 pub(super) mod call_checks;
+pub(super) mod collaboration;
 pub(super) mod command;
 pub(super) mod pause;
 pub(super) mod server;
@@ -54,11 +54,10 @@ impl HookCommandAnswering for CodexDriver {
                 .get("session_id")
                 .and_then(Value::as_str)
                 .filter(|_| !input.contains_key("agent_id"));
-            let copy_gate = event == CodexHookEvent::PreToolUse
-                && input
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| COPY_TOOLS.contains(&name));
+            let copy_gate = input
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .filter(|_| event == CodexHookEvent::PreToolUse);
             let Some(hook) = self.registry.hook_service(&origin, copy_thread, copy_gate) else {
                 return unavailable();
             };

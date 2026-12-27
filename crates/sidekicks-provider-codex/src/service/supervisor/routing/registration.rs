@@ -136,6 +136,7 @@ impl CodexService {
         thread: &str,
         owner: &Arc<CancellationToken>,
         primary: &Arc<CodexAppServerConnection>,
+        collaboration: crate::hooks::collaboration::CollaborationTools,
     ) {
         if !owner.is_cancelled()
             && self
@@ -143,7 +144,7 @@ impl CodexService {
                 .is_ok_and(|(current, _)| Arc::ptr_eq(&current, primary))
         {
             self.lock_threads()
-                .confirm_copy_hook(thread, owner, primary);
+                .confirm_copy_hook(thread, owner, primary, collaboration);
         }
     }
 

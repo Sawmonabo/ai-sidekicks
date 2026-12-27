@@ -32,14 +32,19 @@ pub(crate) const DEFAULT_ROLE: &str = "default";
 
 /// The V1 decoder defaults a missing fork flag to false and trims agent_type.
 /// A malformed value never proves an implicit role.
-pub(crate) fn implicit_v1_default(args: &serde_json::Value) -> bool {
-    matches!(
-        args.get("fork_context"),
-        None | Some(serde_json::Value::Bool(false))
-    ) && (args["agent_type"].is_null()
-        || args["agent_type"]
-            .as_str()
-            .is_some_and(|role| role.trim().is_empty()))
+pub(crate) fn implicit_v1_default(
+    input: &crate::hooks::server::CodexHookInput,
+    args: &serde_json::Value,
+) -> bool {
+    input.tool_name.as_deref() == Some(crate::hooks::collaboration::CODEX_SPAWN_TOOL)
+        && matches!(
+            args.get("fork_context"),
+            None | Some(serde_json::Value::Bool(false))
+        )
+        && (args["agent_type"].is_null()
+            || args["agent_type"]
+                .as_str()
+                .is_some_and(|role| role.trim().is_empty()))
 }
 
 /// A missing native role alone never distinguishes a full fork from an unnamed

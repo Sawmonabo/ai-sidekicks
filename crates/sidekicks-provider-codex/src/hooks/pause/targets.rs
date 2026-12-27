@@ -16,39 +16,10 @@ use uuid::Uuid;
 
 use super::CodexRunPauses;
 use crate::DESCRIPTOR;
+use crate::hooks::collaboration::{CODEX_RESUME_AGENT_TOOL, CODEX_SPAWN_TOOL};
 use crate::hooks::server::{CodexHookAnswer, CodexHookInput};
 use crate::service::supervisor::CodexService;
 use crate::transport::connection::read_codex_object;
-
-/// The tool Codex names a message to another agent by at its hooks.
-pub(crate) const CODEX_SEND_MESSAGE_TOOL: &str = "send_message";
-
-/// The tool Codex names a follow-up task for another agent by at its hooks.
-pub(crate) const CODEX_FOLLOWUP_TASK_TOOL: &str = "followup_task";
-
-/// The tool Codex names an interrupt of another agent by at its hooks.
-const CODEX_INTERRUPT_AGENT_TOOL: &str = "interrupt_agent";
-
-/// V1's namespaced follow-up, flattened for the hook.
-pub(crate) const CODEX_SEND_INPUT_TOOL: &str = "multi_agent_v1send_input";
-
-/// Only V1's resume takes an `id`. The other calls take a `target`.
-pub(crate) const CODEX_RESUME_AGENT_TOOL: &str = "multi_agent_v1resume_agent";
-
-/// Codex matches Agent as an alias, but serializes this spelling for both versions.
-pub(crate) const CODEX_SPAWN_TOOL: &str = "spawn_agent";
-
-/// Collaboration calls a read-only copy checks before starting or addressing a helper.
-pub(crate) const COPY_TOOLS: [&str; 8] = [
-    CODEX_SPAWN_TOOL,
-    CODEX_SEND_MESSAGE_TOOL,
-    CODEX_FOLLOWUP_TASK_TOOL,
-    CODEX_INTERRUPT_AGENT_TOOL,
-    "stop_agent",
-    CODEX_SEND_INPUT_TOOL,
-    CODEX_RESUME_AGENT_TOOL,
-    "multi_agent_v1close_agent",
-];
 
 /// The path Codex gives the session's lead.
 const ROOT_PATH: &str = "/root";
@@ -136,7 +107,7 @@ impl CodexRunPauses {
 // or empty, which Codex refuses itself, and the lead's path.
 fn aimed_target(input: &CodexHookInput) -> Option<AimedTarget> {
     let tool_name = input.tool_name.as_deref()?;
-    if tool_name == CODEX_SPAWN_TOOL || !COPY_TOOLS.contains(&tool_name) {
+    if input.collaboration.name(tool_name)? == CODEX_SPAWN_TOOL {
         return None;
     }
     let call = read_codex_object::<Value>(input.tool_input.as_deref()?.get())?;
@@ -283,7 +254,9 @@ mod tests {
     use sidekicks_std::port_registration::PortRegistration;
     use tokio_util::sync::CancellationToken;
 
-    use super::{CODEX_FOLLOWUP_TASK_TOOL, CODEX_INTERRUPT_AGENT_TOOL, CODEX_SEND_MESSAGE_TOOL};
+    use crate::hooks::collaboration::{
+        CODEX_FOLLOWUP_TASK_TOOL, CODEX_INTERRUPT_AGENT_TOOL, CODEX_SEND_MESSAGE_TOOL,
+    };
     use crate::hooks::pause::tests::{pause, pauses_over};
     use crate::hooks::server::{
         CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput, CodexHookOwner,
@@ -361,6 +334,7 @@ mod tests {
             thread_id: CALLER.to_owned(),
             root_thread_id: Some(LEAD.to_owned()),
             turn_id: Some("turn-1".to_owned()),
+            collaboration: Default::default(),
             tool_name: Some(tool_name.to_owned()),
             tool_use_id: Some("call-1".to_owned()),
             tool_input: Some(

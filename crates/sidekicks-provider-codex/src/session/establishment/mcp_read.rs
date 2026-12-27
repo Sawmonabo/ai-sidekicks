@@ -16,6 +16,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::write::{McpServerEntry, McpServerObservedEntry};
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
+use sidekicks_std::mutex_lock::lock;
 
 use crate::config_read::{CodexConfigLayerSource, read_codex_config, unreadable_config_reply};
 use crate::mcp::proxy::RoutingPolicy;
@@ -482,11 +483,19 @@ pub(in crate::session) async fn compose_codex_call_table(
         let proxy = &opened.callback_tools.proxy;
         match usage {
             CallTable::NewThread { .. } => {
+                *lock(&proxy.collaboration) = loaded.collaboration.clone();
                 proxy
                     .install_search_guard(settings, &loaded.helper_search, connection)
                     .await;
             }
-            CallTable::Loaded { previous, .. } => proxy.retain_search_guard(settings, previous),
+            CallTable::Loaded { previous, .. } => {
+                let names = previous.map_or_else(
+                    || loaded.collaboration.clone(),
+                    |prior| lock(&prior.collaboration).clone(),
+                );
+                *lock(&proxy.collaboration) = names;
+                proxy.retain_search_guard(settings, previous);
+            }
             CallTable::Subscription => {}
         }
     }

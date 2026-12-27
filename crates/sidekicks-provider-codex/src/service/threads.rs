@@ -65,9 +65,18 @@ struct CodexReleasedThread {
     session: SessionId,
 }
 
+/// The admitted names and lifetime of one read-only copy.
+pub(crate) struct CopyHook {
+    /// The gate closes when the copy is released.
+    pub(crate) owner: Arc<CancellationToken>,
+    /// Tool spellings used to build this gate.
+    pub(crate) collaboration: crate::hooks::collaboration::CollaborationTools,
+}
+
 // Routing starts at registration. The command gate opens only after Codex
 // confirms the hook on the copy, and expires with this particular registration.
 struct SideQuestionThread {
+    collaboration: crate::hooks::collaboration::CollaborationTools,
     openings: Vec<copy::Opening>,
     owner: Arc<CancellationToken>,
     primary: Weak<CodexAppServerConnection>,
@@ -239,6 +248,7 @@ impl CodexServiceThreads {
         self.side_question_threads.insert(
             thread_id,
             SideQuestionThread {
+                collaboration: Default::default(),
                 openings: Vec::new(),
                 owner,
                 primary: Weak::new(),
@@ -252,11 +262,13 @@ impl CodexServiceThreads {
         thread: &str,
         owner: &Arc<CancellationToken>,
         primary: &Arc<CodexAppServerConnection>,
+        collaboration: crate::hooks::collaboration::CollaborationTools,
     ) {
         if let Some(copy) = self.side_question_threads.get_mut(thread)
             && Arc::ptr_eq(&copy.owner, owner)
         {
             copy.primary = Arc::downgrade(primary);
+            copy.collaboration = collaboration;
         }
     }
 
@@ -265,10 +277,13 @@ impl CodexServiceThreads {
         &self,
         thread: &str,
         primary: &Arc<CodexAppServerConnection>,
-    ) -> Option<Arc<CancellationToken>> {
+    ) -> Option<CopyHook> {
         let copy = self.side_question_threads.get(thread)?;
         (std::ptr::eq(copy.primary.as_ptr(), Arc::as_ptr(primary)) && !copy.owner.is_cancelled())
-            .then(|| Arc::clone(&copy.owner))
+            .then(|| CopyHook {
+                owner: Arc::clone(&copy.owner),
+                collaboration: copy.collaboration.clone(),
+            })
     }
 
     /// A delayed release cannot withdraw a later copy or an ordinary conversation.

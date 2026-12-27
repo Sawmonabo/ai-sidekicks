@@ -722,6 +722,7 @@ pub(super) mod tests {
                     thread_id: HELPER.to_owned(),
                     root_thread_id: None,
                     turn_id: Some("turn-1".to_owned()),
+                    collaboration: Default::default(),
                     tool_name: None,
                     tool_use_id: None,
                     tool_input: None,

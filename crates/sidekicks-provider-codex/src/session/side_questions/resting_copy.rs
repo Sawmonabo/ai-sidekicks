@@ -35,7 +35,6 @@ use crate::pricing::CodexRecorderPricing;
 use crate::service::hook_listing::HookAdmission;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
-use crate::service::trust::ThreadHooks;
 use crate::session::detached_conversation::{
     CodexDetachedFrames, CodexDetachedReceiver, file_received_usage, read_detached_turn,
     stop_detached_turn,
@@ -84,7 +83,7 @@ pub(crate) struct CopyPayment {
     primary: Arc<CodexAppServerConnection>,
     disconnected: CancellationToken,
     /// Retain the payer checked before the first settings read.
-    pub(super) admission: Arc<HookAdmission>,
+    admission: Arc<HookAdmission>,
 }
 
 impl CopyPayment {
@@ -315,14 +314,13 @@ pub(crate) async fn fork_resting_copy(
     let connection = service.open_detached_connection(events).await?;
     let claim = service.begin_thread_claim();
     // An error from here drops the connection, which ends the copy.
-    let hook = ThreadHooks::for_copy(&service, &connection, &payment.admission).await?;
     payment.check(&service)?;
     let overflow = frames.overflow();
     let mut guards = vec![&overflow];
     guards.extend(stop);
-    let reply = request_copy_fork(
+    let (reply, hook, names) = request_copy_fork(
         &connection,
-        &hook,
+        &service,
         &mut settings,
         &resume.resume_handle,
         is_project_untrusted,
@@ -350,7 +348,7 @@ pub(crate) async fn fork_resting_copy(
     let registration = Arc::new(connection.disconnected());
     service.register_side_question_thread(thread_id.clone(), resume.session_id, &registration)?;
     if hook.routes_copy() {
-        service.confirm_copy_hook(&thread_id, &registration, &primary);
+        service.confirm_copy_hook(&thread_id, &registration, &primary, names);
         frames.copy_owner = Some(Arc::clone(&registration));
     }
     Ok((

@@ -55,6 +55,8 @@ pub(crate) struct CodexLoadedServers {
     pub(crate) realtime_model: Option<String>,
     /// A currently disabled project layer can select another model at start.
     pub(crate) model_pending: bool,
+    /// Collaboration names observed with the selected account and directory.
+    pub(crate) collaboration: crate::hooks::collaboration::CollaborationTools,
     /// Search settings inherited by helpers launched from this conversation.
     pub(crate) helper_search: crate::session::helper_roles::search::SearchConfig,
     /// Window overrides for the same folder and login.

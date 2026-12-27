@@ -519,6 +519,21 @@ impl CodexRunRoutes {
         }
     }
 
+    /// Restored helpers use the session's native names without acquiring its tool grants.
+    pub(crate) fn collaboration_tools(
+        &self,
+        session: SessionId,
+    ) -> crate::hooks::collaboration::CollaborationTools {
+        let proxy = self
+            .lock()
+            .proxies
+            .get(&session)
+            .and_then(|(_, route)| route.upgrade());
+        proxy
+            .map(|proxy| lock(&proxy.collaboration).clone())
+            .unwrap_or_default()
+    }
+
     /// A restored helper still observes restrictions without inheriting any MCP authority.
     pub(crate) fn helper_search(&self, session: SessionId) -> Option<SearchCheck> {
         let proxy = self.lock().proxies.get(&session)?.1.upgrade()?;

@@ -133,6 +133,8 @@ pub(crate) struct CodexProxy {
     status: Mutex<Option<McpServerStatusProducer>>,
     source: OnceLock<RouteSource>,
     generation: Arc<()>,
+    /// Native tool names from the launch whose grants this route holds.
+    pub(crate) collaboration: Mutex<crate::hooks::collaboration::CollaborationTools>,
     /// Native helper restrictions held with the launching thread's grants.
     pub(crate) helper_search: Mutex<Option<Arc<crate::session::helper_roles::search::SearchGuard>>>,
     /// The latest bounded listings used for approvals and plan descriptions.

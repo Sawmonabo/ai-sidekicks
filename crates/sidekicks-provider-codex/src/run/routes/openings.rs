@@ -131,7 +131,9 @@ impl CodexRunRoutes {
                 .tool_input
                 .as_deref()
                 .and_then(|raw| read_codex_object::<Value>(raw.get()))
-                .is_some_and(|args| crate::session::helper_roles::implicit_v1_default(&args));
+                .is_some_and(|args| {
+                    crate::session::helper_roles::implicit_v1_default(input, &args)
+                });
         if gate.is_none() && !unnamed_nonfork {
             return Ok(());
         }
