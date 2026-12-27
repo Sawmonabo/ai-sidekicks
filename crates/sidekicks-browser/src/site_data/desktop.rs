@@ -89,11 +89,11 @@ impl<L: PageLink + 'static> Browser<L> {
             .lock()
             .await
             .iter()
-            .filter(|(_, entry)| entry.owner != Some(owner))
+            .filter(|(_, entry)| entry.owner() != Some(owner))
             .map(|(id, entry)| (id.clone(), entry.viewer.clone()))
             .collect::<Vec<_>>();
         for (id, viewer) in retiring {
-            self.finish_sign_in(viewer.as_ref(), &id).await?;
+            self.finish_sign_in(viewer.as_ref(), &id, false).await?;
         }
         self.inner
             .browsers

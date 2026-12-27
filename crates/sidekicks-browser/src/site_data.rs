@@ -20,6 +20,7 @@ use sidekicks_contracts::preview::page_host::{
     PreviewSiteDomain,
 };
 use sidekicks_contracts::wire::BoolLiteral;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -57,18 +58,28 @@ pub(crate) struct SiteData {
 struct SignIn {
     origins: Arc<SignInOrigins>,
     viewer: Option<Viewer>,
-    owner: Option<u64>,
     page: Arc<Mutex<Option<Page>>>,
     // Withdraw access immediately. Keep the target for another close attempt
     // and the source for any handoff still waiting on the origin index.
     retiring: Mutex<Option<SignInTarget>>,
-    source: Option<Arc<Connection>>,
-    closed: CancellationToken,
+    source: SignInSource,
+}
+
+enum SignInSource {
+    Desktop { owner: u64, partition: ClientUuid },
+    Background(Arc<Connection>),
 }
 
 impl SignIn {
+    fn owner(&self) -> Option<u64> {
+        match &self.source {
+            SignInSource::Desktop { owner, .. } => Some(*owner),
+            SignInSource::Background(_) => None,
+        }
+    }
+
     fn active_for(&self, viewer: &Viewer) -> bool {
-        !self.closed.is_cancelled() && self.viewer.as_ref() == Some(viewer)
+        !self.origins.closed.is_cancelled() && self.viewer.as_ref() == Some(viewer)
     }
 }
 
@@ -80,7 +91,11 @@ const SIGN_IN_ORIGIN_LIMIT: usize = 500;
 /// Never retain the paths, credentials or queries in redirect URLs.
 pub(crate) struct SignInOrigins {
     site: String,
-    visited: std::sync::Mutex<HashSet<SiteOrigin>>,
+    lifetime: CancellationToken,
+    closed: CancellationToken,
+    // Redirects after withdrawal still need clearing. Only a commit observed
+    // during the original lifetime can authorize returning that origin.
+    visited: std::sync::Mutex<HashMap<SiteOrigin, bool>>,
     overflow: CancellationToken,
     incomplete: CancellationToken,
 }
@@ -94,12 +109,14 @@ impl SignInOrigins {
             && let Some(origin) = SiteOrigin::new(url.origin().ascii_serialization())
         {
             let mut visited = lock(&self.visited);
-            if visited.len() < 2 * SIGN_IN_ORIGIN_LIMIT {
-                visited.insert(origin);
+            if visited.len() < 2 * SIGN_IN_ORIGIN_LIMIT || visited.contains_key(&origin) {
+                visited.entry(origin).or_insert_with(|| {
+                    !self.lifetime.is_cancelled() && !self.closed.is_cancelled()
+                });
                 if visited.len() > SIGN_IN_ORIGIN_LIMIT {
                     self.overflow.cancel();
                 }
-            } else if !visited.contains(&origin) {
+            } else {
                 self.incomplete.cancel();
             }
         }
@@ -108,10 +125,9 @@ impl SignInOrigins {
     fn visits(&self, complete: bool) -> Vec<Visit> {
         lock(&self.visited)
             .iter()
-            .cloned()
-            .map(|origin| Visit {
-                origin,
-                first_party: complete,
+            .map(|(origin, authorized)| Visit {
+                origin: origin.clone(),
+                first_party: complete && *authorized,
                 partition: None,
             })
             .collect()
@@ -119,7 +135,7 @@ impl SignInOrigins {
 
     fn addresses(&self) -> Vec<String> {
         lock(&self.visited)
-            .iter()
+            .keys()
             .map(|origin| origin.as_str().to_owned())
             .collect()
     }
@@ -227,7 +243,7 @@ pub(crate) async fn carry(
         }
         Carry::FinishSignIn(origins) => {
             let visited = lock(&origins.visited);
-            visits.retain(|(origin, _)| visited.contains(origin));
+            visits.retain(|(origin, _)| visited.get(origin) == Some(&true));
             Some(origins.site.as_str())
         }
     };
@@ -335,24 +351,30 @@ impl<L: PageLink + 'static> Browser<L> {
 
     // A host save can take the owner lock ahead of the sign-in's independent close.
     // Only the dedicated top-level tracker can make these origins eligible for export.
-    async fn record_sign_ins(&self, owner: Option<u64>) -> Result<()> {
+    async fn record_sign_ins(&self, owner: Option<u64>, stopping: bool) -> Result<()> {
         let entries = self
             .inner
             .data
             .sign_ins
             .lock()
             .await
-            .values()
-            .filter(|entry| entry.owner == owner && !entry.closed.is_cancelled())
-            .cloned()
+            .iter()
+            .filter(|(_, entry)| entry.owner() == owner)
+            .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
             .collect::<Vec<_>>();
         let mut desktop = Vec::new();
-        for entry in entries {
+        for (id, entry) in entries {
+            // Access can already be withdrawn while the durable visit is still pending.
+            if entry.origins.closed.is_cancelled() {
+                self.finish_sign_in(entry.viewer.as_ref(), &id, stopping)
+                    .await?;
+                continue;
+            }
             let visits = entry.origins.visits(true);
             if entry.origins.overflow.is_cancelled() {
                 return Err("The sign-in page visited too many origins.".into());
             }
-            if let Some(source) = &entry.source {
+            if let SignInSource::Background(source) = &entry.source {
                 self.inner.browsers.visit(source, &visits).await?;
             } else {
                 desktop.extend(visits);
@@ -371,7 +393,7 @@ impl<L: PageLink + 'static> Browser<L> {
         // Main asks even when Preview has never used this partition.
         if held.active == Some(owner) {
             self.reconcile_frames(&held).await?;
-            self.record_sign_ins(Some(owner)).await?;
+            self.record_sign_ins(Some(owner), false).await?;
             storage::leave(self, owner).await?;
         }
         Ok(PreviewPageSiteDataCarryResponse {
@@ -404,7 +426,7 @@ impl<L: PageLink + 'static> Browser<L> {
             .map(|(id, entry)| (id.clone(), Arc::clone(entry)))
             .collect();
         for (id, entry) in &sign_ins {
-            if !cookies_only && entry.closed.is_cancelled() {
+            if !cookies_only && entry.origins.closed.is_cancelled() {
                 // Retire a target whose earlier close failed before it can
                 // replace the very data this clear is removing.
                 self.close_sign_in_target(id, entry).await?;
@@ -490,7 +512,7 @@ impl<L: PageLink + 'static> Browser<L> {
                 let visited = lock(&entry.origins.visited);
                 if entry.origins.incomplete.is_cancelled()
                     || visited
-                        .iter()
+                        .keys()
                         .any(|origin| !cleared.contains(origin.as_str()))
                 {
                     return Err("Could not clear all sign-in data.".into());
@@ -515,7 +537,7 @@ impl<L: PageLink + 'static> Browser<L> {
             self.reconcile_frames(&host).await?;
             let mut entries = self.inner.data.sign_ins.lock().await;
             for (id, entry) in sign_ins {
-                if entry.closed.is_cancelled() {
+                if entry.origins.closed.is_cancelled() {
                     entries.remove(&id);
                 }
             }
@@ -623,12 +645,7 @@ impl<L: PageLink + 'static> Browser<L> {
     ) -> Result<BrowserSiteSignInResponse> {
         let page_id = crate::pages::new_id();
         let overflow = CancellationToken::new();
-        let origins = Arc::new(SignInOrigins {
-            site: site(&request.origin)?,
-            visited: std::sync::Mutex::default(),
-            overflow: overflow.clone(),
-            incomplete: CancellationToken::new(),
-        });
+        let site = site(&request.origin)?;
         let relay = &self.inner.relay;
         let owner = relay.link.transport_id();
         let partition = if let Some(owner) = owner {
@@ -638,6 +655,15 @@ impl<L: PageLink + 'static> Browser<L> {
         };
         let _held = self.inner.data.owner.lock().await;
         let lifetime = relay.link.page_lifetime(owner)?;
+        let closed = CancellationToken::new();
+        let origins = Arc::new(SignInOrigins {
+            site,
+            lifetime: lifetime.clone(),
+            closed: closed.clone(),
+            visited: std::sync::Mutex::default(),
+            overflow: overflow.clone(),
+            incomplete: CancellationToken::new(),
+        });
         let page = if let Some(owner) = owner {
             relay
                 .link
@@ -681,13 +707,15 @@ impl<L: PageLink + 'static> Browser<L> {
             page
         };
         page.snapshots().track_sign_in(&page.session);
-        self.watch_origins(page.events(), page.changes(), partition);
+        self.watch_origins(page.events(), page.changes(), partition.clone());
         page.input_owner()
             .files
             .attach(self.staging(), None, &page_id);
         let debugger = page.connection.lifetime();
-        let source = owner.is_none().then(|| Arc::clone(&page.connection));
-        let closed = CancellationToken::new();
+        let source = match owner.zip(partition) {
+            Some((owner, partition)) => SignInSource::Desktop { owner, partition },
+            None => SignInSource::Background(Arc::clone(&page.connection)),
+        };
         let entry = Arc::new(Mutex::new(Some(page)));
         let held = entry.lock().await;
         self.inner.data.sign_ins.lock().await.insert(
@@ -695,11 +723,9 @@ impl<L: PageLink + 'static> Browser<L> {
             Arc::new(SignIn {
                 origins: Arc::clone(&origins),
                 viewer: viewer.clone(),
-                owner,
                 page: Arc::clone(&entry),
                 retiring: Mutex::new(None),
                 source,
-                closed: closed.clone(),
             }),
         );
         let ready = async {
@@ -717,7 +743,8 @@ impl<L: PageLink + 'static> Browser<L> {
         .await;
         drop(held);
         if let Err(error) = ready {
-            self.finish_sign_in(viewer.as_ref(), &page_id).await?;
+            self.finish_sign_in(viewer.as_ref(), &page_id, false)
+                .await?;
             return Err(error);
         }
         let id = page_id.clone();
@@ -747,13 +774,14 @@ impl<L: PageLink + 'static> Browser<L> {
         id: &PreviewPageId,
     ) -> Result<PreviewPageCloseResponse> {
         let _held = self.inner.data.owner.lock().await;
-        self.finish_sign_in(viewer, id).await
+        self.finish_sign_in(viewer, id, false).await
     }
 
     async fn finish_sign_in(
         &self,
         viewer: Option<&Viewer>,
         id: &PreviewPageId,
+        stopping: bool,
     ) -> Result<PreviewPageCloseResponse> {
         let entry = self
             .inner
@@ -765,31 +793,35 @@ impl<L: PageLink + 'static> Browser<L> {
             .filter(|entry| entry.viewer.as_ref() == viewer)
             .cloned();
         if let Some(entry) = entry {
-            entry.closed.cancel();
+            entry.origins.closed.cancel();
             let close = self.close_sign_in_target(id, &entry).await;
             // A failed close can still have committed redirects. Keep accounting
             // live until both the close and the durable visit have succeeded.
-            let desktop = Profile::Desktop;
-            let profile = entry.source.as_ref().map_or(&desktop, |conn| &conn.profile);
-            // A disconnected desktop may already have handed these origins to Chromium.
-            let complete = close.is_ok()
-                && !entry.origins.overflow.is_cancelled()
-                && entry
-                    .owner
-                    .is_none_or(|owner| self.inner.relay.link.transport_id() == Some(owner));
-            self.inner
-                .pages
-                .visit(
-                    VisitSource::Current(profile),
-                    &entry.origins.visits(complete),
-                )
-                .await?;
+            let complete = close.is_ok() && !entry.origins.overflow.is_cancelled();
+            let visits = entry.origins.visits(complete);
+            match &entry.source {
+                SignInSource::Background(source) => {
+                    self.inner.browsers.visit(source, &visits).await?
+                }
+                SignInSource::Desktop { partition, .. } => {
+                    let desktop = Profile::Desktop;
+                    let source = if entry.origins.lifetime.is_cancelled() {
+                        VisitSource::DesktopCopy(partition)
+                    } else {
+                        VisitSource::Current(&desktop)
+                    };
+                    self.inner.pages.visit(source, &visits).await?;
+                }
+            }
             close?;
             if entry.origins.incomplete.is_cancelled() {
                 return Err("The sign-in page visited too many origins.".into());
             }
-            if !entry.origins.overflow.is_cancelled()
-                && let Some(source) = &entry.source
+            // Shutdown admits no new operations. Its full profile settlement
+            // follows this durable write under the same owner lock.
+            if !stopping
+                && !entry.origins.overflow.is_cancelled()
+                && let SignInSource::Background(source) = &entry.source
                 && !source.closed()
             {
                 self.inner
@@ -816,7 +848,7 @@ impl<L: PageLink + 'static> Browser<L> {
         }
         let cleanup = self.staging().end_sign_in(id).await;
         if let Some(page) = retiring.as_ref() {
-            if let Some(owner) = entry.owner {
+            if let Some(owner) = entry.owner() {
                 if self.inner.relay.link.transport_id() == Some(owner) {
                     self.inner.relay.close_sign_in(owner, id.clone()).await?;
                 }

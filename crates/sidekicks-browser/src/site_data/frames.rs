@@ -146,7 +146,7 @@ impl<L: PageLink + 'static> Browser<L> {
     pub(crate) async fn retire_browsers(&self, stopping: bool) -> Result<()> {
         let host = self.inner.data.owner.lock().await;
         self.reconcile_frames(&host).await?;
-        self.record_sign_ins(None).await?;
+        self.record_sign_ins(None, stopping).await?;
         self.inner.browsers.retire_profiles(stopping).await
     }
 
