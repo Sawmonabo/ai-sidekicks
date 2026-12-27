@@ -67,7 +67,7 @@ pub(crate) async fn search_sessions(
         sources.directory,
         sources.line_reads,
         sources.providers,
-        caller,
+        Some(caller),
     )
     .await?;
     let related = match &arguments.related_to {

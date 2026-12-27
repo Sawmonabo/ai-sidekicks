@@ -249,8 +249,12 @@ pub(crate) fn register_tool_server(
         workflows,
         cursor_key: key.as_ref().map(LineCursorKey::of),
     };
+    let executor = Arc::new(executor);
+    if let Some(peers) = executor.actions.messages.peers.get() {
+        peers.bind(&executor);
+    }
     let host = Arc::new(CallbackToolHost::new(
-        Arc::new(executor),
+        executor,
         Arc::new(activity),
         Some(approvals),
     ));

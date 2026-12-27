@@ -14,6 +14,7 @@ use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_platforms::NetworkReading;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use super::{RemoteControl, remote_off};
 use crate::hosted_account::RemoteGrant;
@@ -44,6 +45,18 @@ impl RemoteControl {
         machine: &MachineId,
     ) -> Result<Arc<RemoteClient>, HandlerError> {
         self.account.require_local(&context.origin)?;
+        self.machine_client(grant, machine, &context.cancellation)
+            .await
+    }
+
+    /// Internal session tools use this same grant and peer check after their
+    /// own authorization. A device request enters only through `client`.
+    pub(crate) async fn machine_client(
+        &self,
+        grant: &RemoteGrant,
+        machine: &MachineId,
+        cancellation: &CancellationToken,
+    ) -> Result<Arc<RemoteClient>, HandlerError> {
         if machine == &grant.identity.machine_id {
             return Err(denied());
         }
@@ -65,7 +78,7 @@ impl RemoteControl {
         };
         tokio::select! {
             biased;
-            () = context.cancellation.cancelled() => Err(HandlerError::Canceled),
+            () = cancellation.cancelled() => Err(HandlerError::Canceled),
             () = grant.stop.cancelled() => Err(denied()),
             result = async {
                 sender.send(request).await.map_err(|_| remote_off())?;

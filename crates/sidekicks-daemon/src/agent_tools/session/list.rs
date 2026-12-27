@@ -88,6 +88,7 @@ pub(crate) async fn list_sessions(
     line_reads: &SessionLineReads,
     providers: &ProviderRegistry,
     caller: &SessionId,
+    peers: super::remote::Reports,
     arguments: SessionListArguments,
     row: Option<&mut sidekicks_contracts::session::tool::SessionToolUpdatedPayload>,
 ) -> Result<String, AgentToolError> {
@@ -98,23 +99,34 @@ pub(crate) async fn list_sessions(
         wanted.is_none_or(|wanted| name.is_some_and(|name| fold_name(name) == wanted))
     };
     let ListedSessions { sessions, unread } =
-        read_listed_sessions(directory, line_reads, providers, caller).await?;
-    let listed: Vec<ListedSession> = sessions
+        read_listed_sessions(directory, line_reads, providers, Some(caller)).await?;
+    let listed: Vec<_> = sessions
         .into_iter()
-        .filter(|session| session.entry.is_archived == is_archived)
-        .filter(|session| is_named(session.group.as_deref(), group.as_deref()))
-        .filter(|session| is_named(session.entry.project.as_deref(), project.as_deref()))
+        .map(|s| (s.entry.is_archived, s.group, s.line))
+        .chain(peers.sessions.into_iter().map(|choice| {
+            let s = choice.session;
+            (s.archived, s.group, s.line)
+        }))
+        .filter(|(archived, group_name, line)| {
+            *archived == is_archived
+                && is_named(group_name.as_deref(), group.as_deref())
+                && is_named(line.project.as_deref(), project.as_deref())
+        })
+        .map(|(_, _, line)| line)
         .collect();
     let unread_lines = unread
         .iter()
-        .map(|unread| target_unread_reason(&unread.cause));
-    let empty = listed.iter().all(|session| session.line.is_calling_session) && unread.is_empty();
+        .map(|unread| target_unread_reason(&unread.cause))
+        .chain(peers.unread.iter().cloned());
+    let empty = listed.iter().all(|line| line.is_calling_session)
+        && unread.is_empty()
+        && peers.unread.is_empty();
     if let Some(row) = row {
         if empty {
             row.result = Some("0 sessions".into());
             row.body = Some(EMPTY.to_owned());
         } else {
-            show_sessions(row, listed.iter().map(|session| (&session.line, None)));
+            show_sessions(row, listed.iter().map(|line| (line, None)));
         }
     }
     if empty {
@@ -122,7 +134,7 @@ pub(crate) async fn list_sessions(
     }
     let lines: Vec<String> = listed
         .iter()
-        .map(|session| session.line.to_string())
+        .map(ToString::to_string)
         .chain(unread_lines)
         .collect();
     Ok(lines.join("\n"))
@@ -261,7 +273,7 @@ pub(crate) async fn read_listed_sessions(
     directory: &SessionDirectory,
     line_reads: &SessionLineReads,
     providers: &ProviderRegistry,
-    caller: &SessionId,
+    caller: Option<&SessionId>,
 ) -> Result<ListedSessions, AgentToolError> {
     let SessionDirectoryListing { entries, unread } = directory
         .read_entries()
@@ -284,7 +296,7 @@ pub(crate) async fn read_listed_sessions(
             let group = facts.as_ref().and_then(|facts| facts.group.clone());
             let line = line_of(&entry, provider, facts);
             let line = SessionListLine {
-                is_calling_session: entry.identifies(caller),
+                is_calling_session: caller.is_some_and(|caller| entry.identifies(caller)),
                 ..line
             };
             Ok(ListedSession { entry, group, line })

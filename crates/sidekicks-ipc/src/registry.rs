@@ -15,6 +15,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde::Serialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::channel::PeerId;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::method::{Method, MethodDescriptor, ProcedureType, SubscriptionMethod};
@@ -293,6 +294,32 @@ impl fmt::Debug for AfterReply {
 }
 
 impl CallOrigin {
+    /// The authenticated peer and the exact channel key it proved. A local label never suffices.
+    pub fn remote_peer(&self) -> Option<(PeerId, [u8; 32])> {
+        match self {
+            Self::Local(_) => None,
+            Self::ForwardedDevice {
+                device_id,
+                channel_key,
+            } => Some((
+                PeerId::Device {
+                    device_id: device_id.clone(),
+                },
+                *channel_key,
+            )),
+            Self::ForwardedMachine {
+                machine_id,
+                channel_key,
+                ..
+            } => Some((
+                PeerId::Machine {
+                    machine_id: machine_id.clone(),
+                },
+                *channel_key,
+            )),
+        }
+    }
+
     /// Whether the call came through the local gateway, even during repair.
     pub fn is_local(&self) -> bool {
         matches!(self, Self::Local(_))

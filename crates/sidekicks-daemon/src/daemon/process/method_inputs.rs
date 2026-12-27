@@ -28,6 +28,7 @@ use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
 use self::worktree::{WorktreeServiceStart, WorktreeServices, build_worktree_services};
 use super::provider_accounts::{ProviderAccountPlaneStart, build_provider_account_plane};
+use crate::agent_tools::session::remote;
 use crate::daemon::backup::methods::BackupMethodsDeps;
 use crate::daemon::config_methods::ConfigMethodsDeps;
 use crate::daemon::machine_settings::methods::{
@@ -313,8 +314,7 @@ pub(crate) async fn register_method_inputs(
         },
         sidekicks_store::machine::hosted_account::read_hosted_account(&reads).await?,
     )?;
-    let remote_control =
-        RemoteControl::new(builder, &hosted, &settings, &scheduler, ports, &attention)?;
+    let control = RemoteControl::new(builder, &hosted, &settings, &scheduler, ports, &attention)?;
     let session_messages = crate::orchestration::session_messages::SessionMessageService::new(
         Arc::clone(&session_directory),
         artifacts,
@@ -324,6 +324,7 @@ pub(crate) async fn register_method_inputs(
         work_stop.clone(),
         &session,
     );
+    remote::register(builder, &session_messages, &hosted, &control)?;
     let mcp_client = Arc::new(McpClient::new(
         Arc::clone(&providers.ports.questions),
         version.clone(),
@@ -730,7 +731,7 @@ pub(crate) async fn register_method_inputs(
                 spawner: resource_copy_spawner.clone(),
                 settings_file: Arc::clone(&settings),
                 update_maintenance: accounts.update_maintenance,
-                update_remote_control: remote_control.updater(),
+                update_remote_control: control.updater(),
                 driver_set_names,
                 find_branch_pattern_refusal: machine_pattern_refusal(Arc::clone(&projects)),
             },
@@ -863,7 +864,7 @@ pub(crate) async fn register_method_inputs(
     )?;
     Ok(Some(MethodInputs {
         hosted_account: hosted,
-        remote_control,
+        remote_control: control,
         folders: roots.session_working_folders,
         session_messages,
         groups,

@@ -41,6 +41,7 @@ use sidekicks_workspace::wsl::distribution_place;
 
 mod identity;
 mod ownership;
+pub(crate) mod reported;
 pub(crate) use identity::resolve_session_reference;
 use identity::{Conversation, ConversationHome, join_conversations};
 

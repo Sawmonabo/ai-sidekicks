@@ -28,6 +28,7 @@ mod group;
 pub(crate) mod list;
 pub(crate) mod options;
 pub(crate) mod read;
+pub(crate) mod remote;
 pub(crate) mod search;
 mod send;
 mod start;

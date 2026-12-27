@@ -11,6 +11,7 @@ Typed payload definitions for all named interfaces across all specs. Each contra
 The shapes are kept in one file per area, below. They and this index are one document: "this file" and "this document" in any of them mean all of them.
 
 - [Session Payload Contracts](./session-payloads.md) — Plan-001: sessions, their reads and verbs, and the session method names
+- [Session tools across computers](./session-peer-payloads.md) — authorized tool calls between registered machines
 - [Remote Control Payload Contracts](./remote-control-payloads.md) — Plan-025: the control plane's bootstrap, machine registration, devices, the statement chain, push, terminal control and the relay
 - [Local IPC Payload Contracts](./local-ipc-payloads.md) — Plan-005: the daemon's JSON-RPC method names, handshake, request ids and daemon control
 - [Provider Driver Payload Contracts](./provider-driver-payloads.md) — Plan-003: the driver interface and the parameters and results of its operations
@@ -733,6 +734,8 @@ Both methods use the caller identity and origin supplied by the gateway. A forwa
 | event `session.sweptToCheckout` | The per-session sweep: removing a worktree moves its sessions back to the project's checkout | [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md) | [Plan-004](../../plans/004-session-event-taxonomy-and-audit-log.md) T1.2 |
 | event `session.waitingChanges.changed` | The changes to a session's level and rules its provider process has not taken, each time the list changes, as `session.read`'s `waitingChanges` reads it, which each level or rule row the person changed reads until the process's idle relaunch | [Spec-010](../../specs/010-approvals-permissions-and-trust-boundaries.md), [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md) | [Plan-022](../../plans/022-mcp-server-configuration-and-governance.md) T22.5.13 |
 | `session.webhooks.list` | List one session's authorized incoming sources and event names | [Session controls](./session-payloads.md#session-method-name-registry) | Inspector |
+| `session.peer.list` | Read one owner's directory page | [Session tools across computers](./session-peer-payloads.md) | Machine only |
+| `session.peer.read` | Read one verified conversation page | [Session tools across computers](./session-peer-payloads.md) | Machine only |
 | `session.webhooks.create` | Allow a source on one conversation and return its token once | [Session controls](./session-payloads.md#session-method-name-registry) | Inspector |
 | `session.webhooks.revoke` | Remove that source's grant and withdraw its unsent events | [Session controls](./session-payloads.md#session-method-name-registry) | Inspector |
 | event `session.pendingWorkingFolder.changed` | The working-folder move a session holds for its run's end, each time it changes, as `session.read`'s `pendingWorkingFolder` reads it: the worktree chip's `<current> → <target> when this run ends` and the switcher row's `switching when this run ends` on every window | [Spec-005](../../specs/005-session-event-taxonomy-and-audit-log.md), [Spec-008](../../specs/008-worktree-lifecycle-and-execution-modes.md) | [Plan-007](../../plans/007-worktree-lifecycle-and-execution-modes.md) |

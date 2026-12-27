@@ -108,12 +108,17 @@ pub(crate) async fn read_session(
     sessions: &SessionService,
     cursor_key: &LineCursorKey,
     caller: &SessionId,
+    peers: super::remote::Reports,
+    standing: Option<&super::CallbackToolStanding>,
     arguments: SessionReadArguments,
 ) -> Result<String, AgentToolError> {
     let listing = directory
         .read_entries()
         .await
         .map_err(AgentToolError::failed)?;
+    if let Some(choice) = peers.resolve(&listing, &arguments.session)? {
+        return choice.read(arguments, standing).await;
+    }
     let target = resolve_session_reference(
         &listing.entries,
         &listing.unread,
@@ -124,6 +129,17 @@ pub(crate) async fn read_session(
         }),
     )
     .map_err(AgentToolError::Refused)?;
+    read_selected(directory, sessions, cursor_key, target, arguments).await
+}
+
+/// Read only the conversation resolved on its owning machine.
+pub(super) async fn read_selected(
+    directory: &SessionDirectory,
+    sessions: &SessionService,
+    cursor_key: &LineCursorKey,
+    target: &super::SessionDirectoryEntry,
+    arguments: SessionReadArguments,
+) -> Result<String, AgentToolError> {
     let name = target.name.clone().unwrap_or_else(|| target.id.clone());
     let include = arguments
         .include

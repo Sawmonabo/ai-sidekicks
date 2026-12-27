@@ -57,6 +57,26 @@ impl Reading {
 }
 
 impl RemoteGrant {
+    /// The existing enabled registration's device reading. Session tools never
+    /// initiate a control-plane read or revive a disabled or displaced listener.
+    pub(crate) fn active_machines(&self) -> Option<Arc<DeviceListSnapshot>> {
+        let values = lock(&self.list).upgrade()?;
+        let reading = values.borrow();
+        if reading.displaced || self.stop.is_cancelled() {
+            return None;
+        }
+        match &reading.state {
+            State::Read { list, .. }
+                if list.machines.iter().any(|machine| {
+                    machine.machine_id == self.identity.machine_id && machine.remote_control
+                }) =>
+            {
+                Some(Arc::clone(list))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this signed-in computer's connection is parked at the current key.
     pub(crate) fn displaced(&self) -> bool {
         !self.stop.is_cancelled()

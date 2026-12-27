@@ -145,7 +145,7 @@ impl Registration {
 
     fn authority(&self, origin: &CallOrigin) -> Result<Authority, HandlerError> {
         let peers = self.grant.peers();
-        let (id, key) = identity(origin).ok_or_else(closed)?;
+        let (id, key) = origin.remote_peer().ok_or_else(closed)?;
         let peer = peers
             .borrow()
             .get(&id)
@@ -166,7 +166,8 @@ impl Authority {
     }
 
     fn owns(&self, caller: &CallOrigin) -> bool {
-        identity(caller)
+        caller
+            .remote_peer()
             .is_some_and(|(id, key)| &id == self.peer.id() && key == self.peer.channel_key())
     }
 
@@ -176,31 +177,6 @@ impl Authority {
             () = self.stop.cancelled() => {}
             _ = peers.wait_for(|current| !self.peer.authorized(current)) => {}
         }
-    }
-}
-
-fn identity(origin: &CallOrigin) -> Option<(PeerId, [u8; 32])> {
-    match origin {
-        CallOrigin::Local(_) => None,
-        CallOrigin::ForwardedDevice {
-            device_id,
-            channel_key,
-        } => Some((
-            PeerId::Device {
-                device_id: device_id.clone(),
-            },
-            *channel_key,
-        )),
-        CallOrigin::ForwardedMachine {
-            machine_id,
-            channel_key,
-            ..
-        } => Some((
-            PeerId::Machine {
-                machine_id: machine_id.clone(),
-            },
-            *channel_key,
-        )),
     }
 }
 

@@ -53,6 +53,8 @@ pub(crate) mod webhooks;
 
 /// A shared sender and intake for the providers' asynchronous delivery readings.
 pub(crate) struct SessionMessageService {
+    /// Shared with the callback host after its server key is available.
+    pub(crate) peers: std::sync::OnceLock<Arc<crate::agent_tools::session::remote::Peers>>,
     /// Resolves hosted and terminal sessions to their current drivers.
     pub(crate) directory: Arc<SessionDirectory>,
     /// In-flight sends and their receiving turns, shared with the provider callbacks.
@@ -105,6 +107,7 @@ impl SessionMessageService {
         session: &SessionServices,
     ) -> Arc<Self> {
         let service = Arc::new_cyclic(|own| Self {
+            peers: std::sync::OnceLock::new(),
             reminders: SessionReminderStore::new(
                 Arc::clone(&directory.pool),
                 Arc::clone(&database.writer),

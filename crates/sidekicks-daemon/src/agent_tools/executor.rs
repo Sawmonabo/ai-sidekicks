@@ -262,12 +262,14 @@ impl SessionToolExecutor {
             .await;
         }
         if name == list::DESCRIPTION.name {
+            let arguments = arguments_of(arguments)?;
             return list_sessions(
                 &self.directory,
                 &self.line_reads,
                 &self.providers,
                 caller,
-                arguments_of(arguments)?,
+                self.reports(call).await?,
+                arguments,
                 row,
             )
             .await;
@@ -283,6 +285,7 @@ impl SessionToolExecutor {
             return search_sessions(&sources, caller, arguments_of(arguments)?, row).await;
         }
         if name == read::DESCRIPTION.name {
+            let arguments = arguments_of(arguments)?;
             let key = self
                 .cursor_key
                 .as_ref()
@@ -292,7 +295,9 @@ impl SessionToolExecutor {
                 &self.sessions,
                 key,
                 caller,
-                arguments_of(arguments)?,
+                self.reports(call).await?,
+                call.standing.as_ref(),
+                arguments,
             )
             .await;
         }

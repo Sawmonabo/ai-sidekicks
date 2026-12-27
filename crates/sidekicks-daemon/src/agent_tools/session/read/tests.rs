@@ -59,7 +59,16 @@ async fn session_read_on_an_ambiguous_name_answers_the_choices_and_reads_nothing
     let (_data_folder, _store, keychain) = test_keychain(KeychainService::ToolServerKey);
     let cursor_key = cursor_key(keychain.as_ref()).await;
 
-    let refused = read_session(&directory, &sessions, &cursor_key, &caller, arguments).await;
+    let refused = read_session(
+        &directory,
+        &sessions,
+        &cursor_key,
+        &caller,
+        Default::default(),
+        None,
+        arguments,
+    )
+    .await;
     let Err(AgentToolError::Refused(text)) = refused else {
         panic!("a shared name is refused, never read");
     };
@@ -116,7 +125,15 @@ async fn an_answer_past_a_page_reads_on_by_its_lines() {
     let read = |arguments: serde_json::Value| {
         let arguments: SessionReadArguments =
             serde_json::from_value(arguments).expect("the test's arguments parse");
-        read_session(&directory, &sessions, &cursor_key, &caller, arguments)
+        read_session(
+            &directory,
+            &sessions,
+            &cursor_key,
+            &caller,
+            Default::default(),
+            None,
+            arguments,
+        )
     };
 
     let answer = read(json!({"session": "builder"}))
@@ -209,7 +226,16 @@ async fn a_message_past_a_page_reads_on_by_its_lines_to_its_last() {
         let cursor_key = cursor_key(keychain.as_ref()).await;
         let arguments: SessionReadArguments =
             serde_json::from_value(arguments).expect("the test's arguments parse");
-        read_session(directory, sessions, &cursor_key, caller, arguments).await
+        read_session(
+            directory,
+            sessions,
+            &cursor_key,
+            caller,
+            Default::default(),
+            None,
+            arguments,
+        )
+        .await
     };
 
     let turn = read(json!({"session": "builder", "turns": 1}))
@@ -261,7 +287,16 @@ async fn a_message_past_a_page_reads_on_by_its_lines_to_its_last() {
         json!({"session": "builder", "output": message_id, "cursor": pointed}),
     )
     .expect("the test's arguments parse");
-    let refused = read_session(directory, sessions, &other_key, caller, arguments).await;
+    let refused = read_session(
+        directory,
+        sessions,
+        &other_key,
+        caller,
+        Default::default(),
+        None,
+        arguments,
+    )
+    .await;
     let Err(AgentToolError::Refused(text)) = refused else {
         panic!("a cursor read under another key is refused");
     };
@@ -355,7 +390,15 @@ async fn a_search_finds_text_past_a_long_lines_first_page_across_two_parts() {
     let read = |arguments: serde_json::Value| {
         let arguments: SessionReadArguments =
             serde_json::from_value(arguments).expect("the test's arguments parse");
-        read_session(&directory, &sessions, &cursor_key, &caller, arguments)
+        read_session(
+            &directory,
+            &sessions,
+            &cursor_key,
+            &caller,
+            Default::default(),
+            None,
+            arguments,
+        )
     };
 
     let found = read(json!({"session": "builder", "output": output, "search": "NEEDLE"}))
