@@ -1,6 +1,6 @@
 //! The transport the driver resolved, held for one read or until the session closes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,13 +79,21 @@ impl McpServerConnection {
                     let start = McpConnectionStart::http(startup_timeout);
                     let (start, authorizer): (_, Arc<dyn McpRequestAuthorizer>) = match sign_ins {
                         Some(sign_ins) => {
-                            let (digest, authorizer) = start
+                            let authorization = start
                                 .wait_for(sign_ins.connection_authorizer(
                                     &address,
                                     headers.contains_key(&reqwest::header::AUTHORIZATION),
                                 ))
                                 .await??;
-                            (start.at_address(&digest), authorizer)
+                            scope.sign_in = authorization.sign_in;
+                            let mut start = start.at_address(&authorization.digest);
+                            let grant = scope.task_grant(&headers);
+                            start
+                                .endpoint
+                                .as_mut()
+                                .expect("an HTTP endpoint")
+                                .bind_grant(authorization.key.task_grant(&grant));
+                            (start, authorization.authorizer)
                         }
                         None => (start, Arc::new(NoAuthorization)),
                     };
@@ -99,6 +107,48 @@ impl McpServerConnection {
                 }
             }
         })
+    }
+}
+
+impl McpConnectionScope {
+    // Bind the accepted handle to its actual caller, transport and grant. Hash the
+    // effective headers in stable order without recording or logging their values.
+    fn task_grant(&self, headers: &HashMap<HeaderName, HeaderValue>) -> blake3::Hash {
+        let route = self.route.as_ref().and_then(|route| route.task_grant);
+        let workflow = self.workflow.as_ref().map(|grant| {
+            (
+                grant.server.launch_digest.as_bytes(),
+                &grant.server.account,
+                grant
+                    .server
+                    .entry_revision
+                    .as_ref()
+                    .map(blake3::Hash::as_bytes),
+            )
+        });
+        // If no stable authority was available, the task is confined to this transport.
+        let local = (route.is_none() && workflow.is_none()).then_some(self.connection_id);
+        let mut hash = blake3::Hasher::new();
+        let ordered: BTreeMap<_, _> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_bytes()))
+            .collect();
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                self.session_id,
+                &self.server_name,
+                &self.binding,
+                self.distribution.as_ref().map(|(place, _)| place),
+                route.as_ref().map(blake3::Hash::as_bytes),
+                workflow,
+                local,
+                self.sign_in.as_ref().and_then(|identity| identity.grant),
+                ordered,
+            ),
+        )
+        .expect("task grant fields serialize");
+        hash.finalize()
     }
 }
 

@@ -36,6 +36,31 @@ use crate::session::transport::mcp_status::{
 use crate::tools::ClaudeAgentTools;
 
 impl LiveClaudeSession {
+    // The SDK route has no transferable spawn credentials. A task on it may
+    // continue under the same caller, payer, working folder and permissions.
+    fn task_caller(&self) -> blake3::Hash {
+        let legs = &self.spawn_bound_legs;
+        let level = lock(&self.settings)
+            .execution_posture
+            .as_ref()
+            .map(|posture| posture.permission_level());
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                self.admitted_provider_account_id(),
+                legs.working_directory.as_os_str().as_encoded_bytes(),
+                legs.agent.as_ref().map(|agent| agent.agent_id),
+                legs.agent_settings
+                    .as_ref()
+                    .and_then(|settings| settings.tool_allowlist.as_ref()),
+                level,
+            ),
+        )
+        .expect("server caller fields serialize");
+        hash.finalize()
+    }
+
     /// Installs only the remote entries this very process loaded and left enabled. The provider
     /// keeps its own native rows, including every server with provider-managed credentials.
     pub(super) async fn update_mcp_routes(
@@ -153,6 +178,7 @@ impl LiveClaudeSession {
         let installed = lock(&self.mcp_server_readings).installed.clone();
         let mut eligible = BTreeSet::new();
         let mut offered = Vec::new();
+        let caller = self.task_caller();
         let mut reaches = HashMap::new();
         let mut changed = BTreeSet::new();
         for row in rows {
@@ -207,6 +233,7 @@ impl LiveClaudeSession {
                 binding: binding.clone(),
                 launch_revision: None,
                 adoption_receipt: None,
+                in_process_caller: Some(caller),
                 lifetime: lifetimes.get(&name).cloned(),
                 live_overrides: overrides
                     .as_ref()

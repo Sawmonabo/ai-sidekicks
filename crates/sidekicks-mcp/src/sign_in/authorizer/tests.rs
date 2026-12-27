@@ -361,6 +361,14 @@ async fn authorizer_for(
         custody,
         &OAuthHttpPools::new().expect("the pools build"),
         &address,
+        custody
+            .test_held_store(&address)
+            .await
+            .connection_grant()
+            .await
+            .expect("a stored sign-in")
+            .and_then(|held| held.grant)
+            .expect("an issued grant"),
         metadata,
         Arc::new(NoOwnerClientSecrets),
         CancellationToken::new(),

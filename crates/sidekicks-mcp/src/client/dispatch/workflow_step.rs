@@ -211,6 +211,7 @@ impl WorkflowTools {
                 .workflow
                 .as_ref()
                 .is_some_and(|grant| grant.renew(approval))
+            && connection.has_current_sign_in().await?
         {
             return Ok(connection);
         }

@@ -62,6 +62,7 @@ use crate::client::tasks::watches::{QuestionOutcome, TaskWatches};
 use crate::client::tasks::{McpServerEndpoint, McpTaskGeneration};
 use crate::inventory_service::tool::WorkflowGrant;
 use crate::sign_in::address_digest::ServerAddressDigest;
+use crate::sign_in::authorizer::{ConnectionSignIn, SignInAuthorizationError};
 
 mod reach;
 pub(super) mod standing;
@@ -120,6 +121,8 @@ pub(crate) enum McpConnectionError {
 pub(crate) struct McpConnectionScope {
     /// The handler and all users of this transport share this identity until it closes.
     pub(super) connection_id: McpConnectionId,
+    /// Only address connections that defer to the app consult its sign-in.
+    pub(super) sign_in: Option<Arc<ConnectionSignIn>>,
     /// The session the connection serves.
     pub(crate) session_id: SessionId,
     /// The server's name.
@@ -312,6 +315,14 @@ impl McpConnectionStart {
 }
 
 impl McpServerConnection {
+    /// Reuse a client after a renewal, but never for a new sign-in.
+    pub(super) async fn has_current_sign_in(&self) -> Result<bool, SignInAuthorizationError> {
+        match &self.scope.sign_in {
+            None => Ok(true),
+            Some(sign_in) => sign_in.is_current().await,
+        }
+    }
+
     /// The endpoint stamped on each task this connection accepts. Only a connection that names
     /// one makes a task-augmented call.
     pub(super) fn task_endpoint(&self) -> &McpServerEndpoint {

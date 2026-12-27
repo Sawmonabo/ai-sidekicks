@@ -186,6 +186,14 @@ impl McpClient {
         connection
     }
 
+    // A task may be waiting for another registration of this name after a restart.
+    fn registration_changed(&self, key: &StandingKey) {
+        let session_key = (key.0, key.1.clone(), ConnectionOwner::Session);
+        if let Some((_, feed)) = lock(&self.standing).connections.get(&session_key) {
+            feed.registration_changed();
+        }
+    }
+
     // A delayed policy check can fail after this opening replaced a previous feed.
     // A later opener owns any newer connection, even if its standing key is identical.
     fn withdraw(&self, key: &StandingKey, connection: &Arc<McpServerConnection>) {
@@ -198,6 +206,7 @@ impl McpClient {
             })
             .and_then(|(_, feed)| feed.publish(None));
         if let Some(removed) = removed {
+            self.registration_changed(key);
             self.closings.spawn(async move { removed.close().await });
         }
     }
@@ -273,6 +282,7 @@ impl McpClient {
     ) -> connection::McpConnectionScope {
         connection::McpConnectionScope {
             connection_id: McpConnectionId::try_from(mint_uuid_v7()).expect("a minted UUID"),
+            sign_in: None,
             session_id,
             server_name,
             binding: None,

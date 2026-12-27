@@ -200,7 +200,9 @@ async fn sweep_receipt(
     let (receipt_id, run_id, is_backgrounded) =
         (receipt.id, receipt.run_id, receipt.background.is_some());
     let standing = match (session_id, &receipt.task) {
-        (Some(session_id), Some(task)) => client.standing_connection(session_id, &task.server_name),
+        (Some(session_id), Some(task)) => {
+            client.recovery_connection(session_id, &task.server_name, task.mcp_task_generation)
+        }
         // No task names a server to stand on, and a run no session owns has none open; reading
         // the client's stopping mark, so its stop still reads as the stop.
         (Some(_), None) | (None, _) => {

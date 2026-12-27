@@ -56,7 +56,7 @@ static CLEAR_UNKEPT_ENDPOINTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE command_receipts
   SET mcp_task_id = NULL, mcp_task_generation = NULL, mcp_server_name = NULL,
-    mcp_server_endpoint = NULL
+    mcp_server_endpoint = NULL, mcp_task_grant = NULL
   WHERE substr(mcp_server_endpoint, 1, {prefix_length}) = '{prefix}'
     AND substr(mcp_server_endpoint, {digest_start})
       NOT IN (SELECT value FROM json_each(@kept_digests))",
@@ -82,8 +82,8 @@ static HAND_OFF_SQL: LazyLock<String> = LazyLock::new(|| {
 // The WHERE is the in-flight index's own, so the read is served by it.
 const IN_FLIGHT_SQL: &str = "SELECT id, command_id, run_id, mcp_task_id, mcp_task_generation,
   mcp_server_name, mcp_server_endpoint, backgrounded,
-  background_server, background_tool, background_call_id, cancel_requested, session_stopped
-  FROM command_receipts
+  background_server, background_tool, background_call_id, cancel_requested, session_stopped,
+  mcp_task_grant FROM command_receipts
   WHERE started_at IS NOT NULL AND completed_at IS NULL
   ORDER BY run_id";
 
@@ -393,11 +393,11 @@ pub(crate) fn read_step_receipt(
             "SELECT id, command_id, run_id, mcp_task_id, mcp_task_generation,
         mcp_server_name, mcp_server_endpoint, backgrounded,
         background_server, background_tool, background_call_id, cancel_requested, session_stopped,
-        completed_at IS NOT NULL
+        mcp_task_grant, completed_at IS NOT NULL
         FROM command_receipts WHERE command_id=?",
         )?
         .query_row([command_id], |row| {
-            Ok((in_flight_receipt_from_row(row)?, row.get(13)?))
+            Ok((in_flight_receipt_from_row(row)?, row.get(14)?))
         })
         .optional()
 }
@@ -409,7 +409,7 @@ fn in_flight_receipt_from_row(row: &Row<'_>) -> rusqlite::Result<InFlightReceipt
             mcp_task_id,
             mcp_task_generation: text_column(row, 4, |text| text.parse())?,
             server_name: text_column(row, 5, McpServerName::new)?,
-            endpoint: McpServerEndpoint::from_stored(row.get(6)?),
+            endpoint: McpServerEndpoint::from_stored(row.get(6)?, row.get(13)?),
         }),
     };
     Ok(InFlightReceipt {

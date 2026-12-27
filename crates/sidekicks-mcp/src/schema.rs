@@ -49,6 +49,7 @@ fn command_receipts_schema_sql() -> String {
     );
     let task_generations = sql_list_of_every::<McpTaskGeneration>();
     let stdio_endpoint = McpServerEndpoint::STDIO;
+    let grant_glob = "[0-9a-f]".repeat(64);
     let address_endpoint_glob = format!(
         "{}{}",
         McpServerEndpoint::ADDRESS_PREFIX,
@@ -86,6 +87,11 @@ CREATE TABLE command_receipts (
   mcp_server_endpoint  TEXT CHECK(mcp_server_endpoint IS NULL
                          OR mcp_server_endpoint = '{stdio_endpoint}'
                          OR mcp_server_endpoint GLOB '{address_endpoint_glob}'),
+  -- An opaque per-installation proof, separate from the address digest moved on key loss.
+  mcp_task_grant       TEXT CHECK(mcp_task_grant IS NULL OR
+                         (mcp_server_endpoint IS NOT NULL
+                         AND mcp_server_endpoint != '{stdio_endpoint}'
+                         AND mcp_task_grant GLOB '{grant_glob}')),
   -- A stop survives a disconnected server. The pending cancel ends when the server answers
   -- it, but an interrupted session is still owed no delivery on a later restart.
   cancel_requested     INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0, 1)),

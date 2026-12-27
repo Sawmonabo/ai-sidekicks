@@ -16,7 +16,9 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::types::Value as SqlValue;
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use strum::IntoStaticStr;
 
@@ -27,18 +29,18 @@ use crate::client::tasks::{McpTaskHandleObservation, McpTaskHandleSink};
 /// an opaque constraint failure.
 pub(crate) const MCP_TASK_ID_MAX_LENGTH: usize = 256;
 
-/// Claims the receipt's four task columns together, only while the handle is still `NULL`, since
-/// the table's check holds all four set or all four `NULL`.
+/// Claim the task and any grant proof together, once only.
 const CLAIM_HANDLE_SQL: &str = "UPDATE command_receipts \
                                 SET mcp_task_id = @mcp_task_id, \
                                     mcp_task_generation = @mcp_task_generation, \
                                     mcp_server_name = @mcp_server_name, \
-                                    mcp_server_endpoint = @mcp_server_endpoint \
+                                    mcp_server_endpoint = @mcp_server_endpoint, \
+                                    mcp_task_grant = @mcp_task_grant \
                                 WHERE command_id = @command_id AND mcp_task_id IS NULL";
 
-/// Reads the receipt's four task columns back, in the same write as the claim.
+/// Reads the receipt's task columns back, in the same write as the claim.
 const READ_STORED_HANDLE_SQL: &str = "SELECT mcp_task_id, mcp_task_generation, mcp_server_name, \
-                                             mcp_server_endpoint \
+                                             mcp_server_endpoint, mcp_task_grant \
                                       FROM command_receipts WHERE command_id = @command_id";
 
 /// Why a handle was not stored. The column's check refuses `HandleEmpty`, `HandleTooLong` and
@@ -131,6 +133,7 @@ impl McpTaskHandleRecorder {
                         text_binding("@mcp_task_generation", generation),
                         text_binding("@mcp_server_name", server_name),
                         text_binding("@mcp_server_endpoint", endpoint),
+                        nullable_text_binding("@mcp_task_grant", observation.endpoint.grant()),
                         text_binding("@command_id", command_id),
                     ],
                 ),
@@ -158,11 +161,17 @@ impl McpTaskHandleRecorder {
                     SqlValue::Text(stored_generation),
                     SqlValue::Text(stored_server_name),
                     SqlValue::Text(stored_endpoint),
+                    stored_grant,
                 ],
             ) if stored_handle == handle
                 && stored_generation == generation
                 && stored_server_name == server_name
-                && stored_endpoint == endpoint =>
+                && stored_endpoint == endpoint
+                && match (stored_grant, observation.endpoint.grant()) {
+                    (SqlValue::Text(stored), Some(grant)) => stored == grant,
+                    (SqlValue::Null, None) => true,
+                    _ => false,
+                } =>
             {
                 return McpTaskHandleRecordOutcome::AlreadyRecorded;
             }

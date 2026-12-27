@@ -74,6 +74,8 @@ pub(crate) struct ConfiguredServer {
 /// A connection can outlast its registration while an accepted task finishes. New work
 /// requires both the original registration and the original declaration to remain live.
 pub(super) struct RouteLifetime {
+    /// Stable caller and tool permissions. Only a keyed digest may leave memory.
+    pub(super) task_grant: Option<blake3::Hash>,
     retired: AtomicBool,
     declaration: Option<McpBindingLifetime>,
     launch_revision: Option<blake3::Hash>,
@@ -208,6 +210,7 @@ impl ToolServerProxy for McpProxy {
         changed: Arc<dyn Fn() + Send + Sync>,
     ) -> Arc<dyn FrontedConnection> {
         let client = &self.0.client;
+        let task_grant = RouteLifetime::task_grant(&server);
         let mut state = lock(&client.standing);
         let mut key = (
             session_id,
@@ -215,7 +218,7 @@ impl ToolServerProxy for McpProxy {
             ConnectionOwner::Session,
         );
         // Parallel spawns of the same session cannot share a child's environment or a grant.
-        // The first registration also serves a task waiting for its endpoint after restart.
+        // Recovery listens to the session feed and may match any live registration.
         if state.fronts.contains_key(&key)
             || state
                 .connections
@@ -244,6 +247,7 @@ impl ToolServerProxy for McpProxy {
         let connection = Arc::new(ConfiguredServer {
             services: Arc::clone(&self.0),
             route: Arc::new(RouteLifetime {
+                task_grant,
                 retired: AtomicBool::new(false),
                 declaration: server.lifetime.clone(),
                 launch_revision: server.launch_revision,
@@ -356,6 +360,7 @@ impl Drop for ConfiguredServer {
             }
         };
         if let Some(connection) = replaced {
+            client.registration_changed(&self.key);
             client.prompt_watchers.notify(self.key.0);
             client
                 .closings
@@ -506,10 +511,19 @@ impl ConfiguredServer {
         if reconnect.is_none()
             && let Some(live) = self.standing.current()
         {
-            if live.service.is_closed() {
-                return Err(self.request_error(ServiceError::TransportClosed));
+            let same_grant = live.has_current_sign_in().await;
+            if !still_registered() {
+                return Err(closed());
             }
-            return Ok(live);
+            if same_grant.map_err(|error| {
+                self.report_failure(classify_failure(&error));
+                ErrorData::internal_error(error.to_string(), None)
+            })? {
+                if live.service.is_closed() {
+                    return Err(self.request_error(ServiceError::TransportClosed));
+                }
+                return Ok(live);
+            }
         }
         if let Some(hook) = hook {
             // Reuse checks its actor after tool selection. A fresh connection
@@ -617,6 +631,7 @@ impl ConfiguredServer {
         }
         *lock(&self.listing) = ToolPages::default();
         self.report(McpServerStatus::Connected, None, None);
+        client.registration_changed(&self.key);
         client.prompt_watchers.notify(self.key.0);
         Ok(connection)
     }
@@ -693,6 +708,7 @@ impl FrontedConnection for ConfiguredServer {
                 Some(receipt) => server.adoption_receipt == Some(receipt),
                 None => server.adoption_receipt.is_none() && self.server.reach == server.reach,
             }
+            && self.server.in_process_caller == server.in_process_caller
             && self.server.lifetime == server.lifetime
             && self.server.live_overrides == server.live_overrides
             && self.server.provider_name == server.provider_name
@@ -702,6 +718,7 @@ impl FrontedConnection for ConfiguredServer {
 
     fn retire(&self) {
         self.route.retired.store(true, Ordering::Release);
+        self.services.client.registration_changed(&self.key);
         self.services.client.prompt_watchers.notify(self.key.0);
     }
 

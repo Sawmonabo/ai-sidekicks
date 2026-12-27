@@ -60,12 +60,13 @@ pub(crate) enum McpTaskGeneration {
     V2,
 }
 
-/// Which server a task was accepted on, so a task is resumed only on that server: a stdio
-/// server, or a server at an address by its keyed digest, the one its sign-in is kept under, so
-/// no row lets a guessed address be confirmed without the key. One server spelled two ways is one
-/// endpoint, and a changed header or token does not change it.
+/// The canonical server digest and the keyed identity of the grant under which
+/// the task was accepted. A renewal preserves that identity, a new sign-in does not.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct McpServerEndpoint(String);
+pub(crate) struct McpServerEndpoint {
+    server: String,
+    grant: Option<String>,
+}
 
 /// Why a recorded task's follow is resumed, which decides how a 2025-11-25 task waiting on input
 /// goes on.
@@ -189,8 +190,8 @@ pub(crate) enum McpTaskContact {
     /// when the server was removed or disabled; until a connection of the task's endpoint
     /// replaces it.
     NotConfigured,
-    /// The task's connection closed and the session's connection to its server now reaches
-    /// another address; until a connection of the task's endpoint replaces it.
+    /// The server is present, but no single connection matches the original
+    /// address, caller, grant and task protocol.
     Reconfigured,
     /// A 2025-11-25 task re-bound with a question kept did not ask it again: another status or
     /// form came first, or its bound ran out; a standing arm.
@@ -286,29 +287,45 @@ impl McpServerEndpoint {
 
     /// A stdio server's endpoint.
     pub(crate) fn stdio() -> Self {
-        Self(Self::STDIO.to_owned())
+        Self {
+            server: Self::STDIO.to_owned(),
+            grant: None,
+        }
     }
 
     /// The endpoint of the server whose address has `digest`: the prefix, then the digest.
     pub(crate) fn at_address(digest: &ServerAddressDigest) -> Self {
-        Self(format!("{}{}", Self::ADDRESS_PREFIX, digest.as_str()))
+        Self {
+            server: format!("{}{}", Self::ADDRESS_PREFIX, digest.as_str()),
+            grant: None,
+        }
     }
 
     /// The endpoint as a receipt row stores it, whose form the table's check holds, so it is not
     /// checked again.
-    pub(crate) fn from_stored(text: String) -> Self {
-        Self(text)
+    pub(crate) fn from_stored(server: String, grant: Option<String>) -> Self {
+        Self { server, grant }
+    }
+
+    /// Require the same authorization on any subsequent transport.
+    pub(super) fn bind_grant(&mut self, grant: String) {
+        self.grant = Some(grant);
+    }
+
+    /// The opaque proof for a remote task. Local tasks cannot reconnect.
+    pub(crate) fn grant(&self) -> Option<&str> {
+        self.grant.as_deref()
     }
 
     /// The endpoint as stored.
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        &self.server
     }
 
     /// Whether the server is reached at an address, so a closed connection to it can be replaced
     /// by a Reconnect; a stdio server's task dies with its process.
     pub(crate) fn is_address(&self) -> bool {
-        self.0.starts_with(Self::ADDRESS_PREFIX)
+        self.server.starts_with(Self::ADDRESS_PREFIX)
     }
 }
 

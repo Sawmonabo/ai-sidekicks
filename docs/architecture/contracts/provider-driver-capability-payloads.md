@@ -247,17 +247,17 @@ interface DriverCapabilities {
 // (Spec-013 §In-Flight Receipts After A Restart).
 type IdempotencyClass = "idempotent" | "compensable" | "manualReconcileOnly";
 
-// The task handle a receipt keeps. A task-augmented MCP call carries a receiver-generated `taskId`
-// (from the `CreateTaskResult` acceptance). It is no RPC payload: the daemon stores it on the
-// receipt as `command_receipts.mcp_task_id` (bounded to 256 code points, non-empty, no NUL: the id
-// is untrusted peer output, and the recorder refuses what the CHECK cannot see), with
-// `mcp_task_generation` (`v1` or `v2`), `mcp_server_name` and `mcp_server_endpoint` (`stdio`, or
-// `address:` and the lowercase hex SHA-256 of the server's address) set exactly when it is, so a
-// resume reaches only the server that accepted the task. `backgrounded` marks a call moved to the
-// background, whose result is owed one delivery, and `delivered` marks that delivery done. After a
-// restart the handle is what resumes the call (Spec-013 recovery): `tasks/get` to a terminal
-// status, then the result (`tasks/result` on 2025-11-25, inline on 2026-07-28). A call with no
-// handle is never run again; its run goes on, told the outcome is unknown (DDL in
+// The daemon keeps the server's `taskId` from `CreateTaskResult` in `command_receipts.mcp_task_id`.
+// The recorder checks that it contains 1 to 256 code points and no NUL. The same write saves
+// `mcp_task_generation` (`v1` or `v2`), `mcp_server_name` and `mcp_server_endpoint` (`stdio` or
+// `address:` followed by the lowercase hex HMAC-SHA256 of the canonical address). For remote
+// tasks, `mcp_task_grant` binds the caller, server binding and effective authorization to a
+// separate installation-keyed digest. Renewing an app sign-in keeps its identity. Replacing
+// it changes the grant. Recovery needs a unique matching connection before polling or canceling.
+// A workflow step owns its recovery. A call marked `backgrounded` is owed one delivery until
+// `delivered` is set. Polling uses `tasks/get`, with the result from `tasks/result` on 2025-11-25
+// or inline on 2026-07-28. After a restart a missing handle or a lost stdio process leaves the
+// outcome unknown. Recovery never repeats the call (Spec-013 recovery and
 // local-sqlite-schema.md §Queue and Intervention Tables).
 
 // One shape, `ProviderToolMetadata` in `crates/sidekicks-contracts/src/provider/driver/tools.rs`.

@@ -1,14 +1,15 @@
 //! A live connection can finish an existing request after its declaration changes.
 //! A new request and a reconnect both need the current grant on that same leg.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rmcp::ErrorData;
 use sidekicks_contracts::mcp::server::inventory::McpToolOverride;
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpServerName};
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerRoute, McpServerStatusSink, SessionSwitchOffs,
 };
+use sidekicks_provider::port::tool_server_route::FrontedServer;
 
 use super::{ConfiguredServer, RouteLifetime, closed};
 
@@ -36,7 +37,40 @@ impl ConfiguredServer {
     }
 }
 
+// Only permissions affect the grant. Recovery classification is independent.
+fn permissions(
+    rows: &[McpToolOverride],
+) -> BTreeMap<&str, (Option<bool>, Option<McpApprovalMode>)> {
+    rows.iter()
+        .filter(|row| row.enabled.is_some() || row.approval_mode.is_some())
+        .map(|row| (row.tool_name.as_str(), (row.enabled, row.approval_mode)))
+        .collect()
+}
+
 impl RouteLifetime {
+    /// The same caller and permissions independent of the listing order. Only
+    /// the installation-keyed proof over this value may leave the process.
+    pub(super) fn task_grant(server: &FrontedServer) -> Option<blake3::Hash> {
+        let caller = server.adoption_receipt.or(server.in_process_caller)?;
+        let enabled = server
+            .enabled_tools
+            .as_ref()
+            .map(|tools| tools.iter().collect::<BTreeSet<_>>());
+        let disabled: BTreeSet<_> = server.disabled_tools.iter().collect();
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(
+            &mut hash,
+            &(
+                caller.as_bytes(),
+                enabled,
+                disabled,
+                server.live_overrides.as_deref().map(permissions),
+            ),
+        )
+        .expect("tool grant fields serialize");
+        Some(hash.finalize())
+    }
+
     /// A queued call can lose a grant while waiting for a listing or receipt. Recheck
     /// withdrawals only, never expanding the original conversation's tool filters.
     pub(in crate::client) async fn check(
@@ -115,20 +149,14 @@ impl RouteLifetime {
             return Ok(false);
         }
         let current = settings.overrides.get(name).map_or(&[][..], Vec::as_slice);
-        let permissions = |rows: &[McpToolOverride], tool: &str| {
-            let row = rows.iter().find(|row| row.tool_name.as_str() == tool);
-            (
-                row.and_then(|row| row.enabled),
-                row.and_then(|row| row.approval_mode),
-            )
-        };
+        let before = permissions(before);
+        let current = permissions(current);
         if let Some(tool) = tool {
-            let now = permissions(current, tool);
-            return Ok(now.0 != Some(false) && permissions(before, tool) == now);
+            let now = current.get(tool);
+            return Ok(
+                now.is_none_or(|(enabled, _)| *enabled != Some(false)) && before.get(tool) == now
+            );
         }
-        Ok(before.iter().chain(current).all(|row| {
-            let tool = row.tool_name.as_str();
-            permissions(before, tool) == permissions(current, tool)
-        }))
+        Ok(before == current)
     }
 }

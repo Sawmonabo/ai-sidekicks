@@ -45,6 +45,9 @@ pub struct FrontedServer {
     /// The listener must key this value before putting it in an address. In-process
     /// clients never adopt a previous spawn's credentials.
     pub adoption_receipt: Option<blake3::Hash>,
+    /// Caller of an in-process route. Allows task recovery on an equivalent
+    /// registration without authorizing reuse of the previous spawn's credentials.
+    pub in_process_caller: Option<blake3::Hash>,
     /// The declaration's lifetime at the time the driver read its grants.
     pub lifetime: Option<McpBindingLifetime>,
     /// The settings enforced by the daemon on this route. Native settings keep their

@@ -34,7 +34,8 @@ pub(crate) struct WorkflowToolApproval {
 /// A change here requires opening a fresh connection. This view has no credential values.
 #[derive(PartialEq, Eq)]
 pub(crate) struct WorkflowServer {
-    launch_digest: blake3::Hash,
+    /// The declaration the workflow selected before resolving the transport.
+    pub(crate) launch_digest: blake3::Hash,
     /// The folder where the provider must resolve this binding again.
     pub(crate) root_folder: Option<PathBuf>,
     /// The version of the complete declaration that authorized this launch.
@@ -42,7 +43,7 @@ pub(crate) struct WorkflowServer {
     /// Removal invalidates a pending approval even if the same name is added again.
     pub(crate) lifetime: McpBindingLifetime,
     /// A change of the active account requires checking the new account's policy.
-    account: Option<ProviderAccountId>,
+    pub(crate) account: Option<ProviderAccountId>,
 }
 
 /// A connection's permission to continue a listing. Pages never trigger a provider

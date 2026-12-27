@@ -38,12 +38,14 @@ use secrecy::{ExposeSecret as _, SecretBox, SecretString};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::credential_store::{KeychainRefusal, SecretKeychain};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::watch;
 use url::Url;
+use uuid::Uuid;
 
 use crate::sign_in::address_digest::{
     ADDRESS_KEY_ACCOUNT, ServerAddressDigest, ServerAddressKey, ServerAddressKeyError,
@@ -54,9 +56,12 @@ use crate::sign_in::address_digest::{
 pub(crate) type DpopKeyScalar = SecretBox<[u8; 32]>;
 
 /// A server's sign-in as its keychain item holds it.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct HeldSignIn {
+    /// Opaque identity of the grant across renewals. Issued afresh on a new sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) grant: Option<Uuid>,
     /// The server's address as its binding declared it when it signed in, its user name and query
     /// kept, which the revocation discovers the metadata at: the one place the address is kept.
     pub(crate) server_address: McpServerAddress,
@@ -200,6 +205,8 @@ struct RenewalGuard(SharedRenewalState);
 
 /// One server's sign-in as rmcp's credential store, over the custody it came from.
 pub(crate) struct McpCredentialStore {
+    // A live connection can renew its grant but cannot adopt another one.
+    expected: Option<Uuid>,
     custody: Arc<SignInCustody>,
     server: Arc<ServerCustody>,
     // The server's address the store was made for, which a refused renewal with no sign-in to
@@ -410,6 +417,7 @@ impl SignInCustody {
         secrets_on_save: SecretsOnSave,
     ) -> McpCredentialStore {
         McpCredentialStore {
+            expected: None,
             custody: Arc::clone(self),
             server: self.server(digest),
             address: address.clone(),
@@ -507,7 +515,53 @@ impl McpCredentialStore {
     /// or its item does not read as a sign-in.
     pub(crate) async fn held(&self) -> Result<Option<Arc<HeldSignIn>>, SignInCustodyError> {
         let mut state = self.server.held.lock().await;
-        self.read_through(&mut state).await
+        Ok(self
+            .read_through(&mut state)
+            .await?
+            .filter(|held| self.matches(held)))
+    }
+
+    /// Give a previously saved sign-in an identity on first use, under the same
+    /// lock as renewal. A failed write leaves it usable for this daemon life only.
+    pub(super) async fn connection_grant(
+        &self,
+    ) -> Result<Option<Arc<HeldSignIn>>, SignInCustodyError> {
+        let _hold = self
+            .custody
+            .renewals
+            .acquire(self.server.account.clone())
+            .await;
+        let mut state = self.server.held.lock().await;
+        let Some(mut held) = self.read_through(&mut state).await? else {
+            return Ok(None);
+        };
+        if held.grant.is_none() {
+            Arc::make_mut(&mut held).grant = Some(mint_uuid_v7());
+            if let Err(error) = self.write_held(&held).await {
+                tracing::warn!(%error, "the tool server's sign-in identity could not be saved");
+            }
+            *state = HeldState::Read(Some(Arc::clone(&held)));
+        }
+        Ok(Some(held))
+    }
+
+    /// Bind a connection's credential reads and the manager's renewal to one sign-in.
+    pub(super) fn for_grant(mut self, expected: Uuid) -> Self {
+        self.expected = Some(expected);
+        self
+    }
+
+    fn matches(&self, held: &HeldSignIn) -> bool {
+        self.expected.is_none() || self.expected == held.grant
+    }
+
+    async fn write_held(&self, held: &HeldSignIn) -> Result<(), KeychainRefusal> {
+        let item =
+            SecretString::from(serde_json::to_string(held).expect("a sign-in writes as JSON"));
+        self.custody
+            .keychain
+            .write_verified(self.server.account.as_str(), &item)
+            .await
     }
 
     /// Forgets the server's sign-in, from the keychain and then from memory, and marks the server
@@ -515,6 +569,11 @@ impl McpCredentialStore {
     /// still held, when the keychain refuses.
     pub(crate) async fn remove(&self) -> Result<bool, KeychainRefusal> {
         let mut state = self.server.held.lock().await;
+        if self.expected.is_some()
+            && !matches!(&*state, HeldState::Read(Some(held)) if self.matches(held))
+        {
+            return Ok(false);
+        }
         self.forget(&mut state).await
     }
 
@@ -575,61 +634,37 @@ impl CredentialStore for McpCredentialStore {
     // attempt began, and a kept save marks the server signed in, all under the custody's lock.
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
         let mut state = self.server.held.lock().await;
-        let (
-            server_address,
-            dpop_key,
-            client_secret,
-            owner_client_binding,
-            authorization_server_metadata_url,
-        ) = match &self.secrets_on_save {
+        let sign_in = match &self.secrets_on_save {
             SecretsOnSave::Held { renewal } => {
                 let held = self
                     .read_through(&mut state)
                     .await
                     .map_err(|error| store_error(&error))?;
                 let began_from = lock(renewal).began_from.clone();
-                let Some(held) = held.filter(|held| {
-                    began_from
-                        .as_ref()
-                        .is_some_and(|began_from| Arc::ptr_eq(began_from, held))
-                }) else {
-                    let (
-                        server_address,
-                        dpop_key,
-                        client_secret,
-                        owner_client_binding,
-                        authorization_server_metadata_url,
-                    ) = began_from.map_or(
-                        (self.address.clone(), None, None, None, None),
-                        |began_from| {
-                            (
-                                began_from.server_address.clone(),
-                                began_from.dpop_key.clone(),
-                                began_from.client_secret.clone(),
-                                began_from.owner_client_binding.clone(),
-                                began_from.authorization_server_metadata_url.clone(),
-                            )
-                        },
-                    );
-                    *lock(&self.server.refused_renewal) = Some(Arc::new(HeldSignIn {
-                        server_address,
-                        credentials,
-                        dpop_key,
-                        client_secret,
-                        owner_client_binding,
-                        authorization_server_metadata_url,
-                    }));
+                let original = began_from.as_deref();
+                let renewed = HeldSignIn {
+                    grant: original.and_then(|held| held.grant),
+                    server_address: original
+                        .map_or_else(|| self.address.clone(), |held| held.server_address.clone()),
+                    credentials,
+                    dpop_key: original.and_then(|held| held.dpop_key.clone()),
+                    client_secret: original.and_then(|held| held.client_secret.clone()),
+                    owner_client_binding: original
+                        .and_then(|held| held.owner_client_binding.clone()),
+                    authorization_server_metadata_url: original
+                        .and_then(|held| held.authorization_server_metadata_url.clone()),
+                };
+                if !held
+                    .as_ref()
+                    .zip(began_from.as_ref())
+                    .is_some_and(|(held, original)| Arc::ptr_eq(held, original))
+                {
+                    *lock(&self.server.refused_renewal) = Some(Arc::new(renewed));
                     return Err(AuthError::CredentialStoreError(
                         RenewedSignInGone.to_string(),
                     ));
-                };
-                (
-                    held.server_address.clone(),
-                    held.dpop_key.clone(),
-                    held.client_secret.clone(),
-                    held.owner_client_binding.clone(),
-                    held.authorization_server_metadata_url.clone(),
-                )
+                }
+                renewed
             }
             SecretsOnSave::Attempt {
                 since,
@@ -642,28 +677,18 @@ impl CredentialStore for McpCredentialStore {
                 if self.server.sign_outs.load(Ordering::Acquire) != since.0 {
                     return Err(AuthError::CredentialStoreError(SignedOutSince.to_string()));
                 }
-                (
-                    server_address.clone(),
-                    dpop_key.clone(),
-                    client_secret.clone(),
-                    owner_client_binding.clone(),
-                    authorization_server_metadata_url.clone(),
-                )
+                HeldSignIn {
+                    grant: Some(mint_uuid_v7()),
+                    server_address: server_address.clone(),
+                    credentials,
+                    dpop_key: dpop_key.clone(),
+                    client_secret: client_secret.clone(),
+                    owner_client_binding: owner_client_binding.clone(),
+                    authorization_server_metadata_url: authorization_server_metadata_url.clone(),
+                }
             }
         };
-        let sign_in = HeldSignIn {
-            server_address,
-            credentials,
-            dpop_key,
-            client_secret,
-            owner_client_binding,
-            authorization_server_metadata_url,
-        };
-        let item =
-            SecretString::from(serde_json::to_string(&sign_in).expect("a sign-in writes as JSON"));
-        self.custody
-            .keychain
-            .write_verified(self.server.account.as_str(), &item)
+        self.write_held(&sign_in)
             .await
             .map_err(|refusal| store_error(&SignInCustodyError::from(refusal)))?;
         *state = HeldState::Read(Some(Arc::new(sign_in)));
@@ -707,7 +732,7 @@ impl CredentialStore for McpCredentialStore {
         else {
             return Ok(());
         };
-        if !is_same_credentials(&held.credentials, credentials) {
+        if !self.matches(&held) || !is_same_credentials(&held.credentials, credentials) {
             return Ok(());
         }
         self.forget(&mut state)

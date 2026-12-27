@@ -717,6 +717,7 @@ impl RoutingPolicy {
                     sandbox,
                     &wire,
                 )?),
+                in_process_caller: None,
                 lifetime: self.tools.lifetimes.get(binding.server_name()).cloned(),
                 live_overrides: (plugin || matches!(binding, McpServerBindingRef::Managed { .. }))
                     .then(|| {

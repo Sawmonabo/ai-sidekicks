@@ -225,6 +225,15 @@ impl Harness {
             &self.service.custody,
             &self.service.pools,
             &address,
+            self.service
+                .custody
+                .test_held_store(&address)
+                .await
+                .connection_grant()
+                .await
+                .expect("a stored sign-in")
+                .and_then(|held| held.grant)
+                .expect("an issued grant"),
             metadata,
             Arc::clone(&self.service.owner_client_secrets),
             self.service.revocations.token().clone(),

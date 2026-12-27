@@ -105,6 +105,16 @@ impl ServerAddressKey {
         ServerAddressDigest(base16ct::lower::encode_string(&mac.finalize().into_bytes()))
     }
 
+    /// Bind a remote task to the caller and effective grant. Separate this use
+    /// from address lookups and never persist a provider's unkeyed receipt.
+    pub(crate) fn task_grant(&self, grant: &blake3::Hash) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.0.expose_secret())
+            .expect("HMAC takes a key of any length");
+        mac.update(b"mcp-task-grant\0");
+        mac.update(grant.as_bytes());
+        base16ct::lower::encode_string(&mac.finalize().into_bytes())
+    }
+
     /// A key whose 32 bytes are all `fill`, for a test's digests.
     #[cfg(test)]
     pub(crate) fn of_test_fill(fill: u8) -> Self {

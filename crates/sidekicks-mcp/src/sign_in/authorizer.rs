@@ -10,15 +10,13 @@
 //!   task the daemon's stop ends, where the authorization server publishes a revocation endpoint.
 //! - A 401 `invalid_token` renews only while the held token is still the refused one; when another
 //!   request has replaced it, the request is sent again with the held token.
-//! - Before a read or renewal of a sign-in it has not renewed as yet, the authorizer sets its
-//!   manager to renew as the client that sign-in names, its secret included, and to sign with the
-//!   sign-in's proof key for a `DPoP` sign-in, since a sign-in kept since the authorizer was made
-//!   may hold another client or key. A sign-in made as the client the server's owner issued keeps
+//! - A connection stays on the sign-in it opened with. Its authorizer follows a renewal of
+//!   this grant, even when the token changes. A replacement sign-in requires a fresh connection.
+//!   A sign-in made as the client the server's owner issued keeps
 //!   no secret: just before a renewal is sent, and only then, the secret is read again where the
 //!   binding's provider keeps it, so a rotated one is sent, and the manager forgets it once the
 //!   renewal ends. Such a sign-in is renewed a minute before it runs out, ahead of rmcp's own
-//!   margin, so rmcp never renews it with no secret set; a request that finds the server needs a
-//!   sign-in while another sign-in was kept since its read is tried once more as that sign-in. It
+//!   margin, so rmcp never renews it with no secret set. It
 //!   renews against the server's metadata, through the server's filtered OAuth client. A sign-in
 //!   another authorization server issued is forgotten when the authorizer is made, its issuer
 //!   compared equal but for a slash ending either, so a slash alone never forgets a sign-in.
@@ -49,10 +47,11 @@ use sidekicks_std::outbound_http::BEARER_AUTHORIZATION_SCHEME;
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{MappedMutexGuard, MutexGuard};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::client::http::{AuthorizationResult, McpRequestAuthorizer, RefusalAnswer};
 use crate::oauth::dpop_proof::{DpopKey, DpopKeyError, DpopProofError, make_proof};
-use crate::sign_in::address_digest::ServerAddressDigest;
+use crate::sign_in::address_digest::{ServerAddressDigest, ServerAddressKey};
 use crate::sign_in::credential_store::{
     DpopKeyScalar, HeldSignIn, McpCredentialStore, SignInCustody, SignInCustodyError,
 };
@@ -153,6 +152,37 @@ struct RenewingManager {
     configured_for: Weak<HeldSignIn>,
 }
 
+/// The authority selected for one transport, including the installation key that
+/// binds a durable task to the same grant without storing any credentials.
+pub(crate) struct ConnectionAuthorization {
+    /// The address key that produced the digest.
+    pub(crate) key: Arc<ServerAddressKey>,
+    /// Where the connection opens.
+    pub(crate) digest: ServerAddressDigest,
+    /// Check for a new app sign-in before using this transport for fresh calls.
+    pub(crate) sign_in: Option<Arc<ConnectionSignIn>>,
+    /// Signs requests only under the selected grant.
+    pub(crate) authorizer: Arc<dyn McpRequestAuthorizer>,
+}
+
+/// The app's sign-in at opening. A provider's explicit authorization bypasses it.
+pub(crate) struct ConnectionSignIn {
+    /// None if the connection opened without an app sign-in.
+    pub(crate) grant: Option<Uuid>,
+    store: McpCredentialStore,
+}
+
+impl ConnectionSignIn {
+    /// A replacement sign-in needs its own transport, even at the same address.
+    pub(crate) async fn is_current(&self) -> Result<bool, SignInAuthorizationError> {
+        match self.store.held().await? {
+            None if self.grant.is_some() => Err(SignInAuthorizationError::SignInRequired),
+            None => Ok(true),
+            Some(held) => Ok(self.grant.is_some() && self.grant == held.grant),
+        }
+    }
+}
+
 impl crate::sign_in::service::SignInService {
     /// Whether this address has a sign-in the daemon can use for this conversation.
     pub(crate) async fn holds_sign_in(
@@ -174,18 +204,12 @@ impl crate::sign_in::service::SignInService {
         &self,
         address: &McpServerAddress,
         has_authorization: bool,
-    ) -> Result<
-        (ServerAddressDigest, Arc<dyn McpRequestAuthorizer>),
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
-        let digest = self.custody.digest(address).await?;
-        if !has_authorization
-            && let Some(held) = self
-                .custody
-                .credential_store(&digest, address)
-                .held()
-                .await?
-        {
+    ) -> Result<ConnectionAuthorization, Box<dyn std::error::Error + Send + Sync>> {
+        let key = self.custody.address_key().await?;
+        let digest = key.digest(address);
+        let store = self.custody.credential_store(&digest, address);
+        if !has_authorization && let Some(held) = store.connection_grant().await? {
+            let grant = held.grant.expect("a connection grant has an identity");
             let client = Arc::new(self.pools.server_client(address));
             let metadata =
                 crate::sign_in::sign_out::revocation::held_metadata(&client, address, &held)
@@ -194,14 +218,29 @@ impl crate::sign_in::service::SignInService {
                 &self.custody,
                 &self.pools,
                 address,
+                grant,
                 metadata,
                 Arc::clone(&self.owner_client_secrets),
                 self.revocations.token().clone(),
             )
             .await?;
-            return Ok((digest, Arc::new(authorizer)));
+            return Ok(ConnectionAuthorization {
+                key,
+                digest,
+                sign_in: Some(Arc::new(ConnectionSignIn {
+                    grant: Some(grant),
+                    store,
+                })),
+                authorizer: Arc::new(authorizer),
+            });
         }
-        Ok((digest, Arc::new(crate::client::http::NoAuthorization)))
+        Ok(ConnectionAuthorization {
+            key,
+            digest,
+            sign_in: (!has_authorization)
+                .then(|| Arc::new(ConnectionSignIn { grant: None, store })),
+            authorizer: Arc::new(crate::client::http::NoAuthorization),
+        })
     }
 }
 
@@ -219,6 +258,7 @@ impl SignInAuthorizer {
         custody: &Arc<SignInCustody>,
         pools: &OAuthHttpPools,
         address: &McpServerAddress,
+        grant: Uuid,
         metadata: AuthorizationMetadata,
         owner_client_secrets: Arc<dyn OwnerClientSecretReads>,
         stop: CancellationToken,
@@ -227,7 +267,7 @@ impl SignInAuthorizer {
             .digest(address)
             .await
             .map_err(SignInCustodyError::from)?;
-        let store = custody.credential_store(&digest, address);
+        let store = custody.credential_store(&digest, address).for_grant(grant);
         {
             let _hold = custody.renewals.acquire(digest.clone()).await;
             let Some(held) = store.held().await? else {
@@ -254,7 +294,7 @@ impl SignInAuthorizer {
         .await
         .expect("a server address is a web address");
         manager.set_metadata(metadata.clone());
-        manager.set_credential_store(custody.credential_store(&digest, address));
+        manager.set_credential_store(custody.credential_store(&digest, address).for_grant(grant));
         Ok(Self {
             manager: tokio::sync::Mutex::new(RenewingManager {
                 manager,
@@ -275,10 +315,7 @@ impl SignInAuthorizer {
 }
 
 impl SignInAuthorizer {
-    // The held access token, renewed first when it runs out, and the sign-in it was read with,
-    // both read under the server's renewal hold. rmcp reads the sign-in held when it renews, so a
-    // sign-in kept since the first read, which found the server needs a sign-in, is tried once
-    // more; a server still found to need one is marked so.
+    // A concurrent renewal can replace the held item. Retry only under this grant.
     async fn current_token(&self) -> Result<(String, Arc<HeldSignIn>), SignInAuthorizationError> {
         let _hold = self.custody.renewals.acquire(self.digest.clone()).await;
         let mut found = self.store.held().await?;
@@ -378,8 +415,7 @@ impl SignInAuthorizer {
 
     // The manager, set under the server's renewal hold to renew as the client `held` names, its
     // secret included, and to sign its renewals with the proof key `held` keeps, or none for a
-    // bearer sign-in, unless it was last set from `held` itself: a sign-in kept since the
-    // authorizer was made may hold another client or key. For a renewal about to be sent as the
+    // bearer sign-in, unless it was last set from `held` itself. For a renewal sent as the
     // client the server's owner issued, `owner_client` names the binding whose provider's secret
     // is read now and set, which `forget_owner_client_secret` clears once the renewal ends.
     async fn renewing_as(

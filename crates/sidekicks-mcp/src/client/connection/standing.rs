@@ -3,20 +3,25 @@
 //! new connection; the marks that say the session closed or the client is stopping; and the work
 //! that uses it, which the session's close waits for.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use sidekicks_contracts::mcp::server::McpServerName;
+use sidekicks_contracts::session::id::SessionId;
 use tokio::sync::watch;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
+use crate::client::McpClient;
 use crate::client::connection::McpServerConnection;
-use crate::client::tasks::McpServerEndpoint;
+use crate::client::tasks::{McpServerEndpoint, McpTaskGeneration};
 
 /// A session's connection to one tool server, which reads the live connection at each use. Every
 /// clone reads the same publications and marks.
 #[derive(Clone)]
 pub(crate) struct McpStandingConnection {
+    // Only a restart must match the registered caller across parallel slots.
+    recovery: Option<Arc<RecoveryTarget>>,
     live: watch::Receiver<Option<Arc<McpServerConnection>>>,
     /// Set when the session's connections close.
     closed: CancellationToken,
@@ -24,6 +29,13 @@ pub(crate) struct McpStandingConnection {
     stopping: CancellationToken,
     /// The feed's tracker, which the session's close waits on.
     tracker: TaskTracker,
+}
+
+struct RecoveryTarget {
+    client: Weak<McpClient>,
+    session: SessionId,
+    server: McpServerName,
+    generation: McpTaskGeneration,
 }
 
 /// Where the client publishes a standing connection's live connection, and closes it.
@@ -40,8 +52,8 @@ pub(crate) enum McpConnectionAbsence {
     /// No connection is published.
     #[error("the tool server is not connected in this session")]
     NotConfigured,
-    /// The live connection reaches another endpoint.
-    #[error("the tool server's address changed since the task was accepted")]
+    /// A connection exists, but its address or authorization does not match.
+    #[error("the tool server's address or authorization changed since the task was accepted")]
     Reconfigured,
 }
 
@@ -55,6 +67,58 @@ pub(crate) enum McpReplacement {
     ClientStopping,
 }
 
+impl McpClient {
+    /// The session feed supplies the stop, close and publication signals. Registration
+    /// order on restart says nothing about which caller owns the task.
+    pub(in crate::client) fn recovery_connection(
+        self: &Arc<Self>,
+        session: SessionId,
+        server: &McpServerName,
+        generation: McpTaskGeneration,
+    ) -> McpStandingConnection {
+        let mut standing = self.standing_connection(session, server);
+        standing.recovery = Some(Arc::new(RecoveryTarget {
+            client: Arc::downgrade(self),
+            session,
+            server: server.clone(),
+            generation,
+        }));
+        standing
+    }
+}
+
+impl RecoveryTarget {
+    fn resolve(
+        &self,
+        endpoint: &McpServerEndpoint,
+    ) -> Result<Arc<McpServerConnection>, McpConnectionAbsence> {
+        let client = self
+            .client
+            .upgrade()
+            .ok_or(McpConnectionAbsence::NotConfigured)?;
+        let mut missing = McpConnectionAbsence::NotConfigured;
+        let mut found = None;
+        for candidate in client.session_connections(self.session) {
+            if candidate.scope.server_name != self.server
+                || candidate.service.is_closed()
+                || candidate.registration().is_err()
+            {
+                continue;
+            }
+            if candidate.endpoint.as_ref() != Some(endpoint)
+                || candidate.task_generation != Some(self.generation)
+            {
+                missing = McpConnectionAbsence::Reconfigured;
+                continue;
+            }
+            if found.replace(candidate).is_some() {
+                return Err(McpConnectionAbsence::Reconfigured);
+            }
+        }
+        found.ok_or(missing)
+    }
+}
+
 impl McpStandingConnection {
     /// A standing connection with no live connection yet, reading the client's `stopping` mark,
     /// and the feed that publishes one.
@@ -64,6 +128,7 @@ impl McpStandingConnection {
         let tracker = TaskTracker::new();
         (
             Self {
+                recovery: None,
                 live: receiver,
                 closed: closed.clone(),
                 stopping,
@@ -119,6 +184,9 @@ impl McpStandingConnection {
         &self,
         endpoint: &McpServerEndpoint,
     ) -> Result<Arc<McpServerConnection>, McpConnectionAbsence> {
+        if let Some(recovery) = &self.recovery {
+            return recovery.resolve(endpoint);
+        }
         let live = self.live.borrow();
         let connection = live.as_ref().ok_or(McpConnectionAbsence::NotConfigured)?;
         if connection.endpoint.as_ref() != Some(endpoint) {
@@ -146,15 +214,15 @@ impl McpStandingConnection {
             if self.closed.is_cancelled() {
                 return McpReplacement::SessionClosed;
             }
-            let absence = match live.borrow_and_update().as_ref() {
-                None => Some(McpConnectionAbsence::NotConfigured),
-                Some(connection) if connection.endpoint.as_ref() != Some(endpoint) => {
-                    Some(McpConnectionAbsence::Reconfigured)
-                }
-                Some(connection) if after.is_some_and(|after| Arc::ptr_eq(connection, after)) => {
+            // Mark this publication seen before inspecting the registry. Never take
+            // the registry lock while holding a feed read guard.
+            drop(live.borrow_and_update());
+            let absence = match self.live(endpoint) {
+                Err(absence) => Some(absence),
+                Ok(connection) if after.is_some_and(|after| Arc::ptr_eq(&connection, after)) => {
                     None
                 }
-                Some(connection) => return McpReplacement::Replaced(Arc::clone(connection)),
+                Ok(connection) => return McpReplacement::Replaced(connection),
             };
             show_absence(absence);
             tokio::select! {
@@ -180,6 +248,11 @@ impl McpStandingConnectionFeed {
         connection: Option<Arc<McpServerConnection>>,
     ) -> Option<Arc<McpServerConnection>> {
         self.live.send_replace(connection)
+    }
+
+    /// A parallel registration changed. Wake recovery without changing this slot.
+    pub(in crate::client) fn registration_changed(&self) {
+        self.live.send_modify(|_| {});
     }
 
     /// The live connection, if one is published.

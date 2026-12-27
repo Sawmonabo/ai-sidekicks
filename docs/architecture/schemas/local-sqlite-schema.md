@@ -365,11 +365,17 @@ CREATE TABLE command_receipts (
   mcp_task_generation  TEXT CHECK(mcp_task_generation IN ('v1', 'v2')),
   -- The name of the server the task was accepted on; a resume reaches only that server.
   mcp_server_name      TEXT,
-  -- Which server the task was accepted on, by its endpoint, 'address:' then the server address
-  -- digest for a server at an address; a resume reaches only that server.
+  -- The canonical address has an installation-keyed HMAC-SHA256 digest.
+  -- A local program's task ends with its process.
   mcp_server_endpoint  TEXT CHECK(mcp_server_endpoint IS NULL
                          OR mcp_server_endpoint = 'stdio'
                          OR mcp_server_endpoint GLOB 'address:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'),
+  -- A separate keyed proof binds remote recovery to the caller, server binding and
+  -- effective grant. The receipt never stores the credentials or raw provider receipt.
+  mcp_task_grant       TEXT CHECK(mcp_task_grant IS NULL OR
+                         (mcp_server_endpoint IS NOT NULL
+                         AND mcp_server_endpoint != 'stdio'
+                         AND mcp_task_grant GLOB '[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]')),
   -- A stop survives a disconnected server. The pending cancel ends when the server answers
   -- it, but an interrupted session is still owed no delivery on a later restart.
   cancel_requested     INTEGER NOT NULL DEFAULT 0 CHECK(cancel_requested IN (0, 1)),
