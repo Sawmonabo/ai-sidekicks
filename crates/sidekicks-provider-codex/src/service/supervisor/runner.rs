@@ -660,20 +660,16 @@ impl ServiceRunner {
         // newly started process proves all of its predecessor's caches are gone.
         if started.process.is_some() && !retained {
             service.lock_routing().rate_limits.threads = Default::default();
-            let former = service.lock_live().approval_sequence.take();
-            service.release_approvals(former);
         }
         if started.earlier_record_file.is_none() || retained {
             // A rejoined process has only its record. A transient child uses
             // pipes. Neither writes through a previous launch's log handle.
             *service.lock_lasting_log_file() = None;
         }
-        // A joined or retained listener can outlive a planned disconnect. A
-        // confirmed exit or stop already took its sequence.
-        let mut live = service.lock_live();
-        let approval_sequence = live.approval_sequence.take();
-        *live = super::LiveService {
-            approval_sequence,
+        // A new launch cannot establish that an earlier listener exited. Leave
+        // unanswered presses with their original process. Redials use adopt_dial.
+        *service.lock_live() = super::LiveService {
+            approval_sequence: None,
             retained,
             connection: Some(started.connection),
             hook_commands: started.terminal.commands,
@@ -690,7 +686,6 @@ impl ServiceRunner {
             target: started.target,
             credential: started.credential,
         };
-        drop(live);
         self.process = started.process;
         if retained {
             service.check_quota_threads(launch, None);
@@ -729,10 +724,12 @@ impl ServiceRunner {
     }
 
     async fn disconnect(&mut self, service: &Arc<CodexService>, is_process_gone: bool) {
-        let connection = if is_process_gone {
+        // A joined listener can vacate its socket while still running. Only
+        // an observed exit or the end of a pinned process releases approvals.
+        let connection = if is_process_gone && self.process.is_some() {
             service.withdraw_exited_process()
         } else {
-            service.lock_live().withdraw_connection(false)
+            service.lock_live().withdraw_connection(is_process_gone)
         };
         if is_process_gone {
             service.retire_personal_files();

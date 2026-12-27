@@ -794,9 +794,10 @@ impl ClaudeSessionTask {
             .process_exit
             .get_or_init(|| claude_process_exit_of(end))
             .clone();
-        // A close or fork may have taken the slot. Only this process's end
-        // releases approvals, including ones sent on an earlier binding.
-        if let Some(denials) = services.sources.ports.reviewer_denials.port() {
+        // A failed wait can leave the process alive. A confirmed exit counts even after a fork.
+        if end.is_ok()
+            && let Some(denials) = services.sources.ports.reviewer_denials.port()
+        {
             denials.release_held_presses(self.live.process_identity.spawn_sequence);
         }
         services.delivery.price_process_end(&self.stream).await;
