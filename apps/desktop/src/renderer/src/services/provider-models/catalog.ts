@@ -3,7 +3,11 @@
 // built-in tools, its one speed list) is its section in the service's provider list, which the
 // provider store keeps current; this read holds only the models.
 
-import type { ProviderModelListRequest } from "@ai-sidekicks/contracts/provider/driver/methods";
+import type {
+  ProviderModelListRequest,
+  ProviderReadFailure,
+} from "@ai-sidekicks/contracts/provider/driver/methods";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
 import type { Clock } from "#renderer/lib/clock.js";
 import {
@@ -24,12 +28,32 @@ export function createDriverCatalogRead(
   clock: Clock,
   scope: ProviderModelListRequest,
 ): PushDrivenRead<DriverCatalogReading> {
+  // An automatic refresh can return the same partial refusal in a fresh object.
+  // Keep its identity for announcements until the person asks to try again.
+  let failures = new Map<ProviderId, ProviderReadFailure>();
   return new PushDrivenRead<DriverCatalogReading>({
     clock,
     origin: DRIVER_CATALOG_ORIGIN,
-    read: async (signal: AbortSignal) => {
+    read: async (signal, reasons) => {
       const modelsReply = await callDaemon(bridge, "provider.model.list", scope, { signal });
-      return { models: unwrapDaemonReply(modelsReply) };
+      const models = unwrapDaemonReply(modelsReply);
+      const next = new Map<ProviderId, ProviderReadFailure>();
+      const providers = models.providers.map((report) => {
+        const { providerName, failure } = report;
+        if (!failure) return report;
+        const prior = failures.get(providerName);
+        const explicit = reasons.includes("user-request") && !modelAccountRequirement(failure);
+        const held =
+          !explicit &&
+          prior?.code === failure.code &&
+          prior.providerFailureDetail === failure.providerFailureDetail
+            ? prior
+            : failure;
+        next.set(providerName, held);
+        return { providerName, failure: held };
+      });
+      if (!signal.aborted) failures = next;
+      return { models: { ...models, providers } };
     },
     // The holder subscribes to account changes. Models have no separate notification stream.
     subscribe: () => () => undefined,

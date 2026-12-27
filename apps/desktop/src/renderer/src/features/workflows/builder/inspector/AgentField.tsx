@@ -262,7 +262,11 @@ export function AgentField(props: {
       {ready && provider !== undefined && loadError === undefined && (
         <>
           {report?.failure !== undefined ? (
-            <CatalogFailure words="Couldn’t load models" retry={modelRetryFor(report.failure)} />
+            <CatalogFailure
+              words="Couldn’t load models"
+              attempt={report.failure}
+              retry={modelRetryFor(report.failure)}
+            />
           ) : (
             <div className="meridian-workflow-line">
               <AxisCombobox
@@ -377,7 +381,7 @@ export function AgentField(props: {
         </>
       )}
       {reading.accountError && <InlineRefusal {...reading.accountError} />}
-      {modelError !== undefined && <CatalogFailure words={modelError} retry={modelRetryFor()} />}
+      {modelError !== undefined && <CatalogFailure {...modelError} retry={modelRetryFor()} />}
     </fieldset>
   );
 }

@@ -1,4 +1,5 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import {
   modelAccountRequirement,
   type DriverCatalogReading,
@@ -20,7 +21,7 @@ export interface BindingCatalog {
   readonly catalog: DriverCatalogReading | undefined;
   readonly accounts: readonly ListedProviderAccount[] | undefined;
   readonly accountError: ProviderAccountReadHold["failure"];
-  readonly modelError: string | undefined;
+  readonly modelError: { readonly words: string; readonly attempt: Refusal } | undefined;
   /** A manual retry for a failed read or one provider after the automatic attempts. */
   readonly modelRetryFor: (failure?: ProviderReadFailure) => (() => void) | undefined;
 }
@@ -53,7 +54,10 @@ export function bindingModels({
       : undefined;
   return {
     catalog: state.kind === "loaded" ? state.value : undefined,
-    modelError: state.kind === "failed" ? refusedActWords("load models", state.refusal) : undefined,
+    modelError:
+      state.kind === "failed"
+        ? { words: refusedActWords("load models", state.refusal), attempt: state.refusal }
+        : undefined,
     // A login failure follows account changes, even if another provider exhausted its retries.
     modelRetryFor: (failure) =>
       failure !== undefined && modelAccountRequirement(failure) !== undefined ? undefined : retry,
