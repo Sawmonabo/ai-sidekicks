@@ -217,10 +217,10 @@ function SaveRefusal({
   member,
 }: {
   readonly choices: AppearanceChoices;
-  readonly member: keyof AppearanceChoices["attempts"];
+  readonly member: Parameters<AppearanceChoices["save"]>[0];
 }): React.JSX.Element | null {
-  const attempt = choices.attempts[member];
-  if (!attempt?.refused) {
+  const retry = choices.attempts.get(member)?.retry;
+  if (!retry) {
     return null;
   }
   const name = member === "theme" ? THEME_HEADING : APPEARANCE_CONTROLS[member].label;
@@ -228,8 +228,9 @@ function SaveRefusal({
     <InlineRefusal
       code="appearance-not-saved"
       detail={`Couldn't save ${name.toLowerCase()}`}
-      attempt={attempt}
-      onTryAgain={() => void choices.save(member, attempt.value)}
+      attempt={retry}
+      isStanding={choices.openingAttempts.get(member)?.retry === retry}
+      onTryAgain={retry}
     />
   );
 }
