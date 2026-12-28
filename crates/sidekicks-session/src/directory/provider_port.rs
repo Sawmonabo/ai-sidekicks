@@ -428,6 +428,7 @@ impl SessionDirectoryProviderPort {
             saved
         };
         let create_params = CreateSessionParams {
+            opening: None,
             session_id,
             agent_id,
             config: Map::new(),

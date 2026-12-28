@@ -97,8 +97,7 @@ impl CodexDriver {
     ) -> Result<ProviderSessionHandle, DriverError> {
         // The service reports connection and process changes through the shared driver link.
         self.parts()?;
-        let binding = params.binding_id.clone();
-        let admission = Arc::clone(&params.admission);
+        let admission = params.opening.admission.clone();
         let session_id = params.session.session_id;
         let has_initial_goal = params.goal.is_some();
         let resolver = self.ports.spawn_contexts.require_port().map_err(internal)?;
@@ -137,9 +136,7 @@ impl CodexDriver {
                             let handle = stored_agent_handle(leg).ok_or_else(unavailable)?;
                             params.resume_handle.clone_from(&handle.resume_handle);
                             params.runtime_metadata.clone_from(&handle.runtime_metadata);
-                            let answer = self
-                                .resume_claimed(&parts, claim, params, Some(&admission))
-                                .await?;
+                            let answer = self.resume_claimed(&parts, claim, params).await?;
                             return Ok((parts, resumed_agent_handle(handle, answer)?));
                         }
                     }
@@ -170,7 +167,7 @@ impl CodexDriver {
                         match prepared {
                             CodexAgentOpening::Changing(landing) => landing.await,
                             CodexAgentOpening::Ready(handle, lease) => {
-                                let _ = admission.set(Box::new(lease));
+                                admission.hold(lease);
                                 return Ok((parts, *handle));
                             }
                         }
@@ -199,9 +196,7 @@ impl CodexDriver {
                 let handle = match start {
                     AgentConversationStart::Create(params) => {
                         let session_id = params.session_id;
-                        let handle = self
-                            .create_conversation(&parts, *params, Some((binding, &admission)))
-                            .await?;
+                        let handle = self.create_conversation(&parts, *params).await?;
                         // A refused first attempt must leave no resumable binding. The actual
                         // goal still checks the settled thread at the moment of mutation.
                         if has_initial_goal
@@ -215,9 +210,7 @@ impl CodexDriver {
                     AgentConversationStart::Resume(resume) => {
                         let (params, handle) = *resume;
                         let claim = parts.slots.claim_establishing(session_id).await?;
-                        let answer = self
-                            .resume_claimed(&parts, claim, params, Some(&admission))
-                            .await?;
+                        let answer = self.resume_claimed(&parts, claim, params).await?;
                         resumed_agent_handle(handle, answer)?
                     }
                 };

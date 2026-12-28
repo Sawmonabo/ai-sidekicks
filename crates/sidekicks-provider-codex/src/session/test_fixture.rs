@@ -747,6 +747,7 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
 /// sign-in.
 pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParams {
     CreateSessionParams {
+        opening: None,
         session_id,
         agent_id: new_agent_id(),
         config: Map::new(),

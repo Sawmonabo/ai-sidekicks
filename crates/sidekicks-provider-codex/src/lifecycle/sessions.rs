@@ -9,11 +9,9 @@ use std::sync::Arc;
 use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::agent_run::AgentOpeningAdmission;
 use sidekicks_provider::driver::agent_tools::{AgentToolCaller, AgentToolRoute, AgentToolTarget};
 use sidekicks_provider::driver::callback_tool::CallbackToolStanding;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -94,7 +92,7 @@ impl CodexDriver {
         &self,
         params: CreateSessionParams,
     ) -> Result<ProviderSessionHandle, DriverError> {
-        self.create_conversation(self.parts()?, params, None).await
+        self.create_conversation(self.parts()?, params).await
     }
 
     /// Creates one conversation in its own set of session slots.
@@ -102,7 +100,6 @@ impl CodexDriver {
         &self,
         parts: &Arc<CodexDriverParts>,
         params: CreateSessionParams,
-        agent: Option<(RuntimeBindingId, &AgentOpeningAdmission)>,
     ) -> Result<ProviderSessionHandle, DriverError> {
         let session_id = params.session_id;
         parts.slots.check_free(session_id)?;
@@ -116,16 +113,12 @@ impl CodexDriver {
             .into());
         }
         let (handle, established) = parts.establishment.create(&params).await?;
-        if let Some((_, admission)) = &agent {
-            established.hold_agent_payer(admission)?;
-        }
-        let mut opened = Box::pin(parts.establishment.open(
+        let opened = Box::pin(parts.establishment.open(
             established,
             UsageAxisCounts::default(),
             false,
         ))
         .await;
-        opened.record.binding_id = agent.map(|(binding, _)| binding);
         claim.install(opened.record.inbound.clone());
         self.spawn_session_task(parts, opened);
         Ok(handle)
@@ -150,7 +143,7 @@ impl CodexDriver {
                 .resume_live(claim, &inbound, &params, None)
                 .await?);
         }
-        self.resume_claimed(parts, claim, params, None).await
+        self.resume_claimed(parts, claim, params).await
     }
 
     /// Reopen only the recorded conversation while its slot is held vacant.
@@ -160,16 +153,12 @@ impl CodexDriver {
         parts: &Arc<CodexDriverParts>,
         claim: CodexSessionClaim<'_>,
         params: ResumeSessionParams,
-        admission: Option<&AgentOpeningAdmission>,
     ) -> Result<DriverResumeResult, DriverError> {
         let session_id = params.session_id;
         let mut resumed = parts.establishment.resume_by_handle(&params).await?;
         let Some(mut established) = resumed.established else {
             return Ok(resumed.result);
         };
-        if let Some(admission) = admission {
-            established.hold_agent_payer(admission)?;
-        }
         parts.recovery.forget_session_marks(session_id);
         let prior_emitted = read_prior_emitted(
             &self.ports.usage,
@@ -227,7 +216,7 @@ impl CodexDriver {
                 if claim.live().is_some() {
                     return Err(no_live_session_refusal(params.session_id).into());
                 }
-                Box::pin(self.resume_claimed(parts, claim, params, None)).await
+                Box::pin(self.resume_claimed(parts, claim, params)).await
             }
         }
     }

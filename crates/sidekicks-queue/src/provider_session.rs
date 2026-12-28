@@ -606,7 +606,12 @@ impl ProviderSessions {
             .opened_provider(session_id)
             .filter(|open| expected.is_none_or(|id| open == id))
             .ok_or(ProviderSessionError::NotOpen { session_id })?;
-        // A fork or a relaunch may have moved the open provider onto a new conversation.
+        // Read after any landing, or publish in time to ride that same move.
+        let _publication = self
+            .deps
+            .binding_cursors
+            .hold_binding_publication(session_id)
+            .await;
         let (lead, mut current) = self
             .read_resume_source(session_id, Some(provider))
             .await?

@@ -46,6 +46,7 @@ pub(crate) type CopySocket = WebSocketStream<interprocess::local_socket::tokio::
 /// effort level.
 pub(crate) fn resting_session(session_id: SessionId, folder: &Path) -> ResumeSessionParams {
     ResumeSessionParams {
+        admission: None,
         session_id,
         binding_id: mint_runtime_binding_id(),
         agent_id: new_agent_id(),

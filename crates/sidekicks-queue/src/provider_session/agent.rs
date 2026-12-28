@@ -2,7 +2,6 @@
 //! own leg, even when a lead has a newer leg in the same session.
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
 
 use rusqlite::Connection;
 use sidekicks_agent::definition::run_start_resolution::{
@@ -14,7 +13,8 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::agent_run::{
-    AgentPayerChanged, OpenAgentRunParams, initial_goal_warning, stored_agent_handle,
+    AgentPayerChanged, OpenAgentRunParams, OpeningBinding, initial_goal_warning,
+    stored_agent_handle,
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -285,13 +285,12 @@ impl ProviderSessions {
         session.on_mcp_server_status =
             (opening.function_legs_for)(&binding_id).on_mcp_server_status;
         let spawn_config = spawn_config_of(&session);
-        let admission = Arc::new(OnceLock::new());
+        let admission = OpeningBinding::new(binding_id.clone());
         let params = OpenAgentRunParams {
-            admission: Arc::clone(&admission),
+            opening: admission.clone(),
             run_id,
             delivery: cursors.hold_agent_delivery(&binding_id)?,
             name: agent.name.clone(),
-            binding_id: binding_id.clone(),
             session,
             working_folder,
             workspace: opening.workspace.clone(),

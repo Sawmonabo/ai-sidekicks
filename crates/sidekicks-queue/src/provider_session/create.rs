@@ -4,6 +4,7 @@ use sidekicks_contracts::machine::settings::LastLeadModel;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::agent_run::OpeningBinding;
 use sidekicks_provider::driver::contract::ObservedBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{PermissionCheck, ResolvedModel};
@@ -116,10 +117,13 @@ impl ProviderSessions {
         }
         let legs = function_legs_for(&binding_id);
         create_params.on_mcp_server_status = legs.on_mcp_server_status;
+        let opening = OpeningBinding::new(binding_id.clone());
+        create_params.opening = Some(opening.clone());
         let handle = match driver.create_session(create_params).await {
             Ok(handle) => handle,
             // A run whose session never opened keeps no binding.
             Err(create) => {
+                drop(opening);
                 self.deps.binding_cursors.forget_binding(&binding_id);
                 return Err(self
                     .answer_failed_start(session_id, &provider, create.into())
@@ -158,6 +162,7 @@ impl ProviderSessions {
                 .map(|_| None)
                 .map_err(ProviderSessionError::from)
         };
+        drop(opening);
         let effort = match recorded {
             Ok(effort) => effort,
             Err(error) => return Err(close_unrecorded(driver.as_ref(), session_id, error).await),

@@ -105,8 +105,8 @@ pub(crate) struct ClaudeLegBinding {
 }
 
 impl ClaudeLegBinding {
-    // A person's request can follow a maintenance relaunch. An agent can also adopt a
-    // new run's binding before the provider refuses its first request on the new account.
+    // The binding writer includes the latest continuing lead under its publication lock.
+    // An independent agent can adopt a separate binding before its first request fails.
     async fn bindings_to_move(
         &self,
         engine: &dyn RunHost,
@@ -118,26 +118,30 @@ impl ClaudeLegBinding {
             .agent
             .as_ref()
             .map(|agent| agent.agent_id);
-        let restore_agent = agent.is_some() && matches!(asker, ClaudeAccountMoveAsker::HandBack(_));
+        let restoring = matches!(asker, ClaudeAccountMoveAsker::HandBack(_));
         let relaunched = matches!(asker, ClaudeAccountMoveAsker::Person(_))
             && live
                 .resumed_binding_id
                 .as_ref()
                 .is_some_and(|launch| launch != &self.binding_id);
-        if !restore_agent && !relaunched {
-            return Ok(self.binding_id.clone().into());
-        }
-        let current = engine
-            .read_session_leg(live.session_id, crate::DESCRIPTOR.provider_id(), agent)
-            .await
-            .map_err(DriverError::Internal)?
-            .filter(|leg| {
-                leg.resume_handle.as_deref() == Some(live.provider_session_id.as_str())
-                    && leg.spawn_config.provider_account_id == live.admitted_provider_account_id()
-            })
-            .ok_or_else(|| session_process_unavailable(live.session_id))?;
-        let mut bindings = RuntimeBindingMove::from(current.id);
-        if restore_agent {
+        let binding_id = if relaunched || (restoring && agent.is_some()) {
+            engine
+                .read_session_leg(live.session_id, crate::DESCRIPTOR.provider_id(), agent)
+                .await
+                .map_err(DriverError::Internal)?
+                .filter(|leg| {
+                    (!restoring || !leg.spawn_config.is_account_pinned)
+                        && leg.resume_handle.as_deref() == Some(live.provider_session_id.as_str())
+                        && leg.spawn_config.provider_account_id
+                            == live.admitted_provider_account_id()
+                })
+                .ok_or_else(|| session_process_unavailable(live.session_id))?
+                .id
+        } else {
+            self.binding_id.clone()
+        };
+        let mut bindings = RuntimeBindingMove::from(binding_id);
+        if restoring {
             bindings.include(self.binding_id.clone());
             bindings.required_payer = Some(live.admitted_provider_account_id());
         }

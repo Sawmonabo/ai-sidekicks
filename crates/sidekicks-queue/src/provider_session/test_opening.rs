@@ -131,6 +131,7 @@ pub fn test_opening_composer(pool: Arc<DatabaseReadPool>) -> ProviderSessionOpen
                 workspace: None,
                 git_folder: None,
                 create_params: CreateSessionParams {
+                    opening: None,
                     session_id,
                     agent_id: lead.agent_id,
                     config: Map::new(),

@@ -21,7 +21,9 @@ use super::{RunBindingCursorError, RunBindingCursors};
 use crate::agent_tree::read::AgentTreeReadError;
 use crate::agent_tree::sweep::{DescendantStop, SweepRoot, read_descendants};
 use crate::run::agent::RunAgentReader;
+use crate::run::conversation_anchors::ConversationRuns;
 use crate::run::read::{RunStateReader, session_run_of_row};
+use crate::run::stored_leg::read_lead_binding_on;
 
 const SELECT_BINDING_SESSION_SQL: &str = "
     SELECT runs.run_id, runs.session_id
@@ -29,6 +31,12 @@ const SELECT_BINDING_SESSION_SQL: &str = "
      WHERE runtime_bindings.id = ?";
 
 impl RunBindingCursors {
+    /// Serialize a continuing lead's read and binding publication with payer changes.
+    /// Only hold this across storage and cursor work, never a call to the driver.
+    pub async fn hold_binding_publication(&self, session_id: SessionId) -> KeyHold<'_, SessionId> {
+        self.account_moves.acquire(session_id).await
+    }
+
     /// Hold moves of this session until the write and cursor updates finish. A missing
     /// binding cannot supply a session to lock.
     pub(super) async fn hold_account_move(
@@ -45,7 +53,7 @@ impl RunBindingCursors {
                     .ok_or(RuntimeBindingStoreError::NoRowToWrite { binding_id })
             })
             .await?;
-        Ok(self.account_moves.acquire(owner.session_id).await)
+        Ok(self.hold_binding_publication(owner.session_id).await)
     }
 
     /// A lead carries earlier lead runs with native helpers or copies. Independent agents
@@ -64,6 +72,8 @@ impl RunBindingCursors {
             .collect();
         self.pool
             .read(ReadLength::Long, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                let reader = &snapshot;
                 let moved = read_binding(reader, &binding_id)?.ok_or_else(|| {
                     RuntimeBindingStoreError::NoRowToWrite {
                         binding_id: binding_id.clone(),
@@ -116,6 +126,21 @@ impl RunBindingCursors {
                 let ridden: Vec<RunId> = ridden.into_iter().collect();
                 let mut riders = read_bindings_of_runs(reader, &ridden)?;
                 if is_lead {
+                    // A later turn can publish before its provider actor adopts the new id.
+                    // Follow only the same conversation, even after a native handle repair.
+                    if let Some(latest) = read_lead_binding_on(
+                        reader,
+                        &session_id,
+                        bound,
+                        Some(&moved.provider_name),
+                        true,
+                    )?
+                    .and_then(|leg| leg.binding)
+                        && !riders.iter().any(|rider| rider.id == latest.id)
+                        && ConversationRuns::same_origin(reader, &latest.id, &binding_id)?
+                    {
+                        riders.push(latest);
+                    }
                     for copy_binding_id in copies {
                         if !riders.iter().any(|rider| rider.id == copy_binding_id)
                             && let Some(copy_binding) = read_binding(reader, &copy_binding_id)?

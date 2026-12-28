@@ -270,7 +270,6 @@ impl CodexFrameDelivery {
     ) -> Option<IdleHelperSend> {
         let record = &*task.record;
         let thread = expected.subagent_id.as_str();
-        let payer = record.provider_account_id.clone();
         if record.session_id != expected.session_id
             || expected
                 .account_pin
@@ -292,14 +291,27 @@ impl CodexFrameDelivery {
         let root_thread_id = record.thread_id.clone();
         if !service.registered_on(&inbound, &root_thread_id)
             || !service.registered_on(&inbound, thread)
-            || !service.serves_account_on(&payer, &connection)
         {
             return None;
         }
-        // Capture hook settings only when sending. Checking a changed home
-        // can initiate a service move and must never happen during discovery.
+        // Listing drops the selection immediately. A send reserves capacity first,
+        // then keeps the login from changing until the actor accepts or refuses it.
+        let selected = service
+            .hold_existing_payer(&record.provider_account_id, &connection)
+            .ok()?;
         Some(Box::new(move |message| {
             Box::pin(async move {
+                let _lease = selected;
+                // Capture hooks only on send. Checking a changed home can move the service.
+                let payer = service
+                    .provider_account_id()
+                    .filter(|account| {
+                        expected
+                            .account_pin
+                            .as_ref()
+                            .is_none_or(|pin| pin == account)
+                    })
+                    .ok_or_else(|| no_live_session_refusal(expected.session_id))?;
                 let target = IdleConversation {
                     session_id: expected.session_id,
                     inbound,

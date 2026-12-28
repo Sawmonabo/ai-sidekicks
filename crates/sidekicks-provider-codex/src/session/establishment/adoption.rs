@@ -227,7 +227,6 @@ impl CodexSessionEstablishment {
             registration::Opening::Adopt(&registered),
         )?;
         let adoption = service.begin_request_adoption(&registered);
-        drop(payer);
         let accepted = match self
             .request_adoption(
                 &mut record,
@@ -421,6 +420,10 @@ impl CodexSessionEstablishment {
             helpers: restored,
             answer_steer,
         };
+        // Keep the same lease from registration through the provisional binding write.
+        if let Some(admission) = &params.admission {
+            admission.hold(payer);
+        }
         Ok((result, established))
     }
 

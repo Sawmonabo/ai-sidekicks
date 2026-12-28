@@ -156,15 +156,42 @@ impl std::fmt::Debug for AgentWorkspace {
     }
 }
 
-/// Held until the queue records a driver opening against its effective account.
-pub type AgentOpeningAdmission = Arc<OnceLock<Box<dyn Send + Sync>>>;
+/// The queue reserves this binding before opening a provider conversation and
+/// releases its admission after recording the payer or abandoning the opening.
+#[derive(Clone)]
+pub struct OpeningBinding {
+    /// The binding that will be published for this opening.
+    pub id: RuntimeBindingId,
+    /// The payer held through publication.
+    pub admission: BindingAdmission,
+}
+
+impl OpeningBinding {
+    /// Start with the id of the provisional cursor.
+    pub fn new(id: RuntimeBindingId) -> Self {
+        Self {
+            id,
+            admission: BindingAdmission::default(),
+        }
+    }
+}
+
+/// A driver's payer reservation for a single opening, including cold resumes.
+#[derive(Clone, Default)]
+pub struct BindingAdmission(Arc<OnceLock<Box<dyn Send + Sync>>>);
+
+impl BindingAdmission {
+    /// Keep the driver's original payer admission until the queue finishes publication.
+    pub fn hold(&self, lease: impl Send + Sync + 'static) {
+        let _ = self.0.set(Box::new(lease));
+    }
+}
 
 /// The admitted run and its fixed settings. The caller stores the returned handle before starting
 /// the turn and closes the run even if the binding write or turn start fails.
 pub struct OpenAgentRunParams {
-    /// The driver can keep this conversation's admission through the binding write.
-    /// The queue releases the lease before settling or closing the conversation.
-    pub admission: AgentOpeningAdmission,
+    /// The binding the run starts under, held through publication.
+    pub opening: OpeningBinding,
     /// The agent, owning session, admitted account, permission level and launch settings.
     pub session: CreateSessionParams,
     /// The agent's name in this session, including on a later automatic resume.
@@ -173,8 +200,6 @@ pub struct OpenAgentRunParams {
     pub run_id: RunId,
     /// Keeps deliveries on this route attributable until the route is released.
     pub delivery: Arc<()>,
-    /// The binding the run starts under.
-    pub binding_id: RuntimeBindingId,
     /// The root prepared for this run.
     pub working_folder: PathBuf,
     /// Present when a workflow binds a workspace independently of the session.
@@ -459,6 +484,7 @@ fn agent_resume(
     handle: &ProviderSessionHandle,
 ) -> ResumeSessionParams {
     ResumeSessionParams {
+        admission: session.opening.map(|binding| binding.admission),
         session_id: session.session_id,
         binding_id,
         agent_id: session.agent_id,
@@ -545,12 +571,11 @@ impl<Parts> AgentRuns<Parts> {
         Opening: Future<Output = Result<(Arc<Parts>, ProviderSessionHandle), DriverError>>,
     {
         let OpenAgentRunParams {
-            admission: _,
-            session,
+            opening,
+            mut session,
             name,
             run_id,
             delivery,
-            binding_id,
             goal,
             working_folder,
             workspace,
@@ -592,6 +617,8 @@ impl<Parts> AgentRuns<Parts> {
             }
         };
         let goal = goal.filter(|_| resume.is_none());
+        let binding_id = opening.id.clone();
+        session.opening = Some(opening);
         let start = match resume {
             None => AgentConversationStart::Create(Box::new(session)),
             Some(handle) => AgentConversationStart::Resume(Box::new((

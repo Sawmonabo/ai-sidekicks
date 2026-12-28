@@ -87,6 +87,8 @@ pub const NAME_SESSION_REPLY_MAX_BYTES: usize = 960;
 /// carriers are on [`StartRunParams`](super::contract::params_and_results::StartRunParams).
 #[derive(Clone)]
 pub struct CreateSessionParams {
+    /// Set when the queue reserves a binding for this opening.
+    pub opening: Option<super::agent_run::OpeningBinding>,
     /// The agents this conversation can reach on another provider.
     pub agent_pack: Vec<super::native_helpers::PackAgent>,
     /// The lead or independently running agent's own saved settings.
@@ -111,8 +113,7 @@ pub struct CreateSessionParams {
     pub larger_window: Option<SafeInt<1>>,
     /// How the session may touch the machine.
     pub execution_posture: Option<ExecutionPosture>,
-    /// Build or Plan, as the session stores it, which the new provider runs in from its first
-    /// turn.
+    /// Build or Plan, as the session stores it, from the first turn.
     pub mode: SessionMode,
     /// The agent's accepted output-speed level (gated on `outputSpeed`), sent when the process
     /// starts and never refused: a level the model does not list runs at standard. The provider's
@@ -176,14 +177,15 @@ impl SessionAccountPin {
 /// spawn record and never from the original request; a leg left out would be shed silently.
 #[derive(Clone)]
 pub struct ResumeSessionParams {
+    /// A cold opening can keep its payer until the caller publishes the resumed binding.
+    pub admission: Option<super::agent_run::BindingAdmission>,
     /// The agents this conversation can reach on another provider.
     pub agent_pack: Vec<super::native_helpers::PackAgent>,
     /// The lead or independently running agent's own saved settings.
     pub agent_settings: Option<super::agent_run::AgentSettings>,
     /// The session.
     pub session_id: SessionId,
-    /// The binding the resumed process runs under, minted by the caller through the binding
-    /// store's mint, so its cursor can open before the process delivers.
+    /// The caller reserves this binding so the cursor opens before the process delivers.
     pub binding_id: RuntimeBindingId,
     /// The session's lead, which a refusal of the session's model at its start names.
     pub agent_id: AgentId,

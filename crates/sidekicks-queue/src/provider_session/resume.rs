@@ -14,6 +14,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::agent_run::BindingAdmission;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -478,8 +479,7 @@ impl ProviderSessions {
         } else {
             None
         };
-        // The helpers live before the driver runs, read here because the settle of its answer may
-        // record each one ended; a stop in progress is never revived.
+        // Read before settlement can retire helpers. Never revive one already stopping.
         let live_helper_runs: Vec<RunId> = params
             .live_runs
             .iter()
@@ -488,6 +488,8 @@ impl ProviderSessions {
             })
             .map(|run| run.run_id)
             .collect();
+        let publication = BindingAdmission::default();
+        params.admission = Some(publication.clone());
         let answered = match relaunch {
             Relaunch::Resume | Relaunch::Continue(_) => driver.resume_session(params).await,
             Relaunch::Restart(_) => driver.restart_session(params).await,
@@ -517,8 +519,7 @@ impl ProviderSessions {
                 return Err(self.release_marks_after(session_id, claims, failed).await);
             }
         };
-        // An adopted turn can still be waiting for a safe route. Only the
-        // receipt from this relaunch establishes what happened to its input.
+        // Only this relaunch's receipt establishes whether it carried the input.
         let opening = matches!(
             &answer,
             DriverResumeResult::Resumed { binding_id, .. } if *binding_id == minted_id
@@ -566,6 +567,7 @@ impl ProviderSessions {
                 .confirm_continue(&minted_id, continued_words.map(|words| words.messages))
                 .await
         {
+            drop(publication);
             let failed = ProviderSessionError::ResumedRuns { session_id, cause };
             self.deps.binding_cursors.forget_binding(&minted_id);
             return Err(after_carried(if opening {
@@ -644,6 +646,7 @@ impl ProviderSessions {
                 .release_marks(self.take_handed_continue(&minted_id))
                 .await
         {
+            drop(publication);
             let unreleased = ProviderSessionError::OrphanedAnswers { session_id, cause };
             self.deps.binding_cursors.forget_binding(&minted_id);
             // A process this relaunch brought up is closed, as one whose runs were not taken is.
@@ -654,9 +657,7 @@ impl ProviderSessions {
             });
         }
         let named_run_ids = runs.iter().map(|run| run.run_id).collect();
-        // Each run the resume named is settled before the binding is recorded, so none goes live
-        // on the resumed process ahead of its settlement. A failure from here on gives nothing
-        // back: a continue the lead did not take was given back above, and one it took reached it.
+        // Settle resumed runs before publishing. Any unclaimed continue was returned above.
         let taken = if runs_settled {
             Ok(())
         } else {
@@ -671,6 +672,7 @@ impl ProviderSessions {
         let is_binding_recorded = binding_id == minted_id;
         if is_binding_recorded {
             if let Err(untaken) = taken {
+                drop(publication);
                 self.deps.binding_cursors.forget_binding(&minted_id);
                 return Err(after_carried(
                     close_unrecorded(driver.as_ref(), session_id, untaken).await,
@@ -694,6 +696,7 @@ impl ProviderSessions {
                     left_conversations,
                 })
                 .await;
+            drop(publication);
             if let Err(unrecorded) = recorded {
                 return Err(after_carried(
                     close_unrecorded(driver.as_ref(), session_id, unrecorded.into()).await,
@@ -702,8 +705,7 @@ impl ProviderSessions {
             self.reattach_helpers(driver.as_ref(), session_id, live_helper_runs)
                 .await;
         } else {
-            // A process already up answered on the binding that brought it up, which has its
-            // cursor and its row, and whichever relaunch brought it up re-attached its helpers.
+            // The previous relaunch already recorded this live process and its helpers.
             self.deps.binding_cursors.forget_binding(&minted_id);
             taken.map_err(after_carried)?;
         }

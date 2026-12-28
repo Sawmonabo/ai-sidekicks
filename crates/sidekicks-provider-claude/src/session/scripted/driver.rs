@@ -611,6 +611,7 @@ pub(crate) fn end_turn_of(
 /// A create of `session_id` at Ask on `opus` in Build, with nothing else asked for.
 pub(crate) fn create_params(session_id: SessionId) -> CreateSessionParams {
     CreateSessionParams {
+        opening: None,
         session_id,
         agent_id: new_agent_id(),
         config: Map::new(),
@@ -641,6 +642,7 @@ pub(crate) fn create_params(session_id: SessionId) -> CreateSessionParams {
 /// with no run in progress and nothing else asked for.
 pub(crate) fn resume_params(session_id: SessionId) -> ResumeSessionParams {
     ResumeSessionParams {
+        admission: None,
         session_id,
         binding_id: mint_runtime_binding_id(),
         agent_id: new_agent_id(),

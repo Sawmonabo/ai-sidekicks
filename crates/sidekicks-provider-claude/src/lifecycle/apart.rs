@@ -86,7 +86,7 @@ impl ClaudeDriver {
         let session_id = params.session.session_id;
         let run_id = params.run_id;
         let initial_goal = params.goal.clone();
-        let admission = Arc::clone(&params.admission);
+        let admission = params.opening.admission.clone();
         let resolver = self
             .sources
             .ports
@@ -167,7 +167,7 @@ impl ClaudeDriver {
                             .establishment
                             .resume(params, ClaudeResumedConversation::Agent(Arc::clone(&mark)))
                             .await?;
-                        let _ = admission.set(Box::new(mark));
+                        admission.hold(mark);
                         resumed_agent_handle(handle, answer.result)?
                     }
                 };

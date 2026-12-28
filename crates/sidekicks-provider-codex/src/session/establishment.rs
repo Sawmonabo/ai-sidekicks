@@ -11,7 +11,6 @@ use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
-use sidekicks_provider::driver::agent_run::AgentOpeningAdmission;
 use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
@@ -460,7 +459,7 @@ impl CodexSessionEstablishment {
             &claim,
         );
         let start_service = &service;
-        let (reply, hooks, compaction, deferred_speed, realtime_model, _payer) =
+        let (reply, hooks, compaction, deferred_speed, realtime_model, payer) =
             send_with_stale_name_resend(
                 start_connection,
                 &settings.working_directory,
@@ -537,8 +536,7 @@ impl CodexSessionEstablishment {
             service: Arc::clone(&service),
             inbound,
             thread_id: thread.id.clone(),
-            // Named by the session's first run.
-            binding_id: None,
+            binding_id: params.opening.as_ref().map(|binding| binding.id.clone()),
             provider_account_id: params.provider_account_id.clone(),
             turn_boundaries: Vec::new(),
             thread_settings: settings,
@@ -618,6 +616,9 @@ impl CodexSessionEstablishment {
                 return Err(error);
             }
         };
+        if let Some(opening) = &params.opening {
+            opening.admission.hold(payer);
+        }
         record.note_running_profile(fallback);
         environment.keep();
         // `id` is the resume key; `sessionId` groups a thread tree, so the two differ.
@@ -854,18 +855,6 @@ impl CodexSessionEstablishment {
 }
 
 impl CodexEstablishedSession {
-    /// Keep this payer from attachment until the queue records the agent binding.
-    pub(crate) fn hold_agent_payer(
-        &self,
-        admission: &AgentOpeningAdmission,
-    ) -> Result<(), CodexError> {
-        let service = &self.record.service;
-        let dial = service.connection()?;
-        let lease = service.hold_payer(&self.record.provider_account_id, &dial)?;
-        let _ = admission.set(Box::new(lease));
-        Ok(())
-    }
-
     /// Take the steer to send once the adopted conversation's task runs.
     pub(crate) fn take_answer_steer(&mut self) -> Option<CodexAnswerSteer> {
         self.answer_steer.take()

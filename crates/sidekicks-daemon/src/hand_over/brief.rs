@@ -434,6 +434,7 @@ pub(crate) mod tests {
             session_id,
             binding_id: mint_runtime_binding_id(),
             resume: ResumeSessionParams {
+                admission: None,
                 session_id,
                 binding_id: mint_runtime_binding_id(),
                 agent_id: AgentId::new(&mint_uuid_v7().to_string())
