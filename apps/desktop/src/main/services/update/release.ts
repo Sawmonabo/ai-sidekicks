@@ -107,8 +107,9 @@ export async function readRecord(
   userData: string,
   installed: string,
   system: MainOperatingSystem,
+  destination: string,
 ): Promise<UpdateRecord | undefined> {
-  const file = await recordFile(userData, system);
+  const file = recordFile(userData, system, destination);
   const entry = readOwnedPath(file, "privateFile");
   if (entry === undefined || entry.size > BigInt(MAX_RECORD_BYTES)) return undefined;
   let stored: unknown;
@@ -155,19 +156,25 @@ export async function saveRecord(
   record: UpdateRecord,
   system: MainOperatingSystem,
 ): Promise<void> {
-  return writeOwnerOnlyJsonFile(await recordFile(userData, system), record, system);
+  return writeOwnerOnlyJsonFile(await currentRecordFile(userData, system), record, system);
 }
 
 /** Only the running matching release supersedes its pending install record. */
 export async function clearRecord(userData: string, system: MainOperatingSystem): Promise<void> {
-  const file = await recordFile(userData, system);
+  const file = await currentRecordFile(userData, system);
   if (readOwnedPath(file, "privateFile")) await unlink(file);
 }
 
-// Two installations may share a profile and even a version. Resolve the same
-// destination on either side of a swap, including before a copy has been made.
-async function recordFile(userData: string, system: MainOperatingSystem): Promise<string> {
+// Require a fresh destination check before changing a receipt.
+async function currentRecordFile(userData: string, system: MainOperatingSystem): Promise<string> {
   const target = await system.installRecovery.destination();
+  if (target === undefined) throw new Error("The installed app could not be located.");
+  return recordFile(userData, system, target);
+}
+
+// Two installations may share a profile and even a version. Use the same
+// destination on either side of a swap, including before a copy has been made.
+function recordFile(userData: string, system: MainOperatingSystem, target: string): string {
   const key = createHash("sha256")
     .update(JSON.stringify([system.platform, process.arch, target]))
     .digest("hex");

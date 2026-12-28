@@ -17,28 +17,9 @@ import {
 const FUSE_SUPER_MAGIC = 0x65735546;
 const RENAME_EXCHANGE = 2;
 
-/** Check the actual mount before the updater can use APPIMAGE for differential downloads. */
-export async function installedAppImage(): Promise<string | undefined> {
-  const image = process.env["APPIMAGE"];
-  const mount = path.dirname(process.execPath);
-  if (
-    !image ||
-    !path.isAbsolute(image) ||
-    process.env["APPDIR"] !== mount ||
-    path.dirname(process.resourcesPath) !== mount ||
-    (await statfs(mount)).type !== FUSE_SUPER_MAGIC ||
-    (await realpath(image)) !== image
-  )
-    return undefined;
-  const directory = readOwnedPath(path.dirname(image), "folder");
-  if (!directory || (directory.mode & 0o022n) !== 0n || !readOwnedPath(image, "executable"))
-    return undefined;
-  return image;
-}
-
 /** Keep the original filename and always exchange on the outer image's own volume. */
 export const linuxInstallRecovery: InstallRecovery = {
-  destination: requiredImage,
+  destination: installedAppImage,
 
   async keepPreviousInstall(copyId, staged) {
     const { image, copy } = await imagePaths(copyId);
@@ -85,6 +66,25 @@ export const linuxInstallRecovery: InstallRecovery = {
     await discardArtifact((await imagePaths(copyId)).copy);
   },
 };
+
+// Verify the mount and outer image independently of the package marker and update feed.
+async function installedAppImage(): Promise<string | undefined> {
+  const image = process.env["APPIMAGE"];
+  const mount = path.dirname(process.execPath);
+  if (
+    !image ||
+    !path.isAbsolute(image) ||
+    process.env["APPDIR"] !== mount ||
+    path.dirname(process.resourcesPath) !== mount ||
+    (await statfs(mount)).type !== FUSE_SUPER_MAGIC ||
+    (await realpath(image)) !== image
+  )
+    return undefined;
+  const directory = readOwnedPath(path.dirname(image), "folder");
+  if (!directory || (directory.mode & 0o022n) !== 0n || !readOwnedPath(image, "executable"))
+    return undefined;
+  return image;
+}
 
 async function requiredImage(): Promise<string> {
   const image = await installedAppImage();

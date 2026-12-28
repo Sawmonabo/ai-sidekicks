@@ -14,7 +14,7 @@ import { isMissingPath } from "../services/missing-path.js";
 import { type MainOperatingSystem, type ReadInstallerUpdate, WAKE_HELPER } from "./contract.js";
 import { DAEMON_OPERATING_SYSTEMS } from "./detached.js";
 import { pcMainOperatingSystem } from "./pc.js";
-import { installedAppImage, linuxInstallRecovery } from "./update/linux.js";
+import { linuxInstallRecovery } from "./update/linux.js";
 import { frontmostWindow } from "./window-order/linux.js";
 
 /** Linux: what it shares with Windows, and a rename that needs its folder flushed to reach disk. */
@@ -44,12 +44,10 @@ async function updateBlock(
   // Package managers verify their own repository. Never invoke a standalone package installer.
   if (!readInstaller) return { kind: "noUpdater" };
   const installer = await readInstaller();
-  if (installer !== null) {
-    return installer.command
-      ? { kind: "packageManager", command: installer.command }
-      : { kind: "noUpdater" };
-  }
-  return (await installedAppImage()) ? undefined : { kind: "noUpdater" };
+  if (installer === null) return undefined;
+  return installer.command
+    ? { kind: "packageManager", command: installer.command }
+    : { kind: "noUpdater" };
 }
 
 function usesWayland(): boolean {

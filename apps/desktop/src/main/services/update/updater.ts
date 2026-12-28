@@ -5,7 +5,7 @@ import path from "node:path";
 import { app } from "electron";
 import type { AppUpdater, UpdateDownloadedEvent } from "electron-updater";
 import type { AppUpdateReply } from "@ai-sidekicks/contracts/release-manifest";
-import type { UpdateFailedStep, UpdateState } from "#shared/preload-api.js";
+import type { UpdateFailedStep, UpdateSelfBlock, UpdateState } from "#shared/preload-api.js";
 import { describeFailure } from "#shared/failure-message.js";
 import {
   PendingRelaunch,
@@ -41,6 +41,7 @@ export class AppUpdates {
   #stopRecoveryWatch: (() => void) | undefined;
   #pending: string | undefined;
   #state: UpdateState = { status: "idle" };
+  #blocked: UpdateSelfBlock | undefined;
   #feed: AppUpdater | undefined;
   #selected: Release | undefined;
   #staged: { release: Release; event: UpdateDownloadedEvent; check: () => void } | undefined;
@@ -59,26 +60,29 @@ export class AppUpdates {
     readInstaller: ReadInstallerUpdate | undefined,
   ): Promise<AppUpdates> {
     const updates = new AppUpdates(options);
+    if (!app.isPackaged || app.commandLine.hasSwitch("user-data-dir")) {
+      updates.#unavailable();
+      return updates;
+    }
+    // A missing helper or unreadable package marker blocks new downloads. Neither
+    // can settle a replacement whose service still needs to prove it can start.
     try {
-      const blocked =
-        !app.isPackaged || app.commandLine.hasSwitch("user-data-dir")
-          ? NO_UPDATER
-          : await options.system.updateBlock?.(readInstaller);
-      if (blocked !== undefined) {
-        updates.#show({ status: "unavailable", cannotUpdateItself: blocked });
-      } else {
-        // A replacement may have lost its feed. Keep supervision and recovery
-        // for this destination even when no new update can be offered.
+      updates.#blocked = await options.system.updateBlock?.(readInstaller);
+    } catch (failure) {
+      options.log.write({ level: "error", source: SOURCE, message: describeFailure(failure) });
+      updates.#blocked = NO_UPDATER;
+    }
+    try {
+      const destination = await options.system.installRecovery.destination();
+      if (destination !== undefined) {
         const version = app.getVersion();
-        updates.#record = await readRecord(updates.#userData, version, options.system);
+        updates.#record = await readRecord(updates.#userData, version, options.system, destination);
         updates.#pending = updates.#record?.staged?.version;
         const install = updates.#record?.install;
         updates.#recovering =
           install !== undefined && (install.from !== version || install.phase !== "rolledBack");
-        if (!(await hasPackagedFeed())) {
-          updates.#show({ status: "unavailable", cannotUpdateItself: NO_UPDATER });
-          return updates;
-        }
+      }
+      if (destination !== undefined && !updates.#blocked && (await hasPackagedFeed())) {
         // CJS exposes autoUpdater through a lazy getter on its default export.
         const { default: library } = await import("electron-updater");
         const feed = library.autoUpdater;
@@ -97,8 +101,9 @@ export class AppUpdates {
       }
     } catch (failure) {
       options.log.write({ level: "error", source: SOURCE, message: describeFailure(failure) });
-      updates.#show({ status: "unavailable", cannotUpdateItself: NO_UPDATER });
+      updates.#feed = undefined;
     }
+    if (!updates.#feed) updates.#unavailable();
     return updates;
   }
 
@@ -247,7 +252,7 @@ export class AppUpdates {
       this.#record = await finishInstall(record, desktop, this.#options.system, retry, restoring);
       this.#recovering = false;
       if (!this.#feed) {
-        this.#show({ status: "unavailable", cannotUpdateItself: NO_UPDATER });
+        this.#unavailable();
       } else if (this.#record?.install?.phase === "rolledBack") {
         this.#show({ status: "rolledBack", version: record.latest.version });
       } else if (this.#record) {
@@ -419,6 +424,10 @@ export class AppUpdates {
         : { status: "available", version, releasedAt },
       release,
     );
+  }
+
+  #unavailable(): void {
+    this.#show({ status: "unavailable", cannotUpdateItself: this.#blocked ?? NO_UPDATER });
   }
 
   #show(state: UpdateState, release?: Release): void {

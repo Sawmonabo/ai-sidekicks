@@ -95,8 +95,8 @@ export type PreparedRestore = () => void | Promise<void>;
 
 /** A previous installation, kept privately until the replacement service answers. */
 export interface InstallRecovery {
-  /** The canonical destination shared by the original and replacement app. */
-  destination(): Promise<string>;
+  /** The canonical destination on both sides of a swap. Absent for an unsupported install. */
+  destination(): Promise<string | undefined>;
   /** Retain the authenticated installation and bind this attempt to its destination. */
   keepPreviousInstall(
     copyId: string,
