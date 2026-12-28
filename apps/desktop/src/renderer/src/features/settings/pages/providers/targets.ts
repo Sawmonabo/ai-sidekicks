@@ -152,6 +152,41 @@ export function importControl(provider: ProviderId, heading: string): Required<S
 /** Heading shared by the registry and the list in each section. */
 export const ACCOUNT_HEADING = "Accounts";
 
+/** One searchable group per provider, separate from selecting an account now. */
+export function accountSwitchControls({ provider, name }: ProviderSection, accountCount: number) {
+  const panel = { id: `switching-${provider}`, label: "Account switching", heading: name };
+  const heading = `${name} › ${panel.label}`;
+  return {
+    panel,
+    enabled: {
+      id: `switch-automatically-${provider}`,
+      label: "Switch accounts automatically",
+      hint: "Changes the default when usage reaches either threshold",
+      heading,
+    },
+    accounts: {
+      id: `switch-accounts-${provider}`,
+      label: "Accounts to use",
+      hint:
+        accountCount === 0
+          ? "Sign in to two accounts with usage windows to switch automatically"
+          : accountCount === 1
+            ? "Sign in to another account with usage windows to switch automatically"
+            : "Include the default and at least one other account",
+      heading,
+    },
+    shortThreshold: { id: `switch-short-${provider}`, label: "Short window usage", heading },
+    weeklyThreshold: { id: `switch-weekly-${provider}`, label: "Weekly usage", heading },
+    preference: { id: `switch-preference-${provider}`, label: "Prefer", heading },
+    autoContinue: {
+      id: `continue-automatically-${provider}`,
+      label: "Continue chats automatically",
+      hint: "Sends “Continue” once after a usage limit clears or an account switch restores capacity",
+      heading,
+    },
+  } satisfies Record<string, SettingsControl>;
+}
+
 /** Prompt on the masked field for a new or replacement token. */
 export const TOKEN_PROMPT = "Paste the token you minted at the provider";
 
@@ -313,9 +348,11 @@ function controlsForSection(
   );
   if (!registry) return result;
   let hasAccounts = false;
+  let switchingCount = 0;
   for (const account of registry.accounts) {
     if (account.provider !== section.provider) continue;
     hasAccounts = true;
+    if (showsUsageControls(account, false)) switchingCount++;
     const { accountId, label } = account;
     const heading = `${section.name} › ${ACCOUNT_HEADING}`;
     result.push({ id: accountId, label, heading });
@@ -339,6 +376,7 @@ function controlsForSection(
   result.push(
     registrationControl(section, hasAccounts),
     tokenControl(section.provider, section.name),
+    ...Object.values(accountSwitchControls(section, switchingCount)),
   );
   return result;
 }

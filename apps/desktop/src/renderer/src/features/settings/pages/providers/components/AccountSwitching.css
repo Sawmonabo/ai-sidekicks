@@ -1,0 +1,13 @@
+.meridian-settings-switch-threshold {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  inline-size: min(100%, 28ch);
+  font-size: var(--meridian-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-settings-switch-threshold > span {
+  min-inline-size: 5ch;
+  text-align: end;
+}

@@ -74,6 +74,10 @@
   min-inline-size: 0;
 }
 
+.meridian-accounts__registration + .meridian-settings-provider__disclosure {
+  margin-block-start: var(--meridian-space-3);
+}
+
 .meridian-settings-provider__disclosure {
   min-inline-size: 0;
 }

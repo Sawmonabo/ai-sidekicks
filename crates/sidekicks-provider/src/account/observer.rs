@@ -14,9 +14,8 @@
 //!   reported with it on the account's row.
 //! - The stored health: an answer with figures reads signed in and takes the account off the
 //!   ladder; a sign-in gone reads `reauthRequired`; a home with nothing at its path reads
-//!   `homeMissing`, no read run; a refused read climbs the ladder; a sign-in refused on the way
-//!   to the answer, or the second read in a row with no answer, reads `indeterminate`; anything
-//!   else stores nothing, so no failed read reads as a reading.
+//!   `homeMissing`, no read run; only a throttled read climbs the ladder. A sign-in refused
+//!   before the answer or a second unanswered read in a row reads `indeterminate`.
 //! - `Check now` and a switch refreshing a lost login write as the probe. A switch never
 //!   asks for a paid token read. Background and inconclusive reads never move the generation.
 //! - Each read that rewrote the account's row publishes the account as it now reads.
@@ -76,6 +75,9 @@ pub mod test_ports;
 mod token_read;
 mod window_start;
 pub mod window_store;
+
+pub use crate::account::registry::read_hold::query_read_hold;
+pub use schedule::OBSERVATION_INTERVAL;
 
 /// The deadline for an account status or limits read, including a window-start turn.
 pub(super) const READ_BOUND: Duration = Duration::from_mins(1);
@@ -215,6 +217,7 @@ enum ReadAsker {
 struct AccountMemory {
     generation: Option<CredentialGeneration>,
     last: Option<AccountReading>,
+    failed_at: Option<(CredentialGeneration, WireInstant)>,
     unanswered_in_a_row: u32,
 }
 
@@ -756,26 +759,23 @@ impl ObserverShared {
                 0,
             ),
             Some(ProviderObservation::OutOfScope) => (None, 0),
-            Some(ProviderObservation::RefusedInBand) => {
+            Some(ProviderObservation::Throttled { retry_after }) => {
                 // The first refusal can leave health unchanged. Withdraw the affected
                 // wakes here even if the caller no longer waits for this home flight.
                 let _publication = self.registry.publication().await;
-                let hold = ladder::climb(&self.registry, account_id, now).await?;
+                let hold = ladder::climb(&self.registry, account, now, *retry_after).await?;
                 self.windows.apply_hold(account_id, &hold);
                 Arc::clone(self).spawn_wake_update();
                 let in_a_row = (unanswered_before + 1).max(hold.rung);
                 (indeterminate_after(in_a_row), in_a_row)
             }
-            Some(ProviderObservation::SignInRefusedBeforeAnswer) => {
-                ladder::climb(&self.registry, account_id, now).await?;
-                (
-                    Some((
-                        ProviderAccountHealthState::Indeterminate,
-                        HealthObserver::Background,
-                    )),
-                    unanswered_before + 1,
-                )
-            }
+            Some(ProviderObservation::SignInRefusedBeforeAnswer) => (
+                Some((
+                    ProviderAccountHealthState::Indeterminate,
+                    HealthObserver::Background,
+                )),
+                unanswered_before + 1,
+            ),
             Some(ProviderObservation::Unanswered) | None => {
                 let in_a_row = unanswered_before + 1;
                 (indeterminate_after(in_a_row), in_a_row)
@@ -829,18 +829,20 @@ impl ObserverShared {
             if let Some(ProviderObservation::Figures(figures)) = &reading.observation {
                 self.store_figures(account, generation, figures, &reading.read_at)
                     .await?;
-                self.registry.clear_read_hold(account_id).await?;
+                self.registry
+                    .clear_read_hold(account_id, generation)
+                    .await?;
             }
             Ok::<_, ProviderAccountObserverError>(())
         }
         .await;
-        if figures.is_ok() {
-            let mut accounts = lock(&self.accounts);
-            let memory = accounts.entry(account_id.clone()).or_default();
-            memory.generation = Some(generation);
-            memory.last = Some(reading.clone());
-            memory.unanswered_in_a_row = unanswered_in_a_row;
-        }
+        self.remember(
+            account_id,
+            generation,
+            reading,
+            unanswered_in_a_row,
+            figures.is_ok(),
+        );
         if let Some((state, _)) = stored {
             // A concurrent settings edit can publish the new health before these figures land.
             // Keep the crossing from the observation itself, taken under the home's hold.

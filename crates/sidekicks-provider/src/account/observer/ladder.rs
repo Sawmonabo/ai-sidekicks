@@ -1,7 +1,5 @@
-//! The limits read's throttle ladder: a read the provider refuses holds the account for ten
-//! minutes, then twenty, forty and an hour for each refusal in a row, and an answered read takes it
-//! off. The place is read from the account's row at each decision and never kept in memory, so a
-//! restart resumes a hold where it stood.
+//! A throttle holds the account for the provider's delay or, when absent, ten minutes,
+//! then twenty, forty and an hour. The account row keeps the hold across restarts.
 
 use std::time::{Duration, SystemTime};
 
@@ -9,8 +7,8 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::instant::WireInstant;
 
 use crate::account::errors::ProviderAccountRegistryError;
-use crate::account::registry::ProviderAccountRegistry;
 use crate::account::registry::read_hold::ReadHold;
+use crate::account::registry::{ProviderAccountRegistry, RegisteredAccount};
 
 // How long each rung holds, the last one for every rung past it.
 const READ_HOLD_STEPS: [Duration; 4] = [
@@ -35,17 +33,24 @@ pub(super) async fn hold_in_force(
     }))
 }
 
-/// Puts `account_id` one rung up, held from `now` for its new rung's step, and answers its new
-/// place. Fails when the account cannot be written.
+/// Advance the original login's hold, using its own retry time when available.
+/// Fails when the account changed or cannot be written.
 pub(super) async fn climb(
     registry: &ProviderAccountRegistry,
-    account_id: &ProviderAccountId,
+    account: &RegisteredAccount,
     now: SystemTime,
+    retry_after: Option<Duration>,
 ) -> Result<ReadHold, ProviderAccountRegistryError> {
+    let advised = retry_after
+        .filter(|delay| !delay.is_zero())
+        .and_then(|delay| now.checked_add(delay))
+        .and_then(|until| jiff::Timestamp::try_from(until).ok())
+        .and_then(WireInstant::from_timestamp);
     registry
         .climb_read_hold(
-            account_id,
-            &READ_HOLD_STEPS.map(|step| wire_instant(now + step)),
+            account,
+            &READ_HOLD_STEPS
+                .map(|step| advised.clone().unwrap_or_else(|| wire_instant(now + step))),
         )
         .await
 }

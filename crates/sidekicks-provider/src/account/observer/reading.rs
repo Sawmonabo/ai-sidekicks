@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::{
-    ProviderAccountId, ProviderAccountNotification,
+    CredentialGeneration, ProviderAccountId, ProviderAccountNotification,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::file::run_on_blocking_thread;
@@ -33,6 +33,22 @@ const CHECK_NOW_FLOOR: Duration = Duration::from_mins(1);
 type ReadGate = ControlFlow<AccountReadAnswer, Option<AccountReading>>;
 
 impl super::ProviderAccountObserver {
+    /// A read of this login in this daemon failed at or after the saved observation.
+    /// Keep the old figure for display, but do not use it to move work to another login.
+    pub fn superseded(
+        &self,
+        account: &ProviderAccountId,
+        generation: CredentialGeneration,
+        at: &WireInstant,
+    ) -> bool {
+        lock(&self.shared.accounts)
+            .get(account)
+            .and_then(|memory| memory.failed_at.as_ref())
+            .is_some_and(|(login, failed)| {
+                *login == generation && failed.timestamp() >= at.timestamp()
+            })
+    }
+
     /// Resolve an usage action under the caller's account hold.
     /// Existing backoff applies, but a cached count cannot supply a detailed list.
     /// Fails on a missing account, a missing home or an unavailable registry.
@@ -57,6 +73,28 @@ impl super::ProviderAccountObserver {
 }
 
 impl ObserverShared {
+    /// Keep failed readings separate from the cached reply used by manual checks.
+    pub(super) fn remember(
+        &self,
+        account_id: &ProviderAccountId,
+        generation: CredentialGeneration,
+        reading: &AccountReading,
+        unanswered_in_a_row: u32,
+        recorded: bool,
+    ) {
+        let mut accounts = lock(&self.accounts);
+        let memory = accounts.entry(account_id.clone()).or_default();
+        // A later partial reading can refresh some windows while leaving others stale.
+        if !recorded || !matches!(reading.observation, Some(ProviderObservation::Figures(_))) {
+            memory.failed_at = Some((generation, reading.read_at.clone()));
+        }
+        if recorded {
+            memory.generation = Some(generation);
+            memory.last = Some(reading.clone());
+            memory.unanswered_in_a_row = unanswered_in_a_row;
+        }
+    }
+
     /// A count can arrive without windows. Publish that change without treating
     /// an otherwise unanswered read as a login or usage recovery.
     pub(super) async fn publish_reset_count(
@@ -161,9 +199,18 @@ impl ObserverShared {
             .reads
             .run_if_free(provider_account_id.clone(), move || {
                 async move {
+                    let generation = account.credential_generation;
                     let answer = shared
                         .take_reading(account, legs, asker, interval)
                         .await
+                        .inspect_err(|_| {
+                            // Home, transport or storage errors can abort before a reading is recorded.
+                            let failed = ladder::wire_instant(shared.wall_clock.now());
+                            lock(&shared.accounts)
+                                .entry(provider_account_id.clone())
+                                .or_default()
+                                .failed_at = Some((generation, failed));
+                        })
                         .map_err(Arc::new)?;
                     // The home's task can outlive all its askers. Reconcile the committed
                     // windows here, after the provider queue is released. A scheduled turn

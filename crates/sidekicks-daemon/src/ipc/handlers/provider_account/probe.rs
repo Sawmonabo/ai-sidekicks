@@ -67,7 +67,7 @@ pub(super) fn register_provider_account_probe(
                             ProviderAccountProbeOutcome::Unavailable
                         }
                         Some(
-                            ProviderObservation::RefusedInBand
+                            ProviderObservation::Throttled { .. }
                             | ProviderObservation::SignInRefusedBeforeAnswer
                             | ProviderObservation::Unanswered,
                         )

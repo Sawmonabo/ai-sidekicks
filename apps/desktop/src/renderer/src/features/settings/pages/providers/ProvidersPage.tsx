@@ -12,6 +12,8 @@ import type { ProviderWakeHelperState } from "@ai-sidekicks/contracts/provider/a
 import type { SettingsPageContext } from "#renderer/features/settings/types.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { AccountMaintenance } from "./components/AccountMaintenance.js";
+import { AccountSwitching } from "./components/AccountSwitching.js";
+import { TerminalSignIn } from "./components/TerminalSignIn.js";
 import type { ProviderAccountSignInRequest } from "@ai-sidekicks/contracts/provider/account/sign-in";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -376,6 +378,7 @@ export function ProvidersPage(props: {
                     className="meridian-accounts__registration"
                     aria-label="Register an account"
                   >
+                    <TerminalSignIn provider={provider} accounts={accounts} />
                     {renderSignIn(
                       { provider },
                       alias && !accountTarget ? { ...registration, id: alias } : registration,
@@ -397,6 +400,11 @@ export function ProvidersPage(props: {
                         />
                       )}
                   </div>
+                  <AccountSwitching
+                    section={section}
+                    accounts={accounts}
+                    preferences={props.preferences}
+                  />
                 </>
               )}
             </div>

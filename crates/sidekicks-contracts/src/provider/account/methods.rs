@@ -1,8 +1,5 @@
-//! The `provider.account.*` methods not in the sign-in module (update, delete, current update,
-//! probe, memory import, usage and resets) and the namespace's method table. A credential crosses these
-//! methods on one input, the register request's token, and on no output; a refusal of a supplied
-//! token names the condition that failed and never quotes the value. Each usage action names the registration
-//! generation whose allowance the person selected.
+//! Account discovery, management, usage and the namespace's method table.
+//! Only the register request takes a credential. No result echoes it.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,8 +11,10 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::provider::account::record::readiness::ProviderCredentialRemedy;
 use crate::provider::account::record::{
-    BillingMode, CredentialGeneration, DisplayLabel, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
-    ProviderAccount, ProviderAccountHealthState, ProviderAccountId, ProviderAccountListRequest,
+    BillingMode, CredentialGeneration, DisplayLabel, PROVIDER_ACCOUNT_EMAIL_MAX_LEN,
+    PROVIDER_ACCOUNT_ORG_ID_MAX_LEN, PROVIDER_ACCOUNT_ORG_NAME_MAX_LEN,
+    PROVIDER_ACCOUNT_PLAN_MAX_LEN, PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccount,
+    ProviderAccountHealthState, ProviderAccountId, ProviderAccountListRequest,
     ProviderAccountListResponse, ProviderAccountMemoryImportOutcome, ProviderAccountNotification,
     ProviderAccountUsageWindow,
 };
@@ -28,6 +27,7 @@ use crate::provider::account::sign_in::{
 };
 use crate::provider::declaration::{ProviderDeclarationText, ProviderValueText};
 use crate::provider::id::ProviderId;
+use crate::provider::settings::ProviderRequest;
 use crate::session::cost::UsdMicros;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -62,6 +62,50 @@ ts_constants! {
     /// All applicable folders of this provider have already been imported.
     PROVIDER_ACCOUNT_MEMORY_ALREADY_IMPORTED_CODE =
         RefusalCode::ProviderAccountMemoryAlreadyImported;
+}
+
+/// The terminal's native sign-in on this machine. Discovery grants no access.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[garde(allow_unvalidated)]
+pub enum ProviderAccountDiscoverResponse {
+    /// No supported terminal sign-in could be read.
+    Unavailable {},
+    /// Missing identity fields or multiple registrations prevent a unique match.
+    Ambiguous {},
+    /// The saved account for this identity. Its own health still decides access.
+    Matched {
+        /// The managed registration.
+        provider_account_id: ProviderAccountId,
+    },
+    /// The provider identified a new user and workspace for interactive sign-in.
+    Candidate {
+        /// The email on the terminal profile.
+        email: FreeFormText<PROVIDER_ACCOUNT_EMAIL_MAX_LEN>,
+        /// The provider's workspace or organization identifier.
+        org_id: FreeFormText<PROVIDER_ACCOUNT_ORG_ID_MAX_LEN>,
+        /// The provider's display name for the workspace.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_ACCOUNT_ORG_NAME_MAX_LEN>")]
+        org_name: Option<FreeFormText<PROVIDER_ACCOUNT_ORG_NAME_MAX_LEN>>,
+        /// The subscription name, where reported.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FreeFormText<PROVIDER_ACCOUNT_PLAN_MAX_LEN>")]
+        plan: Option<FreeFormText<PROVIDER_ACCOUNT_PLAN_MAX_LEN>>,
+    },
 }
 
 /// Edits an account's descriptive settings; an omitted member is unchanged. The provider, the
@@ -596,6 +640,13 @@ pub struct ProviderAccountUsageListResponse {
 methods! {
     /// Every `provider.account.*` method: its name, how it answers, and its shapes.
     pub const PROVIDER_ACCOUNT_METHOD_DESCRIPTORS = [
+        /// Compare the local terminal sign-in with saved accounts without changing either.
+        ProviderAccountDiscover = query "provider.account.discover" {
+            mutating: false,
+            params: ProviderRequest,
+            result: ProviderAccountDiscoverResponse,
+            refusals: [ProviderNotFound, ProviderAccountPermissionDenied],
+        },
         /// Reads the accounts, their quota readings and each provider's readiness.
         ProviderAccountList = query "provider.account.list" {
             mutating: false,
@@ -799,9 +850,9 @@ methods! {
 /// The TypeScript module of the account methods.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "provider/account/methods",
-    doc: "The `provider.account.*` methods not in the sign-in module (update, delete, current \
-          update, probe, memory import, usage and resets) and the namespace's method table.",
+    doc: "Account discovery, management, usage and the namespace's method table.",
     definitions: &[
+        Definition::read::<ProviderAccountDiscoverResponse>(),
         Definition::read::<ProviderAccountUpdateRequest>(),
         Definition::read::<ProviderWakeHelperState>(),
         Definition::read::<ProviderAccountUpdateResponse>(),

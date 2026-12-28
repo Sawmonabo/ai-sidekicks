@@ -6,8 +6,8 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use rusqlite::types::{Type, Value};
-use rusqlite::{OptionalExtension, Row};
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use rusqlite::{Connection, OptionalExtension, Row};
+use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{
@@ -15,8 +15,9 @@ use sidekicks_store::database::statement::{
 };
 use sidekicks_store::database::stored_column::optional_text_column;
 
-use super::ProviderAccountRegistry;
+use super::{ProviderAccountRegistry, RegisteredAccount};
 use crate::account::errors::ProviderAccountRegistryError;
+use crate::account::usage_turns::credential_generation_binding;
 
 const SELECT_READ_HOLD_SQL: &str = "
   SELECT read_hold_rung, read_held_until
@@ -36,7 +37,7 @@ static CLIMB_READ_HOLD_SQL: LazyLock<String> = LazyLock::new(|| {
                              ELSE @hold_4
                            END,
          updated_at = {DATABASE_NOW_SQL}
-   WHERE account_id = @account_id AND removal_intent = 0
+   WHERE account_id = @account_id AND credential_generation = @generation AND removal_intent = 0
   RETURNING read_hold_rung, read_held_until"
     )
 });
@@ -46,7 +47,7 @@ static CLEAR_READ_HOLD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET read_hold_rung = 0, read_held_until = NULL, updated_at = {DATABASE_NOW_SQL}
-   WHERE account_id = @account_id
+   WHERE account_id = @account_id AND credential_generation = @generation
      AND (read_hold_rung != 0 OR read_held_until IS NOT NULL)"
     )
 });
@@ -61,6 +62,21 @@ pub(crate) struct ReadHold {
     pub(crate) held_until: Option<WireInstant>,
 }
 
+/// The existing limits hold in the same snapshot as the account's usage windows.
+/// Fails if the account is absent, being removed or cannot be read.
+pub fn query_read_hold(
+    reader: &Connection,
+    account_id: &ProviderAccountId,
+) -> rusqlite::Result<Option<WireInstant>> {
+    Ok(query_ladder(reader, account_id)?.held_until)
+}
+
+fn query_ladder(reader: &Connection, account_id: &ProviderAccountId) -> rusqlite::Result<ReadHold> {
+    reader
+        .prepare_cached(SELECT_READ_HOLD_SQL)?
+        .query_row([account_id.as_str()], read_hold)
+}
+
 impl ProviderAccountRegistry {
     /// `account_id`'s place on the read's throttle ladder. Fails with
     /// [`ProviderAccountRegistryError::NotFound`] for an account not registered or being removed.
@@ -70,22 +86,20 @@ impl ProviderAccountRegistry {
     ) -> Result<ReadHold, ProviderAccountRegistryError> {
         self.reads
             .read(ReadLength::Short, move |connection| {
-                connection
-                    .prepare_cached(SELECT_READ_HOLD_SQL)?
-                    .query_row([account_id.as_str()], read_hold)
+                query_ladder(connection, &account_id)
                     .optional()?
                     .ok_or(ProviderAccountRegistryError::NotFound)
             })
             .await
     }
 
-    /// Puts `account_id` one rung up the read's throttle ladder, held until `hold_ends[n - 1]`
+    /// Puts `account` one rung up the read's throttle ladder, held until `hold_ends[n - 1]`
     /// where `n` is its new rung, the last entry for every rung past the fourth, in one statement,
     /// and answers its new place. Fails with [`ProviderAccountRegistryError::NotFound`] for an
     /// account not registered or being removed.
     pub(in crate::account) async fn climb_read_hold(
         &self,
-        account_id: &ProviderAccountId,
+        account: &RegisteredAccount,
         hold_ends: &[WireInstant; 4],
     ) -> Result<ReadHold, ProviderAccountRegistryError> {
         let [first, second, third, fourth] = hold_ends;
@@ -93,7 +107,8 @@ impl ProviderAccountRegistry {
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(CLIMB_READ_HOLD_SQL.as_str()),
                 bindings: StatementBindings::Named(vec![
-                    text_binding("@account_id", account_id.as_str()),
+                    text_binding("@account_id", account.account_id.as_str()),
+                    credential_generation_binding("@generation", account.credential_generation),
                     text_binding("@hold_1", first.as_str()),
                     text_binding("@hold_2", second.as_str()),
                     text_binding("@hold_3", third.as_str()),
@@ -110,13 +125,14 @@ impl ProviderAccountRegistry {
     pub(in crate::account) async fn clear_read_hold(
         &self,
         account_id: &ProviderAccountId,
+        generation: CredentialGeneration,
     ) -> Result<(), ProviderAccountRegistryError> {
         self.write(vec![WriteStatement {
             sql: Cow::Borrowed(CLEAR_READ_HOLD_SQL.as_str()),
-            bindings: StatementBindings::Named(vec![text_binding(
-                "@account_id",
-                account_id.as_str(),
-            )]),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@account_id", account_id.as_str()),
+                credential_generation_binding("@generation", generation),
+            ]),
             expected_row_count: None,
         }])
         .await?;

@@ -5,6 +5,7 @@
 
 import {
   MACHINE_SETTINGS_DEFAULTS,
+  type AccountSwitchPolicy,
   type MachineSettings,
   type MachineSettingsChange,
   type MachineSettingsReading,
@@ -34,6 +35,7 @@ export type NotificationField =
 
 /** A refusal follows the control that sent the change even after the page reopens. */
 export interface MachineSettingsWriteRefusal extends Refusal {
+  readonly accountSwitching?: AccountSwitchPolicy;
   readonly backupField?: keyof MachineSettings["backup"];
   readonly notificationField?: NotificationField;
   readonly notificationKind?: NotificationKind;

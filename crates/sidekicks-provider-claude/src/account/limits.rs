@@ -14,7 +14,9 @@ use futures::future::BoxFuture;
 use jiff::Timestamp;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
-use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
+use sidekicks_contracts::provider::account::record::{
+    CredentialGeneration, ProviderAccountId, ProviderAccountUsageWindow,
+};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::wsl::guest_folders;
 use sidekicks_platforms::{Spawner, check_mount_path, entry_identity, file_facts_of, real_path};
@@ -22,6 +24,7 @@ use sidekicks_provider::account::read_folder::{ReadFolderSelection, compose_read
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ObservedAccountIdentity, ProviderAccountFigures, ProviderObservation, ProviderObserveLegs,
+    QuotaPeriod,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::rules::RuleFileRequest;
@@ -33,6 +36,7 @@ use zeroize::Zeroizing;
 
 use crate::DESCRIPTOR;
 use crate::account::ClaudeAccountLegs;
+use crate::capabilities::without_larger_window_mark;
 use crate::lifecycle::internal;
 use crate::rate_limit_windows::{ClaudeLimit, WEEKLY_SCOPED};
 use crate::session::errors::ClaudeSessionError;
@@ -170,7 +174,7 @@ async fn observe_claude_limits(
                         {
                             ProviderObservation::SignInRefusedBeforeAnswer
                         } else {
-                            ProviderObservation::RefusedInBand
+                            ProviderObservation::Unanswered
                         }
                     }
                     UsageReading::SignedOut => ProviderObservation::SignInGone { reason: None },
@@ -190,6 +194,33 @@ async fn observe_claude_limits(
 }
 
 impl ProviderObserveLegs for ClaudeAccountLegs {
+    fn terminal_identity(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<ObservedAccountIdentity>, DriverError>> {
+        Box::pin(super::discovery::terminal_identity(self))
+    }
+
+    fn quota_period(
+        &self,
+        window: &ProviderAccountUsageWindow,
+        model: &str,
+    ) -> Option<QuotaPeriod> {
+        match ClaudeLimit::from_id(window.limit_id.as_str())? {
+            ClaudeLimit::Session => Some(QuotaPeriod::Short),
+            ClaudeLimit::Weekly => Some(QuotaPeriod::Weekly),
+            ClaudeLimit::Model(name) => {
+                let model = without_larger_window_mark(model);
+                let family = model
+                    .strip_prefix("claude-")
+                    .and_then(|id| id.split('-').next());
+                (!name.is_empty()
+                    && (model.eq_ignore_ascii_case(name)
+                        || family.is_some_and(|family| family.eq_ignore_ascii_case(name))))
+                .then_some(QuotaPeriod::Weekly)
+            }
+        }
+    }
+
     fn observe(
         &self,
         provider_account_id: ProviderAccountId,

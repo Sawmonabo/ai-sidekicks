@@ -193,6 +193,7 @@ impl CodexRateLimitObservation {
         for (id, secondary) in supplied {
             if let Some(source) = self.windows_by_limit_id.get(&id) {
                 let target = selected.windows_by_limit_id.entry(id).or_default();
+                target.name.clone_from(&source.name);
                 if secondary {
                     target.secondary.clone_from(&source.secondary);
                 } else {
@@ -201,6 +202,18 @@ impl CodexRateLimitObservation {
             }
         }
         selected
+    }
+
+    /// The provider's exact model alias for an additional limit, when supplied.
+    pub(crate) fn model_alias(&self, id: &str) -> Option<&str> {
+        if id == CODEX_DEFAULT_LIMIT_ID {
+            return None;
+        }
+        self.windows_by_limit_id
+            .get(id)?
+            .name
+            .as_ref()
+            .map(ProviderToken::as_str)
     }
 
     /// Lays `pushed`, the pushes merged since a complete read was sent, over this read: each
@@ -390,10 +403,15 @@ impl CodexRateLimitObservation {
     /// alone never identifies the reason a request failed.
     pub(crate) fn reported_limit(&self) -> Option<CodexReportedLimit> {
         let reached = self.reached.as_ref()?;
+        // A sparse spend-control update may leave an older reached marker in the cache.
+        let windows = self.windows_by_limit_id.get(&reached.limit_id);
+        if reached.reached_type.as_str() == Some("rate_limit_reached")
+            && windows.is_some_and(|windows| windows.spend_control_reached == Some(true))
+        {
+            return None;
+        }
         // Only this limit's windows count. The earliest may lift while another still refuses.
-        let reset_boundary = self
-            .windows_by_limit_id
-            .get(&reached.limit_id)
+        let reset_boundary = windows
             .into_iter()
             .flat_map(|windows| [windows.primary.as_ref(), windows.secondary.as_ref()])
             .filter_map(read_codex_spent_window_reset_epoch_seconds)

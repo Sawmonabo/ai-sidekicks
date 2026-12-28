@@ -5,6 +5,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -17,7 +18,7 @@ use sidekicks_contracts::provider::account::record::{
     PROVIDER_ACCOUNT_EMAIL_MAX_LEN, PROVIDER_ACCOUNT_ORG_ID_MAX_LEN,
     PROVIDER_ACCOUNT_ORG_NAME_MAX_LEN, PROVIDER_ACCOUNT_PLAN_MAX_LEN,
     PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountHealthState, ProviderAccountId,
-    ProviderAuthMode,
+    ProviderAccountUsageWindow, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, PROVIDER_SIGN_IN_USER_CODE_MAX_LEN,
@@ -482,8 +483,11 @@ pub trait ProviderTokenStatusLegs: Send + Sync {
 pub enum ProviderObservation {
     /// The provider answered with the account's limits.
     Figures(ProviderAccountFigures),
-    /// The provider refused or throttled the read in its answer, so its last figures stand.
-    RefusedInBand,
+    /// The provider explicitly throttled this usage read. Only its own retry delay applies.
+    Throttled {
+        /// When absent the observer uses its normal backoff for this account.
+        retry_after: Option<Duration>,
+    },
     /// The provider refused the read in its answer after refusing the account's sign-in on the
     /// way to it, which cannot tell a sign-in revoked early from a throttle.
     SignInRefusedBeforeAnswer,
@@ -529,9 +533,34 @@ pub struct ObservedAccountIdentity {
     pub org_name: Option<FreeFormText<PROVIDER_ACCOUNT_ORG_NAME_MAX_LEN>>,
 }
 
-/// A provider's limits read of one account's home, the background observer's one read, run in the
-/// home the caller names and no other.
+/// The rolling allowance a provider confirms applies to a selected model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaPeriod {
+    /// The short usage window.
+    Short,
+    /// A weekly allowance, possibly scoped to a particular model.
+    Weekly,
+}
+
+/// A provider's account status and limits reads. Managed reads run only in the selected home.
 pub trait ProviderObserveLegs: Send + Sync {
+    /// Read the terminal's public identity without changing its login. An unavailable or
+    /// unnamed profile returns no identity. Fails if the provider read fails.
+    fn terminal_identity(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<ObservedAccountIdentity>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Match an account or model allowance. An unrelated or unknown meter cannot drive a switch.
+    fn quota_period(
+        &self,
+        _window: &ProviderAccountUsageWindow,
+        _model: &str,
+    ) -> Option<QuotaPeriod> {
+        None
+    }
+
     /// Shared ordering with a driver's concurrent quota pushes, where it tracks them.
     fn quota_filing(&self) -> Option<&dyn QuotaFiling> {
         None

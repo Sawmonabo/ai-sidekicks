@@ -5,7 +5,8 @@
 use jiff::Timestamp;
 use sidekicks_contracts::provider::account::label::plan_names_account;
 use sidekicks_contracts::provider::account::record::{
-    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAuthMode,
+    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAccountUsageWindow,
+    ProviderAuthMode,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -13,7 +14,7 @@ use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
-    ObservedAccountIdentity, ProviderAccountFigures, ProviderObservation,
+    ObservedAccountIdentity, ProviderAccountFigures, ProviderObservation, QuotaPeriod,
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::port::usage_sink::QuotaCoverage;
@@ -28,12 +29,10 @@ use crate::rate_limits::CodexRateLimitRead;
 use crate::service::home::{CodexHomeKind, CodexServiceHome, codex_account_home_kind};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
+use crate::usage_limit_signal::CODEX_DEFAULT_LIMIT_ID;
 
 /// Dead renewals in a row that read as a lost sign-in.
 const DEAD_RENEWALS_FOR_SIGN_IN_GONE: u8 = 2;
-
-// Codex includes the usage server's status only when the server answered.
-const CODEX_SIGN_IN_REFUSED_STATUS: &str = "failed: 401 Unauthorized;";
 
 // What the read on the home's service answered: its reply with the home's account read, or Codex's
 // refusal as judged by that read, and whether the usage server answered it by refusing the
@@ -70,6 +69,19 @@ pub(super) async fn observe_codex_limits(
     let token_home = matches!(home.kind, CodexHomeKind::Account(_)).then_some(&folders);
     let before = read_renewal(token_home).await?;
     let workspace = before.as_ref().and_then(|home| home.workspace.as_deref());
+    // A managed subscription's workspace is stable across provider-side label changes.
+    // A different workspace must come through sign-in before it can supply this slot's usage.
+    let expected = token_home
+        .and(registered.signed_in_at.as_ref())
+        .and(registered.observed_identity.org_id.as_ref())
+        .map(FreeFormText::as_str);
+    if expected
+        .zip(workspace)
+        .is_some_and(|(expected, actual)| expected != actual)
+    {
+        return Ok(ProviderObservation::Unanswered);
+    }
+    let workspace = workspace.or(expected);
     let read = {
         let held = legs
             .registry
@@ -89,6 +101,16 @@ pub(super) async fn observe_codex_limits(
             })
             .await?
     };
+    if let LimitsRead::Read {
+        account: CodexAccountReading::SignedIn { scope, .. },
+        ..
+    } = &read
+        && workspace
+            .zip(scope.account.as_deref())
+            .is_some_and(|(expected, actual)| expected != actual)
+    {
+        return Ok(ProviderObservation::Unanswered);
+    }
     let (observation, reset_credits, refusal) = match read {
         LimitsRead::Read { read, account } if !read.windows.is_empty() => (
             ProviderObservation::Figures(ProviderAccountFigures {
@@ -133,12 +155,13 @@ pub(super) async fn observe_codex_limits(
         }
         // Only a refusal of the sign-in the usage server answered judges the renewal; a read it
         // never answered leaves the count as it was.
-        (ProviderObservation::RefusedInBand | ProviderObservation::Unanswered, Some(message)) => {
+        (ProviderObservation::Unanswered, Some(message)) => {
             judge_renewal(legs, &registered, token_home, before, observation, &message).await
         }
-        (ProviderObservation::RefusedInBand | ProviderObservation::Unanswered, None)
+        (ProviderObservation::Unanswered, None)
         | (
             ProviderObservation::SignInRefusedBeforeAnswer
+            | ProviderObservation::Throttled { .. }
             | ProviderObservation::SignInGone { .. }
             | ProviderObservation::OutOfScope,
             _,
@@ -153,9 +176,17 @@ pub(super) fn name_account(
     plan: Option<String>,
     account: CodexAccountReading,
 ) -> ObservedAccountIdentity {
-    let (email, account_plan) = match account {
-        CodexAccountReading::SignedIn { email, plan, .. } => (email, plan),
-        CodexAccountReading::SignedOut | CodexAccountReading::Unreadable => (None, None),
+    let (email, account_plan, workspace, workspace_name) = match account {
+        CodexAccountReading::SignedIn {
+            email,
+            plan,
+            scope,
+            workspace_name,
+            ..
+        } => (email, plan, scope.account, workspace_name),
+        CodexAccountReading::SignedOut | CodexAccountReading::Unreadable => {
+            (None, None, None, None)
+        }
     };
     ObservedAccountIdentity {
         email: email.and_then(|email| FreeFormText::new(email).ok()),
@@ -164,7 +195,31 @@ pub(super) fn name_account(
             .chain(account_plan)
             .filter_map(|plan| FreeFormText::new(plan).ok())
             .min_by_key(|plan| !plan_names_account(plan.as_str())),
-        ..ObservedAccountIdentity::default()
+        org_id: workspace.and_then(|id| FreeFormText::new(id).ok()),
+        org_name: workspace_name.and_then(|name| FreeFormText::new(name).ok()),
+    }
+}
+
+/// An additional limit names its model by the exact alias Codex uses for that bucket.
+/// A missing duration or an unfamiliar period says nothing about the rolling allowance.
+pub(super) fn quota_period(
+    window: &ProviderAccountUsageWindow,
+    model: &str,
+) -> Option<QuotaPeriod> {
+    let id = window.limit_id.as_str();
+    if id != CODEX_DEFAULT_LIMIT_ID
+        && id != model
+        && !window
+            .label
+            .as_ref()
+            .is_some_and(|name| name.as_str() == model)
+    {
+        return None;
+    }
+    match window.window_mins?.get() {
+        300 => Some(QuotaPeriod::Short),
+        10_080 => Some(QuotaPeriod::Weekly),
+        _ => None,
     }
 }
 
@@ -252,6 +307,15 @@ async fn finish_limits_read(
             account: read_naming_account(service).await,
         }),
         Err(CodexError::ProviderRequest { message, .. }) => {
+            // Only the usage GET's status can delay this operation. The app server forwards
+            // the status and body, but omits HTTP headers including Retry-After.
+            let status = usage_status(&message);
+            if status == Some("429 Too Many Requests") {
+                return Ok(LimitsRead::Refused {
+                    observation: ProviderObservation::Throttled { retry_after: None },
+                    refusal: None,
+                });
+            }
             let account =
                 read_codex_account(&*service.connection()?, CODEX_ACCOUNT_READ_TIMEOUT).await?;
             Ok(LimitsRead::Refused {
@@ -262,16 +326,28 @@ async fn finish_limits_read(
                     {
                         ProviderObservation::OutOfScope
                     }
-                    CodexAccountReading::SignedIn { .. } => ProviderObservation::RefusedInBand,
-                    CodexAccountReading::Unreadable => ProviderObservation::Unanswered,
+                    CodexAccountReading::SignedIn { .. } | CodexAccountReading::Unreadable => {
+                        ProviderObservation::Unanswered
+                    }
                 },
-                refusal: message
-                    .contains(CODEX_SIGN_IN_REFUSED_STATUS)
-                    .then_some(message),
+                refusal: (status == Some("401 Unauthorized")).then_some(message),
             })
         }
         Err(error) => Err(error.into()),
     }
+}
+
+// Match the app server's precise backend envelope, excluding any text in the response body.
+fn usage_status(message: &str) -> Option<&str> {
+    let request = message.strip_prefix("failed to fetch codex rate limits: GET ")?;
+    let (url, failure) = request.split_once(" failed: ")?;
+    if url.contains(char::is_whitespace)
+        || !(url.ends_with("/wham/usage") || url.ends_with("/api/codex/usage"))
+    {
+        return None;
+    }
+    let (status, _) = failure.split_once("; content-type=")?;
+    Some(status)
 }
 
 // The account `service` names after its limits answered; a read that fails names no one, so the

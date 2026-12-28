@@ -225,6 +225,7 @@ export const PROVIDERS_PAGE_REPLIES: readonly ScenarioReply[] = [
   },
   // Computed, so a moved default and a re-supplied token read back applied.
   { call: "provider.account.list", resultFor: answerAccountList },
+  { call: "provider.account.discover", result: { status: "unavailable" } },
   { call: "provider.account.usage.list", resultFor: answerUsageList },
   { call: "provider.account.update", resultFor: answerAccountUpdate },
   { call: "provider.account.credentialHome.reset", resultFor: answerSignOut },

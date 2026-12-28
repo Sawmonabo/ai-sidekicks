@@ -31,6 +31,7 @@ use strum::EnumString;
 use uuid::Uuid;
 
 use crate::event_normalizer::ClaudeWireFrameKind;
+use crate::rate_limit_windows::ClaudeRequestAllowance;
 use crate::turn_evidence::classify_claude_turn_evidence;
 
 /// Why Claude Code's loop ended a turn, the whole union its `result` frame's `terminal_reason`
@@ -125,6 +126,8 @@ pub(crate) struct ClaudeTurnEndMarks {
     pub(crate) is_resting_paused: bool,
     /// The refusal no other model took, which ends the turn refused.
     pub(crate) refusal: Option<RunFailureCause>,
+    /// The current request's plan refusal and any conflicting evidence.
+    pub(crate) allowance: ClaudeRequestAllowance,
     /// The current request reached its final retry without an answer.
     pub(crate) has_final_retry: bool,
 }
@@ -250,12 +253,31 @@ pub(crate) fn compose_claude_turn_end(
                     Some(ClaudeTerminalReason::ApiError | ClaudeTerminalReason::ModelError)
                 ) || (frame.get("terminal_reason").is_none()
                     && !unlisted));
-                (marks.has_final_retry && has_request_failure).then_some(
-                    RunFailureCause::RetriesExhausted {
-                        provider: crate::DESCRIPTOR.provider_id(),
+                let five_hour_line =
+                    terminal_reason == Some(ClaudeTerminalReason::FiveHourLineReached);
+                if (has_request_failure || five_hour_line)
+                    && matches!(
+                        kind,
+                        ClaudeWireFrameKind::ResultSuccess
+                            | ClaudeWireFrameKind::ResultErrorDuringExecution
+                    )
+                    && let Some(limit) = marks.allowance.confirmed(frame, five_hour_line)
+                {
+                    Some(RunFailureCause::PlanAllowanceExhausted {
                         origin: ProviderFailureOrigin::Value,
-                    },
-                )
+                        provider_account_id: limit.provider_account_id,
+                        credential_generation: limit.credential_generation,
+                        workspace_role: None,
+                        reset_boundary: limit.reset_boundary,
+                    })
+                } else {
+                    (marks.has_final_retry && has_request_failure).then_some(
+                        RunFailureCause::RetriesExhausted {
+                            provider: crate::DESCRIPTOR.provider_id(),
+                            origin: ProviderFailureOrigin::Value,
+                        },
+                    )
+                }
             };
             let detail = result_failure_detail(members, kind);
             (

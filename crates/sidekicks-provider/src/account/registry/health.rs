@@ -63,6 +63,8 @@ const RECORD_SIGN_IN_SQL: &str = "
          sign_in_needed_at_estimate = @sign_in_needed_at_estimate,
          last_refresh_observed_at = NULL,
          limits_read_at = NULL,
+         read_hold_rung = CASE WHEN @same_login THEN read_hold_rung ELSE 0 END,
+         read_held_until = CASE WHEN @same_login THEN read_held_until END,
          reset_credits_available = NULL,
          observed_account_email = @email,
          observed_account_plan = @plan,
@@ -84,6 +86,8 @@ static RECORD_HOME_RESET_SQL: LazyLock<String> = LazyLock::new(|| {
          sign_in_needed_at_estimate = NULL,
          last_refresh_observed_at = NULL,
          limits_read_at = NULL,
+         read_hold_rung = 0,
+         read_held_until = NULL,
          reset_credits_available = NULL,
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND removal_intent = 0
@@ -153,7 +157,12 @@ impl ProviderAccountRegistry {
                 health: Some(sign_in.health.clone()),
                 observed_auth_mode: sign_in.observed_auth_mode,
             },
-            Some(sign_in_details(minted.account_id(), completed_at, sign_in)),
+            Some(sign_in_details(
+                minted.account_id(),
+                completed_at,
+                sign_in,
+                None,
+            )),
         )
         .await
     }
@@ -189,9 +198,14 @@ impl ProviderAccountRegistry {
         reading: Option<(CredentialGeneration, bool)>,
     ) -> Result<CredentialGeneration, ProviderAccountRegistryError> {
         let paid = reading.is_some_and(|(_, paid)| paid);
-        let login_details = completion
-            .as_ref()
-            .map(|login| sign_in_details(account_id, login.completed_at, login.sign_in));
+        let login_details = completion.as_ref().map(|login| {
+            sign_in_details(
+                account_id,
+                login.completed_at,
+                login.sign_in,
+                Some(&login.account.observed_identity),
+            )
+        });
         let observed_auth_mode = completion
             .as_ref()
             .and_then(|login| login.sign_in.observed_auth_mode);
@@ -312,15 +326,23 @@ fn sign_in_details(
     account_id: &ProviderAccountId,
     completed_at: &WireInstant,
     sign_in: &ProviderSignInObservation,
+    previous: Option<&ObservedAccountIdentity>,
 ) -> WriteStatement {
     let signed_in =
         (sign_in.health.state == ProviderAccountHealthState::Authenticated).then_some(sign_in);
     let unknown = ObservedAccountIdentity::default();
+    let same_login = previous.zip(signed_in).is_some_and(|(previous, status)| {
+        previous.same_user_and_workspace(&status.identity) == Some(true)
+    });
     let mut bindings = signed_in
         .map_or(&unknown, |status| &status.identity)
         .bindings();
     bindings.extend([
         text_binding("@account_id", account_id.as_str()),
+        (
+            Cow::Borrowed("@same_login"),
+            Value::Integer(i64::from(same_login)),
+        ),
         nullable_text_binding("@signed_in_at", signed_in.map(|_| completed_at.as_str())),
         nullable_text_binding(
             "@sign_in_needed_at_estimate",

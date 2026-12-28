@@ -11,6 +11,10 @@ use jiff::Timestamp;
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::compose_scoped_limit_id;
 use sidekicks_contracts::provider::account::record::{CredentialGeneration, ProviderAccountId};
+use sidekicks_contracts::provider::driver::usage_limit::{
+    ProviderUsageLimitCause, ProviderUsageLimitResetBoundary, ProviderUsageLimitSignal,
+};
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::port::usage_sink::ProviderQuotaWindow;
 use sidekicks_std::mutex_lock::lock;
 
@@ -27,7 +31,18 @@ pub(crate) enum ClaudeLimit<'a> {
     Model(&'a str),
 }
 
-impl ClaudeLimit<'_> {
+impl<'a> ClaudeLimit<'a> {
+    /// Read a meter saved by either source of quota figures.
+    pub(crate) fn from_id(id: &'a str) -> Option<Self> {
+        match id {
+            "session" => Some(Self::Session),
+            "weekly_all" => Some(Self::Weekly),
+            _ => Some(Self::Model(
+                id.strip_prefix(WEEKLY_SCOPED)?.strip_prefix(':')?,
+            )),
+        }
+    }
+
     /// Attach a percentage and optional provider reset to this meter.
     pub(crate) fn window(
         self,
@@ -119,8 +134,7 @@ pub(crate) fn read_claude_quota_windows(
     }
 }
 
-// One window from its `utilization` share and its `resetsAt` seconds. The per-model weekly keys
-// and `overage` are no account limit: the limits read carries those.
+// One rolling window from its `utilization` share and its `resetsAt` seconds.
 fn read_window(
     name: &str,
     window: &Map<String, Value>,
@@ -129,6 +143,8 @@ fn read_window(
     let limit = match name {
         "five_hour" => ClaudeLimit::Session,
         "seven_day" => ClaudeLimit::Weekly,
+        "seven_day_opus" => ClaudeLimit::Model("Opus"),
+        "seven_day_sonnet" => ClaudeLimit::Model("Sonnet"),
         "seven_day_overage_included" => ClaudeLimit::Model(scoped_model?),
         _ => return None,
     };
@@ -136,13 +152,107 @@ fn read_window(
     if !percent.is_finite() || percent < 0.0 {
         return None;
     }
-    Some(
-        limit.window(
-            percent,
-            window
-                .get("resetsAt")
-                .and_then(Value::as_i64)
-                .and_then(|seconds| Timestamp::from_second(seconds).ok()),
-        ),
-    )
+    Some(limit.window(percent, read_reset(window)))
+}
+
+fn read_reset(window: &Map<String, Value>) -> Option<Timestamp> {
+    Timestamp::from_second(window.get("resetsAt")?.as_i64()?).ok()
+}
+
+/// Evidence from the lead's current request. A warning, a full window or an API
+/// retry alone cannot establish that Claude refused the request on this plan.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ClaudeRequestAllowance {
+    rejected: Option<ProviderUsageLimitSignal>,
+    is_five_hour: bool,
+    rate_error: Option<bool>,
+}
+
+impl ClaudeRequestAllowance {
+    /// Replace, including on recovery or an unknown rejection.
+    pub(crate) fn observe(
+        &mut self,
+        members: &Map<String, Value>,
+        account: &ProviderAccountId,
+        generation: CredentialGeneration,
+    ) {
+        self.rejected = None;
+        let Some(info) = members.get("rate_limit_info").and_then(Value::as_object) else {
+            return;
+        };
+        if info.get("status").and_then(Value::as_str) != Some("rejected")
+            || ["errorCode", "limitScope"]
+                .iter()
+                .any(|field| info.get(*field).is_some_and(|v| !v.is_null()))
+            || ["isUsingOverage", "overageInUse"].iter().any(|field| {
+                info.get(*field)
+                    .is_some_and(|value| value.as_bool() != Some(false))
+            })
+            || info.get("overageStatus").and_then(Value::as_str) == Some("rejected")
+            || matches!(
+                info.get("overageDisabledReason").and_then(Value::as_str),
+                Some(
+                    "out_of_credits"
+                        | "seat_tier_zero_credit_limit"
+                        | "group_zero_credit_limit"
+                        | "member_zero_credit_limit"
+                )
+            )
+        {
+            return;
+        }
+        let Some(name) = info.get("rateLimitType").and_then(Value::as_str) else {
+            return;
+        };
+        self.is_five_hour = match name {
+            "five_hour" => true,
+            "seven_day" | "seven_day_opus" | "seven_day_sonnet" | "seven_day_overage_included" => {
+                false
+            }
+            _ => return,
+        };
+        let reset_boundary = read_reset(info)
+            .or_else(|| read_reset(info.get("unifiedWindows")?.get(name)?.as_object()?))
+            .and_then(WireInstant::from_timestamp)
+            .map(|resets_at| ProviderUsageLimitResetBoundary { resets_at });
+        self.rejected = Some(ProviderUsageLimitSignal {
+            cause: ProviderUsageLimitCause::PlanAllowanceExhausted,
+            provider_account_id: account.clone(),
+            credential_generation: generation,
+            reset_boundary,
+        });
+    }
+
+    /// Only a rejected request needs its original login checked at the end of the turn.
+    pub(crate) fn rejected_account(&self) -> Option<&ProviderAccountId> {
+        self.rejected
+            .as_ref()
+            .map(|signal| &signal.provider_account_id)
+    }
+
+    /// A conflicting error, including overload or billing, takes precedence.
+    pub(crate) fn assistant_error(&mut self, error: &str) {
+        self.rate_error = Some(error == "rate_limit" && self.rate_error != Some(false));
+    }
+
+    /// Corroborate the rolling refusal with the failed request's terminal evidence.
+    pub(crate) fn confirmed(
+        self,
+        frame: &Value,
+        five_hour_line: bool,
+    ) -> Option<ProviderUsageLimitSignal> {
+        if frame.get("is_error").and_then(Value::as_bool) != Some(true)
+            || self.rate_error == Some(false)
+            || (five_hour_line && !self.is_five_hour)
+        {
+            return None;
+        }
+        match frame.get("api_error_status") {
+            None | Some(Value::Null) if five_hour_line || self.rate_error == Some(true) => {
+                self.rejected
+            }
+            Some(status) if status.as_u64() == Some(429) => self.rejected,
+            _ => None,
+        }
+    }
 }

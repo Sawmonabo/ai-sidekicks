@@ -9,9 +9,10 @@ use std::sync::LazyLock;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Row};
 use sidekicks_contracts::place::{Place, WindowsPlace};
+use sidekicks_contracts::provider::account::methods::ProviderAccountDiscoverResponse;
 use sidekicks_contracts::provider::account::record::{
     ObservedHealthState, ObservedProviderAccount, ProviderAccount, ProviderAccountHealthState,
-    ProviderAccountId, UndecidedHealthState, UndecidedProviderAccount,
+    ProviderAccountId, ProviderAuthMode, UndecidedHealthState, UndecidedProviderAccount,
 };
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -74,6 +75,44 @@ static SELECT_ACCOUNT_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{} AND account_id = ?", *ACCOUNT_COLUMNS_SQL));
 
 impl ProviderAccountRegistry {
+    /// Compare the terminal identity with saved subscriptions of this provider, including
+    /// signed-out registrations. Only a registry read can fail. No login or selection changes.
+    pub async fn match_terminal_identity(
+        &self,
+        provider: ProviderId,
+        identity: ObservedAccountIdentity,
+    ) -> Result<ProviderAccountDiscoverResponse, ProviderAccountRegistryError> {
+        use ProviderAccountDiscoverResponse::{Ambiguous, Candidate, Matched};
+
+        let (Some(email), Some(org_id)) = (&identity.email, &identity.org_id) else {
+            return Ok(Ambiguous {});
+        };
+        let mut matched = None;
+        for account in self.list(Some(provider)).await? {
+            if account.observed_auth_mode != Some(ProviderAuthMode::OauthSubscription) {
+                continue;
+            }
+            // A partial identity might be this login. Never infer its workspace from a label,
+            // another account, or the current default.
+            match account.observed_identity.same_user_and_workspace(&identity) {
+                Some(false) => {}
+                Some(true) if matched.is_none() => matched = Some(account.account_id),
+                Some(true) | None => return Ok(Ambiguous {}),
+            }
+        }
+        Ok(match matched {
+            Some(provider_account_id) => Matched {
+                provider_account_id,
+            },
+            None => Candidate {
+                email: email.clone(),
+                org_id: org_id.clone(),
+                org_name: identity.org_name,
+                plan: identity.plan,
+            },
+        })
+    }
+
     /// Finish a pending replacement before another account change takes the row.
     pub(in crate::account) async fn recover_registered_home(
         &self,
@@ -162,6 +201,19 @@ impl ProviderAccountRegistry {
 }
 
 impl ObservedAccountIdentity {
+    /// Compare identities from the same provider. Missing fields cannot prove a match,
+    /// but a different known address or workspace rules one out.
+    pub fn same_user_and_workspace(&self, other: &Self) -> Option<bool> {
+        let emails = self.email.as_ref().zip(other.email.as_ref());
+        let workspaces = self.org_id.as_ref().zip(other.org_id.as_ref());
+        if emails.is_some_and(|(a, b)| !a.as_str().eq_ignore_ascii_case(b.as_str()))
+            || workspaces.is_some_and(|(a, b)| a != b)
+        {
+            return Some(false);
+        }
+        (emails.is_some() && workspaces.is_some()).then_some(true)
+    }
+
     /// The identity fields a provider supplied at sign-in or on a limits read.
     pub(in crate::account) fn bindings(&self) -> Vec<(Cow<'static, str>, Value)> {
         vec![

@@ -54,6 +54,7 @@ use crate::spawn::launch::installed_build::{resolve_claude_build, resolve_guest_
 use crate::spawn::own_setup::ClaudeOwnSetup;
 
 pub(super) mod credentials;
+mod discovery;
 pub(super) mod helper_mode;
 pub(super) mod limits;
 mod memory;

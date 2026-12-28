@@ -43,18 +43,22 @@ fn generation(value: u64) -> CredentialGeneration {
 async fn limits_reads_update_health_and_throttling_without_moving_the_generation() {
     use ProviderAccountHealthState::{Authenticated, Indeterminate, ReauthRequired};
     use ProviderObservation::{
-        Figures, OutOfScope, RefusedInBand, SignInGone, SignInRefusedBeforeAnswer, Unanswered,
+        Figures, OutOfScope, SignInGone, SignInRefusedBeforeAnswer, Throttled, Unanswered,
     };
 
     let readings = [
-        (Some(RefusedInBand), None, 1),
-        (Some(RefusedInBand), Some(Indeterminate), 2),
+        (Some(Throttled { retry_after: None }), None, 1),
+        (
+            Some(Throttled { retry_after: None }),
+            Some(Indeterminate),
+            2,
+        ),
         (Some(Figures(figures())), Some(Authenticated), 0),
         (Some(OutOfScope), None, 0),
         (Some(Unanswered), None, 0),
         (None, Some(Indeterminate), 0),
         (Some(Figures(figures())), Some(Authenticated), 0),
-        (Some(SignInRefusedBeforeAnswer), Some(Indeterminate), 1),
+        (Some(SignInRefusedBeforeAnswer), Some(Indeterminate), 0),
         (Some(Figures(figures())), Some(Authenticated), 0),
         (Some(SignInGone { reason: None }), Some(ReauthRequired), 0),
     ];
@@ -114,7 +118,7 @@ async fn the_ladder_survives_a_store_reopen() {
         &database,
         data_folder.path(),
         Arc::clone(&clock),
-        ScriptedLegs::answering([Some(ProviderObservation::RefusedInBand)]),
+        ScriptedLegs::answering([Some(ProviderObservation::Throttled { retry_after: None })]),
     )
     .await;
     let account = before.register().await;
@@ -391,7 +395,7 @@ async fn check_now_answers_the_last_read_inside_a_minute_and_the_wait_during_a_h
         new_clock(),
         ScriptedLegs::answering([
             Some(ProviderObservation::Figures(figures())),
-            Some(ProviderObservation::RefusedInBand),
+            Some(ProviderObservation::Throttled { retry_after: None }),
         ]),
     )
     .await;
@@ -414,7 +418,7 @@ async fn check_now_answers_the_last_read_inside_a_minute_and_the_wait_during_a_h
     let refused = read_reading(fixture.observer.check_now(id()).await.expect("a read"));
     assert_eq!(
         refused.observation,
-        Some(ProviderObservation::RefusedInBand)
+        Some(ProviderObservation::Throttled { retry_after: None })
     );
     fixture.clock.advance(Duration::from_mins(2));
     let until = super::ladder::wire_instant(

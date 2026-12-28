@@ -25,16 +25,21 @@ use crate::account::usage_turns::credential_generation_binding;
 use crate::driver::contract::account::ProviderAccountFigures;
 use crate::port::usage_sink::{QuotaCoverage, QuotaCredential, QuotaReport};
 
+// A plan-only reading says nothing about the login. Once a reading identifies a person
+// or workspace, never fill its missing fields from a previous identity.
 static RECORD_READ_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE provider_accounts
      SET limits_read_at = COALESCE(@read_at, limits_read_at),
          token_check_read_at = @token_read_at,
          token_check_pending_at = NULL,
-         observed_account_email = COALESCE(@email, observed_account_email),
+         observed_account_email = CASE WHEN @email IS NOT NULL OR @org_id IS NOT NULL
+                                       THEN @email ELSE observed_account_email END,
          observed_account_plan = COALESCE(@plan, observed_account_plan),
-         observed_account_org_id = COALESCE(@org_id, observed_account_org_id),
-         observed_account_org_name = COALESCE(@org_name, observed_account_org_name),
+         observed_account_org_id = CASE WHEN @email IS NOT NULL OR @org_id IS NOT NULL
+                                        THEN @org_id ELSE observed_account_org_id END,
+         observed_account_org_name = CASE WHEN @email IS NOT NULL OR @org_id IS NOT NULL
+                                          THEN @org_name ELSE observed_account_org_name END,
          last_refresh_observed_at = COALESCE(@refreshed_at, last_refresh_observed_at),
          updated_at = {DATABASE_NOW_SQL}
    WHERE account_id = @account_id AND credential_generation = @generation AND removal_intent = 0"

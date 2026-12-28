@@ -17,7 +17,7 @@ use super::{ObserverShared, ProviderAccountObserver, ReadAsker};
 use crate::account::errors::ProviderAccountRegistryError;
 
 /// How often an account is read.
-pub(super) const OBSERVATION_INTERVAL: Duration = Duration::from_mins(5);
+pub const OBSERVATION_INTERVAL: Duration = Duration::from_mins(5);
 
 const OBSERVATION_JOB: &str = "provider account observation";
 

@@ -52,7 +52,7 @@ struct WorkspaceRouting {
 
 sidekicks_provider::lenient_object!(WorkspaceRouting);
 
-/// Account identifiers used locally to check thread ownership and plugin listings.
+/// Account identifiers used to scope thread ownership, plugins and managed sign-ins.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AccountScope {
     /// The user reported by Codex, when available.
@@ -106,6 +106,10 @@ pub(crate) enum CodexAccountReading {
         email: Option<String>,
         /// The account's plan in Codex's word, where it names a non-empty one.
         plan: Option<String>,
+        /// Routing identity from this same reply, independent of the displayed plan.
+        scope: AccountScope,
+        /// Workspace label for display only.
+        workspace_name: Option<String>,
     },
     /// No account is signed in.
     SignedOut,
@@ -144,24 +148,27 @@ pub(crate) async fn read_codex_account_state<'a>(
     let Some(reply) = current_account(connection.into(), timeout).await? else {
         return Ok((CodexAccountReading::Unreadable, None));
     };
-    let account = match reply.account {
+    let requires_openai_auth = reply.requires_openai_auth;
+    let account = match &reply.account {
         Some(Some(account)) => match read_codex_object::<AccountKind>(account.get()) {
             Some(AccountKind {
                 kind: Some(Value::String(kind)),
                 email,
                 plan_type,
-                ..
+                workspace_name,
             }) if !kind.is_empty() => CodexAccountReading::SignedIn {
                 kind,
                 email: email.filter(|email| !email.is_empty()),
                 plan: plan_type.filter(|plan| !plan.is_empty()),
+                scope: reply.scope(),
+                workspace_name,
             },
             Some(_) | None => CodexAccountReading::Unreadable,
         },
         Some(None) => CodexAccountReading::SignedOut,
         None => CodexAccountReading::Unreadable,
     };
-    Ok((account, reply.requires_openai_auth))
+    Ok((account, requires_openai_auth))
 }
 
 /// The provider's current history scope, read without refreshing the sign-in.

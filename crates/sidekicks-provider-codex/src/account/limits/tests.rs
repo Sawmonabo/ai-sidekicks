@@ -155,10 +155,10 @@ impl Fixture {
     EXPIRED,
     Some(("2026-10-29T19:00:00.5Z", EXPIRED)),
     true,
-    ProviderObservation::RefusedInBand
+    ProviderObservation::Unanswered
 )]
-#[case::no_renewal_needed(UNEXPIRED, None, true, ProviderObservation::RefusedInBand)]
-#[case::offline_twice(EXPIRED, None, false, ProviderObservation::RefusedInBand)]
+#[case::no_renewal_needed(UNEXPIRED, None, true, ProviderObservation::Unanswered)]
+#[case::offline_twice(EXPIRED, None, false, ProviderObservation::Unanswered)]
 #[tokio::test]
 async fn a_renewal_that_leaves_auth_json_unchanged_twice_reads_as_a_lost_sign_in(
     #[case] access_token_expiry: i64,
@@ -192,7 +192,7 @@ async fn a_renewal_that_leaves_auth_json_unchanged_twice_reads_as_a_lost_sign_in
 
     assert_eq!(
         (first, observed_second),
-        (ProviderObservation::RefusedInBand, second)
+        (ProviderObservation::Unanswered, second)
     );
 }
 

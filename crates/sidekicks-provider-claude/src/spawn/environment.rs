@@ -3,8 +3,8 @@
 //! them) removed, then the home it runs on: an account's folders with the scratch folder the
 //! daemon keeps in the providers' scratch folder for each configuration home, the daemon's plugin
 //! home signed in nowhere with its scratch folder beside it, a throwaway folder that holds all
-//! three for one read, or a throwaway folder on an account's own credential store; or, for a read
-//! that fills a server entry's variables, no home at all. Session defaults travel in the launch
+//! three for one read, or a throwaway folder on an account's own credential store. Terminal
+//! status and server variable expansion leave the home unset. Session defaults travel in the launch
 //! environment so Claude Code's settings can override them. The settings document carries the
 //! variables the app sets on every process.
 
@@ -71,6 +71,15 @@ const CLAUDE_RESUME_INTERRUPTED_TURN_KEYS: [&str; 4] = [
 // The key and token a shell signs Claude Code in with, beside the withheld sign-in token.
 const CLAUDE_SIGN_IN_VARIABLES: [&str; 2] = [API_KEY_VARIABLE, "ANTHROPIC_AUTH_TOKEN"];
 
+// Additional credentials that can override the provider's own login during discovery.
+const CLAUDE_GATEWAY_CREDENTIALS: [&str; 5] = [
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "ANTHROPIC_CUSTOM_HEADERS",
+];
+
 // The switch that keeps Anthropic's nonessential traffic off, set on.
 const CLAUDE_NONESSENTIAL_TRAFFIC_OFF: (&str, &str) =
     ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
@@ -103,8 +112,8 @@ pub(crate) const CLAUDE_GATEWAY_SWITCH_VARIABLE: &str = "CLAUDE_CODE_USE_GATEWAY
 /// process. The network proxies are not among them.
 pub(crate) const CLAUDE_SIGN_IN_AND_ROUTING_VARIABLES: [&str; 41] = [
     // The sign-ins.
-    API_KEY_VARIABLE,
-    "ANTHROPIC_AUTH_TOKEN",
+    CLAUDE_SIGN_IN_VARIABLES[0],
+    CLAUDE_SIGN_IN_VARIABLES[1],
     OAUTH_TOKEN_VARIABLE,
     OAUTH_REFRESH_TOKEN_VARIABLE,
     OAUTH_SCOPES_VARIABLE,
@@ -112,11 +121,11 @@ pub(crate) const CLAUDE_SIGN_IN_AND_ROUTING_VARIABLES: [&str; 41] = [
     "ANTHROPIC_FEDERATION_RULE_ID",
     "ANTHROPIC_ORGANIZATION_ID",
     "ANTHROPIC_WORKSPACE_ID",
-    "ANTHROPIC_AWS_API_KEY",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "ANTHROPIC_CUSTOM_HEADERS",
+    CLAUDE_GATEWAY_CREDENTIALS[0],
+    CLAUDE_GATEWAY_CREDENTIALS[1],
+    CLAUDE_GATEWAY_CREDENTIALS[2],
+    CLAUDE_GATEWAY_CREDENTIALS[3],
+    CLAUDE_GATEWAY_CREDENTIALS[4],
     // The endpoints.
     "ANTHROPIC_BASE_URL",
     "ANTHROPIC_AWS_BASE_URL",
@@ -192,6 +201,8 @@ impl ClaudeConfigPlaces {
 
 /// The Claude Code home one process runs on.
 pub(crate) enum ClaudeProcessHome<'a> {
+    /// Preserve the terminal's profile and folder selection without injecting a login.
+    TerminalStatus,
     /// An account's folders, its configuration home possibly the one a switch left its
     /// conversation in, with the scratch folder the daemon keeps for that home.
     Account {
@@ -406,6 +417,28 @@ pub(crate) fn compose_claude_process_environment(
 ) -> Result<Vec<(String, String)>, SpawnEnvironmentError> {
     let (config_folder, credential_store_folder, scratch_folder, signs_in_as_account) =
         match request.home {
+            ClaudeProcessHome::TerminalStatus => {
+                // A status command must not inject a login, move the CLI's config file,
+                // or change the keychain service by setting a folder override.
+                let denied: Vec<_> = request
+                    .deny_env_vars
+                    .iter()
+                    .copied()
+                    .chain(CLAUDE_SIGN_IN_VARIABLES)
+                    .chain(CLAUDE_GATEWAY_CREDENTIALS)
+                    .chain([OAUTH_REFRESH_TOKEN_VARIABLE, OAUTH_SCOPES_VARIABLE])
+                    .collect();
+                return build_provider_process_environment(
+                    &ProviderEnvironmentRequest {
+                        session: request.session,
+                        descriptor: &DESCRIPTOR,
+                        deny_env_vars: &denied,
+                        credential_homes: &[],
+                    },
+                    additional_mandated_pairs,
+                    CLAUDE_TELEMETRY_WITHHELD,
+                );
+            }
             ClaudeProcessHome::Account { folders } => (
                 folders.config_folder.clone(),
                 folders.credential_store_folder.clone(),

@@ -1,8 +1,8 @@
 //! The `provider.account.*` methods over the account registry, the sign-in broker, the token
 //! custody, the background observer and the current-account switch: the list, register, update
 //! and delete, the probe, the home's reset, the brokered sign-in with its code and its cancel, the
-//! memory import and the switch of a provider's current account. Who may call them is the
-//! gateway's admission and nothing here; each mutation reads its calling device, which the sign-in
+//! memory import and the switch of a provider's current account. Terminal discovery additionally
+//! requires a local caller. Each mutation reads its calling device, which the sign-in
 //! takes as its origin and every other names in the service log, and publishes the account it
 //! changed on the subscription's stream.
 
@@ -33,6 +33,7 @@ use crate::orchestration::account_switch::AccountSwitch;
 
 mod credential_home;
 mod current_update;
+mod discovery;
 mod list;
 mod memory_import;
 pub(crate) mod notifications;
@@ -87,6 +88,7 @@ pub(crate) fn register_provider_account_methods(
 ) -> Result<(), RegistrationError> {
     let sources = Arc::new(sources);
     list::register_provider_account_list(registry, &sources)?;
+    discovery::register_discovery(registry, &sources)?;
     usage::register_account_usage(registry, &sources)?;
     usage_actions::register_usage_actions(registry, &sources)?;
     registration::register_provider_account_registration(registry, &sources)?;

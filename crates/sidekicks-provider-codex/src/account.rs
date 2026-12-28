@@ -12,7 +12,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::{
-    CredentialGeneration, ProviderAccountId, ProviderAuthMode,
+    CredentialGeneration, ProviderAccountId, ProviderAccountUsageWindow, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -22,11 +22,11 @@ use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::usage_actions::ProviderUsageActionLegs;
 use sidekicks_provider::driver::contract::account::{
-    MemoryImportStore, ProviderAccountLegs, ProviderMemoryImportLegs, ProviderObservation,
-    ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs, ProviderSignInObservation,
-    ProviderSignInStart, ProviderSignOutProgress, ProviderSwitchLegs, ProviderTokenLimitsLegs,
-    ProviderTokenStatusLegs, ProviderWindowTurnLegs, SessionMoveReport, SessionToMove,
-    SwitchMovesAccepted,
+    MemoryImportStore, ObservedAccountIdentity, ProviderAccountLegs, ProviderMemoryImportLegs,
+    ProviderObservation, ProviderObserveLegs, ProviderSignInHandle, ProviderSignInLegs,
+    ProviderSignInObservation, ProviderSignInStart, ProviderSignOutProgress, ProviderSwitchLegs,
+    ProviderTokenLimitsLegs, ProviderTokenStatusLegs, ProviderWindowTurnLegs, QuotaPeriod,
+    SessionMoveReport, SessionToMove, SwitchMovesAccepted,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::usage_sink::QuotaFiling;
@@ -41,6 +41,7 @@ use crate::account::token_refresh::{CodexRenewalFlights, CodexTokenRenewer};
 use crate::rate_limits::CodexRateLimitFiling;
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::CodexServiceRegistry;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexServiceDependencies;
 
 pub(crate) mod api_key;
@@ -252,6 +253,45 @@ impl ProviderTokenStatusLegs for CodexAccountLegs {
 }
 
 impl ProviderObserveLegs for CodexAccountLegs {
+    fn terminal_identity(
+        &self,
+    ) -> BoxFuture<'_, Result<Option<ObservedAccountIdentity>, DriverError>> {
+        async move {
+            let guest = self.registry.passive_guest().await?;
+            let mut folder = self.registry.select_personal_folder(guest.as_ref()).await?;
+            if folder.original().is_none() {
+                return Ok(None);
+            }
+            // Keep the folder and connection that supplied the reading. An absent or
+            // replaced terminal home must never identify the app's own service.
+            let _selection = folder.selection(&self.registry, guest.as_deref()).await?;
+            let purpose = PersonalFolderRead::Config;
+            let held = self
+                .registry
+                .hold_selected_personal_service(guest.as_ref(), purpose, &folder)
+                .await?;
+            let service = held.service();
+            let connection = service.connection()?;
+            let reading = sign_in::read_signed_in_mode(&connection).await?;
+            folder.verify(service, purpose).await?;
+            if !Arc::ptr_eq(&connection, &service.connection()?) {
+                return Ok(None);
+            }
+            Ok(reading.and_then(|(mode, identity)| {
+                (mode == ProviderAuthMode::OauthSubscription).then_some(identity)
+            }))
+        }
+        .boxed()
+    }
+
+    fn quota_period(
+        &self,
+        window: &ProviderAccountUsageWindow,
+        model: &str,
+    ) -> Option<QuotaPeriod> {
+        limits::quota_period(window, model)
+    }
+
     fn quota_filing(&self) -> Option<&dyn QuotaFiling> {
         Some(&self.rate_limits)
     }

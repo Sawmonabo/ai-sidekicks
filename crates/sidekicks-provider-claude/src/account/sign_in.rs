@@ -12,7 +12,6 @@ use futures::FutureExt as _;
 use futures::channel::mpsc as prompt_channel;
 use futures::future::BoxFuture;
 use memchr::memmem;
-use serde::Deserialize;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
     PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAuthMode,
@@ -21,7 +20,6 @@ use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm,
 };
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
-use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
 use sidekicks_platforms::{ChildEnd, PathRules};
@@ -35,7 +33,6 @@ use sidekicks_provider::driver::contract::account::{
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
-use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::terminal_text::strip_terminal_controls;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Take};
@@ -43,6 +40,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::DESCRIPTOR;
 use crate::account::credentials::CUSTOM_SIGN_IN_HOST_VARIABLE;
+use crate::account::discovery::{Subscription, read_subscription};
 use crate::account::sign_in::process::{Input, Output, SignInChild, SignInProcess, settle_login};
 use crate::account::{ClaudeAccountCommand, ClaudeAccountLegs, CompletedLogin, SIGN_IN_FOLDER};
 use crate::session::process::ClaudeLaunchToken;
@@ -51,16 +49,12 @@ use crate::spawn::launch::control_only::{
 };
 use crate::spawn::one_shot_command::{
     ClaudeCommandInput, compose_claude_subcommand_arguments, compose_claude_subcommand_settings,
-    run_claude_one_shot_reply,
 };
 
 mod process;
 
 /// The arguments after the Claude Code command that start its claude.ai sign-in.
 const CLAUDE_SIGN_IN_ARGUMENTS: [&str; 3] = ["auth", "login", "--claudeai"];
-
-/// The post-login status is a small JSON document. A larger reply falls back to initialize.
-const STATUS_OUTPUT_CAP: usize = 64 * 1024;
 
 /// Bound the status command before falling back to the process that fetches the profile.
 const STATUS_WAIT: Duration = Duration::from_secs(10);
@@ -109,18 +103,6 @@ const INPUT_CAPACITY: usize = 4;
 
 /// A failed flow's reason, the last line with text Claude Code wrote to its error stream.
 type ErrorReason = FreeFormText<PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN>;
-
-// The profile can be missing on a fresh configuration. The expiration is optional on every build.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LoginStatus {
-    logged_in: bool,
-    auth_method: String,
-    #[serde(default, deserialize_with = "read_lenient")]
-    email: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    login_expires_at: Option<String>,
-}
 
 /// The flow's output as read so far, scanned as bytes, never as lines, since the code prompt ends
 /// no line.
@@ -373,24 +355,17 @@ async fn read_completed_login(
     home: &CredentialHome,
 ) -> Result<ProviderSignInObservation, DriverError> {
     let folders = credential_home_folders(Some(&DESCRIPTOR), home);
-    command.verify(&legs.sources, &folders).await?;
-    let status = tokio::time::timeout(STATUS_WAIT, read_login_status(legs, command, &folders))
-        .await
-        .ok()
-        .flatten();
-    command.verify(&legs.sources, &folders).await?;
+    let status = checked_status(legs, command, &folders).await?;
     let is_authenticated = status.is_some();
     let mut estimate = None;
     if let Some(status) = status {
-        estimate = status
-            .login_expires_at
-            .and_then(|text| WireInstant::try_from(text).ok());
-        if let Some(email) = status.email.and_then(|email| FreeFormText::new(email).ok()) {
+        estimate = status.expires_at;
+        if status.identity.email.is_some() {
             let mut observation = ProviderSignInObservation::read_now(
                 Some(ProviderAuthMode::OauthSubscription),
                 true,
             );
-            observation.identity.email = Some(email);
+            observation.identity = status.identity;
             observation.sign_in_needed_at_estimate = estimate;
             return Ok(observation);
         }
@@ -419,9 +394,32 @@ async fn read_completed_login(
     let mut observation = ProviderSignInObservation::read_now(mode, email.is_some());
     observation.identity.email = email;
     if mode == Some(ProviderAuthMode::OauthSubscription) {
+        // Initialize can populate the profile. Take the email and organization together
+        // from one fresh reply, never combining an old workspace with a new address.
+        if observation.identity.email.is_some()
+            && let Some(status) = checked_status(legs, command, &folders).await?
+            && status.identity.email == observation.identity.email
+        {
+            observation.identity = status.identity;
+            estimate = status.expires_at.or(estimate);
+        }
         observation.sign_in_needed_at_estimate = estimate;
     }
     Ok(observation)
+}
+
+async fn checked_status(
+    legs: &ClaudeAccountLegs,
+    command: &ClaudeAccountCommand,
+    folders: &ProviderAccountFolders,
+) -> Result<Option<Subscription>, DriverError> {
+    command.verify(&legs.sources, folders).await?;
+    let status = tokio::time::timeout(STATUS_WAIT, read_login_status(legs, command, folders))
+        .await
+        .ok()
+        .flatten();
+    command.verify(&legs.sources, folders).await?;
+    Ok(status)
 }
 
 // Ask for the login's end, never the short-lived access token's expiry. Keep command output
@@ -430,7 +428,7 @@ async fn read_login_status(
     legs: &ClaudeAccountLegs,
     command: &ClaudeAccountCommand,
     folders: &ProviderAccountFolders,
-) -> Option<LoginStatus> {
+) -> Option<Subscription> {
     let executable = &command.executable;
     let (account_home, working_folder) = legs
         .sources
@@ -438,20 +436,16 @@ async fn read_login_status(
         .await
         .ok()?;
     command.verify(&legs.sources, folders).await.ok()?;
-    let (ended, reply) = run_claude_one_shot_reply(
+    read_subscription(
         &legs.sources.0.spawner,
         executable,
-        &["auth", "status", "--json"],
         Some(&account_home),
         &working_folder,
-        STATUS_OUTPUT_CAP,
         ClaudeCommandInput::LoginStatus(command.selection(folders).ok()?),
     )
     .await
-    .ok()?;
-    let status: LoginStatus = serde_json::from_slice(&reply?).ok()?;
-    (ended.is_success() && status.logged_in && status.auth_method == CLAUDE_SUBSCRIPTION_SOURCE)
-        .then_some(status)
+    .ok()
+    .flatten()
 }
 
 impl From<ClaudeSignInError> for DriverError {

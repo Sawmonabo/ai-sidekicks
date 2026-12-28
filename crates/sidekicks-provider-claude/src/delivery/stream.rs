@@ -23,7 +23,6 @@ use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, OnceReportedDiagnostics,
 };
 use sidekicks_provider::port::running_command_publisher::RunningCommandPublisher as _;
-use sidekicks_provider::port::usage_sink::QuotaReport;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::record_readers::read_non_empty_string;
 use sidekicks_provider::run::delivery::{
@@ -53,7 +52,6 @@ use crate::delivery::turn_end::{
     ClaudeTerminalReason, is_claude_task_notification_result, too_long_cut_failure,
 };
 use crate::event_normalizer::ClaudeWireFrameKind;
-use crate::rate_limit_windows::read_claude_quota_windows;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::arrivals::ClaudeRoutedFrame;
 use crate::session::state::LiveClaudeSession;
@@ -277,7 +275,8 @@ impl ClaudeDeliveryStream {
         }
         // The account's quota, whichever turn it came on.
         if kind == ClaudeWireFrameKind::RateLimitEvent {
-            self.record_quota_windows(session, &members).await;
+            self.record_quota_windows(session, turn_at_read.lead.as_ref(), &members)
+                .await;
             return after;
         }
         let is_result = kind.is_result();
@@ -499,7 +498,7 @@ impl ClaudeDeliveryStream {
                     .await;
             }
             ClaudeWireFrameKind::SystemCompactBoundary => {
-                session.lock().turn_readings.final_retry = None;
+                session.lock().turn_readings.clear_request();
                 after.context_read = Some(Some(lead));
             }
             ClaudeWireFrameKind::SystemStatus => {
@@ -528,7 +527,11 @@ impl ClaudeDeliveryStream {
             }
             ClaudeWireFrameKind::SystemApiRetry | ClaudeWireFrameKind::SystemApiError => {
                 if may_open {
-                    session.lock().turn_readings.final_retry = classify_claude_spent_retries(&members);
+                    let mut readings = session.lock();
+                    if kind == ClaudeWireFrameKind::SystemApiRetry {
+                        readings.turn_readings.clear_request();
+                    }
+                    readings.turn_readings.final_retry = classify_claude_spent_retries(&members);
                 }
                 if kind == ClaudeWireFrameKind::SystemApiRetry {
                     let retried = read_claude_api_retry(&members, session.session_id, lead.run_id);
@@ -787,7 +790,7 @@ impl ClaudeDeliveryStream {
         let reroute =
             read_claude_model_reroute(frame_kind, members, session.session_id, lead.run_id)?;
         if reroute.scope != ModelRerouteScope::Local {
-            session.lock().turn_readings.final_retry = None;
+            session.lock().turn_readings.clear_request();
         }
         let running_model = (reroute.scope == ModelRerouteScope::Session)
             .then(|| reroute.to_model.as_str().to_owned());
@@ -801,36 +804,6 @@ impl ClaudeDeliveryStream {
         )
         .await;
         running_model
-    }
-
-    // A frame belongs only to the sign-in the process opened.
-    async fn record_quota_windows(
-        &self,
-        session: &ClaudeSessionStream,
-        members: &Map<String, Value>,
-    ) {
-        let Some(sink) = self.dependencies.usage.port() else {
-            return;
-        };
-        let account = session.provider_account_id();
-        let Some(generation) = session.permission_mode().launch_generation(&account) else {
-            return;
-        };
-        let model = self
-            .dependencies
-            .usage_probe_models
-            .model_of(&account, generation);
-        let windows = read_claude_quota_windows(members, model.as_deref());
-        if let Err(error) = sink
-            .record_quota_windows(
-                DESCRIPTOR.provider_id(),
-                account,
-                QuotaReport::push(generation, windows),
-            )
-            .await
-        {
-            report_engine_failure(session, "the quota windows", &*error);
-        }
     }
 }
 

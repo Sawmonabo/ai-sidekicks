@@ -9,7 +9,7 @@
 
 use std::collections::HashSet;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::events::CutGroupStart;
@@ -18,6 +18,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::port::usage_sink::QuotaReport;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, RunMarker};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::run::turn_end::ProviderTurnEnd;
@@ -30,6 +31,7 @@ use super::taken_messages::batch_landings;
 use super::{
     ClaudeDeliveryStream, ClaudeSessionStream, bound, is_too_long_for_window, report_engine_failure,
 };
+use crate::DESCRIPTOR;
 use crate::delivery::run_readings::{
     ClaudeEndedAs, ClaudeOpenTurn, ClaudeTooLongRun, ClaudeTurnEndDelivery,
 };
@@ -38,6 +40,7 @@ use crate::delivery::turn_end::{
 };
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::hooks::peer_send::ClaudeTurnSenders;
+use crate::rate_limit_windows::{ClaudeRequestAllowance, read_claude_quota_windows};
 use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
 
 impl ClaudeDeliveryStream {
@@ -238,6 +241,50 @@ impl ClaudeDeliveryStream {
         }
     }
 
+    // A frame belongs only to the sign-in the process opened.
+    pub(super) async fn record_quota_windows(
+        &self,
+        session: &ClaudeSessionStream,
+        lead: Option<&ClaudeBoundRun>,
+        members: &Map<String, Value>,
+    ) {
+        let account = session.provider_account_id();
+        let Some(generation) = session.permission_mode().launch_generation(&account) else {
+            return;
+        };
+        {
+            let mut readings = session.lock();
+            if let Some(lead) = lead
+                && readings.turn.as_ref().is_some_and(|turn| {
+                    turn.run_id == lead.run_id && turn.binding_id == lead.binding_id
+                })
+            {
+                readings
+                    .turn_readings
+                    .allowance
+                    .observe(members, &account, generation);
+            }
+        }
+        let Some(sink) = self.dependencies.usage.port() else {
+            return;
+        };
+        let model = self
+            .dependencies
+            .usage_probe_models
+            .model_of(&account, generation);
+        let windows = read_claude_quota_windows(members, model.as_deref());
+        if let Err(error) = sink
+            .record_quota_windows(
+                DESCRIPTOR.provider_id(),
+                account,
+                QuotaReport::push(generation, windows),
+            )
+            .await
+        {
+            report_engine_failure(session, "the quota windows", &*error);
+        }
+    }
+
     // The turn's end, through the gate once per turn: the calls a resume rebuilt that no list has
     // left out and the process has not restored end with the process first, every file-tool call
     // still open settles unread, what streamed and what the buffer holds go out next, the
@@ -315,6 +362,16 @@ impl ClaudeDeliveryStream {
                 pauses.reported_lead_pause(&session.session_id).copied(),
             )
         };
+        let mut allowance = open_turn
+            .as_ref()
+            .filter(|turn| turn.binding_id == lead.binding_id)
+            .map(|_| std::mem::take(&mut session.lock().turn_readings.allowance))
+            .unwrap_or_default();
+        if let Some(account) = allowance.rejected_account()
+            && !session.permission_mode().current_login(account).await
+        {
+            allowance = ClaudeRequestAllowance::default();
+        }
         let has_untaken_message = session.lock_prompts().has_untaken_message(lead.run_id);
         let (mut end, reader_carried, marked, holds_too_long_end, intended_close) = {
             let mut readings = session.lock();
@@ -395,6 +452,7 @@ impl ClaudeDeliveryStream {
                 is_pause_effect: pause_effect == Some(lead.run_id),
                 is_resting_paused: pause_effect.is_none() && reported_pause == Some(lead.run_id),
                 refusal: readings.refusal.clone(),
+                allowance,
                 has_final_retry: open_turn.is_some()
                     && readings.turn_readings.final_retry.take().is_some(),
             };

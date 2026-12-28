@@ -35,7 +35,7 @@ use crate::delivery::messages::ClaudeMessageFrame;
 use crate::delivery::stream::CLAUDE_LOGIN_REFUSAL;
 use crate::event_normalizer::ClaudeWireFrameKind;
 use crate::pricing::stated_figure;
-use crate::rate_limit_windows::{WEEKLY_SCOPED, read_claude_quota_windows};
+use crate::rate_limit_windows::{ClaudeLimit, read_claude_quota_windows};
 use crate::session::process::{
     CLAUDE_OUTPUT_LINE_MAX_BYTES, ClaudeLaunchToken, ClaudeProcessEnd, ClaudeProcessListener,
     ClaudeProcessOutput, ClaudeStreamFrame,
@@ -268,15 +268,12 @@ impl ProviderWindowTurnLegs for ClaudeAccountLegs {
         ) {
             return None;
         }
-        match limit_id {
-            "session" | "weekly_all" => Some(WindowScope::Account),
-            scoped => {
-                let display = scoped.strip_prefix(WEEKLY_SCOPED)?.strip_prefix(':')?;
-                WINDOW_MODELS
-                    .into_iter()
-                    .find(|model| model.eq_ignore_ascii_case(display))
-                    .map(|_| WindowScope::Model(display.to_owned()))
-            }
+        match ClaudeLimit::from_id(limit_id)? {
+            ClaudeLimit::Session | ClaudeLimit::Weekly => Some(WindowScope::Account),
+            ClaudeLimit::Model(display) => WINDOW_MODELS
+                .into_iter()
+                .find(|model| model.eq_ignore_ascii_case(display))
+                .map(|_| WindowScope::Model(display.to_owned())),
         }
     }
 

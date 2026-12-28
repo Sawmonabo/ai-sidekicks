@@ -23,6 +23,7 @@ use crate::delivery::messages::{
     ClaudeMessageBody, ClaudeMessageFrame, ClaudeMessageRow, ClaudeOpenToolCall,
 };
 use crate::delivery::run_readings::ClaudeRow;
+use crate::rate_limit_windows::ClaudeRequestAllowance;
 
 #[derive(Deserialize)]
 struct ClaudeStreamEventFrame {
@@ -66,6 +67,8 @@ pub(crate) struct ClaudeTurnReadings {
     /// Claude Code names no request ID on a retry. Keep only the latest announcement
     /// until the lead receives an answer or switches to another request.
     pub(super) final_retry: Option<ProviderSpentRetriesSignal>,
+    /// Only an unanswered lead request may supply a terminal plan refusal.
+    pub(super) allowance: ClaudeRequestAllowance,
     open_message: Option<String>,
     output_tokens: HashMap<String, u64>,
     tasks: TaskListFold,
@@ -166,12 +169,18 @@ impl ClaudeTaskTool {
 }
 
 impl ClaudeTurnReadings {
+    /// No evidence of failed requests survives a new request or answer.
+    pub(super) fn clear_request(&mut self) {
+        self.final_retry = None;
+        self.allowance = ClaudeRequestAllowance::default();
+    }
+
     /// Starts reading the turn `run_id` just opened, which `turn_id` names; a turn Claude Code
     /// named nothing for gives no reading. The list a turn before it left carries over, since the
     /// agent's list outlives its turns.
     pub(crate) fn open(&mut self, run_id: RunId, turn_id: Option<ProviderTurnId>) {
         self.turn = turn_id.map(|turn_id| (run_id, turn_id));
-        self.final_retry = None;
+        self.clear_request();
         self.open_message = None;
         self.output_tokens.clear();
         self.task_calls.clear();
@@ -187,7 +196,7 @@ impl ClaudeTurnReadings {
         .event?;
         match event.event_type.as_deref() {
             Some("message_start") => {
-                self.final_retry = None;
+                self.clear_request();
                 self.open_message = event.message.and_then(|message| message.id);
                 None
             }

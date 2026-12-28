@@ -769,7 +769,7 @@ fn compose_codex_quota_windows(
         .filter_map(|(limit_id, is_secondary, window)| {
             let window_mins = window.get("windowDurationMins").and_then(Value::as_i64);
             let label = match (window_mins, is_secondary) {
-                (Some(_), _) => None,
+                (Some(_), _) => observation.model_alias(limit_id).map(str::to_owned),
                 (None, false) => Some(CODEX_PRIMARY_WINDOW_LABEL.to_owned()),
                 (None, true) => Some(CODEX_SECONDARY_WINDOW_LABEL.to_owned()),
             };
