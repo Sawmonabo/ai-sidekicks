@@ -1,6 +1,8 @@
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { useContext, useState } from "react";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
+import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
+import { announceWorkflowSave } from "../../components/PackageWarnings.js";
 import { WorkflowServiceReadyContext } from "../../service-ready.js";
 import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
@@ -24,6 +26,7 @@ export function useWorkflowFiles(
 ): WorkflowFiles {
   const [failure, setFailure] = useState<string>();
   const [busy, setBusy] = useState(false);
+  const announce = useAnnounce();
   const ready = useContext(WorkflowServiceReadyContext);
   const chooser = useReadScope(bridge, ready ? "chooser" : undefined);
   const { showOpenDialog, showSaveDialog } = bridge.native;
@@ -33,8 +36,10 @@ export function useWorkflowFiles(
     const connection = bridge.transportReconnect.connection;
     setBusy(true);
     setFailure(undefined);
-    void action(() => round.isCurrent && connection === bridge.transportReconnect.connection)
+    const isCurrent = () => round.isCurrent && connection === bridge.transportReconnect.connection;
+    void action(isCurrent)
       .catch((error: unknown) => {
+        if (!isCurrent()) return;
         setFailure(refusedActWords(title, coerceToRefusal(error, "workflows")));
       })
       .finally(() => {
@@ -54,7 +59,9 @@ export function useWorkflowFiles(
           const created = unwrapDaemonReply(
             await callDaemon(bridge, "workflow.definition.import", { filePath: file.ref }),
           );
-          if (isCurrent()) onImport(created.definitionId);
+          if (!isCurrent()) return;
+          announceWorkflowSave(announce, created);
+          onImport(created.definitionId);
         });
       }),
     exportWorkflow:

@@ -37,9 +37,8 @@ import type { WorkflowGraphCheckInput } from "@ai-sidekicks/contracts/workflow/d
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import type { Announce } from "#renderer/components/LiveAnnouncer/announcer.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
-import { PACKAGES_NOT_LOCKED } from "../../components/PackageWarnings.js";
+import { announceWorkflowSave } from "../../components/PackageWarnings.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { answerLost, callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
@@ -326,7 +325,7 @@ export function useEditing(
       writer.rebase(draftRequest(candidate, current));
     }
     // The version is durable. A missing reply cannot authorize launching or leaving now.
-    announceSave(announce, candidate, `Version ${candidate.versionNumber} is saved`);
+    announceWorkflowSave(announce, candidate, `Version ${candidate.versionNumber} is saved`);
     location.refresh();
   }, [
     unanswered,
@@ -643,13 +642,15 @@ export function useEditing(
         });
       }
       location.refresh();
-      announceSave(
-        announce,
-        result,
-        restored === undefined
-          ? `Saved version ${result.versionNumber}`
-          : `Restored version ${restored} as version ${result.versionNumber}`,
-      );
+      if (canContinue()) {
+        announceWorkflowSave(
+          announce,
+          result,
+          restored === undefined
+            ? undefined
+            : `Restored version ${restored} as version ${result.versionNumber}`,
+        );
+      }
       const promote =
         saved === undefined
           ? (): void => {
@@ -783,15 +784,6 @@ export function useEditing(
       return publish(body, undefined, version.versionNumber);
     },
   };
-}
-
-// The first save replaces the editor. Report the version and its warning together before leaving.
-function announceSave(announce: Announce, version: SavedVersion, words: string): void {
-  if (version.packageWarnings.length > 0) {
-    announce(`${words} · ${PACKAGES_NOT_LOCKED}`, "assertive");
-  } else {
-    announce(words);
-  }
 }
 
 function draftRequest(

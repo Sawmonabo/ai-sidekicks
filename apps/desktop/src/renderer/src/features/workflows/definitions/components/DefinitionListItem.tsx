@@ -2,10 +2,15 @@ import { EnabledSwitch } from "./EnabledSwitch.js";
 import { MissedFire } from "../../components/MissedFire.js";
 import { SkippedFire } from "./SkippedFire.js";
 import { useState } from "react";
+import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
+import { announceWorkflowSave } from "../../components/PackageWarnings.js";
 import { WINDOWED_ROW_INDEX_ATTRIBUTE } from "#renderer/lib/windowed-row-markers.js";
 import "./DefinitionListItem.css";
 import { Popover } from "@base-ui/react/popover";
-import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type {
+  WorkflowDefinitionCreateResponse,
+  WorkflowDefinitionSummary,
+} from "@ai-sidekicks/contracts/workflow/definition/methods";
 import {
   formatCount,
   formatRelativeTime,
@@ -47,8 +52,9 @@ export function DefinitionListItem(props: {
   const [focused, setFocused] = useState(false);
   const [actionsOpen, setActionsOpen] = useState(false);
   const locale = useClockLocale();
+  const announce = useAnnounce();
   const start = useWorkflowStart(bridge, props.openRun);
-  const duplicate = useWorkflowCall(
+  const duplicate = useWorkflowCall<symbol, WorkflowDefinitionCreateResponse>(
     async () => {
       const latest = await callDaemon(bridge, "workflow.definition.read", { definitionId: id });
       if (latest.status === "refused") return latest;
@@ -57,7 +63,9 @@ export function DefinitionListItem(props: {
         origin: { kind: "duplicate", copiedVersionId: latest.value.workflowVersionId },
       });
     },
-    (created) => {
+    (created, connection) => {
+      if (connection !== bridge.transportReconnect.connection) return;
+      announceWorkflowSave(announce, created);
       refresh();
       edit(created.definitionId);
     },
@@ -186,7 +194,7 @@ export function DefinitionListItem(props: {
             <ActionButton
               disabled={duplicate.state.kind === "sending"}
               onClick={() => {
-                duplicate.take(undefined);
+                duplicate.take(bridge.transportReconnect.connection);
               }}
             >
               Duplicate
