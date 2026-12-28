@@ -1,12 +1,14 @@
-import { useCallback, useId, useState, type ReactNode } from "react";
+import { useCallback, useId, type ReactNode } from "react";
 
 import { MACHINE_SETTINGS_DEFAULTS } from "@ai-sidekicks/contracts/machine/settings";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
+import { useRowEdit } from "#renderer/services/daemon/hooks/useRowEdit.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { PreferenceRow } from "../../components/PreferenceRow.js";
@@ -28,11 +30,19 @@ export function BranchNames(props: {
   readonly bridge: PlatformBridge;
   readonly pattern: string;
   readonly sessionCount: number;
+  readonly isCurrent: () => boolean;
   readonly pending: boolean;
   readonly onChange: (pattern: string) => void;
 }): ReactNode {
   const id = useId();
   const { bridge, pattern } = props;
+  const edit = useRowEdit({
+    bridge,
+    key: "branchNamePattern",
+    saved: pattern,
+    keepSupersededDraft: true,
+    isCurrent: props.isCurrent,
+  });
   const preview = useDaemonRead(
     useCallback(
       (signal: AbortSignal) =>
@@ -69,6 +79,7 @@ export function BranchNames(props: {
             id={id}
             describedBy={describedBy}
             pattern={pattern}
+            edit={edit}
             pending={props.pending}
             onChange={props.onChange}
           />
@@ -92,34 +103,61 @@ export function PatternField(props: {
   readonly describedBy?: string | undefined;
   readonly pattern: string;
   readonly inherited?: string;
+  readonly edit: ReturnType<typeof useRowEdit>;
   readonly pending: boolean;
   readonly onChange: (pattern: string) => void;
 }): ReactNode {
-  const [draft, setDraft] = useState<string>();
+  const { edit, pattern } = props;
+  const { draft, supersededDraft } = edit;
+  const conflictId = useId();
+  const conflict =
+    supersededDraft === ""
+      ? "Pattern changed · Couldn't clear it"
+      : "Pattern changed · Unsaved edit";
   return (
-    <input
-      id={props.id}
-      className="meridian-form__input meridian-form__input--wire"
-      aria-describedby={props.describedBy}
-      placeholder={props.inherited}
-      disabled={props.pending}
-      value={draft ?? props.pattern}
-      onChange={(event) => setDraft(event.currentTarget.value)}
-      onKeyDown={(event) => {
-        if (event.nativeEvent.isComposing) return;
-        if (event.key === "Escape") {
-          event.preventDefault();
-          event.stopPropagation();
-          setDraft(undefined);
-        } else if (event.key === "Enter") {
-          event.preventDefault();
-          event.currentTarget.blur();
+    <>
+      <input
+        id={props.id}
+        className="meridian-form__input meridian-form__input--wire"
+        aria-describedby={
+          supersededDraft === undefined
+            ? props.describedBy
+            : [props.describedBy, conflictId].filter(Boolean).join(" ")
         }
-      }}
-      onBlur={() => {
-        setDraft(undefined);
-        if (!props.pending && draft !== undefined && draft !== props.pattern) props.onChange(draft);
-      }}
-    />
+        placeholder={props.inherited}
+        disabled={props.pending}
+        value={draft ?? pattern}
+        onChange={(event) => {
+          const next = event.currentTarget.value;
+          if (next === pattern) edit.clear();
+          else edit.setDraft(next);
+        }}
+        onKeyDown={(event) => {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            if (draft !== undefined || supersededDraft !== undefined) edit.clear();
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            event.currentTarget.blur();
+          }
+        }}
+        onBlur={() => {
+          if (!props.pending) edit.commitDraft(props.onChange);
+        }}
+      />
+      {supersededDraft !== undefined && (
+        <AnnouncedLine
+          id={conflictId}
+          element="span"
+          className="meridian-settings-page__state meridian-settings-page__state--failed"
+          words={conflict}
+          politeness="assertive"
+        >
+          {conflict} {supersededDraft !== "" && <WireFigure value={supersededDraft} />}
+        </AnnouncedLine>
+      )}
+    </>
   );
 }

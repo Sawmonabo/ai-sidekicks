@@ -16,6 +16,8 @@ export function useRowEdit(setting?: {
   readonly key: string;
   /** The whole value this write replaces, from the owning feed. */
   readonly saved: unknown;
+  /** Keep superseded text for copying, never for a write or retry. */
+  readonly keepSupersededDraft?: boolean;
   readonly isCurrent?: () => boolean;
   readonly onAccepted?: () => void;
 }): {
@@ -23,7 +25,9 @@ export function useRowEdit(setting?: {
   readonly refusal: ExtendedRefusal | undefined;
   readonly retry: (() => void) | undefined;
   readonly draft: string | undefined;
+  readonly supersededDraft: string | undefined;
   readonly setDraft: (value: string) => void;
+  readonly commitDraft: (apply: (value: string) => void) => void;
   readonly clear: () => void;
   readonly submit: <T>(send: Send<T>, accepted?: (value: T) => void) => void;
 } {
@@ -39,13 +43,23 @@ export function useRowEdit(setting?: {
   const held = state === "pending" ? undefined : state;
   // A fresh delivery of the same value can keep a retry. A new value retires it,
   // even if the refusal came back after the delivery or while this page was away.
-  const stale = held !== undefined && !deepEqual(held.saved, saved);
+  const stale = held !== undefined && !("supersededDraft" in held) && !deepEqual(held.saved, saved);
   const isCurrent = setting?.isCurrent;
+  const supersededDraft =
+    held && "supersededDraft" in held
+      ? held.supersededDraft
+      : stale && setting?.keepSupersededDraft && "draft" in held && held.draft !== saved
+        ? held.draft
+        : undefined;
   useLayoutEffect(() => {
-    if (stale && isCurrent?.() !== false) edits.clear(key, held);
-  }, [edits, key, held, stale, isCurrent]);
+    if (!stale || isCurrent?.() === false || edits.read(key) !== held) return;
+    if (supersededDraft !== undefined) {
+      // Even if the original saved value returns later, this text is no longer active.
+      edits.begin(key, { supersededDraft });
+    } else edits.clear(key, held);
+  }, [edits, key, held, stale, isCurrent, supersededDraft]);
   const submit = <T>(send: Send<T>, accepted?: (value: T) => void): void => {
-    if (setting && (read() !== state || stale)) return;
+    if (setting && (read() !== state || stale || supersededDraft !== undefined)) return;
     const current =
       signal?.connection === connection &&
       signal?.reachability !== "unreachable" &&
@@ -58,13 +72,22 @@ export function useRowEdit(setting?: {
     );
   };
   const edit = stale ? undefined : held;
+  const draft = edit && "draft" in edit ? edit.draft : undefined;
   const failure = edit && "refusal" in edit ? edit : undefined;
   const retry = failure?.send;
   return {
     pending: state === "pending",
     refusal: failure?.refusal,
-    draft: edit && "draft" in edit ? edit.draft : undefined,
+    draft,
+    supersededDraft,
     setDraft: (draft) => edits.begin(key, { draft, saved }),
+    commitDraft: (apply) => {
+      if (draft === undefined || read() !== held || isCurrent?.() === false) return;
+      apply(draft);
+      // A row submission replaces the draft with pending. An external writer
+      // such as the machine settings store owns its own pending and retry.
+      edits.clear(key, held);
+    },
     clear: () => edits.clear(key, held),
     submit,
     retry: retry && (() => submit(retry)),
@@ -78,7 +101,8 @@ type Failure = {
   readonly refusal: ExtendedRefusal;
   readonly send?: Send<unknown>;
 };
-type Edit = "pending" | Draft | Failure;
+type Superseded = { readonly supersededDraft: string };
+type Edit = "pending" | Draft | Failure | Superseded;
 
 /** Only unfinished rows need storage. The owning feed supplies committed values. */
 class RowEdits {
@@ -99,14 +123,14 @@ class RowEdits {
     return this.#rows.get(key);
   }
 
-  clear(key: string, edit: Draft | Failure | undefined): void {
+  clear(key: string, edit: Draft | Failure | Superseded | undefined): void {
     if (edit && this.read(key) === edit) {
       this.#rows.delete(key);
       this.#changes.emit();
     }
   }
 
-  begin(key: string, edit: Draft | "pending"): boolean {
+  begin(key: string, edit: Draft | Superseded | "pending"): boolean {
     if (this.#lifetime?.aborted || this.read(key) === "pending") return false;
     this.#lifetime?.addEventListener("abort", this.#discard, { once: true });
     this.#rows.set(key, edit);

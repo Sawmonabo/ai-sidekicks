@@ -113,6 +113,7 @@ function ProjectsPage({ bridge, hasServiceAnswered }: SettingsPageContext): Reac
                 sessionDirectory.status === "served" ? sessionDirectory.sessions.length : 0
               }
               pending={preferences.isPending("branchNamePattern")}
+              isCurrent={() => preferences.isUnchanged("branchNamePattern")}
               onChange={(pattern) => preferences.choose("branchNamePattern", pattern)}
             />
           )}

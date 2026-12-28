@@ -47,7 +47,8 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
   const branch = useRowEdit({
     bridge,
     key: JSON.stringify(["branch", projectId, repoMountId]),
-    saved: project.branchPattern,
+    saved: project.branchPattern ?? "",
+    keepSupersededDraft: true,
     isCurrent: props.isCurrent,
   });
   const row = projectControls(project);
@@ -120,7 +121,12 @@ export function ProjectRow(props: ProjectRowProps): ReactNode {
   return (
     <Collapsible.Root
       defaultOpen={
-        environment.pending || branch.pending || !!environment.refusal || !!branch.refusal
+        environment.pending ||
+        branch.pending ||
+        !!environment.refusal ||
+        !!branch.refusal ||
+        branch.draft !== undefined ||
+        branch.supersededDraft !== undefined
       }
     >
       <Collapsible.Trigger className="meridian-settings-projects__line meridian-settings-projects__trigger meridian-disclosure-trigger">
@@ -240,6 +246,7 @@ function Overrides(
         <PatternField
           id={id}
           pattern={branchPattern ?? ""}
+          edit={branch}
           inherited={settings.branchNamePattern}
           pending={branch.pending}
           onChange={(pattern) =>

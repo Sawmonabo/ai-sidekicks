@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useSyncExternalStore } from "react";
 
 import type { MachineSettings } from "@ai-sidekicks/contracts/machine/settings";
+import { deepEqual } from "@ai-sidekicks/contracts/schema-check";
 import type { LinkedSettingsTarget, PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { type KeyBoundValueAccess, useKeyBoundValue } from "#renderer/hooks/useKeyBoundValue.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
@@ -25,6 +26,8 @@ export interface MachineSettingsBinding {
   /** The effective settings: what the service answered, or the defaults. */
   readonly settings: MachineSettings;
   readonly isPending: (member: MachineSettingsMember) => boolean;
+  /** Recheck the saved value at blur, including a delivery before the next render. */
+  readonly isUnchanged: (member: MachineSettingsMember) => boolean;
   /** The refusal the member's last write was answered with, or `undefined` where none was. */
   readonly refusalFor: (member: MachineSettingsMember) => MachineSettingsWriteRefusal | undefined;
   readonly choose: <Member extends MachineSettingsMember>(
@@ -107,6 +110,11 @@ function useBinding(
     snapshot,
     settings: effectiveSettings(snapshot),
     isPending: (member) => snapshot.pendingMembers.has(member),
+    isUnchanged: (member) =>
+      store !== undefined &&
+      store === acquire() &&
+      snapshot.reading !== undefined &&
+      deepEqual(snapshot.reading.settings[member], store.snapshot().reading?.settings[member]),
     refusalFor: (member) => snapshot.refusalByMember.get(member),
     choose: (member, value) => {
       void acquire()?.choose(member, value, ownerWindow);
