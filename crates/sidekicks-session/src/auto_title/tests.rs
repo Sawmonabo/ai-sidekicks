@@ -275,6 +275,7 @@ async fn harness(build: fn(&DriverServices) -> Arc<dyn ProviderDriver>) -> Harne
         )),
         changes,
         providers,
+        Arc::new(|_, _| None),
     ));
     Harness {
         database,

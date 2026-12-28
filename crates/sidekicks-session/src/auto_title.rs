@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
+use futures::FutureExt as _;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
@@ -30,6 +31,7 @@ use sidekicks_provider::driver::session_control::{
     NAME_SESSION_REPLY_MAX_BYTES, NameSessionParams, NamingFirstMessage,
 };
 use sidekicks_provider::runtime_binding::store::read_bindings_of_runs;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::{
@@ -38,6 +40,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::content::codec::{StoredBodyColumns, stored_body_columns_sql};
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
+use sidekicks_store::events::session::ownership;
 use sidekicks_workspace::git::worktree::naming::DERIVED_NAME_MAX_CODE_POINTS;
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 use tokio::runtime::Handle;
@@ -132,12 +135,51 @@ struct PendingPasses {
     by_session: HashMap<SessionId, PendingPass>,
 }
 
+// A transfer waiting for this pass can itself defer an account switch. Release
+// ownership only while waiting, then require fresh admission before any effect.
+struct NamingAdmission {
+    session_id: SessionId,
+    pool: Arc<DatabaseReadPool>,
+    hold: Mutex<Option<KeyReadHold<'static, SessionId>>>,
+}
+
+impl NamingAdmission {
+    async fn acquire(&self) -> bool {
+        if lock(&self.hold).is_some() {
+            return true;
+        }
+        let session_id = self.session_id;
+        match ownership::admit::<NamingReadError>(&self.pool, session_id).await {
+            Ok(Some(hold)) => {
+                *lock(&self.hold) = Some(hold);
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "could not check ownership before naming");
+                false
+            }
+        }
+    }
+
+    async fn wait(self: Arc<Self>, mut pending: tokio::sync::watch::Receiver<()>) -> bool {
+        drop(lock(&self.hold).take());
+        let _settled = pending.changed().await;
+        self.acquire().await
+    }
+}
+
+/// Observe the account switch for the lead whose first exchange supplies the title.
+pub type PendingTitleMove =
+    Arc<dyn Fn(SessionId, &ProviderId) -> Option<tokio::sync::watch::Receiver<()>> + Send + Sync>;
+
 /// Names each unnamed session after its first completed exchange, from
 /// [`SessionAutoTitle::start`] until [`SessionAutoTitling::stop`].
 pub struct SessionAutoTitle {
     pool: Arc<DatabaseReadPool>,
     changes: Arc<SessionChanges>,
     providers: Arc<ProviderRegistry>,
+    pending_move: PendingTitleMove,
     /// Every naming task, so the stop waits for each.
     passes: TaskTracker,
     /// Canceled at the stop; each pass's token is a child of it.
@@ -175,11 +217,13 @@ impl SessionAutoTitle {
         pool: Arc<DatabaseReadPool>,
         changes: Arc<SessionChanges>,
         providers: Arc<ProviderRegistry>,
+        pending_move: PendingTitleMove,
     ) -> Self {
         Self {
             pool,
             changes,
             providers,
+            pending_move,
             passes: TaskTracker::new(),
             stopping: CancellationToken::new(),
             pending: Mutex::new(PendingPasses::default()),
@@ -306,18 +350,14 @@ impl SessionAutoTitle {
         completed_at: Option<SafeInt<0>>,
         cancel: &CancellationToken,
     ) {
-        let admission = sidekicks_store::events::session::ownership::admit::<NamingReadError>(
-            &self.pool, session_id,
-        )
-        .await;
-        let _hold = match admission {
-            Ok(Some(hold)) => hold,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(%session_id, %error, "could not check ownership before naming");
-                return;
-            }
-        };
+        let admission = Arc::new(NamingAdmission {
+            session_id,
+            pool: Arc::clone(&self.pool),
+            hold: Mutex::new(None),
+        });
+        if !admission.acquire().await {
+            return;
+        }
         let input = match self
             .pool
             .read(ReadLength::Long, move |reader| {
@@ -337,8 +377,9 @@ impl SessionAutoTitle {
             }
         };
         let first_message = input.first_message.clone();
-        let passed_name = self.run_pass(session_id, input, cancel).await;
-        if cancel.is_cancelled() {
+        let passed_name = self.run_pass(Arc::clone(&admission), input, cancel).await;
+        // The provider deadline can expire while ownership is released.
+        if cancel.is_cancelled() || !admission.acquire().await {
             return;
         }
         let name = passed_name.unwrap_or_else(|| first_words_of(first_message.text()));
@@ -355,10 +396,11 @@ impl SessionAutoTitle {
     // `None` when it returned nothing, failed or was canceled, or no driver or binding answers.
     async fn run_pass(
         &self,
-        session_id: SessionId,
+        admission: Arc<NamingAdmission>,
         input: NamingInput,
         cancel: &CancellationToken,
     ) -> Option<String> {
+        let session_id = admission.session_id;
         let provider = input.provider?;
         let Some(binding_id) = input.binding_id else {
             tracing::info!(
@@ -383,8 +425,14 @@ impl SessionAutoTitle {
         let pass_cancel = cancel.child_token();
         // The driver's work is told to end however this pass ends.
         let _ends_pass = pass_cancel.clone().drop_guard();
+        let pending = Arc::clone(&self.pending_move);
+        let source = provider.clone();
         let params = NameSessionParams {
             session_id,
+            pending_move: Arc::new(move || {
+                let waiting = pending(session_id, &source)?;
+                Some(Arc::clone(&admission).wait(waiting).boxed())
+            }),
             place: input.place,
             first_message: input.first_message,
             first_reply: input.first_reply,

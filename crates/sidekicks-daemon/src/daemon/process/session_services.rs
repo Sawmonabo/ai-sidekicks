@@ -695,7 +695,7 @@ pub(crate) fn build_session_services(
         chat_version_recording: Some(chat_version_recording),
         chat_versions,
         queue,
-        provider_sessions,
+        provider_sessions: Arc::clone(&provider_sessions),
         resumed_runs,
         signals,
         interventions,
@@ -730,6 +730,9 @@ pub(crate) fn build_session_services(
             Arc::clone(&reads),
             Arc::clone(&changes),
             providers,
+            Arc::new(move |session, provider| {
+                provider_sessions.pending_move(session.into(), provider)
+            }),
         )),
         turn_capture,
         edit_checkpoints,

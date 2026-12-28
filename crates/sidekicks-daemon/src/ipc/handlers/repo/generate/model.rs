@@ -128,7 +128,7 @@ impl Generate {
             let listed = selection
                 .catalog(&payer, id.as_str(), large, choice.is_none())
                 .await;
-            if payer.same_payer_as(&selection.payer().await?) {
+            if selection.current(&payer).await? {
                 return Ok(Model {
                     selection,
                     owner,
@@ -140,9 +140,18 @@ impl Generate {
 }
 
 impl Selection<'_> {
-    // A failed or pending switch leaves an existing conversation on its actual payer.
-    // Another provider and a session before its first use follow the selected default.
-    async fn payer(&self) -> Result<RegisteredAccount, HandlerError> {
+    fn pending_move(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        if self.pin.is_some() {
+            return None;
+        }
+        self.generate
+            .accounts
+            .pending_move(self.session.into(), &self.provider)
+    }
+
+    // A provider releases its lock on acceptance. The previous binding may remain
+    // visible until this particular session moves or is handed back.
+    async fn payer(&self) -> Result<Option<RegisteredAccount>, HandlerError> {
         let session = self.session;
         let provider = self.provider.clone();
         let pin = self.pin.clone();
@@ -153,6 +162,9 @@ impl Selection<'_> {
             .provider_locks()
             .read(provider.clone())
             .await;
+        if self.pending_move().is_some() {
+            return Ok(None);
+        }
         let bound = session_read_bound(&*sources.read_damaged_from_sequence, &session, None);
         sources
             .pool
@@ -173,18 +185,33 @@ impl Selection<'_> {
                 },
             )
             .await?
+            .map(Some)
             .map_err(generation_error)
+    }
+
+    // Never wait for a move while holding credentials or a prepared provider process.
+    async fn current(&self, payer: &RegisteredAccount) -> Result<bool, HandlerError> {
+        Ok(self
+            .payer()
+            .await?
+            .is_some_and(|next| payer.same_payer_as(&next)))
     }
 
     async fn hold(&self) -> Result<(RegisteredAccount, Arc<InFlightGuard>), HandlerError> {
         loop {
-            let payer = self.payer().await?;
+            // Closure can also mean replacement. Always check again before reading.
+            while let Some(mut pending) = self.pending_move() {
+                let _settled = pending.changed().await;
+            }
+            let Some(payer) = self.payer().await? else {
+                continue;
+            };
             let held = self
                 .generate
                 .accounts
                 .hold_account_free(payer.account_id.clone())
                 .await;
-            if payer.same_payer_as(&self.payer().await?) {
+            if self.current(&payer).await? {
                 return Ok((payer, held?.ok_or(HandlerError::Canceled)?));
             }
         }
@@ -303,7 +330,7 @@ impl Model<'_> {
                         false,
                     )
                     .await;
-                if !payer.same_payer_as(&self.selection.payer().await?) {
+                if !self.selection.current(&payer).await? {
                     continue;
                 }
                 let next = listed?;
@@ -329,9 +356,6 @@ impl Model<'_> {
             .require_checkout(self.selection.session, &self.owner)
             .await
             .map_err(super::comparison::comparison_error)?;
-        Ok(self
-            .catalog
-            .payer
-            .same_payer_as(&self.selection.payer().await?))
+        self.selection.current(&self.catalog.payer).await
     }
 }

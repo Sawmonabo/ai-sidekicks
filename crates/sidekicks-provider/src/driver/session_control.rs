@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::agent::definition::AgentId;
@@ -391,8 +392,11 @@ pub enum NamingFirstMessage {
 
 /// Params of `name_session`: the session, where it runs, and its first exchange, the reply cut
 /// to [`NAME_SESSION_REPLY_MAX_BYTES`] at a character boundary.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NameSessionParams {
+    /// Await a pending switch only before dispatch. False means the session lost ownership.
+    /// After settlement, check for replacement before reading the account again.
+    pub pending_move: Arc<dyn Fn() -> Option<BoxFuture<'static, bool>> + Send + Sync>,
     /// The session.
     pub session_id: SessionId,
     /// Where the session runs: `None` on macOS and Linux, Windows itself or a WSL 2 distribution

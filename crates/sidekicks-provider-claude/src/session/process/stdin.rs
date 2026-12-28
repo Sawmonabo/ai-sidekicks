@@ -39,7 +39,7 @@ const ABANDONED: u8 = 2;
 pub(super) enum LineGuard {
     /// A process-wide request must still name the same work on a blocked pipe.
     Control(ClaudeControlGuard, CancellationToken),
-    /// A targeted task operation is admitted once, before the first byte.
+    /// A targeted task or title request is admitted once, before the first byte.
     Task(ClaudeControlGuard, CancellationToken),
     /// Ordinary steers check ownership only before their first byte.
     User(ClaudeUserWrite, tokio::time::Instant),
@@ -54,7 +54,9 @@ impl LineGuard {
         let token = CancellationToken::new();
         if matches!(
             request,
-            ClaudeControlRequest::StopTask { .. } | ClaudeControlRequest::BackgroundTasks { .. }
+            ClaudeControlRequest::StopTask { .. }
+                | ClaudeControlRequest::BackgroundTasks { .. }
+                | ClaudeControlRequest::GenerateSessionTitle { .. }
         ) {
             Self::Task(current, token)
         } else {

@@ -69,6 +69,11 @@ const CLAUDE_RESTING_PROCESS_MODEL: &str = "haiku";
 /// as one request to the process may wait.
 const CLAUDE_NAMING_DEADLINE: Duration = CLAUDE_REQUEST_DEADLINE;
 
+struct TitleSource {
+    live: Option<Arc<LiveClaudeSession>>,
+    account: ProviderAccountId,
+}
+
 enum StructuredPass<'a> {
     Generate {
         admission: PassAdmission,
@@ -309,9 +314,7 @@ impl ClaudeDriver {
         .await
         .map_err(Self::structured_error)
     }
-}
 
-impl ClaudeDriver {
     /// Ask the live process first. An isolated fallback takes its own payer at dispatch.
     /// Fails if the session cannot be read or the one-turn pass fails.
     pub(crate) async fn name_session(
@@ -324,19 +327,48 @@ impl ClaudeDriver {
             let description =
                 compose_naming_description(&params.first_message, &params.first_reply);
             let session = params.session_id;
-            let Some(source) = stop.run_until_cancelled(self.title_source(session)).await else {
-                return Ok(None);
-            };
-            if let Some((Some(live), _)) = source? {
-                let asked =
-                    live.channel
-                        .send_control_request(ClaudeControlRequest::GenerateSessionTitle {
-                            description: description.clone(),
-                            persist: false,
-                        });
+            loop {
+                let Some(source) = stop.run_until_cancelled(self.title_source(&params)).await
+                else {
+                    return Ok(None);
+                };
+                let Some(source) = source? else {
+                    return Ok(None);
+                };
+                let Some(live) = source.live else {
+                    break;
+                };
+                // A title may queue behind other writes. Only a guard refusal before
+                // the first byte can send the live request to a replacement process.
+                let unsent = CancellationToken::new();
+                let withdrawn = unsent.clone();
+                let pending = Arc::clone(&params.pending_move);
+                let slots = self.parts()?.slots().clone();
+                let original = Arc::downgrade(&live);
+                let asked = live.channel.send_control_request_if(
+                    ClaudeControlRequest::GenerateSessionTitle {
+                        description: description.clone(),
+                        persist: false,
+                    },
+                    Some(Arc::new(move || {
+                        if pending().is_none()
+                            && slots
+                                .live_session(session)
+                                .is_some_and(|current| original.ptr_eq(&Arc::downgrade(&current)))
+                        {
+                            return true;
+                        }
+                        withdrawn.cancel();
+                        false
+                    })),
+                    Some(deadline),
+                );
                 let Some(answer) = stop.run_until_cancelled(asked).await else {
                     return Ok(None);
                 };
+                if unsent.is_cancelled() {
+                    continue;
+                }
                 let title = answer
                     .ok()
                     .and_then(|answer| answer.response)
@@ -347,16 +379,36 @@ impl ClaudeDriver {
                 if let Some(title) = title.as_deref().and_then(clean_title) {
                     return Ok(Some(title));
                 }
+                break;
             }
             self.draw_title(&params, &description, &stop).await
         })
         .await
     }
 
+    // A move can be parked behind an active turn while the old process still looks live.
+    // No slot or transition is held here. A replacement closes the previous receiver too.
     async fn title_source(
         &self,
+        params: &NameSessionParams,
+    ) -> Result<Option<TitleSource>, DriverError> {
+        loop {
+            while let Some(pending) = (params.pending_move)() {
+                if !pending.await {
+                    return Ok(None);
+                }
+            }
+            let source = self.read_title_source(params.session_id).await;
+            if (params.pending_move)().is_none() {
+                return source;
+            }
+        }
+    }
+
+    async fn read_title_source(
+        &self,
         session: SessionId,
-    ) -> Result<Option<(Option<Arc<LiveClaudeSession>>, ProviderAccountId)>, DriverError> {
+    ) -> Result<Option<TitleSource>, DriverError> {
         let slots = self.parts()?.slots();
         while let Some(live) = slots.live_after_transitions(session).await {
             live.wait_for_relaunch().await;
@@ -364,14 +416,19 @@ impl ClaudeDriver {
                 .live_session(session)
                 .is_some_and(|current| Arc::ptr_eq(&current, &live))
             {
-                let payer = live.admitted_provider_account_id();
-                return Ok(Some((Some(live), payer)));
+                return Ok(Some(TitleSource {
+                    account: live.admitted_provider_account_id(),
+                    live: Some(live),
+                }));
             }
         }
         Ok(self
             .read_session_leg(session)
             .await?
-            .map(|leg| (None, leg.spawn_config.provider_account_id)))
+            .map(|leg| TitleSource {
+                live: None,
+                account: leg.spawn_config.provider_account_id,
+            }))
     }
 
     async fn draw_title(
@@ -383,18 +440,27 @@ impl ClaudeDriver {
         let session = params.session_id;
         let controls = &self.parts()?.session_controls;
         loop {
-            let Some(source) = stop.run_until_cancelled(self.title_source(session)).await else {
+            let Some(source) = stop.run_until_cancelled(self.title_source(params)).await else {
                 return Ok(None);
             };
-            let Some((live, account)) = source? else {
+            let Some(TitleSource { live, account }) = source? else {
                 return Ok(None);
             };
             let check = async {
-                let Some(source) = stop.run_until_cancelled(self.title_source(session)).await
+                // Tear down the unsent pass before waiting for a new login.
+                if (params.pending_move)().is_some() {
+                    return Ok(false);
+                }
+                let Some(source) = stop
+                    .run_until_cancelled(self.read_title_source(session))
+                    .await
                 else {
                     return Ok(false);
                 };
-                Ok::<_, DriverError>(source?.is_some_and(|(_, payer)| payer == account))
+                Ok::<_, DriverError>(
+                    (params.pending_move)().is_none()
+                        && source?.is_some_and(|current| current.account == account),
+                )
             };
             let prepare = |admission| async {
                 let legs = if let Some(live) = &live {
