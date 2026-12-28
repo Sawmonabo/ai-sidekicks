@@ -439,7 +439,7 @@ impl ClaudeSessionEstablishment {
                     started.local_server_names.clone(),
                     started.declaration_files.clone(),
                     started.settings_readback.mcp_restrictions.clone(),
-                    Arc::clone(&self.account_servers.loads),
+                    Arc::clone(&sources.mcp_loads),
                 ),
             ),
             is_self_started_turn_interrupted: AtomicBool::new(false),

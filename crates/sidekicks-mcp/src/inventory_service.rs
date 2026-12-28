@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use futures::future::join_all;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_contracts::mcp::server::inventory::McpServerInventoryEntry;
+use sidekicks_contracts::mcp::server::inventory::{McpOverrideOrigin, McpServerInventoryEntry};
 use sidekicks_contracts::mcp::server::policy::McpProviderPolicy;
 use sidekicks_contracts::mcp::server::requests::{
     McpAccountReadFailure, McpConfigFileReadFailure, McpProviderReadFailure, McpRootReadFailure,
@@ -40,6 +40,7 @@ use sidekicks_workspace::project::records::{ProjectReadError, ProjectRecords};
 
 use self::provider_read_ask::McpProviderReadAsk;
 use self::unread_config::McpUnreadConfig;
+use crate::binding::declared_root;
 use crate::binding::resolver::{
     McpAccountsAsked, McpAttributionTable, McpBindingRow, attached_root_path,
 };
@@ -744,9 +745,17 @@ impl McpInventoryService {
             Default::default()
         };
         let read_at = WireInstant::now();
+        let project_switches = driver.project_mcp_servers().is_some();
         let entries = rows
             .into_iter()
-            .map(|(key, row)| {
+            .map(|(key, mut row)| {
+                // A call also checks its working folder. The page names only the declaring
+                // project for a scoped server. Other providers can name settings files here.
+                if project_switches && let Some(root) = declared_root(&row.declaration.binding) {
+                    row.declaration.disabled_in.retain(|origin| {
+                        !matches!(origin, McpOverrideOrigin::Placed(place) if place != &root)
+                    });
+                }
                 let entry = self.entry(
                     &key,
                     row,

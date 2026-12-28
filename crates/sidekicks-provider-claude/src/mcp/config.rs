@@ -14,6 +14,7 @@ use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::plugin::PluginToken;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_platforms::is_path_gone;
 use sidekicks_provider::driver::mcp_server::address::{McpSignInEndpoint, read_server_address};
 use sidekicks_provider::driver::mcp_server::read::McpServerSignInSettings;
@@ -170,8 +171,19 @@ pub(crate) struct ClaudeMcpRootConfig {
     pub(crate) local_servers: Vec<ClaudeMcpServer>,
     /// The `project` servers of the root's `.mcp.json`.
     pub(crate) project_servers: Vec<ClaudeMcpServer>,
+    /// The person's current choices, absent when a switch list could not be checked.
+    pub(crate) switches: Option<ClaudeProjectSwitches>,
     /// Whether the read took all of the root's config.
     pub(crate) read: ClaudeRootRead,
+}
+
+/// Switches from the person's profile apply independently of any process's status report.
+#[derive(Clone, Debug)]
+pub(crate) struct ClaudeProjectSwitches {
+    /// Reported names switched off for this project, across scopes.
+    pub(super) disabled: Vec<String>,
+    /// Names rejected only in this project's `.mcp.json`.
+    pub(super) rejected: Vec<String>,
 }
 
 /// Whether the read took all of a root's config, and where it did not, why where it knows.
@@ -195,8 +207,7 @@ pub(crate) struct ClaudeMcpConfigReading {
     pub(crate) plugin_servers: Vec<ClaudeMcpServer>,
     /// What the read found at each attached root, in the order the roots were given.
     pub(crate) roots: Vec<ClaudeMcpRootConfig>,
-    /// Whether the system refused access to the person's `.claude.json`, so no `user` or `local`
-    /// server is read.
+    /// Whether the person's `.claude.json` could not be read safely.
     pub(crate) is_person_config_refused: bool,
 }
 
@@ -211,16 +222,6 @@ pub(super) enum Tolerated<T> {
 
 // A file's `mcpServers` map, by server name.
 type ClaudeServerMap = Tolerated<BTreeMap<String, Tolerated<ClaudeServerEntry>>>;
-
-// The parts of `.claude.json` the read takes; Claude Code keeps much else there.
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ClaudePersonConfigFile {
-    #[serde(default)]
-    mcp_servers: ClaudeServerMap,
-    #[serde(default)]
-    projects: Tolerated<BTreeMap<String, Tolerated<ClaudeMcpServersFile>>>,
-}
 
 // A file holding servers under `mcpServers`: a project's or a plugin's `.mcp.json`, or a plugin's
 // manifest.
@@ -270,8 +271,8 @@ struct ClaudeInstalledPlugin {
     install_path: PathBuf,
 }
 
-/// One plugin `installed_plugins.json` lists in the terminal config folder. It derives no `Debug`, since its
-/// manifest carries values.
+/// One plugin `installed_plugins.json` lists in the terminal config folder. It derives no
+/// `Debug`, since its manifest carries values.
 pub(crate) struct InstalledPluginRoot {
     /// The name its servers' bindings take.
     pub(crate) name: PluginToken,
@@ -290,47 +291,59 @@ pub(crate) async fn read_claude_mcp_config(
     sources: &ClaudeMcpConfigSources<'_>,
 ) -> ClaudeMcpConfigReading {
     let provider = DESCRIPTOR.provider_id();
+    let mut projects = Vec::with_capacity(sources.roots.len());
+    for root in sources.roots {
+        projects.push(read_claude_mcp_root(root, &provider).await);
+    }
+    let plugin_servers = read_plugin_servers(sources.installed_plugins).await;
+    // Check both switch lists and declarations from one bounded snapshot. Keep no
+    // profile values across another file read.
     let person_read = match sources.person {
-        Some(person) => {
-            read_json_file_naming_failure::<ClaudePersonConfigFile>(&person.person_config).await
-        }
+        Some(person) => read_present_file(&person.person_config)
+            .await
+            .and_then(|bytes| bytes.as_deref().map(decode_config).transpose()),
         None => Ok(None),
     };
-    let (person_config, is_person_config_refused) = match person_read {
-        Ok(file) => (file.unwrap_or_default(), sources.person.is_none()),
-        // Logged at `debug`: the list names the refused file, and it is read on each read.
-        Err(error) if is_refused(&error) => {
-            tracing::debug!(
-                error = &error as &(dyn Error + 'static),
-                "the person's Claude Code config was refused access, so it declares no server"
-            );
-            (ClaudePersonConfigFile::default(), true)
-        }
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "Claude Code's personal server declarations could not be read"
-            );
-            (ClaudePersonConfigFile::default(), false)
-        }
-    };
-    let user_servers = read_servers(&person_config.mcp_servers, |server_name| {
-        McpServerBindingRef::User {
-            provider: provider.clone(),
-            server_name,
-        }
-    });
-    let projects = person_config.projects.read();
-    let mut roots = Vec::with_capacity(sources.roots.len());
-    for root in sources.roots {
-        roots.push(read_claude_mcp_root(root, &provider, projects).await);
+    if let Err(error) = &person_read {
+        tracing::warn!(
+            error = &RedactedError::new(error) as &(dyn Error + 'static),
+            "Claude Code's personal server declarations and switches could not be read"
+        );
     }
+    let is_person_config_refused = sources.person.is_none() || person_read.is_err();
+    let config = person_read.as_ref().ok().and_then(Option::as_ref);
+    let user_servers = personal_servers(config, |server_name| McpServerBindingRef::User {
+        provider: provider.clone(),
+        server_name,
+    });
+    let roots = projects
+        .into_iter()
+        .map(|(mut root, key)| {
+            if !is_person_config_refused && let Some(key) = key {
+                root.read_personal(&provider, &key, config);
+            }
+            if root.switches.is_none() && root.read == ClaudeRootRead::Whole {
+                root.read = ClaudeRootRead::Partial { cause: None };
+            }
+            root
+        })
+        .collect();
     ClaudeMcpConfigReading {
         user_servers,
-        plugin_servers: read_plugin_servers(sources.installed_plugins).await,
+        plugin_servers,
         roots,
         is_person_config_refused,
     }
+}
+
+fn personal_servers(
+    entry: Option<&Value>,
+    bind: impl Fn(McpServerName) -> McpServerBindingRef,
+) -> Vec<ClaudeMcpServer> {
+    entry
+        .and_then(|value| value.get(MCP_SERVERS_MEMBER))
+        .and_then(|servers| ClaudeServerMap::deserialize(servers).ok())
+        .map_or_default(|servers| read_servers(&servers, bind))
 }
 
 impl ClaudeOAuthMember {
@@ -343,7 +356,10 @@ impl ClaudeOAuthMember {
         match McpSignInEndpoint::declared(url) {
             Ok(endpoint) => Some(self.read_sign_in(endpoint)),
             Err(error) => {
-                tracing::warn!(%error, "could not identify the declared MCP sign-in address");
+                tracing::warn!(
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "could not identify the declared MCP sign-in address"
+                );
                 None
             }
         }
@@ -428,15 +444,16 @@ pub(super) async fn read_json_file_reporting_refusal<File: DeserializeOwned>(
 }
 
 async fn read_checked_config(file: &ConfigFile) -> io::Result<Option<Value>> {
-    read_checked_file(file, |bytes| {
-        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-        let config: Value = serde_json::from_slice(bytes)?;
-        if !config.is_object() {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        Ok(Some(config))
-    })
-    .await
+    read_checked_file(file, |bytes| decode_config(bytes).map(Some)).await
+}
+
+fn decode_config(bytes: &[u8]) -> io::Result<Value> {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let config: Value = serde_json::from_slice(bytes)?;
+    if !config.is_object() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(config)
 }
 
 /// Open a profile at its checked target, keeping any other account's files out.

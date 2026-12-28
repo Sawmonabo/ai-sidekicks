@@ -217,18 +217,18 @@ pub(super) async fn inherited_names(folder: &Path) -> io::Result<BTreeSet<String
 
 impl ClaudeLaunchProbe<'_> {
     /// Only a user switch colliding with a local or project name requires a process.
-    /// The declarations identify possible collisions. Claude Code alone resolves them.
+    /// A skipped probe leaves prior evidence usable. A reply replaces it even if empty.
     pub(super) async fn shared_bindings(
         &self,
         access: &ConfigAccess<'_>,
         files: &ClaudePersonConfigFiles,
         switches: &ProjectSwitches,
-        root: Option<PlacedPath>,
+        root: Option<&PlacedPath>,
         off: &[McpServerBindingRef],
         session_off: &[String],
-    ) -> io::Result<HashMap<McpServerName, McpServerBindingRef>> {
+    ) -> io::Result<Option<HashMap<McpServerName, McpServerBindingRef>>> {
         let Some(root) = root else {
-            return Ok(HashMap::new());
+            return Ok(None);
         };
         // Keep just the names across the file reads so the launch future stays Send.
         let candidates: Vec<_> = off
@@ -242,7 +242,7 @@ impl ClaudeLaunchProbe<'_> {
             })
             .collect();
         if candidates.is_empty() {
-            return Ok(HashMap::new());
+            return Ok(None);
         }
 
         let config = switches
@@ -256,7 +256,7 @@ impl ClaudeLaunchProbe<'_> {
                     .as_ref()
                     .is_some_and(|local| local.contains_key(name))
         }) {
-            return Ok(HashMap::new());
+            return Ok(None);
         }
 
         let guest = self.executable.guest.as_deref();
@@ -307,7 +307,9 @@ impl ClaudeLaunchProbe<'_> {
         let mut settings = self.settings.clone();
         // Putting this legacy member in the home can cause a write to project settings.
         settings.keep_out_mcpjson_servers(&config.disabled_mcpjson);
-        self.read_profile(home, telemetry, root, settings).await
+        self.read_profile(home, telemetry, root.clone(), settings)
+            .await
+            .map(Some)
     }
 
     async fn read_profile(

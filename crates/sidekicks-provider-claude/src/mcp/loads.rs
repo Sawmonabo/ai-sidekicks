@@ -397,16 +397,16 @@ impl Default for ClaudeMcpLoads {
 }
 
 impl ClaudeMcpLoads {
-    /// The latest effective load on this account in this distribution and folder.
+    /// The latest effective load on this account in this native or guest folder.
     pub(super) fn at_root(
         &self,
-        place: &WslPlace,
+        place: Option<&WslPlace>,
         root: &Path,
         account: &ProviderAccountId,
     ) -> Option<Arc<ClaudeMcpLoad>> {
-        let root = report_folder(root, Some(place))?;
+        let root = report_folder(root, place)?;
         lock(&self.reports)
-            .peek(&(Some(root), Some(account.clone()), Some(place.clone())))
+            .peek(&(Some(root), Some(account.clone()), place.cloned()))
             .cloned()
     }
 
@@ -463,7 +463,12 @@ pub(super) async fn refresh_loads(
 ) -> Vec<McpProbeReading> {
     let mut statuses = Vec::new();
     let mut personal = None;
+    let loads = &driver.sources.mcp_loads;
     for root in std::iter::once(None).chain(reading.roots.iter_mut().map(Some)) {
+        // An unreadable switch list cannot authorize a probe of this project.
+        if root.as_ref().is_some_and(|root| root.switches.is_none()) {
+            continue;
+        }
         let location = root.as_ref().map(|root| root.root.clone());
         match read_folder(driver, location.clone(), scope, guest).await {
             Ok((load, rows)) => {
@@ -478,10 +483,7 @@ pub(super) async fn refresh_loads(
                         statuses.push(row);
                     }
                 }
-                driver
-                    .account_servers
-                    .loads
-                    .record(load, guest.map(|guest| guest.place.clone()));
+                loads.record(load, guest.map(|guest| guest.place.clone()));
             }
             Err(error) => {
                 tracing::warn!(
@@ -493,17 +495,12 @@ pub(super) async fn refresh_loads(
                 {
                     root.read = ClaudeRootRead::Partial { cause: None };
                 }
-                lock(&driver.account_servers.loads.reports).pop(&(
-                    location,
-                    None,
-                    guest.map(|guest| guest.place.clone()),
-                ));
+                lock(&loads.reports).pop(&(location, None, guest.map(|guest| guest.place.clone())));
             }
         }
     }
     for account in accounts {
         let account_id = &account.provider_account_id;
-        let loads = &driver.account_servers.loads;
         lock(&loads.reports).pop(&(None, Some(account_id.clone()), None));
         let (Some(personal), Some(file)) = (&personal, personal_file) else {
             continue;

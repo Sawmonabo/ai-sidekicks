@@ -142,7 +142,7 @@ impl HelperServers<'_> {
                     loaded,
                     McpServerBindingRef::Local { .. } | McpServerBindingRef::User { .. }
                 )
-                || server_name(self.bindings, loaded, true).is_none()
+                || server_name(self.bindings, loaded, false).is_none()
             {
                 return false;
             }

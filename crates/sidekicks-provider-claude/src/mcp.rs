@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use futures::future::join_all;
 use sidekicks_contracts::mcp::server::requests::McpConfigFile;
+use sidekicks_contracts::place::PlacedPath;
 use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
@@ -20,8 +21,8 @@ use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS
 use tokio::sync::mpsc;
 
 use self::config::{
-    ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudeRootRead, is_refused, read_claude_mcp_config,
-    read_installed_plugin_roots,
+    ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudeProjectSwitches, ClaudeRootRead, is_refused,
+    read_claude_mcp_config, read_installed_plugin_roots,
 };
 use self::organization::{ClaudeManagedMcpFile, read_managed_mcp_file};
 use self::precedence::{ClaudeMcpAccountServers, rank_claude_mcp_servers};
@@ -61,7 +62,16 @@ pub(crate) async fn read_claude_mcp_servers(
 ) -> Result<ProviderMcpServersReading, DriverError> {
     let groups = request.take_distributions(None);
     let accounts = request.provider_account_ids.clone();
-    let mut reading = read_at_home(driver, managed_settings_folder, request, None, &mut []).await?;
+    let mut switches = Vec::new();
+    let mut reading = read_at_home(
+        driver,
+        managed_settings_folder,
+        request,
+        None,
+        &mut [],
+        &mut switches,
+    )
+    .await?;
     for (place, mut request) in groups {
         let roots = request.attached_roots.clone();
         request.provider_account_ids.clone_from(&accounts);
@@ -88,6 +98,7 @@ pub(crate) async fn read_claude_mcp_servers(
                 request,
                 Some(Arc::new(guest)),
                 &mut reading.account_servers,
+                &mut switches,
             )
             .await
         }
@@ -108,6 +119,8 @@ pub(crate) async fn read_claude_mcp_servers(
             }
         }
     }
+    // A distribution may switch off an account or personal server declared at home.
+    precedence::apply_project_switches(&mut reading, &switches);
     Ok(reading)
 }
 
@@ -117,6 +130,7 @@ async fn read_at_home(
     request: McpServersReadRequest,
     guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
     native_accounts: &mut [McpAccountServers],
+    switches: &mut Vec<(PlacedPath, ClaudeProjectSwitches)>,
 ) -> Result<ProviderMcpServersReading, DriverError> {
     let mut refused_config_files = Vec::new();
     let managed_mcp_servers = match read_managed_mcp_file(managed_settings_folder).await {
@@ -166,8 +180,10 @@ async fn read_at_home(
             Vec::new()
         }
         Err(error) => {
-            tracing::warn!(error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
-                "Claude Code's installed plugins could not be read");
+            tracing::warn!(
+                error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS),
+                "Claude Code's installed plugins could not be read"
+            );
             Vec::new()
         }
     };
@@ -253,7 +269,7 @@ async fn read_at_home(
     } else {
         Vec::new()
     };
-    let reports = driver.account_servers.loads.reports(
+    let reports = driver.sources.mcp_loads.reports(
         guest.as_ref().map(|guest| &guest.place),
         &request.attached_roots,
         &request.provider_account_ids,
@@ -283,6 +299,20 @@ async fn read_at_home(
             }
         }
     }
+    let mut failed_roots = Vec::new();
+    for root in reading.roots {
+        if let ClaudeRootRead::Partial { cause } = root.read {
+            failed_roots.push(McpFailedRoot {
+                root: root.root.clone(),
+                cause,
+            });
+        }
+        if let Some(lists) = root.switches
+            && (!lists.disabled.is_empty() || !lists.rejected.is_empty())
+        {
+            switches.push((root.root, lists));
+        }
+    }
     Ok(ProviderMcpServersReading {
         declarations: ranking.declarations,
         roots: ranking.roots,
@@ -291,17 +321,7 @@ async fn read_at_home(
         server_policy: ranking.server_policy,
         account_servers: ranking.account_servers,
         probe_readings,
-        failed_roots: reading
-            .roots
-            .into_iter()
-            .filter_map(|root| match root.read {
-                ClaudeRootRead::Whole => None,
-                ClaudeRootRead::Partial { cause } => Some(McpFailedRoot {
-                    root: root.root,
-                    cause,
-                }),
-            })
-            .collect(),
+        failed_roots,
         failed_accounts,
         refused_config_files,
     })

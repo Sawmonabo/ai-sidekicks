@@ -43,6 +43,8 @@ use crate::spawn::own_setup::ClaudeOwnSetup;
 /// The daemon's services a spawn reads where it builds its legs and context.
 #[derive(Clone)]
 pub(crate) struct ClaudeSpawnSources {
+    /// What Claude Code loaded in each account and folder, shared by launches and inventory.
+    pub(crate) mcp_loads: Arc<crate::mcp::loads::ClaudeMcpLoads>,
     /// The same managed settings copies used by live launches and individual commands.
     pub(crate) own_setup: Arc<ClaudeOwnSetup>,
     /// The fixed configuration of an agent working apart from the session's lead.

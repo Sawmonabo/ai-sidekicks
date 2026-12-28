@@ -17,10 +17,11 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::{
     McpAccountRootLoad, McpAccountServers, McpAccountSignIn, McpPluginVerdict, McpProbeReading,
     McpRootReading, McpServerDeclaration, McpServerPolicy, McpServerToolDefaults,
+    ProviderMcpServersReading, binding_project,
 };
 
 use crate::DESCRIPTOR;
-use crate::mcp::config::{ClaudeMcpConfigReading, ClaudeMcpServer};
+use crate::mcp::config::{ClaudeMcpConfigReading, ClaudeMcpServer, ClaudeProjectSwitches};
 use crate::mcp::loads::{ClaudeMcpLoad, ClaudeMcpRestrictions};
 use crate::mcp::machine_probe::SERVER_NOT_REPORTED_TEXT;
 use crate::mcp::organization::ClaudeOrganizationServers;
@@ -205,9 +206,10 @@ pub(crate) fn rank_claude_mcp_servers(
                         if matches!(
                             binding,
                             McpServerBindingRef::Project { .. } | McpServerBindingRef::Local { .. }
-                        ) && !provider_loaded
-                            .iter()
-                            .any(|known| known.server_name() == binding.server_name())
+                        ) && is_declared_at(binding, &root.root)
+                            && !provider_loaded
+                                .iter()
+                                .any(|known| known.server_name() == binding.server_name())
                         {
                             provider_loaded.push(binding.clone());
                         }
@@ -470,6 +472,47 @@ fn mark_reports(
     }
 }
 
+/// Apply the person's current choices to every account, including servers not yet reported.
+/// A status belongs to one winner, but a project switch follows the reported name.
+pub(super) fn apply_project_switches(
+    reading: &mut ProviderMcpServersReading,
+    switches: &[(PlacedPath, ClaudeProjectSwitches)],
+) {
+    if switches.is_empty() {
+        return;
+    }
+    let account_servers = reading
+        .account_servers
+        .iter_mut()
+        .flat_map(|account| account.declarations.iter_mut().flatten());
+    let mut by_name: HashMap<String, Vec<&mut McpServerDeclaration>> = HashMap::new();
+    for row in reading.declarations.iter_mut().chain(account_servers) {
+        by_name
+            .entry(claude_reported_server_name(&row.binding))
+            .or_default()
+            .push(row);
+    }
+    for (root, choices) in switches {
+        for (project_only, names) in [(false, &choices.disabled), (true, &choices.rejected)] {
+            for name in names {
+                for row in by_name.get_mut(name).into_iter().flatten() {
+                    // A call can run in a different checkout of the same environment.
+                    if (project_only && !matches!(row.binding, McpServerBindingRef::Project { .. }))
+                        || binding_project(&row.binding)
+                            .is_some_and(|(_, place)| place != root.place.as_ref())
+                    {
+                        continue;
+                    }
+                    let origin = McpOverrideOrigin::Placed(root.clone());
+                    if !row.disabled_in.contains(&origin) {
+                        row.disabled_in.push(origin);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The name Claude Code reports a binding's server under and records it by: a plugin's as
 /// `plugin:<plugin>:<server>`, every other by its own name.
 pub(crate) fn claude_reported_server_name(binding: &McpServerBindingRef) -> String {
@@ -498,19 +541,8 @@ fn is_writable(binding: &McpServerBindingRef) -> bool {
     }
 }
 
-// Whether a binding reaches the root's sessions at all: a `project` or `local` one only at its own
-// root, every other one everywhere.
-fn is_declared_at(binding: &McpServerBindingRef, root: &PlacedPath) -> bool {
-    match binding {
-        McpServerBindingRef::Project {
-            scope_ref, place, ..
-        }
-        | McpServerBindingRef::Local {
-            scope_ref, place, ..
-        } => *scope_ref == root.path && *place == root.place,
-        McpServerBindingRef::User { .. }
-        | McpServerBindingRef::Plugin { .. }
-        | McpServerBindingRef::Connector { .. }
-        | McpServerBindingRef::Managed { .. } => true,
-    }
+/// A project or local binding belongs only to its own root. Other scopes reach every root.
+pub(super) fn is_declared_at(binding: &McpServerBindingRef, root: &PlacedPath) -> bool {
+    binding_project(binding)
+        .is_none_or(|(path, place)| path == root.path.as_str() && place == root.place.as_ref())
 }

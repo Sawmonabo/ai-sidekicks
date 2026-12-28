@@ -267,6 +267,7 @@ impl ClaudeDriver {
             &services.ports.command_capture,
         )));
         let sources = Arc::new(ClaudeSpawnSources {
+            mcp_loads: Arc::default(),
             agent: None,
             own_setup: Arc::clone(&own_setup),
             spawner: services.spawner.clone(),

@@ -160,9 +160,9 @@ impl ClaudeDriver {
             let working = launch.working_folder.as_path();
             for folder in std::iter::once(root).chain((working != root).then_some(working)) {
                 let load = self
-                    .account_servers
-                    .loads
-                    .at_root(&guest.place, folder, account)
+                    .sources
+                    .mcp_loads
+                    .at_root(Some(&guest.place), folder, account)
                     .ok_or_else(unavailable)?;
                 if load.managed_revision(&launch.binding, file.as_ref()) != Some(revision) {
                     return Err(unavailable());

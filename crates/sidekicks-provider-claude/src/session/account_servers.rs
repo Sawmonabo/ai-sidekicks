@@ -53,8 +53,6 @@ pub(crate) type ClaudeAccountServersRead =
 
 /// Each account's read of its connectors and organization servers, held by the driver.
 pub(crate) struct ClaudeAccountServerReads {
-    /// What Claude Code actually loaded for each session and explicit inventory refresh.
-    pub(crate) loads: Arc<crate::mcp::loads::ClaudeMcpLoads>,
     starts: Arc<dyn ClaudeProcessStarts>,
     sources: Arc<ClaudeSpawnSources>,
     marks: Arc<ClaudeOrganizationMarks>,
@@ -74,7 +72,6 @@ impl ClaudeAccountServerReads {
             sources,
             marks: Arc::new(marks),
             reads: Mutex::default(),
-            loads: Arc::default(),
         }
     }
 

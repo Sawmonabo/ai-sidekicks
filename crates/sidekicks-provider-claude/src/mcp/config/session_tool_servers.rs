@@ -27,7 +27,7 @@ use super::{
     ClaudePersonConfigFiles, DISABLED_MCPJSON_SERVERS_KEY, MCP_SERVERS_MEMBER, PROJECTS_MEMBER,
 };
 use crate::DESCRIPTOR;
-use crate::mcp::precedence::claude_reported_server_name;
+use crate::mcp::precedence::{claude_reported_server_name, is_declared_at};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::own_setup::ManagedProjectConfig;
 
@@ -207,15 +207,51 @@ pub(crate) async fn read_claude_session_tool_servers(
     };
     // Reports for this root can belong to another profile or worktree. A shared config
     // cannot withhold just the user declaration, so ask this launch's provider first.
-    let bindings = if let Some(shared) = &homes.shared
-        && !managed
-    {
+    let shared = homes.shared.as_ref().filter(|_| !managed);
+    let probed = if let Some(shared) = shared {
         probe
-            .shared_bindings(&access, shared, &switches, root, &off, &server_names)
+            .shared_bindings(
+                &access,
+                shared,
+                &switches,
+                root.as_ref(),
+                &off,
+                &server_names,
+            )
             .await?
     } else {
-        sink.resolved_server_bindings()
+        None
     };
+    let shared_without_collision = shared.is_some() && probed.is_none();
+    let bindings = probed.unwrap_or_else(|| {
+        let mut bindings = if shared.is_some() {
+            HashMap::new()
+        } else {
+            sink.resolved_server_bindings()
+        };
+        // The project map predates account selection. A report from this account in
+        // the actual checkout wins for each name it resolved, including plugin prefixes.
+        let place = homes.guest.map(|guest| &guest.place);
+        if let Some(project) = root
+            .as_ref()
+            .filter(|project| project.place.as_ref() == place)
+            && let Some(account) = &probe.account
+            && let Some(load) =
+                homes
+                    .sources
+                    .mcp_loads
+                    .at_root(place, probe.working_directory, account)
+        {
+            for (name, binding) in &load.bindings {
+                if is_declared_at(binding, project)
+                    && (!managed || matches!(binding, McpServerBindingRef::Managed { .. }))
+                {
+                    bindings.insert(name.clone(), binding.clone());
+                }
+            }
+        }
+        bindings
+    });
     // A managed file excludes personal declarations. A user's app switch must never
     // disable an administrator's server or an admitted project server with that name.
     off.retain(|binding| {
@@ -223,14 +259,17 @@ pub(crate) async fn read_claude_session_tool_servers(
             return true;
         };
         !managed
-            && bindings
-                .get(server_name)
-                .is_none_or(|current| current == binding)
+            && (shared_without_collision
+                || bindings
+                    .get(server_name)
+                    .is_none_or(|current| current == binding))
     });
-    if homes.shared.is_none()
-        && let Some(config) = switches.declarations.take()
-    {
-        read.take_declarations(*config, personal, &bindings, &mut off);
+    if let Some(mut config) = switches.declarations.take() {
+        // A shared home loads its own declarations. Helpers still need the project's rejections.
+        read.disabled_mcpjson_server_names = std::mem::take(&mut config.disabled_mcpjson);
+        if homes.shared.is_none() {
+            read.take_declarations(*config, personal, &bindings, &mut off);
+        }
     }
     for binding in &off {
         let name = claude_reported_server_name(binding);
@@ -279,7 +318,6 @@ impl ClaudeSessionToolServers {
         bindings: &HashMap<McpServerName, McpServerBindingRef>,
         off: &mut Vec<McpServerBindingRef>,
     ) {
-        self.disabled_mcpjson_server_names = config.disabled_mcpjson;
         let mut servers = config.local.unwrap_or_default();
         self.local_server_names = servers.keys().cloned().collect();
         if let Some(mut user) = config.user {
