@@ -355,6 +355,13 @@ async fn install_objects(
     index: &objects::Index,
 ) -> Result<(), TransferError> {
     let head = inventory.head.as_ref().ok_or(TransferError::Invalid)?;
+    if index
+        .values()
+        .flatten()
+        .any(|(id, _)| id.as_str().len() != head.as_str().len())
+    {
+        return Err(TransferError::Invalid);
+    }
     if let Some(id) = &inventory.pack {
         objects::import(git, target, payload, id).await?;
     }
@@ -542,17 +549,11 @@ impl InstallationFiles {
             HeldFolder::open(&record)?.flush(&record)?;
             self.receipt.write(&self.receipt_path, &self.payload)?;
         }
-        // A retry can find either name of a retiring index, or neither after
-        // unlink. Keep the prepared receipt identical to the durable checkpoint.
+        // The local receipt proves the exact index bytes and identity even when
+        // Git normalized the received listing or a prior removal renamed the index.
         if listing.is_none()
             && let Some((facts, digest)) = &self.receipt.index
         {
-            if current.is_some()
-                && objects::index(git, &self.target).await?
-                    != files::read(&self.payload, INDEX).await?
-            {
-                return Err(TransferError::Conflict);
-            }
             owner.require_record(&record).await?;
             owner.registration.require_checkout(&self.target)?;
             self.payload.check()?;

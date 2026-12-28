@@ -370,9 +370,15 @@ impl SessionForks {
                     .ok_or_else(changed)?;
                 let workspace = if plan.files.is_some() {
                     let payload = prepare()?;
-                    files::mark(root, PREPARING, session).await?;
                     self.creator
-                        .prepare_transfer(session, project, mount, &payload, plan.transfer_id)
+                        .prepare_transfer(
+                            session,
+                            project,
+                            mount,
+                            &payload,
+                            plan.transfer_id,
+                            files::mark(root, PREPARING, session),
+                        )
                         .await?
                 } else {
                     let folder = self

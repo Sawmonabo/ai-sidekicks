@@ -80,24 +80,26 @@ impl ForkWorktree {
 }
 
 impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
-    /// Prepare the approved checkout or a new folder under the attached project.
-    /// Fail on a moved repository, an occupied folder or a conflicting retry.
-    pub async fn prepare_transfer(
+    /// Record rollback intent after verifying the base and mount, before any workspace write.
+    /// Fail on a rejected marker, a moved repository, an occupied folder or a conflicting retry.
+    pub async fn prepare_transfer<E: From<TransferError>>(
         &self,
         session_id: SessionId,
         project_id: ProjectId,
         repo_mount_id: RepoMountId,
         payload: &WorkspacePayload,
         transfer_id: SessionTransferId,
-    ) -> Result<PreparedWorkspace, TransferError> {
+        mark_preparing: impl Future<Output = Result<(), E>>,
+    ) -> Result<PreparedWorkspace, E> {
         let mount = self.transfer_mount(project_id, repo_mount_id).await?;
         let place = mount.place.clone();
         let root = Path::new(mount.canonical_root.as_str());
         let git = &self.deps.git;
         let (head, execution) = transfer::base(payload).await?;
         if head.is_some() != mount.common.is_some() {
-            return Err(TransferError::Conflict);
+            return Err(TransferError::Conflict.into());
         }
+        mark_preparing.await?;
         let Some(head) = head else {
             let folder =
                 transfer::folder_files(git, place.as_ref(), payload, root, transfer_id, false)

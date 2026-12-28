@@ -17,10 +17,10 @@ use tokio_util::sync::CancellationToken;
 use super::{PACK, TransferError, WorkspacePayload, files};
 use crate::git::cat_file::object_lines;
 use crate::git::index_objects::{
-    flagged_entries, flagged_entry, frozen_object_read, read_stage_entry, scratch_index_call,
+    FlaggedEntry, flagged_entries, flagged_entry, frozen_object_read, read_stage_entry,
+    scratch_index_call,
 };
 use crate::git::process::{GitCall, GitRead, GitRunner, read_git_common_folder};
-use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::command_capture::before_images::{BeforeImage, BeforeImages};
 use crate::git::worktree::kept_copy::saved_state::{
     LFS_POINTER_MAX_BYTES, lfs_objects, pointed_lfs_object,
@@ -48,13 +48,22 @@ pub(super) async fn index(git: &GitRunner, root: &Path) -> Result<Vec<u8>, Trans
     Ok(answer.stdout)
 }
 
+// An empty index has no rows. Every other listing must survive rebuilding byte for byte,
+// including each terminator. A merged stage cannot carry the unmerged flag.
+fn index_rows(listing: &[u8]) -> impl Iterator<Item = Result<FlaggedEntry<'_>, TransferError>> {
+    listing.split_inclusive(|&byte| byte == 0).map(|record| {
+        let field = record.strip_suffix(&[0]).ok_or(TransferError::Invalid)?;
+        if matches!(field.first(), Some(b'M' | b'm')) {
+            return Err(TransferError::Unsupported);
+        }
+        flagged_entry(field).ok_or(TransferError::Invalid)
+    })
+}
+
 pub(super) fn parse_index(listing: &[u8]) -> Result<Index, TransferError> {
     let mut paths = Index::new();
-    if !listing.is_empty() && !listing.ends_with(&[0]) {
-        return Err(TransferError::Invalid);
-    }
-    for row in split_nul_terminated_listing_bytes(listing) {
-        let row = flagged_entry(row).ok_or(TransferError::Invalid)?;
+    for row in index_rows(listing) {
+        let row = row?;
         let entry = read_stage_entry(row.entry).ok_or(TransferError::Invalid)?;
         if entry.stage != 0 || !matches!(entry.mode, "100644" | "100755") {
             return Err(TransferError::Unsupported);
@@ -66,12 +75,14 @@ pub(super) fn parse_index(listing: &[u8]) -> Result<Index, TransferError> {
         )
         .map_err(io::Error::other)?;
         files::relative(&path)?;
+        // Git emits merged entries in strict byte order and sorts them again on write.
         if paths
-            .insert(path, Some((entry.object, entry.mode == "100755")))
-            .is_some()
+            .last_key_value()
+            .is_some_and(|(last, _)| last >= &path)
         {
             return Err(TransferError::Invalid);
         }
+        paths.insert(path, Some((entry.object, entry.mode == "100755")));
     }
     Ok(paths)
 }
@@ -87,8 +98,8 @@ pub(super) async fn write_index(
     let mut entries = Vec::with_capacity(listing.len());
     let mut skipped = Vec::new();
     let mut assumed = Vec::new();
-    for row in split_nul_terminated_listing_bytes(listing) {
-        let row = flagged_entry(row).ok_or(TransferError::Invalid)?;
+    for row in index_rows(listing) {
+        let row = row?;
         entries.extend_from_slice(row.entry);
         entries.push(0);
         if row.skipped || row.assumed {
@@ -122,6 +133,12 @@ pub(super) async fn write_index(
             )
             .await?;
         }
+    }
+    let rebuilt = git
+        .run(None, call(&["ls-files", "--stage", "-v", "-z"]))
+        .await?;
+    if !rebuilt.stderr.is_empty() || rebuilt.stdout != listing {
+        return Err(TransferError::Invalid);
     }
     Ok(())
 }
