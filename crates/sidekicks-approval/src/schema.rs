@@ -36,15 +36,19 @@ fn approval_schema_sql() -> String {
     format!(
         "
 -- ---------------------------------------------------------------------------
--- Keep the project of a grant across session moves and projection rebuilds.
--- Its authority and revocation still come from the local events.
-CREATE TABLE approval_rule_projects (
+-- Keep the local origin across moves and projection rebuilds. Only a project rule
+-- names a project. A transfer can bar an event for a project revoke or server removal.
+CREATE TABLE approval_rule_origins (
   rule_id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL,
-  project_id TEXT
+  project_id TEXT,
+  revoked_at TEXT,
+  revocation TEXT CHECK(revocation IS NULL OR json_valid(revocation)),
+  CHECK((revoked_at IS NULL) = (revocation IS NULL))
 ) STRICT;
-CREATE INDEX idx_approval_rule_projects_session ON approval_rule_projects(session_id);
-CREATE INDEX idx_approval_rule_projects_project ON approval_rule_projects(project_id);
+CREATE INDEX idx_approval_rule_origins_session ON approval_rule_origins(session_id);
+CREATE INDEX idx_approval_rule_origins_project ON approval_rule_origins(project_id)
+  WHERE project_id IS NOT NULL;
 
 -- approval_requests: one row per ask, from a provider or from the daemon itself.
 -- ---------------------------------------------------------------------------

@@ -127,6 +127,7 @@ pub(crate) fn build_approvals(engine: Weak<RunEngine>, deps: &ApprovalStart) -> 
     let rules = Arc::new(ApprovalRules::new(
         Arc::clone(&deps.reads),
         Arc::clone(&deps.events),
+        Arc::clone(&deps.writer),
         deps.machine.machine_id.clone(),
         change_provider_rules(Arc::clone(&deps.reads), Arc::clone(&deps.providers)),
         Arc::clone(&deps.shell_lines),

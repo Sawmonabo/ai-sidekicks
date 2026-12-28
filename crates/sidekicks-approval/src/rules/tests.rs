@@ -74,6 +74,12 @@ async fn a_rule_remembered_in_a_skipped_range_is_not_in_force() {
                 ),
             )
             .expect("the ask's row is written");
+        reader
+            .execute(
+                "INSERT INTO approval_rule_origins (rule_id, session_id) VALUES (?1, ?2)",
+                (ask_id.as_str(), session_id.text().as_str()),
+            )
+            .expect("the rule is local to this session");
         let remembered = json!({
             "type": "approval.rule.remembered",
             "payload": {
@@ -142,6 +148,7 @@ async fn a_revoke_answers_not_kept_only_while_the_rule_file_keeps_it(
             APPROVAL_RULES_STATEMENT_CAPACITY,
         )),
         Arc::clone(&approvals.events),
+        Arc::clone(&approvals.writer),
         MachineId::new("machine".to_owned()).expect("the id is short"),
         Box::new(move |params| {
             let is_rule_file = matches!(params, ProviderRuleChange::Remove { .. });

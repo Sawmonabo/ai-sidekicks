@@ -1,6 +1,5 @@
 //! Commit a daemon rule with its answer and a provider rule once the driver has kept it.
 
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use std::borrow::Cow;
 use std::slice;
 use std::sync::LazyLock;
@@ -12,10 +11,12 @@ use sidekicks_contracts::approval::{
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_policy::destructive_git::covers_destructive_git;
 use sidekicks_provider::driver::session_control::RevokedRule;
 use sidekicks_provider::port::permission_ask::{ProviderAnswerRule, ProviderAskAction};
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
 use super::provider::finish_changes;
@@ -26,10 +27,11 @@ use super::{
 use crate::ask_description::rule_action;
 use crate::store::{StoredApprovalRequest, remembered_scope_statement};
 
-static RECORD_GRANT_PROJECT: LazyLock<String> = LazyLock::new(|| {
+static RECORD_GRANT_ORIGIN: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "INSERT INTO approval_rule_projects (rule_id,session_id,project_id)
-     VALUES (@rule,@session,{})",
+        "INSERT INTO approval_rule_origins (rule_id, session_id, project_id)
+     VALUES (@rule, @session, CASE WHEN @kind = '{}' THEN {} END)",
+        <&'static str>::from(RememberedScopeKind::Project),
         super::session_project_sql("@session")
     )
 });
@@ -87,8 +89,15 @@ impl RuleWriteHold<'_> {
         let mut appends = vec![self.rules.remembered_append(request, scope)?];
         for row in self.rules.replaced_rules(request, scope).await? {
             let payload = revoked_payload(&row, InvalidationTrigger::Explicit, Some(request));
-            let draft = SessionEventDraft::new(payload, SessionEvent::ApprovalRuleRevoked)?;
-            appends.push((draft, SessionEventLinkage::default()));
+            if let Some(statement) = self
+                .local_revocation(&row, &payload, &WireInstant::now())
+                .await?
+            {
+                appends[0].1.transactional_prelude.push(statement);
+            } else {
+                let draft = SessionEventDraft::new(payload, SessionEvent::ApprovalRuleRevoked)?;
+                appends.push((draft, SessionEventLinkage::default()));
+            }
         }
         Ok(appends)
     }
@@ -207,15 +216,7 @@ impl ApprovalRules {
             // A repeated grant can reuse the old line. Removing it here would
             // also take the new grant out of the file.
             let repeated_by = request.holder.run_id().filter(|_| old.rule == made.rule);
-            if let Err(error) = self
-                .remove_from_project_files(&hold, &row, &old, repeated_by)
-                .await
-            {
-                failures.push(error);
-                continue;
-            }
-            let payload = revoked_payload(&row, InvalidationTrigger::Explicit, Some(request));
-            match self.record_revoked(&hold, payload).await {
+            match hold.retire(&row, &old, Some(request), repeated_by).await {
                 Ok(_) if !covers_destructive_git(&old.rule) => revoked = Some(old),
                 Ok(_) => {}
                 Err(error) => failures.push(error),
@@ -290,23 +291,22 @@ impl ApprovalRules {
             remembered_scope: scope.clone(),
         };
         let draft = SessionEventDraft::new(payload, SessionEvent::ApprovalRuleRemembered)?;
-        let mut linkage = SessionEventLinkage {
-            transactional_prelude: vec![remembered_scope_statement(
-                &request.approval_request_id,
-                scope,
-            )],
+        let origin = WriteStatement {
+            sql: Cow::Borrowed(RECORD_GRANT_ORIGIN.as_str()),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@session", request.session_id.text().as_str()),
+                text_binding("@rule", request.approval_request_id.text().as_str()),
+                text_binding("@kind", <&'static str>::from(scope.kind)),
+            ]),
+            expected_row_count: Some(1),
+        };
+        let linkage = SessionEventLinkage {
+            transactional_prelude: vec![
+                remembered_scope_statement(&request.approval_request_id, scope),
+                origin,
+            ],
             ..SessionEventLinkage::default()
         };
-        if scope.kind == RememberedScopeKind::Project {
-            linkage.transactional_prelude.push(WriteStatement {
-                sql: Cow::Borrowed(RECORD_GRANT_PROJECT.as_str()),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@session", request.session_id.text().as_str()),
-                    text_binding("@rule", request.approval_request_id.text().as_str()),
-                ]),
-                expected_row_count: Some(1),
-            });
-        }
         Ok((draft, linkage))
     }
 }

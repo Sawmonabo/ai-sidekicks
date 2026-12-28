@@ -1,7 +1,6 @@
-//! The standing rules a person's answers made. The providers keep them, and the daemon keeps no
-//! table of its own: each rule is the `approval.rule.remembered` event its answer wrote, in force
-//! until an `approval.rule.revoked` event names it, and a rule's id is the id of the ask that made
-//! it, so a revoke finds its rule through that ask's row.
+//! The standing rules a person's answers made. Each rule is the local `approval.rule.remembered`
+//! event of its ask, in force until an `approval.rule.revoked` event names it. A project revoke
+//! or server removal stays with the local grant origin when a transfer bars a new event.
 //!
 //! - A session's rules in force are its own and its project's: a project rule made in any session
 //!   of the same project reaches every one of them, through each provider's own rules, written into
@@ -20,8 +19,9 @@
 //! - A rule on the daemon's own card commits with its answer and revokes any rule it replaces
 //!   in the same write. No provider holds it.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use futures::future::BoxFuture;
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
@@ -51,16 +51,21 @@ use sidekicks_provider::driver::session_control::{RefreshRulesParams, RevokedRul
 use sidekicks_provider::port::permission_ask::{CommandRuleOffer, ProviderAskAction};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
+use sidekicks_store::events::session::ownership::{admit, writable_sql};
 use sidekicks_store::events::session::pending::PendingSessions;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_workspace::project::records::session_project_sql;
@@ -84,8 +89,7 @@ pub mod session_end;
 pub const APPROVAL_RULES_STATEMENT_CAPACITY: usize = 9;
 
 // The rule a row selected with `RULE_SELECT_LIST_SQL` names.
-const RULE_SELECT_LIST_SQL: &str = "remembered.session_id,
-       json_extract(remembered.payload, '$.ruleId') AS rule_id,
+const RULE_SELECT_LIST_SQL: &str = "remembered.session_id, origin.rule_id,
        json_extract(remembered.payload, '$.rememberedScope') AS remembered_scope,
        json_extract(request.resource_descriptor, '$.action') AS action,
        request.category, request.scope, remembered.occurred_at AS granted_at,
@@ -103,11 +107,12 @@ static RULE_SOURCE_SQL: LazyLock<String> = LazyLock::new(|| {
   JOIN approval_requests AS request
     ON request.id = json_extract(remembered.payload, '$.approvalRequestId')
    AND request.session_id = remembered.session_id
-  LEFT JOIN approval_rule_projects AS grant_project
-    ON grant_project.rule_id = request.id AND grant_project.session_id = request.session_id
+  JOIN approval_rule_origins AS origin
+    ON origin.rule_id = request.id AND origin.session_id = request.session_id
   WHERE remembered.type = '{}'
     AND remembered.historical = 0
     AND json_valid(remembered.payload)
+    AND json_extract(remembered.payload, '$.ruleId') = origin.rule_id
     AND json_extract(request.resource_descriptor, '$.action.kind') IS NOT NULL
     AND {}",
         SessionEventType::ApprovalRuleRemembered.as_str(),
@@ -117,13 +122,12 @@ static RULE_SOURCE_SQL: LazyLock<String> = LazyLock::new(|| {
 
 static NOT_REVOKED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "NOT EXISTS (SELECT 1 FROM session_events AS revoked
+        "(origin.revoked_at IS NULL AND NOT EXISTS (SELECT 1 FROM session_events AS revoked
     WHERE revoked.session_id = remembered.session_id
       AND revoked.type = '{}'
       AND revoked.historical = 0
       AND json_valid(revoked.payload)
-      AND json_extract(revoked.payload, '$.ruleId')
-        = json_extract(remembered.payload, '$.ruleId'))",
+      AND json_extract(revoked.payload, '$.ruleId') = origin.rule_id))",
         SessionEventType::ApprovalRuleRevoked.as_str()
     )
 });
@@ -133,7 +137,7 @@ static NOT_REVOKED_SQL: LazyLock<String> = LazyLock::new(|| {
 static GRANT_PROJECT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "CASE WHEN @grant IS NULL THEN {} ELSE
-       (SELECT project_id FROM approval_rule_projects WHERE rule_id=@grant) END",
+       (SELECT project_id FROM approval_rule_origins WHERE rule_id=@grant) END",
         session_project_sql("@session_id")
     )
 });
@@ -145,11 +149,11 @@ static APPLICABLE_RULES_SQL: LazyLock<String> = LazyLock::new(|| {
         "WITH session_project(id) AS (SELECT {})
   SELECT {RULE_SELECT_LIST_SQL} {}
     AND remembered.session_id IN (
-      SELECT @session_id UNION SELECT session_id FROM approval_rule_projects
+      SELECT @session_id UNION SELECT session_id FROM approval_rule_origins
         WHERE project_id = (SELECT id FROM session_project))
     AND CASE WHEN json_extract(remembered.payload, '$.rememberedScope.kind') = '{}' THEN
-          grant_project.project_id = (SELECT id FROM session_project)
-          OR (grant_project.rule_id IS NOT NULL AND grant_project.project_id IS NULL
+          origin.project_id = (SELECT id FROM session_project)
+          OR (origin.project_id IS NULL
               AND (SELECT id FROM session_project) IS NULL AND remembered.session_id = @session_id)
         ELSE remembered.session_id = @session_id END",
         session_project_sql("@session_id"),
@@ -182,8 +186,7 @@ static SELECT_RULE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {RULE_SELECT_LIST_SQL}, {} AS in_force
   {}
-    AND remembered.session_id = (SELECT session_id FROM approval_requests WHERE id = @rule_id)
-    AND json_extract(remembered.payload, '$.ruleId') = @rule_id",
+    AND origin.rule_id = @rule_id",
         *NOT_REVOKED_SQL, *RULE_SOURCE_SQL
     )
 });
@@ -192,7 +195,7 @@ static SELECT_PROJECT_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "WITH session_project(id) AS (SELECT {})
         SELECT @session_id WHERE (SELECT id FROM session_project) IS NULL
-          AND {} IS NULL
+          AND {} IS NULL AND {}
         UNION SELECT candidate.id FROM (
             SELECT workspace.session_id AS id FROM repo_mounts AS mount
               JOIN workspaces AS workspace ON workspace.repo_mount_id = mount.id
@@ -200,11 +203,13 @@ static SELECT_PROJECT_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
             UNION SELECT request.session_id FROM session_create_requests AS request
              WHERE request.project_id = (SELECT id FROM session_project)) AS candidate
           JOIN sessions AS session ON session.id = candidate.id
-         WHERE {} = (SELECT id FROM session_project)",
+         WHERE {} = (SELECT id FROM session_project) AND {}",
         *GRANT_PROJECT_SQL,
         session_project_sql("@session_id"),
+        writable_sql("@session_id"),
         <&'static str>::from(MountOrigin::Attached),
-        session_project_sql("candidate.id")
+        session_project_sql("candidate.id"),
+        writable_sql("candidate.id")
     )
 });
 
@@ -274,6 +279,9 @@ pub enum ApprovalRuleError {
     /// The event log did not keep the rule's event.
     #[error("the rule's event was not recorded")]
     Append(#[from] SessionEventAppendError),
+    /// The original machine could not record a revocation during a transfer.
+    #[error("the rule's local revocation was not recorded")]
+    Write(#[from] WriteError),
     /// The reading of the ask's command line did not finish.
     #[error("the ask's command line was not read")]
     LineReading(#[from] JoinError),
@@ -323,6 +331,8 @@ struct RuleRow {
 pub(crate) struct RuleWriteHold<'lock> {
     rules: &'lock ApprovalRules,
     _hold: KeyHold<'lock, ()>,
+    // A batch can revoke several rules on the same origin. Keep its admission through commit.
+    origins: Mutex<HashMap<SessionId, KeyReadHold<'static, SessionId>>>,
 }
 
 /// Records, reads and revokes the rules a person's answers made, one rule write at a time, and
@@ -332,6 +342,8 @@ pub struct ApprovalRules {
     reads: Arc<DatabaseReadPool>,
     /// Where the rule events are appended.
     events: Arc<SessionEventAppender>,
+    /// Writes a local revocation when the original session is read-only.
+    writer: Arc<DatabaseWriter>,
     /// The machine whose providers keep the rules made here.
     machine_id: MachineId,
     /// Applies file changes and refreshes each affected live session.
@@ -351,6 +363,7 @@ impl ApprovalRules {
     pub fn new(
         reads: Arc<DatabaseReadPool>,
         events: Arc<SessionEventAppender>,
+        writer: Arc<DatabaseWriter>,
         machine_id: MachineId,
         change_provider_rules: ChangeProviderRules,
         shell_lines: Arc<ShellLineReadingBound>,
@@ -358,6 +371,7 @@ impl ApprovalRules {
         Self {
             reads,
             events,
+            writer,
             machine_id,
             change_provider_rules,
             shell_lines,
@@ -471,7 +485,7 @@ impl ApprovalRules {
                 .query_map(
                     named_params! {
                         "@session_id": session_id.text().as_str(),
-                        "@grant": grant.map(|id|id.to_string()),
+                        "@grant": grant.map(|id| id.to_string()),
                     },
                     |row| row.get::<_, String>(0).map(PathBuf::from),
                 )?
@@ -485,6 +499,7 @@ impl ApprovalRules {
         RuleWriteHold {
             rules: self,
             _hold: self.rule_writes.acquire(()).await,
+            origins: Mutex::default(),
         }
     }
 
@@ -509,25 +524,25 @@ impl ApprovalRules {
             return Err(approval_rule_already_revoked(rule_id).into());
         }
         let rule = revoked_rule_of(&row);
-        self.remove_from_project_files(&hold, &row, &rule, None)
-            .await
-            .map_err(|failure| match failure {
-                ApprovalRuleError::Provider(cause) => {
-                    approval_rule_revoke_not_kept(rule_id, cause).into()
-                }
-                unchanged @ (ApprovalRuleError::Refused(_)
-                | ApprovalRuleError::Database(_)
-                | ApprovalRuleError::Pool(_)
-                | ApprovalRuleError::MissingAction
-                | ApprovalRuleError::Draft(_)
-                | ApprovalRuleError::Append(_)
-                | ApprovalRuleError::LineReading(_)
-                | ApprovalRuleError::Refresh { .. }
-                | ApprovalRuleError::Update(_)
-                | ApprovalRuleError::NotRecorded(_)) => unchanged,
-            })?;
-        let payload = revoked_payload(&row, InvalidationTrigger::Explicit, None);
-        let revoked_at = self.record_revoked(&hold, payload).await?;
+        let revoked_at =
+            hold.retire(&row, &rule, None, None)
+                .await
+                .map_err(|failure| match failure {
+                    ApprovalRuleError::Provider(cause) => {
+                        approval_rule_revoke_not_kept(rule_id, cause).into()
+                    }
+                    unchanged @ (ApprovalRuleError::Refused(_)
+                    | ApprovalRuleError::Database(_)
+                    | ApprovalRuleError::Pool(_)
+                    | ApprovalRuleError::MissingAction
+                    | ApprovalRuleError::Draft(_)
+                    | ApprovalRuleError::Append(_)
+                    | ApprovalRuleError::Write(_)
+                    | ApprovalRuleError::LineReading(_)
+                    | ApprovalRuleError::Refresh { .. }
+                    | ApprovalRuleError::Update(_)
+                    | ApprovalRuleError::NotRecorded(_)) => unchanged,
+                })?;
         if row.provider_run.is_some() && !covers_destructive_git(&rule.rule) {
             self.refresh_after_change(
                 &hold,
@@ -570,7 +585,7 @@ impl ApprovalRules {
             .await
     }
 
-    /// The sessions in a new or recorded grant's project, the session alone for a chat.
+    /// The writable sessions in a grant's project, the session alone for a chat.
     /// Fails as the read fails.
     pub(crate) async fn read_project_sessions(
         &self,
@@ -581,7 +596,10 @@ impl ApprovalRules {
             connection
                 .prepare_cached(&SELECT_PROJECT_SESSIONS_SQL)?
                 .query_map(
-                    named_params! { "@session_id": session_id.text().as_str(), "@grant":grant.map(|id|id.to_string()) },
+                    named_params! {
+                        "@session_id": session_id.text().as_str(),
+                        "@grant": grant.map(|id| id.to_string()),
+                    },
                     session_id_of,
                 )?
                 .collect()
@@ -602,6 +620,62 @@ impl ApprovalRules {
     }
 }
 
+impl RuleWriteHold<'_> {
+    // Pick the durable record before editing any file. Never wait behind a transfer that
+    // may itself be draining a permission check.
+    async fn local_revocation(
+        &self,
+        row: &RuleRow,
+        payload: &ApprovalRuleRevokedPayload,
+        at: &WireInstant,
+    ) -> Result<Option<WriteStatement>, ApprovalRuleError> {
+        if (!is_project_rule(row)
+            && payload.invalidation_trigger != InvalidationTrigger::ServerRemoved)
+            || lock(&self.origins).contains_key(&row.session_id)
+        {
+            return Ok(None);
+        }
+        if let Some(hold) = admit::<ApprovalRuleError>(&self.rules.reads, row.session_id).await? {
+            lock(&self.origins).insert(row.session_id, hold);
+            return Ok(None);
+        }
+        let revocation = serde_json::to_string(payload).map_err(SessionEventDraftError::from)?;
+        Ok(Some(WriteStatement {
+            sql: "UPDATE approval_rule_origins SET revoked_at=@at, revocation=@revocation
+                  WHERE rule_id=@rule AND session_id=@session AND revoked_at IS NULL"
+                .into(),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@rule", row.rule_id.text().as_str()),
+                text_binding("@session", row.session_id.text().as_str()),
+                text_binding("@at", at.as_str()),
+                text_binding("@revocation", &revocation),
+            ]),
+            expected_row_count: Some(1),
+        }))
+    }
+
+    async fn retire(
+        &self,
+        row: &RuleRow,
+        rule: &RevokedRule,
+        replacing: Option<&StoredApprovalRequest>,
+        repeated_by: Option<RunId>,
+    ) -> Result<WireInstant, ApprovalRuleError> {
+        let payload = revoked_payload(row, InvalidationTrigger::Explicit, replacing);
+        let at = WireInstant::now();
+        let local = self.local_revocation(row, &payload, &at).await?;
+        self.rules
+            .remove_from_project_files(self, row, rule, repeated_by)
+            .await?;
+        if let Some(statement) = local {
+            self.rules.writer.write(vec![statement]).await?;
+            Ok(at)
+        } else {
+            self.rules.record_revoked(self, payload).await
+        }
+    }
+}
+
 impl From<ApprovalRuleError> for HandlerError {
     /// A refusal answers by its code, the session's refusal of a rule's event among them; the rest
     /// are faults in the daemon.
@@ -617,6 +691,7 @@ impl From<ApprovalRuleError> for HandlerError {
             | ApprovalRuleError::MissingAction
             | ApprovalRuleError::Draft(_)
             | ApprovalRuleError::Append(_)
+            | ApprovalRuleError::Write(_)
             | ApprovalRuleError::LineReading(_)
             | ApprovalRuleError::Refresh { .. }
             | ApprovalRuleError::Update(_)

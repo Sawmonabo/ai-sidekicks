@@ -853,7 +853,7 @@ CREATE TABLE question_orphaned_answers (
 CREATE INDEX idx_question_orphaned_answers_session ON question_orphaned_answers(session_id);
 ```
 
-The daemon keeps no table of approval rules: the providers keep them ([Spec-010 §Default Behavior](../../specs/010-approvals-permissions-and-trust-boundaries.md#default-behavior)), and a session's own answers are its `approval_resolutions` rows and its `approval.rule.remembered` and `approval.rule.revoked` events, which the inspector's `Rules` reads beside the providers' own rules.
+The [providers keep approval rules](../../specs/010-approvals-permissions-and-trust-boundaries.md#default-behavior). The daemon records answers in `approval_resolutions` and lists rules from local `approval.rule.remembered` and `approval.rule.revoked` events. Each `approval_rule_origins` row binds one rule to its session and, for project rules, its original project. When a transfer prevents a new event, the row keeps the revocation and its time for a project rule or a removed tool server. These rows survive projection rebuilds and stay on the originating computer until the session is purged.
 
 ---
 

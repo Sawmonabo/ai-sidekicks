@@ -9,6 +9,7 @@ use sidekicks_contracts::approval::{InvalidationTrigger, RememberedRuleId};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_mcp::errors::McpRefusal;
 use sidekicks_mcp::mutation::service::{
@@ -38,7 +39,7 @@ use crate::refusals::approval_rule_revoke_not_kept;
 static OTHER_PROJECT_GRANTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {RULE_SELECT_LIST_SQL} {}
-    AND grant_project.project_id = (SELECT project_id FROM approval_rule_projects WHERE rule_id=?1)
+    AND origin.project_id = (SELECT project_id FROM approval_rule_origins WHERE rule_id=?1)
     AND {}",
         *RULE_SOURCE_SQL, *NOT_REVOKED_SQL
     )
@@ -62,6 +63,7 @@ struct ServerRemoval<'a> {
     driver: &'a dyn ProviderDriver,
     hold: RuleWriteHold<'a>,
     revocations: Vec<SessionEventDraft>,
+    local_revocations: Vec<WriteStatement>,
     files: Vec<ProjectEntry>,
     refresh: Vec<RefreshRulesParams>,
     refusals: Vec<(RunId, String)>,
@@ -97,6 +99,7 @@ impl McpRemovalRules for PermissionAsks {
                 driver,
                 hold,
                 revocations: Vec::new(),
+                local_revocations: Vec::new(),
                 files: Vec::new(),
                 refresh: Vec::new(),
                 refusals: Vec::new(),
@@ -115,10 +118,22 @@ impl ServerRemoval<'_> {
     async fn add(&mut self, row: &RuleRow) -> Result<(), DomainError> {
         let binding = &self.binding;
         let payload = revoked_payload(row, InvalidationTrigger::ServerRemoved, None);
-        self.revocations.push(
-            SessionEventDraft::new(payload, SessionEvent::ApprovalRuleRevoked)
-                .map_err(unavailable)?,
-        );
+        if let Some(statement) = self
+            .hold
+            .local_revocation(row, &payload, &WireInstant::now())
+            .await
+            .map_err(unavailable)?
+        {
+            self.local_revocations.push(statement);
+            if !is_project_rule(row) {
+                return Ok(());
+            }
+        } else {
+            self.revocations.push(
+                SessionEventDraft::new(payload, SessionEvent::ApprovalRuleRevoked)
+                    .map_err(unavailable)?,
+            );
+        }
         if row.provider_run.is_none() {
             return Ok(());
         }
@@ -240,8 +255,9 @@ impl McpRuleRemoval for ServerRemoval<'_> {
         })
     }
 
-    fn commit(&mut self, rows: Vec<WriteStatement>) -> BoxFuture<'_, Result<(), DomainError>> {
+    fn commit(&mut self, mut rows: Vec<WriteStatement>) -> BoxFuture<'_, Result<(), DomainError>> {
         Box::pin(async move {
+            rows.extend_from_slice(&self.local_revocations);
             self.asks
                 .deps
                 .approvals

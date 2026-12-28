@@ -234,6 +234,7 @@ pub(crate) async fn test_purge(
     let project_rules = Arc::new(ApprovalRules::new(
         Arc::clone(&reads),
         Arc::clone(&appender),
+        Arc::clone(&log.writer),
         machine_id.clone(),
         Box::new(|_rule| async { Ok(()) }.boxed()),
         Arc::new(ShellLineReadingBound::new(1024)),

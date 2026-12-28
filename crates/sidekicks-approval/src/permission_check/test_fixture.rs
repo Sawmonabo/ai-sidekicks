@@ -69,6 +69,7 @@ pub fn test_permission_check(
             APPROVAL_RULES_STATEMENT_CAPACITY,
         )),
         Arc::clone(events),
+        Arc::clone(writer),
         machine_id.clone(),
         Box::new(move |params| {
             lock(&recorded).push(params);
