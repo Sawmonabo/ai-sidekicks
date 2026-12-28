@@ -66,6 +66,7 @@ export function DeliveredMessage({
           <button
             type="button"
             className="meridian-icon-action"
+            disabled={locked}
             onClick={() => {
               card.holdRowInPlace?.();
               prompt?.onCancel();

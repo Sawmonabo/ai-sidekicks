@@ -11,7 +11,7 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { mentionActivityWords } from "#renderer/lib/conversation-status.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { useRelatedSessions } from "#renderer/registries/screens/hooks/useRelatedSessions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -20,7 +20,6 @@ import { listedSessionName } from "#renderer/store/session/directory/display-tit
 import { sessionDirectoryFeeds } from "#renderer/store/session/directory/feeds.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { sessionMentions } from "#renderer/store/session/mentions.js";
-import { useRelatedSessions } from "../hooks/useRelatedSessions.js";
 
 /** Keep the strongest relationship visible even when a manually added link is removed. */
 export function RelatedSection({
@@ -30,10 +29,9 @@ export function RelatedSection({
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
   const clock = useClock();
-  const destinations = useSessionDestinations();
-  const { related, refusal, retry } = useRelatedSessions(sessionId);
   const feed = sessionDirectoryFeedFor(bridge);
   const directory = useSessionDirectory(feed);
+  const { related, refusal, retry, open } = useRelatedSessions(sessionId, directory);
   const [query, setQuery] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
@@ -95,7 +93,7 @@ export function RelatedSection({
                   <button
                     type="button"
                     className="meridian-inspector__name meridian-clickable-word"
-                    onClick={() => destinations.openSession(link.sessionId)}
+                    onClick={() => open(link.sessionId)}
                   >
                     {label}
                   </button>

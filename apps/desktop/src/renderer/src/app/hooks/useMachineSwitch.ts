@@ -11,6 +11,7 @@ import type { WindowStores } from "../window/stores.js";
 /** A switch discards only edits the current view could not hand back to its owner. */
 export interface SwitchQuestion {
   readonly owner: WindowStore;
+  readonly words: readonly string[];
   readonly answer: (discard: boolean) => void;
 }
 
@@ -79,7 +80,10 @@ export function useMachineSwitch(
           if (discard) finish();
           else cancel();
         };
-        ask({ owner: owner.store, answer });
+        const words = sessions.openSessionIds.flatMap(
+          (id) => sessions.peek(id)?.unsentText() ?? [],
+        );
+        ask({ owner: owner.store, answer, words });
       };
       void windows.approveLeaving().then((check) => {
         if (!check || !active()) {

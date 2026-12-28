@@ -1,8 +1,7 @@
-import { useState } from "react";
+import { useMemo } from "react";
 import type { MachineEntry } from "@ai-sidekicks/contracts/device";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
-  SessionTransferMode,
   SessionTransferPreviewResponse,
   SessionTransferStartRequest,
 } from "@ai-sidekicks/contracts/session/transfer";
@@ -11,15 +10,15 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { placeName } from "#renderer/lib/place.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { historicalProviderName } from "#renderer/store/providers/name.js";
-import { useSessionActions } from "../hooks/useSessionActions.js";
+import type { useTransferIntent } from "./hooks/useTransferIntent.js";
 import { TransferFiles } from "./TransferFiles.js";
 
-/** Only an unambiguous repository match or a single eligible account can be preselected. */
+/** Keep the provider choice independent of the destination’s current account. */
 export function TransferSelection({
   sessionId,
   machine,
   source,
-  mode,
+  choices,
   preview,
   confirm,
   failure,
@@ -29,32 +28,42 @@ export function TransferSelection({
   readonly sessionId: SessionId;
   readonly machine: MachineEntry;
   readonly source: MachineEntry;
-  readonly mode: SessionTransferMode;
+  readonly choices: ReturnType<typeof useTransferIntent>;
   readonly preview: SessionTransferPreviewResponse;
   readonly confirm: (request: SessionTransferStartRequest) => void;
   readonly failure: string | undefined;
   readonly close: () => void;
   readonly refresh: () => void;
 }): React.JSX.Element {
-  const { bridge } = useSessionActions();
+  const { intent, change, prepare } = choices;
+  const { mode } = intent;
   const provider = historicalProviderName(useProviderSections(), preview.provider);
-  const { workspace, accounts, transferId, revision, waiting } = preview;
-  const [include, setInclude] = useState(workspace?.git ?? false);
-  const [selected, setSelected] = useState<ReadonlySet<WorkspaceTransferFile["path"]>>(
-    () => new Set(),
-  );
+  const { accounts, transferId, revision, waiting } = preview;
+  const workspace = preview.filesUnavailable === undefined ? preview.workspace : undefined;
+  const projectSession = !!workspace || preview.filesUnavailable !== undefined;
+  const include = !!workspace && (intent.include ?? workspace.git);
+  const selected = useMemo(() => {
+    const files = new Set<WorkspaceTransferFile["path"]>();
+    if (!intent.selected) return files;
+    for (const file of workspace?.files ?? []) {
+      if (file.untracked && !file.ignored && intent.selected.has(file.path)) files.add(file.path);
+    }
+    return files;
+  }, [intent.selected, workspace]);
   const projects = preview.projects.filter((entry) => !include || entry.git === workspace?.git);
   const matches = projects.filter((entry) => entry.matches);
-  const [mount, setMount] = useState(() =>
-    matches.length === 1 ? matches[0]?.repoMountId : undefined,
-  );
+  const mount = intent.mount ?? (matches.length === 1 ? matches[0]?.repoMountId : undefined);
   const project = projects.find((entry) => entry.repoMountId === mount);
-  const [accountId, setAccountId] = useState(() =>
-    accounts.length === 1 ? accounts[0]?.accountId : undefined,
-  );
-  const place = placeName(project?.place ?? preview.chatPlace);
-  const needsFiles = include && workspace && !workspace.git && !selected.size;
-  const ready = accountId && (!workspace || project) && !needsFiles;
+  const current = accounts.find((entry) => entry.isCurrent);
+  const followCurrent =
+    intent.account === null || (intent.account === undefined && !preview.sourcePinned);
+  const pin = intent.account ?? (accounts.length === 1 ? accounts[0]?.accountId : undefined);
+  const accountId = (followCurrent ? current : accounts.find((entry) => entry.accountId === pin))
+    ?.accountId;
+  const needsFiles = include && !workspace?.git && !selected.size;
+  const ready = accountId && (!projectSession || project) && !needsFiles;
+  const accountName = (entry: (typeof accounts)[number]) =>
+    entry.label === provider ? provider : provider + " · " + entry.label;
   const title = mode === "move" ? "Move" : "Copy";
   function start(): void {
     if (!ready || !accountId) return;
@@ -64,6 +73,7 @@ export function TransferSelection({
       revision,
       mode,
       accountId,
+      followCurrent,
       machineId: machine.machineId,
       afterWork: waiting !== undefined,
       ...(project && { projectId: project.projectId, repoMountId: project.repoMountId }),
@@ -73,7 +83,7 @@ export function TransferSelection({
   }
   return (
     <>
-      {workspace && (
+      {projectSession && (
         <>
           {projects.length > 0 && (
             <label className="meridian-session-transfer__field">
@@ -82,10 +92,11 @@ export function TransferSelection({
                 className="meridian-form__input"
                 value={project?.repoMountId ?? ""}
                 onChange={(event) =>
-                  setMount(
-                    projects.find((entry) => entry.repoMountId === event.currentTarget.value)
+                  change({
+                    ...intent,
+                    mount: projects.find((entry) => entry.repoMountId === event.currentTarget.value)
                       ?.repoMountId,
-                  )
+                  })
                 }
               >
                 <option value="" disabled>
@@ -106,11 +117,7 @@ export function TransferSelection({
               </select>
             </label>
           )}
-          {project ? (
-            <span className="meridian-dialog__description">
-              {[place, project.path].filter(Boolean).join(" · ")}
-            </span>
-          ) : (
+          {!project && !matches.length && (
             <div className="meridian-session-transfer__line">
               <span>Open a folder or clone a repository in New session</span>
               <button
@@ -118,7 +125,7 @@ export function TransferSelection({
                 className="meridian-clickable-word"
                 onClick={() => {
                   close();
-                  bridge.machines?.openOn(machine.machineId, { kind: "sessions" });
+                  prepare("newSession");
                 }}
               >
                 Set up on {machine.name}…
@@ -132,19 +139,21 @@ export function TransferSelection({
           <span className="meridian-form__label">Provider</span>
           <select
             className="meridian-form__input"
-            value={accountId ?? ""}
-            onChange={(event) =>
-              setAccountId(
-                accounts.find((entry) => entry.accountId === event.currentTarget.value)?.accountId,
-              )
-            }
+            value={accountId ? (followCurrent ? "follow" : "pin:" + accountId) : ""}
+            onChange={(event) => {
+              const value = event.currentTarget.value;
+              const pick = accounts.find((entry) => "pin:" + entry.accountId === value);
+              if (value === "follow" || pick)
+                change({ ...intent, account: pick?.accountId ?? null });
+            }}
           >
             <option value="" disabled>
               Choose {provider} account…
             </option>
+            {current && <option value="follow">Follow current · {accountName(current)}</option>}
             {accounts.map((entry) => (
-              <option key={entry.accountId} value={entry.accountId}>
-                {entry.label === provider ? provider : provider + " · " + entry.label}
+              <option key={entry.accountId} value={"pin:" + entry.accountId}>
+                Pin to {accountName(entry)}
               </option>
             ))}
           </select>
@@ -159,26 +168,33 @@ export function TransferSelection({
             className="meridian-clickable-word"
             onClick={() => {
               close();
-              bridge.machines?.openOn(machine.machineId, { kind: "settings", page: "providers" });
+              prepare("providers");
             }}
           >
             Open Providers on {machine.name}
           </button>
         </div>
       )}
-      {workspace ? (
+      {preview.filesUnavailable !== undefined && (
+        <span className="meridian-form__blocked">{preview.filesUnavailable}</span>
+      )}
+      {workspace && (
         <>
           <label>
             <input
               type="checkbox"
               checked={include}
-              onChange={(event) => setInclude(event.currentTarget.checked)}
+              onChange={(event) => change({ ...intent, include: event.currentTarget.checked })}
             />{" "}
             {workspace.git ? "Include workspace changes" : "Copy selected files into a new folder"}
           </label>
           {include ? (
             <>
-              <TransferFiles workspace={workspace} selected={selected} onChange={setSelected} />
+              <TransferFiles
+                workspace={workspace}
+                selected={selected}
+                onChange={(files) => change({ ...intent, selected: files })}
+              />
               {needsFiles && (
                 <span className="meridian-form__blocked">Select files for the new folder</span>
               )}
@@ -186,17 +202,17 @@ export function TransferSelection({
                 {workspace.git ? "New worktree" : "New folder"} on {machine.name}
               </span>
             </>
-          ) : (
-            project && (
-              <span className="meridian-dialog__description">
-                Use {project.path} · Edits stay on {source.name}
-              </span>
-            )
-          )}
+          ) : null}
         </>
-      ) : (
+      )}
+      {project && !include && (
+        <span className="meridian-dialog__description">Edits stay on {source.name}</span>
+      )}
+      {!projectSession && (
         <span className="meridian-dialog__description">
-          {[title + " chat files with the session", place].filter(Boolean).join(" · ")}
+          {[title + " chat files with the session", placeName(preview.chatPlace)]
+            .filter(Boolean)
+            .join(" · ")}
         </span>
       )}
       {waiting && <span>{waiting}</span>}

@@ -4,10 +4,14 @@ import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type { NavigationRequest } from "#shared/preload-api.js";
 import { consoleWindowId } from "#shared/window/frame-name.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
-import type { LinkedSettingsTarget, PlatformBridge } from "../platform/bridge.js";
+import type {
+  LinkedSettingsTarget,
+  MachineDestination,
+  PlatformBridge,
+} from "../platform/bridge.js";
 import { ClockLocale } from "../platform/clock-locale.js";
 import { PendingClipboardCopies } from "../platform/clipboard/pending-copies.js";
-import { formatRoute, parseRoute, type AppRoute } from "#renderer/routing/routes.js";
+import { DEFAULT_ROUTE, formatRoute, parseRoute, type AppRoute } from "#renderer/routing/routes.js";
 import type { WebAccount } from "./account.js";
 import type { WebMachine } from "./channel.js";
 import { createWebFiles } from "./files.js";
@@ -177,7 +181,7 @@ export class WebHost {
     if (!this.#lifetime.signal.aborted) this.dismissAddress();
   }
 
-  #request(id: MachineId, request?: NavigationRequest, route?: AppRoute): void {
+  #request(id: MachineId, request?: NavigationRequest, route?: MachineDestination): void {
     this.#cancel();
     const intent = new AbortController();
     this.#intent = intent;
@@ -201,7 +205,7 @@ export class WebHost {
     else move();
   }
 
-  #activate(preferred: string | undefined, route?: AppRoute): void {
+  #activate(preferred: string | undefined, route?: MachineDestination): void {
     const account = this.#account;
     if (this.#lifetime.signal.aborted || account.signal.aborted) return;
     const { machines } = account.snapshot();
@@ -219,7 +223,12 @@ export class WebHost {
     )
       return;
     if (this.#pending?.id !== machineId) this.#pending = undefined;
-    if (route) history.replaceState(history.state, "", formatRoute(route));
+    if (route)
+      history.replaceState(
+        history.state,
+        "",
+        formatRoute(route.kind === "newSession" ? DEFAULT_ROUTE : route),
+      );
     else if (this.#current || (preferred && preferred !== machineId))
       history.replaceState(history.state, "", location.pathname + location.search);
     this.#disconnect();
@@ -231,11 +240,13 @@ export class WebHost {
         );
     }
     const machine = machineId && this.#machines.get(machineId);
-    this.#current = machine ? { machineId, bridge: this.#open(machine) } : { machineId };
+    this.#current = machine
+      ? { machineId, bridge: this.#open(machine, route?.kind === "newSession") }
+      : { machineId };
     this.#publish(this.#current);
   }
 
-  #open(machine: WebMachine): PlatformBridge {
+  #open(machine: WebMachine, startWithPicker: boolean): PlatformBridge {
     const { machineId } = machine;
     const view = new AbortController();
     const files = createWebFiles();
@@ -247,6 +258,7 @@ export class WebHost {
           if (!view.signal.aborted) this.select(id);
         },
         current: machineId,
+        startWithPicker,
         bell: this.#machines,
         openOn: (id, route) => {
           if (!view.signal.aborted) this.#request(id, undefined, route);

@@ -1,3 +1,4 @@
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { COPY_OUTCOME_WORDS } from "#renderer/components/CopyButton/CopyButton.js";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
@@ -49,6 +50,7 @@ export function TranscriptCommands({
     [copyConversation],
   );
   useRegisterCommands("transcript-copy", palette);
+  const locked = useConversationLock() !== undefined;
   const [fork, setFork] = useState<{ cursor: EventCursor; name: string }>();
   const sessionId = readSessionId(session.sessionId);
   const parts = useRef<readonly DrawnRowText[]>([]);
@@ -61,6 +63,7 @@ export function TranscriptCommands({
   useLayoutEffect(() => {
     const commands = {
       fork: (name: string) => {
+        if (locked) return false;
         const row = transcript.rows.findLast((item) => {
           if (transcript.supersededRowIds.has(item.id)) return false;
           const kind = classifyTranscriptRow(item)?.kind;
@@ -110,7 +113,7 @@ export function TranscriptCommands({
     return () => {
       if (requests.transcript === commands) requests.transcript = undefined;
     };
-  }, [session, sessionId, clipboard, transcript, reveal]);
+  }, [session, sessionId, clipboard, transcript, reveal, locked]);
   if (fork !== undefined && sessionId !== undefined)
     return (
       <ForkPrompt

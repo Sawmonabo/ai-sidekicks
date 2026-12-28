@@ -6,7 +6,7 @@ import { useCallback, useEffect, useSyncExternalStore } from "react";
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
-import { DraftStore } from "#renderer/store/drafts.js";
+import { DraftStore, temporaryInput } from "#renderer/store/drafts.js";
 import { pendingSaves, UnsavedDraft } from "#renderer/store/persistence/flush.js";
 import type { MessageEdit } from "#renderer/store/session/composer-requests.js";
 import { HeldValueKey, HeldValues } from "#renderer/store/session/held-values.js";
@@ -168,6 +168,7 @@ function editComposition(
       ...(fileMentions === undefined ? {} : { fileMentions }),
       ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
     };
+    temporaryInput(held).draft = () => draftStore.read(draftKey)?.text;
     draftStore.write(draftKey, edit.content);
     heldDraft.replaceExtras(
       extras,

@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { isHTMLElement } from "@floating-ui/utils/dom";
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useViewDismissal } from "#renderer/hooks/useViewDismissal.js";
 import { isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
 import type {
@@ -26,6 +27,7 @@ export function ForkPrompt({
   readonly onCancel: () => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
+  const locked = useConversationLock() !== undefined;
   const destinations = useSessionDestinations();
   const [preview, setPreview] = useState<SessionForkPreviewResponse>();
   const [failure, setFailure] = useState<string>();
@@ -48,6 +50,7 @@ export function ForkPrompt({
     return isVisibleKeyTarget(prompt.current) ? cancel : undefined;
   });
   useEffect(() => {
+    if (locked) return;
     const controller = new AbortController();
     void callDaemon(
       bridge,
@@ -68,10 +71,10 @@ export function ForkPrompt({
       }
     });
     return () => controller.abort();
-  }, [bridge, sessionId, anchorCursor]);
+  }, [bridge, sessionId, anchorCursor, locked]);
 
   async function fork(): Promise<void> {
-    if (busy) {
+    if (busy || (locked && forkId === undefined)) {
       return;
     }
     if (forkId !== undefined) {
@@ -154,7 +157,7 @@ export function ForkPrompt({
         {preview === undefined ? null : (
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || (locked && forkId === undefined)}
             className="meridian-action-button meridian-action-button--compact meridian-accent-fill"
             onClick={() => {
               void fork();

@@ -8,7 +8,8 @@ interface TemporaryInput {
   isSending?: () => boolean;
   hasChanges?: () => boolean;
   /** Each session-owned editor registers once when its held value is created. */
-  readonly edits: (() => boolean)[];
+  readonly edits: (() => readonly string[])[];
+  draft?: () => string | undefined;
 }
 
 const TEMPORARY_INPUT = new HeldValueKey<TemporaryInput>();
@@ -227,10 +228,21 @@ export function temporaryInput(values: HeldValues): TemporaryInput {
   return values.valueOf(TEMPORARY_INPUT, () => ({ edits: [] }));
 }
 
+/** Read the original buffers in this view, even after a move unmounts the editors. */
+export function temporaryWords(values: HeldValues, edit?: HeldValues): string[] {
+  const { edits, draft } = temporaryInput(values);
+  const words = edits.flatMap((read) => read());
+  const line = draft?.();
+  if (line) words.push(line);
+  const editedLine = edit && temporaryInput(edit).draft?.();
+  if (editedLine) words.push(editedLine);
+  return words.filter(Boolean);
+}
+
 /** Check unsaved input even after its pane or composer has been unmounted. */
 export function hasTemporaryChanges(values: HeldValues, hasDraft?: () => boolean): boolean {
   const input = temporaryInput(values);
   return (
-    input.edits.some((changed) => changed()) || (input.hasChanges?.() ?? hasDraft?.() ?? false)
+    input.edits.some((read) => read().length > 0) || (input.hasChanges?.() ?? hasDraft?.() ?? false)
   );
 }

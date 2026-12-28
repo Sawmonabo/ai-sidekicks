@@ -32,7 +32,10 @@ export function useLineNotes(
     () =>
       session?.heldValues.valueOf(DRAFT, () => {
         const line = new LineDraft();
-        temporaryInput(session.heldValues).edits.push(() => !!line.snapshot()?.body);
+        temporaryInput(session.heldValues).edits.push(() => {
+          const body = line.snapshot()?.body;
+          return body ? [body] : [];
+        });
         return line;
       }) ?? new LineDraft(),
     [session],

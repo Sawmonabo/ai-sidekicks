@@ -32,10 +32,12 @@ import {
   canConvertSession,
   canEditSession,
   canInspectTransfer,
+  canStartTransfer,
   isRetiredSession,
 } from "#renderer/store/session/directory/state.js";
 import { canDeleteSession, sessionDeletionQuestion } from "../../rows/lifecycle.js";
 import { useSessionActions } from "../../hooks/useSessionActions.js";
+import { useTransferStatus } from "../../transfer/hooks/useTransferStatus.js";
 import { useTransferMachines } from "../../transfer/hooks/useTransferMachines.js";
 import "./SessionMenu.css";
 
@@ -43,12 +45,18 @@ import "./SessionMenu.css";
 export function SessionMenu({ row, target }: SessionMenuProps): React.JSX.Element | null {
   const { bridge, frameStore, perform, setEdit } = useSessionActions();
   const { destinations } = useTransferMachines(bridge);
-  const transfer = row.frozen
-    ? "Transfer details…"
-    : destinations.length && canInspectTransfer(row)
-      ? "Move or copy…"
-      : undefined;
   const { sessionId } = row;
+  const { operation, failure } = useTransferStatus(
+    bridge,
+    canInspectTransfer(row) ? sessionId : undefined,
+    destinations,
+  );
+  const transfer =
+    destinations.length && canStartTransfer(row)
+      ? "Move or copy…"
+      : row.frozen || operation || failure
+        ? "Transfer details…"
+        : undefined;
   const source = target === undefined ? "header" : "row";
   const isFocused = useWindowStore(
     frameStore,

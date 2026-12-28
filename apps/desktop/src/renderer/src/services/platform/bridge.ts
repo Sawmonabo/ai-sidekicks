@@ -19,12 +19,16 @@ export type PlatformBridgeSource = "live" | "fixture" | "web";
 /** Resolve an existing machine connection without changing the console's selection. */
 export type LinkedSettingsTarget = (id: MachineId) => PlatformBridge | WebMachine | undefined;
 
+/** The picker is a one-time request, never part of a saved or pasted address. */
+export type MachineDestination = AppRoute | { readonly kind: "newSession" };
+
 /** A known notification target already names its computer. A pasted address does not. */
 export interface MachineNavigation {
   readonly current: MachineId | undefined;
   select(id: MachineId): void;
   readonly bell: MachineBell;
-  openOn(id: MachineId, route: AppRoute): void;
+  readonly startWithPicker?: boolean;
+  openOn(id: MachineId, route: MachineDestination): void;
   openAddress(route: Extract<AppRoute, { kind: "session" }>, here: () => void): void;
   cancelAddress(): void;
 }

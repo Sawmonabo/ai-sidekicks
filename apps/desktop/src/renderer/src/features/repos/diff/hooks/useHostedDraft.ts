@@ -50,10 +50,7 @@ export function recoverSummary(
 function hostedDrafts(session: SessionStore): HostedDrafts {
   return session.heldValues.valueOf(DRAFTS, () => {
     const drafts = new HostedDrafts();
-    temporaryInput(session.heldValues).edits.push(() => {
-      for (const words of drafts.words.values()) if (words) return true;
-      return false;
-    });
+    temporaryInput(session.heldValues).edits.push(() => [...drafts.words.values()].filter(Boolean));
     return drafts;
   });
 }

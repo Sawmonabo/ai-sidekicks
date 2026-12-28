@@ -29,7 +29,7 @@ export function useTransferAction(sessionId: SessionId) {
   ) {
     const starting = press === "move" || press === "copy";
     const act = press + (starting ? " session" : " transfer");
-    if (!isDirectoryCurrent()) {
+    if (starting && !isDirectoryCurrent()) {
       setFailure(failedActWords(act, "Not connected"));
       return;
     }
@@ -42,7 +42,10 @@ export function useTransferAction(sessionId: SessionId) {
       if (!reply || reply.status === "served") return;
       let words = transferFailure(act, reply.refusal);
       if (answerLost(reply)) {
-        const check = await callDaemon(bridge, "session.transfer.status", { sessionId });
+        const check = await callDaemon(bridge, "session.transfer.status", {
+          sessionId,
+          transferId,
+        });
         if (check.status === "served" && check.value.operation?.transferId === transferId) {
           // Follow the operation again instead of reissuing a mutation with uncertain delivery.
           if (

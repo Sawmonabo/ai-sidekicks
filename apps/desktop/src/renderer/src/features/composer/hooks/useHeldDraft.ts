@@ -47,12 +47,13 @@ export function sessionComposition(
   return sessionStore.heldValues.valueOf(COMPOSITION, () => {
     const sessionId = readSessionId(sessionStore.sessionId);
     const childHandle = child === undefined ? undefined : heldIdAsWireId<ChildHandle>(child);
+    const draftKey =
+      child === undefined
+        ? composerDraftKey(sessionStore.sessionId)
+        : steerDraftKey(sessionStore.sessionId, child);
     const heldDraft: ComposerHeldDraft = new ComposerHeldDraft({
       draftStore,
-      draftKey:
-        child === undefined
-          ? composerDraftKey(sessionStore.sessionId)
-          : steerDraftKey(sessionStore.sessionId, child),
+      draftKey,
       ...(sessionId === undefined
         ? {}
         : {
@@ -89,7 +90,9 @@ export function sessionComposition(
         : new ComposerStaging(stagingCallsOver(bridge, sessionId), heldDraft, () =>
             crypto.randomUUID(),
           );
-    temporaryInput(sessionStore.heldValues).hasChanges = () =>
+    const input = temporaryInput(sessionStore.heldValues);
+    input.draft = () => (heldDraft.hasUnsavedChanges ? draftStore.read(draftKey)?.text : undefined);
+    input.hasChanges = () =>
       sessionId === undefined
         ? hasDraft(heldDraft, staging)
         : heldDraft.hasUnsavedChanges || hasPendingFiles(staging);

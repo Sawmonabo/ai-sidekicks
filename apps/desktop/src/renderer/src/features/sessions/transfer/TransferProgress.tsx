@@ -86,7 +86,7 @@ export function TransferProgress({
               bridge.machines?.openAddress(destination, () => frameStore.navigate(destination));
             }}
           >
-            {machine?.remoteControl ? "Open on " + label : "Find session"}
+            Open session
           </button>
         ))}
     </>
@@ -116,12 +116,15 @@ export function transferReadFailure(
 function progressWords(operation: SessionTransferProgress, name: string): string {
   const { mode, phase, reason } = operation;
   const title = mode === "move" ? "Move" : "Copy";
-  if (reason) return phase === "failed" ? `Couldn't ${mode} · ${reason}` : `${title} · ${reason}`;
+  if (reason)
+    return phase === "failed"
+      ? `Couldn't ${mode} to ${name} · ${reason}`
+      : `${title} to ${name} · ${reason}`;
   switch (phase) {
     case "waiting":
-      return `${title} after current work`;
+      return `${title} to ${name} after current work`;
     case "preparing":
-      return `Preparing to ${mode}…`;
+      return `Preparing to ${mode} to ${name}…`;
     case "sending":
       return `Sending to ${name}…`;
     case "checking":
@@ -129,9 +132,9 @@ function progressWords(operation: SessionTransferProgress, name: string): string
     case "opening":
       return `Opening on ${name}…`;
     case "complete":
-      return mode === "move" ? "Read-only here" : "Session copied";
+      return mode === "move" ? `Moved to ${name} · Read-only here` : `Session copied to ${name}`;
     case "failed":
-      return `Couldn't ${mode} session`;
+      return `Couldn't ${mode} to ${name}`;
     case "canceled":
       return `${title} canceled`;
   }

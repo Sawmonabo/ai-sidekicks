@@ -66,7 +66,7 @@ import { EntryCaret } from "./entry-caret.js";
 import { ComposerRequests } from "./composer-requests.js";
 import { SentMessages } from "./sent-messages.js";
 import { HeldValues } from "./held-values.js";
-import { hasTemporaryChanges } from "../drafts.js";
+import { hasTemporaryChanges, temporaryWords } from "../drafts.js";
 import { toReadableStore, type ReadableStore } from "../readable-store.js";
 import { RepairReplay } from "./repair-replay.js";
 import {
@@ -175,13 +175,16 @@ export class SessionStore {
     );
   }
 
-  /** A promoted or edited row belongs to this document until its own queue receipt arrives. */
+  public unsentText(): string[] {
+    const edit = this.composerRequests.editSnapshot();
+    const words = temporaryWords(this.heldValues, edit?.hasChanges() ? edit.held : undefined);
+    for (const child of this.#children.values()) words.push(...child.unsentText());
+    return words;
+  }
+
   public hasTemporaryInput(): boolean {
     return (
-      this.sentMessages.hasUnanswered ||
-      this.sentMessages
-        .snapshot()
-        .some((row) => row.kind === "sent" && !row.isReported && row.queueItemId === undefined) ||
+      this.sentMessages.hasTemporaryInput ||
       this.composerRequests.editSnapshot()?.hasChanges() ||
       hasTemporaryChanges(this.heldValues, () => this.composerRequests.hasDraft()) ||
       [...this.#children.values()].some((child) => child.hasTemporaryInput())

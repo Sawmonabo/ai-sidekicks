@@ -142,11 +142,14 @@ class ApprovalAnswers {
     this.#session = session;
     if (session) {
       temporaryInput(session.heldValues).edits.push(() => {
+        const words: string[] = [];
         for (const [id, draft] of this.#drafts) {
+          if (!this.isPending(id)) continue;
           const { editedAction, declineReason } = draft.read();
-          if ((editedAction !== undefined || declineReason) && this.isPending(id)) return true;
+          if (editedAction !== undefined) words.push(editedAction);
+          if (declineReason) words.push(declineReason);
         }
-        return false;
+        return words;
       });
     }
   }

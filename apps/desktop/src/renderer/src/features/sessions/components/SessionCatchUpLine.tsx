@@ -61,7 +61,7 @@ export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.El
   if (words === undefined) {
     if (
       lock === undefined ||
-      lock.writer === "transfer" ||
+      lock.writer === "readOnly" ||
       lock.writer === "external" ||
       lock.writer === "diverged"
     )

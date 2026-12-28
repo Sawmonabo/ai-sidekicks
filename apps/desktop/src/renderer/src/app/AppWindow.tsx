@@ -9,6 +9,7 @@
 // Everything below reads the window it is in from `OwnerWindowProvider`, and runs its frame work
 // on that window's own paint through `WindowClockProvider`.
 
+import { UnsentText } from "#renderer/components/UnsentText/UnsentText.js";
 import { Dialog } from "@base-ui/react/dialog";
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import type { SwitchQuestion } from "./hooks/useMachineSwitch.js";
@@ -191,6 +192,7 @@ function DiscardOnSwitch({ question }: { readonly question: SwitchQuestion }): R
           Switching computers will discard unsaved edits in all windows. Saved drafts stay on their
           computer.
         </Dialog.Description>
+        <UnsentText words={question.words} />
         <div className="meridian-dialog__actions">
           <Dialog.Close className="meridian-action-button">Stay</Dialog.Close>
           <button

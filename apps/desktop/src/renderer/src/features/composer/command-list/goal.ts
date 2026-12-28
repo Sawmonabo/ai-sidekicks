@@ -92,7 +92,9 @@ export function goalEditorFor(session: SessionStore): GoalEditor {
     const editor = new GoalEditor();
     temporaryInput(session.heldValues).edits.push(() => {
       const edit = editor.snapshot();
-      return edit?.kind === "draft" && (edit.busy || edit.text !== edit.draft.goal.text);
+      return edit?.kind === "draft" && (edit.busy || edit.text !== edit.draft.goal.text)
+        ? [edit.text]
+        : [];
     });
     return editor;
   });

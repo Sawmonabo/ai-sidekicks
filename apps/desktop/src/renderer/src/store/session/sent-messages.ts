@@ -155,6 +155,16 @@ export class SentMessages {
     return this.#unanswered.size > 0;
   }
 
+  /** A promoted or edited row belongs to this document until its own queue receipt arrives. */
+  public get hasTemporaryInput(): boolean {
+    return (
+      this.hasUnanswered ||
+      this.snapshot().some(
+        (row) => row.kind === "sent" && !row.isReported && row.queueItemId === undefined,
+      )
+    );
+  }
+
   /** A late acknowledgment withdraws its failure and only that press's untouched hand-back. */
   public confirm(keys: ReadonlyMap<string, string>): void {
     for (const key of this.#returning.keys()) {

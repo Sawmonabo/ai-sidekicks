@@ -6,7 +6,11 @@ import { formatWireString } from "#renderer/lib/wire/figures.js";
 import type { AppToastSource, ToastQueue } from "#renderer/store/window/toasts.js";
 import type { MachineBell } from "#renderer/store/attention/bell.js";
 import { DEFAULT_ROUTE, formatRoute, type AppRoute } from "#renderer/routing/routes.js";
-import type { MachineNavigation, PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type {
+  MachineDestination,
+  MachineNavigation,
+  PlatformBridge,
+} from "#renderer/services/platform/bridge.js";
 import type { OpenWindows } from "#renderer/services/window/open-windows.js";
 import { isConsoleWindowId } from "#shared/window/frame-name.js";
 import type { WindowStores } from "./stores.js";
@@ -16,6 +20,7 @@ export class DesktopSelection implements MachineNavigation {
   readonly bridge: PlatformBridge;
   readonly generation: number;
   readonly route: AppRoute;
+  readonly startWithPicker: boolean;
   readonly #displayed: Set<AppToastSource>;
   readonly #desktop: NonNullable<PlatformBridge["desktop"]>;
   readonly #change: (next: DesktopSelection) => void;
@@ -32,12 +37,13 @@ export class DesktopSelection implements MachineNavigation {
     change: (next: DesktopSelection) => void,
     target = desktop.local,
     generation = 0,
-    route: AppRoute = DEFAULT_ROUTE,
+    route: MachineDestination = DEFAULT_ROUTE,
     displayed = new Set<AppToastSource>(),
   ) {
     this.#displayed = displayed;
     this.generation = generation;
-    this.route = route;
+    this.startWithPicker = route.kind === "newSession";
+    this.route = route.kind === "newSession" ? DEFAULT_ROUTE : route;
     this.#desktop = desktop;
     this.#change = change;
     this.#target = target;
@@ -71,7 +77,7 @@ export class DesktopSelection implements MachineNavigation {
   }
 
   /** A cross-machine notification already identified its source. */
-  openOn(id: MachineId, route: AppRoute): void {
+  openOn(id: MachineId, route: MachineDestination): void {
     this.#request(id, route);
   }
 
@@ -136,7 +142,7 @@ export class DesktopSelection implements MachineNavigation {
     }
   }
 
-  #request(id: MachineId, route?: AppRoute): void {
+  #request(id: MachineId, route?: MachineDestination): void {
     if (!this.#guard || this.#view.signal.aborted) return;
     this.cancelAddress();
     if (id === this.current) return;
@@ -160,9 +166,9 @@ export class DesktopSelection implements MachineNavigation {
     return id === directory.snapshot().localId ? local : directory.forMachine(id);
   }
 
-  #replace(target: PlatformBridge, route: AppRoute = DEFAULT_ROUTE): void {
+  #replace(target: PlatformBridge, route: MachineDestination = DEFAULT_ROUTE): void {
     if (this.#handoff) return;
-    this.#handoff = route;
+    this.#handoff = route.kind === "newSession" ? DEFAULT_ROUTE : route;
     this.cancelAddress();
     this.#view.abort();
     this.#change(

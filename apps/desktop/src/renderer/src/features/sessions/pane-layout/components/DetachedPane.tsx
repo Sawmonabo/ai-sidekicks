@@ -21,6 +21,7 @@ import { WINDOW_HEIGHT_FLOOR_REM } from "#renderer/styles/palette.js";
 import { useKeptPaneSizes } from "../hooks/useKeptPaneSizes.js";
 import { paneWindowSizePx } from "../widths.js";
 import { ArtifactReader } from "../../components/ArtifactReader/ArtifactReader.js";
+import { SessionListingNotice } from "../../components/SessionListingNotice.js";
 import { TransferLine } from "../../transfer/TransferLine.js";
 import { UndoReceipt } from "../../components/UndoReceipt.js";
 import { RunningCommands } from "../../components/RunningCommands.js";
@@ -50,7 +51,7 @@ export function DetachedPane({
   const entry = sessionStore && listedSessionOf(directory, sessionStore.sessionId, "lastListed");
   const { isCommandTarget, isOnScreen } = useSessionViews();
   const DetachedInterrupt = findComposerRenderers()?.detachedInterrupt;
-  const editable = !entry || canEditSession(entry);
+  const editable = !!entry && canEditSession(entry);
   const showCommands = address.kind === "agents" && editable;
 
   const isPassive = useWindowStore(frameStore, (state) => state.detachedAction !== "raise");
@@ -86,9 +87,9 @@ export function DetachedPane({
       }}
       style={{ display: "flex", flexDirection: "column", height: "100%" }}
     >
-      {entry?.frozen ? (
+      {!entry || entry.frozen ? (
         <>
-          <TransferLine key={entry.sessionId} row={entry} />
+          {entry ? <TransferLine key={entry.sessionId} row={entry} /> : <SessionListingNotice />}
           <button
             type="button"
             className="meridian-clickable-word"
@@ -118,7 +119,9 @@ export function DetachedPane({
             }}
           >
             <ViewDismissalsContext value={dismissals.view}>
-              <ConversationLockContext value={entry?.conversation}>
+              <ConversationLockContext
+                value={editable ? entry.conversation : { writer: "readOnly" }}
+              >
                 {address.kind === "inspector" &&
                   sessionStore &&
                   !isOnScreen(sessionStore.sessionId) && <UndoReceipt session={sessionStore} />}

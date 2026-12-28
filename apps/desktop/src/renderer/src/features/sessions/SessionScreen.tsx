@@ -44,6 +44,7 @@ import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
 import { ChildNavigationContext } from "#renderer/registries/transcript/child.js";
 import { workflowSession } from "#renderer/registries/workflows.js";
+import { SessionListingNotice } from "./components/SessionListingNotice.js";
 import { TransferLine } from "./transfer/TransferLine.js";
 import { SessionFrame } from "./SessionFrame.js";
 import { UndoReceipt } from "./components/UndoReceipt.js";
@@ -157,7 +158,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   const { sessionStore } = props;
   // Subscription routing follows the known session, even between complete listings.
   const isChat = lastEntry?.shape === "chat";
-  const isReadOnly = lastEntry !== undefined && !canEditSession(lastEntry);
+  const isReadOnly = lastEntry ? !canEditSession(lastEntry) : sessionId !== undefined;
   // Keep the live transition until the directory also shows the project. Restored history
   // and a repair already start as a project and must not open another pane.
   const copies = useSubjectScopedState(sessionStore ?? props.frameStore, sessionId, () => false);
@@ -321,6 +322,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       }
       workingLine={
         <>
+          {!lastEntry && isReadOnly && <SessionListingNotice />}
           {actions && lastEntry && <TransferLine key={lastEntry.sessionId} row={lastEntry} />}
           {isReadOnly || props.sessionStore === undefined ? null : (
             <>
@@ -385,9 +387,7 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       </RunningCommands>
     );
   return (
-    <ConversationLockContext
-      value={lastEntry?.frozen ? { writer: "transfer" } : lastEntry?.conversation}
-    >
+    <ConversationLockContext value={isReadOnly ? { writer: "readOnly" } : lastEntry?.conversation}>
       {content}
     </ConversationLockContext>
   );

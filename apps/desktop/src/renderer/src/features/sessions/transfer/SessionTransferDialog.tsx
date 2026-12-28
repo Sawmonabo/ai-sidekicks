@@ -8,9 +8,10 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
-import { listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { canStartTransfer, listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { SessionActionsContext, useSessionActions } from "../hooks/useSessionActions.js";
 import { useTransferMachines } from "./hooks/useTransferMachines.js";
+import { useTransferIntent } from "./hooks/useTransferIntent.js";
 import { useTransferStatus } from "./hooks/useTransferStatus.js";
 import { TransferChoices } from "./TransferChoices.js";
 import { canStartAnother, transferReadFailure, TransferProgress } from "./TransferProgress.js";
@@ -48,11 +49,12 @@ function TransferSession({
     row.sessionId,
     destinations,
   );
+  const choices = useTransferIntent(bridge, row.sessionId, destinations);
   const [previous, setPrevious] = useState<SessionTransferId>();
   const showing =
     operation && (operation.transferId !== previous || !canStartAnother(operation) || row.frozen);
-  const choosing =
-    status && !failure && !showing && !row.frozen && source && destinations.length > 0;
+  const canChoose = canStartTransfer(row) && source && destinations.length > 0;
+  const choosing = status && !failure && !showing && canChoose;
   return (
     <Dialog.Root
       open
@@ -85,7 +87,7 @@ function TransferSession({
               close={close}
               machine={machine}
             />
-            {canStartAnother(operation) && !row.frozen && (
+            {canStartAnother(operation) && canChoose && (
               <button
                 type="button"
                 className="meridian-clickable-word"
@@ -95,10 +97,11 @@ function TransferSession({
               </button>
             )}
           </div>
-        ) : row.frozen ? (
+        ) : !canStartTransfer(row) ? (
           <span>Read-only here</span>
         ) : choosing && source ? (
           <TransferChoices
+            choices={choices}
             sessionId={row.sessionId}
             source={source}
             destinations={destinations}

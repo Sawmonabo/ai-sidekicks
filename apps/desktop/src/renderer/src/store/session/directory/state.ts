@@ -102,12 +102,19 @@ export function canEditSession(row: SessionListEntry): boolean {
   return !row.frozen && !isRetiredSession(row) && row.historyDamage === undefined;
 }
 
-/** A frozen original still needs the controls for its accepted operation. */
+/** Recovery follows accepted work even after the source has been closed or archived. */
 export function canInspectTransfer(row: SessionListEntry): boolean {
   return (
     !!row.frozen ||
-    (row.state === "active" && row.workflowDefinitionId === undefined && canEditSession(row))
+    (row.workflowDefinitionId === undefined &&
+      row.state !== "provisioning" &&
+      row.state !== "purgeRequested")
   );
+}
+
+/** Only live sessions offer a new transfer. */
+export function canStartTransfer(row: SessionListEntry): boolean {
+  return row.state === "active" && canInspectTransfer(row) && canEditSession(row);
 }
 
 /** A workflow's history has no chat workspace to copy into a project. */

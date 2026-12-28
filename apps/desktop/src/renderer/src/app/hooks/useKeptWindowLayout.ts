@@ -130,8 +130,14 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     const retries = new ReadRetries(clock);
     const stopPreparing = openWindows.prepareEveryDocument(prepareWindowDocument);
     const windowUsedLast = bridge.window.lastUsedWindowId;
+    function showPicker(): void {
+      if (!bridge.machines?.startWithPicker) return;
+      const store = windowStores.lastConsole()?.store;
+      if (store && !store.getState().newSessionPicker) store.toggleNewSessionPicker();
+    }
     if (bridge.web) {
       openWindows.open(windowUsedLast);
+      showPicker();
       return () => {
         stopPreparing();
         openWindows.closeAll();
@@ -140,6 +146,7 @@ export function useKeptWindowLayout(options: KeptWindowLayoutOptions): KeptWindo
     if (selection?.generation) {
       if (!openWindows.list().length)
         openAt(openWindows, windowUsedLast, selection.route, "address");
+      showPicker();
       if (!isSafeStart) setLayoutKept(uiStateStore);
       return stopPreparing;
     }

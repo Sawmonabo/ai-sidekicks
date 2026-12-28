@@ -2,6 +2,7 @@ import { CONVERSION_NOTE_LABEL } from "@ai-sidekicks/contracts/transcript/search
 import { ConversionFiles } from "./ConversionFiles.js";
 import { OpenSettingsFile } from "#renderer/components/OpenSettingsFile/OpenSettingsFile.js";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
+import { useConversationLock } from "#renderer/hooks/useConversationLock.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { useContext, useId, useState } from "react";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
@@ -81,7 +82,11 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
           {systemMessage.block !== undefined ? (
             <ReviewerDecision block={systemMessage.block} />
           ) : systemMessage.parent !== undefined ? (
-            <ForkedFrom parent={systemMessage.parent} label={systemMessage.label} />
+            <ForkedFrom
+              sessionId={sessionStore?.sessionId}
+              parent={systemMessage.parent}
+              label={systemMessage.label}
+            />
           ) : systemMessage.request !== undefined ? (
             <RequestLink request={systemMessage.request} label={systemMessage.label} />
           ) : !expandable ? (
@@ -248,6 +253,7 @@ function SideQuestion({
   question,
   answer,
 }: NonNullable<SystemMessageReading["aside"]>): React.JSX.Element {
+  const locked = useConversationLock() !== undefined;
   const copy = useClipboardCopy({ text: answer });
   const [fork, setFork] = useState(false);
   return (
@@ -257,7 +263,12 @@ function SideQuestion({
         <div>{answer}</div>
         <div className="meridian-system-message__actions">
           <CopyButton look="action" label="Copy" clipboardCopy={copy} />
-          <button type="button" className="meridian-clickable-word" onClick={() => setFork(true)}>
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            disabled={locked}
+            onClick={() => setFork(true)}
+          >
             Fork
           </button>
         </div>

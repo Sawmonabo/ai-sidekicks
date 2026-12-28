@@ -1,3 +1,4 @@
+import { UnsentText } from "#renderer/components/UnsentText/UnsentText.js";
 import { useState } from "react";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import type { SessionTransferId } from "@ai-sidekicks/contracts/session/transfer";
@@ -17,10 +18,10 @@ export function TransferLine({
 }: {
   readonly row: SessionListEntry;
 }): React.JSX.Element | null {
-  const { bridge, edit, setEdit } = useSessionActions();
+  const { bridge, edit, setEdit, sessionStoreRegistry } = useSessionActions();
   const { destinations } = useTransferMachines(bridge);
   const { sessionId } = row;
-  const enabled = row.frozen || (destinations.length > 0 && canInspectTransfer(row));
+  const enabled = canInspectTransfer(row);
   const { status, operation, machine, failure, retry } = useTransferStatus(
     bridge,
     enabled ? sessionId : undefined,
@@ -29,7 +30,7 @@ export function TransferLine({
   const [dismissed, dismiss] = useState<SessionTransferId>();
   const shown = operation && operation.phase !== "canceled" && dismissed !== operation.transferId;
   const hidden =
-    (!shown && !row.frozen && !failure) ||
+    (!shown && !row.frozen && (!failure || !destinations.length)) ||
     (edit?.kind === "transfer" && edit.sessionId === sessionId);
   return (
     <StandingContent isOpening={!status && !failure}>
@@ -72,6 +73,9 @@ export function TransferLine({
             </>
           ) : (
             <span>Read-only here</span>
+          )}
+          {row.frozen && (
+            <UnsentText words={sessionStoreRegistry.peek(sessionId)?.unsentText() ?? []} />
           )}
         </div>
       )}

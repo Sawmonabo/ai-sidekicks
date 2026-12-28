@@ -22,6 +22,7 @@ import { TRANSCRIPT_STATES_SCENARIO } from "#fixtures/scenarios/transcript-state
 import type { Scenario } from "#fixtures/scenario.js";
 import type { StoredRecord } from "#renderer/store/persistence/adapter.js";
 import { WindowAttentionContext } from "#renderer/store/attention/hooks/useAttention.js";
+import { sessionListEntry } from "#renderer/store/session/directory/state.test-support.js";
 import { SessionStoreRegistry } from "#renderer/store/session/registry.js";
 import {
   openingPageLimit,
@@ -225,7 +226,7 @@ export function workspaceFor(
       <LiveAnnouncerProvider>
         <WindowAttentionContext
           value={{
-            directory: { status: "reading" },
+            directory: { status: "served", sessions: [sessionListEntry(session)], chatCount: 0 },
             reading: { phase: "reading" },
             recheckDirectory: () => undefined,
           }}

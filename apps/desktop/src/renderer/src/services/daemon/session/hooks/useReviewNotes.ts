@@ -34,7 +34,7 @@ export function useReviewNotes(
   const { frame, failure, retry } = useSharedFrame(bridge, notes, id);
   const owner = session?.heldValues.valueOf(EDITS, () => {
     const edits = new NoteEdits();
-    temporaryInput(session.heldValues).edits.push(edits.hasChanges);
+    temporaryInput(session.heldValues).edits.push(edits.unsavedText);
     return edits;
   });
   const edits = useSyncExternalStore(owner?.subscribe ?? idle, owner?.snapshot ?? empty);
@@ -76,12 +76,10 @@ class NoteEdits {
   public readonly snapshot = (): ReadonlyMap<ReviewNoteId, NoteEdit> => this.#edits;
   public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);
 
-  public readonly hasChanges = (): boolean => {
-    for (const edit of this.#edits.values()) {
-      if (edit.body !== edit.original.body) return true;
-    }
-    return false;
-  };
+  public readonly unsavedText = (): string[] =>
+    [...this.#edits.values()]
+      .filter((edit) => edit.body !== edit.original.body)
+      .map((edit) => edit.body);
 
   public readonly edit = (note: ReviewNote, body: string | undefined): void => {
     const edits = new Map(this.#edits);

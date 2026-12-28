@@ -1,10 +1,7 @@
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import type { MachineEntry } from "@ai-sidekicks/contracts/device";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-import type {
-  SessionTransferMode,
-  SessionTransferStartRequest,
-} from "@ai-sidekicks/contracts/session/transfer";
+import type { SessionTransferStartRequest } from "@ai-sidekicks/contracts/session/transfer";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
@@ -14,16 +11,19 @@ import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useSessionActions } from "../hooks/useSessionActions.js";
 import { transferFailure, useTransferAction } from "./hooks/useTransferAction.js";
+import type { useTransferIntent } from "./hooks/useTransferIntent.js";
 import { TransferSelection } from "./TransferSelection.js";
 
 /** Re-read after either choice changes. A returning chat can have a different place from a copy. */
 export function TransferChoices({
   sessionId,
+  choices,
   source,
   destinations,
   close,
 }: {
   readonly sessionId: SessionId;
+  readonly choices: ReturnType<typeof useTransferIntent>;
   readonly source: MachineEntry;
   readonly destinations: readonly MachineEntry[];
   readonly close: () => void;
@@ -32,10 +32,8 @@ export function TransferChoices({
   const { bridge } = actions;
   const action = useTransferAction(sessionId);
   const clock = useClock();
-  const [mode, setMode] = useState<SessionTransferMode>("move");
-  const [chosen, setChosen] = useState(() =>
-    destinations.length === 1 ? destinations[0]?.machineId : undefined,
-  );
+  const { intent, change } = choices;
+  const { mode, chosen } = intent;
   const machine = destinations.find((entry) => entry.machineId === chosen);
   const target =
     source.remoteControl && machine?.remoteControl && machine.reachable
@@ -96,7 +94,7 @@ export function TransferChoices({
             type="radio"
             name="transfer-mode"
             checked={mode === "move"}
-            onChange={() => setMode("move")}
+            onChange={() => change({ ...intent, mode: "move" })}
           />{" "}
           Move
         </label>
@@ -105,7 +103,7 @@ export function TransferChoices({
             type="radio"
             name="transfer-mode"
             checked={mode === "copy"}
-            onChange={() => setMode("copy")}
+            onChange={() => change({ ...intent, mode: "copy" })}
           />{" "}
           Copy
         </label>
@@ -125,10 +123,11 @@ export function TransferChoices({
           className="meridian-form__input"
           value={machine?.machineId ?? ""}
           onChange={(event) =>
-            setChosen(
-              destinations.find((entry) => entry.machineId === event.currentTarget.value)
+            change({
+              mode,
+              chosen: destinations.find((entry) => entry.machineId === event.currentTarget.value)
                 ?.machineId,
-            )
+            })
           }
         >
           <option value="" disabled>
@@ -168,7 +167,7 @@ export function TransferChoices({
             failure={action.failure}
             machine={machine}
             source={source}
-            mode={mode}
+            choices={choices}
             preview={preview}
             close={close}
             refresh={() => {
