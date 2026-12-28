@@ -79,6 +79,7 @@ pub use transaction::{
     RestoreChange, RestoreFiles, RestoreReplacement, check_restore_path, check_restore_settled,
     restore_staging_folder, settle_restore,
 };
+pub use transfers::verify_backup_snapshot;
 
 // The candidate has its own SQLite sidecars during preflight.
 const STAGED_DATABASE_FILE_NAME: &str = "staged.db";

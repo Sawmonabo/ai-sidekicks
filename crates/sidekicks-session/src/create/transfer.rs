@@ -31,6 +31,7 @@ use sidekicks_provider::driver::import::transfer::{NativeGuard, NativeHistory, N
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
 use sidekicks_store::data_folder::removal::StoredTree;
+use sidekicks_store::data_folder::transfer::MoveMarker;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::projection::SessionProjectionFold;
@@ -576,7 +577,7 @@ impl SessionForks {
         receipt: Vec<WriteStatement>,
         cancel: &CancellationToken,
     ) -> Result<(), TransferError> {
-        self.install_transfer(root, plan, destination, receipt, false, cancel)
+        self.install_transfer(root, plan, destination, receipt, None, cancel)
             .await
     }
 
@@ -587,13 +588,14 @@ impl SessionForks {
         plan: &SessionTransferPlan,
         destination: SessionId,
         receipt: Vec<WriteStatement>,
+        marker: &MoveMarker,
     ) -> Result<(), TransferError> {
         self.install_transfer(
             root,
             plan,
             destination,
             receipt,
-            true,
+            Some(marker),
             &CancellationToken::new(),
         )
         .await

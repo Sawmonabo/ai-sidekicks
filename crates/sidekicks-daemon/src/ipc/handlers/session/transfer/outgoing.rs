@@ -20,6 +20,7 @@ use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_provider::driver::session_messages::WriterRead;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::data_folder::transfer::MoveChange;
 use sidekicks_store::events::session::ownership::SESSION_WRITES;
 use tokio_util::sync::CancellationToken;
 
@@ -576,15 +577,14 @@ impl SessionTransfers {
                 require_writable(client)?;
                 self.hosted
                     .with_grant(grant, async {
-                        if op.plan.mode == Mode::Move {
-                            self.move_marker
-                                .record(&self.reads, op.plan.transfer_id)
-                                .await
-                                .map_err(internal)?;
-                            check_live(grant, endpoint, cancel)?;
-                            require_writable(client)?;
-                        }
-                        self.write(session, op.relinquish()).await
+                        self.move_marker
+                            .publish(&self.reads, &op.plan, MoveChange::Relinquish, async {
+                                check_live(grant, endpoint, cancel)?;
+                                require_writable(client)?;
+                                self.write(session, op.relinquish()).await
+                            })
+                            .await
+                            .map_err(internal)?
                     })
                     .await?;
                 op.phase = Phase::Opening;
@@ -615,7 +615,15 @@ impl SessionTransfers {
         match received {
             Some(Phase::Canceled) => {
                 let _transition = self.transition_lock.acquire(session).await;
-                self.write(session, op.hand_back()).await
+                self.move_marker
+                    .publish(
+                        &self.reads,
+                        &op.plan,
+                        MoveChange::HandBack,
+                        self.write(session, op.hand_back()),
+                    )
+                    .await
+                    .map_err(internal)?
             }
             Some(Phase::Complete) => self.complete(op).await,
             _ => Err(changed()),

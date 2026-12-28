@@ -8,7 +8,7 @@ use std::path::Path;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Row, params_from_iter};
 use sidekicks_store::data_folder::removal::RemovalRoot;
-use sidekicks_store::data_folder::transfer::last_move;
+use sidekicks_store::data_folder::transfer::{stage_evidence, verify_settled_snapshot};
 
 type Failure = Box<dyn Error + Send + Sync>;
 
@@ -49,7 +49,6 @@ pub(super) fn prepare(
     live: Option<&Connection>,
     staged: &Path,
 ) -> io::Result<()> {
-    let marker = last_move(root)?;
     let mut db = Connection::open_with_flags(
         staged,
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -61,23 +60,9 @@ pub(super) fn prepare(
         .map_err(io::Error::other)?;
     let transaction = db.transaction().map_err(io::Error::other)?;
     reconcile(live, &transaction).map_err(io::Error::other)?;
-    // If SQLite was lost, a terminal receipt for the latest admission, with
-    // no other moves outstanding, proves the snapshot also settled earlier moves.
-    if let Some(id) = marker {
-        let recorded: bool = transaction
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM session_transfers
-                           WHERE id=? AND incoming=0 AND mode='move'
-                             AND phase IN ('complete','canceled','failed'))",
-                [id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(io::Error::other)?;
-        if !recorded {
-            return Err(io::Error::other(CHANGED));
-        }
-    }
     check_owners(&transaction).map_err(io::Error::other)?;
+    let stage = staged.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    stage_evidence(root, live, &transaction, stage).map_err(io::Error::other)?;
     transaction.commit().map_err(io::Error::other)?;
     db.close().map_err(|(_, error)| io::Error::other(error))
 }
@@ -100,19 +85,35 @@ fn reconcile(live: Option<&Connection>, staged: &Connection) -> Result<(), Failu
             [],
             |row| row.get(0),
         )? {
-            if machine(local)? != machine(staged)? || !same_owners(local, staged)? {
-                return Err(CHANGED.into());
+            if machine(local)? == machine(staged)? {
+                if !same_owners(local, staged)? {
+                    return Err(CHANGED.into());
+                }
+                return keep_local_receipts(local, staged);
             }
-            return keep_local_receipts(local, staged);
+            // A foreign backup can replace an unrelated canceled Copy. Never
+            // transplant this installation's ownership or unfinished cleanup.
+            let owns: bool =
+                local.query_row("SELECT EXISTS(SELECT 1 FROM session_owners)", [], |row| {
+                    row.get(0)
+                })?;
+            if owns {
+                return Err(
+                    "This computer has session ownership records from a different installation"
+                        .into(),
+                );
+            }
+            let cleanup: bool = local.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_transfers WHERE discard_pending=1)",
+                [],
+                |row| row.get(0),
+            )?;
+            if cleanup {
+                return Err(PENDING.into());
+            }
         }
     }
-    let pending: bool = staged.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_transfers
-                       WHERE phase NOT IN ('complete','canceled','failed'))",
-        [],
-        |row| row.get(0),
-    )?;
-    if pending {
+    if pending(staged)? {
         return Err(INCOMPLETE.into());
     }
     // There is no local cleanup to resume. A backup must never direct a
@@ -121,6 +122,25 @@ fn reconcile(live: Option<&Connection>, staged: &Connection) -> Result<(), Failu
         UPDATE session_transfers SET storage=NULL, retry=0, lost_generation=NULL, discard_pending=0
          WHERE storage IS NOT NULL OR retry<>0 OR lost_generation IS NOT NULL OR discard_pending<>0;")?;
     Ok(())
+}
+
+/// A published copy must be usable without this installation's transfer folders.
+/// Check the completed SQLite snapshot, even when a transfer has since finished.
+pub fn verify_backup_snapshot(data: &Path, db: &Connection) -> Result<(), Failure> {
+    super::verify_restore_database(db)?;
+    if pending(db)? {
+        return Err("A session transfer is in progress. Back up again when it finishes".into());
+    }
+    verify_settled_snapshot(&RemovalRoot::open(data)?, db)
+}
+
+fn pending(db: &Connection) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_transfers
+                       WHERE phase NOT IN ('complete','canceled','failed'))",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn machine(db: &Connection) -> rusqlite::Result<Option<String>> {

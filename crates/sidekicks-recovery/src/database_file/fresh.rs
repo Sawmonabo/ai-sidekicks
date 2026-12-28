@@ -18,7 +18,8 @@ use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_store::data_folder::removal::RemovalRoot;
-use sidekicks_store::data_folder::transfer::last_move;
+use sidekicks_store::data_folder::transfer::verify_recovered;
+use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::schema::DatabaseSchema;
 use sidekicks_store::database::schema::recovery::ProjectionCursorState;
 use sidekicks_store::database::statement::DATABASE_NOW_SQL;
@@ -484,12 +485,7 @@ async fn refuse_failed_integrity(
     preparation: &FreshFilePreparation<'_>,
     stop: &CancellationToken,
 ) -> Result<(), FreshFileError> {
-    let data = store_folder(preparation.fresh_path).to_owned();
-    let marker = tokio::task::spawn_blocking(move || last_move(&RemovalRoot::open(&data)?))
-        .await
-        .map_err(FreshFileError::Interrupted)?
-        .map_err(|error| FreshFileError::Integrity(error.to_string()))?;
-    let mut script = format!(
+    let script = format!(
         r#"PRAGMA integrity_check;
 SELECT printf('foreign key %d on %s (rowid %s) has no parent in %s',
               fkid, "table", quote(rowid), parent)
@@ -497,17 +493,6 @@ SELECT printf('foreign key %d on %s (rowid %s) has no parent in %s',
 SELECT 'Session ownership records are incomplete' WHERE {OWNER_CONFLICT};
 "#
     );
-    // Recovery uses this installation's own staging and may resume a pending move.
-    if let Some(id) = marker {
-        writeln!(
-            script,
-            "SELECT 'The last session move is missing' WHERE NOT EXISTS (
-            SELECT 1 FROM session_transfers WHERE id={} AND mode='move' AND incoming=0
-            AND phase IN ('checking','opening','complete','canceled','failed'));",
-            quote_sql_text(&id.to_string())
-        )
-        .expect("writing SQL to a string");
-    }
     let output = run_step(
         preparation,
         &script,
@@ -521,11 +506,21 @@ SELECT 'Session ownership records are incomplete' WHERE {OWNER_CONFLICT};
     )
     .await?;
     let lines: Vec<&str> = output.trim().lines().collect();
-    if lines == [SOUND_ROW] {
-        Ok(())
-    } else {
-        Err(FreshFileError::Integrity(lines.join("; ")))
+    if lines != [SOUND_ROW] {
+        return Err(FreshFileError::Integrity(lines.join("; ")));
     }
+    let path = preparation.fresh_path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let root = RemovalRoot::open(store_folder(&path))?;
+        let reader = open_database_reader(&path, 1)?;
+        verify_recovered(&root, &reader)?;
+        reader
+            .close()
+            .map_err(|(_, error)| Box::<dyn Error + Send + Sync>::from(error))
+    })
+    .await
+    .map_err(FreshFileError::Interrupted)?
+    .map_err(|error| FreshFileError::Integrity(error.to_string()))
 }
 
 // Runs `script` on the fresh file; a failure once `stop` fired is the stop.

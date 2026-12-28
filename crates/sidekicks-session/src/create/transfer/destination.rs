@@ -39,6 +39,7 @@ use sidekicks_provider::runtime_binding::store::{
     mint_runtime_binding_id,
 };
 use sidekicks_store::data_folder::removal::StoredTree;
+use sidekicks_store::data_folder::transfer::{MoveChange, MoveMarker};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, json_list_value};
 use sidekicks_store::database::stored_column::optional_text_column;
@@ -181,7 +182,7 @@ impl SessionForks {
         plan: &SessionTransferPlan,
         session: SessionId,
         receipt: Vec<WriteStatement>,
-        activate: bool,
+        marker: Option<&MoveMarker>,
         cancel: &CancellationToken,
     ) -> Result<(), TransferError> {
         if receipt.is_empty() || !plan.matches_destination(session) {
@@ -189,7 +190,7 @@ impl SessionForks {
         }
         loop {
             match self
-                .install_on_account(root, plan, session, &receipt, activate, cancel)
+                .install_on_account(root, plan, session, &receipt, marker, cancel)
                 .await?
             {
                 Installation::Ready => return Ok(()),
@@ -204,7 +205,7 @@ impl SessionForks {
         plan: &SessionTransferPlan,
         session: SessionId,
         receipt: &[WriteStatement],
-        activate: bool,
+        marker: Option<&MoveMarker>,
         cancel: &CancellationToken,
     ) -> Result<Installation, TransferError> {
         check_cancel(cancel)?;
@@ -213,6 +214,7 @@ impl SessionForks {
             .as_ref()
             .map(|receipt| receipt.target.account.clone());
         let started = installing.is_some();
+        let activate = marker.is_some();
         if started && !activate {
             return Err(changed());
         }
@@ -557,9 +559,9 @@ impl SessionForks {
         check_cancel(cancel)?;
         let publication = self.creation.appender.prepare_together(appends)?;
         check_cancel(cancel)?;
-        if !activate {
+        let Some(marker) = marker else {
             return Ok(Installation::Ready);
-        }
+        };
         if let Some(native) = prepared {
             let driver = self.creation.providers.lookup(&plan.provider)?;
             let reader = driver.conversation_reader().ok_or_else(no_store)?;
@@ -599,7 +601,14 @@ impl SessionForks {
             }
         }
         root.verify()?;
-        let result = publication.await;
+        let result = marker
+            .publish(
+                &self.creation.reads,
+                plan,
+                MoveChange::Activate,
+                publication,
+            )
+            .await?;
         drop(incoming.files.holds);
         if let Err(error) = result {
             // Only a refused guard proves this transaction rolled back. An

@@ -20,6 +20,7 @@ use sidekicks_std::file::atomic_write::write_and_flush;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::backup_mirror::MirrorRoot;
 use sidekicks_store::data_folder::data_folder;
+use sidekicks_store::data_folder::transfer::MOVE_MARKER;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME,
 };
@@ -606,6 +607,7 @@ fn native_changes<F: RestoreFiles>(
         add(sibling_path(&store, suffix), None, None);
     }
     add(data.join(SEARCH_INDEX_FOLDER_NAME), None, None);
+    add(data.join(MOVE_MARKER), Some(folder.join(MOVE_MARKER)), None);
     let last_run = sibling_path(&store, LAST_RUN_SUFFIX);
     add(store, Some(sibling_path(&staged, FRESH_FILE_SUFFIX)), None);
     // A rename changes the database's change time. Publish its clean-stop record last.

@@ -20,6 +20,7 @@ use sidekicks_std::file::bounded_read::FileSnapshot;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_store::backup_mirror::MirrorCopySource;
 use sidekicks_store::data_folder::WORKFLOWS_FOLDER_NAME;
+use sidekicks_store::data_folder::transfer::MOVE_MARKER;
 use sidekicks_store::database::connection::setup::open_database_reader;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, SEARCH_INDEX_FOLDER_NAME, has_schema,
@@ -134,7 +135,10 @@ pub(super) fn native_plans<'a>(
     let mut plans = BTreeMap::new();
     let index = data.join(SEARCH_INDEX_FOLDER_NAME);
     let workflows = data.join(WORKFLOWS_FOLDER_NAME);
-    for target in mirrors.map(Path::to_owned).chain([index]) {
+    for target in mirrors
+        .map(Path::to_owned)
+        .chain([index, data.join(MOVE_MARKER)])
+    {
         if target.starts_with(&workflows) {
             continue;
         }

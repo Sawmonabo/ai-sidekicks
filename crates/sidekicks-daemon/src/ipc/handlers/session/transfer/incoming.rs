@@ -285,7 +285,13 @@ impl SessionTransfers {
                     .with_grant(&grant, async {
                         Ok(self
                             .forks
-                            .activate_transfer(&root, &op.plan, op.destination, op.activate())
+                            .activate_transfer(
+                                &root,
+                                &op.plan,
+                                op.destination,
+                                op.activate(),
+                                &self.move_marker,
+                            )
                             .await)
                     })
                     .await?;

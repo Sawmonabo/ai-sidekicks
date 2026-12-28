@@ -35,7 +35,7 @@ use sidekicks_ipc::stream::latest_value::{LatestValueOutlet, LatestValueOutlets}
 use sidekicks_platforms::{
     entry_identity, file_facts_of, flush_file, flush_folder, rename_without_replacing,
 };
-use sidekicks_recovery::database_file::check::SOUND_ROW;
+use sidekicks_recovery::database_file::restore::verify_backup_snapshot;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::file::atomic_write::{AtomicWriteError, write_and_flush};
 use sidekicks_std::file::manifest::manifest_reader;
@@ -187,9 +187,9 @@ pub(crate) enum BackupRunError {
     /// The copy's steps met a lock for ten minutes running.
     #[error("the copy stopped: {0}")]
     HeldByLock(&'static str),
-    /// The copy is damaged, as SQLite's check reported it.
-    #[error("the database's copy failed its check: {0}")]
-    Damaged(String),
+    /// The copy cannot be restored on its own.
+    #[error(transparent)]
+    Unusable(Box<dyn Error + Send + Sync>),
     /// SQLite failed the copy's check.
     #[error("the database's copy could not be checked")]
     Check(#[source] rusqlite::Error),
@@ -791,13 +791,11 @@ fn check_and_place(
             "the staged copy changed while opening",
         )));
     }
-    let rows = read_integrity_check(&connection).map_err(BackupRunError::Check)?;
-    if rows != [SOUND_ROW] {
-        return Err(BackupRunError::Damaged(rows.join("; ")));
-    }
+    let data = data_folder(home);
+    verify_backup_snapshot(&data, &connection).map_err(BackupRunError::Unusable)?;
     let database = folder.join(BACKUP_DATABASE_FILE_NAME);
-    let sources = MirrorSources::read(&data_folder(home), &database, &connection)
-        .map_err(BackupRunError::MirrorRoots)?;
+    let sources =
+        MirrorSources::read(&data, &database, &connection).map_err(BackupRunError::MirrorRoots)?;
     connection
         .close()
         .map_err(|(_connection, failure)| BackupRunError::Check(failure))?;
@@ -824,11 +822,6 @@ fn check_and_place(
     let mirror = prepare_mirror_folder(&copy.active.destination().join(MIRROR_FOLDER_NAME))
         .map_err(BackupRunError::MirrorRoots)?;
     Ok((copy, Arc::new(sources), Arc::new(mirror)))
-}
-
-fn read_integrity_check(connection: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut statement = connection.prepare("PRAGMA integrity_check")?;
-    statement.query_map([], |row| row.get(0))?.collect()
 }
 
 fn read_last_run(
