@@ -458,7 +458,7 @@ impl SessionDirectory {
             reader,
             id,
             &self.providers,
-            &self.read_damaged_from_sequence,
+            self.read_damaged_from_sequence.as_ref(),
         )?
         else {
             return Ok(None);

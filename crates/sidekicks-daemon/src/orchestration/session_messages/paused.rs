@@ -39,9 +39,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::{EventAppendError, EventLogAppendOptions};
-use sidekicks_store::events::session::appender::{
-    SessionEventAppendError, UnsequencedEventEnvelope,
-};
+use sidekicks_store::events::session::appender::UnsequencedEventEnvelope;
 
 use super::SessionMessageService;
 use super::send::{SessionSendError, ToolSender, admit_sender};

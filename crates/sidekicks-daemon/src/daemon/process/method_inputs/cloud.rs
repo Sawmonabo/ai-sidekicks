@@ -16,6 +16,7 @@ use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_terminal::CommandLine;
 use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::turn_snapshot::folder_work::OwnerFolderWork;
 use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
 use tokio_util::sync::CancellationToken;
 
@@ -42,6 +43,7 @@ pub(super) struct CloudStart {
     git: GitRunner,
     data_folder: RemovalRoot,
     checkout_lock: Arc<KeyedLock<PathBuf>>,
+    folder_work: OwnerFolderWork,
 }
 
 impl CloudStart {
@@ -62,6 +64,7 @@ impl CloudStart {
             git: start.git.clone(),
             data_folder: start.data_folder.clone(),
             checkout_lock: Arc::clone(&start.repo.checkout_lock),
+            folder_work: start.repo.packing.folder_work().clone(),
         })
     }
 
@@ -98,7 +101,7 @@ impl CloudStart {
                 git: self.git,
                 data_folder: self.data_folder,
                 checkout_lock: self.checkout_lock,
-                folder_work: session.packing.folder_work().clone(),
+                folder_work: self.folder_work,
                 transition_lock: Arc::clone(session.changes.transition_lock()),
                 creator: Arc::clone(creator),
                 removal: Arc::clone(&workspace.worktree_methods.removal),

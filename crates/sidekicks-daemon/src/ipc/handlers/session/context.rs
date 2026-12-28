@@ -1,5 +1,5 @@
-//! The session's context reading, file warnings, inboxes and tags change independently. Reopening the
-//! stream replaces the lists even if the provider has no usage to report.
+//! The session's context reading, file warnings, inboxes and tags change independently. Reopening
+//! the stream replaces the lists even if the provider has no usage to report.
 
 use std::sync::Arc;
 
@@ -43,7 +43,7 @@ pub(crate) fn register_context_subscribe(
             let receipts = receipts.clone();
             async move {
                 let session_id = request.session_id;
-                let context = LatestValueFeed::open(|outlet| async move {
+                let context = LatestValueFeed::open(|outlet| async {
                     Ok(readings.follow(session_id, outlet).await?)
                 })
                 .await?;

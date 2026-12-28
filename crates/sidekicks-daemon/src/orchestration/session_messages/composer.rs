@@ -269,7 +269,7 @@ fn send_error(error: SessionSendError) -> HandlerError {
         SessionSendError::Denied => refused(error.to_string()),
         SessionSendError::Refused(reason) => refused(reason),
         SessionSendError::Provider(error) => error.into(),
-        SessionSendError::Staging(error) => error,
+        SessionSendError::Staging(error) | SessionSendError::RequestRefresh(error) => error,
         SessionSendError::Internal(error) => HandlerError::Internal(error),
         other @ (SessionSendError::Directory(_)
         | SessionSendError::Driver(_)
