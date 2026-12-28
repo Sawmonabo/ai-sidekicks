@@ -97,6 +97,9 @@ impl WindowRecorder {
         }
         let data = CaptureRoot::Native(self.data_folder.clone());
         let source = inspection.source.clone();
+        // Move one set of evidence through checkout verification and the
+        // blocking worker. Both the command close and recovery wait on it.
+        let inspection = Box::new(inspection);
         source
             .read_checked(self.packing.git(), async {
                 self.packing

@@ -673,7 +673,9 @@ fn remove_unnamed(
             let parent = candidate.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
             let local = match candidate.place {
                 PlaceNaming::Volume => None,
-                _ => Some(data.ok_or(io::ErrorKind::InvalidData)?.select(parent)?),
+                PlaceNaming::Copy | PlaceNaming::Clone | PlaceNaming::Restored => {
+                    Some(data.ok_or(io::ErrorKind::InvalidData)?.select(parent)?)
+                }
             };
             let held = if let Some(selected) = &local {
                 selected.held()?

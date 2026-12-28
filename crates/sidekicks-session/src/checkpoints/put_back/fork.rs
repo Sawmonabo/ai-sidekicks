@@ -1,6 +1,7 @@
 //! A fork starts at the parent's current commit. Read the selected
 //! turn even when there is no subsequent prompt or recorded edit.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -67,7 +68,7 @@ impl CheckpointFiles {
             plan: self
                 .fork_plan(opening, next, head, Some(Arc::clone(&copies)))
                 .await,
-            _copies: copies,
+            copies,
         }
     }
 
@@ -118,10 +119,10 @@ impl FilePlan {
     fn include_turn(&mut self, turn: Self) -> Result<(), PutBackError> {
         if self.place != turn.place
             || self.mount != turn.mount
-            || self.checkout_root.as_deref().map(|path| path.as_os_str())
-                != turn.checkout_root.as_deref().map(|path| path.as_os_str())
-            || self.checkout.as_deref().map(|path| path.as_os_str())
-                != turn.checkout.as_deref().map(|path| path.as_os_str())
+            || self.checkout_root.as_deref().map(Path::as_os_str)
+                != turn.checkout_root.as_deref().map(Path::as_os_str)
+            || self.checkout.as_deref().map(Path::as_os_str)
+                != turn.checkout.as_deref().map(Path::as_os_str)
         {
             return Err(PutBackError::NoCheckout);
         }

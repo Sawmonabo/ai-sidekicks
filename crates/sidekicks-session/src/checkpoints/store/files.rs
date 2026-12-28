@@ -213,7 +213,7 @@ pub struct HeldFilePlan {
     /// Keep an unavailable plan as a file outcome on an otherwise successful fork.
     pub(in crate::checkpoints) plan: Result<FilePlan, PutBackError>,
     /// Sweeps cannot reclaim an image before the fork has consumed it.
-    pub(in crate::checkpoints) _copies: CopyHold,
+    pub(in crate::checkpoints) copies: CopyHold,
 }
 
 impl HeldFilePlan {
@@ -276,6 +276,14 @@ pub(in crate::checkpoints) struct FilePlan {
     pub(in crate::checkpoints) branch_moved: HashSet<FilesystemPath>,
     /// Other sessions that recorded each path since this point.
     pub(in crate::checkpoints) also_changed_by: Vec<SessionRestoreAlsoChanged>,
+    /// Command coverage for the preview, preserved in the original receipt fields.
+    #[serde(flatten)]
+    pub(in crate::checkpoints) coverage: PreviewCoverage,
+}
+
+/// Command and missing-capture evidence shown alongside the selected files.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(in crate::checkpoints) struct PreviewCoverage {
     /// Whether the preview includes a command window.
     pub(in crate::checkpoints) commands_ran_after_point: bool,
     /// Folders the command windows left out, in path order.
@@ -382,11 +390,19 @@ impl FilePlan {
         expected: Option<&AfterImage>,
         fork: bool,
     ) -> Option<u64> {
-        match expected? {
-            image if fork && image == current => {}
-            AfterImage::Regular { .. } | AfterImage::Gone | AfterImage::RestoredPatch
-                if !fork && self.bring_back && version.leg == CheckpointVersionLeg::BringBack => {}
-            _ => return None,
+        let expected = expected?;
+        let can_count = if fork {
+            expected == current
+        } else {
+            self.bring_back
+                && version.leg == CheckpointVersionLeg::BringBack
+                && matches!(
+                    expected,
+                    AfterImage::Regular { .. } | AfterImage::Gone | AfterImage::RestoredPatch
+                )
+        };
+        if !can_count {
+            return None;
         }
         match (&version.content, current) {
             (CheckpointVersionContent::Created, AfterImage::Gone) => Some(0),
@@ -449,6 +465,7 @@ pub(in crate::checkpoints) fn capture_status(
 
 /// Special cases for reading stored versions. A fork can use only the
 /// steers between the chosen message and the end of its captured turn.
+#[derive(Clone, Copy)]
 pub(in crate::checkpoints) enum FileRead<'a> {
     Preview(LastRunSettled, i64, &'a CommandWindows),
     Steers,
@@ -563,9 +580,10 @@ pub(in crate::checkpoints) fn read_file_plan(
             if purpose.is_none()
                 && let Some(write) = CheckpointWrite::read(row, 9, other.unwrap_or(session_id))?
             {
-                let index = versions
-                    .binary_search_by(|stored| stored.version.path.cmp(&path))
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let Ok(index) = versions.binary_search_by(|stored| stored.version.path.cmp(&path))
+                else {
+                    return Err(rusqlite::Error::InvalidQuery);
+                };
                 versions[index]
                     .history
                     .get_or_insert_default()
@@ -823,9 +841,11 @@ pub(in crate::checkpoints) fn read_file_plan(
         unmerged: HashSet::new(),
         branch_moved,
         also_changed_by,
-        commands_ran_after_point,
-        ignored_folders: ignored.into_iter().collect(),
-        uncovered,
+        coverage: PreviewCoverage {
+            commands_ran_after_point,
+            ignored_folders: ignored.into_iter().collect(),
+            uncovered,
+        },
     })
 }
 

@@ -251,7 +251,11 @@ impl CheckpointSweep {
                 Ok(true) => counts.entries_removed = counts.entries_removed.saturating_add(1),
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%session, %error, "the private transcript still awaits removal")
+                    tracing::warn!(
+                        %session,
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "the private transcript still awaits removal"
+                    );
                 }
             }
         }

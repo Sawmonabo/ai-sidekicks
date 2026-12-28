@@ -14,6 +14,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SnapshotId;
+use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_platforms::{
     FileFacts, RegularFileOpen, file_facts_of, file_mode_of, open_regular_file,
 };
@@ -202,9 +203,9 @@ pub(super) fn record(
                 "@window",
                 window
                     .as_ref()
-                    .map(|id| id.text())
+                    .map(CommandWindowId::text)
                     .as_ref()
-                    .map(|text| text.as_str()),
+                    .map(UuidText::as_str),
             ),
             text_binding("@image", &value),
         ]),
@@ -263,7 +264,9 @@ fn planned_files(
                 digest: row.get(3)?,
                 mode: row.get(4)?,
             },
-            _ => return Err(rusqlite::Error::InvalidQuery),
+            CheckpointVersionKind::Shadow | CheckpointVersionKind::NotKept => {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
         };
         Ok(PlannedFile {
             path: text_column(row, 0, FilesystemPath::new)?,

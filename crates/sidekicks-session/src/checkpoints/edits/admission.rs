@@ -59,10 +59,13 @@ impl EditCheckpoints {
                 let workflow_guest = guest
                     && caller.is_some_and(|run| {
                         command_placement(reader, session_id, run.into())
-                        .inspect_err(|error| {
-                            tracing::warn!(%error, "could not identify the edit's workflow")
-                        })
-                        .is_ok_and(|owner| owner.is_some())
+                            .inspect_err(|error| {
+                                tracing::warn!(
+                                    error = error as &(dyn Error + 'static),
+                                    "could not identify the edit's workflow"
+                                );
+                            })
+                            .is_ok_and(|owner| owner.is_some())
                     });
                 let checkout = caller.and_then(|run| {
                     execution_checkout(reader, session_id, run)
@@ -71,7 +74,7 @@ impl EditCheckpoints {
                                 %session_id,
                                 error = error as &(dyn Error + 'static),
                                 "the edit's checkout could not be read"
-                            )
+                            );
                         })
                         .ok()
                         .flatten()
@@ -148,7 +151,7 @@ impl Selection {
                             session_id = %self.request.session_id,
                             error = error as &(dyn Error + 'static),
                             "the edit's checkout could not be verified"
-                        )
+                        );
                     })
                     .ok()?;
                 Some(checkout)
@@ -178,9 +181,12 @@ fn live_caller(
             let mut live = read_session_live_runs(reader, &session, bound)?
                 .into_iter()
                 .filter(|run| run.state != RunState::Queued)
-                .filter(|run| match identity {
-                    EditCaller::Agent(agent) => run.agent_id == Some(agent),
-                    _ => run.parent_run_id.is_none(),
+                .filter(|run| {
+                    if let EditCaller::Agent(agent) = identity {
+                        run.agent_id == Some(agent)
+                    } else {
+                        run.parent_run_id.is_none()
+                    }
                 });
             Ok(live
                 .next()

@@ -321,7 +321,10 @@ fn visit(
                         caller: Some(run),
                         ..
                     } if *run == point.run_id && calls.contains(tool) => {}
-                    _ => continue,
+                    Missing::Command { .. }
+                    | Missing::Edit { .. }
+                    | Missing::Turn { .. }
+                    | Missing::UnrecordedCommand => continue,
                 }
             }
             if stop(run_id, fact)? {

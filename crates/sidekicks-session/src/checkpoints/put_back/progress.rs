@@ -120,7 +120,7 @@ impl PathState {
                 stage
                     .as_mut()
                     .ok_or(io::ErrorKind::InvalidData)?
-                    .withdrawing = true
+                    .withdrawing = true;
             }
             Step::Released(original) if stage.is_some() => {
                 eligible.returned(original)?;
@@ -151,7 +151,7 @@ impl PathState {
                 };
             }
             Step::Skipped(reason) => *self = Self::Skipped(reason),
-            _ => return Err(io::ErrorKind::InvalidData.into()),
+            Step::Reserved(_) | Step::Released(_) => return Err(io::ErrorKind::InvalidData.into()),
         }
         Ok(())
     }
@@ -296,7 +296,7 @@ impl PreparedFiles {
                     ..
                 } => Some((version, PathResult::Published(shadow))),
                 PathState::Restored { .. } => Some((version, PathResult::AlreadyRestored)),
-                _ => None,
+                PathState::Pending(..) | PathState::Skipped(_) | PathState::Failed(_) => None,
             })
     }
 
@@ -522,7 +522,8 @@ impl CheckpointFiles {
                     if !matches!(saved, Some(Err(_))) {
                         saved = Some(files.record(change, progress).await);
                     }
-                    let _ = reply.send(matches!(saved, Some(Ok(()))));
+                    // Even if the receiver stopped waiting, poll the writer to completion.
+                    let _delivery = reply.send(matches!(saved, Some(Ok(()))));
                 }
             }
         }

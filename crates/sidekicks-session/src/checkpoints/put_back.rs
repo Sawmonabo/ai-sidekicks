@@ -165,7 +165,7 @@ impl CheckpointFiles {
         HeldFilePlan {
             point: point.clone(),
             plan: self.read(point, None, Some(Arc::clone(&copies))).await,
-            _copies: copies,
+            copies,
         }
     }
 
@@ -216,10 +216,10 @@ impl CheckpointFiles {
         response.file_count = outcome.restored_file_count;
         response.line_count = outcome.restored_line_count;
         response.skipped = outcome.skipped;
-        response.commands_ran_after_point = plan.commands_ran_after_point;
-        response.ignored_folders = plan.ignored_folders;
+        response.commands_ran_after_point = plan.coverage.commands_ran_after_point;
+        response.ignored_folders = plan.coverage.ignored_folders;
         response.also_changed_by = plan.also_changed_by;
-        response.uncovered_work = plan.uncovered;
+        response.uncovered_work = plan.coverage.uncovered;
         if !point.is_helper()
             && self.windows.has_failed_capture(point.session_id)
             && !response
@@ -370,7 +370,7 @@ impl CheckpointFiles {
         }
         Ok(Selection {
             _locked: locked,
-            copies: held._copies,
+            copies: held.copies,
             plan,
             fork,
         })
@@ -480,7 +480,9 @@ impl FilePlan {
                 .filter(|relative| is_checkout_path(relative))
                 .map(Path::to_owned)
                 .collect();
-            let changes = fork.changes(git, work, requested).await?;
+            // Only a fork reads the destination tree. Ordinary preflight
+            // and every retry share this verifier without that large future.
+            let changes = Box::pin(fork.changes(git, work, requested)).await?;
             Some((fork, changes))
         } else {
             if self.is_git && !self.origins.is_empty() {

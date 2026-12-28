@@ -331,7 +331,11 @@ impl PathWork<'_> {
             AfterImage::Large {
                 shadow: Some(id), ..
             } => Some(Proof::read(&self.plan.open_clone(self.data, *id)?.file)?),
-            _ => None,
+            AfterImage::Large { shadow: None, .. }
+            | AfterImage::Gone
+            | AfterImage::Regular { .. }
+            | AfterImage::RestoredPatch
+            | AfterImage::Unverified => None,
         };
         let mut eligible = Eligible {
             after_clone,
@@ -425,7 +429,9 @@ impl PathWork<'_> {
             CheckpointVersionContent::Shadow { shadow_id, .. } => {
                 Ok(self.plan.open_clone(self.data, *shadow_id)?.file)
             }
-            _ => Err(io::ErrorKind::InvalidData.into()),
+            CheckpointVersionContent::Created | CheckpointVersionContent::NotKept { .. } => {
+                Err(io::ErrorKind::InvalidData.into())
+            }
         }
     }
 
@@ -494,7 +500,7 @@ impl PathWork<'_> {
                 return Ok(eligible.original.is_none() && eligible.expected == AfterImage::Gone);
             }
             RegularFileOpen::Opened(file) => file,
-            _ => return Ok(false),
+            RegularFileOpen::Link | RegularFileOpen::SpecialFile => return Ok(false),
         };
         self.matches_file(eligible, &file, moved)
     }
@@ -535,7 +541,10 @@ impl PathWork<'_> {
                 clone.verify()?;
                 same
             }
-            _ => false,
+            AfterImage::Gone
+            | AfterImage::Large { .. }
+            | AfterImage::RestoredPatch
+            | AfterImage::Unverified => false,
         };
         Ok(matches && Proof::read(file)? == proof)
     }

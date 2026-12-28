@@ -125,7 +125,9 @@ impl OperationNotices {
         let _reading = self.reads.acquire(session_id).await;
         let after = match end {
             CommandWindowEnd::Unrun => None,
-            _ => read_operations(session_id, observed.common.clone(), None).await,
+            CommandWindowEnd::Exited { .. } | CommandWindowEnd::Untold => {
+                read_operations(session_id, observed.common.clone(), None).await
+            }
         };
         let mut overlaps = lock(&self.overlaps);
         let key = (session_id, observed.common);

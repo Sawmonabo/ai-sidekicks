@@ -139,12 +139,13 @@ impl FilePlan {
                 };
                 if let Some(stage) = pending.clone() {
                     let previous = eligible.clone();
-                    match work.reconcile(&previous, &stage, &mut git, || {
+                    let step = work.reconcile(&previous, &stage, &mut git, || {
                         update(state, Step::Withdrawing)
-                    })? {
-                        release @ Step::Released(_) => update(state, release)?,
-                        final_step => return Ok(final_step),
+                    })?;
+                    if !matches!(step, Step::Released(_)) {
+                        return Ok(step);
                     }
+                    update(state, step)?;
                 }
                 let PathState::Pending(eligible, None) = state else {
                     return Err(io::ErrorKind::InvalidData.into());
@@ -158,12 +159,13 @@ impl FilePlan {
                     && let PathState::Pending(_, Some(stage)) = state
                 {
                     let stage = stage.clone();
-                    match work.reconcile(&eligible, &stage, &mut git, || {
+                    let step = work.reconcile(&eligible, &stage, &mut git, || {
                         update(state, Step::Withdrawing)
-                    })? {
-                        release @ Step::Released(_) => update(state, release)?,
-                        final_step => return Ok(final_step),
+                    })?;
+                    if !matches!(step, Step::Released(_)) {
+                        return Ok(step);
                     }
+                    update(state, step)?;
                 }
                 result
             });
@@ -225,6 +227,10 @@ impl FilePlan {
 }
 
 impl PathState {
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "Both recovery paths must preserve non-UTF-8 bytes in a native fork root"
+    )]
     pub(super) fn failure_at(&self, path: &Path, error: &dyn std::fmt::Display) -> String {
         if let Self::Pending(_, Some(stage)) = self
             && stage.admitted
@@ -388,7 +394,7 @@ impl PathWork<'_> {
                 clone.verify()?;
                 same
             }
-            _ => false,
+            CheckpointVersionContent::Created | CheckpointVersionContent::NotKept { .. } => false,
         };
         if !matches || Proof::read(file)? != proof {
             return Err(io::Error::other("The restored file changed."));
@@ -450,7 +456,7 @@ impl PathWork<'_> {
                     if !self.matches_file(eligible, file, true)?
                         || Proof::read(file)?.facts != facts
                     {
-                        return Err(stage.conflict());
+                        return Err(Stage::conflict());
                     }
                     Ok(())
                 },
@@ -489,14 +495,14 @@ impl PathWork<'_> {
         let claimed = stage.original(self, &parent)?;
         if claimed.is_some() {
             if target.is_some() {
-                return Err(stage.conflict());
+                return Err(Stage::conflict());
             }
             git.check(self)?;
         }
         let payload = stage.retire_payload(self, &parent, eligible, claimed.as_ref(), withdraw)?;
         if claimed.is_some() && !payload {
             // A missing payload may have been published and then deleted.
-            return Err(stage.conflict());
+            return Err(Stage::conflict());
         }
         // Without the unpublished payload, a later edit or deletion can hide
         // a completed replacement. A removal has no payload by design and
@@ -505,10 +511,10 @@ impl PathWork<'_> {
         if uncertain {
             let (None, Some(original), Some((file, _))) = (&stage.copy, eligible.original, &target)
             else {
-                return Err(stage.conflict());
+                return Err(Stage::conflict());
             };
             if !original.identifies(Proof::read(file)?) {
-                return Err(stage.conflict());
+                return Err(Stage::conflict());
             }
         }
         stage.discard_empty_claim(self, &parent)?;
@@ -569,7 +575,7 @@ impl Stage {
                 .is_some()
         {
             parent.retire_copy_while(&work.folder, Path::new(name), Some(id), |_, _| {
-                Err(self.conflict())
+                Err(Self::conflict())
             })?;
         }
         Ok(())
@@ -599,7 +605,7 @@ impl Stage {
         Ok(())
     }
 
-    fn conflict(&self) -> io::Error {
+    fn conflict() -> io::Error {
         io::Error::other("The original file or its replacement changed.")
     }
 
@@ -610,11 +616,9 @@ impl Stage {
         eligible: &Eligible,
     ) -> io::Result<()> {
         if self.claim.is_some() {
-            let file = self
-                .original(work, parent)?
-                .ok_or_else(|| self.conflict())?;
+            let file = self.original(work, parent)?.ok_or_else(Self::conflict)?;
             if !work.matches_file(eligible, &file, true)? {
-                return Err(self.conflict());
+                return Err(Self::conflict());
             }
         }
         Ok(())
@@ -663,7 +667,7 @@ impl Stage {
                 // A completed stage has its own durable proof. Its saved source
                 // may have gone offline after the original moved.
                 if prepared != proof && !(self.withdrawing && prepared.moved(proof)) {
-                    return Err(self.conflict());
+                    return Err(Self::conflict());
                 }
             } else if proof != copy.initial {
                 let source = work.saved(eligible)?;
@@ -677,7 +681,7 @@ impl Stage {
             }
             if let Some(original) = original {
                 if copy.prepared.is_none() {
-                    return Err(self.conflict());
+                    return Err(Self::conflict());
                 }
                 let claim = Path::new(self.claim.as_deref().ok_or(io::ErrorKind::InvalidData)?);
                 parent.return_claim_while(
@@ -692,7 +696,7 @@ impl Stage {
                         let expected = eligible.original.ok_or(io::ErrorKind::InvalidData)?;
                         let current = Proof::read(original)?;
                         if !expected.identifies(current) {
-                            return Err(self.conflict());
+                            return Err(Self::conflict());
                         }
                         Ok(())
                     },

@@ -29,7 +29,7 @@ use crate::checkpoints::after_images::{AfterImage, RecordedImage};
 use crate::checkpoints::put_back::{PutBackError, RecoveryRead};
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
 use crate::checkpoints::store::files::{
-    ACTIVE_WRITE, CopyHold, FilePlan, PENDING_PATHS, restore_source,
+    ACTIVE_WRITE, CopyHold, FilePlan, PENDING_PATHS, PreviewCoverage, restore_source,
 };
 use crate::checkpoints::store::{
     Checkpoint, CheckpointVersion, CheckpointWrite, StoredCheckpointVersion, WriteHistory,
@@ -63,14 +63,17 @@ impl CommandWindows {
         let windows = Arc::clone(self);
         let snapshots = Arc::clone(snapshots);
         let point = point.clone();
+        // The admitted worker retains the comparison after cancellation.
+        // Keep that state out of each caller waiting on its reply.
+        let capture = Box::pin(async move {
+            windows
+                .turn_plan(&point, &snapshots, comparison, copies)
+                .await
+        });
         recorder
             .packing
             .folder_work()
-            .finish_capture(hold, async move {
-                windows
-                    .turn_plan(&point, &snapshots, comparison, copies)
-                    .await
-            })
+            .finish_capture(hold, capture)
             .await?
     }
 
@@ -146,9 +149,7 @@ impl CommandWindows {
             unmerged: HashSet::new(),
             branch_moved: HashSet::new(),
             also_changed_by: Vec::new(),
-            commands_ran_after_point: false,
-            ignored_folders: Vec::new(),
-            uncovered: Vec::new(),
+            coverage: PreviewCoverage::default(),
         };
         let Some(checkout) = checkout else {
             if working.shape == sidekicks_contracts::session::methods::SessionShape::Chat {

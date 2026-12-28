@@ -97,7 +97,7 @@ impl Originals {
         &mut self,
         reader: &Connection,
         parent: SessionId,
-        previous: FilesystemPath,
+        previous: &FilesystemPath,
         version: StoredCheckpointVersion,
         image: Option<String>,
     ) -> Result<(), PutBackError> {
@@ -116,7 +116,7 @@ impl Originals {
                         version.version.path.clone(),
                     )),
                 };
-                if existing.0.path != previous || existing.1 != version.version.path {
+                if &existing.0.path != previous || existing.1 != version.version.path {
                     return Err(PutBackError::NoCheckout);
                 }
             }
@@ -169,7 +169,10 @@ impl Originals {
                     .filter(|volume| &volume.volume_id == source)
                     .cloned()
                     .collect(),
-                _ => Vec::new(),
+                ShadowContent::Cloned {
+                    volume_id: None, ..
+                }
+                | ShadowContent::NotKept { .. } => Vec::new(),
             };
             let request = CloneOriginal {
                 parent,
@@ -195,7 +198,7 @@ impl Originals {
                 files
                     .folder_work
                     .run_blocking(move || {
-                        request.take(data, session, folders, |folder| {
+                        request.take(&data, session, folders, |folder| {
                             Ok(tokio::runtime::Handle::current()
                                 .block_on(registration.register(folder.clone())))
                         })
@@ -233,13 +236,13 @@ impl CloneOriginal {
     /// Require a clone of the saved original on the same disk.
     pub(in crate::checkpoints) fn take(
         self,
-        data: CaptureRoot,
+        data: &CaptureRoot,
         session: SessionId,
         folders: Vec<VolumeFolder>,
         mut register: impl FnMut(&VolumeFolder) -> io::Result<bool>,
     ) -> io::Result<Shadow> {
         let source = ShadowFiles {
-            data: &data,
+            data,
             session: self.parent,
             volumes: &self.original_volumes,
         };

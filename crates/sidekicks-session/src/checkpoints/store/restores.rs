@@ -369,6 +369,36 @@ impl PendingFiles {
     /// when the write belonged to a different session or the grant was superseded.
     /// Only a verified helper publication can retire the selected versions.
     pub fn settle_writes(self, identity: &RestoreIdentity) -> Vec<WriteStatement> {
+        static INVALIDATE: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "UPDATE checkpoint_versions
+                    SET after_image = json_replace(after_image, '$.image', json(@image))
+                  WHERE rowid IN ({SAVED_WRITES}
+                    AND (versions.after_image -> '$.image') <> @restoredPatch
+                    AND (checkpoints.session_id <> @sessionId OR {}))",
+                helper_versions!()
+            )
+        });
+        static VERSIONS: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "DELETE FROM checkpoint_versions WHERE rowid IN ({SAVED_WRITES}
+                AND checkpoints.session_id = @sessionId AND {})",
+                helper_versions!()
+            )
+        });
+        const WINDOWS: &str = concat!(
+            "DELETE FROM checkpoint_commands AS commands
+              WHERE commands.window_id IN (SELECT value FROM json_each(@windows))
+                AND commands.covered IS 1 AND ",
+            selected_commands!(),
+            " AND EXISTS (SELECT 1 FROM session_checkpoints
+                            WHERE checkpoint_id = commands.checkpoint_id
+                              AND session_id = @sessionId)
+              AND NOT EXISTS (SELECT 1 FROM checkpoint_versions
+                               WHERE checkpoint_id = commands.checkpoint_id
+                                 AND window_id = commands.window_id)"
+        );
+
         let point = &self.checkpoint;
         let calls = point.helper_calls_json();
         let statement = |sql, mut bindings: Vec<_>| {
@@ -417,16 +447,6 @@ impl PendingFiles {
                 }
             }
         }
-        static INVALIDATE: LazyLock<String> = LazyLock::new(|| {
-            format!(
-                "UPDATE checkpoint_versions
-                    SET after_image = json_replace(after_image, '$.image', json(@image))
-                  WHERE rowid IN ({SAVED_WRITES}
-                    AND (versions.after_image -> '$.image') <> @restoredPatch
-                    AND (checkpoints.session_id <> @sessionId OR {}))",
-                helper_versions!()
-            )
-        });
         let mut statements = Vec::new();
         let patch =
             serde_json::to_string(&AfterImage::RestoredPatch).expect("a patch marker is JSON");
@@ -451,25 +471,6 @@ impl PendingFiles {
         if calls.is_none() || (writes.is_empty() && statements.is_empty()) {
             return statements;
         }
-        static VERSIONS: LazyLock<String> = LazyLock::new(|| {
-            format!(
-                "DELETE FROM checkpoint_versions WHERE rowid IN ({SAVED_WRITES}
-                AND checkpoints.session_id = @sessionId AND {})",
-                helper_versions!()
-            )
-        });
-        const WINDOWS: &str = concat!(
-            "DELETE FROM checkpoint_commands AS commands
-              WHERE commands.window_id IN (SELECT value FROM json_each(@windows))
-                AND commands.covered IS 1 AND ",
-            selected_commands!(),
-            " AND EXISTS (SELECT 1 FROM session_checkpoints
-                            WHERE checkpoint_id = commands.checkpoint_id
-                              AND session_id = @sessionId)
-              AND NOT EXISTS (SELECT 1 FROM checkpoint_versions
-                               WHERE checkpoint_id = commands.checkpoint_id
-                                 AND window_id = commands.window_id)"
-        );
         let confirmed = WriteStatement {
             sql: Cow::Borrowed(
                 "SELECT 1 FROM session_restore_cuts WHERE session_id = @sessionId

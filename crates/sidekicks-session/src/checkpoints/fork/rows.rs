@@ -202,12 +202,11 @@ pub(super) fn read(
         let mut stored = stored_version_of(row)?;
         stored.checkpoint_id = copies[stored.checkpoint_id.as_str()].clone();
         let version = &mut stored.version;
-        let old_path = version.path.clone();
         let original_folder = &version.parent_real_path;
         let place = parent.place.as_ref();
         let root = &parent.source.checkout_root;
         let destination = &target.source.checkout_root;
-        let Some(name) = ForkWorktree::git_name(place, root, old_path.as_str()) else {
+        let Some(name) = ForkWorktree::git_name(place, root, version.path.as_str()) else {
             // A separate checkout has no path in the new project tree.
             continue;
         };
@@ -220,9 +219,10 @@ pub(super) fn read(
         };
         let mut eligible = original_folder.as_str() == containing(root)?.to_string_lossy();
         version.parent_real_path = recorded_path(&containing(destination)?)?;
-        version.path = recorded_path(
+        let new_path = recorded_path(
             &checkout_path(place, destination, Path::new(&name)).ok_or(PutBackError::NoCheckout)?,
         )?;
+        let old_path = std::mem::replace(&mut version.path, new_path);
         if let Some(id) = &mut version.window_id {
             let (new_window, same_checkout) = windows.get(id).ok_or(PutBackError::NoCheckout)?;
             *id = *new_window;
@@ -238,7 +238,10 @@ pub(super) fn read(
             // The original file identity of a large result is never the child's.
             let image = match recorded.image {
                 AfterImage::Large { .. } => AfterImage::Unverified,
-                image => image,
+                image @ (AfterImage::Gone
+                | AfterImage::Regular { .. }
+                | AfterImage::RestoredPatch
+                | AfterImage::Unverified) => image,
             };
             Some(RecordedImage::text(target, &image))
         } else {
@@ -246,7 +249,7 @@ pub(super) fn read(
         };
         saved
             .originals
-            .add(reader, owner, old_path, stored, result)?;
+            .add(reader, owner, &old_path, stored, result)?;
     }
     Ok(saved)
 }

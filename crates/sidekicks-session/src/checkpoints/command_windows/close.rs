@@ -593,7 +593,7 @@ impl WindowRecorder {
                 let data = self.data_folder.clone();
                 let temporary = match usage {
                     ImageUse::Temporary(_, hold) => Some((session_id, hold)),
-                    _ => None,
+                    ImageUse::Record(_) | ImageUse::Preview => None,
                 };
                 let opening = temporary.clone();
                 let store = match self

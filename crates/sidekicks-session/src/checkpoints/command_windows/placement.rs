@@ -81,7 +81,7 @@ pub(super) fn read_window_place(
                         %session_id,
                         error = error as &(dyn std::error::Error + 'static),
                         "could not verify the caller's checkout"
-                    )
+                    );
                 })
                 .unwrap_or(false)
         });

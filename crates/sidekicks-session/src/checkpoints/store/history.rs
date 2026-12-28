@@ -41,7 +41,7 @@ pub(in crate::checkpoints) struct CheckpointWrite {
 }
 
 impl CheckpointWrite {
-    /// Read the six columns starting at checkpoint_id. A null id excludes this row.
+    /// Read the six columns starting at `checkpoint_id`. A null id excludes this row.
     pub(in crate::checkpoints) fn read(
         row: &Row<'_>,
         offset: usize,

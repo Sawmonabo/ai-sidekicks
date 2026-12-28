@@ -578,7 +578,7 @@ pub async fn serve(
                 stream,
                 data,
                 original.checkout.clone(),
-                move |data, register| original.take(data, session, folders, register),
+                move |data, register| original.take(&data, session, folders, register),
             )
             .await
         }

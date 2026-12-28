@@ -6,6 +6,7 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_provider::port::edit_checkpoint::{ConfirmedEdit, EditReceipt, OriginalFile};
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -93,7 +94,9 @@ impl Admission {
                     return None;
                 }
             }
-            _ => {}
+            ConfirmedEdit::Written { original: None, .. }
+            | ConfirmedEdit::Copied
+            | ConfirmedEdit::Removed => {}
         }
         let image = read_checkout_images(git, &self.checkout, vec![path.clone()])
             .await
@@ -101,7 +104,7 @@ impl Admission {
                 tracing::warn!(
                     error = error as &(dyn Error + 'static),
                     "could not verify the edited file"
-                )
+                );
             })
             .ok()?
             .remove(path)?;
@@ -114,7 +117,9 @@ impl Admission {
                 let valid_mode = match before {
                     AfterImage::Regular { mode: original, .. } => original == *mode,
                     AfterImage::Gone => self.creation_mode == Some(*mode),
-                    _ => false,
+                    AfterImage::Large { .. }
+                    | AfterImage::RestoredPatch
+                    | AfterImage::Unverified => false,
                 };
                 valid_mode && *digest == base16ct::lower::encode_string(&bytes)
             }
@@ -145,7 +150,7 @@ pub(super) fn for_version(
             mode: *mode,
         }),
         CheckpointVersionContent::Created => Some(AfterImage::Gone),
-        _ => None,
+        CheckpointVersionContent::Shadow { .. } | CheckpointVersionContent::NotKept { .. } => None,
     };
     let git = service.git.clone();
     let writer = Arc::clone(&service.writer);
@@ -180,7 +185,10 @@ pub(super) fn for_version(
                 ("@sequence".into(), sequence.into()),
                 text_binding("@path", path.as_str()),
                 text_binding("@leg", version.leg.into()),
-                nullable_text_binding("@tool", version.tool_call_id.as_ref().map(|id| id.as_str())),
+                nullable_text_binding(
+                    "@tool",
+                    version.tool_call_id.as_ref().map(ToolCallId::as_str),
+                ),
             ];
             // A staged edit and a missing parent at open made no change.
             // The single-use receipt is consumed here, so even if this was
