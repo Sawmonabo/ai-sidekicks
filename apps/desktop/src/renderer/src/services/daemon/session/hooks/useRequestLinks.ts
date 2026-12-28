@@ -17,7 +17,12 @@ export function useRequestLinks(
   sessionId: SessionId,
   enabled: boolean,
   takeLinks?: RestoredReview["takeLinks"],
-) {
+): {
+  readonly links: GitChangeRequestLinksResponse["links"] | undefined;
+  readonly failed: boolean;
+  readonly retry: (() => void) | undefined;
+  readonly refresh: () => void;
+} {
   const clock = useClock();
   const { read, state } = useWindowTriggeredRead(
     bridge.transportReconnect,

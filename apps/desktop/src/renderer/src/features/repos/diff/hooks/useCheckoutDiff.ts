@@ -21,16 +21,14 @@ import {
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
-import type { ReviewComparison, ReviewCommit } from "#renderer/store/session/composer-requests.js";
-import type { ReviewFileVisit } from "../catalog.js";
-import type { DiffModel } from "../model.js";
+import type {
+  CheckoutComparison,
+  ReviewComparison,
+  ReviewCommit,
+} from "#renderer/store/review-comparison.js";
+import type { DiffModel, ReviewLine, ReviewFileVisit } from "../model.js";
 import { ComparisonPages, type ComparisonRestore } from "../read-model.js";
-import {
-  selectAllCommits,
-  type CheckoutComparison,
-  type ReviewLine,
-  type ReviewSession,
-} from "../review.js";
+import { selectAllCommits, type ReviewSession } from "../review.js";
 
 /** Changing a host status or focus never replaces the comparison. A manual reread keeps it drawn. */
 export function useCheckoutDiff(
@@ -155,7 +153,7 @@ export function useCheckoutDiff(
   const { value } = useSubjectRead<ComparisonRestore, Reading>(
     session,
     key,
-    (_key, signal) => {
+    (_key, signal): Promise<ComparisonRestore> | undefined => {
       if (!selection) return undefined;
       const previous = value.state.kind === "loaded" ? value.state.value : undefined;
       if (selection.restore && previous) {
@@ -183,11 +181,12 @@ export function useCheckoutDiff(
     },
     {
       unsettled: () => ({ state: { kind: "not-loaded" } }),
-      settled: (reply): Reading => {
-        if (reply.status === "changed") return { ...value, stale: true, refreshFailed: undefined };
+      settled: (reply, previous): Reading => {
+        if (reply.status === "changed")
+          return { ...previous, stale: true, refreshFailed: undefined };
         if (reply.status === "refused") {
-          return value.state.kind === "loaded"
-            ? { ...value, refreshFailed: reply.refusal }
+          return previous.state.kind === "loaded"
+            ? { ...previous, refreshFailed: reply.refusal }
             : { state: { kind: "failed", refusal: reply.refusal } };
         }
         const model = reply.value;
@@ -207,7 +206,7 @@ export function useCheckoutDiff(
           picked: selection?.picked,
           lost: pages.lost,
           revision: selection?.revision,
-          change: selection?.restore ? value.change : change,
+          change: selection?.restore ? previous.change : change,
         };
       },
     },

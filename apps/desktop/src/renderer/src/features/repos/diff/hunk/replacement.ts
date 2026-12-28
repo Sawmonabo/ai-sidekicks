@@ -1,13 +1,13 @@
 // A deletion followed by an insertion may cross any number of layout pages.
 // Keep the two totals and one seek point per page, even for one giant hunk.
 import { DIFF_BAND_BLOCKS, type DiffBand } from "@ai-sidekicks/contracts/git/local";
-import { MountedWindows } from "./pages.js";
-import type { PatchSource } from "./bands.js";
+import { MountedWindows } from "../windows.js";
+import type { PatchSource } from "./source.js";
 import { Continuations } from "./row-layout.js";
 
 /** The uninterrupted change whose two sides must be paired across page boundaries. */
 export class Replacement {
-  public readonly unified = new Continuations();
+  public readonly unified: Continuations = new Continuations();
   readonly #split = new Continuations();
   readonly #windows = new MountedWindows<readonly DiffBand[]>();
   readonly #seeks: Seek[] = [];
@@ -59,7 +59,11 @@ export class Replacement {
     if (this.#sides.length === 2) this.#merge(this.#removed);
   }
 
-  public async locate(source: PatchSource, index: number, signal: AbortSignal) {
+  public async locate(
+    source: PatchSource,
+    index: number,
+    signal: AbortSignal,
+  ): Promise<{ readonly band: DiffBand; readonly first: number }> {
     let low = 0,
       high = this.#seeks.length;
     while (low < high) {

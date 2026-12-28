@@ -7,8 +7,15 @@ import {
   diagnosticStampAt,
   windowDiagnosticCapture,
 } from "#renderer/lib/diagnostic-capture/capture.js";
-import type { DiffLine, DiffLineKind } from "../model.js";
-import { wholeLineSegments } from "../model.js";
+import type { StructuredPatchHunk } from "diff/lib/types.js";
+import type { DiffBlock } from "@ai-sidekicks/contracts/git/local";
+import { wholeLineSegments, type DiffLine, type DiffLineKind } from "../line.js";
+
+/** Range counters shared by full patches and streamed Git windows. */
+export type HunkRange = Pick<
+  StructuredPatchHunk,
+  "oldStart" | "newStart" | "oldLines" | "newLines"
+>;
 
 /** What each prefix character in a hunk body means. Closed by the format itself. */
 const LINE_KIND_BY_PREFIX: Readonly<Record<string, DiffLineKind>> = {
@@ -80,6 +87,39 @@ export function hunkLines(
 /** The patch parser splits only at LF, leaving the CR of CRLF on headers and body lines. */
 export function withoutTrailingCarriageReturn(line: string): string {
   return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
+/** The viewport and the whole-file color pass interpret exactly the same signed lines. */
+export function decodeBlock(block: DiffBlock, bytes: Uint8Array): readonly DiffLine[] {
+  if (block.length !== bytes.byteLength) throw new Error("The patch block is incomplete.");
+  const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+  if (block.column !== undefined) {
+    const base = block.oldStart,
+      head = block.newStart;
+    return [
+      {
+        kind: kindOf(block.oldLines, block.newLines),
+        ...(block.column
+          ? { continuation: { base, head, column: block.column } }
+          : {
+              ...(block.oldLines && { baseLineNumber: base }),
+              ...(block.newLines && { headLineNumber: head }),
+            }),
+        segments: wholeLineSegments(text),
+        ...(block.unterminated && { noNewlineAtEnd: true }),
+      },
+    ];
+  }
+  const raw = text.split("\n");
+  if (raw.pop() !== "") throw new Error("The patch block is incomplete.");
+  const lines = hunkLines(raw, block.oldStart, block.newStart);
+  if (lines.length !== block.lines) throw new Error("The patch line count changed.");
+  return lines;
+}
+
+/** Side lengths determine which line numbers a block can supply. */
+export function kindOf(old: number, head: number): DiffLineKind {
+  return !old ? "insert" : !head ? "delete" : "context";
 }
 
 /**

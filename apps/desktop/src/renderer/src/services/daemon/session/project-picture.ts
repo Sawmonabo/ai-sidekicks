@@ -1,5 +1,4 @@
 import { ARTIFACT_CHUNK_MAX_BYTES } from "@ai-sidekicks/contracts/artifacts/ingest";
-import type { ArtifactPictureSize } from "@ai-sidekicks/contracts/artifacts/operations";
 import type {
   ProjectFileRangeDigest,
   ReviewCheckout,
@@ -10,17 +9,10 @@ import { pictureCacheByteCap } from "#renderer/lib/picture-cache-cap.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { RefusalError, refuse } from "#renderer/lib/refusal/contract.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { PictureRequest } from "#renderer/store/window/pane-open-requests.js";
+import type { ProjectPicture, PictureRead } from "#renderer/lib/picture.js";
 import { abandonedReadRefusal, callDaemon, type DaemonReply } from "../reply.js";
 import { unavailableFile } from "./open-changes.js";
 import { workingFileWindows } from "./working-file.js";
-
-/** The header reserves space. Inline display and quick look read the same revision. */
-export interface ProjectPicture {
-  readonly revision: string;
-  readonly size: ArtifactPictureSize;
-  readonly read: PictureRequest["read"];
-}
 
 /** Resolve only the local name under the checkout selected by this conversation. */
 export async function readProjectPicture(
@@ -43,7 +35,7 @@ export async function readProjectPicture(
   if (opened.outcome !== "picture" || !opened.naturalSize)
     return { status: "served", value: undefined };
   const size = opened.naturalSize;
-  const read: PictureRequest["read"] = async (reader) => {
+  const read: PictureRead = async (reader) => {
     try {
       if (
         opened.size + size.width * size.height * 4 >

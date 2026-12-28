@@ -4,13 +4,9 @@
 
 import { Emitter } from "#renderer/lib/emitter.js";
 import { DIFF_INTRALINE_CACHE_ENTRY_CAP } from "../caps.js";
-import {
-  diffLineText,
-  wholeLineSegments,
-  type DiffHunk,
-  type DiffModel,
-  type DiffIntralineSegment,
-} from "../model.js";
+import { diffLineText, wholeLineSegments, type DiffIntralineSegment } from "../line.js";
+import type { DiffModel } from "../model.js";
+import type { DiffHunk } from "../hunk/bands.js";
 import { diffHunkAt, diffLineAt } from "../rows/flat-index.js";
 import { hunkLinePartners } from "../hunk/row-layout.js";
 import type { DiffLineRow, DiffRow } from "../rows/model.js";

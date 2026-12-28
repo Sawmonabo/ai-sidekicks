@@ -1,5 +1,7 @@
 // Every host implements the same console boundary. Desktop-only controls are absent in the
 // browser. Device capabilities belong to the linked browser, never to the selected machine.
+import type { MachineEntry } from "@ai-sidekicks/contracts/device";
+import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
 import type { ClipboardContent, DaemonWire, PreloadApi } from "#shared/preload-api.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
@@ -7,9 +9,8 @@ import type { MachineBell } from "#renderer/store/attention/bell.js";
 import type { WebAccount } from "../web/account.js";
 import type { WebMachine } from "../web/channel.js";
 import type { WebFiles } from "../web/files.js";
-import type { WebNotifications } from "../web/notifications.js";
+import type { BrowserNotificationSettings } from "../web/notifications/preferences.js";
 import type { TransportReconnectSignal } from "../transport/reconnect.js";
-import type { DesktopDirectory } from "./desktop/directory.js";
 import type { ClockLocale } from "./clock-locale.js";
 import type { PendingClipboardCopies } from "./clipboard/pending-copies.js";
 import type { SessionOwners } from "./session-owners.js";
@@ -35,12 +36,28 @@ export interface MachineNavigation {
   cancelAddress(): void;
 }
 
+/** The local computer and its last signed directory, shared by every desktop view. */
+export interface DirectoryReading {
+  readonly localId: MachineId | undefined;
+  readonly machines: readonly MachineEntry[];
+}
+
+/** A window may select an existing connection, never grant itself a new one. */
+export interface DesktopMachines extends Pick<MachineNavigation, "bell" | "sessionOwners"> {
+  subscribe(changed: () => void): () => void;
+  snapshot(): DirectoryReading;
+  start(): () => void;
+  forMachine(id: MachineId): PlatformBridge | undefined;
+  owns(source: MachineConnectionSubscribeRequest): boolean;
+  locate(sessionId: string, signal: AbortSignal): Promise<MachineId | undefined>;
+}
+
 /** The bridge a window holds: the host's capabilities and the signals every host answers. */
 export interface PlatformBridge extends Pick<PreloadApi, "machineSettings" | "keyboardMap"> {
   readonly machines?: MachineNavigation;
   /** The lifetime of this authorized target. No local host uses a remote file path. */
   readonly remote?: { readonly machineId: MachineId; readonly view: AbortSignal };
-  readonly desktop?: { readonly local: PlatformBridge; readonly directory: DesktopDirectory };
+  readonly desktop?: { readonly local: PlatformBridge; readonly directory: DesktopMachines };
   readonly web?: {
     readonly account: WebAccount;
     readonly machine: WebMachine;
@@ -49,7 +66,7 @@ export interface PlatformBridge extends Pick<PreloadApi, "machineSettings" | "ke
     guardSwitch(guard: (commit: () => void) => void): () => void;
   };
   readonly files?: WebFiles;
-  readonly webNotifications?: WebNotifications;
+  readonly webNotifications?: BrowserNotificationSettings;
   readonly browser?: PreloadApi["browser"];
   readonly update?: PreloadApi["update"];
   readonly native: HostNative;

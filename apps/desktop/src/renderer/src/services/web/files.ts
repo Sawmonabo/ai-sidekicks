@@ -12,8 +12,7 @@ import {
   type ArtifactReadCall,
   type SelectedArtifact,
 } from "../artifacts/payload-read.js";
-import { callDaemon } from "../daemon/reply.js";
-import type { PlatformBridge } from "../platform/bridge.js";
+import { callDaemon, type DaemonTarget } from "../daemon/reply.js";
 import { chooseFiles, chooseForPage } from "./files/choose.js";
 import { Downloads } from "./files/downloads.js";
 import { coverPick, previewPick } from "./files/picture.js";
@@ -30,7 +29,7 @@ export interface WebFiles {
   chooseForPage: typeof chooseForPage;
   saveFile(save: PageSave, signal?: AbortSignal): Promise<void>;
   saveArtifact(
-    bridge: PlatformBridge,
+    bridge: DaemonTarget,
     exportSessionId: SessionId,
     selected: SelectedArtifact,
     name: string,

@@ -19,7 +19,18 @@ export function useDiffPosition(
   jump: ReviewJump | undefined,
   expand: (row: DiffGapRow, direction: number, step: number) => void,
   navigation?: FileNavigation,
-) {
+): Pick<ReturnType<typeof useRowBand>, "moving" | "virtualizer"> & {
+  readonly destination: number | undefined;
+  readonly headerHeight: number;
+  readonly measureRow: (row: number) => React.RefCallback<HTMLDivElement> | undefined;
+  readonly landing: number | undefined;
+  readonly within: number;
+  readonly onContextReady: (rendered?: number, parts?: number) => void;
+  readonly screen: number;
+  readonly windowStart: number;
+  readonly jumpToEnd: ReturnType<typeof useRowBand>["jump"];
+  readonly prepareFold: (fileIndex: number) => void;
+} {
   const motion = useRef(navigation);
   useLayoutEffect(() => {
     motion.current = navigation;

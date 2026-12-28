@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { requestLabel, requestRepository } from "#renderer/lib/change-request.js";
@@ -183,7 +184,7 @@ function DraftChoice({
   const { headCommitId, reviewContext } = request;
   const { openDraft } = useSessionDestinations();
   const [mount, choose] = useState("");
-  const [boundMount, setBoundMount] = useState<string>();
+  const [boundMount, setBoundMount] = useState<RepoMountId>();
   const selected =
     targets.length === 1
       ? targets[0]
@@ -209,7 +210,7 @@ function DraftChoice({
             Choose project…
           </option>
           {targets.map(({ project }) => (
-            <option key={project.projectId} value={project.repoMountId ?? ""}>
+            <option key={project.projectId} value={project.repoMountId}>
               {project.name} · {placedPath(project.folderPath, project.place)}
             </option>
           ))}

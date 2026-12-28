@@ -8,12 +8,13 @@ import { callDaemon } from "../../daemon/reply.js";
 import { usePlatformBridge } from "../../platform/hooks/usePlatformBridge.js";
 
 /** An email is sent only by a deliberate press, never a refresh or automatic retry. */
-export function useWorkspaceNudge(request: ProviderWorkspaceEmailRequest) {
+export function useWorkspaceNudge(request: ProviderWorkspaceEmailRequest): {
+  readonly state: NudgeState;
+  readonly send: () => Promise<void>;
+} {
   const bridge = usePlatformBridge();
   const busy = useRef(false);
-  const [state, setState] = useState<
-    "ready" | "sending" | "failed" | ProviderWorkspaceEmailOutcome["outcome"]
-  >("ready");
+  const [state, setState] = useState<NudgeState>("ready");
   async function send(): Promise<void> {
     if (busy.current) return;
     busy.current = true;
@@ -28,3 +29,5 @@ export function useWorkspaceNudge(request: ProviderWorkspaceEmailRequest) {
   }
   return { state, send };
 }
+
+type NudgeState = "ready" | "sending" | "failed" | ProviderWorkspaceEmailOutcome["outcome"];

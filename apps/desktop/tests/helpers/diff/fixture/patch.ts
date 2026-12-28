@@ -10,7 +10,7 @@ import {
   TERMINAL_NEWLINE_FIXTURE_FILE,
   type DiffFixtureShape,
 } from "./shapes.js";
-import type { DiffLineKind } from "#renderer/features/repos/diff/model.js";
+import type { DiffLineKind } from "#renderer/features/repos/diff/line.js";
 
 /**
  * The kinds a generated hunk cycles through, so every row branch is reached.

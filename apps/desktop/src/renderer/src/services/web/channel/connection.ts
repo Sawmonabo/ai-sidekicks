@@ -4,6 +4,11 @@ import {
   type DeviceConnection,
   type LaneFrame,
 } from "@ai-sidekicks/channel";
+import {
+  CHANNEL_DIRECT_PATH_METHOD_DESCRIPTORS,
+  validateChannelDirectPathState,
+  type ChannelDirectPathState,
+} from "@ai-sidekicks/contracts/channel/direct-path";
 import { DEVICE_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/device";
 import {
   JSONRPC_VERSION,
@@ -37,7 +42,6 @@ import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { SelfRevoked } from "../account/trust.js";
 import { encode, Lanes, type Delivery } from "./lanes.js";
-import { signalDirect } from "./signaling.js";
 
 /** A lost call has no known outcome. Only keyed calls can reuse the original request. */
 export class LostCall extends Error {
@@ -68,8 +72,71 @@ export class Connection implements DeviceConnection {
   #revoking = false;
   /** A replacement connection starts with its own trusted list. */
   public acknowledgedHead: TrustStatementHash | undefined;
-  public readonly subscribeDirect: DeviceConnection["subscribeDirect"];
-  public readonly addCandidate: DeviceConnection["addCandidate"];
+
+  /** Each direct attempt is scoped to its original initialized link. A reading
+   * contains all candidates and the cumulative restart count, so only the latest
+   * needs to wait while the browser applies the previous answer. */
+  public readonly subscribeDirect: DeviceConnection["subscribeDirect"] = async (
+    request,
+    signal,
+  ) => {
+    await this.initialized;
+    signal.throwIfAborted();
+    const opening = Promise.withResolvers<SubscriptionId>();
+    let latest: ChannelDirectPathState | undefined;
+    let wake: PromiseWithResolvers<void> | undefined;
+    let ended = false;
+    function end(): void {
+      ended = true;
+      opening.reject(new ChannelError());
+      wake?.resolve();
+      signal.removeEventListener("abort", close);
+    }
+    const cancel = this.subscribe(
+      CHANNEL_DIRECT_PATH_METHOD_DESCRIPTORS["channel.directPath.subscribe"],
+      request,
+      {
+        opened: opening.resolve,
+        deliver: (value) => {
+          if (!validateChannelDirectPathState(value)) throw new ChannelError();
+          latest = value;
+          wake?.resolve();
+        },
+        end,
+      },
+    );
+    function close(): void {
+      end();
+      cancel();
+    }
+    signal.addEventListener("abort", close, { once: true });
+    async function* values(): AsyncGenerator<ChannelDirectPathState> {
+      try {
+        while (!ended) {
+          if (latest) {
+            const current = latest;
+            latest = undefined;
+            yield current;
+          } else {
+            wake = Promise.withResolvers<void>();
+            await wake.promise;
+            wake = undefined;
+          }
+        }
+      } finally {
+        close();
+      }
+    }
+    return { subscriptionId: await opening.promise, values: values() };
+  };
+
+  public readonly addCandidate: DeviceConnection["addCandidate"] = async (request, signal) => {
+    await this.call(
+      CHANNEL_DIRECT_PATH_METHOD_DESCRIPTORS["channel.directPath.candidate.add"],
+      request,
+      signal,
+    );
+  };
 
   public constructor(
     deviceId: DeviceId,
@@ -83,9 +150,6 @@ export class Connection implements DeviceConnection {
     this.#deviceId = deviceId;
     this.#nextId = nextId;
     this.#initialId = nextId();
-    const direct = signalDirect(this);
-    this.subscribeDirect = direct.subscribeDirect;
-    this.addCandidate = direct.addCandidate;
     signal.addEventListener(
       "abort",
       () => {

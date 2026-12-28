@@ -23,7 +23,7 @@ import type {
 } from "@ai-sidekicks/contracts/git/local";
 import type { GitChangeRequestLinksResponse } from "@ai-sidekicks/contracts/git/links";
 import type { CloudTaskDiffReadResponse } from "@ai-sidekicks/contracts/cloud";
-import type { ReviewComparison } from "../session/composer-requests.js";
+import type { ReviewComparison } from "../review-comparison.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { BlockPaneAddress, CloudTaskComparisonRef } from "#renderer/routing/panes/address.js";
 import { ModalDialogClaims } from "./modal-dialog-claims.js";

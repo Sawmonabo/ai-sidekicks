@@ -1,7 +1,7 @@
 // The console starts here, even without an account. Only a live signed reading
 // may open a new target. An interruption holds the views and their last bell entries.
 import type { MachineConnectionSubscribeRequest } from "@ai-sidekicks/contracts/machine/connection";
-import type { MachineEntry, DeviceListReading } from "@ai-sidekicks/contracts/device";
+import type { DeviceListReading } from "@ai-sidekicks/contracts/device";
 import { validateMachineId, type MachineId } from "@ai-sidekicks/contracts/machine/id";
 import { selectionKey } from "#shared/daemon/selection.js";
 import type { MainProcessState } from "#shared/daemon/status-topic.js";
@@ -17,13 +17,13 @@ import { followProjection } from "../../daemon/attention.js";
 import { deviceAccountFor } from "../../daemon/devices.js";
 import { subscribeDaemonStatus } from "../../daemon/status.js";
 import { machineSettingsHolder } from "../../machine-settings/holder.js";
-import type { PlatformBridge } from "../bridge.js";
+import type { DesktopMachines, DirectoryReading, PlatformBridge } from "../bridge.js";
 import { locateSession } from "../remote.js";
 import { SessionOwners } from "../session-owners.js";
 import { openTarget } from "./target.js";
 
 /** One directory per desktop document. Switching views never opens a second port. */
-export class DesktopDirectory {
+export class DesktopDirectory implements DesktopMachines {
   readonly local: PlatformBridge;
   readonly #preload: PreloadApi;
   readonly #changes = new Emitter<void>("desktop computers");
@@ -36,7 +36,7 @@ export class DesktopDirectory {
   #online = false;
   readonly subscribe = (changed: () => void): (() => void) => this.#changes.subscribe(changed);
   readonly snapshot = (): DirectoryReading => this.#reading;
-  readonly sessionOwners = new SessionOwners(this);
+  readonly sessionOwners: SessionOwners = new SessionOwners(this);
   readonly bell: MachineBell = {
     subscribe: (changed) => this.#projections.subscribe(changed),
     snapshot: () => this.#bell,
@@ -307,11 +307,6 @@ export class DesktopDirectory {
     this.#bell = combinedBell(Array.from(this.#entries.values(), (entry) => entry.projection));
     this.#projections.emit();
   }
-}
-
-interface DirectoryReading {
-  readonly localId: MachineId | undefined;
-  readonly machines: readonly MachineEntry[];
 }
 
 interface Entry {

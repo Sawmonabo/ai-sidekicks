@@ -2,7 +2,7 @@
 // bounded sequence comparison as saved-file lines.
 
 import { alignedRuns, type RunKind } from "../alignment.js";
-import { wholeLineSegments, type DiffIntralineSegment } from "../model.js";
+import { wholeLineSegments, type DiffIntralineSegment } from "../line.js";
 
 /** Both sides of one line pair's comparison, from the one alignment. */
 export interface IntralineSegmentPair {

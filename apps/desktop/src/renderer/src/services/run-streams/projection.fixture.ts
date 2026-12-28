@@ -115,6 +115,9 @@ const QUEUE_ROW_CARRIED_OPTIONAL_MEMBERS: Readonly<
 > = {
   attachments: true,
   skills: true,
+  agents: true,
+  fileMentions: true,
+  mentions: true,
   outputSpeedForTurn: true,
   workspaceId: true,
   clientIdempotencyKey: true,

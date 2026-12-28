@@ -12,12 +12,12 @@
   "exports": {
     ".": {
       "@ai-sidekicks/source": "./src/pipe.ts",
-      "types": "./dist/pipe.d.ts",
+      "types": "./src/pipe.ts",
       "import": "./dist/pipe.js"
     },
     "./relay/websocket": {
       "@ai-sidekicks/source": "./src/relay/websocket.ts",
-      "types": "./dist/relay/websocket.d.ts",
+      "types": "./src/relay/websocket.ts",
       "import": "./dist/relay/websocket.js"
     }
   },

@@ -1,5 +1,9 @@
 import { useEffect } from "react";
-import type { ChangeRequestIdentity } from "@ai-sidekicks/contracts/git/hosting";
+import type { ChangeRequestLink } from "@ai-sidekicks/contracts/git/links";
+import type {
+  ChangeRequestIdentity,
+  ChangeRequestState,
+} from "@ai-sidekicks/contracts/git/hosting";
 import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import type { GitBranchContextReadResponse } from "@ai-sidekicks/contracts/git/local";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
@@ -17,7 +21,23 @@ export function useReviewRequests(
   saved: ChangeRequestIdentity | undefined,
   relationships: ReturnType<typeof useRequestLinks>,
   mount: string | undefined,
-) {
+): {
+  readonly host: ReturnType<typeof useChangeRequests>;
+  readonly hosted: HostedReview | undefined;
+  readonly selected: ChangeRequestIdentity | undefined;
+  readonly link: ChangeRequestLink | undefined;
+  readonly retryBranch: ReturnType<typeof useChangeRequests>["retry"];
+  readonly others: readonly {
+    readonly identity: ChangeRequestIdentity;
+    readonly state: ChangeRequestState;
+  }[];
+  readonly branchKind: GitBranchContextReadResponse["hostKind"];
+  readonly branchUrls: ReadonlySet<string>;
+  readonly mixed: boolean;
+  readonly forNote: (note: ReviewNote) => ChangeRequestIdentity | undefined;
+  readonly count: number;
+  readonly choose: (identity: ChangeRequestIdentity) => void;
+} {
   const { bridge, session, sessionId } = review;
   const { comparison, selectedRequest, showNotes } = checkout;
   const { links, refresh } = relationships;

@@ -2,8 +2,7 @@ import { ARTIFACT_CHUNK_MAX_BYTES } from "@ai-sidekicks/contracts/artifacts/inge
 import type { PreviewScreencastFileChooseRequest } from "@ai-sidekicks/contracts/preview/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { refuse } from "#renderer/lib/refusal/contract.js";
-import type { PlatformBridge } from "../../platform/bridge.js";
-import { answerLost, callDaemon, type DaemonReply } from "../../daemon/reply.js";
+import { answerLost, callDaemon, type DaemonReply, type DaemonTarget } from "../../daemon/reply.js";
 
 /**
  * Send one bounded slice at a time. Only an acknowledged full stream may reach
@@ -12,7 +11,7 @@ import { answerLost, callDaemon, type DaemonReply } from "../../daemon/reply.js"
  * page drops all its temporary picks together when the chooser is canceled.
  */
 export async function writeUpload(
-  bridge: PlatformBridge,
+  bridge: DaemonTarget,
   destination: SessionId | Pick<PreviewScreencastFileChooseRequest, "pageId" | "messageId">,
   file: File,
   clientStagingId: string,

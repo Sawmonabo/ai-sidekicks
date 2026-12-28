@@ -1,7 +1,7 @@
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import type { useLineNotes } from "../hooks/useLineNotes.js";
-import type { ReviewLine } from "../review.js";
+import type { ReviewLine } from "../model.js";
 
 /** A draft outside the visible rows stays available to copy or discard, even after a failed read. */
 export function ReviewDraft({

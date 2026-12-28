@@ -1,3 +1,4 @@
+import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { GitDiffReadRequest } from "@ai-sidekicks/contracts/git/local";
 import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -148,7 +149,7 @@ async function hasContent(
         bridge,
         "artifact.read",
         {
-          artifactId: heldIdAsWireId(entity.id),
+          artifactId: heldIdAsWireId<ArtifactId>(entity.id),
           payloadSelection: { kind: "none" },
         },
         { signal },

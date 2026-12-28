@@ -11,9 +11,10 @@ import { contextRanges } from "../hunk/bands.js";
 import { HunkLayouts, hunkBodyRowCount } from "../hunk/row-layout.js";
 import { type FileNavigation, useCatalogWindow } from "./useCatalogWindow.js";
 import { useFileSummary } from "./useFileSummary.js";
-import { fileCount, type DiffFile, type DiffModel, type DiffViewMode } from "../model.js";
+import { fileCount, type DiffFile, type DiffModel, type ReviewLine } from "../model.js";
+import type { DiffViewMode } from "../line.js";
 import { catalogFile, projectFiles } from "../read-model.js";
-import type { ReviewAnnotations, ReviewLine } from "../review.js";
+import type { ReviewAnnotations } from "../review.js";
 
 /** Each deliberate press requests a fresh reveal, even of the same path. */
 export interface ReviewJump {
@@ -34,7 +35,25 @@ export function useDiffModelViewState(
   probe: React.RefObject<HTMLDivElement | null>,
   size: number,
   paused: boolean,
-) {
+): {
+  readonly diff: DiffModel;
+  readonly visit: ReviewVisit;
+  readonly selectedFilePath: string | undefined;
+  readonly jump: ReviewJump | undefined;
+  readonly folded: ReadonlySet<string>;
+  readonly navigation: FileNavigation;
+  readonly review: ReviewAnnotations | undefined;
+  readonly allFolded: Collective["all"];
+  readonly defaultWidth: number;
+  readonly failure: Collective["failure"];
+  readonly selectFilePath: (
+    path: string | undefined,
+    target?: ReviewLine,
+    ordinal?: number,
+  ) => void;
+  readonly toggleFile: (path: string) => void;
+  readonly toggleAll: () => void;
+} {
   const visit = useMemo(() => new ReviewVisit(history, key), [history, key]);
   const { model: diff, seek, viewport, stop, failure } = useCatalogWindow(initial);
   const [openingLayout] = useState(() => visit.layout);

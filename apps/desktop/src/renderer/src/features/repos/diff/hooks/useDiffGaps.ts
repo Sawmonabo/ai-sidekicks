@@ -3,10 +3,16 @@ import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhen
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useCodeSpanReader } from "#renderer/services/highlight/hooks/useCodeSpanReader.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { GapPages, type GapSize } from "../gap-pages.js";
+import { GapPages } from "../gap-pages.js";
 import type { ReviewSource, ReviewVisit } from "../history.js";
 import type { DiffFile, DiffModel } from "../model.js";
-import { diffGapKey, expandGap, type DiffGapExpansion, type DiffGapRow } from "../rows/model.js";
+import {
+  diffGapKey,
+  expandGap,
+  type GapSize,
+  type DiffGapExpansion,
+  type DiffGapRow,
+} from "../rows/model.js";
 
 /** Coordinates survive an identical read. A fresh source always owns fresh pages. */
 export function useDiffGaps(

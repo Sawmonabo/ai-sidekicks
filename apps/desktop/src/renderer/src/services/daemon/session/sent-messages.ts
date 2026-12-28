@@ -1,4 +1,4 @@
-import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
+import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id";
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import {
@@ -48,7 +48,7 @@ export async function readSentMessages(
       bridge,
       "transcript.read",
       {
-        sessionId: heldIdAsWireId(session.sessionId),
+        sessionId: heldIdAsWireId<SessionId>(session.sessionId),
         ...(cursor === undefined ? {} : older ? { beforeCursor: cursor } : { afterCursor: cursor }),
       },
       { signal },

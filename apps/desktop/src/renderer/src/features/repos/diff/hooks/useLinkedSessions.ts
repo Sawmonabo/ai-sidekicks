@@ -1,5 +1,8 @@
 import { useMemo } from "react";
 import type { GitChangeRequestProjectsResponse } from "@ai-sidekicks/contracts/git/links";
+import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
+import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
+import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { structuralKey } from "#renderer/lib/structural-key.js";
 import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
@@ -29,7 +32,20 @@ export function useLinkedSessions({
   identity,
   request,
   revision,
-}: LinkedReview) {
+}: LinkedReview): {
+  readonly clock: ReturnType<typeof useClock>;
+  readonly refresh: () => void;
+  readonly retry: (() => void) | undefined;
+  readonly retryProjects: (() => void) | undefined;
+  readonly listFailure: boolean;
+  readonly waiting: boolean;
+  readonly projectFailure: boolean;
+  readonly waitingForProjects: boolean;
+  readonly linked: readonly SessionChoice[];
+  readonly branch: readonly SessionChoice[];
+  readonly choices: readonly SessionChoice[];
+  readonly targets: readonly { readonly project: MountedProject; readonly atHead: boolean }[];
+} {
   const clock = useClock();
   const { directory, recheckDirectory } = useAttention();
   const feed = projectListFeedFor(bridge);
@@ -43,8 +59,8 @@ export function useLinkedSessions({
     () =>
       projects.status === "served"
         ? projects.projects.filter(
-            (project) =>
-              project.vcsType === "git" && project.repoMountId && canUseProjectFolder(project),
+            (project): project is MountedProject =>
+              project.vcsType === "git" && !!project.repoMountId && canUseProjectFolder(project),
           )
         : [],
     [projects],
@@ -56,7 +72,7 @@ export function useLinkedSessions({
     identity.url,
     headRepository ?? "",
     headCommitId ?? "",
-    ...available.map((project) => project.repoMountId ?? ""),
+    ...available.map((project) => project.repoMountId),
   ]);
   const { read, state } = useWindowTriggeredRead<GitChangeRequestProjectsResponse>(
     bridge.transportReconnect,
@@ -114,7 +130,7 @@ export function useLinkedSessions({
       };
     });
     const targets = available.flatMap((project) => {
-      const match = project.repoMountId && byMount.get(project.repoMountId);
+      const match = byMount.get(project.repoMountId);
       return headCommitId && match && match.isTarget
         ? [{ project, atHead: match.checkoutHead === headCommitId }]
         : [];
@@ -149,4 +165,13 @@ export function useLinkedSessions({
           ? () => read?.refresh("user-request")
           : undefined,
   };
+}
+
+type MountedProject = ProjectListEntry & { readonly repoMountId: RepoMountId };
+
+interface SessionChoice {
+  readonly row: SessionListEntry;
+  readonly project: MountedProject | undefined;
+  readonly onBranch: boolean;
+  readonly linked: boolean;
 }

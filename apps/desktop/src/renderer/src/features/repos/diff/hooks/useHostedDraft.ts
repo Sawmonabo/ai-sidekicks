@@ -84,7 +84,7 @@ export function useHostedDraft(
 }
 
 /** An interrupted answer belongs to the session, including after closing and reopening Review. */
-export function useReviewAttempts(session: SessionStore) {
+export function useReviewAttempts(session: SessionStore): readonly TrackedAttempt[] {
   const drafts = hostedDrafts(session);
   return useSyncExternalStore(drafts.subscribe, drafts.snapshot);
 }
@@ -220,8 +220,10 @@ interface HostedDraft {
   readonly attempt?: ReplyAttempt;
 }
 
+type TrackedAttempt = ReviewAttempt & { readonly interrupted: boolean };
+
 class HostedDrafts {
-  #attempts: readonly (ReviewAttempt & { readonly interrupted: boolean })[] = [];
+  #attempts: readonly TrackedAttempt[] = [];
   public readonly words = new Map<string, HostedDraft>();
   readonly #changes = new Emitter<void>("hosted review drafts");
   public readonly subscribe = (notify: () => void): (() => void) => this.#changes.subscribe(notify);

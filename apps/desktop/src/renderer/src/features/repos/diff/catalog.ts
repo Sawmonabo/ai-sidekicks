@@ -5,31 +5,17 @@ import { ByteBoundedCache } from "#renderer/lib/byte-bounded-cache.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { ReadScope } from "#renderer/lib/reads/scope.js";
-import type { ReviewLine } from "./review.js";
-import type { ReviewComparison, ReviewFile } from "#renderer/store/session/composer-requests.js";
-import { MountedWindows, WindowFailure } from "./hunk/pages.js";
-import type { DiffModel } from "./model.js";
-
-/** A repeat press on the same file starts a distinct visit. */
-export type ReviewFileVisit = ReviewFile & { readonly visit: number };
+import type { ReviewComparison } from "#renderer/store/review-comparison.js";
+import { MountedWindows, WindowFailure } from "./windows.js";
 
 /** The file directory of the selected comparison. The viewport owns the current projection. */
-export class FileCatalog {
+export class FileGroups {
   static #nextId = 0;
   public readonly comparison: ReviewComparison;
   public readonly count: number;
-  public opening?: string;
-  /** The latest committed navigation can change without another daemon read. */
-  public displayed?: {
-    readonly file: ReviewFileVisit | undefined;
-    readonly target: ReviewLine | undefined;
-  };
-  public anchor?: string;
-  public viewport?: { readonly first: number; readonly last: number };
-  readonly #id = FileCatalog.#nextId++;
+  readonly #id = FileGroups.#nextId++;
   readonly #keys = new Set<string>();
   #closed = false;
-  #current: DiffModel | undefined;
   readonly #cache: ByteBoundedCache<Cached>;
   readonly #pending = new MountedWindows<Page>();
 
@@ -54,15 +40,6 @@ export class FileCatalog {
     this.#closed = true;
     for (const key of this.#keys) this.#cache.delete(key);
     this.comparison.release();
-  }
-
-  /** The last committed window can be reused on refresh and when leaving the Notes tab. */
-  public get current(): DiffModel | undefined {
-    return this.#current;
-  }
-
-  public set current(model: DiffModel) {
-    this.#current = model;
   }
 
   /** Resolve one logical group even when a long path shortened a transport page. */
@@ -98,28 +75,11 @@ export class FileCatalog {
     }
   }
 
-  /** Seek a literal path, including deleted files, without opening any patch text. */
-  public async find(
-    path: string,
-    signal: AbortSignal,
-    checked?: number,
-  ): Promise<number | undefined> {
-    signal.throwIfAborted();
-    if (!this.count) return;
-    const visible = this.current;
-    const local = visible?.files.findIndex((file) => file.path === path);
-    if (local !== undefined && local >= 0) return (visible?.firstFile ?? 0) + local;
-    const ordinal = checked ?? (await this.comparison.find(path, signal));
-    if (ordinal === undefined) return;
-    const first = groupStart(ordinal);
-    const page = await this.group(first, signal);
-    if (page[ordinal - first]?.file.path !== path)
-      throw new Error("The selected path has changed.");
-    return ordinal;
-  }
-
   /** A reduction may hit many cached pages without yielding to a browser task. */
-  public async *scan(clock: Clock, signal: AbortSignal) {
+  public async *scan(
+    clock: Clock,
+    signal: AbortSignal,
+  ): AsyncGenerator<{ readonly first: number; readonly files: Page }> {
     let since = clock.now();
     for (let first = 0; first < this.count; first += DIFF_FILE_GROUP) {
       if (clock.now() - since >= 8) {

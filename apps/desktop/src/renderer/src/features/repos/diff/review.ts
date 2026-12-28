@@ -4,26 +4,13 @@ import type {
   GitReviewSubmitRequest,
   GitReviewSubmitResponse,
 } from "@ai-sidekicks/contracts/git/hosting";
-import type { GitDiffReadRequest } from "@ai-sidekicks/contracts/git/local";
-import type { ReviewNote, ReviewNoteSide } from "@ai-sidekicks/contracts/review-note";
+import type { ReviewNote } from "@ai-sidekicks/contracts/review-note";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { HeldReviewNotes } from "#renderer/services/daemon/session/hooks/useReviewNotes.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { CheckoutComparison } from "#renderer/store/review-comparison.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import type { DiffFile, DiffModel } from "./model.js";
-
-/** The comparisons that belong to the checkout, independent of workflow and cloud snapshots. */
-export type CheckoutComparison = Exclude<GitDiffReadRequest, { scope: "workflowRun" }>;
-
-/** A line on one side of the comparison, with an optional thread to open on arrival. */
-export interface ReviewLine {
-  readonly path: string;
-  readonly oldPath?: string;
-  readonly side: ReviewNoteSide;
-  readonly line: number;
-  readonly threadId?: string;
-  readonly comparison?: ReviewNote["comparison"];
-}
+import type { DiffFile, DiffModel, ReviewLine } from "./model.js";
 
 /** The session a review act belongs to, and whether an agent can take a message now. */
 export interface ReviewSession {

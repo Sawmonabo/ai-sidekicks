@@ -6,6 +6,7 @@
 import { fireEvent } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import type { DiffViewMode } from "../line.js";
 import { DIFF_WINDOW_OVERSCAN_ROWS } from "../measures.js";
 import { buildDiffFixture } from "#test/helpers/diff/fixture/model.js";
 import {
@@ -145,7 +146,7 @@ describe("diff renderer — the line that ends the file without a newline", () =
   const TERMINAL_NEWLINE_DIFF = buildDiffFixture(EXTENDED_HEADER_DIFF_SHAPE);
 
   /** The file whose two changed rows carry the same text, narrowed to itself. */
-  function terminalNewlineRows(viewMode: "unified" | "split"): readonly HTMLElement[] {
+  function terminalNewlineRows(viewMode: DiffViewMode): readonly HTMLElement[] {
     const container = renderDiff({
       model: {
         ...TERMINAL_NEWLINE_DIFF,

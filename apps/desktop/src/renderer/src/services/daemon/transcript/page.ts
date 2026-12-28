@@ -26,7 +26,7 @@ import { type PlatformBridge } from "../../platform/bridge.js";
 import { callDaemon, type DaemonCallOptions, type DaemonReply } from "../reply.js";
 
 /** No transcript row stands at the requested anchor. */
-export const TRANSCRIPT_ROW_NOT_FOUND_CODE = "transcript.row.notFound" satisfies RefusalCode;
+export const TRANSCRIPT_ROW_NOT_FOUND_CODE: RefusalCode = "transcript.row.notFound";
 
 /**
  * One `transcript.read`, parsed, or the refusal standing in its place. Resolves `served` or

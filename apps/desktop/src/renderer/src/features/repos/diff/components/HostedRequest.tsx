@@ -15,9 +15,9 @@ import {
   REVIEWER_VERDICT_PRESENTATION,
   type StatusPresentation,
 } from "../hosting-status.js";
-import { threadLine, type HostedReview, type ReviewLine } from "../review.js";
+import { threadLine, type HostedReview } from "../review.js";
 import { useHunkLines } from "../hooks/useHunkWindows.js";
-import type { DiffModel } from "../model.js";
+import type { DiffModel, ReviewLine } from "../model.js";
 import { CheckLog } from "./CheckLog.js";
 import { HostingLink } from "./HostingLink.js";
 import { ReviewThreadCard } from "./ReviewThreadCard.js";

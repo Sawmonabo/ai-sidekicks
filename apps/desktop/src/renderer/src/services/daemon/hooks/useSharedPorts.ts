@@ -41,7 +41,18 @@ const feeds = new BridgeFeeds((bridge: PlatformBridge) =>
 
 /** Devices and Preview share one subscription per selected computer. A port number
  * can be shared again or rebound to another listener after the action is drawn. */
-export function useSharedPorts(bridge: PlatformBridge, enabled = true) {
+export function useSharedPorts(
+  bridge: PlatformBridge,
+  enabled = true,
+): {
+  readonly reply: PortReading | undefined;
+  readonly retry: (() => void) | undefined;
+  readonly opener: (
+    entry: PreviewSharedPort,
+    destination?: URL,
+  ) => (() => Promise<void>) | undefined;
+  readonly hasWebPortZone: boolean;
+} {
   // A web relay can be replaced while its direct channel and list remain current.
   const watch = useCallback(
     (changed: () => void) =>

@@ -3,7 +3,8 @@
 // expansion in state. Each gap contains the disjoint intervals that have been revealed.
 
 import { wideHashOf } from "#renderer/lib/text/hash.js";
-import type { ContextStart, DiffFile } from "../model.js";
+import type { ContextStart } from "../line.js";
+import type { DiffFile } from "../model.js";
 import type { HunkBodyRow } from "../hunk/row-layout.js";
 
 // The row kinds are the `DiffRow` union's discriminant. `gap` is a row, not an affordance
@@ -77,6 +78,13 @@ export type DiffRow =
   | { readonly kind: "probe"; readonly fileIndex: number }
   | DiffHunkHeaderRow
   | DiffLineRow;
+
+/** Only locations outlive the text window. Most lines occupy exactly one row. */
+export interface GapSize {
+  readonly total: number;
+  readonly unavailable?: string;
+  readonly pieces: ReadonlyMap<number, number>;
+}
 
 /** Half-open interval in the original gap, independent of virtual row numbers. */
 export interface GapInterval {

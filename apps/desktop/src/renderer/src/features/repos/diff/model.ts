@@ -1,5 +1,4 @@
-// The typed diff model both the pane and the inline card render, and the closed sets that
-// make its illegal states unrepresentable. The word-level split of a line's text is derived
+// The comparison model shared by the pane and the inline card. Line segmentation is derived
 // per rendered row by `intraline/segment-cache.ts`, never at parse time, because computing
 // every pair up front costs the whole change set before the virtualizer places a row.
 
@@ -10,87 +9,14 @@ import type {
   GitDiffFrame,
 } from "@ai-sidekicks/contracts/git/local";
 
-import type { FileCatalog } from "./catalog.js";
-import type { ReviewCommits } from "#renderer/store/session/composer-requests.js";
-import type { HunkBatch } from "./hunk/bands.js";
-import type { HunkPages } from "./hunk/pages.js";
+import type { ReviewNote, ReviewNoteSide } from "@ai-sidekicks/contracts/review-note";
+import { FileGroups, groupStart } from "./catalog.js";
+import type { ContextStart, DiffSide } from "./line.js";
+import type { ReviewCommits } from "#renderer/store/review-comparison.js";
+import type { ReviewFile } from "#renderer/store/session/composer-requests.js";
+import type { DiffHunk } from "./hunk/bands.js";
 import type { FilePathRef } from "#shared/preload-api.js";
 import { NO_PREVIEW_LINE } from "#renderer/lib/no-preview.js";
-
-/** The three things a line in a unified diff can be. Closed. */
-export const DIFF_LINE_KINDS = ["context", "insert", "delete"] as const;
-
-/** One line kind. Derived from the enumeration. */
-export type DiffLineKind = (typeof DIFF_LINE_KINDS)[number];
-
-/** The two ways a diff is laid out. Closed; both are renderer-local state. */
-export const DIFF_VIEW_MODES = ["unified", "split"] as const;
-
-/** One view mode. Derived from the enumeration. */
-export type DiffViewMode = (typeof DIFF_VIEW_MODES)[number];
-
-/** Which version of a file owns a line number or a span of code. */
-export type DiffSide = "base" | "head";
-
-/**
- * One run of characters within a line, and whether it is part of what changed. A sequence
- * cannot describe an overlap or out-of-order span, which a string plus range list can.
- */
-export interface DiffIntralineSegment {
-  readonly text: string;
-  /** True where this run is the intraline change, false where it is carried over. */
-  readonly changed: boolean;
-}
-
-/** One line of one hunk. */
-export interface DiffLine {
-  readonly kind: DiffLineKind;
-  /** Address of a piece whose repeated gutter numbers are suppressed. */
-  readonly continuation?: ContextStart & { readonly column: number };
-  /** Line number in the base state. Absent on an inserted line. */
-  readonly baseLineNumber?: number;
-  /** Line number in the head state. Absent on a deleted line. */
-  readonly headLineNumber?: number;
-  /**
-   * The line's text as segments. Producers supply one unchanged segment (the whole line);
-   * the word-level split comes from `intraline/segment-cache.ts`. A line with no intraline
-   * change is one segment, never an empty list.
-   */
-  readonly segments: readonly DiffIntralineSegment[];
-  /**
-   * True where the patch marked this line as the file's last, with no terminator (the
-   * `\ No newline at end of file` marker, which sits on the line below in the patch). A
-   * fact about the line: a patch that only adds or removes the final newline has identical
-   * deleted and inserted text, and nothing else says what changed.
-   */
-  readonly noNewlineAtEnd?: boolean;
-}
-
-/** Corresponding starts of an unchanged run on both sides, numbered from one. */
-export interface ContextStart {
-  readonly base: number;
-  readonly head: number;
-}
-
-/** One hunk plus its preceding context, either supplied inline or read from a pinned side. */
-export interface DiffHunk {
-  /** The patch's original range header, kept for identity and never drawn as code. */
-  readonly header: string;
-  readonly gap?: ContextStart & { readonly count: number };
-  /** The hidden context lines above this hunk, nearest-last. */
-  readonly precedingContext: readonly DiffLine[];
-  readonly lines: readonly DiffLine[];
-  /** Blocks of a comparison too large to hold as individual lines. */
-  readonly pages?: HunkPages;
-  /** Original hunk address, unchanged when adjacent summaries become readable. */
-  readonly ordinal?: number;
-  /** A continuation within one hunk has no separator or extra logical ordinal. */
-  readonly fragment?: number;
-  /** Mounted ancestors retain the readers supplying this interval. */
-  readonly parents?: readonly HunkBatch[] | undefined;
-  /** Consecutive layout summaries or complete hunks sharing one visible read. */
-  readonly batch?: HunkBatch;
-}
 
 /**
  * What happened to a file, in the daemon's words: added, deleted, renamed or only modified. A
@@ -180,26 +106,64 @@ export interface DiffFileChangeCounts {
   readonly deletions: number;
 }
 
+/** A line on one side of the comparison, with an optional thread to open on arrival. */
+export interface ReviewLine {
+  readonly path: string;
+  readonly oldPath?: string;
+  readonly side: ReviewNoteSide;
+  readonly line: number;
+  readonly threadId?: string;
+  readonly comparison?: ReviewNote["comparison"];
+}
+
+/** A repeat press on the same file starts a distinct visit. */
+export type ReviewFileVisit = ReviewFile & { readonly visit: number };
+
+/** A pinned comparison's committed viewport and its navigation targets. */
+export class FileCatalog extends FileGroups {
+  public opening?: string;
+  /** The latest committed navigation can change without another daemon read. */
+  public displayed?: {
+    readonly file: ReviewFileVisit | undefined;
+    readonly target: ReviewLine | undefined;
+  };
+  public anchor?: string;
+  public viewport?: { readonly first: number; readonly last: number };
+  #current: DiffModel | undefined;
+
+  /** The last committed window can be reused on refresh and when leaving the Notes tab. */
+  public get current(): DiffModel | undefined {
+    return this.#current;
+  }
+
+  public set current(model: DiffModel) {
+    this.#current = model;
+  }
+
+  /** Seek a literal path, including deleted files, without opening any patch text. */
+  public async find(
+    path: string,
+    signal: AbortSignal,
+    checked?: number,
+  ): Promise<number | undefined> {
+    signal.throwIfAborted();
+    if (!this.count) return;
+    const visible = this.current;
+    const local = visible?.files.findIndex((file) => file.path === path);
+    if (local !== undefined && local >= 0) return (visible?.firstFile ?? 0) + local;
+    const ordinal = checked ?? (await this.comparison.find(path, signal));
+    if (ordinal === undefined) return;
+    const first = groupStart(ordinal);
+    const page = await this.group(first, signal);
+    if (page[ordinal - first]?.file.path !== path)
+      throw new Error("The selected path has changed.");
+    return ordinal;
+  }
+}
+
 /** Every changed path belongs to the comparison, including paths outside the mounted window. */
 export function fileCount(model: DiffModel): number {
   return model.catalog?.count ?? model.files.length;
-}
-
-/**
- * A line with no intraline change: exactly one unchanged segment, as `DiffLine.segments`
- * promises. Every producer of an unsegmented line uses this.
- */
-export function wholeLineSegments(text: string): readonly DiffIntralineSegment[] {
-  return [{ text, changed: false }];
-}
-
-/** One line's text, reassembled from its segments. */
-export function diffLineText(line: DiffLine): string {
-  let text = "";
-  for (const segment of line.segments) {
-    text += segment.text;
-  }
-  return text;
 }
 
 /** Check either side without loading line text to resolve a note or file press. */

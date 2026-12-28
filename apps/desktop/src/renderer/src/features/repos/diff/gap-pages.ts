@@ -9,13 +9,9 @@ import type { CodeSpanReader } from "#renderer/components/Markdown/highlight/cod
 import { isReadAbandoned, ReadScope } from "#renderer/lib/reads/scope.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import {
-  unreadableFileReason,
-  wholeLineSegments,
-  type DiffFile,
-  type DiffModel,
-  type DiffLine,
-} from "./model.js";
+import { unreadableFileReason, type DiffFile, type DiffModel } from "./model.js";
+import { wholeLineSegments, type DiffLine } from "./line.js";
+import type { GapSize } from "./rows/model.js";
 import { DiffRowIndex } from "./rows/flat-index.js";
 import { type DiffSyntax, SyntaxFiles, syntaxFileKey, type SyntaxHead } from "./syntax.js";
 
@@ -28,13 +24,6 @@ export interface GapRange {
   readonly head: number;
   readonly base: number;
   readonly piece: number;
-}
-
-/** Only locations outlive the text window. Most lines occupy exactly one row. */
-export interface GapSize {
-  readonly total: number;
-  readonly unavailable?: string;
-  readonly pieces: ReadonlyMap<number, number>;
 }
 
 /** One reading for every mounted row of a page. */

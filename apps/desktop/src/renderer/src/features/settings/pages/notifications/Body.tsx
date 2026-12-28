@@ -10,7 +10,10 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
-import type { WebNotifications, DeviceSwitch } from "#renderer/services/web/notifications.js";
+import type {
+  BrowserNotificationSettings,
+  DeviceSwitch,
+} from "#renderer/services/web/notifications/preferences.js";
 import type { NotificationSwitches } from "#renderer/store/persistence/web-notifications.js";
 import { NotificationRow } from "./components/NotificationRow.js";
 import { PreferenceToggleRow } from "../../components/PreferenceToggleRow.js";
@@ -78,7 +81,7 @@ function ComputerSettings({ bridge }: Pick<SettingsPageContext, "bridge">): Reac
 function BrowserSettings({
   notifications,
 }: {
-  readonly notifications: WebNotifications;
+  readonly notifications: BrowserNotificationSettings;
 }): React.JSX.Element {
   const clock = useClock();
   const { settings, pending, permission, refused, failure } = useSyncExternalStore(

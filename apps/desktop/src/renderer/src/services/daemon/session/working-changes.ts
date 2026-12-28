@@ -71,7 +71,8 @@ function summaryKey(sessionId: SessionId, includePaths: boolean): string {
 }
 
 class WorkingChanges implements ReadTriggerTarget {
-  public readonly triggeringEventKinds = NO_TRIGGERING_EVENT_KINDS;
+  public readonly triggeringEventKinds: ReadTriggerTarget["triggeringEventKinds"] =
+    NO_TRIGGERING_EVENT_KINDS;
   public readonly read: PushDrivenRead<GitDiffSummaryResponse>;
   readonly #bridge: PlatformBridge;
   #readers = 0;

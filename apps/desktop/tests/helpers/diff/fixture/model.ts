@@ -3,8 +3,8 @@
 
 import { buildPatchText } from "./patch.js";
 import type { DiffFixtureShape } from "./shapes.js";
-import type { DiffModel, DiffLine } from "#renderer/features/repos/diff/model.js";
-import { wholeLineSegments } from "#renderer/features/repos/diff/model.js";
+import type { DiffModel } from "#renderer/features/repos/diff/model.js";
+import { wholeLineSegments, type DiffLine } from "#renderer/features/repos/diff/line.js";
 import { parseUnifiedPatch } from "#renderer/features/repos/diff/patch-parse.js";
 
 const FIXTURE_COMPARED_STATES = { baseRef: "main", headRef: "feat/rate-limit-wiring" } as const;

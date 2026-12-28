@@ -8,9 +8,9 @@ import {
   diffFileChangeNotes,
   diffFileCopiedPatch,
   type DiffFile,
-  type DiffLine,
   type DiffModel,
 } from "../model.js";
+import type { DiffLine } from "../line.js";
 import { DiffRowIndex } from "./flat-index.js";
 import { diffGutterDigitCount } from "./gutter.js";
 import type { DiffRow } from "./model.js";

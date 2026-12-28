@@ -45,7 +45,10 @@ export class ProviderAccountRead {
   #active: ActiveRead | undefined;
   #moving: Promise<void> | undefined;
   public readonly signIns: ProviderSignInEvents = new Emitter("provider sign-in");
-  public readonly feed = new SharedFeed<ProviderAccountState, ProviderAccountState>(
+  public readonly feed: SharedFeed<ProviderAccountState, ProviderAccountState> = new SharedFeed<
+    ProviderAccountState,
+    ProviderAccountState
+  >(
     (publish) => {
       const active = this.#open(publish);
       this.#active = active;

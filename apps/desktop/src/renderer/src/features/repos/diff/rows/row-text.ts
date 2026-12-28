@@ -6,7 +6,8 @@
 import { DIFF_VISIBLE_END_ATTRIBUTE } from "#renderer/components/TranscriptBodyViewport/drawn-window-sources.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import { diffFileChangeCounts, diffLineText, type DiffFile, type DiffLineKind } from "../model.js";
+import { diffFileChangeCounts, type DiffFile } from "../model.js";
+import { diffLineText, type DiffLineKind } from "../line.js";
 import type { DiffFlowRows, DiffFlowRowsByFile } from "./flow.js";
 
 /** The signs shared by both looks. A context line's cell is blank and keeps its width. */

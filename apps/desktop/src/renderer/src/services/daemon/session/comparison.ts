@@ -23,7 +23,7 @@ import type {
   ReviewComparison,
   ReviewCommit,
   ReviewCommits,
-} from "#renderer/store/session/composer-requests.js";
+} from "#renderer/store/review-comparison.js";
 import { artifactTextBoundary } from "../../artifacts/payload-read.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { openObservedSubscription } from "../../transport/observed-subscription.js";

@@ -1,8 +1,20 @@
-import { validateDeviceId } from "@ai-sidekicks/contracts/trust-statement";
+import {
+  validateDeviceId,
+  type TrustStatement,
+  type TrustStatementSignature,
+} from "@ai-sidekicks/contracts/trust-statement";
 
 import type { BrowserKeys } from "#renderer/store/persistence/web-account.js";
 import { RealClock } from "#renderer/lib/clock.js";
 import { base64, canonical, digest, urlText, utf8 } from "../encoding.js";
+
+/** The browser signs the exact variant it received, before sending the statement. */
+export type SignStatement = <T extends UnsignedStatement>(
+  statement: T,
+) => Promise<T & { signatures: [TrustStatementSignature] }>;
+
+/** A proposed account change before the device adds its signature. */
+export type UnsignedStatement = WithoutSignatures<TrustStatement>;
 
 export async function newKeys(): Promise<BrowserKeys> {
   const deviceId = crypto.randomUUID();
@@ -59,3 +71,5 @@ export function issuedAt(): string {
 async function exported(key: CryptoKey): Promise<string> {
   return base64(new Uint8Array(await crypto.subtle.exportKey("raw", key)));
 }
+
+type WithoutSignatures<T> = T extends TrustStatement ? Omit<T, "signatures"> : never;

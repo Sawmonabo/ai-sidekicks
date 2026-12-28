@@ -2,16 +2,23 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { comparisonReadFailure } from "#renderer/services/daemon/session/comparison.js";
-import { WindowFailure } from "../hunk/pages.js";
+import { WindowFailure } from "../windows.js";
 import { ReadScope } from "#renderer/lib/reads/scope.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
-import { type HunkBatch, contextRanges } from "../hunk/bands.js";
+import { type HunkBatch, type DiffHunk, contextRanges } from "../hunk/bands.js";
 import { projectFiles } from "../read-model.js";
-import { fileCount, hasDiffLine, type DiffHunk, type DiffModel } from "../model.js";
-import type { ReviewLine } from "../review.js";
+import { fileCount, hasDiffLine, type ReviewLine, type DiffModel } from "../model.js";
 
 /** Only mounted batches are substituted into the sparse comparison. */
-export function useHunkWindows(model: DiffModel, folded?: ReadonlySet<string>) {
+export function useHunkWindows(
+  model: DiffModel,
+  folded?: ReadonlySet<string>,
+): {
+  readonly shown: DiffModel;
+  readonly visible: Set<HunkBatch>;
+  readonly held: Loaded;
+  readonly retry: (batch: HunkBatch) => void;
+} {
   const windows = useMemo(() => new Windows(), []);
   const held = useSyncExternalStore(windows.subscribe, windows.snapshot);
   const visible = new Set<HunkBatch>();
@@ -48,7 +55,11 @@ export function useHunkWindows(model: DiffModel, folded?: ReadonlySet<string>) {
 export function useHunkLines(
   model: DiffModel | undefined,
   lines: readonly (ReviewLine | undefined)[],
-) {
+): {
+  readonly matches: Membership["matches"];
+  readonly failure: Membership["failure"];
+  readonly retry: () => void;
+} {
   const [revision, revise] = useState(0);
   const clock = useClock();
   const request = useMemo(() => {

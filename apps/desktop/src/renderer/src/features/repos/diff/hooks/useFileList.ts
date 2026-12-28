@@ -3,7 +3,7 @@ import { DIFF_FILE_GROUP } from "@ai-sidekicks/contracts/git/local";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { comparisonReadFailure } from "#renderer/services/daemon/session/comparison.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { type FileCatalog, groupStart } from "../catalog.js";
+import { groupStart } from "../catalog.js";
 import {
   changedFileEntry,
   diffFileListReading,
@@ -11,12 +11,16 @@ import {
   selectedEntryRow,
   type DiffFileListEntry,
 } from "../file-entries.js";
-import { fileCount, type DiffModel } from "../model.js";
+import { fileCount, type DiffModel, type FileCatalog } from "../model.js";
 import { catalogFile } from "../read-model.js";
 
 /** One count per source group is enough for arbitrary seeks into a filtered list.
  * Unfiltered lists already have exact ranks in the comparison. */
-export function useFileList(diff: DiffModel, text: string, selected: string | undefined) {
+export function useFileList(
+  diff: DiffModel,
+  text: string,
+  selected: string | undefined,
+): { readonly list: List; readonly position: Position } {
   const clock = useClock();
   const source = useMemo(() => {
     const catalog = diff.catalog;
@@ -93,7 +97,14 @@ export function useFileList(diff: DiffModel, text: string, selected: string | un
 }
 
 /** Read by visible rank. A single rare match can skip many complete source groups. */
-export function useFileEntries(list: List, first: number, last: number) {
+export function useFileEntries(
+  list: List,
+  first: number,
+  last: number,
+): {
+  readonly at: (index: number) => DiffFileListEntry | undefined;
+  readonly failure: Rows["failure"];
+} {
   // Keep the preceding match at a page boundary so one folder run gets one heading.
   const start = Math.max(0, groupStart(Math.max(0, first - 1)) - 1);
   const end = Math.min(list.matchCount ?? 0, groupStart(Math.max(0, last - 1)) + DIFF_FILE_GROUP);

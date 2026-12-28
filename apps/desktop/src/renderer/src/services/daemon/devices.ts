@@ -45,7 +45,7 @@ interface AccountState {
   readonly devices: ReturnType<typeof deviceFeed> | undefined;
 }
 
-function accountFeed(bridge: PlatformBridge) {
+function accountFeed(bridge: PlatformBridge): SharedFeed<Account, AccountState | undefined> {
   const clock = new RealClock();
   return new SharedFeed<Account, AccountState | undefined>(
     (publish) => {
@@ -83,8 +83,12 @@ function accountFeed(bridge: PlatformBridge) {
   );
 }
 
-function deviceFeed(bridge: PlatformBridge, clock: RealClock, connection: symbol) {
-  const feed = new LatestFeed<Devices>((publish) => {
+function deviceFeed(
+  bridge: PlatformBridge,
+  clock: RealClock,
+  connection: symbol,
+): LatestFeed<Devices> {
+  return new LatestFeed<Devices>((publish) => {
     const account = bridge.web?.account;
     if (account) {
       const update = () => publish({ status: "served", value: account.reading() });
@@ -109,5 +113,4 @@ function deviceFeed(bridge: PlatformBridge, clock: RealClock, connection: symbol
         (frame.type === "unread" && (!enabled() || frame.reason === "signedOut")),
     );
   });
-  return feed;
 }

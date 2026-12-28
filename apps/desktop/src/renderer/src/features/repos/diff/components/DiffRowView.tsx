@@ -14,20 +14,17 @@ import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubject
 import { pageKey, type GapPages, type GapPage, type GapRange } from "../gap-pages.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
-import {
-  type DiffFile,
-  diffFileChangeNotes,
-  diffFileUnshownReason,
-  type DiffViewMode,
-} from "../model.js";
+import { type DiffFile, diffFileChangeNotes, diffFileUnshownReason } from "../model.js";
 import type { DiffGapRow, DiffLineRow, DiffRow } from "../rows/model.js";
-import { DiffRowIndex } from "../rows/flat-index.js";
+import type { DiffRowIndex } from "../rows/flat-index.js";
 import type { IntralineSegmentCache } from "../intraline/segment-cache.js";
 import type { DiffSyntax } from "../syntax.js";
 import type { ReviewAnnotations } from "../review.js";
 import type { useLineNotes } from "../hooks/useLineNotes.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
-import { type HunkPages, WindowFailure } from "../hunk/pages.js";
+import type { DiffViewMode } from "../line.js";
+import type { HunkPages } from "../hunk/pages.js";
+import { WindowFailure } from "../windows.js";
 import { useIntralineLanding } from "../hooks/useIntralineLanding.js";
 import { LineNotes } from "./LineNotes.js";
 import { DiffFileHeader } from "./DiffFileHeader.js";
@@ -413,16 +410,7 @@ function PatchRow({
           facts.index.partnerFor(row),
           signal,
         );
-        const index = pages.project(
-          lines,
-          () =>
-            new DiffRowIndex({
-              baseRef: facts.index.model.baseRef,
-              headRef: facts.index.model.headRef,
-              checkout: facts.index.model.checkout,
-              files: [{ ...file, hunks: [{ header: "", precedingContext: [], lines }] }],
-            }),
-        );
+        const index = facts.index.project(file, lines);
         return {
           index,
           row: {

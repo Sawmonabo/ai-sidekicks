@@ -7,9 +7,9 @@
 // package declares no side-effect flag, so the root would pull every differ (character, word,
 // line, sentence, css, json, array) into every launch.
 import { parsePatch } from "diff/lib/patch/parse.js";
-import type { StructuredPatch, StructuredPatchHunk } from "diff/lib/types.js";
+import type { StructuredPatch } from "diff/lib/types.js";
 
-import { hunkLines, withoutTrailingCarriageReturn } from "./hunk/lines.js";
+import { hunkLines, withoutTrailingCarriageReturn, type HunkRange } from "./hunk/lines.js";
 import type { DiffModel, DiffFile, DiffFileChange } from "./model.js";
 
 /** The compared states the caller names, carried onto the parsed model verbatim. */
@@ -17,12 +17,6 @@ export interface ComparedStates {
   readonly baseRef: string;
   readonly headRef: string;
 }
-
-/** Range counters shared by full patches and streamed Git windows. */
-export type HunkRange = Pick<
-  StructuredPatchHunk,
-  "oldStart" | "newStart" | "oldLines" | "newLines"
->;
 
 /** The name a unified patch's headers give a side of a file when there is no file there. */
 const ABSENT_FILE_NAME = "/dev/null";

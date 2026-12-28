@@ -8,16 +8,11 @@ import {
 } from "#renderer/components/Markdown/highlight/code-span-reader.js";
 import { resolveHighlightableLanguage } from "#renderer/components/Markdown/highlight/languages.js";
 import { isReadAbandoned, ReadScope } from "#renderer/lib/reads/scope.js";
-import {
-  diffLineText,
-  type ContextStart,
-  type DiffFile,
-  type DiffLine,
-  type DiffModel,
-  type DiffSide,
-} from "./model.js";
+import { diffLineText, type ContextStart, type DiffLine, type DiffSide } from "./line.js";
+import type { DiffModel, DiffFile } from "./model.js";
 import { jsonUtf8ByteLength } from "@ai-sidekicks/contracts/jsonrpc/byte-length";
-import { patchSource, type PatchRegion } from "./hunk/bands.js";
+import type { PatchRegion } from "./hunk/source.js";
+import { patchSource } from "./hunk/bands.js";
 import type { DiffLineRow } from "./rows/model.js";
 
 /** A painted line starts this many UTF-16 units into the source that owns its spans. */
@@ -83,7 +78,7 @@ export class SyntaxFiles {
     if (!active || active.key !== key) {
       const scope = new ReadScope();
       const { signal } = scope.openRound();
-      patchSource(file)?.onLoss(signal, () => scope.abandon());
+      patchSource(file.hunks)?.onLoss(signal, () => scope.abandon());
       // A stale, unavailable or inconsistent source leaves the hunk coloring in place.
       const source = this.#sources(file, checkout, signal).catch(() => undefined);
       active = { key, scope, signal, source, sides: new Map() };
@@ -270,7 +265,7 @@ async function checkedSources(
   signal: AbortSignal,
   head?: SyntaxHead,
 ): Promise<FileSources | undefined> {
-  const source = patchSource(file);
+  const source = patchSource(file.hunks);
   const added = file.change.kind === "added";
   const pieces: SyntaxHead["pieces"] = head?.pieces ?? new Map();
   const checked = head?.lines && { head: head.lines, pieces };

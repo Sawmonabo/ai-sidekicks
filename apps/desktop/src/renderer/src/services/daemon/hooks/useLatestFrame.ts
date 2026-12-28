@@ -6,7 +6,12 @@ import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubject
 
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { useBridgeClock, useClock } from "../../platform/hooks/useClock.js";
-import { openLatestFrame, type FrameReply, type SharedFrames } from "../latest-frame.js";
+import {
+  openLatestFrame,
+  type FrameReply,
+  type FrameRefusal,
+  type SharedFrames,
+} from "../latest-frame.js";
 
 /** Follow a stream whose newest frame replaces the whole reading, for one stable request. */
 export function useLatestFrame<
@@ -44,7 +49,11 @@ export function useSharedFrame<Subject, Frame>(
   bridge: PlatformBridge | undefined,
   feeds: SharedFrames<Subject, Frame>,
   subject: Subject | undefined,
-) {
+): {
+  readonly frame: Frame | undefined;
+  readonly failure: FrameRefusal | undefined;
+  readonly retry: (() => void) | undefined;
+} {
   const clock = useBridgeClock();
   const watch = useCallback(
     (notify: () => void) =>

@@ -26,7 +26,7 @@ import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale
 import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 import { hueTokenNameOf, type ChildMarkLookup } from "#renderer/store/agents/marks.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
-import type { ReviewCommit, ReviewCommits } from "#renderer/store/session/composer-requests.js";
+import type { ReviewCommit, ReviewCommits } from "#renderer/store/review-comparison.js";
 import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
 import { selectStandingEvents } from "#renderer/store/session/selectors.js";

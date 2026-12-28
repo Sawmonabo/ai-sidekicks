@@ -6,7 +6,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DIFF_INTRALINE_CACHE_ENTRY_CAP } from "../caps.js";
-import { diffLineText, type DiffModel, type DiffLine } from "../model.js";
+import { diffLineText, type DiffLine } from "../line.js";
+import type { DiffModel } from "../model.js";
 import type { DiffLineRow } from "../rows/model.js";
 import { IntralineSegmentCache } from "./segment-cache.js";
 import { AlignmentWorker } from "./worker/handle.js";

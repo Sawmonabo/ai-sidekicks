@@ -19,7 +19,17 @@ export interface FileNavigation {
 
 /** Keep the current window drawn while a move or prefetch is in flight.
  * A deliberate jump supersedes a prefetch and every previous jump. */
-export function useCatalogWindow(initial: DiffModel) {
+export function useCatalogWindow(initial: DiffModel): {
+  readonly model: DiffModel;
+  readonly seek: (
+    target: string | number,
+    ready: (file: DiffFile | undefined) => void,
+    through?: number,
+  ) => (() => void) | undefined;
+  readonly viewport: FileNavigation["viewport"];
+  readonly stop: () => void;
+  readonly failure: State["failure"];
+} {
   const { catalog } = initial;
   const owner = catalog ?? initial;
   const scope = useReadScope(owner, undefined);

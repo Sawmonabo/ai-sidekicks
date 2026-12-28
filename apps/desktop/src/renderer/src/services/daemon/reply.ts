@@ -30,11 +30,10 @@ import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import { recordRefusedMemberPaths } from "#renderer/lib/diagnostic-capture/refused-member-record.js";
 import { readGuardedProperty } from "#renderer/lib/wire/errors.js";
 import { normalizeWireRejection, type RejectionFallback } from "#renderer/lib/wire/rejection.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import type { DaemonReply } from "#renderer/lib/wire/reply.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { isReadAbandoned, settleUnlessAbandoned } from "#renderer/lib/reads/scope.js";
-import type { FilePathRef, ServedDaemonCall } from "#shared/preload-api.js";
-import type { PlatformBridge } from "../platform/bridge.js";
+import type { DaemonWire, ServedDaemonCall } from "#shared/preload-api.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { withBytesPlaced } from "#shared/daemon/attachments.js";
 
@@ -77,22 +76,12 @@ export const CALL_REJECTED_FALLBACK: RejectionFallback = {
   detail: NOT_ANSWERING_MESSAGE,
 };
 
-/**
- * A served reply, or the refusal standing in its place. Never both, never neither. A served reply
- * that offers paths to open carries main's token for each, keyed by the path, so `Open` hands
- * `native.openInEditor` the token and never the path.
- *
- * `status` is the discriminant rather than the presence of `value`, so a response
- * type that is legitimately `undefined`-shaped still narrows. A refusal keeps the registered
- * members the daemon sent with it, such as its listed `reason`.
- */
-export type DaemonReply<TValue> =
-  | {
-      readonly status: "served";
-      readonly value: TValue;
-      readonly fileRefs?: Readonly<Record<string, FilePathRef>>;
-    }
-  | { readonly status: "refused"; readonly refusal: ExtendedRefusal };
+export type { DaemonReply } from "#renderer/lib/wire/reply.js";
+
+/** Calls need only the selected machine's request channel. */
+export interface DaemonTarget {
+  readonly daemon: Pick<DaemonWire, "call">;
+}
 
 /**
  * A view can give up a read. A durable operation always returns its own result.
@@ -130,7 +119,7 @@ export function answerLost(reply: DaemonReply<unknown>): boolean {
 
 /** A forwarded call answers with the result of its own procedure. */
 export function callDaemon<Procedure extends DaemonParams<"controlPlane.call">["procedure"]>(
-  bridge: PlatformBridge,
+  bridge: DaemonTarget,
   method: "controlPlane.call",
   request: DaemonParams<"controlPlane.call"> & { readonly procedure: Procedure },
   options?: DaemonCallOptions,
@@ -144,13 +133,13 @@ export function callDaemon<Procedure extends DaemonParams<"controlPlane.call">["
  * answer, and skips the projection if a reply and an abort cross.
  */
 export function callDaemon<MethodName extends RegisteredDaemonMethod>(
-  bridge: PlatformBridge,
+  bridge: DaemonTarget,
   method: MethodName,
   request: DaemonParams<MethodName>,
   options?: DaemonCallOptions,
 ): Promise<DaemonReply<DaemonResult<MethodName>>>;
 export async function callDaemon<MethodName extends RegisteredDaemonMethod>(
-  bridge: PlatformBridge,
+  bridge: DaemonTarget,
   method: MethodName,
   request: DaemonParams<MethodName>,
   options: DaemonCallOptions = {},

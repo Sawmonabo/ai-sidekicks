@@ -1,4 +1,4 @@
-import type { DiffLine, DiffSide } from "../model.js";
+import type { DiffLine, DiffSide } from "../line.js";
 import type { IntralineReading } from "../intraline/segment-cache.js";
 import type { DiffLineRow } from "../rows/model.js";
 import type { DiffSyntax } from "../syntax.js";

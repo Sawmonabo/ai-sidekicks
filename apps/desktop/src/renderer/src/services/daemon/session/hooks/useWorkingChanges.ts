@@ -1,4 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
+import type { GitDiffSummaryResponse } from "@ai-sidekicks/contracts/git/local";
+import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -13,7 +15,11 @@ export function useWorkingChanges(
   session: SessionStore | undefined,
   sessionId: SessionId | undefined,
   includePaths: boolean,
-) {
+): {
+  readonly state: PushDrivenReadState<GitDiffSummaryResponse>;
+  readonly refresh: () => void;
+  readonly retry: (() => void) | undefined;
+} {
   const clock = useBridgeClock();
   const subscribe = useCallback(
     (notify: () => void) => {

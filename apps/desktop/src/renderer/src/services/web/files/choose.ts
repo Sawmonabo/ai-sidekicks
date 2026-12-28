@@ -6,8 +6,7 @@ import type {
 } from "@ai-sidekicks/contracts/preview/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
-import type { PlatformBridge } from "../../platform/bridge.js";
-import { callDaemon, type DaemonReply } from "../../daemon/reply.js";
+import { callDaemon, type DaemonReply, type DaemonTarget } from "../../daemon/reply.js";
 import { writeUpload } from "./upload.js";
 
 /** The authenticated trigger and the browser's own picker constraints. */
@@ -81,7 +80,7 @@ export async function chooseForPage(
     ...("sessionId" in destination ? { sessionId: destination.sessionId } : {}),
   };
   if (signal.aborted) return { choice: cancel };
-  if (chooser.mode === "selectFolder" && destination.bridge.web?.canPickFolder === false) {
+  if (chooser.mode === "selectFolder" && !destination.canPickFolder) {
     return { choice: cancel, notice: NO_FOLDER };
   }
   try {
@@ -134,7 +133,12 @@ export async function chooseForPage(
 }
 
 /** A sign-in page has no session. Its owner must take the file for that exact page and input. */
-type Destination = { bridge: PlatformBridge; sessionId?: SessionId; document: Document };
+interface Destination {
+  readonly bridge: DaemonTarget;
+  readonly canPickFolder: boolean;
+  readonly sessionId?: SessionId;
+  readonly document: Document;
+}
 
 async function stage(
   destination: Destination,

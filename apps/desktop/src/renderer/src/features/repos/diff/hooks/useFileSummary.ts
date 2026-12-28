@@ -18,7 +18,7 @@ export function useFileSummary(
   selected: string | undefined,
   probe: React.RefObject<HTMLDivElement | null>,
   size: number,
-) {
+): Summary & { readonly targets: ReadonlySet<string> } {
   const clock = useClock();
   const { catalog } = initial;
   const opening = useMemo(() => {

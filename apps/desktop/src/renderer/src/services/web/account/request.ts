@@ -2,6 +2,7 @@
 import {
   OAUTH_CLIENT_ID,
   type OAuthRefreshTokenRequest,
+  type OAuthRefreshTokenResponse,
   validateOAuthErrorResponse,
   validateOAuthRefreshTokenResponse,
 } from "@ai-sidekicks/contracts/account/oauth";
@@ -62,7 +63,11 @@ export async function checked<T>(response: Response, check: Check<T>): Promise<T
   return value;
 }
 
-export async function refresh(keys: BrowserKeys, token: string, signal: AbortSignal) {
+export async function refresh(
+  keys: BrowserKeys,
+  token: string,
+  signal: AbortSignal,
+): Promise<OAuthRefreshTokenResponse> {
   const body: OAuthRefreshTokenRequest = {
     client_id: OAUTH_CLIENT_ID,
     grant_type: "refresh_token",

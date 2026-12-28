@@ -24,7 +24,7 @@ export class LinkedMachines implements MachineBell {
   #reading: BellReading = { phase: "reading" };
   readonly subscribe = (changed: () => void): (() => void) => this.#changes.subscribe(changed);
   readonly snapshot = (): BellReading => this.#reading;
-  readonly sessionOwners = new SessionOwners(this);
+  readonly sessionOwners: SessionOwners = new SessionOwners(this);
 
   constructor(account: WebAccount, notifications: WebNotifications) {
     this.#account = account;

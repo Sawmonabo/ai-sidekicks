@@ -131,7 +131,7 @@ class Connection implements RelaySocket {
   readonly #end = Promise.withResolvers<RelayError>();
   readonly closed = this.#end.promise;
   #failure: RelayError | undefined;
-  #timer: number | undefined;
+  #timer: ReturnType<typeof setTimeout> | undefined;
   #lastIn = 0;
   #lastOut = 0;
   #lastPing = 0;
@@ -141,7 +141,7 @@ class Connection implements RelaySocket {
   readonly stunAddress: string;
   readonly webPortZone: string | undefined;
   #drain: PromiseWithResolvers<void> | undefined;
-  #drainTimer: number | undefined;
+  #drainTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(
     socket: WebSocket,

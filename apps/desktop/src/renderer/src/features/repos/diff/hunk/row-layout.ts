@@ -1,8 +1,8 @@
 // Store maximal runs, so a whole-file replacement takes one span and a visible
 // split row can be paired without rebuilding or retaining its neighbors.
 
-import type { HunkPages } from "./pages.js";
-import type { DiffLine, DiffLineKind, DiffSide, DiffViewMode } from "../model.js";
+import type { HunkRange } from "./lines.js";
+import type { DiffLine, DiffLineKind, DiffSide, DiffViewMode } from "../line.js";
 
 /** Which of a hunk body's lines one row addresses. The pairing, without the row. */
 export interface HunkBodyRow {
@@ -24,6 +24,14 @@ export type HunkBodyLayout =
       readonly head: readonly NumberedRun[];
     };
 
+/** A line with extra pieces is the only break in a visible interval's row arithmetic. */
+export interface ExtraSpan {
+  readonly startRowIndex: number;
+  readonly logical: number;
+  readonly prior: number;
+  readonly extra: number;
+}
+
 /** Cache immutable run boundaries through a resize, a fold and a neighboring edit. */
 export class HunkLayouts {
   readonly #held = new WeakMap<Body, HunkBodyLayout>();
@@ -41,7 +49,7 @@ export class HunkLayouts {
   }
 
   /** Numeric offsets stay proportional to oversized source lines. */
-  public extras(pages: HunkPages, mode: DiffViewMode): Continuations | undefined {
+  public extras(pages: PagedBody, mode: DiffViewMode): Continuations | undefined {
     if (pages.replacement) return pages.replacement[mode];
     if (!pages.geometry.continuations) return;
     const cache = mode === "split" ? this.#split : this.#unified;
@@ -89,7 +97,7 @@ export class Continuations {
     }
   }
 
-  public at(offset: number, logical = false) {
+  public at(offset: number, logical = false): ExtraSpan | undefined {
     let low = 0,
       high = this.#rows.length;
     while (low < high) {
@@ -102,7 +110,7 @@ export class Continuations {
     return this.entry(low - 1);
   }
 
-  public entry(index: number) {
+  public entry(index: number): ExtraSpan | undefined {
     const first = this.#rows[index];
     if (first === undefined) return;
     const prior = this.#prior[index] ?? 0;
@@ -233,9 +241,25 @@ export function hunkLinePartners(lines: readonly DiffLine[]): Int32Array {
   return partners;
 }
 
-type Body = readonly DiffLine[] | HunkPages;
+// Row layout needs coordinates only. A page reader resolves text separately.
+interface PagedBody {
+  readonly length: number;
+  readonly geometry: {
+    readonly continuations: number;
+    pieces(apply: (index: number, count: number) => void): void;
+  };
+  readonly replacement: Readonly<Record<DiffViewMode, Continuations>> | undefined;
+  position(index: number): DiffLine | undefined;
+  mixed(
+    index: number,
+  ): (HunkRange & { readonly lines: number; readonly split: number }) | undefined;
+  end(index: number, kind: DiffLineKind): number;
+  offset(first: number, mode: DiffViewMode, signedLine: number): number;
+}
 
-function continuedRows(pages: HunkPages, layouts: HunkLayouts, mode: DiffViewMode): Continuations {
+type Body = readonly DiffLine[] | PagedBody;
+
+function continuedRows(pages: PagedBody, layouts: HunkLayouts, mode: DiffViewMode): Continuations {
   const result = new Continuations();
   const rows: { row: number; parts: number }[] = [];
   pages.geometry.pieces((index, parts) => {

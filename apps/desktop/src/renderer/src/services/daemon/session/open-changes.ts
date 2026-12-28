@@ -5,11 +5,8 @@ import { missingWorkingFolderRefusal } from "#renderer/lib/code-words.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type {
-  ReviewComparison,
-  ReviewDestination,
-  ReviewFile,
-} from "#renderer/store/session/composer-requests.js";
+import type { ReviewComparison } from "#renderer/store/review-comparison.js";
+import type { ReviewDestination, ReviewFile } from "#renderer/store/session/composer-requests.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
 import { comparisonReadFailure, readComparison } from "./comparison.js";

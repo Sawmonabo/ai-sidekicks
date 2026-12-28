@@ -1,3 +1,6 @@
+import type { AccountSignInState } from "@ai-sidekicks/contracts/account/sign-in";
+import type { DeviceListReading } from "@ai-sidekicks/contracts/device";
+import type { FrameReply } from "../latest-frame.js";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useSharedFeedState } from "#renderer/store/hooks/useSharedFeedState.js";
 import { useMachineSettingsStore } from "../../machine-settings/hooks/useMachineSettings.js";
@@ -6,7 +9,10 @@ import { usePlatformBridge } from "../../platform/hooks/usePlatformBridge.js";
 import { deviceAccountFor } from "../devices.js";
 
 /** The signed-in screen and any active attribution share one account observation per bridge. */
-export function useDeviceAccount(bridge: PlatformBridge) {
+export function useDeviceAccount(bridge: PlatformBridge): {
+  readonly reply: FrameReply<AccountSignInState> | undefined;
+  readonly retry: (() => void) | undefined;
+} {
   const account = deviceAccountFor(bridge);
   const state = useSharedFeedState(account, undefined);
   const reply = state?.reply;
@@ -20,7 +26,10 @@ export function useDeviceAccount(bridge: PlatformBridge) {
 }
 
 /** Only the Devices page requests a reading when Remote Control is off. */
-export function useDeviceList(remoteControl: boolean | undefined) {
+export function useDeviceList(remoteControl: boolean | undefined): {
+  readonly reply: FrameReply<DeviceListReading> | undefined;
+  readonly retry: () => void;
+} {
   const bridge = usePlatformBridge();
   const devices = useSharedFeedState(
     deviceAccountFor(bridge),

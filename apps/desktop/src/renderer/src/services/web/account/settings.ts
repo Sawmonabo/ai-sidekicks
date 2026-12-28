@@ -3,17 +3,14 @@
 import type { AccountPasskeyListResponse } from "@ai-sidekicks/contracts/account/sign-in";
 import type { ControlPlaneCallRequest } from "@ai-sidekicks/contracts/device";
 import { validateMachineRemoteControlResponse } from "@ai-sidekicks/contracts/machine/registration";
-import type {
-  TrustStatement,
-  TrustStatementSignature,
-} from "@ai-sidekicks/contracts/trust-statement";
+import type { TrustStatementSignature } from "@ai-sidekicks/contracts/trust-statement";
 import type { ControlPlaneResult } from "#shared/daemon/method-bindings.js";
 import type { DaemonReply } from "../../daemon/reply.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import type { BrowserKeys } from "#renderer/store/persistence/web-account.js";
 import { base64, canonical } from "../encoding.js";
 import type { Access } from "./identity.js";
-import { sign, issuedAt } from "./keys.js";
+import { sign, issuedAt, type SignStatement, type UnsignedStatement } from "./keys.js";
 import { Invitation } from "./invitation.js";
 import { register } from "./passkey.js";
 import { empty, Expired, Refused } from "./request.js";
@@ -23,9 +20,6 @@ export type Selection = Exclude<
   ControlPlaneCallRequest,
   { procedure: "device.statement.list" | "device.pushAddress.update" }
 >;
-export type SignStatement = <T extends Unsigned>(
-  statement: T,
-) => Promise<T & { signatures: [TrustStatementSignature] }>;
 
 export class BrowserSettings {
   readonly #access: Access;
@@ -51,7 +45,7 @@ export class BrowserSettings {
     this.#user = user;
     this.#keys = keys;
     this.#signal = signal;
-    this.#sign = async <T extends Unsigned>(statement: T) => {
+    this.#sign = async <T extends UnsignedStatement>(statement: T) => {
       checkHead(this.#current(), statement.previousHash);
       const signature = base64(await sign(keys.identity, canonical(statement)));
       checkHead(this.#current(), statement.previousHash);
@@ -191,9 +185,6 @@ export class BrowserSettings {
     await this.#accepted(statement);
   }
 }
-
-type WithoutSignatures<T> = T extends TrustStatement ? Omit<T, "signatures"> : never;
-type Unsigned = WithoutSignatures<TrustStatement>;
 
 function checkHead(trust: Trust, expected: string | null): void {
   if (!expected || trust.head !== expected) throw new Unverified();

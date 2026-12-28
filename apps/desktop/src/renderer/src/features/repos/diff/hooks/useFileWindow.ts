@@ -1,7 +1,9 @@
 // Keep the virtualizer's own measurements bounded, even when a file has more rows than
 // a browser can represent in one scroll box. Shift the measured band around the visible row.
 
+import type { VirtualItem } from "@tanstack/react-virtual";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { useRowBand } from "./useRowBand.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
@@ -24,7 +26,15 @@ export interface FileSource {
 export function useFileWindow(
   source: FileSource,
   scroller: React.RefObject<HTMLDivElement | null>,
-) {
+): Pick<ReturnType<typeof useRowBand>, "start" | "virtualizer" | "height" | "jump"> & {
+  readonly items: readonly VirtualItem[];
+  readonly loading: boolean;
+  readonly widestNumber: number;
+  readonly held: Band | undefined;
+  readonly remember: () => void;
+  readonly failure: ExtendedRefusal | undefined;
+  readonly retry: () => void;
+} {
   const { current, comparison, line } = source;
   const indexed = comparison ?? current;
   const total = indexed.rowCount;

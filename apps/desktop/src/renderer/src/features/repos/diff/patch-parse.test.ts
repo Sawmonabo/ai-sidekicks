@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 
-import { diffLineText } from "./model.js";
+import { diffLineText } from "./line.js";
 import { parseUnifiedPatch } from "./patch-parse.js";
 import {
   COMPARED_STATES,

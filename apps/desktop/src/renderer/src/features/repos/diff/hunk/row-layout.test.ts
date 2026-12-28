@@ -2,8 +2,8 @@
 
 import { describe, expect, it } from "vitest";
 
-import type { DiffLine, DiffLineKind } from "../model.js";
-import { wholeLineSegments } from "../model.js";
+import type { DiffLine, DiffLineKind } from "../line.js";
+import { wholeLineSegments } from "../line.js";
 import { buildHunkBodyLayout, hunkBodyRowAt, hunkBodyRowCount } from "./row-layout.js";
 
 function line(kind: DiffLineKind, text: string): DiffLine {

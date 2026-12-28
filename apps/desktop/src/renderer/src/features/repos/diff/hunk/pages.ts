@@ -1,106 +1,12 @@
 // Resolve a visible row against its complete replacement group. Never retain a
 // decoded window beyond the last mount or materialize unrelated hunk bodies.
 import { DIFF_BAND_BLOCKS, type DiffBand, type DiffBlock } from "@ai-sidekicks/contracts/git/local";
-import { ReadScope } from "#renderer/lib/reads/scope.js";
-import {
-  wholeLineSegments,
-  type DiffLine,
-  type DiffLineKind,
-  type DiffViewMode,
-} from "../model.js";
-import type { HunkRange } from "../patch-parse.js";
-import type { DiffRowIndex } from "../rows/flat-index.js";
+import { MountedWindows } from "../windows.js";
+import type { DiffLine, DiffLineKind, DiffViewMode } from "../line.js";
 import type { Replacement } from "./replacement.js";
-import type { PatchSource } from "./bands.js";
-import { hunkLines } from "./lines.js";
+import type { PatchSource } from "./source.js";
+import { decodeBlock, kindOf, type HunkRange } from "./lines.js";
 import { HunkLayouts, hunkBodyRowAt, type HunkBodyRow } from "./row-layout.js";
-
-/** In-flight and decoded windows have the same lifetime as their visible readers. */
-export class MountedWindows<T> {
-  readonly #held = new Map<number, Reading<T>>();
-
-  public get(key: number): T | undefined {
-    return this.#held.get(key)?.value;
-  }
-
-  public read(
-    key: number,
-    signal: AbortSignal,
-    open: (signal: AbortSignal) => Promise<T>,
-  ): Promise<T> {
-    let held = this.#held.get(key);
-    if (!held) {
-      const scope = new ReadScope();
-      const reading: Reading<T> = {
-        scope,
-        readers: 0,
-        ready: open(scope.openRound().signal).then(
-          (value) => {
-            reading.value = value;
-            return value;
-          },
-          (cause: unknown) => {
-            throw new WindowFailure(cause, () => {
-              if (this.#held.get(key) === reading) this.#held.delete(key);
-            });
-          },
-        ),
-      };
-      held = reading;
-      this.#held.set(key, held);
-    }
-    const active = held;
-    active.readers++;
-    const release = (): void => {
-      if (--active.readers) return;
-      if (this.#held.get(key) === active) this.#held.delete(key);
-      active.scope.abandon();
-    };
-    if (signal.aborted) release();
-    else signal.addEventListener("abort", release, { once: true });
-    return active.ready;
-  }
-}
-
-/** One retry owner per rejected read, shared by its mounted rows. */
-export class WindowFailure extends Error {
-  readonly #rows = new Map<() => void, { index: number | undefined; retry: () => void }>();
-  readonly #evict: (() => void) | undefined;
-  #first: number | undefined;
-
-  public constructor(cause: unknown, evict?: () => void) {
-    super("The patch window is unavailable.", { cause });
-    this.#evict = evict;
-  }
-
-  public watch(index: number | undefined, retry: () => void, changed: () => void): () => void {
-    this.#rows.set(changed, { index, retry });
-    this.#notify();
-    return () => {
-      this.#rows.delete(changed);
-      this.#notify();
-    };
-  }
-
-  public get first(): number | undefined {
-    return this.#first;
-  }
-
-  public retry(): void {
-    this.#evict?.();
-    for (const { retry } of this.#rows.values()) retry();
-  }
-
-  #notify(): void {
-    let first: number | undefined;
-    for (const { index } of this.#rows.values()) {
-      if (index !== undefined && (first === undefined || index < first)) first = index;
-    }
-    if (first === this.#first) return;
-    this.#first = first;
-    for (const changed of this.#rows.keys()) changed();
-  }
-}
 
 /** Layout measurements are independent of the selected byte reader. */
 export class HunkPages {
@@ -111,7 +17,6 @@ export class HunkPages {
   readonly #known: readonly DiffBlock[] | undefined;
   readonly #layouts = new HunkLayouts();
   readonly #text = new MountedWindows<readonly DiffLine[]>();
-  readonly #indexes = new WeakMap<readonly DiffLine[], DiffRowIndex>();
   readonly #pairs = new WeakMap<
     readonly DiffLine[],
     WeakMap<readonly DiffLine[], readonly DiffLine[]>
@@ -215,17 +120,6 @@ export class HunkPages {
       ...(band.unterminated && delta === band.unified - 1 && { noNewlineAtEnd: true }),
       segments: [],
     };
-  }
-
-  /** A single temporary model supplies syntax windows and intraline marks for
-   * all mounted rows of these bytes. Weak keys leave no cache after eviction. */
-  public project(lines: readonly DiffLine[], make: () => DiffRowIndex): DiffRowIndex {
-    let held = this.#indexes.get(lines);
-    if (!held) {
-      held = make();
-      this.#indexes.set(lines, held);
-    }
-    return held;
   }
 
   public async window(
@@ -337,34 +231,6 @@ export class HunkPages {
   }
 }
 
-/** The viewport and the whole-file color pass interpret exactly the same signed lines. */
-export function decodeBlock(block: DiffBlock, bytes: Uint8Array): readonly DiffLine[] {
-  if (block.length !== bytes.byteLength) throw new Error("The patch block is incomplete.");
-  const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
-  if (block.column !== undefined) {
-    const base = block.oldStart,
-      head = block.newStart;
-    return [
-      {
-        kind: kindOf(block.oldLines, block.newLines),
-        ...(block.column
-          ? { continuation: { base, head, column: block.column } }
-          : {
-              ...(block.oldLines && { baseLineNumber: base }),
-              ...(block.newLines && { headLineNumber: head }),
-            }),
-        segments: wholeLineSegments(text),
-        ...(block.unterminated && { noNewlineAtEnd: true }),
-      },
-    ];
-  }
-  const raw = text.split("\n");
-  if (raw.pop() !== "") throw new Error("The patch block is incomplete.");
-  const lines = hunkLines(raw, block.oldStart, block.newStart);
-  if (lines.length !== block.lines) throw new Error("The patch line count changed.");
-  return lines;
-}
-
 interface WindowLines {
   readonly lines: readonly DiffLine[];
   readonly row: HunkBodyRow;
@@ -384,13 +250,6 @@ interface Entry extends HunkRange {
   readonly kind: DiffLineKind | undefined;
   readonly band: DiffBand;
   end: number;
-}
-
-interface Reading<T> {
-  readonly scope: ReadScope;
-  readonly ready: Promise<T>;
-  readers: number;
-  value?: T;
 }
 
 class Geometry {
@@ -460,10 +319,6 @@ class Geometry {
     const entry = this.#entries[low - 1];
     return entry && index < entry.first + entry.lines ? entry : undefined;
   }
-}
-
-function kindOf(old: number, head: number): DiffLineKind {
-  return !old ? "insert" : !head ? "delete" : "context";
 }
 
 function windowAt(

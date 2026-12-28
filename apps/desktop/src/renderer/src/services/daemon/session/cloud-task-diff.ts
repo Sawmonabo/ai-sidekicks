@@ -1,9 +1,11 @@
+import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { CloudTaskDiffReadResponse } from "@ai-sidekicks/contracts/cloud";
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 import type { CloudTaskComparisonRef } from "#renderer/routing/panes/address.js";
 import { cloudTaskLinkOf } from "#renderer/store/session/events/wire-payload.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
-import { callDaemon } from "../reply.js";
+import { callDaemon, type DaemonReply } from "../reply.js";
 import { heldIdAsWireId } from "../wire/identifiers.js";
 
 /** An attempt can outlive the transcript window. Only read the row at its saved cursor. */
@@ -12,7 +14,7 @@ export async function readCloudTaskDiff(
   source: SessionStore | string,
   task: CloudTaskComparisonRef,
   signal: AbortSignal,
-) {
+): Promise<DaemonReply<CloudTaskDiffReadResponse> | undefined> {
   const sessionId = typeof source === "string" ? source : source.sessionId;
   const held =
     typeof source === "string"
@@ -26,7 +28,11 @@ export async function readCloudTaskDiff(
     const page = await callDaemon(
       bridge,
       "transcript.read",
-      { sessionId: heldIdAsWireId(sessionId), aroundCursor: heldIdAsWireId(task.id), limit: 1 },
+      {
+        sessionId: heldIdAsWireId<SessionId>(sessionId),
+        aroundCursor: heldIdAsWireId<EventCursor>(task.id),
+        limit: 1,
+      },
       { signal },
     );
     if (page.status === "refused") return page;

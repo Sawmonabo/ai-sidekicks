@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
+import { useRowWindow, type RowWindow } from "#renderer/hooks/useRowWindow.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { DIFF_WINDOW_OVERSCAN_ROWS, DIFF_VIEWPORT_FALLBACK_HEIGHT_PX } from "../measures.js";
 import { SYNTAX_WINDOW_LINES } from "../syntax.js";
@@ -20,7 +20,16 @@ export function useRowBand(
   scroller: React.RefObject<HTMLDivElement | null>,
   identify?: (row: number) => number | string,
   fixedHeight?: number,
-) {
+): {
+  readonly virtualizer: RowWindow["virtualizer"];
+  readonly start: number;
+  readonly height: number;
+  readonly move: (destination: Landing, restoredSize?: number) => void;
+  readonly moving: () => boolean;
+  readonly advance: (remember: () => void) => void;
+  readonly jump: (event: React.KeyboardEvent<HTMLDivElement>) => void;
+  readonly remeasure: React.RefObject<(Landing & { offset: number }) | undefined>;
+} {
   const [band, setBand] = useState<Band>(() => ({ base: centered(requested, total) }));
   const start = Math.min(band.base, Math.max(0, total - BAND_ROWS));
   const count = Math.min(total, BAND_ROWS);

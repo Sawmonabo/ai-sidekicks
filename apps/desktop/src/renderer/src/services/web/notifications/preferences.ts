@@ -1,8 +1,10 @@
 // Tie the worker's independent recipient to a verified link. No account or
 // channel credential enters its store. Revoking the link removes this key too.
 import type { MachineId } from "@ai-sidekicks/contracts/machine/id";
+import type { NotificationPermission } from "#shared/preload-api.js";
 import {
   MACHINE_SETTINGS_DEFAULTS,
+  type NotificationKind,
   validateNotificationKindSwitches,
 } from "@ai-sidekicks/contracts/machine/settings";
 import {
@@ -10,10 +12,32 @@ import {
   ownedBy,
   withNotifications,
   type NotificationRecord,
+  type NotificationSwitches,
 } from "#renderer/store/persistence/web-notifications.js";
 import type { WebAccount } from "../account.js";
 import { whileLinked } from "../account/identity.js";
 import { newRecipient } from "./sealed.js";
+
+/** One device-wide choice or an individual notification kind. */
+export type DeviceSwitch = Exclude<keyof NotificationSwitches, "kinds"> | NotificationKind;
+
+/** The browser's current permission and the last saved choices for this device. */
+export interface BrowserPreferences {
+  readonly settings: NotificationSwitches | undefined;
+  readonly permission: NotificationPermission["state"];
+  readonly pending: boolean;
+  readonly failure: string | undefined;
+  readonly refused: DeviceSwitch | undefined;
+}
+
+/** Settings can edit this device's choices. The web host owns delivery and machine connections. */
+export interface BrowserNotificationSettings {
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly snapshot: () => BrowserPreferences;
+  choose(field: DeviceSwitch, value: boolean): void;
+  requestPermission(): void;
+  retry(): void;
+}
 
 export function eligibleMachines(account: WebAccount): MachineId[] {
   return account

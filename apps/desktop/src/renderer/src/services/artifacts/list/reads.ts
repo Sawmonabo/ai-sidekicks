@@ -1,5 +1,6 @@
 // The artifact list read, and what its answer reads as. The reader owns who asked and when.
 
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
   ArtifactListEntry,
   ArtifactReadRequest,
@@ -35,7 +36,7 @@ export function artifactOperations(bridge: PlatformBridge): ArtifactOperations {
         await callDaemon(
           bridge,
           "artifact.list",
-          { sessionId: heldIdAsWireId(sessionId) },
+          { sessionId: heldIdAsWireId<SessionId>(sessionId) },
           { signal },
         ),
       ).artifacts,

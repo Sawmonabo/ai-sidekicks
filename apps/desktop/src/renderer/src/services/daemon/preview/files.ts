@@ -44,6 +44,7 @@ export function pageFiles(
         ? await files.chooseForPage(
             {
               bridge,
+              canPickFolder: bridge.web?.canPickFolder !== false,
               document: surface.canvas.ownerDocument,
               ...(page.sessionId ? { sessionId: page.sessionId } : {}),
             },

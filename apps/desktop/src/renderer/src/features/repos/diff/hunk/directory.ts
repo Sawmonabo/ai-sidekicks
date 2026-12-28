@@ -1,8 +1,8 @@
 // Above a single page the patch directory is sparse. Each entry describes
 // enough complete change runs to skip them in either view without loading text.
 import { DIFF_BAND_BLOCKS, type DiffBand } from "@ai-sidekicks/contracts/git/local";
-import type { DiffHunk } from "../model.js";
-import { HunkBatch, indexPatch, type PatchSource } from "./bands.js";
+import type { PatchSource } from "./source.js";
+import { HunkBatch, indexPatch, type DiffHunk } from "./bands.js";
 import { HunkPages } from "./pages.js";
 import { Replacement } from "./replacement.js";
 

@@ -1,4 +1,6 @@
 import {
+  type WebAuthnRegistrationOptionsIssueResponse,
+  type WebAuthnRegistrationVerifyResponse,
   validateRegistrationResponse,
   validateWebAuthnRegistrationOptionsIssueResponse,
   validateWebAuthnRegistrationVerifyResponse,
@@ -10,7 +12,14 @@ import { Unverified } from "./trust.js";
 
 // A relay can return an enrollment but cannot choose the public key the device signs.
 // Check the browser's attestation against this exact ceremony before activation.
-export async function register(access: Access, userHandle: string, signal: AbortSignal) {
+export async function register(
+  access: Access,
+  userHandle: string,
+  signal: AbortSignal,
+): Promise<{
+  readonly transactionId: WebAuthnRegistrationOptionsIssueResponse["transactionId"];
+  readonly verified: WebAuthnRegistrationVerifyResponse;
+}> {
   const { transactionId, options } = await access.call(
     "webauthn.registrationOptions.issue",
     {},

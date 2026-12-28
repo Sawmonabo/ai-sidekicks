@@ -3,8 +3,9 @@ import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { useLineNotes } from "../hooks/useLineNotes.js";
-import type { DiffFile, DiffLine } from "../model.js";
-import { threadLine, type ReviewAnnotations, type ReviewLine } from "../review.js";
+import type { DiffFile, ReviewLine } from "../model.js";
+import type { DiffLine } from "../line.js";
+import { threadLine, type ReviewAnnotations } from "../review.js";
 import { HeldNote } from "./HeldNote.js";
 import { ReviewThreadCard } from "./ReviewThreadCard.js";
 

@@ -16,14 +16,19 @@ import type { PictureRequest } from "#renderer/store/window/pane-open-requests.j
 import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { measureRecordByteLength } from "#renderer/store/persistence/value-classes.js";
+import type { CheckoutComparison } from "#renderer/store/review-comparison.js";
 import type { DiffModel } from "./model.js";
 import { mergeIntervals, type DiffGapExpansion, type GapInterval } from "./rows/model.js";
-import type { CheckoutComparison } from "./review.js";
 
 /** One window owner for the split mode and the file list. */
 export type Preferences = { readonly split: boolean; readonly hideFiles: boolean };
+/** Initial preferences before the window loads a saved choice. */
 export const DEFAULTS: Preferences = { split: false, hideFiles: false };
-export const preferencesHolder = new KeyBoundHolder(
+/** Keep one preference record for each live UI store. */
+export const preferencesHolder: KeyBoundHolder<
+  UiStateStore,
+  DurableViewState<Preferences>
+> = new KeyBoundHolder(
   (store: UiStateStore) =>
     new DurableViewState<Preferences>({
       store,

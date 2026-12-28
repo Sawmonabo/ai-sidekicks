@@ -2,7 +2,7 @@
 // never fewer than the gutter's minimum. One rule for Review's two columns and the flow's one.
 
 import { DIFF_GUTTER_MIN_DIGITS } from "../measures.js";
-import type { DiffHunk } from "../model.js";
+import type { DiffHunk } from "../hunk/bands.js";
 
 /** The figures a gutter whose widest number is `widestLineNumber` is wide. */
 export function diffGutterDigitCount(widestLineNumber: number): number {

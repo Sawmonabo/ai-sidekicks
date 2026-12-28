@@ -43,7 +43,7 @@ export class Access {
     method: M,
     params: Procedures[M]["params"],
     check: Check<Procedures[M]["result"]>,
-    signal = this.#signal,
+    signal: AbortSignal = this.#signal,
   ): Promise<Procedures[M]["result"]> {
     return checked(await this.request(method, params, signal), check);
   }
@@ -52,7 +52,7 @@ export class Access {
     method: M,
     params: Procedures[M]["params"],
     signal: AbortSignal,
-  ) {
+  ): Promise<Response> {
     const bound = AbortSignal.any([signal, this.#signal]);
     const token = this.#token ?? (await this.#renew(undefined));
     const response = await startRequest(method, params, bound, this.#keys, token);

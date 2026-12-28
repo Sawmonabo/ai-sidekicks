@@ -5,7 +5,7 @@
 // before the layout can say whether the inspector was saved open.
 
 import type { TerminalId } from "@ai-sidekicks/contracts/terminal";
-import type { DaemonReply } from "#renderer/services/daemon/reply.js";
+import type { PictureRead } from "#renderer/lib/picture.js";
 import type { PictureCover } from "#renderer/components/PicturePreview/PicturePreview.js";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { PlanState } from "@ai-sidekicks/contracts/plan";
@@ -29,18 +29,12 @@ export interface ArtifactRequest {
   readonly restoreFocus?: (() => void) | undefined;
 }
 
-/** A comparison supplies one original or replacement, or the two together. */
-export interface ReviewPicture {
-  readonly bytes: Uint8Array;
-  readonly before?: Uint8Array | undefined;
-}
-
 /** Read through a checked working file or live Review selection without minting a stored artifact or editor grant. */
 export interface PictureRequest {
   readonly sessionId: string;
   readonly name: string;
   readonly visit: string;
-  readonly read: (signal: AbortSignal) => Promise<DaemonReply<ReviewPicture>>;
+  readonly read: PictureRead;
   readonly plan?: never;
   readonly cover?: never;
   readonly restoreFocus?: never;

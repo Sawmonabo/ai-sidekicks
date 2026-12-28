@@ -12,8 +12,9 @@ import { validateSessionId } from "@ai-sidekicks/contracts/session/id";
 import { validateSessionExistsResponse } from "@ai-sidekicks/contracts/session/methods";
 import type { WindowMethodDescriptor } from "#shared/daemon/method-bindings.js";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
-import type { ServedDaemonCall } from "#shared/preload-api.js";
-import type { PlatformBridge } from "./bridge.js";
+import type { PreloadApi, ServedDaemonCall } from "#shared/preload-api.js";
+import type { DaemonTarget } from "../daemon/reply.js";
+import type { TransportReconnectSignal } from "../transport/reconnect.js";
 
 /** Settings are written on the selected computer. Its editors can be listed, never launched here. */
 export function remoteSettings(
@@ -23,7 +24,7 @@ export function remoteSettings(
     deliver: (value: unknown) => void,
     onEnded?: (end: DaemonSubscriptionEnd) => void,
   ) => () => void,
-): PlatformBridge["machineSettings"] {
+): PreloadApi["machineSettings"] {
   const methods = MACHINE_SETTINGS_METHOD_DESCRIPTORS;
   return {
     read: async () =>
@@ -107,7 +108,8 @@ type RemoteCall = <Value>(
   params: unknown,
 ) => Promise<ServedDaemonCall<Value>>;
 interface Lookup {
-  readonly machine: Pick<PlatformBridge, "daemon" | "transportReconnect"> & {
+  readonly machine: DaemonTarget & {
+    readonly transportReconnect: Pick<TransportReconnectSignal, "connection">;
     readonly machineId: MachineId;
   };
   readonly opened: Promise<void>;

@@ -1,6 +1,6 @@
 import { HighlightedRange } from "#renderer/components/Markdown/highlight/HighlightedSource.js";
 import { useDiffLineSyntax } from "../hooks/useDiffLineSyntax.js";
-import type { DiffLine, DiffSide } from "../model.js";
+import type { DiffLine, DiffSide } from "../line.js";
 import type { DiffLineRow } from "../rows/model.js";
 import type { DiffSyntax } from "../syntax.js";
 import { DIFF_LINE_KIND_LABELS, DIFF_LINE_SIGNS } from "../rows/row-text.js";

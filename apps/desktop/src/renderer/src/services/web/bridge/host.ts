@@ -24,7 +24,7 @@ export const BROWSER_NAME: string = TOUCH_APPLE
         : "Linux browser";
 
 /** Some mobile pickers expose webkitdirectory while silently returning one file. */
-export const BROWSER_PICKS_FOLDERS = canPickFolder();
+export const BROWSER_PICKS_FOLDERS: boolean = canPickFolder();
 
 /** Web Push on iOS needs a Home Screen app. Never offer it from an installed instance. */
 export function canOfferHomeScreen(): boolean {

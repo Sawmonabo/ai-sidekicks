@@ -7,23 +7,16 @@
 // answers `rowAt` by binary search, so memory follows the change set's shape rather than its
 // row count, and an expansion re-derives one prefix sum instead of thousands of row objects.
 
-import {
-  diffFileUnshownReason,
-  hasDiffLine,
-  type ContextStart,
-  type DiffHunk,
-  type DiffFile,
-  type DiffModel,
-  type DiffLine,
-  type DiffViewMode,
-} from "../model.js";
+import { diffFileUnshownReason, hasDiffLine, type DiffFile, type DiffModel } from "../model.js";
 import { widestHunkLine, diffGutterDigitCount } from "./gutter.js";
-import type { GapSize } from "../gap-pages.js";
+import type { ContextStart, DiffLine, DiffViewMode } from "../line.js";
+import type { DiffHunk } from "../hunk/bands.js";
 import { DIFF_WINDOW_OVERSCAN_ROWS } from "../measures.js";
 import {
   diffGapKey,
   type DiffGapExpansion,
   type DiffGapRow,
+  type GapSize,
   type GapInterval,
   type DiffLineRow,
   type DiffRow,
@@ -32,15 +25,18 @@ import {
   HunkLayouts,
   hunkBodyRowAt,
   hunkBodyRowCount,
+  type ExtraSpan,
   type HunkBodyLayout,
 } from "../hunk/row-layout.js";
 
 /** Reuse a numeric address range for each immutable body in a measured window.
  * A row can change its absolute index without losing its measured height. */
 export class DiffMeasurements {
-  public readonly layouts = new HunkLayouts();
+  public readonly layouts: HunkLayouts = new HunkLayouts();
   /** Rows added by explicitly opened gaps inside an otherwise skippable band. */
-  public readonly expansions = new WeakMap<object, Map<string, number>>();
+  public readonly expansions: WeakMap<object, Map<string, number>> = new WeakMap();
+  /** Each decoded block shares one projection until its visible readers release it. */
+  public readonly windows: WeakMap<readonly DiffLine[], DiffRowIndex> = new WeakMap();
   readonly #widths = new WeakMap<DiffHunk, number>();
   readonly #ids = new WeakMap<object, number>();
   #next = 1;
@@ -78,7 +74,7 @@ function address(id: number, offset: number): number | string {
 /** File and hunk offsets for one comparison, including both edges of each expanded gap. */
 export class DiffRowIndex {
   readonly #mode: DiffViewMode;
-  readonly #layouts: HunkLayouts;
+  readonly #measurements: DiffMeasurements;
   /** The immutable comparison from which the mounted model was projected. */
   public readonly source: DiffModel;
   readonly #model: DiffModel;
@@ -99,13 +95,13 @@ export class DiffRowIndex {
     failedFiles?: ReadonlySet<number>,
     folded?: ReadonlySet<string>,
     totals?: ReadonlyMap<NonNullable<DiffFile["gap"]>, GapSize>,
-    measurements = new DiffMeasurements(),
+    measurements: DiffMeasurements = new DiffMeasurements(),
     source: DiffModel = model,
   ) {
     this.source = source;
     this.#model = model;
     this.#mode = viewMode;
-    this.#layouts = measurements.layouts;
+    this.#measurements = measurements;
 
     const fileSpans: FileRowSpan[] = [];
     let rowCursor = 0;
@@ -228,6 +224,23 @@ export class DiffRowIndex {
     this.exact = exact;
     this.#fileSpans = fileSpans;
     this.#rowCount = rowCursor;
+  }
+
+  /** Share syntax windows and word marks across all mounted rows of these bytes. */
+  public project(file: DiffFile, lines: readonly DiffLine[]): DiffRowIndex {
+    const { windows } = this.#measurements;
+    let index = windows.get(lines);
+    if (!index) {
+      const { baseRef, headRef, checkout } = this.#model;
+      index = new DiffRowIndex({
+        baseRef,
+        headRef,
+        checkout,
+        files: [{ ...file, hunks: [{ header: "", precedingContext: [], lines }] }],
+      });
+      windows.set(lines, index);
+    }
+    return index;
   }
 
   /** How many rows the whole diff renders under this expansion. */
@@ -389,9 +402,9 @@ export class DiffRowIndex {
     const line = pages?.position(row.lineIndex);
     if (!pages || !line || line.kind === "context") return;
     const signed = line.headLineNumber ?? -(line.baseLineNumber ?? 0);
-    const offset = this.#layouts.offset(pages, "split", signed);
+    const offset = this.#measurements.layouts.offset(pages, "split", signed);
     if (offset === undefined) return;
-    const pair = hunkBodyRowAt(this.#layouts.for(pages, "split"), offset);
+    const pair = hunkBodyRowAt(this.#measurements.layouts.for(pages, "split"), offset);
     if (pair?.pairedLineIndex === undefined) return;
     return pair.lineIndex === row.lineIndex ? pair.pairedLineIndex : pair.lineIndex;
   }
@@ -484,7 +497,7 @@ export class DiffRowIndex {
         hasDiffLine(body, line < 0 ? "base" : "head", Math.abs(line))
       )
         return start + span.contextRows + Number(span.separate);
-      const offset = this.#layouts.offset(body.pages ?? body.lines, this.#mode, line);
+      const offset = this.#measurements.layouts.offset(body.pages ?? body.lines, this.#mode, line);
       if (offset !== undefined) {
         const extra = span.bodyExtras?.at(offset, true);
         const prior = extra
@@ -580,14 +593,6 @@ interface FileRowSpan {
   readonly probe: boolean;
   /** This file's hunks, each with the rows it occupies. Built once, in the constructor. */
   readonly hunkSpans: readonly HunkRowSpan[];
-}
-
-/** A line with extra pieces is the only break in a visible interval's row arithmetic. */
-interface ExtraSpan {
-  readonly startRowIndex: number;
-  readonly logical: number;
-  readonly prior: number;
-  readonly extra: number;
 }
 
 interface ContextSpan {

@@ -3,7 +3,7 @@ import { useKeyBoundValue } from "#renderer/hooks/useKeyBoundValue.js";
 import { preferencesHolder, DEFAULTS, type Preferences } from "../history.js";
 import type { DurableViewState } from "#renderer/store/persistence/durable-view-state.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
-import type { DiffViewMode } from "../model.js";
+import type { DiffViewMode } from "../line.js";
 
 /** What the view control holds, and the setter that moves it. */
 export interface DiffViewControls {

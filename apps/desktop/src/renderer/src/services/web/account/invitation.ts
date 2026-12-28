@@ -8,6 +8,7 @@ import {
   validateDeviceLinkPending,
   validateDeviceLinkStartResponse,
 } from "@ai-sidekicks/contracts/device";
+import type { EmptyPayload } from "@ai-sidekicks/contracts/method-descriptor";
 import { ed25519, x25519 } from "@noble/curves/ed25519.js";
 
 import { RealClock, type ScheduledHandle } from "#renderer/lib/clock.js";
@@ -15,10 +16,9 @@ import { parseInstant } from "#renderer/lib/instant.js";
 import type { BrowserKeys } from "#renderer/store/persistence/web-account.js";
 import { decoded, urlText } from "../encoding.js";
 import type { Access } from "./identity.js";
-import { issuedAt } from "./keys.js";
+import { issuedAt, type SignStatement } from "./keys.js";
 import { comparisonDigits, macInput } from "./link.js";
 import { empty, Expired } from "./request.js";
-import type { SignStatement } from "./settings.js";
 import { type Trust, Unverified } from "./trust.js";
 
 export class Invitation {
@@ -178,12 +178,12 @@ export class Invitation {
     return display;
   }
 
-  async cancel(pairingId: string) {
+  async cancel(pairingId: string): Promise<EmptyPayload> {
     if (this.#link?.id === pairingId) this.#clear();
     return this.#access.call("device.link.cancel", { pairingId }, empty);
   }
 
-  async confirm({ pairingId, digits }: ConfirmLink) {
+  async confirm({ pairingId, digits }: ConfirmLink): Promise<EmptyPayload> {
     const link = this.#link;
     if (
       !link ||

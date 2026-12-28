@@ -1,14 +1,15 @@
 // Review indexes a pinned Git comparison. Tool patches still arrive as whole text
 // or raw fallback and never grant access to a file.
-import type { ReviewComparison } from "#renderer/store/session/composer-requests.js";
+import type { ReviewComparison } from "#renderer/store/review-comparison.js";
 import {
   comparisonReadFailure,
   readComparison,
 } from "#renderer/services/daemon/session/comparison.js";
 import { sameCheckout } from "#renderer/services/daemon/session/workspace.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
-import { FileCatalog, groupStart } from "./catalog.js";
-import { contextRanges, PatchSource, patchSource } from "./hunk/bands.js";
+import { groupStart } from "./catalog.js";
+import { PatchSource } from "./hunk/source.js";
+import { contextRanges, patchSource } from "./hunk/bands.js";
 import { indexDirectory } from "./hunk/directory.js";
 import {
   DIFF_FILE_GROUP,
@@ -35,7 +36,7 @@ import {
 import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
-import type { DiffFile, DiffFileChange, DiffModel } from "./model.js";
+import { FileCatalog, type DiffFile, type DiffFileChange, type DiffModel } from "./model.js";
 import { parseFilePatch, unreadablePatch, type ComparedStates } from "./patch-parse.js";
 
 /** The file records chosen for projection, with the selected comparison's own labels. */
@@ -397,7 +398,7 @@ function indexFile(
     JSON.stringify(prior.change) === JSON.stringify(changeOf(file)) &&
     JSON.stringify(prior.gap) === JSON.stringify(file.gap)
   ) {
-    const replace = patchSource(prior)?.replacement(comparison, index, entry, bands);
+    const replace = patchSource(prior.hunks)?.replacement(comparison, index, entry, bands);
     if (replace) {
       replacements.push(replace);
       return { ...file, editor, ...(prior.gap && { gap: prior.gap }), indexed: prior.hunks };

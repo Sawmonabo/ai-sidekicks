@@ -4,7 +4,6 @@ import type {
   DeviceNotificationSettingsUpdateRequest,
   WebPushKeys,
 } from "@ai-sidekicks/contracts/device";
-import type { NotificationKind } from "@ai-sidekicks/contracts/machine/settings";
 import type { NotificationPermission } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import { RealClock } from "#renderer/lib/clock.js";
@@ -15,7 +14,6 @@ import {
   notificationRecord,
   ownedBy,
   withNotifications,
-  type NotificationSwitches,
 } from "#renderer/store/persistence/web-notifications.js";
 import type { AttentionReading } from "#renderer/store/attention/summary.js";
 import type { WebAccount } from "./account.js";
@@ -29,20 +27,17 @@ import {
   type OpenMoment,
   type Destination,
 } from "./notifications/display.js";
-import { eligibleMachines, linkedNotifications } from "./notifications/preferences.js";
+import {
+  eligibleMachines,
+  linkedNotifications,
+  type BrowserNotificationSettings,
+  type BrowserPreferences,
+  type DeviceSwitch,
+} from "./notifications/preferences.js";
 import { followAttention, type AttentionObserver } from "./notifications/live.js";
 import { BrowserSubscription, permission } from "./notifications/subscription.js";
 
-export type DeviceSwitch = Exclude<keyof NotificationSwitches, "kinds"> | NotificationKind;
-export interface BrowserPreferences {
-  readonly settings: NotificationSwitches | undefined;
-  readonly permission: NotificationPermission["state"];
-  readonly pending: boolean;
-  readonly failure: string | undefined;
-  readonly refused: DeviceSwitch | undefined;
-}
-
-export class WebNotifications {
+export class WebNotifications implements BrowserNotificationSettings {
   readonly #account: WebAccount;
   readonly #open: OpenMoment;
   readonly #subscription: BrowserSubscription;

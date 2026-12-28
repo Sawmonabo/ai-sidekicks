@@ -2,7 +2,7 @@ import { useCallback, useContext } from "react";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { MessagePictureReading } from "#renderer/components/MessagePicture/MessagePicture.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import type { ProjectPicture } from "#renderer/services/daemon/session/project-picture.js";
+import type { ProjectPicture } from "#renderer/lib/picture.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";

@@ -2,6 +2,7 @@ import type {
   GitBranchContextReadResponse,
   GitDiffReadRequest,
 } from "@ai-sidekicks/contracts/git/local";
+import type { ChangeRequestIdentity } from "@ai-sidekicks/contracts/git/hosting";
 import type { ChangeRequestLink } from "@ai-sidekicks/contracts/git/links";
 import { requestIdentity } from "#renderer/lib/change-request.js";
 import type { ProjectBranchListResponse } from "@ai-sidekicks/contracts/repo/git-reads";
@@ -17,7 +18,7 @@ import type { Clock } from "#renderer/lib/clock.js";
 import { hasWorkingChanges } from "./working-changes.js";
 import { pendingSaves } from "#renderer/store/persistence/flush.js";
 import { comparisonRequestKey, readComparison, requestComparison } from "./comparison.js";
-import type { ReviewComparison } from "#renderer/store/session/composer-requests.js";
+import type { CheckoutComparison, ReviewComparison } from "#renderer/store/review-comparison.js";
 import type { ServedDaemonCall } from "#shared/preload-api.js";
 import type { RestoredReview } from "#renderer/store/window/store.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
@@ -62,7 +63,7 @@ export function reviewMountId(
     entry.workflowDefinitionId === undefined &&
     project?.vcsType === "git" &&
     canUseProjectFolder(project)
-    ? project.repoMountId
+    ? (project.repoMountId ?? undefined)
     : undefined;
 }
 
@@ -75,7 +76,12 @@ export function resolveReviewOpening(
   context: GitBranchContextReadResponse | undefined,
   links: readonly ChangeRequestLink[] | undefined,
   picked?: string,
-) {
+): {
+  readonly comparison: CheckoutComparison;
+  readonly restoredBase: string | undefined;
+  readonly request: ChangeRequestIdentity | undefined;
+  readonly missingHost: boolean | undefined;
+} {
   const scope = opening?.["scope"];
   const saved = opening?.["base"];
   const preferred =
@@ -90,7 +96,7 @@ export function resolveReviewOpening(
   const request =
     links?.find((link) => matches(link.request))?.request ??
     requestIdentity(context?.hostKind, context?.changeRequests.find(matches));
-  const comparison: Exclude<GitDiffReadRequest, { scope: "workflowRun" }> =
+  const comparison: CheckoutComparison =
     scope === "branch" && repoMountId && restoredBase
       ? { scope, sessionId, base: restoredBase }
       : scope === "changeRequest" && request

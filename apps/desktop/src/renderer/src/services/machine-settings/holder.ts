@@ -51,7 +51,10 @@ export function linkedSettingsTarget(selected: PlatformBridge): LinkedSettingsTa
 
 /** Borrow the selected view's store. Other computers share one store across visible cards
  * until the last reader leaves or the authenticated connection ends. */
-export const linkedMachineSettings = new BridgeFeeds(
+export const linkedMachineSettings: BridgeFeeds<
+  LatestFeed<MachineSettingsStore | null>,
+  PlatformBridge | WebMachine
+> = new BridgeFeeds(
   (target: PlatformBridge | WebMachine) =>
     new LatestFeed<MachineSettingsStore | null>((publish) => {
       let background: MachineSettingsStore | undefined;

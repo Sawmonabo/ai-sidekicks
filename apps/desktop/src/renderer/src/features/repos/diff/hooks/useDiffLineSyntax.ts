@@ -3,7 +3,7 @@ import { useSyntaxSelection } from "#renderer/components/Markdown/highlight/hook
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { IntralineReading } from "../intraline/segment-cache.js";
 import type { DiffLineRow } from "../rows/model.js";
-import type { DiffSide } from "../model.js";
+import type { DiffSide } from "../line.js";
 import { syntaxKey, type DiffSyntax, type LineSyntax } from "../syntax.js";
 
 /** Deliver late syntax and word marks to this line only, once its text is free to change. */

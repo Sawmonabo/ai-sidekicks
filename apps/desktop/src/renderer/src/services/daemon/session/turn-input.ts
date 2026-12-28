@@ -1,4 +1,5 @@
 import type { LeadTurnRetry, QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
 import type { SentDraftExtras } from "#renderer/store/session/composer-requests.js";
@@ -45,7 +46,7 @@ export async function readTurnInput(
 ): Promise<{ readonly words: string; readonly sent: SentDraftExtras } | undefined> {
   const { items } = unwrapDaemonReply(
     await callDaemon(bridge, "agent.queueItem.list", {
-      sessionId: heldIdAsWireId(session.sessionId),
+      sessionId: heldIdAsWireId<SessionId>(session.sessionId),
       retryTurn,
     }),
   );

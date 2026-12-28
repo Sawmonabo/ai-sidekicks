@@ -24,7 +24,7 @@ export class Carrier {
   #closed = false;
   #ready = false;
   #wake = Promise.withResolvers<void>();
-  #timer: number | undefined;
+  #timer: ReturnType<typeof setTimeout> | undefined;
   #input: Bytes | undefined;
   #output: Write | undefined;
   #reading = false;

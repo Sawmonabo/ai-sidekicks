@@ -10,13 +10,8 @@ import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { temporaryInput } from "#renderer/store/drafts.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { ActController } from "../../acts/controller.js";
-import type { DiffFile, DiffModel } from "../model.js";
-import {
-  matchesNoteAnchor,
-  noteAnchor,
-  type ReviewAnnotations,
-  type ReviewLine,
-} from "../review.js";
+import type { DiffFile, DiffModel, ReviewLine } from "../model.js";
+import { matchesNoteAnchor, noteAnchor, type ReviewAnnotations } from "../review.js";
 import { useCatalogPath } from "./useCatalogPath.js";
 import { useHeldReviewAction } from "./useReviewAct.js";
 

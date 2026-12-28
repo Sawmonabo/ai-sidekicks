@@ -1,6 +1,7 @@
 import type { WorkflowWebhookListenerReadResponse } from "@ai-sidekicks/contracts/workflow/definition/builder";
 import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
 import { WORKFLOW_DEFINITION_NOT_FOUND_CODE } from "@ai-sidekicks/contracts/workflow/run/failures";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
@@ -9,7 +10,15 @@ import { usePlatformBridge } from "../../platform/hooks/usePlatformBridge.js";
 import { callDaemon, unwrapDaemonReply } from "../reply.js";
 
 /** Settings reads just the bind. The inspector also follows one workflow on its existing feed. */
-export function useWorkflowListener(revision: number, inspector?: Inspector) {
+export function useWorkflowListener(
+  revision: number,
+  inspector?: Inspector,
+): {
+  readonly missing: boolean;
+  readonly listener: WorkflowWebhookListenerReadResponse | undefined;
+  readonly refusal: ExtendedRefusal | undefined;
+  readonly retry: (() => void) | undefined;
+} {
   const bridge = usePlatformBridge();
   const clock = useClock();
   const { read, state } = useWindowTriggeredRead(

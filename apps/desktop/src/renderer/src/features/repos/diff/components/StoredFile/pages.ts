@@ -175,9 +175,9 @@ export class FilePages {
   public async sharedTail(
     other: FilePages,
     signal: AbortSignal,
-    end = this.lineCount + 1,
-    otherEnd = other.lineCount + 1,
-    limit = Math.min(end, otherEnd) - 1,
+    end: number = this.lineCount + 1,
+    otherEnd: number = other.lineCount + 1,
+    limit: number = Math.min(end, otherEnd) - 1,
   ): Promise<number> {
     let left = this.rowOf(end);
     let right = other.rowOf(otherEnd);

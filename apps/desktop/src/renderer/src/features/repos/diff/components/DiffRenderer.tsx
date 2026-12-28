@@ -18,7 +18,8 @@ import { useLocalKeybinding } from "#renderer/registries/keybindings/hooks/useLo
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { DIFF_FILE_ROW_HEIGHT_PX, DIFF_ROW_HEIGHT_REM } from "../measures.js";
 import type { FileNavigation } from "../hooks/useCatalogWindow.js";
-import { fileCount, type DiffModel, type DiffFileChange, type DiffViewMode } from "../model.js";
+import { fileCount, type DiffModel, type DiffFileChange } from "../model.js";
+import type { DiffViewMode } from "../line.js";
 import type { ReviewAnnotations } from "../review.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { ReviewSource, ReviewVisit } from "../history.js";

@@ -1,5 +1,7 @@
 import { useMemo } from "react";
 import type {
+  ChangeRequestDetail,
+  ChangeRequestFrame,
   ChangeRequestIdentity,
   ChangeRequestReadDepth,
   GitChangeRequestSubscribeRequest,
@@ -24,7 +26,15 @@ export function useChangeRequests(
   sessionId: SessionId | undefined,
   subject: string | ChangeRequestIdentity | undefined,
   depth: ChangeRequestReadDepth,
-) {
+): {
+  readonly hostKind: ChangeRequestFrame["hostKind"];
+  readonly readAt: ChangeRequestFrame["readAt"];
+  readonly requests: ChangeRequestFrame["requests"] | undefined;
+  readonly received: boolean;
+  readonly detail: ChangeRequestDetail | undefined;
+  readonly failed: boolean;
+  readonly retry: (() => void) | undefined;
+} {
   const mount = typeof subject === "string" ? subject : undefined;
   const identity = typeof subject === "object" ? subject : undefined;
   const hostKind = identity?.hostKind;
