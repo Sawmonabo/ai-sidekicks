@@ -30,9 +30,8 @@ pub(super) struct ClaudeHeldForm {
 }
 
 impl ClaudeInboundRequests {
-    /// Puts Claude Code's `elicitation` request `request_id` on the questions card, attributed to
-    /// its run and admitted there; declined at once when it is no form, no run holds the session or
-    /// its run does not admit it.
+    /// Shows a supported form or browser request on the question card. Declines
+    /// unsupported requests and those without a run that can admit them.
     pub(super) async fn ask_tool_server_form(
         &self,
         session: &ClaudeRequestSession<'_>,
