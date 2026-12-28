@@ -213,7 +213,7 @@ Codex prompts, long calls moved to the background on Codex, and DPoP servers on 
 
 - [ADR-026: Provider Credential Custody Posture](026-provider-credential-custody-posture.md) — custody of the provider accounts' own credentials; this record covers MCP-server credentials beside it.
 - [ADR-020: Machine Identity Key Custody](020-cli-identity-key-storage-custody.md) — the operating-system credential store and the binding the product uses for every daemon secret.
-- [ADR-031: One Claude Code Process Per Session, One Codex Service Per Account](031-one-claude-process-per-session-one-codex-service-per-account.md) — the provider processes the service launches, which are the only ones the service fronts servers for.
+- [ADR-031: One Claude Code Process Per Session, Codex Services Shared by Home and Place](031-one-claude-process-per-session-one-codex-service-per-account.md) — the provider processes the service launches, which are the only ones the service fronts servers for.
 
 ### Related Specs And Plans
 

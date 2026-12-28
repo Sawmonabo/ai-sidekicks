@@ -175,5 +175,5 @@ Kept sessions must remain resumable. The purge removes each session's own files 
 
 ### Related ADRs
 
-- [ADR-031: One Claude Code Process Per Session, One Codex Service Per Account](031-one-claude-process-per-session-one-codex-service-per-account.md) — the processes that carry the flag.
+- [ADR-031: One Claude Code Process Per Session, Codex Services Shared by Home and Place](031-one-claude-process-per-session-one-codex-service-per-account.md) — the processes that carry the flag.
 - [ADR-026: Provider Credential Custody Posture](026-provider-credential-custody-posture.md) — the account homes the daemon manages.
