@@ -1,7 +1,7 @@
-//! A transfer or an uncommitted hand-over can freeze a conversation while the rest of a provider moves.
+//! A transfer or an uncommitted hand-over can freeze a conversation while other sessions move.
 //! Only a switch that skipped actual conversations can retry them on release.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -35,10 +35,10 @@ impl FrozenTargets {
     }
 }
 
-struct DeferredMove {
+pub(super) struct DeferredMove {
     to: ProviderAccountId,
     actor: DeviceId,
-    intent: MoveIntent,
+    pub(super) intent: MoveIntent,
     arrival: i64,
 }
 
@@ -63,33 +63,59 @@ impl AccountSwitch {
         intent: &MoveIntent,
     ) {
         let mut held = lock(&self.held_moves);
-        held.frozen
-            .retain(|(_, provider), _| *provider != plan.provider);
+        // A health check can follow the same choice once the original batch
+        // finishes. Its actor owns only work the person did not already request.
+        let previous: HashMap<_, _> = held
+            .frozen
+            .extract_if(|(_, provider), _| *provider == plan.provider)
+            .collect();
         plan.followers.retain(|follower| {
-            if follower.ownership.is_some() {
+            let target = follower.conversation.target;
+            let key = (target.session_id, plan.provider.clone());
+            let previous_move = previous.get(&key).and_then(|groups| {
+                groups.iter().find(|group| {
+                    let prior = &group.pending;
+                    intent.is_following()
+                        && prior.intent.choice().ptr_eq(intent.choice())
+                        && prior.to == plan.to
+                        && prior.arrival == follower.arrival
+                        && group.targets.contains(&target)
+                })
+            });
+            // If the automatic read raced a thaw, resume the original request
+            // under its own actor even when ownership is already available.
+            if previous_move.is_none() && follower.ownership.is_some() {
                 return true;
             }
-            let session = follower.conversation.target.session_id;
-            let provider = plan.provider.clone();
-            held.frozen
-                .entry((session, provider.clone()))
-                .or_insert_with(|| {
-                    let pending = Arc::new(DeferredMove {
-                        to: plan.to.clone(),
-                        actor: actor.clone(),
-                        intent: intent.clone(),
-                        arrival: follower.arrival,
-                    });
-                    // Capture or hand-over may have ended between the read and registration.
-                    self.retry_deferred(session, provider, Arc::clone(&pending));
-                    FrozenTargets {
-                        pending,
-                        targets: HashSet::new(),
-                        settled: watch::channel(()).0,
-                    }
-                })
-                .targets
-                .insert(follower.conversation.target);
+            let manual = previous_move.filter(|group| !group.pending.intent.is_following());
+            let (actor, intent) = manual.map_or((actor, intent), |group| {
+                (&group.pending.actor, &group.pending.intent)
+            });
+            let groups = held.frozen.entry(key).or_default();
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|group| group.pending.intent.is_following() == intent.is_following())
+            {
+                group.targets.insert(target);
+            } else {
+                let pending = Arc::new(DeferredMove {
+                    to: plan.to.clone(),
+                    actor: actor.clone(),
+                    intent: intent.clone(),
+                    arrival: follower.arrival,
+                });
+                // Capture or hand-over may have ended between the read and registration.
+                self.retry_deferred(
+                    target.session_id,
+                    plan.provider.clone(),
+                    Arc::clone(&pending),
+                );
+                groups.push(FrozenTargets {
+                    pending,
+                    targets: HashSet::from([target]),
+                    settled: watch::channel(()).0,
+                });
+            }
             false
         });
     }
@@ -102,16 +128,20 @@ impl AccountSwitch {
             return;
         };
         let key = (session, destination.binding.provider_name);
-        if let Some(frozen) = held.frozen.get(&key) {
-            self.retry_deferred(session, key.1, Arc::clone(&frozen.pending));
+        if let Some(groups) = held.frozen.get(&key) {
+            for frozen in groups {
+                self.retry_deferred(session, key.1.clone(), Arc::clone(&frozen.pending));
+            }
         }
     }
 
     /// Revisit only work deferred for this transfer. The original switch owns the actor.
     pub(crate) fn follow_after_thaw(self: &Arc<Self>, session: SessionId) {
-        for ((id, provider), frozen) in &lock(&self.held_moves).frozen {
+        for ((id, provider), groups) in &lock(&self.held_moves).frozen {
             if *id == session {
-                self.retry_deferred(session, provider.clone(), Arc::clone(&frozen.pending));
+                for frozen in groups {
+                    self.retry_deferred(session, provider.clone(), Arc::clone(&frozen.pending));
+                }
             }
         }
     }
@@ -128,20 +158,26 @@ impl AccountSwitch {
                 .resume_deferred(session, provider.clone(), &pending)
                 .await
             {
-                let key = (session, provider);
-                let mut held = lock(&switch.held_moves);
-                if held
-                    .frozen
-                    .get(&key)
-                    .is_some_and(|entry| Arc::ptr_eq(&entry.pending, &pending))
-                {
-                    held.frozen.remove(&key);
-                }
+                switch.finish_deferred(&(session, provider), &pending);
                 tracing::warn!(
                     %session, error = &*error, "could not resume a deferred account move"
                 );
             }
         });
+    }
+
+    pub(super) fn finish_deferred(
+        &self,
+        key: &(SessionId, ProviderId),
+        pending: &Arc<DeferredMove>,
+    ) {
+        let mut held = lock(&self.held_moves);
+        if let Some(groups) = held.frozen.get_mut(key) {
+            groups.retain(|group| !Arc::ptr_eq(&group.pending, pending));
+            if groups.is_empty() {
+                held.frozen.remove(key);
+            }
+        }
     }
 
     async fn resume_deferred(
@@ -159,7 +195,11 @@ impl AccountSwitch {
         let targets = lock(&self.held_moves)
             .frozen
             .get(&key)
-            .filter(|entry| Arc::ptr_eq(&entry.pending, pending))
+            .and_then(|groups| {
+                groups
+                    .iter()
+                    .find(|entry| Arc::ptr_eq(&entry.pending, pending))
+            })
             .map(|entry| entry.targets.clone());
         let Some(targets) = targets else {
             self.let_go_in_flight(Some(guard));
@@ -184,8 +224,8 @@ impl AccountSwitch {
             self.let_go_in_flight(Some(guard));
             return Ok(());
         }
-        lock(&self.held_moves).frozen.remove(&key);
         if followers.is_empty() {
+            self.finish_deferred(&key, pending);
             self.let_go_in_flight(Some(guard));
             return Ok(());
         }
@@ -201,7 +241,8 @@ impl AccountSwitch {
                 Some(guard),
                 hold,
                 MoveSource::Thaw {
-                    is_following: pending.intent.is_following(),
+                    session,
+                    pending: Arc::clone(pending),
                 },
             )
             .await;

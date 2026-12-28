@@ -69,10 +69,17 @@ impl QueueAdmission {
                 }
             }
         }
+        let sessions = &self.deps.provider_sessions;
         loop {
             let current = self.work_target(session_id).await?;
             expected.require_destination(&current)?;
-            let provider_account_id = current.launch.provider_account_id;
+            if current.awaiting_payer(sessions) {
+                sessions
+                    .wait_for_landing(session_id.into(), provider)
+                    .await?;
+                continue;
+            }
+            let provider_account_id = current.launch.provider_account_id.clone();
             let place = if driver.skill_resolve_starts_process()
                 && driver
                     // A cold command listing reads the account home independently
@@ -90,11 +97,12 @@ impl QueueAdmission {
             } else {
                 None
             };
-            let held = self
-                .deps
-                .provider_sessions
+            let held = sessions
                 .hold_start_account_free(session_id, provider.clone(), provider_account_id.clone())
                 .await?;
+            if current.awaiting_payer(sessions) {
+                continue;
+            }
             let current = self.work_target(session_id).await?;
             expected.require_destination(&current)?;
             if !held.covers(provider, &current.launch.provider_account_id) {

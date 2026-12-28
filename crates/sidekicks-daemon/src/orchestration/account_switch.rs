@@ -165,7 +165,7 @@ struct HeldMoves {
     // A destination can open before the brief commits its change of provider.
     hand_overs: HashMap<SessionId, SessionLead>,
     waiting_home: HashMap<ProviderId, follow::WaitingHome>,
-    frozen: HashMap<(SessionId, ProviderId), transfer::FrozenTargets>,
+    frozen: HashMap<(SessionId, ProviderId), Vec<transfer::FrozenTargets>>,
 }
 
 struct HeldMove {
@@ -230,7 +230,10 @@ struct Landing {
 
 enum MoveSource {
     Batch(MoveIntent),
-    Thaw { is_following: bool },
+    Thaw {
+        session: SessionId,
+        pending: Arc<transfer::DeferredMove>,
+    },
 }
 
 // What a switch moves once the mark stands on `to`.
@@ -378,7 +381,7 @@ impl AccountSwitch {
                         .map(|follower| follower.conversation.target.session_id)
                         .collect::<Vec<_>>();
                     moving.dedup();
-                    switch.select_home(&provider, &choice, guard.is_none().then_some(&plan));
+                    switch.select_home(&provider, &choice, Some(&plan));
                     let _unheard = answer.send(Ok((mark, moving)));
                     let intent = MoveIntent::Manual(Arc::downgrade(&choice));
                     let first_requests = if let Some(in_flight_guard) = guard {
@@ -512,7 +515,7 @@ impl AccountSwitch {
         }
     }
 
-    // The followers to move onto `provider`'s current account at the start, `None` where it has none.
+    // Follow the provider's current account at startup, if it has one.
     async fn plan_follow(
         &self,
         provider: ProviderId,
@@ -535,9 +538,8 @@ impl AccountSwitch {
         }))
     }
 
-    // The followers on `provider` that follow its current account and whose conversation neither runs
-    // on nor is being moved onto `to`, a conversation being moved by a switch held in its driver
-    // read as on the account it heads for. Log and skip unreadable followers.
+    // Select followers that still need this account. Compare pending conversations
+    // with the payer they are moving to. Log and skip unreadable followers.
     async fn read_targets(
         &self,
         provider: ProviderId,
@@ -608,11 +610,11 @@ impl AccountSwitch {
             }
         };
         let hold = self.locks.write(provider.clone()).await;
-        self.finish_home_wait(&provider, &intent);
         let Some(followers) = self
             .read_current_followers(provider.clone(), to.clone(), &intent, None)
             .await
         else {
+            self.finish_home_wait(&provider, &intent);
             drop(hold);
             self.let_go_in_flight(Some(in_flight_guard));
             return futures::future::ready(()).boxed();
@@ -719,12 +721,20 @@ impl AccountSwitch {
         hold: KeyWriteHold<'_, ProviderId>,
         source: MoveSource,
     ) -> BoxFuture<'static, ()> {
-        let (is_following, full_follow) = match source {
+        let (is_following, full_follow) = match &source {
             MoveSource::Batch(intent) => {
-                self.defer_frozen_moves(&mut plan, &actor, &intent);
+                self.defer_frozen_moves(&mut plan, &actor, intent);
                 (intent.is_following(), intent.is_following())
             }
-            MoveSource::Thaw { is_following } => (is_following, false),
+            MoveSource::Thaw { pending, .. } => (pending.intent.is_following(), false),
+        };
+        // Keep the prior signal until named moves own their targets. A new
+        // turn on an already open process may observe the handoff at any time.
+        let release_wait = || match &source {
+            MoveSource::Batch(intent) => self.finish_home_wait(&plan.provider, intent),
+            MoveSource::Thaw { session, pending } => {
+                self.finish_deferred(&(*session, plan.provider.clone()), pending);
+            }
         };
         let Some(legs) = self.deps.switch_legs.get(&plan.provider) else {
             if !plan.followers.is_empty() {
@@ -733,6 +743,7 @@ impl AccountSwitch {
                     "the provider moves no session between accounts, so its sessions stay"
                 );
             }
+            release_wait();
             drop(hold);
             self.let_go_in_flight(in_flight_guard);
             return futures::future::ready(()).boxed();
@@ -745,6 +756,7 @@ impl AccountSwitch {
                 .await;
         }
         let switch_number = self.hold_moves(&plan, full_follow);
+        release_wait();
         let SwitchPlan {
             provider,
             to,

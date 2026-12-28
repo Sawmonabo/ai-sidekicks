@@ -341,14 +341,9 @@ impl ProviderSessions {
             {
                 drop(hold);
                 drop(account_hold.take());
-                account_hold = Some(
-                    self.hold_start_account_free(
-                        session_id,
-                        leg.provider_name,
-                        leg.spawn_config.provider_account_id,
-                    )
-                    .await?,
-                );
+                account_hold = self
+                    .hold_lead_start(session_id, &lead, account.clone(), true)
+                    .await?;
                 continue;
             }
             return match self.relaunch(session_id, leg, relaunch, lead, None).await {
@@ -362,8 +357,11 @@ impl ProviderSessions {
                             .get()
                             .and_then(|hand| self.pending_continue(hand))
                     {
-                        tracing::warn!(%session_id, %run, error = &failure as &(dyn std::error::Error + 'static),
-                            "a held continuation remains unconfirmed after resume failed");
+                        tracing::warn!(
+                            %session_id, %run,
+                            error = &failure as &(dyn Error + 'static),
+                            "a held continuation remains unconfirmed after resume failed"
+                        );
                         return Ok(ResumedSession {
                             continuation: ContinueOutcome::Submitted(ContinueReceipt::Unconfirmed(
                                 run,
@@ -803,16 +801,16 @@ impl ProviderSessions {
         start_turn: Option<&dyn SessionStartTurn>,
     ) -> Result<SessionSleepState, ProviderSessionError> {
         let hold_account = || async {
-            let Some((_, leg)) = self.read_resume_source(session_id, None).await? else {
+            let Some((lead, leg)) = self.read_resume_source(session_id, None).await? else {
                 return Ok(None);
             };
-            self.hold_start_account_free(
+            self.hold_lead_start(
                 session_id,
-                leg.provider_name,
+                &lead,
                 leg.spawn_config.provider_account_id,
+                true,
             )
             .await
-            .map(Some)
         };
         loop {
             let account_hold = match start_turn {

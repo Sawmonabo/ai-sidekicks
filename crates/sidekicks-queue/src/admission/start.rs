@@ -33,6 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::QueueAdmission;
 use crate::error::QueueError;
+use crate::provider_session::ProviderSessions;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::send::{lead_runs, run_changed};
 
@@ -50,6 +51,15 @@ pub(crate) struct WorkTarget {
 }
 
 impl WorkTarget {
+    /// Only an unopened committed conversation can wait for its payer here.
+    /// A steer or hand-over may itself be needed for the driver to move.
+    pub(crate) fn awaiting_payer(&self, sessions: &ProviderSessions) -> bool {
+        self.committed
+            && self.pin.is_none()
+            && self.conversation.is_some()
+            && sessions.cold_lead_moving(self.launch.session_id, &self.provider)
+    }
+
     /// The first conversation can open while admission waits. An existing conversation
     /// cannot be replaced, and only following work can cross a payer change.
     pub(crate) fn require_destination(&self, current: &Self) -> Result<(), QueueError> {
@@ -301,13 +311,24 @@ impl QueueAdmission {
         let mut target = self.resolve_work_target(session_id, route).await?;
         loop {
             let provider = &target.provider;
+            if target.awaiting_payer(sessions) {
+                sessions
+                    .wait_for_landing(session_id.into(), provider)
+                    .await?;
+                let current = self.work_target(session_id).await?;
+                target.require_destination(&current)?;
+                target = current;
+                continue;
+            }
             let state = sessions
                 .session_process_state(session_id, driver.as_ref())
                 .await;
             let checked = driver.check_session_start(target.launch.clone()).await;
             let current = self.work_target(session_id).await?;
             target.require_destination(&current)?;
-            if current.launch.provider_account_id != target.launch.provider_account_id {
+            if current.launch.provider_account_id != target.launch.provider_account_id
+                || current.awaiting_payer(sessions)
+            {
                 target = current;
                 continue;
             }

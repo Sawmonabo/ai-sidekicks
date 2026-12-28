@@ -70,7 +70,7 @@ impl ProviderSessions {
     ) -> Result<Option<WorkTarget>, QueueError> {
         let session_id = expected.launch.session_id;
         let provider = &expected.provider;
-        let (account, _start, current) = canceled
+        let (account, _start, pending, current) = canceled
             .run_until_cancelled(async {
                 let account = self
                     .hold_start_account_free(
@@ -80,16 +80,17 @@ impl ProviderSessions {
                     )
                     .await?;
                 let start = self.hold_start(session_id).await?;
+                let pending = expected.awaiting_payer(self);
                 let current = admission.work_target(session_id).await?;
                 expected.require_destination(&current)?;
-                Ok::<_, QueueError>((account, start, current))
+                Ok::<_, QueueError>((account, start, pending, current))
             })
             .await
             .ok_or(QueueError::Stopped)??;
         if canceled.is_cancelled() {
             return Err(QueueError::Stopped);
         }
-        if !account.covers(provider, &current.launch.provider_account_id) {
+        if pending || !account.covers(provider, &current.launch.provider_account_id) {
             return Ok(Some(current));
         }
         if &current != expected {

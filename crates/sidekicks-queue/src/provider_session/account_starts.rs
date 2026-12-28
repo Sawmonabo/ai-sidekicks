@@ -9,6 +9,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -16,6 +17,7 @@ use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_session::run::agent::SessionLead;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
+use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::ProviderSessions;
 use super::errors::ProviderSessionError;
@@ -85,6 +87,26 @@ impl StartAccountHold<'_> {
 }
 
 impl ProviderSessions {
+    /// Before a conversation exists, use its explicit pin or the current account.
+    /// Fails on a read error or a missing default.
+    pub(super) async fn first_account(
+        &self,
+        lead: &SessionLead,
+    ) -> Result<ProviderAccountId, ProviderSessionError> {
+        if let Some(pin) = &lead.binding.provider_account_id {
+            return Ok(pin.clone());
+        }
+        let provider = lead.binding.provider_name.clone();
+        self.deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, ProviderSessionError>(
+                    select_current_account(reader, &provider)?.into_required()?,
+                )
+            })
+            .await
+    }
+
     /// The caller holds the lead's switch lock until the delivery settles.
     pub fn watch_hand_over(
         &self,
@@ -116,6 +138,9 @@ impl ProviderSessions {
         provider: &ProviderId,
     ) -> Result<(), ProviderSessionError> {
         while let Some(mut pending) = self.pending_move(target, provider) {
+            // A remote or still-frozen session cannot start here. Its deferred
+            // move may never come back to this machine.
+            self.refuse_ended(target.session_id).await?;
             tokio::select! {
                 _ = pending.changed() => {}
                 () = self.deps.stop.cancelled() => {
@@ -124,6 +149,41 @@ impl ProviderSessions {
             }
         }
         Ok(())
+    }
+
+    /// A cold lead can become writable before the switch takes its deferred
+    /// move. Return no hold after a wait so the caller rereads the actual payer.
+    /// Live turns and an uncommitted brief may be needed to finish the move.
+    /// Fails if the session ends, the credentials are unavailable or shutdown starts.
+    pub(super) async fn hold_lead_start(
+        &self,
+        session_id: SessionId,
+        lead: &SessionLead,
+        account: ProviderAccountId,
+        resuming: bool,
+    ) -> Result<Option<StartAccountHold<'_>>, ProviderSessionError> {
+        let provider = &lead.binding.provider_name;
+        let pending = || {
+            resuming
+                && lead.binding.provider_account_id.is_none()
+                && self.cold_lead_moving(session_id, provider)
+        };
+        if !pending() {
+            let hold = self
+                .hold_start_account_free(session_id, provider.clone(), account)
+                .await?;
+            // The provider reader now excludes registration of another move.
+            if !pending() {
+                return Ok(Some(hold));
+            }
+        }
+        self.wait_for_landing(session_id.into(), provider).await?;
+        Ok(None)
+    }
+
+    /// A live turn uses the driver's boundary and can itself owe an answer.
+    pub(crate) fn cold_lead_moving(&self, session_id: SessionId, provider: &ProviderId) -> bool {
+        !self.is_opened(session_id) && self.pending_move(session_id.into(), provider).is_some()
     }
 
     /// Waits for the session to finish moving or closing, unless shutdown cancels the start.

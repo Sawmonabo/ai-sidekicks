@@ -25,7 +25,6 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_platforms::Spawner;
-use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -55,7 +54,7 @@ use sidekicks_session::run::stored_leg::{read_agent_leg, returning_payer};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
-use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
@@ -365,6 +364,18 @@ impl ProviderSessions {
                 self.require_writer(session_id, WriterRead::Current).await?;
             }
             if !is_fresh && opened_provider.as_ref() == Some(provider) {
+                // A canceled capture can return a still-open idle process. Its
+                // next turn waits for the switch, never a live turn's answer
+                // or the brief that must settle before the switch can run.
+                if matches!(opening, Some(OpeningTarget::Admitted(_)))
+                    && lead.binding.provider_account_id.is_none()
+                    && self.pending_move(session_id.into(), provider).is_some()
+                {
+                    drop(hold);
+                    drop(account_hold.take());
+                    self.wait_for_landing(session_id.into(), provider).await?;
+                    continue;
+                }
                 return self.check_reviewed(session_id, None).await;
             }
             let leg = if is_fresh {
@@ -406,10 +417,10 @@ impl ProviderSessions {
             {
                 drop(hold);
                 drop(account_hold.take());
-                account_hold = Some(
-                    self.hold_start_account_free(session_id, provider.clone(), account)
-                        .await?,
-                );
+                let resuming = !hand_over && leg.is_some();
+                account_hold = self
+                    .hold_lead_start(session_id, &lead, account, resuming)
+                    .await?;
                 continue;
             }
             if let Some(target) = &leg {
@@ -656,24 +667,6 @@ impl ProviderSessions {
             )
             .await?;
         Ok((binding.id, lead))
-    }
-
-    async fn first_account(
-        &self,
-        lead: &SessionLead,
-    ) -> Result<ProviderAccountId, ProviderSessionError> {
-        if let Some(pin) = &lead.binding.provider_account_id {
-            return Ok(pin.clone());
-        }
-        let provider = lead.binding.provider_name.clone();
-        self.deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, ProviderSessionError>(
-                    select_current_account(reader, &provider)?.into_required()?,
-                )
-            })
-            .await
     }
 
     /// Composes a process on the supplied binding and account, using the opening's project.

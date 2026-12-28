@@ -60,7 +60,7 @@ pub(super) enum MoveIntent {
 
 impl MoveIntent {
     /// The choice that must still be current after waiting for the account.
-    fn choice(&self) -> &Weak<DefaultChoice> {
+    pub(super) fn choice(&self) -> &Weak<DefaultChoice> {
         match self {
             Self::Manual(choice)
             | Self::Removal(choice)
@@ -122,12 +122,16 @@ impl AccountSwitch {
         waiting: Option<&SwitchPlan>,
     ) {
         let mut held = lock(&self.held_moves);
+        // A new explicit choice supersedes the previous one even if the new
+        // account is still signing in, or the choice moves nobody.
+        held.frozen.retain(|(_, id), _| id != provider);
         held.waiting_home.remove(provider);
         if let Some(plan) = waiting {
+            // A transfer can hand a conversation back before sign-in finishes.
+            // Keep its start waiting until the switch can reread ownership.
             let targets = plan
                 .followers
                 .iter()
-                .filter(|candidate| candidate.ownership.is_some())
                 .map(|candidate| candidate.conversation.target)
                 .collect();
             held.waiting_home.insert(
@@ -420,7 +424,7 @@ impl SessionAccountStarts for SwitchAccountStarts {
         if let Some(wait) = held
             .frozen
             .get(&(target.session_id, provider.clone()))
-            .and_then(|frozen| frozen.pending_move(target))
+            .and_then(|groups| groups.iter().find_map(|group| group.pending_move(target)))
         {
             return Some(wait);
         }
