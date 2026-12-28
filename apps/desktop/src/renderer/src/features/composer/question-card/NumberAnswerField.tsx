@@ -5,6 +5,7 @@
 
 import { useId, useState } from "react";
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import type { QuestionDraft } from "./hooks/useQuestionDrafts.js";
 import type { QuestionPrompt } from "@ai-sidekicks/contracts/question";
 
@@ -63,9 +64,14 @@ export function NumberAnswerField(props: NumberAnswerFieldProps): React.JSX.Elem
         )}
       </span>
       {showIssue ? (
-        <p id={issueId} className="meridian-input-ask__issue">
-          {issue}
-        </p>
+        <AnnouncedLine
+          element="p"
+          id={issueId}
+          className="meridian-input-ask__issue"
+          words={issue}
+          politeness="assertive"
+          attempt={props.attempts}
+        />
       ) : null}
     </div>
   );

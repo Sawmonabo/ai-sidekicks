@@ -226,25 +226,27 @@ describe("a number question", () => {
         delivery={UNSENT_ANSWER_DELIVERY}
         onAnswer={(answers) => sent.push(answers)}
       />,
+      { wrapper: LiveAnnouncerProvider },
     );
-    const field = within(container).getByRole<HTMLInputElement>("spinbutton", {
+    const section = questionSection(container, 0);
+    const field = within(section).getByRole<HTMLInputElement>("spinbutton", {
       name: "How many slides?",
     });
-    expect(container.querySelector(".meridian-input-ask__unit")?.textContent).toBe("slides");
-    expect(container.textContent).not.toContain("Something else…");
+    expect(section.querySelector(".meridian-input-ask__unit")?.textContent).toBe("slides");
+    expect(section.textContent).not.toContain("Something else…");
 
     fireEvent.input(field, { target: { value: "3" } });
     // What the platform's number field reports for text it cannot read: no value, a bad input.
     readsAsBadInput(field, true);
     fireEvent.input(field, { target: { value: "" } });
     fireEvent.click(answerButton(container));
-    expect(container.textContent).toContain("That is not a number");
+    expect(section.textContent).toContain("That is not a number");
     expect(sent).toStrictEqual([]);
 
     readsAsBadInput(field, false);
     fireEvent.input(field, { target: { value: "12" } });
     fireEvent.click(answerButton(container));
-    expect(container.textContent).not.toContain("That is not a number");
+    expect(section.textContent).not.toContain("That is not a number");
     expect(sent).toStrictEqual([[{ kind: "typed", text: "12" }]]);
   });
 });
