@@ -44,15 +44,9 @@ pub(super) fn register_request_methods(
         ($method:ty,$request:ty,$operation:ident) => {{
             let service = Arc::clone(mutations);
             registry.register::<$method, _>(
-                move |request: $request, _context: HandlerContext| {
+                move |request: $request, context: HandlerContext| {
                     let service = Arc::clone(&service);
-                    async move {
-                        service
-                            .$operation(request)
-                            .await
-                            .map_err(HandlerError::Refused)
-                    }
-                    .boxed()
+                    async move { service.$operation(request, context.cancellation).await }.boxed()
                 },
             )?;
         }};
@@ -77,16 +71,16 @@ pub(super) fn register_request_methods(
 
     let sign_in_commands = Arc::clone(sign_ins);
     registry.register::<McpServerSignIn, _>(
-        move |request: McpServerSignInRequest, _context: HandlerContext| {
+        move |request: McpServerSignInRequest, context: HandlerContext| {
             let sign_ins = Arc::clone(&sign_in_commands);
-            async move { sign_ins.sign_in(request).await }.boxed()
+            async move { sign_ins.sign_in(request, context.cancellation).await }.boxed()
         },
     )?;
     let sign_out_commands = Arc::clone(sign_ins);
     registry.register::<McpServerSignOut, _>(
-        move |request: McpServerSignOutRequest, _context: HandlerContext| {
+        move |request: McpServerSignOutRequest, context: HandlerContext| {
             let sign_ins = Arc::clone(&sign_out_commands);
-            async move { sign_ins.sign_out(request).await }.boxed()
+            async move { sign_ins.sign_out(request, context.cancellation).await }.boxed()
         },
     )
 }

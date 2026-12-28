@@ -10,12 +10,13 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::test_registry::first_provider;
+use tokio_util::sync::CancellationToken;
 
 use super::{McpCommand, McpCommandAnswer};
 use crate::binding::store::McpBindingKey;
 use crate::mutation::receipts::McpIntentReceipt;
 use crate::mutation::receipts::tests::idempotency_key;
-use crate::mutation::service::tests::{Fixture, user_binding_ref};
+use crate::mutation::service::tests::{Fixture, code, user_binding_ref};
 /// The address a sign-in serves, which its receipt never keeps.
 const AUTHORIZATION_URL: &str = "https://auth.example.test/a";
 
@@ -61,7 +62,8 @@ async fn a_command_runs_once_per_key_and_replays_what_it_saved(
     let fixture = Fixture::new(vec![Arc::new(MockProviderDriver::new())], None).await;
     let (key, acts) = (idempotency_key(), Arc::new(AtomicUsize::new(0)));
     let request = sign_in_request(&key, "docs");
-    let answered = |answer: Result<Value, HandlerError>| answer.map_err(|error| code(&Err(error)));
+    let answered =
+        |answer: Result<Value, HandlerError>| answer.map_err(|error| code::<Value>(&Err(error)));
 
     let first = sign_in(&fixture, &key, &request, &acts, acted).await;
     let retry = sign_in(&fixture, &key, &request, &acts, acted).await;
@@ -100,14 +102,6 @@ async fn a_pending_command_key_conflicts_without_expiring_its_receipt() {
     assert_eq!(fixture.receipt_status(&key).as_deref(), Some("pending"));
 }
 
-/// The code a command's call was refused with, `None` where it was served or faulted.
-fn code(answer: &Result<Value, HandlerError>) -> Option<RefusalCode> {
-    match answer {
-        Err(HandlerError::Refused(refusal)) => Some(refusal.code),
-        Ok(_) | Err(HandlerError::Internal(_) | HandlerError::Canceled) => None,
-    }
-}
-
 /// A sign-in request under `key` naming the server `name`; the runner reads it only for its
 /// digest.
 fn sign_in_request(key: &ClientUuid, name: &str) -> Value {
@@ -129,10 +123,17 @@ async fn sign_in(
 ) -> Result<Value, HandlerError> {
     fixture
         .service
-        .run_command(McpCommand::SignIn, key, request, &docs(), || async {
-            acts.fetch_add(1, Ordering::SeqCst);
-            acted.answer()
-        })
+        .run_command(
+            McpCommand::SignIn,
+            key,
+            request,
+            &docs(),
+            CancellationToken::new(),
+            || async {
+                acts.fetch_add(1, Ordering::SeqCst);
+                acted.answer()
+            },
+        )
         .await
 }
 

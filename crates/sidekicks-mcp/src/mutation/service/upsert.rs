@@ -6,11 +6,12 @@ use sidekicks_contracts::mcp::server::requests::{
     McpServerMutationResponse, McpServerUpsertRequest,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::mcp_server::write::{
     McpSecretMembers, McpServerEntry, McpServerObservedEntry, McpServerWrite, McpWriteFailureWords,
 };
 use std::error::Error;
+use tokio_util::sync::CancellationToken;
 
 use super::{
     McpMutationService, McpMutationStart, McpOperation, McpReceiptOperation, before_digest,
@@ -30,7 +31,8 @@ impl McpMutationService {
     pub async fn upsert(
         &self,
         request: McpServerUpsertRequest,
-    ) -> Result<McpServerMutationResponse, DomainError> {
+        cancellation: CancellationToken,
+    ) -> Result<McpServerMutationResponse, HandlerError> {
         let binding = request.binding();
         let writable = request.writable_binding();
         let (idempotency_key, config, keep_env, keep_headers, keep_url, has_secret_args) =
@@ -71,9 +73,10 @@ impl McpMutationService {
                 ),
             };
         let operation = McpOperation::Upsert;
-        let (receipt_key, request_digest, _hold) = match self
+        let admission = match self
             .start(
                 McpReceiptOperation::Mutation(operation),
+                cancellation,
                 idempotency_key,
                 &request,
                 &binding,
@@ -81,17 +84,8 @@ impl McpMutationService {
             .await?
         {
             McpMutationStart::Answered(answer) => return response_of(answer),
-            McpMutationStart::Fresh {
-                receipt_key,
-                request_digest,
-                hold,
-            } => (receipt_key, request_digest, hold),
+            McpMutationStart::Fresh(admission) => admission,
         };
-        let _binding_hold = self
-            .parts
-            .binding_locks
-            .acquire(McpBindingKey::of(&binding))
-            .await;
         let read = self.parts.read_declarations(&binding).await?;
         if let Some(declaration) = read
             .declarations
@@ -136,14 +130,20 @@ impl McpMutationService {
             )?;
         }
         let key = McpBindingKey::of(&binding);
-        let after_digest = digest_entry(&receipt_key, idempotency_key, &key, &entry)?;
+        let after_digest = digest_entry(&admission.receipt_key, idempotency_key, &key, &entry)?;
         let intent = McpIntentReceipt {
             idempotency_key: idempotency_key.clone(),
             operation: operation.method().to_owned(),
             selection_digest: None,
-            before_digest: before_digest(&receipt_key, idempotency_key, &key, &before, &binding)?,
+            before_digest: before_digest(
+                &admission.receipt_key,
+                idempotency_key,
+                &key,
+                &before,
+                &binding,
+            )?,
             binding: key,
-            request_digest,
+            request_digest: admission.request_digest,
             after_digest: Some(after_digest),
             wanted_enabled: None,
             project_root: None,
@@ -163,7 +163,7 @@ impl McpMutationService {
         };
         let answer = self
             .parts
-            .write_and_settle(operation, driver, intent, &receipt_key, write, before)
+            .write_and_settle(operation, driver, intent, &admission, write, before)
             .await?;
         response_of(answer)
     }

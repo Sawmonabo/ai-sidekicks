@@ -19,6 +19,7 @@ use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::credential_store::test_keychain::test_keychain;
 use tempfile::TempDir;
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use super::OwedSignOuts;
 use crate::mutation::receipts::tests::idempotency_key;
@@ -83,7 +84,10 @@ async fn removing_a_binding_signs_its_server_out_only_when_it_was_the_last(
 
     let removed = removal
         .mutations
-        .delete(delete(&first_provider(), &idempotency_key(), "docs"))
+        .delete(
+            delete(&first_provider(), &idempotency_key(), "docs"),
+            CancellationToken::new(),
+        )
         .await;
 
     assert!(removed.is_ok(), "the removal lands");
@@ -120,7 +124,10 @@ async fn a_refused_keychain_leaves_the_removal_landed_and_its_sign_out_owed() {
 
     let removed = removal
         .mutations
-        .delete(delete(&first_provider(), &idempotency_key(), "docs"))
+        .delete(
+            delete(&first_provider(), &idempotency_key(), "docs"),
+            CancellationToken::new(),
+        )
         .await;
 
     assert!(removed.is_ok(), "the removal lands");
@@ -159,7 +166,10 @@ async fn a_remaining_binding_whose_address_no_longer_reads_keeps_the_sign_in() {
 
     let removed = removal
         .mutations
-        .delete(delete(&first_provider(), &idempotency_key(), "docs"))
+        .delete(
+            delete(&first_provider(), &idempotency_key(), "docs"),
+            CancellationToken::new(),
+        )
         .await;
 
     assert!(removed.is_ok(), "the removal lands");
@@ -359,10 +369,10 @@ async fn a_removal_landing_during_a_scan_keeps_its_record_for_its_own_settle() {
     let outside = removal.owed.settle_after_request();
     let landing = async {
         scan_reached.notified().await;
-        let removed =
-            removal
-                .mutations
-                .delete(delete(&first_provider(), &idempotency_key(), "docs"));
+        let removed = removal.mutations.delete(
+            delete(&first_provider(), &idempotency_key(), "docs"),
+            CancellationToken::new(),
+        );
         let releasing = async {
             hook_written.notified().await;
             release.notify_one();
@@ -441,9 +451,10 @@ async fn a_removal_released_during_an_earlier_settles_scan_still_signs_out() {
     )
     .await;
 
-    let removed = removal
-        .mutations
-        .delete(delete(&first_provider(), &idempotency_key(), "docs"));
+    let removed = removal.mutations.delete(
+        delete(&first_provider(), &idempotency_key(), "docs"),
+        CancellationToken::new(),
+    );
     let earlier = async {
         write_reached.notified().await;
         is_armed.store(true, std::sync::atomic::Ordering::SeqCst);

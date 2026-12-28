@@ -17,6 +17,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::HandlerError;
+use tokio_util::sync::CancellationToken;
 
 use super::{McpMutationService, McpMutationStart, McpReceiptOperation};
 use crate::binding::store::McpBindingKey;
@@ -64,15 +65,17 @@ impl McpMutationService {
         idempotency_key: &ClientUuid,
         request: &impl Serialize,
         binding: &McpServerBindingRef,
+        cancellation: CancellationToken,
         act: Act,
     ) -> Result<Value, HandlerError>
     where
         Act: FnOnce() -> ActFuture,
         ActFuture: Future<Output = Result<McpCommandAnswer, HandlerError>>,
     {
-        let (request_digest, _hold) = match self
+        let admission = match self
             .start(
                 McpReceiptOperation::Command(command),
+                cancellation,
                 idempotency_key,
                 request,
                 binding,
@@ -80,18 +83,14 @@ impl McpMutationService {
             .await?
         {
             McpMutationStart::Answered(answer) => return Ok(answer),
-            McpMutationStart::Fresh {
-                request_digest,
-                hold,
-                ..
-            } => (request_digest, hold),
+            McpMutationStart::Fresh(admission) => admission,
         };
         let receipts = &self.parts.receipts;
         let intent = McpIntentReceipt {
             idempotency_key: idempotency_key.clone(),
             operation: command.method().to_owned(),
             binding: McpBindingKey::of(binding),
-            request_digest,
+            request_digest: admission.request_digest,
             selection_digest: None,
             before_digest: None,
             after_digest: None,
@@ -100,14 +99,7 @@ impl McpMutationService {
             tool_change: None,
             has_secret_args: None,
         };
-        // Order different presses on this binding before a slow declaration read can
-        // overtake sign-out or an edit. The command ends before the browser returns.
-        let _binding_hold = self
-            .parts
-            .binding_locks
-            .acquire(intent.binding.clone())
-            .await;
-        receipts.begin(&intent).await.map_err(store_unavailable)?;
+        admission.begin(&intent).await?;
         match act().await {
             Ok(McpCommandAnswer { served, saved }) => {
                 receipts

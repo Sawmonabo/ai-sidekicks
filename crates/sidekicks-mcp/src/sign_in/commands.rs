@@ -15,6 +15,7 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::mcp_server::read::McpNativeSignInState;
+use tokio_util::sync::CancellationToken;
 
 use crate::errors::McpRefusal;
 use crate::mutation::service::command::{McpCommand, McpCommandAnswer};
@@ -65,35 +66,43 @@ impl McpSignInCommands {
     pub async fn sign_in(
         &self,
         request: McpServerSignInRequest,
+        cancellation: CancellationToken,
     ) -> Result<McpServerSignInResponse, HandlerError> {
         let binding = request.binding();
         let (key, observed) = request.press();
         let answer = self
             .mutations
-            .run_command(McpCommand::SignIn, key, &request, &binding, || async {
-                let read = self.targets.read(&binding, key.clone(), observed).await?;
-                let authorization_url = if read.target.source.native {
-                    self.sign_ins
-                        .launch_native(&read.target, &read.provider_accounts)
-                        .await?
-                } else {
-                    self.note_declared(&read.target).await;
-                    self.sign_ins
-                        .launch(&read.target, &read.scopes, &read.provider_accounts)
-                        .await?
-                };
-                Ok(McpCommandAnswer {
-                    served: response_value(&McpServerSignInResponse {
-                        authorization_url: Some(authorization_url),
-                    }),
-                    saved: response_value(&McpServerSignInResponse {
-                        authorization_url: None,
-                    }),
-                })
-            })
+            .run_command(
+                McpCommand::SignIn,
+                key,
+                &request,
+                &binding,
+                cancellation,
+                || async {
+                    let read = self.targets.read(&binding, key.clone(), observed).await?;
+                    let authorization_url = if read.target.source.native {
+                        self.sign_ins
+                            .launch_native(&read.target, &read.provider_accounts)
+                            .await?
+                    } else {
+                        self.note_declared(&read.target).await;
+                        self.sign_ins
+                            .launch(&read.target, &read.scopes, &read.provider_accounts)
+                            .await?
+                    };
+                    Ok(McpCommandAnswer {
+                        served: response_value(&McpServerSignInResponse {
+                            authorization_url: Some(authorization_url),
+                        }),
+                        saved: response_value(&McpServerSignInResponse {
+                            authorization_url: None,
+                        }),
+                    })
+                },
+            )
             .await;
         self.owed.start_settle();
-        response_of(answer?).map_err(HandlerError::Refused)
+        response_of(answer?)
     }
 
     /// Signs out of the server `request`'s binding reaches once per key, answering `{}`, and a
@@ -105,69 +114,77 @@ impl McpSignInCommands {
     pub async fn sign_out(
         &self,
         request: McpServerSignOutRequest,
+        cancellation: CancellationToken,
     ) -> Result<EmptyPayload, HandlerError> {
         let binding = request.binding();
         let (key, observed) = request.press();
         let answer = self
             .mutations
-            .run_command(McpCommand::SignOut, key, &request, &binding, || async {
-                let driver = self.sign_ins.providers.lookup(binding.provider())?;
-                let (declaration, candidates, accounts) = self
-                    .targets
-                    .find_declaration(&binding, SignInRead::Command(observed))
-                    .await?;
-                if let Some(state) = declaration.native_sign_in() {
-                    if state != McpNativeSignInState::Revocable {
-                        return Err(HandlerError::Refused(
-                            McpRefusal::ServerSignInUnsupported {
-                                binding: Box::new(binding.clone()),
-                                reason: McpServerSignInUnsupportedReason::NoProviderFlow,
-                            }
-                            .into(),
-                        ));
-                    }
-                    let (account, native) = super::server::authority::native_flow(
-                        &driver,
-                        &binding,
-                        &candidates,
-                        accounts.get(binding.provider()),
-                    )?;
-                    self.sign_ins.end_native_flow(&binding, &account).await;
-                    native.sign_out_native(account, binding.clone()).await?;
-                    driver.reread_live_mcp_statuses().await;
-                } else {
-                    let address = self
+            .run_command(
+                McpCommand::SignOut,
+                key,
+                &request,
+                &binding,
+                cancellation,
+                || async {
+                    let driver = self.sign_ins.providers.lookup(binding.provider())?;
+                    let (declaration, candidates, accounts) = self
                         .targets
-                        .read_sign_out_address(&declaration, &candidates, &accounts)
+                        .find_declaration(&binding, SignInRead::Command(observed))
                         .await?;
-                    let digest = self
-                        .owed
-                        .sign_out_digest(&binding, address.as_ref())
-                        .await
-                        .map_err(|error| HandlerError::Refused(McpRefusal::from(error).into()))?
-                        .ok_or_else(|| {
-                            HandlerError::Refused(
+                    if let Some(state) = declaration.native_sign_in() {
+                        if state != McpNativeSignInState::Revocable {
+                            return Err(HandlerError::Refused(
                                 McpRefusal::ServerSignInUnsupported {
                                     binding: Box::new(binding.clone()),
-                                    reason: McpServerSignInUnsupportedReason::AddressUnreadable,
+                                    reason: McpServerSignInUnsupportedReason::NoProviderFlow,
                                 }
                                 .into(),
-                            )
-                        })?;
-                    self.sign_ins
-                        .sign_out(&binding, &digest)
-                        .await
-                        .map_err(|refusal| HandlerError::Refused(refusal.into()))?;
-                }
-                let signed_out = response_value(&EmptyPayload {});
-                Ok(McpCommandAnswer {
-                    served: signed_out.clone(),
-                    saved: signed_out,
-                })
-            })
+                            ));
+                        }
+                        let (account, native) = super::server::authority::native_flow(
+                            &driver,
+                            &binding,
+                            &candidates,
+                            accounts.get(binding.provider()),
+                        )?;
+                        self.sign_ins.end_native_flow(&binding, &account).await;
+                        native.sign_out_native(account, binding.clone()).await?;
+                        driver.reread_live_mcp_statuses().await;
+                    } else {
+                        let address = self
+                            .targets
+                            .read_sign_out_address(&declaration, &candidates, &accounts)
+                            .await?;
+                        let digest = self
+                            .owed
+                            .sign_out_digest(&binding, address.as_ref())
+                            .await
+                            .map_err(|error| HandlerError::Refused(McpRefusal::from(error).into()))?
+                            .ok_or_else(|| {
+                                HandlerError::Refused(
+                                    McpRefusal::ServerSignInUnsupported {
+                                        binding: Box::new(binding.clone()),
+                                        reason: McpServerSignInUnsupportedReason::AddressUnreadable,
+                                    }
+                                    .into(),
+                                )
+                            })?;
+                        self.sign_ins
+                            .sign_out(&binding, &digest)
+                            .await
+                            .map_err(|refusal| HandlerError::Refused(refusal.into()))?;
+                    }
+                    let signed_out = response_value(&EmptyPayload {});
+                    Ok(McpCommandAnswer {
+                        served: signed_out.clone(),
+                        saved: signed_out,
+                    })
+                },
+            )
             .await;
         self.owed.start_settle();
-        response_of(answer?).map_err(HandlerError::Refused)
+        response_of(answer?)
     }
 
     // Keeps the address `target` reached as its binding's last declared one, so a press after the
@@ -216,7 +233,7 @@ command_request!(McpServerSignInRequest, McpServerSignOutRequest);
 pub(super) fn follow_sign_ins(
     custody: &super::credential_store::SignInCustody,
     providers: Arc<sidekicks_provider::driver::registry::ProviderRegistry>,
-    stop: tokio_util::sync::CancellationToken,
+    stop: CancellationToken,
 ) {
     let mut changes = custody.signed_in_servers();
     tokio::spawn(async move {

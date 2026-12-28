@@ -9,9 +9,11 @@ use sidekicks_contracts::approval::RememberedRuleId;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::requests::{McpServerDeleteRequest, McpServerDeleteResponse};
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::write::{McpServerObservedEntry, McpServerWrite};
 use sidekicks_store::database::statement::WriteStatement;
+use tokio_util::sync::CancellationToken;
 
 use super::removal_sign_out::McpRemovalSignOutHold;
 use super::{
@@ -235,7 +237,8 @@ impl McpMutationService {
     pub async fn delete(
         &self,
         request: McpServerDeleteRequest,
-    ) -> Result<McpServerDeleteResponse, DomainError> {
+        cancellation: CancellationToken,
+    ) -> Result<McpServerDeleteResponse, HandlerError> {
         let binding = request.binding();
         let writable = request.writable_binding();
         let (McpServerDeleteRequest::User {
@@ -251,9 +254,10 @@ impl McpMutationService {
             ..
         }) = &request;
         let operation = McpOperation::Delete;
-        let (receipt_key, request_digest, _hold) = match self
+        let admission = match self
             .start(
                 McpReceiptOperation::Mutation(operation),
+                cancellation,
                 idempotency_key,
                 &request,
                 &binding,
@@ -261,17 +265,8 @@ impl McpMutationService {
             .await?
         {
             McpMutationStart::Answered(answer) => return response_of(answer),
-            McpMutationStart::Fresh {
-                receipt_key,
-                request_digest,
-                hold,
-            } => (receipt_key, request_digest, hold),
+            McpMutationStart::Fresh(admission) => admission,
         };
-        let _binding_hold = self
-            .parts
-            .binding_locks
-            .acquire(McpBindingKey::of(&binding))
-            .await;
         let read = self.parts.read_declarations(&binding).await?;
         let check = McpMutationCheck::Remove { binding: &writable };
         check_mutation(
@@ -282,6 +277,7 @@ impl McpMutationService {
         )?;
         let driver = self.parts.driver(&binding)?;
         let before = observe_before(driver, &binding).await?;
+        admission.check()?;
         let owed = match &self.removal_sign_out {
             Some(removal_sign_out) => {
                 let declaration = read
@@ -302,9 +298,15 @@ impl McpMutationService {
             idempotency_key: idempotency_key.clone(),
             operation: operation.method().to_owned(),
             selection_digest: None,
-            before_digest: before_digest(&receipt_key, idempotency_key, &key, &before, &binding)?,
+            before_digest: before_digest(
+                &admission.receipt_key,
+                idempotency_key,
+                &key,
+                &before,
+                &binding,
+            )?,
             binding: key,
-            request_digest,
+            request_digest: admission.request_digest,
             after_digest: None,
             wanted_enabled: None,
             project_root: None,
@@ -314,7 +316,7 @@ impl McpMutationService {
         let write = McpServerWrite::Remove { binding: writable };
         let answer = self
             .parts
-            .write_and_settle(operation, driver, intent, &receipt_key, write, before)
+            .write_and_settle(operation, driver, intent, &admission, write, before)
             .await;
         drop(owed);
         if let Some(removal_sign_out) = &self.removal_sign_out {

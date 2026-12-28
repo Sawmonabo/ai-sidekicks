@@ -204,9 +204,15 @@ impl From<SignInLaunchError> for HandlerError {
     /// answers.
     fn from(error: SignInLaunchError) -> Self {
         match error {
-            SignInLaunchError::Refused(refusal) => Self::Refused(refusal.into()),
+            SignInLaunchError::Refused(refusal) => Self::from(refusal),
             SignInLaunchError::Provider(driver_error) => Self::from(driver_error),
         }
+    }
+}
+
+impl From<McpRefusal> for HandlerError {
+    fn from(refusal: McpRefusal) -> Self {
+        Self::Refused(refusal.into())
     }
 }
 

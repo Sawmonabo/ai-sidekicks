@@ -3,7 +3,7 @@
 //! receipt, checks the mutation against what the provider declares, writes its receipt `pending`,
 //! then writes the provider's config and settles the receipt by what the config holds afterwards,
 //! committing the binding's rows in the receipt's own write. A switch the daemon keeps is committed
-//! with no provider call. Each committed change sends `mcp.server.config.changed` for its binding.
+//! before its live pass. Each committed change sends `mcp.server.config.changed` for its binding.
 //! The sign-in and sign-out commands take the same key, lock and saved check, and a command's
 //! receipt a stop left `pending` is expired, since a command writes no config to settle against.
 //! A removal owes its server's sign-out before its write and settles it once the write answers.
@@ -29,6 +29,7 @@ use sidekicks_contracts::mcp::server::{McpApplicationGrade, McpServerBindingRef}
 use sidekicks_contracts::method::Method;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -38,7 +39,7 @@ use sidekicks_provider::driver::mcp_server::write::{
     McpWriteFailureWords,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
-use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::credential_store::SecretKeychain;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
@@ -51,7 +52,7 @@ use crate::inventory_service::{McpInventoryService, McpProviderDeclarations, fai
 use crate::mutation::receipt_key::{MCP_RECEIPT_KEY_STATEMENT_CAPACITY, McpReceiptKeys};
 use crate::mutation::receipts::{
     MCP_MUTATION_RECEIPTS_STATEMENT_CAPACITY, McpIntentReceipt, McpMutationReceipts,
-    McpReceiptDigest, McpReceiptKey, McpSavedCheck,
+    McpReceiptDigest, McpReceiptKey,
 };
 use crate::mutation::reconciler::McpIntentSettlement;
 use crate::mutation::saved_answer::McpSavedAnswer;
@@ -59,11 +60,12 @@ use crate::mutation::service::command::{McpCommand, McpCommandSettler};
 use crate::mutation::service::removal_sign_out::McpRemovalSignOut;
 use crate::mutation::settle::{
     McpIntentSettler, McpIntentSettlers, McpLandedCommit, McpPendingSettle, apply_settlement,
-    commit_refusal, observe_settlement, rebuilt_binding, saved_value, store_unavailable,
+    commit_refusal, observe_settlement, rebuilt_binding, saved_value,
 };
 use crate::mutation::write_refusal::mcp_refusal_of_write;
 use crate::status::notices::McpNoticeBoard;
 
+mod admission;
 pub(crate) mod command;
 mod delete;
 pub mod removal_sign_out;
@@ -71,6 +73,7 @@ mod switch;
 mod tool_override;
 mod upsert;
 
+use admission::{McpAdmission, McpMutationStart};
 pub use delete::{McpProjectRule, McpRemoval, McpRemovalRules, McpRuleRemoval};
 
 /// The distinct statements the mutation service keeps prepared on each read connection: its
@@ -178,22 +181,6 @@ enum McpReceiptOperation {
     Command(McpCommand),
 }
 
-/// How a mutation goes on once its idempotency key is held: answered from its receipt, or run
-/// fresh under the hold.
-enum McpMutationStart<'lock> {
-    /// The receipt answered: its saved answer, or its pending change settled.
-    Answered(Value),
-    /// The key has no receipt: the mutation runs while the hold lasts.
-    Fresh {
-        /// The receipt key every digest of the mutation is taken under.
-        receipt_key: Arc<McpReceiptKey>,
-        /// The digest of the request under its idempotency key.
-        request_digest: McpReceiptDigest,
-        /// The idempotency key's lock, held until the mutation answers.
-        hold: KeyHold<'lock, ClientUuid>,
-    },
-}
-
 /// One operation's settler, run by the pass over the `pending` receipts.
 struct McpOperationSettler {
     /// What the settle reaches.
@@ -290,88 +277,6 @@ impl McpMutationService {
     /// calls it under its own deadline before the drivers shut down.
     pub async fn stop(&self) {
         self.pending.stop().await;
-    }
-
-    // A receipted call's first steps, in their order: the receipt key, then `idempotency_key`'s
-    // lock, then its receipt's answer, a mutation's pending one settled under the lock and a
-    // command's expired, so the command runs fresh under it.
-    async fn start(
-        &self,
-        operation: McpReceiptOperation,
-        idempotency_key: &ClientUuid,
-        request: &impl Serialize,
-        binding: &McpServerBindingRef,
-    ) -> Result<McpMutationStart<'_>, DomainError> {
-        let receipt_key = self
-            .receipt_keys
-            .read(&self.key_locks)
-            .await
-            .map_err(McpRefusal::from)?;
-        self.pending.request_if_owed();
-        let hold = self.key_locks.acquire(idempotency_key.clone()).await;
-        let request = serde_json::to_value(request).expect("a request writes as JSON");
-        let request_digest = receipt_key
-            .digest_request(idempotency_key, operation.method(), &request)
-            .map_err(|error| {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "an MCP change's request has no canonical form, so it is not made"
-                );
-                McpRefusal::ServerConfigInvalid {
-                    reason: McpWriteFailureWords::service("the request has no canonical form"),
-                }
-            })?;
-        let saved = self
-            .parts
-            .receipts
-            .check_saved(idempotency_key, &request_digest)
-            .await
-            .map_err(store_unavailable)?;
-        match saved {
-            McpSavedCheck::Fresh => Ok(McpMutationStart::Fresh {
-                receipt_key,
-                request_digest,
-                hold,
-            }),
-            McpSavedCheck::Saved(saved) => {
-                let saved: McpSavedAnswer =
-                    serde_json::from_value(saved).map_err(stored_answer_unreadable)?;
-                saved.into_domain_error().map(McpMutationStart::Answered)
-            }
-            McpSavedCheck::Conflict => Err(McpRefusal::IdempotencyConflict {
-                binding: Box::new(binding.clone()),
-            }
-            .into()),
-            McpSavedCheck::Pending(intent) => match operation {
-                McpReceiptOperation::Mutation(operation) => {
-                    let _binding_hold = self
-                        .parts
-                        .binding_locks
-                        .acquire(intent.binding.clone())
-                        .await;
-                    let (settlement, reload) = self
-                        .parts
-                        .settlement(operation, &intent, &receipt_key)
-                        .await;
-                    self.parts
-                        .commit_settlement(operation, &intent, settlement, reload)
-                        .await
-                        .map(McpMutationStart::Answered)
-                }
-                McpReceiptOperation::Command(_) => {
-                    self.parts
-                        .receipts
-                        .expire(idempotency_key)
-                        .await
-                        .map_err(store_unavailable)?;
-                    Ok(McpMutationStart::Fresh {
-                        receipt_key,
-                        request_digest,
-                        hold,
-                    })
-                }
-            },
-        }
     }
 }
 
@@ -475,10 +380,10 @@ impl McpMutationParts {
         operation: McpOperation,
         driver: &dyn ProviderDriver,
         mut intent: McpIntentReceipt,
-        receipt_key: &McpReceiptKey,
+        admission: &McpAdmission<'_>,
         write: McpServerWrite,
         before: McpServerObserved,
-    ) -> Result<Value, DomainError> {
+    ) -> Result<Value, HandlerError> {
         let Some(selection) = before.selection.as_ref() else {
             return Err(McpRefusal::ServerConfigUnreadable {
                 binding: rebuilt_binding(&intent)?,
@@ -488,25 +393,26 @@ impl McpMutationParts {
         intent.selection_digest = Some(intent.digest_selection(selection));
         let intent = &intent;
         let mut removal = self.prepare_removal(operation, intent).await?;
-        self.receipts
-            .begin(intent)
-            .await
-            .map_err(store_unavailable)?;
+        admission.begin(intent).await?;
         if let Err(error) = removal.withdraw(&self.receipts, intent).await {
             removal.restore().await?;
-            return commit_refusal(&self.receipts, &intent.idempotency_key, error).await;
+            return commit_refusal(&self.receipts, &intent.idempotency_key, error)
+                .await
+                .map_err(Into::into);
         }
         let reload_failure = match driver.write_mcp_server(write, before.clone()).await {
             McpServerWriteOutcome::Refused(refusal) => {
                 let binding = rebuilt_binding(intent)?;
                 removal.restore().await?;
                 let refusal = mcp_refusal_of_write(&binding, refusal, &before);
-                return commit_refusal(&self.receipts, &intent.idempotency_key, refusal).await;
+                return commit_refusal(&self.receipts, &intent.idempotency_key, refusal)
+                    .await
+                    .map_err(Into::into);
             }
             McpServerWriteOutcome::Applied { reload_failure }
             | McpServerWriteOutcome::Unknown { reload_failure } => reload_failure,
         };
-        let (settlement, _) = observe_settlement(driver, receipt_key, intent).await;
+        let (settlement, _) = observe_settlement(driver, &admission.receipt_key, intent).await;
         self.finish_settlement(
             operation,
             intent,
@@ -515,6 +421,7 @@ impl McpMutationParts {
             removal,
         )
         .await
+        .map_err(Into::into)
     }
 
     // How `intent`, a `pending` receipt of `operation` whose idempotency key's lock the caller
@@ -860,7 +767,7 @@ pub(crate) fn response_value(response: &impl Serialize) -> Value {
 /// one that no longer reads as it fails closed.
 pub(crate) fn response_of<Response: DeserializeOwned>(
     answer: Value,
-) -> Result<Response, DomainError> {
+) -> Result<Response, HandlerError> {
     serde_json::from_value(answer).map_err(|error| stored_answer_unreadable(error).into())
 }
 

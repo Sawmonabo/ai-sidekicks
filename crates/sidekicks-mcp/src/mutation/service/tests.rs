@@ -17,6 +17,7 @@ use sidekicks_contracts::mcp::server::{
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::feed::{CreditGate, Feed};
 use sidekicks_platforms::CredentialStore as PlatformCredentialStore;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -37,6 +38,7 @@ use sidekicks_store::credential_store::test_keychain::test_keychain;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
 
 use super::{McpMutationService, McpMutationSources, McpRemoval, McpRemovalRows, McpRemovalRules};
 use crate::mutation::receipts::tests::{idempotency_key, receipts_over_a_database};
@@ -299,7 +301,10 @@ async fn a_landed_write_whose_commit_failed_is_committed_by_the_start() {
 
     let answer = fixture
         .service
-        .upsert(upsert(&provider, &key, "docs", "npx"))
+        .upsert(
+            upsert(&provider, &key, "docs", "npx"),
+            CancellationToken::new(),
+        )
         .await;
 
     assert_eq!(code(&answer), Some(RefusalCode::McpBindingStoreUnavailable));
@@ -321,7 +326,10 @@ async fn a_landed_write_whose_commit_failed_is_committed_by_the_start() {
     assert_eq!(settled_bindings, vec![user_binding_ref(&provider, "docs")]);
     let retry = fixture
         .service
-        .upsert(upsert(&provider, &key, "docs", "npx"))
+        .upsert(
+            upsert(&provider, &key, "docs", "npx"),
+            CancellationToken::new(),
+        )
         .await
         .expect("the retry answers the settled change");
     assert_eq!(retry.applied, McpApplicationGrade::UserConfigWrite);
@@ -350,20 +358,29 @@ async fn a_change_the_preflight_refuses_writes_no_receipt() {
 
     let upserted = fixture
         .service
-        .upsert(upsert(
-            &provider,
-            &idempotency_key(),
-            DAEMON_TOOL_SERVER_NAME,
-            "npx",
-        ))
+        .upsert(
+            upsert(
+                &provider,
+                &idempotency_key(),
+                DAEMON_TOOL_SERVER_NAME,
+                "npx",
+            ),
+            CancellationToken::new(),
+        )
         .await;
     let deleted = fixture
         .service
-        .delete(delete(&provider, &idempotency_key(), "docs"))
+        .delete(
+            delete(&provider, &idempotency_key(), "docs"),
+            CancellationToken::new(),
+        )
         .await;
     let switched = fixture
         .service
-        .set_enabled(switch_off(&provider, &idempotency_key(), "docs"))
+        .set_enabled(
+            switch_off(&provider, &idempotency_key(), "docs"),
+            CancellationToken::new(),
+        )
         .await;
     let connector_switch = json!({
         "scope": "connector",
@@ -376,15 +393,15 @@ async fn a_change_the_preflight_refuses_writes_no_receipt() {
     });
     let connector_switched = fixture
         .service
-        .set_enabled(serde_json::from_value(connector_switch).expect("a switch request"))
+        .set_enabled(
+            serde_json::from_value(connector_switch).expect("a switch request"),
+            CancellationToken::new(),
+        )
         .await;
 
     assert_eq!(code(&upserted), Some(RefusalCode::McpServerConfigInvalid));
     assert_eq!(
-        upserted
-            .as_ref()
-            .err()
-            .map(|refusal| refusal.message.clone()),
+        refusal(&upserted).map(|error| error.message.clone()),
         Some(format!(
             "the MCP server configuration is invalid: {}",
             McpServerNameRefusal::KeptByDaemon
@@ -441,7 +458,7 @@ async fn a_removal_settled_at_the_start_commits_the_ports_rows() {
 
     let answer = fixture
         .service
-        .delete(delete(&provider, &key, "docs"))
+        .delete(delete(&provider, &key, "docs"), CancellationToken::new())
         .await;
 
     assert_eq!(code(&answer), Some(RefusalCode::McpBindingStoreUnavailable));
@@ -474,9 +491,16 @@ fn switch_off(
     serde_json::from_value(request).expect("a switch request")
 }
 
-/// The code a refused call answered, `None` where it was served.
-fn code<Response>(answer: &Result<Response, DomainError>) -> Option<RefusalCode> {
-    answer.as_ref().err().map(|refusal| refusal.code)
+fn refusal<Response>(answer: &Result<Response, HandlerError>) -> Option<&DomainError> {
+    match answer {
+        Err(HandlerError::Refused(error)) => Some(error),
+        Ok(_) | Err(HandlerError::Internal(_) | HandlerError::Canceled) => None,
+    }
+}
+
+/// The refusal code of a change or command.
+pub(super) fn code<Response>(answer: &Result<Response, HandlerError>) -> Option<RefusalCode> {
+    refusal(answer).map(|error| error.code)
 }
 
 /// Answers `driver`'s every declarations read with the `user` servers `config` holds, each

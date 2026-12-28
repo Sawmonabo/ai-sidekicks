@@ -18,14 +18,16 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
 use sidekicks_provider::driver::mcp_server::write::McpServerWrite;
+use tokio_util::sync::CancellationToken;
 
 use super::{
-    McpMutationParts, McpMutationService, McpMutationStart, McpOperation, McpReceiptOperation,
-    ROW_UNREAD_BEFORE_WRITE_WORDS, before_digest, bindings_of, observe_before, response_of,
-    response_value,
+    McpAdmission, McpMutationParts, McpMutationService, McpMutationStart, McpOperation,
+    McpReceiptOperation, ROW_UNREAD_BEFORE_WRITE_WORDS, before_digest, bindings_of, observe_before,
+    response_of, response_value,
 };
 use crate::binding::store::{
     McpBindingKey, PROJECT_SWITCH_SCOPES, enabled_override_statement, project_switch_statements,
@@ -33,7 +35,7 @@ use crate::binding::store::{
 use crate::binding::{declared_root, root_folder};
 use crate::errors::McpRefusal;
 use crate::mutation::preflight::{McpMutationCheck, check_mutation};
-use crate::mutation::receipts::{McpIntentReceipt, McpReceiptKey};
+use crate::mutation::receipts::McpIntentReceipt;
 use crate::mutation::reconciler::McpIntentSettlement;
 use crate::mutation::saved_answer::McpSavedAnswer;
 use crate::mutation::settle::{commit_refusal, saved_value, store_unavailable};
@@ -63,13 +65,15 @@ impl McpMutationService {
     pub async fn set_enabled(
         &self,
         request: McpServerEnabledUpdateRequest,
-    ) -> Result<McpServerMutationResponse, DomainError> {
+        cancellation: CancellationToken,
+    ) -> Result<McpServerMutationResponse, HandlerError> {
         let binding = request.binding();
         let (idempotency_key, wanted, project_root) = switch_parts(&request);
         let operation = McpOperation::SetEnabled;
-        let (receipt_key, request_digest, _hold) = match self
+        let admission = match self
             .start(
                 McpReceiptOperation::Mutation(operation),
+                cancellation,
                 idempotency_key,
                 &request,
                 &binding,
@@ -77,17 +81,8 @@ impl McpMutationService {
             .await?
         {
             McpMutationStart::Answered(answer) => return response_of(answer),
-            McpMutationStart::Fresh {
-                receipt_key,
-                request_digest,
-                hold,
-            } => (receipt_key, request_digest, hold),
+            McpMutationStart::Fresh(admission) => admission,
         };
-        let _binding_hold = self
-            .parts
-            .binding_locks
-            .acquire(McpBindingKey::of(&binding))
-            .await;
         let read = self.parts.read_declarations(&binding).await?;
         let check = McpMutationCheck::SetEnabled { binding: &binding };
         check_mutation(
@@ -101,7 +96,7 @@ impl McpMutationService {
             idempotency_key: idempotency_key.clone(),
             operation: operation.method().to_owned(),
             binding: key,
-            request_digest,
+            request_digest: admission.request_digest,
             selection_digest: None,
             before_digest: None,
             after_digest: None,
@@ -121,7 +116,7 @@ impl McpMutationService {
                 .parts
                 .commit_provider_project_switch(
                     intent,
-                    &receipt_key,
+                    &admission,
                     &binding,
                     wanted,
                     &root,
@@ -147,7 +142,7 @@ impl McpMutationService {
             let is_for_runs = matches!(daemon_switch, McpDaemonSwitch::Binding);
             let mut answer = self
                 .parts
-                .commit_daemon_switch(&intent, &binding, wanted, daemon_switch)
+                .commit_daemon_switch(&intent, &binding, wanted, daemon_switch, &admission)
                 .await?;
             // Keep the durable grade if even one affected session needs a new process.
             if is_for_runs && let Some(project_servers) = driver.project_mcp_servers() {
@@ -169,7 +164,7 @@ impl McpMutationService {
         }
         let before = observe_before(driver, &binding).await?;
         intent.before_digest = before_digest(
-            &receipt_key,
+            &admission.receipt_key,
             idempotency_key,
             &intent.binding,
             &before,
@@ -181,7 +176,7 @@ impl McpMutationService {
         };
         let answer = self
             .parts
-            .write_and_settle(operation, driver, intent, &receipt_key, write, before)
+            .write_and_settle(operation, driver, intent, &admission, write, before)
             .await?;
         response_of(answer)
     }
@@ -244,12 +239,12 @@ impl McpMutationParts {
     async fn commit_provider_project_switch(
         &self,
         mut intent: McpIntentReceipt,
-        key: &McpReceiptKey,
+        admission: &McpAdmission<'_>,
         binding: &McpServerBindingRef,
         wanted: bool,
         root: &PlacedPath,
         project_servers: &dyn ProjectMcpServers,
-    ) -> Result<Value, DomainError> {
+    ) -> Result<Value, HandlerError> {
         let folder = root_folder(root);
         let before = project_servers
             .observe_config_switch(binding.clone(), folder.clone())
@@ -261,10 +256,7 @@ impl McpMutationParts {
                 binding: Box::new(binding.clone()),
             })?;
         intent.selection_digest = Some(intent.digest_selection(&selection));
-        self.receipts
-            .begin(&intent)
-            .await
-            .map_err(store_unavailable)?;
+        admission.begin(&intent).await?;
         let operation = McpOperation::SetEnabled;
         let settlement = match project_servers
             .switch_in_config(binding.clone(), folder, selection, wanted)
@@ -273,7 +265,9 @@ impl McpMutationParts {
             // The provider already read the switch back on this selection.
             Ok(()) => McpIntentSettlement::Landed,
             Err(DriverError::Refused(refusal)) => {
-                return commit_refusal(&self.receipts, &intent.idempotency_key, *refusal).await;
+                return commit_refusal(&self.receipts, &intent.idempotency_key, *refusal)
+                    .await
+                    .map_err(Into::into);
             }
             Err(error) => {
                 tracing::warn!(
@@ -281,11 +275,14 @@ impl McpMutationParts {
                     provider = binding.provider().as_str(),
                     "the project switch was not confirmed, so its receipt needs a config read"
                 );
-                self.settlement(operation, &intent, key).await.0
+                self.settlement(operation, &intent, &admission.receipt_key)
+                    .await
+                    .0
             }
         };
         self.commit_settlement(operation, &intent, settlement, None)
             .await
+            .map_err(Into::into)
     }
 
     // Begins and commits `intent`, a switch the daemon keeps, with its switch rows and the row
@@ -297,7 +294,8 @@ impl McpMutationParts {
         binding: &McpServerBindingRef,
         wanted: bool,
         daemon_switch: McpDaemonSwitch,
-    ) -> Result<McpServerMutationResponse, DomainError> {
+        admission: &McpAdmission<'_>,
+    ) -> Result<McpServerMutationResponse, HandlerError> {
         let mut server = self
             .read_row(binding, None, ROW_UNREAD_BEFORE_WRITE_WORDS)
             .await?;
@@ -317,10 +315,7 @@ impl McpMutationParts {
             live_results: None,
             reload_failure: None,
         };
-        self.receipts
-            .begin(intent)
-            .await
-            .map_err(store_unavailable)?;
+        admission.begin(intent).await?;
         let saved = saved_value(&McpSavedAnswer::Served {
             response: response_value(&response),
         });
@@ -449,6 +444,7 @@ fn set_project_switch(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
 
     use futures::future::ready;
     use serde_json::json;
@@ -543,7 +539,10 @@ mod tests {
 
         fixture
             .service
-            .set_enabled(serde_json::from_value(switch_off).expect("a switch request"))
+            .set_enabled(
+                serde_json::from_value(switch_off).expect("a switch request"),
+                CancellationToken::new(),
+            )
             .await
             .expect("the switch is kept");
         // The move: the project's mount at the old folder ends and one at the new folder takes it.

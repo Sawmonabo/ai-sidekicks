@@ -14,7 +14,9 @@ use sidekicks_contracts::mcp::server::{
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::mcp_server::write::{McpServerObservedEntry, McpServerWrite};
+use tokio_util::sync::CancellationToken;
 
 use super::upsert::digest_entry;
 use super::{
@@ -27,7 +29,7 @@ use crate::errors::McpRefusal;
 use crate::inventory_service::McpInventoryError;
 use crate::mutation::receipts::McpIntentReceipt;
 use crate::mutation::reconciler::McpIntentSettlement;
-use crate::mutation::settle::{McpLandedCommit, store_unavailable};
+use crate::mutation::settle::McpLandedCommit;
 use crate::mutation::write_refusal::mcp_refusal_of_write;
 
 enum FacetEdit<'a> {
@@ -97,22 +99,30 @@ impl McpMutationService {
     pub async fn update_tool_override(
         &self,
         request: McpToolOverrideUpdateRequest,
-    ) -> Result<McpToolOverrideMutationResponse, DomainError> {
+        cancellation: CancellationToken,
+    ) -> Result<McpToolOverrideMutationResponse, HandlerError> {
         let (key, update) = binding_fields!(
             McpToolOverrideUpdateRequest,
             &request,
             client_idempotency_key,
             r#override
         );
-        self.edit_tool(&request, &request.binding(), key, FacetEdit::Update(update))
-            .await
+        self.edit_tool(
+            &request,
+            &request.binding(),
+            key,
+            FacetEdit::Update(update),
+            cancellation,
+        )
+        .await
     }
 
     /// Clears one facet to its original server value. Refuses as an update does.
     pub async fn clear_tool_override(
         &self,
         request: McpToolOverrideClearRequest,
-    ) -> Result<McpToolOverrideMutationResponse, DomainError> {
+        cancellation: CancellationToken,
+    ) -> Result<McpToolOverrideMutationResponse, HandlerError> {
         let (key, name, facet) = binding_fields!(
             McpToolOverrideClearRequest,
             &request,
@@ -125,6 +135,7 @@ impl McpMutationService {
             &request.binding(),
             key,
             FacetEdit::Clear(name, *facet),
+            cancellation,
         )
         .await
     }
@@ -135,11 +146,13 @@ impl McpMutationService {
         binding: &McpServerBindingRef,
         idempotency_key: &ClientUuid,
         edit: FacetEdit<'_>,
-    ) -> Result<McpToolOverrideMutationResponse, DomainError> {
+        cancellation: CancellationToken,
+    ) -> Result<McpToolOverrideMutationResponse, HandlerError> {
         let operation = edit.operation();
-        let (receipt_key, request_digest, _hold) = match self
+        let admission = match self
             .start(
                 McpReceiptOperation::Mutation(operation),
+                cancellation,
                 idempotency_key,
                 request,
                 binding,
@@ -147,14 +160,9 @@ impl McpMutationService {
             .await?
         {
             McpMutationStart::Answered(answer) => return response_of(answer),
-            McpMutationStart::Fresh {
-                receipt_key,
-                request_digest,
-                hold,
-            } => (receipt_key, request_digest, hold),
+            McpMutationStart::Fresh(admission) => admission,
         };
         let key = McpBindingKey::of(binding);
-        let _binding_hold = self.parts.binding_locks.acquire(key.clone()).await;
         let driver = self.parts.driver(binding)?;
         let row = self
             .parts
@@ -181,7 +189,7 @@ impl McpMutationService {
             idempotency_key: idempotency_key.clone(),
             operation: operation.method().to_owned(),
             binding: key,
-            request_digest,
+            request_digest: admission.request_digest,
             selection_digest: None,
             before_digest: None,
             after_digest: None,
@@ -220,14 +228,14 @@ impl McpMutationService {
             }
             change.applied = edit.applied(self.parts.config_grade(binding));
             intent.before_digest = before_digest(
-                &receipt_key,
+                &admission.receipt_key,
                 idempotency_key,
                 &intent.binding,
                 &before,
                 binding,
             )?;
             intent.after_digest = Some(digest_entry(
-                &receipt_key,
+                &admission.receipt_key,
                 idempotency_key,
                 &intent.binding,
                 &entry,
@@ -239,16 +247,12 @@ impl McpMutationService {
             };
             return response_of(
                 self.parts
-                    .write_and_settle(operation, driver, intent, &receipt_key, write, before)
+                    .write_and_settle(operation, driver, intent, &admission, write, before)
                     .await?,
             );
         }
         intent.tool_change = Some(Box::new(change));
-        self.parts
-            .receipts
-            .begin(&intent)
-            .await
-            .map_err(store_unavailable)?;
+        admission.begin(&intent).await?;
         response_of(
             self.parts
                 .commit_settlement(operation, &intent, McpIntentSettlement::Landed, None)
