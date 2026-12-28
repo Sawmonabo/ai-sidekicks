@@ -1,5 +1,7 @@
 import type { RefObject } from "react";
 import type { MergeBlocker } from "@ai-sidekicks/contracts/git/hosting";
+import { scrollingAncestorOf } from "#renderer/lib/clipping-ancestors.js";
+import { revealInColumn } from "#renderer/lib/scroll/chokepoint.js";
 import { requestWords } from "#renderer/lib/change-request.js";
 import type { HostedReview } from "../review.js";
 import { HostingLink } from "./HostingLink.js";
@@ -130,9 +132,10 @@ export function MergeRequirements({
                   onClick={() => {
                     const panel = target.panel.current;
                     if (!panel) return;
-                    if (panel instanceof HTMLDetailsElement) panel.open = true;
-                    (panel.querySelector("summary") ?? panel).focus();
-                    panel.scrollIntoView({ block: "nearest" });
+                    if ("open" in panel) panel.open = true;
+                    (panel.querySelector("summary") ?? panel).focus({ preventScroll: true });
+                    const scroller = scrollingAncestorOf(panel);
+                    if (scroller) revealInColumn(scroller, panel, "row-reveal");
                   }}
                 >
                   {target.label}

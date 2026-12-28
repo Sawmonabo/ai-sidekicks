@@ -15,7 +15,7 @@ import {
 import { useBranchList } from "#renderer/services/daemon/hooks/useBranchList.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { useRequestLinks } from "#renderer/services/daemon/session/hooks/useRequestLinks.js";
-import { draftKey, recoverSummary } from "../hooks/useHostedDraft.js";
+import { draftKey, useReviewAttempts } from "../hooks/useHostedDraft.js";
 import { useReviewRequests } from "../hooks/useReviewRequests.js";
 import { useReviewNotes } from "#renderer/services/daemon/session/hooks/useReviewNotes.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
@@ -220,10 +220,6 @@ export function CheckoutReview({
           patch.requestBaseCommitId !== request.reviewContext.baseCommitId ||
           patch.baseRef !== request.reviewContext.baseBranch ||
           wrongRequest)));
-  function checked(outcome: RecoveredReview): void {
-    record(outcome);
-    recoverSummary(session, outcome.request, outcome.response.summaryPosted);
-  }
   const outdated =
     request &&
     notes.filter(
@@ -232,9 +228,10 @@ export function CheckoutReview({
         anchor.requestUrl === request.url &&
         (stranded || anchor.headCommitId !== request.headCommitId),
     ).length;
-  const hasPendingReview = pendingReviews.some(
-    (submission) => submission.request.requestUrl === target?.requestUrl,
-  );
+  const attempts = useReviewAttempts(session);
+  const hasPendingReview =
+    attempts.some((attempt) => attempt.request.requestUrl === target?.requestUrl) ||
+    pendingReviews.some((submission) => submission.request.requestUrl === target?.requestUrl);
   const reviewingOlderCommit =
     sameRequest &&
     (comparison.commitId ?? comparison.range?.headCommitId) !== undefined &&
@@ -378,7 +375,8 @@ export function CheckoutReview({
           submissions={pendingReviews}
           notes={notes}
           recovered={recovered}
-          record={checked}
+          record={record}
+          attempts={attempts}
         />
         {moved && <div>{reason} before submitting a review</div>}
         {!showNotes && !!outdated && (
@@ -557,9 +555,12 @@ export function CheckoutReview({
                 </div>
               );
             })}
-            {canEdit && held.ready && !pendingReviews.some((entry) => entry.noteIds.length > 0) && (
-              <SteerWithNotes review={review} />
-            )}
+            {canEdit &&
+              held.ready &&
+              !attempts.some((attempt) => attempt.notes.length > 0) &&
+              !pendingReviews.some((entry) => entry.noteIds.length > 0) && (
+                <SteerWithNotes review={review} />
+              )}
           </>
         ) : (
           showingRequest &&

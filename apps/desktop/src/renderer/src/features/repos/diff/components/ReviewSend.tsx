@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import type { ReviewSubmitVerdict } from "@ai-sidekicks/contracts/git/hosting";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -8,7 +8,7 @@ import { refusedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { reviewNoteVersion } from "#renderer/services/daemon/session/review-note.js";
 import { useDraftSaveLine } from "#renderer/store/session/hooks/useDraftSaveLine.js";
-import { draftKey, useHostedDraft } from "../hooks/useHostedDraft.js";
+import { draftKey, submitReview, useHostedDraft } from "../hooks/useHostedDraft.js";
 import { useNotesTransfer, useReviewAct } from "../hooks/useReviewAct.js";
 import {
   noteLocation,
@@ -130,20 +130,22 @@ export function ReviewSend({
   readonly olderCommit: boolean;
   readonly target: ReviewTarget;
 }): React.JSX.Element {
-  const { bridge, request, sessionId } = review;
+  const { request, sessionId } = review;
   const { notes } = review.held;
   const words = requestWords(review.identity.hostKind);
   // Keep the review text through a reload. A verdict belongs to the reviewed tip alone.
-  const { value: verdict, publish: setVerdict } = useSubjectScopedState<ReviewSubmitVerdict>(
+  const {
+    value: [verdict, verdictLabel],
+    publish: setVerdict,
+  } = useSubjectScopedState<(typeof VERDICTS)[number]>(
     review.session,
     JSON.stringify([target.headCommitId, target.reviewContext, olderCommit]),
-    () => "comment",
+    () => VERDICTS[0],
   );
   const { body: summary = "", write: setSummary } = useHostedDraft(
     review.session,
     draftKey(target),
   );
-  const retry = useRef<{ content: string; clientIdempotencyKey: string } | undefined>(undefined);
   const [result, setResult] = useState<SubmittedReview>();
   const { pending, reading, run } = useReviewAct(review.session, target.requestUrl);
   const busy = pending || awaitingConfirmation;
@@ -178,7 +180,8 @@ export function ReviewSend({
           {request.number}
         </summary>
         <div className="meridian-review__line">
-          {VERDICTS.map(([value, label]) => {
+          {VERDICTS.map((option) => {
+            const [value, label] = option;
             const disabled = value === "approve" && approvalReason !== undefined;
             return (
               <HoverLabel
@@ -193,7 +196,7 @@ export function ReviewSend({
                   aria-disabled={disabled}
                   aria-pressed={value === verdict}
                   onClick={() => {
-                    if (!disabled) setVerdict(value);
+                    if (!disabled) setVerdict(option);
                   }}
                 >
                   {label}
@@ -215,38 +218,30 @@ export function ReviewSend({
           className="meridian-clickable-word"
           disabled={!canPost}
           onClick={() => {
-            const submission = {
-              sessionId,
-              ...target,
-              notes: selected.map(reviewNoteVersion),
-              verdict,
-              ...(summary.trim() ? { body: summary } : {}),
+            const attempt = {
+              request: {
+                sessionId,
+                ...target,
+                notes: selected.map(reviewNoteVersion),
+                verdict,
+                ...(summary.trim() ? { body: summary } : {}),
+                clientIdempotencyKey: crypto.randomUUID(),
+              },
+              notes: selected,
+              viewer: request.viewerLogin,
+              verdictLabel,
             };
-            const content = JSON.stringify(submission);
-            const attempt =
-              retry.current?.content === content
-                ? retry.current
-                : { content, clientIdempotencyKey: crypto.randomUUID() };
-            retry.current = attempt;
             setResult(undefined);
             run(
-              async () => {
-                const reply = await callDaemon(bridge, "git.review.submit", {
-                  ...submission,
-                  clientIdempotencyKey: attempt.clientIdempotencyKey,
-                });
-                if (reply.status === "served" && reply.value.summaryPosted) setSummary(undefined);
-                return reply;
-              },
+              () => submitReview(review, attempt),
               (answer) => {
-                retry.current = undefined;
                 const submission = submittedReview(answer, selected);
                 setResult(submission);
                 if (
                   answer.verdictFailure === undefined &&
                   (answer.reviewUrl || submission.isComplete)
                 ) {
-                  setVerdict("comment");
+                  setVerdict(VERDICTS[0]);
                 }
                 if (submission.isComplete) posted();
               },
@@ -256,7 +251,7 @@ export function ReviewSend({
           Submit review
         </button>
       </details>
-      {reading.status === "refused" && (
+      {!awaitingConfirmation && reading.status === "refused" && (
         <>
           <InlineRefusal {...reading.refusal} />
           <HostingLink label="Check in browser" url={target.requestUrl} />

@@ -9,7 +9,7 @@ import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { requestWords } from "#renderer/lib/change-request.js";
-import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { checkReview, submitReview, type useReviewAttempts } from "../hooks/useHostedDraft.js";
 import { useReviewAct } from "../hooks/useReviewAct.js";
 import {
   noteLocation,
@@ -29,39 +29,98 @@ export interface RecoveredReview extends SubmittedReview {
 export function ReviewRecovery({
   review,
   submissions,
+  attempts,
   notes,
   recovered,
   record,
 }: {
   readonly review: ReviewSession;
   readonly submissions: readonly PendingReview[];
+  readonly attempts: ReturnType<typeof useReviewAttempts>;
   readonly notes: readonly ReviewNote[];
   readonly recovered: RecoveredReview | undefined;
   readonly record: (review: RecoveredReview) => void;
 }): React.JSX.Element {
-  const { session, sessionId, bridge } = review;
+  const { session, sessionId } = review;
   const { pending, reading, run } = useReviewAct(session, sessionId);
   const [dismissed, setDismissed] = useState<string>();
+  const interrupted = attempts.filter(
+    (attempt) =>
+      attempt.interrupted &&
+      !submissions.some(
+        ({ request }) => request.clientIdempotencyKey === attempt.request.clientIdempotencyKey,
+      ),
+  );
+  function check(request: GitReviewSubmitRequest, resolution?: ReviewResolution) {
+    const { clientIdempotencyKey } = request;
+    const saved = attempts.find(
+      (attempt) => attempt.request.clientIdempotencyKey === clientIdempotencyKey,
+    );
+    run(
+      () => checkReview(review, request, resolution),
+      (answer) => record({ request, ...submittedReview(answer, saved?.notes ?? notes) }),
+    );
+  }
   return (
     <>
+      {interrupted.map((attempt) => {
+        const { request, viewer } = attempt;
+        const disabled = pending || !review.canEdit;
+        return (
+          <div key={request.clientIdempotencyKey} className="meridian-review__card">
+            Review not confirmed ·{" "}
+            <HostingLink label={request.requestUrl} url={request.requestUrl} />
+            <div>
+              <bdi>{viewer}</bdi> · <code>{request.headCommitId.slice(0, 8)}</code> ·{" "}
+              {attempt.verdictLabel}
+            </div>
+            {request.body && <div className="meridian-review__words">{request.body}</div>}
+            {attempt.notes.map((note) => (
+              <div key={note.noteId}>
+                {noteLocation(note)} · {note.body}
+              </div>
+            ))}
+            <div className="meridian-review__line">
+              <button
+                type="button"
+                className="meridian-clickable-word"
+                disabled={disabled}
+                onClick={() => check(request)}
+              >
+                Check previous review
+              </button>
+              <button
+                type="button"
+                className="meridian-clickable-word"
+                disabled={disabled || !review.held.ready || !!review.held.edits.size}
+                onClick={() =>
+                  run(
+                    () => submitReview(review, attempt),
+                    (answer) => record({ request, ...submittedReview(answer, attempt.notes) }),
+                  )
+                }
+              >
+                Retry original review
+              </button>
+            </div>
+          </div>
+        );
+      })}
       {submissions.map((submission) => (
         <CheckReview
           key={submission.request.clientIdempotencyKey}
           submission={submission}
           notes={notes}
-          pending={pending || !review.canEdit}
-          check={(resolution) => {
-            const { request } = submission;
-            run(
-              () =>
-                callDaemon(bridge, "git.review.recover", {
-                  sessionId,
-                  clientIdempotencyKey: request.clientIdempotencyKey,
-                  ...(resolution === undefined ? {} : { resolution }),
-                }),
-              (answer) => record({ request, ...submittedReview(answer, notes) }),
-            );
-          }}
+          pending={
+            pending ||
+            !review.canEdit ||
+            attempts.some(
+              (attempt) =>
+                !attempt.interrupted &&
+                attempt.request.clientIdempotencyKey === submission.request.clientIdempotencyKey,
+            )
+          }
+          check={(resolution) => check(submission.request, resolution)}
         />
       ))}
       {reading.status === "refused" && <InlineRefusal {...reading.refusal} />}
