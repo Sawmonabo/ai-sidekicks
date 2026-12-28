@@ -10,6 +10,16 @@ pub fn schema_parts() -> SchemaParts {
 }
 
 const AGENT_TREE_SQL: &str = "
+-- A return keeps the original start event. Use the new provider reference when projecting
+-- that event again. Each alias is resolved directly, even after several return trips.
+CREATE TABLE agent_tree_aliases (
+  session_id    TEXT NOT NULL REFERENCES session_create_requests(session_id) ON DELETE CASCADE,
+  provider_name TEXT NOT NULL,
+  original      TEXT NOT NULL,
+  current_id    TEXT NOT NULL,
+  PRIMARY KEY(session_id, provider_name, original)
+) STRICT;
+
 -- One row per helper a provider named in a session, keyed by the handle the daemon mints for it.
 CREATE TABLE agent_tree_nodes (
   child_handle         TEXT PRIMARY KEY,

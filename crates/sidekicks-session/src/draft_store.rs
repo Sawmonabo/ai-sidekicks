@@ -364,8 +364,8 @@ pub fn replace_attachment_statement(
     }
 }
 
-// The session's held draft read on `connection`, an empty one at revision 0 when none is held.
-fn read_held_draft(
+/// The session's held draft read on `connection`, an empty one at revision 0 when none is held.
+pub(crate) fn read_held_draft(
     connection: &Connection,
     session_id: &SessionId,
     child: Option<&ChildHandle>,

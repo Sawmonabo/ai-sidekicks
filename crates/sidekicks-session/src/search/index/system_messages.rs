@@ -380,6 +380,7 @@ fn notice(event: &Value, for_lead: bool, provider: Option<&str>, settings: &str)
             }
         },
         "steeredWordsBlocked" => with_detail("Blocked by hook", text("words")),
+        "requestUpdated" => text("summary")?.to_owned(),
         "chromiumFetching" => format!("Fetching Chromium {}…", text("version")?),
         "distributionRemoved" => format!(
             "{} is no longer on this computer, so this session cannot run.",

@@ -74,9 +74,12 @@ static SELECT_HELPER_STARTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT json_extract(started.payload, '$.childRunId'),
        json_extract(started.payload, '$.provider'),
-       json_extract(started.payload, '$.subagentId'),
+       coalesce(alias.current_id, json_extract(started.payload, '$.subagentId')),
        started.type
   FROM session_events AS started
+  LEFT JOIN agent_tree_aliases alias ON alias.session_id = started.session_id
+    AND alias.provider_name = json_extract(started.payload, '$.provider')
+    AND alias.original = json_extract(started.payload, '$.subagentId')
   WHERE started.session_id = @session_id
     AND started.type IN ('{started}', '{stopped}', '{backgrounded}', '{foregrounded}')
     AND json_extract(started.payload, '$.childRunId') IS NOT NULL

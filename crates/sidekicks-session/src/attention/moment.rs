@@ -11,9 +11,10 @@ use sidekicks_contracts::orchestration::InterruptReason;
 use sidekicks_contracts::plan::PlanId;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_contracts::workflow::definition::document::{WorkflowNodeId, WorkflowNotifyNotice};
 use sidekicks_contracts::workflow::run::events::WorkflowRunFailedOutcome;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -161,6 +162,13 @@ impl AttentionEnd {
 /// A new entry an event raises.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AttentionRaise {
+    /// A watched request changed. Only counts and a request label leave the transcript.
+    Request {
+        /// The session watching it.
+        session: SessionId,
+        /// The grouped update.
+        summary: NonEmptyText,
+    },
     /// A Notify step raised its message on completion.
     Notify {
         /// The execution whose moment this message identifies.
@@ -188,6 +196,7 @@ impl AttentionRaise {
     /// The moment the entry speaks for.
     pub(crate) fn moment(&self) -> AttentionMoment {
         match self {
+            Self::Request { session, .. } => AttentionMoment::Session(*session),
             Self::Notify { step, .. } => AttentionMoment::Notify {
                 workflow_run_id: step.workflow_run_id,
                 node_id: step.node_id.clone(),
@@ -201,6 +210,7 @@ impl AttentionRaise {
     /// What raised the entry.
     pub(crate) fn trigger(&self) -> &'static str {
         match self {
+            Self::Request { .. } => AttentionTrigger::RequestUpdated.into(),
             Self::Notify { .. } => AttentionTrigger::WorkflowNotify.into(),
             Self::Wait { trigger, .. } | Self::End { trigger, .. } => (*trigger).into(),
         }
@@ -211,7 +221,9 @@ impl AttentionRaise {
     pub(crate) fn severity(&self) -> AttentionSeverity {
         match self {
             Self::Wait { .. } => AttentionSeverity::Actionable,
-            Self::Notify { .. } | Self::End { .. } => AttentionSeverity::Informational,
+            Self::Request { .. } | Self::Notify { .. } | Self::End { .. } => {
+                AttentionSeverity::Informational
+            }
         }
     }
 }
@@ -241,7 +253,8 @@ pub(crate) enum AttentionChange {
 
 /// Every event type whose change is not [`AttentionChange::Nothing`]: the live statements read no
 /// event of another type, and a rebuild folds only these.
-pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 34] = [
+pub(crate) const ATTENTION_EVENT_TYPES: [SessionEventType; 35] = [
+    SessionEventType::SessionNoticePosted,
     SessionEventType::AgentRunWaitingForApproval,
     SessionEventType::AgentRunWaitingForInput,
     SessionEventType::AgentRunQueued,
@@ -536,6 +549,12 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         SessionEvent::WorkflowRunDeleted(payload) => {
             AttentionChange::DeleteWorkflowRun(payload.workflow_run_id)
         }
+        SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+            SessionNotice::RequestUpdated { session_id, summary, .. },
+        )) => AttentionChange::Raise(AttentionRaise::Request {
+            session: *session_id,
+            summary: summary.clone(),
+        }),
         SessionEvent::SessionMuted(payload) => AttentionChange::WithdrawMuted(payload.session_id),
         // The name an entry shows is read from the session's name or its shape.
         SessionEvent::SessionRenamed(payload) => AttentionChange::NameChanged(payload.session_id),

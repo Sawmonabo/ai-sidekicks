@@ -61,7 +61,7 @@ CREATE TABLE attention_entries (
   execution_index   INTEGER,
   trigger           TEXT NOT NULL CHECK(trigger IN ({triggers})),
   severity          TEXT NOT NULL CHECK(severity IN ({severities})),
-  notice_text       TEXT,                      -- a Notify step's notice; NULL on every other
+  notice_text       TEXT,                      -- a workflow notice or watched request update
   -- The event that raised it, whose sequence the seen mark and the retention cut compare.
   source_event_id   TEXT NOT NULL,
   created_at        TEXT NOT NULL,             -- the raising event's instant

@@ -77,6 +77,7 @@ impl WebAddressMessage {
                     | AttentionMomentTrigger::PendingInput => MessageKind::WaitingOnYou,
                     AttentionMomentTrigger::RunCompleted => MessageKind::Finished,
                     AttentionMomentTrigger::RunFailed => MessageKind::Failed,
+                    AttentionMomentTrigger::RequestUpdated => return None,
                 };
                 (
                     kind,

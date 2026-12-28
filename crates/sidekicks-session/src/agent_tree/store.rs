@@ -25,7 +25,12 @@ const INSERT_NODE_SQL: &str = "INSERT INTO agent_tree_nodes
   (child_handle, session_id, provider_name, subagent_id, parent_subagent_id, parent_child_handle,
    name, role, provider_path, ask, model_id, effort, start_call_id, own_run_id, started_at,
    updated_at)
-  VALUES (@childHandle, @sessionId, @providerName, @subagentId, @parentSubagentId,
+  VALUES (@childHandle, @sessionId, @providerName,
+          coalesce((SELECT current_id FROM agent_tree_aliases WHERE session_id=@sessionId
+                    AND provider_name=@providerName AND original=@subagentId),@subagentId),
+          coalesce((SELECT current_id FROM agent_tree_aliases WHERE session_id=@sessionId
+                    AND provider_name=@providerName AND original=@parentSubagentId),
+                    @parentSubagentId),
           @parentChildHandle, @name, @role, @providerPath, @ask, @modelId, @effort, @startCallId,
           @ownRunId, @startedAt, @startedAt)";
 

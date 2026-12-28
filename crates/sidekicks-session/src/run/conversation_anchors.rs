@@ -214,7 +214,7 @@ impl ConversationRuns {
                 |row| text_column(row, 0, |id| RunId::new(&id)),
             )?
             .collect::<rusqlite::Result<_>>()?;
-        // Only a copied session's birth correlates its inherited runs with a new binding.
+        // Returning sessions keep their original birth, so bind transferred runs explicitly.
         // A later fresh hand-over in this very session has a different origin.
         static COPIED: LazyLock<String> = LazyLock::new(|| {
             format!(
@@ -223,9 +223,15 @@ impl ConversationRuns {
                 AND queued.correlation_id = @origin AND {}
                 AND EXISTS (SELECT 1 FROM session_events birth
                              WHERE birth.session_id = @session AND birth.type = @created
-                               AND birth.correlation_id = @origin AND {})",
+                               AND birth.correlation_id = @origin AND {})
+              UNION
+             SELECT queued.run_id FROM session_transfer_runs carried
+               JOIN session_events queued ON queued.session_id = carried.session_id
+                AND queued.run_id = carried.run_id AND queued.type = @queued
+              WHERE carried.session_id = @session AND carried.origin = @origin AND {}",
                 readable_event_sql("queued"),
                 readable_event_sql("birth"),
+                readable_event_sql("queued"),
             )
         });
         let mut statement = reader.prepare_cached(&COPIED)?;

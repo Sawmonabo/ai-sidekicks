@@ -53,9 +53,11 @@ static WRITE_DECISION_SQL: LazyLock<String> = LazyLock::new(|| {
     WHERE attention_deliveries.banner_state IS NULL",
         notify = <&'static str>::from(AttentionTrigger::WorkflowNotify),
         muted_end = format!(
-            "session_row.muted_at IS NOT NULL AND entry.trigger IN ('{completed}', '{failed}')",
+            "session_row.muted_at IS NOT NULL
+               AND entry.trigger IN ('{completed}', '{failed}', '{request}')",
             completed = <&'static str>::from(AttentionTrigger::RunCompleted),
             failed = <&'static str>::from(AttentionTrigger::RunFailed),
+            request = <&'static str>::from(AttentionTrigger::RequestUpdated),
         ),
         withheld = <&'static str>::from(AttentionBannerState::Withheld),
     )
@@ -123,15 +125,21 @@ pub(crate) fn decide(
             is_web_address_sent: false,
         };
     };
-    let is_banner_raised = allowed_kind(
-        settings.notify_outside_app,
-        settings.kinds,
-        trigger,
-        is_muted,
-        is_resolved,
-        false,
-    )
-    .is_some();
+    // The explicit per-link choice enables only local delivery. It never subscribes a
+    // webhook, a linked device or an email address to a repository's activity.
+    let is_banner_raised = if trigger == AttentionTrigger::RequestUpdated {
+        settings.notify_outside_app && !is_muted && !is_resolved
+    } else {
+        allowed_kind(
+            settings.notify_outside_app,
+            settings.kinds,
+            trigger,
+            is_muted,
+            is_resolved,
+            false,
+        )
+        .is_some()
+    };
     let is_web_address_sent = allowed_kind(
         settings.web_address.enabled,
         settings.web_address.kinds,
@@ -238,7 +246,7 @@ pub(crate) fn allowed_kind(
         AttentionTrigger::WorkflowNotify => {
             kinds.notify_step.then_some(NotificationKind::NotifyStep)
         }
-        AttentionTrigger::ProviderBuild => None,
+        AttentionTrigger::RequestUpdated | AttentionTrigger::ProviderBuild => None,
     }
 }
 

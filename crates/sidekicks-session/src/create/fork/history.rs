@@ -300,7 +300,7 @@ impl Prefix {
         } else {
             None
         };
-        self.rekey(&mut envelope.payload);
+        rekey(self.session_id, &mut self.ids, &mut envelope.payload);
         remove_content_description(&mut envelope.payload);
         let parent = envelope.session_id;
         envelope.session_id = self.session_id;
@@ -420,41 +420,6 @@ impl Prefix {
             linkage,
         ));
         Ok(())
-    }
-
-    // Re-key only fields owned by the session. Tool input, provider metadata and message
-    // strings are opaque even when they contain an identifier from the parent.
-    fn rekey(&mut self, payload: &mut Map<String, Value>) {
-        for (name, value) in payload {
-            if let Value::String(id) = value {
-                match name.as_str() {
-                    "sessionId" => *id = self.session_id.to_string(),
-                    "runId" | "targetRunId" | "parentRunId" | "agentId" | "queueItemId"
-                    | "turnOpeningId" | "messageId" => {
-                        let mapped = self
-                            .ids
-                            .entry(id.clone())
-                            .or_insert_with(|| mint_uuid_v7().to_string());
-                        id.clone_from(mapped);
-                    }
-                    "childHandle" | "parentChildHandle" => {
-                        let mapped = self
-                            .ids
-                            .entry(id.clone())
-                            .or_insert_with(|| mint_child_handle().as_str().to_owned());
-                        id.clone_from(mapped);
-                    }
-                    _ => {}
-                }
-            } else if let Value::Object(members) = value
-                && matches!(
-                    name.as_str(),
-                    "providerChild" | "resolvedAgent" | "cutGroupStart" | "agent" | "holder"
-                )
-            {
-                self.rekey(members);
-            }
-        }
     }
 
     fn copied_id(&self, original: &str) -> Result<&str, ForkError> {
@@ -594,5 +559,42 @@ fn copy_message(
             text_binding("@parent", parent.text().as_str()),
         ]),
         expected_row_count: Some(1),
+    }
+}
+
+/// Re-key only fields owned by the session. Tool input, provider metadata and message
+/// strings are opaque even when they contain an identifier from the parent.
+pub(in crate::create) fn rekey(
+    session: SessionId,
+    ids: &mut HashMap<String, String>,
+    payload: &mut Map<String, Value>,
+) {
+    for (name, value) in payload {
+        if let Value::String(id) = value {
+            match name.as_str() {
+                "sessionId" => *id = session.to_string(),
+                "runId" | "targetRunId" | "parentRunId" | "agentId" | "queueItemId"
+                | "turnOpeningId" | "messageId" => {
+                    let mapped = ids
+                        .entry(id.clone())
+                        .or_insert_with(|| mint_uuid_v7().to_string());
+                    id.clone_from(mapped);
+                }
+                "childHandle" | "parentChildHandle" => {
+                    let mapped = ids
+                        .entry(id.clone())
+                        .or_insert_with(|| mint_child_handle().as_str().to_owned());
+                    id.clone_from(mapped);
+                }
+                _ => {}
+            }
+        } else if let Value::Object(members) = value
+            && matches!(
+                name.as_str(),
+                "providerChild" | "resolvedAgent" | "cutGroupStart" | "agent" | "holder"
+            )
+        {
+            rekey(session, ids, members);
+        }
     }
 }

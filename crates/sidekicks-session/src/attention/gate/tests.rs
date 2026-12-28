@@ -189,6 +189,7 @@ impl Harness {
             AttentionTrigger::RunCompleted
             | AttentionTrigger::RunFailed
             | AttentionTrigger::WorkflowNotify
+            | AttentionTrigger::RequestUpdated
             | AttentionTrigger::ProviderBuild => "informational",
         };
         self.database

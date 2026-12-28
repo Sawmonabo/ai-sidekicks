@@ -363,6 +363,7 @@ impl StoredEntry {
             AttentionTrigger::PendingInput => Some(AttentionMomentTrigger::PendingInput),
             AttentionTrigger::RunCompleted => Some(AttentionMomentTrigger::RunCompleted),
             AttentionTrigger::RunFailed => Some(AttentionMomentTrigger::RunFailed),
+            AttentionTrigger::RequestUpdated => Some(AttentionMomentTrigger::RequestUpdated),
             AttentionTrigger::WorkflowNotify | AttentionTrigger::ProviderBuild => None,
         }
     }
@@ -495,7 +496,7 @@ fn session_aggregate(
         severity,
         step_id: None,
         display_name: name.display_name(),
-        state_word: moment_word(trigger),
+        state_word: moment_word(trigger, representative.notice_text.as_deref()),
         source_event_id: representative.source_event_id.clone(),
         created_at: representative.created_at.clone(),
         resolved_at: None,
@@ -565,7 +566,7 @@ fn item_of(
         severity: entry.severity,
         step_id: None,
         display_name,
-        state_word: moment_word(trigger),
+        state_word: moment_word(trigger, entry.notice_text.as_deref()),
         source_event_id: entry.source_event_id,
         created_at: entry.created_at,
         resolved_at: entry.resolved_at,
@@ -602,13 +603,14 @@ pub(crate) fn workflow_name(
 }
 
 /// What follows the name of a run's or a session's moment.
-fn moment_word(trigger: AttentionMomentTrigger) -> NonEmptyText {
+fn moment_word(trigger: AttentionMomentTrigger, notice: Option<&str>) -> NonEmptyText {
     let word = match trigger {
         AttentionMomentTrigger::PendingApproval | AttentionMomentTrigger::PendingInput => {
             WAITING_WORD
         }
         AttentionMomentTrigger::RunCompleted => FINISHED_WORD,
         AttentionMomentTrigger::RunFailed => FAILED_WORD,
+        AttentionMomentTrigger::RequestUpdated => notice.unwrap_or("Request updated"),
     };
     NonEmptyText::new(word.to_owned()).expect("a state word is not empty")
 }

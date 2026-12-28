@@ -14,6 +14,7 @@ use crate::approval::{ApprovalCategory, RememberedScope};
 use crate::command::ExitCode;
 use crate::error::ERROR_MESSAGE_MAX_LEN;
 use crate::free_form_string::FilesystemPath;
+use crate::git::hosting::ChangeRequestIdentity;
 use crate::git::shared::GitRefName;
 use crate::machine::settings::VoiceMode;
 use crate::place::{DistroName, Place};
@@ -254,6 +255,16 @@ pub enum MainCheckoutOperation {
 #[garde(allow_unvalidated)]
 #[garde(custom(|notice: &Self, (): &()| notice.names_one_crash_loop_cause()))]
 pub enum SessionNotice {
+    /// A grouped update to a watched pull request or merge request.
+    RequestUpdated {
+        /// The session watching the request.
+        session_id: SessionId,
+        /// Opens this exact request even after a branch change.
+        #[garde(dive)]
+        request: ChangeRequestIdentity,
+        /// The host-specific label and change counts, with no external discussion text.
+        summary: NonEmptyText,
+    },
     /// A billed permission check may be missing from the session's receipt. No count
     /// or price is available. Only the Cost section shows this notice.
     UnpricedPermissionChecks {
@@ -670,7 +681,8 @@ impl SessionNotice {
                     )))
                 }
             }
-            Self::UnpricedPermissionChecks { .. }
+            Self::RequestUpdated { .. }
+            | Self::UnpricedPermissionChecks { .. }
             | Self::ToolMemoryCapReached { .. }
             | Self::ToolMemoryCapUnavailable { .. }
             | Self::WorkflowCommand { .. }

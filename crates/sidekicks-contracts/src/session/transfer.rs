@@ -98,6 +98,8 @@ pub struct SessionTransferPreviewRequest {
     pub session_id: SessionId,
     /// Intended destination.
     pub machine_id: MachineId,
+    /// A returning move can reuse a chat's previous execution environment.
+    pub mode: SessionTransferMode,
 }
 
 /// A local credential choice, without credentials or home paths.
@@ -159,8 +161,16 @@ pub struct SessionTransferPreviewResponse {
     pub provider: ProviderId,
     /// Eligible accounts at the receiving installation.
     pub accounts: BoundedVec<SessionTransferAccount, 0, 1024>,
-    /// Attached choices. Managed chats use a new private folder.
+    /// Attached choices. Managed chats use their own private folder.
     pub projects: BoundedVec<SessionTransferProject, 0, 4096>,
+    /// The receiving computer's Windows or WSL placement for a managed chat.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Place")]
+    pub chat_place: Option<Place>,
     /// Project files offered for selection.
     #[serde(
         default,
@@ -196,11 +206,19 @@ macro_rules! selection {
             /// Destination installation.
             pub machine_id: MachineId,
             /// Destination project, absent for a managed chat.
-            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
             #[schemars(with = "ProjectId")]
             pub project_id: Option<ProjectId>,
             /// Destination attachment, absent for a managed chat.
-            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
             #[schemars(with = "RepoMountId")]
             pub repo_mount_id: Option<RepoMountId>,
             /// Destination provider account.
@@ -208,7 +226,11 @@ macro_rules! selection {
             /// Identity and ownership policy.
             pub mode: SessionTransferMode,
             /// Selected project files, absent to use the destination checkout.
-            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
             #[schemars(with = "WorkspaceTransferSelection")]
             #[garde(dive)]
             pub files: Option<WorkspaceTransferSelection>,
@@ -236,8 +258,20 @@ selection! {
         pub account_generation: SafeInt<1>,
         /// The source provider. Only this provider can continue its native history.
         pub provider: ProviderId,
+        /// The receiving computer's confirmed execution environment for a managed chat.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Place")]
+        pub chat_place: Option<Place>,
         /// Git objects already present at the selected destination.
-        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
         #[schemars(with = "GitObjectId")]
         pub destination_head: Option<GitObjectId>,
         /// Detect a changed checkout or account even when its display name is unchanged.
@@ -308,6 +342,10 @@ pub struct SessionTransferStatus {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct SessionTransferDestinationRequest {
+    /// The original session, whose previous placement a move must keep.
+    pub session_id: SessionId,
+    /// Only a move can reuse an existing session.
+    pub mode: SessionTransferMode,
     /// Original provider.
     pub provider: ProviderId,
     /// Project sessions need an attached checkout.
@@ -339,6 +377,14 @@ pub struct SessionTransferDestinationResponse {
     pub accounts: BoundedVec<SessionTransferAccount, 0, 1024>,
     /// Attached projects on this computer.
     pub projects: BoundedVec<SessionTransferProject, 0, 4096>,
+    /// Windows or WSL placement for a managed chat on this computer.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Place")]
+    pub chat_place: Option<Place>,
 }
 
 /// Record an inert incoming capture under its original machine grant.

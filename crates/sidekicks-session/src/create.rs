@@ -95,6 +95,7 @@ mod provisioning;
 mod record;
 mod repair;
 pub mod scratch;
+pub mod transfer;
 mod workflow;
 
 /// Prepared statements for creation, activation, scratch lookup and selection, hand-offs,

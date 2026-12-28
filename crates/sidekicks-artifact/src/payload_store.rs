@@ -38,6 +38,7 @@ use crate::refusals::ArtifactError;
 use crate::spool::Spool;
 
 mod chunks;
+mod transfer;
 
 pub use chunks::{ChunkRange, VerifiedChunks};
 

@@ -28,9 +28,11 @@ static CANDIDATES: LazyLock<String> = LazyLock::new(|| {
          JOIN session_events AS source ON source.id = entry.source_event_id
          JOIN sessions AS session ON session.id = entry.session_id
         WHERE delivery.digested_at IS NULL AND entry.resolved_at IS NULL
+          AND entry.trigger <> '{request}'
           AND (entry.severity = '{actionable}' OR NOT {seen})
           AND (entry.trigger NOT IN ('{completed}', '{failed}')
                OR delivery.muted_at_decision IS NULL)",
+        request = <&'static str>::from(AttentionTrigger::RequestUpdated),
         actionable = <&'static str>::from(AttentionSeverity::Actionable),
         seen = seen_entry_sql("entry", "source.sequence"),
         completed = <&'static str>::from(AttentionTrigger::RunCompleted),
@@ -94,7 +96,7 @@ pub(super) fn due(reader: &Connection, through: &WireInstant) -> Result<Batch, D
             AttentionTrigger::RunCompleted => Kind::Finished,
             AttentionTrigger::RunFailed => Kind::Failed,
             AttentionTrigger::WorkflowNotify => Kind::Notify,
-            AttentionTrigger::ProviderBuild => continue,
+            AttentionTrigger::RequestUpdated | AttentionTrigger::ProviderBuild => continue,
         };
         batch.entries.push(row.get(0)?);
         if !included.insert(row.get::<_, String>(1)?) {

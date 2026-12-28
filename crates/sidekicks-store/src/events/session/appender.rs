@@ -56,6 +56,7 @@ pub trait AppendedPayload {
 /// envelope stores, serialized from the checked event, and the runs the event belongs to.
 #[derive(Clone, Debug)]
 pub struct SessionEventDraft {
+    moved_id: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
     historical: bool,
     session_id: SessionId,
     actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
@@ -318,6 +319,14 @@ impl SessionEventDraft {
         Ok(draft)
     }
 
+    /// Retains the event identity of a session changing computers. The log rejects duplicates.
+    #[must_use]
+    pub fn moved(mut self, id: FreeFormText<EVENT_FIELD_MAX_LEN>) -> Self {
+        self.mark_historical();
+        self.moved_id = Some(id);
+        self
+    }
+
     /// Keeps imported history visible without treating it as a new occurrence.
     pub fn mark_historical(&mut self) {
         self.historical = true;
@@ -330,6 +339,7 @@ impl SessionEventDraft {
     ) -> Result<Self, SessionEventDraftError> {
         event.validate()?;
         Ok(Self {
+            moved_id: None,
             historical: false,
             session_id,
             actor,
@@ -390,6 +400,11 @@ impl SessionEventDraft {
 }
 
 impl UnsequencedEventEnvelope {
+    /// Whether this row is imported history, excluded from fresh notifications.
+    pub fn is_historical(&self) -> bool {
+        self.historical
+    }
+
     /// The envelope of `draft`, under a freshly minted id, with the linkage members given;
     /// `occurred_at` is in the stored form.
     pub fn new(
@@ -400,6 +415,7 @@ impl UnsequencedEventEnvelope {
         version: EventEnvelopeVersion,
     ) -> Self {
         let SessionEventDraft {
+            moved_id,
             historical,
             session_id,
             actor,
@@ -412,7 +428,9 @@ impl UnsequencedEventEnvelope {
             occurred_at: _,
         } = draft;
         Self {
-            id: FreeFormText::new(mint_uuid_v7().to_string()).expect("a minted UUID is an id"),
+            id: moved_id.unwrap_or_else(|| {
+                FreeFormText::new(mint_uuid_v7().to_string()).expect("a minted UUID is an id")
+            }),
             occurred_at,
             actor,
             historical,
@@ -571,7 +589,8 @@ fn stored_occurred_at(at: Option<WireInstant>) -> Result<EventOccurredAt, Sessio
 }
 
 /// `event`'s payload members, as the envelope stores them, serialized once from the typed event.
-fn payload_members(event: &SessionEvent) -> Result<Map<String, Value>, serde_json::Error> {
+/// Serialize the typed payload alone for the event's stored or transferred envelope.
+pub fn payload_members(event: &SessionEvent) -> Result<Map<String, Value>, serde_json::Error> {
     // The event serializes as its type beside its payload.
     let Value::Object(mut members) = serde_json::to_value(event)? else {
         return Err(serde_json::Error::custom(

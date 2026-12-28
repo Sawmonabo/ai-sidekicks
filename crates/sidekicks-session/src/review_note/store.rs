@@ -102,7 +102,7 @@ const INSERT_NOTE_SQL: &str = "INSERT INTO session_review_notes (session_id, not
     head_commit_id, working_tree_blob_id, request_number, path, old_path, side, line, start_line,
     quote, body, created_at, updated_at, request_url)
   VALUES (@sessionId, @noteId, @scope, @base, @headCommitId, @workingTreeBlobId, @requestNumber,
-    @path, @oldPath, @side, @line, @startLine, @quote, @body, @createdAt, @createdAt, @requestUrl)
+    @path, @oldPath, @side, @line, @startLine, @quote, @body, @createdAt, @updatedAt, @requestUrl)
   ON CONFLICT (session_id, note_id) DO NOTHING";
 
 const UPDATE_BODY_SQL: &str =
@@ -295,28 +295,27 @@ impl SessionReviewNoteStore {
             .ok_or_else(|| unavailable("This line changed. Reload the comparison."))?;
         verify().await?;
         let now = WireInstant::now();
+        let note = ReviewNote {
+            comparison: request.comparison.clone(),
+            path: request.path.clone(),
+            old_path: request.old_path.clone(),
+            side: request.side,
+            line: request.line,
+            start_line: request.start_line,
+            note_id,
+            quote,
+            body: request.body.clone(),
+            stranded: false,
+            created_at: now.clone(),
+            updated_at: now,
+        };
         let added = self
-            .write(session_id, insert_statement(request, &quote, &now))
+            .write(session_id, insert_note(session_id, &note))
             .await?;
         if added.row_count == 0 {
             return Err(review_note_not_found(note_id).into());
         }
-        Ok(SessionReviewNoteResponse {
-            note: ReviewNote {
-                comparison: request.comparison.clone(),
-                path: request.path.clone(),
-                old_path: request.old_path.clone(),
-                side: request.side,
-                line: request.line,
-                start_line: request.start_line,
-                note_id,
-                quote,
-                body: request.body.clone(),
-                stranded: false,
-                created_at: now.clone(),
-                updated_at: now,
-            },
-        })
+        Ok(SessionReviewNoteResponse { note })
     }
 
     /// Replaces the original words unless the note changed or is awaiting publication.
@@ -634,14 +633,21 @@ fn review_note_not_found(note_id: ReviewNoteId) -> DomainError {
     .with_detail(json!({ "noteId": note_id }))
 }
 
-// The insert of the note `request` adds, quoting `quote`, made now.
-fn insert_statement(
-    request: &SessionReviewNoteAddRequest,
-    quote: &str,
-    created_at: &WireInstant,
-) -> WriteStatement {
+/// Read unsent notes without granting publication rights or probing the checkout.
+pub(crate) fn portable_notes(
+    reader: &Connection,
+    session: &SessionId,
+) -> rusqlite::Result<Vec<ReviewNote>> {
+    Ok(read_stored_notes(reader, session)?
+        .into_iter()
+        .map(|note| note.into_note(false))
+        .collect())
+}
+
+/// Store a note with its original quote and timestamps. A repeated id keeps the first note.
+pub(crate) fn insert_note(session: SessionId, note: &ReviewNote) -> WriteStatement {
     let (scope, base, head_commit_id, working_tree_blob_id, request_number, request_url) =
-        match &request.comparison {
+        match &note.comparison {
             ReviewNoteComparison::Committed(committed) => (
                 committed.scope,
                 &committed.base,
@@ -665,28 +671,26 @@ fn insert_statement(
     WriteStatement {
         sql: Cow::Borrowed(INSERT_NOTE_SQL),
         bindings: StatementBindings::Named(vec![
-            text_binding("@sessionId", request.session_id.text().as_str()),
-            text_binding("@noteId", request.note_id.text().as_str()),
+            text_binding("@sessionId", session.text().as_str()),
+            text_binding("@noteId", note.note_id.text().as_str()),
             text_binding("@scope", <&'static str>::from(scope)),
             text_binding("@base", base.as_str()),
             nullable_text_binding("@headCommitId", head_commit_id),
             nullable_text_binding("@workingTreeBlobId", working_tree_blob_id),
             optional_integer_binding("@requestNumber", request_number),
             nullable_text_binding("@requestUrl", request_url),
-            text_binding("@path", request.path.as_str()),
+            text_binding("@path", note.path.as_str()),
             nullable_text_binding(
                 "@oldPath",
-                request.old_path.as_ref().map(FilesystemPath::as_str),
+                note.old_path.as_ref().map(FilesystemPath::as_str),
             ),
-            text_binding("@side", <&'static str>::from(request.side)),
-            (
-                Cow::Borrowed("@line"),
-                Value::Integer(i64::from(request.line)),
-            ),
-            optional_integer_binding("@startLine", request.start_line),
-            text_binding("@quote", quote),
-            text_binding("@body", request.body.as_str()),
-            text_binding("@createdAt", created_at.as_str()),
+            text_binding("@side", <&'static str>::from(note.side)),
+            (Cow::Borrowed("@line"), Value::Integer(i64::from(note.line))),
+            optional_integer_binding("@startLine", note.start_line),
+            text_binding("@quote", &note.quote),
+            text_binding("@body", note.body.as_str()),
+            text_binding("@createdAt", note.created_at.as_str()),
+            text_binding("@updatedAt", note.updated_at.as_str()),
         ]),
         expected_row_count: None,
     }

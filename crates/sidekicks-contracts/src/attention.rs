@@ -223,6 +223,8 @@ pub enum AttentionTrigger {
     RunCompleted,
     /// A run failed.
     RunFailed,
+    /// A watched request has an update.
+    RequestUpdated,
     /// A workflow's Notify step.
     WorkflowNotify,
     /// A provider's new build.
@@ -244,6 +246,8 @@ pub enum AttentionMomentTrigger {
     RunCompleted,
     /// A run failed.
     RunFailed,
+    /// A watched request has an update.
+    RequestUpdated,
 }
 
 /// The two severities: `actionable` attention blocks on the person, `informational` does not. A

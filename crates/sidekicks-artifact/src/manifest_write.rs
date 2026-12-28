@@ -244,7 +244,8 @@ pub(crate) fn published_manifest_write(
     }
 }
 
-fn append_manifest_rows(
+/// Append an artifact and its reference without publishing a new event.
+pub(crate) fn append_manifest_rows(
     statements: &mut Vec<WriteStatement>,
     manifest: PublishedManifest,
     preview_of: Option<(ArtifactId, u32)>,

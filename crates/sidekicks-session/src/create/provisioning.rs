@@ -136,7 +136,10 @@ fn never_born_sql(session_id_sql: &str) -> String {
     format!(
         "NOT EXISTS (SELECT 1 FROM sessions WHERE id = {session_id_sql})
      AND NOT EXISTS (SELECT 1 FROM session_create_requests WHERE session_id = {session_id_sql})
-     AND NOT EXISTS (SELECT 1 FROM session_events WHERE session_id = {session_id_sql})"
+     AND NOT EXISTS (SELECT 1 FROM session_events WHERE session_id = {session_id_sql})
+     AND NOT EXISTS (SELECT 1 FROM session_transfers WHERE incoming = 1
+                       AND destination_session_id = {session_id_sql}
+                       AND phase NOT IN ('complete','failed','canceled'))"
     )
 }
 
@@ -289,8 +292,8 @@ pub struct SessionFinishFailure {
 // The mount that a fresh session will bind, even if its planning session
 // no longer has a live workspace.
 pub(super) struct SessionMount {
-    id: RepoMountId,
-    root: PathBuf,
+    pub(super) id: RepoMountId,
+    pub(super) root: PathBuf,
     local_path: PathBuf,
     pub(super) place: Option<Place>,
 }

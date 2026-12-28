@@ -1,0 +1,268 @@
+//! State outside the event log. Drafts have their own revision and may belong to a child.
+//! Review publication receipts and queue retries are deliberately local to their origin.
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::review_note::ReviewNote;
+use sidekicks_contracts::session::draft::SessionDraft;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::links::SessionLinkKind;
+use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::database::stored_column::{closed_word, safe_int_column, text_column};
+use sidekicks_workspace::git::links::{self, PortableLink};
+
+use super::{TransferError, TransferIds, changed};
+use crate::agent_tree::{agent_queue_handle, child_queue_agent};
+use crate::draft_store::read_held_draft;
+use crate::review_note::store::{insert_note, portable_notes};
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SessionStateCapture {
+    drafts: Vec<Draft>,
+    staged: Vec<Staged>,
+    notes: Vec<ReviewNote>,
+    requests: Vec<PortableLink>,
+    related: Vec<Relation>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Draft {
+    child: Option<ChildHandle>,
+    draft: SessionDraft,
+    revision: SafeInt<0>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Staged {
+    artifact: ArtifactId,
+    pick: ClientUuid,
+    at: WireInstant,
+    position: SafeInt<0>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Relation {
+    peer: SessionId,
+    incoming: bool,
+    kind: SessionLinkKind,
+    count: SafeInt<1>,
+    first: WireInstant,
+    last: WireInstant,
+}
+
+impl SessionStateCapture {
+    pub(super) fn read(reader: &Connection, session: SessionId) -> Result<Self, TransferError> {
+        let id = session.to_string();
+        let pending = "SELECT 1 FROM session_review_submissions
+                        WHERE session_id=? AND publication IS NOT NULL";
+        if reader.prepare(pending)?.exists([&id])? {
+            return Err(TransferError::Refused("Finish the pending review first"));
+        }
+        let mut query = reader.prepare(
+            "SELECT child_handle FROM session_drafts WHERE session_id=? ORDER BY child_handle",
+        )?;
+        let children = query.query_map([&id], |row| row.get::<_, String>(0))?;
+        let mut drafts = Vec::new();
+        for child in children {
+            let handle = child?;
+            let child = if handle.is_empty() {
+                None
+            } else {
+                Some(ChildHandle::new(handle).ok_or_else(changed)?)
+            };
+            let held = read_held_draft(reader, &session, child.as_ref())?;
+            let mut draft = held.draft;
+            draft.extras.workspace_id = None;
+            drafts.push(Draft {
+                child,
+                draft,
+                revision: held.revision,
+            });
+        }
+        let staged_sql = "SELECT artifact_id,client_staging_id,staged_at,position
+                         FROM session_staged_attachments
+                        WHERE session_id=? AND artifact_id IS NOT NULL ORDER BY position";
+        let staged = reader
+            .prepare(staged_sql)?
+            .query_map([&id], |row| {
+                Ok(Staged {
+                    artifact: text_column(row, 0, |text| ArtifactId::new(&text))?,
+                    pick: text_column(row, 1, ClientUuid::new)?,
+                    at: text_column(row, 2, WireInstant::try_from)?,
+                    position: safe_int_column(row, 3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let related_sql = "SELECT CASE WHEN source_session_id=?1 THEN target_session_id
+                                ELSE source_session_id END,
+                                target_session_id=?1,kind,use_count,first_at,last_at
+                          FROM session_links
+                         WHERE source_session_id=?1 OR target_session_id=?1 ORDER BY 1,2,3";
+        let related = reader
+            .prepare(related_sql)?
+            .query_map([&id], |row| {
+                Ok(Relation {
+                    peer: text_column(row, 0, |text| SessionId::new(&text))?,
+                    incoming: row.get(1)?,
+                    kind: text_column(row, 2, closed_word)?,
+                    count: safe_int_column(row, 3)?,
+                    first: text_column(row, 4, WireInstant::try_from)?,
+                    last: text_column(row, 5, WireInstant::try_from)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self {
+            drafts,
+            staged,
+            related,
+            notes: portable_notes(reader, &session)?,
+            requests: links::portable(reader, session)?,
+        })
+    }
+
+    pub(super) fn attachments(&self, ids: &mut HashSet<ArtifactId>) {
+        for draft in &self.drafts {
+            if let Some(files) = &draft.draft.extras.attachments {
+                ids.extend(files.0.iter().copied());
+            }
+        }
+        ids.extend(self.staged.iter().map(|item| item.artifact));
+    }
+
+    pub(super) fn restore(
+        self,
+        session: SessionId,
+        ids: &mut TransferIds,
+    ) -> Result<Vec<WriteStatement>, TransferError> {
+        let mut statements = links::restore(session, self.requests, ids.copy)?;
+        let now = WireInstant::now();
+        for sql in [
+            "DELETE FROM session_staged_attachments WHERE session_id=?",
+            "DELETE FROM session_review_notes WHERE session_id=? AND retired=0",
+            "DELETE FROM session_drafts WHERE session_id=?",
+        ] {
+            statements.push(WriteStatement {
+                sql: Cow::Borrowed(sql),
+                bindings: StatementBindings::Positional(vec![session.to_string().into()]),
+                expected_row_count: None,
+            });
+        }
+        for entry in self.drafts {
+            let child = entry.child.map(|handle| ids.child(handle)).transpose()?;
+            let mut draft = entry.draft;
+            draft.extras.workspace_id = None;
+            if let Some(files) = &mut draft.extras.attachments {
+                for id in &mut files.0 {
+                    *id = ids.artifact(*id)?;
+                }
+            }
+            statements.push(WriteStatement {
+                sql: Cow::Borrowed(
+                    "INSERT INTO session_drafts
+                     (session_id,child_handle,text,extras,revision,updated_at)
+                     VALUES (?,?,?,?,?,?)",
+                ),
+                bindings: StatementBindings::Positional(vec![
+                    session.to_string().into(),
+                    child
+                        .as_ref()
+                        .map_or("", ChildHandle::as_str)
+                        .to_owned()
+                        .into(),
+                    draft.text.into(),
+                    serde_json::to_string(&draft.extras)?.into(),
+                    i64::from(SafeInt::<0>::new(entry.revision.get() + 1).ok_or_else(changed)?)
+                        .into(),
+                    now.as_str().to_owned().into(),
+                ]),
+                expected_row_count: Some(1),
+            });
+        }
+        for staged in self.staged {
+            statements.push(WriteStatement {
+                sql: Cow::Borrowed(
+                    "INSERT INTO session_staged_attachments
+                     (session_id,artifact_id,client_staging_id,staged_at,position)
+                     VALUES (?,?,?,?,?)",
+                ),
+                bindings: StatementBindings::Positional(vec![
+                    session.to_string().into(),
+                    ids.map(staged.artifact).into(),
+                    staged.pick.as_str().to_owned().into(),
+                    staged.at.as_str().to_owned().into(),
+                    i64::from(staged.position).into(),
+                ]),
+                expected_row_count: Some(1),
+            });
+        }
+        for note in self.notes {
+            let mut insert = insert_note(session, &note);
+            insert.expected_row_count = Some(1);
+            statements.push(insert);
+        }
+        for relation in self.related {
+            if relation.peer == session {
+                return Err(changed());
+            }
+            let (from, to) = if relation.incoming {
+                (relation.peer, session)
+            } else {
+                (session, relation.peer)
+            };
+            statements.push(WriteStatement {
+                sql: Cow::Borrowed(
+                    "INSERT INTO session_links
+                     (source_session_id,target_session_id,kind,use_count,first_at,last_at)
+                     VALUES (?,?,?,?,?,?) ON CONFLICT DO UPDATE SET
+                     use_count=max(use_count,excluded.use_count),
+                     last_at=max(last_at,excluded.last_at)",
+                ),
+                bindings: StatementBindings::Positional(vec![
+                    from.to_string().into(),
+                    to.to_string().into(),
+                    <&str>::from(relation.kind).to_owned().into(),
+                    i64::from(relation.count).into(),
+                    relation.first.as_str().to_owned().into(),
+                    relation.last.as_str().to_owned().into(),
+                ]),
+                expected_row_count: Some(1),
+            });
+        }
+        Ok(statements)
+    }
+}
+
+impl TransferIds {
+    pub(super) fn child(&mut self, original: ChildHandle) -> Result<ChildHandle, TransferError> {
+        if !self.copy {
+            return Ok(original);
+        }
+        if let Some(agent) = child_queue_agent(&original) {
+            return Ok(agent_queue_handle(
+                AgentId::new(&self.map(agent)).map_err(|_| changed())?,
+            ));
+        }
+        self.mapped
+            .get(original.as_str())
+            .cloned()
+            .and_then(ChildHandle::new)
+            .ok_or_else(changed)
+    }
+
+    pub(super) fn artifact(&mut self, id: ArtifactId) -> Result<ArtifactId, TransferError> {
+        ArtifactId::new(&self.map(id)).map_err(|_| changed())
+    }
+}

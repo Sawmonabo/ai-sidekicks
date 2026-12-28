@@ -36,15 +36,23 @@ const ENTRY_VALUES: &str = "@id, @moment_id, @session_id, @run_id, @workflow_run
     @node_id, @attempt, @execution_index, @trigger, @severity, @notice_text, @source_event_id,
     @created_at";
 
+// Live events have no row yet. A rebuild must never notify for copied or moved history.
+const CURRENT_EVENT: &str = "NOT EXISTS (
+    SELECT 1 FROM session_events WHERE id = @source_event_id AND historical = 1)";
+
 static INSERT_ENTRY_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!("INSERT INTO attention_entries ({ENTRY_COLUMNS}) VALUES ({ENTRY_VALUES})")
+    format!(
+        "INSERT INTO attention_entries ({ENTRY_COLUMNS})
+             SELECT {ENTRY_VALUES} WHERE {CURRENT_EVENT}"
+    )
 });
 
 // A run's end raises an entry only for a lead run, which the event itself cannot say.
 static INSERT_LEAD_RUN_END_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO attention_entries ({ENTRY_COLUMNS})
-  SELECT {ENTRY_VALUES} FROM runs WHERE run_id = @run_id AND parent_run_id IS NULL"
+  SELECT {ENTRY_VALUES} FROM runs WHERE run_id = @run_id AND parent_run_id IS NULL
+    AND {CURRENT_EVENT}"
     )
 });
 
@@ -139,10 +147,11 @@ const DELETE_WORKFLOW_RUN_ENTRIES_SQL: &str =
 static MUTED_END_BANNERS: LazyLock<String> = LazyLock::new(|| {
     format!(
         "banner_state IN ({raised}) AND entry_id IN (SELECT id FROM attention_entries
-    WHERE session_id = @session_id AND trigger IN ('{completed}', '{failed}'))",
+    WHERE session_id = @session_id AND trigger IN ('{completed}', '{failed}', '{request}'))",
         raised = raised_banner_states(),
         completed = <&'static str>::from(AttentionTrigger::RunCompleted),
         failed = <&'static str>::from(AttentionTrigger::RunFailed),
+        request = <&'static str>::from(AttentionTrigger::RequestUpdated),
     )
 });
 
@@ -172,7 +181,7 @@ static BUMP_IF_SESSION_ENTRIES_SQL: LazyLock<String> = LazyLock::new(|| {
 pub fn attention_projection_statements(
     envelope: &UnsequencedEventEnvelope,
 ) -> Result<Vec<WriteStatement>, ProjectionError> {
-    if !ATTENTION_EVENT_TYPES.contains(&envelope.event_type()) {
+    if envelope.is_historical() || !ATTENTION_EVENT_TYPES.contains(&envelope.event_type()) {
         return Ok(Vec::new());
     }
     let event = SessionEvent::from_payload(envelope.event_type(), envelope.payload())?;
@@ -232,6 +241,9 @@ impl EntryRow {
             created_at: source.occurred_at.to_owned(),
         };
         match raise {
+            AttentionRaise::Request { summary, .. } => {
+                row.notice_text = Some(summary.as_str().to_owned());
+            }
             AttentionRaise::Notify { step, notice } => {
                 row.id.clone_from(&row.moment_id);
                 row.workflow_run_id = Some(step.workflow_run_id.to_string());
@@ -395,7 +407,8 @@ fn raise_statement(raise: &AttentionRaise, source: &EventSource<'_>) -> WriteSta
             end: AttentionEnd::Run(_),
             ..
         } => &*INSERT_LEAD_RUN_END_SQL,
-        AttentionRaise::Notify { .. }
+        AttentionRaise::Request { .. }
+        | AttentionRaise::Notify { .. }
         | AttentionRaise::Wait { .. }
         | AttentionRaise::End {
             end: AttentionEnd::WorkflowRun(_),

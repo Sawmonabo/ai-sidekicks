@@ -65,7 +65,7 @@ use crate::run::conversation_anchors::ActivePrompts;
 use crate::tool_server_switch_offs::inherit_switch_offs;
 
 mod errors;
-mod history;
+pub(super) mod history;
 mod source;
 
 pub use errors::ForkError;
