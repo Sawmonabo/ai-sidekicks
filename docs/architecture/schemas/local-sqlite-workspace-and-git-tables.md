@@ -178,9 +178,10 @@ CREATE TABLE worktrees (
   created_at            TEXT NOT NULL,
   updated_at            TEXT NOT NULL,
   own_work_commit       TEXT,                       -- the commit that holds the branch's own work: the newest commit the working-folder watch saw on the branch that changes a path, is no merge commit, and neither the base nor its upstream holds, or the tip where that commit lacks some of the branch's own work; while none is recorded and the tip is contained, the newest commit, amend or pick in the branch's reflog that changes a path and that the base or its upstream holds; a reopen records the same; the merged checks run on it once the tip holds no work of its own; NULL while none was seen, so a branch that only caught up with its base never reads 'merged'
-  -- NULL only for ordinary retirements. Unadopted setup stores either a digest
-  -- of checkout contents, staged objects and history, or an unverified outcome
-  -- that always keeps the tree.
+  -- Ordinary retirement leaves this NULL. Unadopted setup stores a digest or
+  -- an unverified result. A merged request reserves its original tree with
+  -- the request identity, merged commit and digest of checkout and Git state.
+  -- Only that request can resume removal. The ordinary sweep skips it.
   retired_setup         TEXT CHECK (retired_setup IS NULL OR json_valid(retired_setup)),
   -- The cleanup decision, original registration, checkout and exact facts and
   -- digests of HEAD, gitdir, commondir and .git are written together before
@@ -188,7 +189,10 @@ CREATE TABLE worktrees (
   cleanup_started_at    TEXT,
   cleanup_source        TEXT CHECK (cleanup_source IS NULL OR
                                    (cleanup_started_at IS NOT NULL AND json_valid(cleanup_source))),
-  cleaned_at            TEXT                        -- async disk-cleanup stamp (retire records state; the sweep stamps the folder gone, kept aside or left on disk)
+  -- Ordinary cleanup stamps a folder gone, kept aside or left on disk.
+  -- Merged cleanup stamps only confirmed removal, together with the request
+  -- result and named retirement event. An incomplete attempt keeps the slot.
+  cleaned_at            TEXT
 ) STRICT;
 
 CREATE INDEX idx_worktrees_repo ON worktrees(repo_mount_id);

@@ -91,7 +91,13 @@ pub async fn folder_key(
     place: Option<&Place>,
     folder: &Path,
 ) -> io::Result<PathBuf> {
-    folder_key_with_spawner(git.spawner(), place, folder).await
+    let Some(Place::Wsl(place)) = place else {
+        return canonical_folder_path(folder).await;
+    };
+    let linux_path = git
+        .guest_read(place, &Request(Work::Key(folder.to_owned())))
+        .await?;
+    Ok(distribution_key(place, linux_path))
 }
 
 /// Computes the same key for process owners without a Git runner.

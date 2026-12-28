@@ -302,7 +302,8 @@ impl WorktreeService {
         worktree_id: &WorktreeId,
     ) -> Result<Option<SessionId>, WorktreeServiceError> {
         let tree = self.require_worktree(worktree_id).await?;
-        self.running_session_in(&tree, tree.place.as_ref()).await
+        self.running_session_in(&self.deps.git, &tree, tree.place.as_ref())
+            .await
     }
 
     /// Whether a worktree row in any state names `folder`, compared as stored: a tree's folder can
@@ -594,6 +595,7 @@ impl WorktreeService {
     // The session whose agent runs in `tree`, compared as `read_running_session` says.
     async fn running_session_in(
         &self,
+        git: &GitRunner,
         tree: &WorktreeRow,
         place: Option<&Place>,
     ) -> Result<Option<SessionId>, WorktreeServiceError> {
@@ -604,12 +606,12 @@ impl WorktreeService {
                 Ok::<_, WorktreeServiceError>(read_unreleased_runs(connection)?)
             })
             .await?;
-        let tree_key = folder_key(&self.deps.git, place, Path::new(tree.fs_root.as_str()))
+        let tree_key = folder_key(git, place, Path::new(tree.fs_root.as_str()))
             .await
             .map_err(WorktreeServiceError::Folder)?;
         for run in runs {
             if run
-                .is_in_tree(&self.deps.git, place, tree.id, &tree_key)
+                .is_in_tree(git, place, tree.id, &tree_key)
                 .await
                 .map_err(WorktreeServiceError::Folder)?
             {
@@ -685,6 +687,18 @@ impl WorktreeService {
         options: RecordRetirementOptions,
     ) -> Result<(), SessionEventEmitError> {
         let now = WireInstant::now();
+        let options = Self::prepare_retirement(row, &now, options);
+        self.emit_retirement(row, is_standing(row.state), now, options)
+            .await
+    }
+
+    // A merged request reserves the slot with these same checks, but appends
+    // the named event only with the confirmed physical outcome.
+    fn prepare_retirement(
+        row: &WorktreeRow,
+        now: &WireInstant,
+        mut options: RecordRetirementOptions,
+    ) -> RecordRetirementOptions {
         let worktree_id = row.id.text();
         let mut prelude = vec![
             WriteStatement {
@@ -747,9 +761,20 @@ impl WorktreeService {
             },
         ];
         if options.removed_worktree_id.is_some() || options.is_folder_left_on_disk {
-            prelude.push(transition_statement(STAMP_CLEANED_SQL, &row.id, &now, None));
+            prelude.push(transition_statement(STAMP_CLEANED_SQL, &row.id, now, None));
         }
-        prelude.extend(options.transactional_prelude);
+        prelude.append(&mut options.transactional_prelude);
+        options.transactional_prelude = prelude;
+        options
+    }
+
+    async fn emit_retirement(
+        &self,
+        row: &WorktreeRow,
+        named: bool,
+        now: WireInstant,
+        options: RecordRetirementOptions,
+    ) -> Result<(), SessionEventEmitError> {
         self.deps
             .events
             .emit_worktree_retired(
@@ -762,12 +787,12 @@ impl WorktreeService {
                     workspace_id: None,
                     actor: options.actor,
                 },
-                is_standing(row.state).then(|| Path::new(row.fs_root.as_str())),
+                named.then(|| Path::new(row.fs_root.as_str())),
                 options.removed_worktree_id,
                 SessionEventLinkage {
                     occurred_at: Some(now),
                     correlation_id: options.correlation_id,
-                    transactional_prelude: prelude,
+                    transactional_prelude: options.transactional_prelude,
                     ..SessionEventLinkage::default()
                 },
             )

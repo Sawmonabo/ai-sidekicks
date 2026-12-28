@@ -147,11 +147,6 @@ impl Payload {
         let source = &cleanup.source;
         let path = &source.record;
         cleanup.require_original(root, &self.folder, &record.folder)?;
-        // Hosting and the retirement transaction may have waited on other work.
-        // Repeat the selection before the first unlink, then check each claimed file.
-        if merged && Self::checkout(root)?.digest != self.digest {
-            return Err(changed());
-        }
         let verify = || {
             if merged {
                 if record_in_use(path)?

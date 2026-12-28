@@ -9,10 +9,8 @@ use std::time::Duration;
 use futures::{StreamExt as _, stream};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::git::hosting::{
-    ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitHostKind,
-};
-use sidekicks_contracts::git::links::{RequestCleanupResult, RequestWatch};
+use sidekicks_contracts::git::hosting::{ChangeRequestIdentity, ChangeRequestState, GitHostKind};
+use sidekicks_contracts::git::links::RequestWatch;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -26,6 +24,7 @@ use sidekicks_workspace::git::actions::Checkout;
 use sidekicks_workspace::git::links::watch::Updates;
 use sidekicks_workspace::git::links::{self, LinkError, PortableLink};
 use sidekicks_workspace::git::process::hosting::HostingError;
+use sidekicks_workspace::git::worktree::service::cleanup::merged::held_result;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
@@ -114,28 +113,30 @@ async fn observe(
         )
         .await;
     match &observed.detail {
-        Ok(detail) if !matches_request(record, detail) => Ok(None),
+        Ok(detail) if !record.matches_request(detail) => Ok(None),
         Err(HostingError::NotAvailable | HostingError::Refused | HostingError::Host(_)) => Ok(None),
         _ => Ok(Some(observed)),
     }
 }
 
-fn matches_request(record: &PortableLink, detail: &ChangeRequestDetail) -> bool {
-    record.viewer.as_ref() == Some(&detail.review_context.viewer_id)
-        && ChangeRequestIdentity::from_url(&detail.url).as_ref() == Some(&record.link.request)
-}
-
-fn pause(record: &mut PortableLink) {
+async fn pause(actions: &Actions, record: &mut PortableLink) -> Result<(), HandlerError> {
     if record.link.watch != RequestWatch::Off {
         record.link.paused = true;
         record.position.grant = None;
     }
     if record.cleanup_pending() {
-        record.link.cleanup_result = Some(RequestCleanupResult::Kept {
-            reason: NonEmptyText::new("Worktree kept · Check repository access".into())
-                .expect("a reason for keeping the worktree"),
-        });
+        record.link.cleanup_result = Some(
+            held_result(
+                &actions.git,
+                &actions.reads,
+                record,
+                "Worktree kept · Check repository access",
+            )
+            .await
+            .map_err(read_failure)?,
+        );
     }
+    Ok(())
 }
 
 /// Recheck host access and settlement before a queued update can start work. The caller holds
@@ -158,7 +159,7 @@ pub(crate) async fn verify(
         }
         updated.settle(&detail);
     } else {
-        pause(&mut updated);
+        pause(actions, &mut updated).await?;
     }
     let _transition = actions
         .transition_lock
@@ -275,7 +276,7 @@ impl Worker {
             changes,
         }) = observation?
         else {
-            pause(&mut updated);
+            pause(&self.actions, &mut updated).await?;
             self.persist(session, &previous, &updated, None).await?;
             return Ok(None);
         };

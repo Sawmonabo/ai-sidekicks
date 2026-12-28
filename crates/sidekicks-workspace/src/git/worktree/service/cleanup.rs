@@ -27,7 +27,6 @@ use sidekicks_contracts::repo::mount::RepoMountState;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
 use sidekicks_platforms::HeldFolder;
-use sidekicks_platforms::wsl;
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -42,7 +41,7 @@ use super::{
 use crate::folder::canonical_path::folder_key;
 use crate::git::branch_name_pattern::last_fatal_line;
 use crate::git::operations::record_busy;
-use crate::git::process::{GIT_COMMAND_TIMEOUT, GitCall, GitError, GitRunner, in_folder};
+use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
 use crate::git::worktree::copies::{self, Task};
 use crate::git::worktree::creation::disk;
 use crate::git::worktree::kept_copy::original::WorktreeSource;
@@ -62,8 +61,10 @@ use crate::git::worktree::tree_records::{
     hold_records, read_index_entry_count, try_hold_records_in,
 };
 use crate::row_guards::COMMON_DIR_METADATA_PATH;
-use crate::wsl::{Request, Work, distribution_place, entry_kind};
+use crate::wsl::{distribution_place, entry_kind};
 
+mod approval;
+pub(in crate::git::worktree) use approval::Approval;
 pub mod merged;
 
 // The stop's own bound, just past the 30 s git's stop waits for the daemon to exit, so a wedged
@@ -360,7 +361,10 @@ impl WorktreeService {
             return Ok(RetiredFolderOutcome::Deferred);
         };
         // Decided per row, right before removal: earlier removals are waits a run can start in.
-        if self.is_folder_in_use(place, row, &folder_key, keys).await? {
+        if self
+            .is_folder_in_use(&self.deps.git, place, row, &folder_key, keys)
+            .await?
+        {
             return Ok(RetiredFolderOutcome::Deferred);
         }
         // Never remove a new occupant, including when a prior attempt removed
@@ -468,19 +472,20 @@ impl WorktreeService {
     // mount or any attached mount's root lies at or inside its folder, whose key is `folder_key`.
     async fn is_folder_in_use(
         &self,
+        git: &GitRunner,
         place: Option<&Place>,
         row: &WorktreeRow,
         folder_key: &Path,
         keys: &mut FolderKeys,
     ) -> Result<bool, WorktreeCleanupError> {
-        if self.running_session_in(row, place).await?.is_some() {
+        if self.running_session_in(git, row, place).await?.is_some() {
             return Ok(true);
         }
         Ok(self
             .deps
             .occupancy
             .is_stood_in(
-                &self.deps.git,
+                git,
                 place,
                 Path::new(row.fs_root.as_str()),
                 folder_key,
@@ -613,8 +618,6 @@ pub(crate) enum CleanupStep {
     Finish,
 }
 
-type Approval<'a> = BoxFuture<'a, Result<(), WorktreeCleanupError>>;
-
 // Keep the same disk operation for foreground and background retirement.
 // Only the host can confirm pending moves, request links and session ownership.
 async fn clean_selected(
@@ -641,29 +644,10 @@ async fn clean_selected(
         .map_err(|error| WorktreeCleanupError::Removal(error.into()))?
         .map_err(WorktreeCleanupError::Removal);
     };
-    let request = Request(Work::Copies(task));
-    let mut stream = git
-        .guest_stream(distribution, &request)
+    let owner = crate::folder::canonical_path::stored_folder_key(place, folder);
+    approve
+        .remove_in_guest(git, distribution, owner, task, holds)
         .await
-        .map_err(WorktreeCleanupError::Removal)?;
-    tokio::time::timeout(
-        GIT_COMMAND_TIMEOUT + wsl::CALL_DEADLINE,
-        stream.read_reply::<()>(),
-    )
-    .await
-    .map_err(|error| WorktreeCleanupError::Removal(error.into()))?
-    .map_err(WorktreeCleanupError::Removal)?;
-    approve.await?;
-    // Once authorized the guest can finish the blocking removal even if
-    // our caller disconnects. Keep the holds until its terminal reply.
-    tokio::spawn(async move {
-        let _holds = holds;
-        stream.reply(&()).await?;
-        stream.read_reply::<u64>().await
-    })
-    .await
-    .map_err(|error| WorktreeCleanupError::Removal(error.into()))?
-    .map_err(WorktreeCleanupError::Removal)
 }
 
 /// On the owning disk stop the file watch, check the exact selected contents,
@@ -690,8 +674,9 @@ pub(in crate::git::worktree) async fn remove_record_and_folder(
             .map_err(WorktreeCleanupError::Record)?
     };
     let CleanupStep::Remove(digest) = step else {
-        if let Some(approve) = approval {
-            approve.await?;
+        if let Some(mut approve) = approval {
+            approve.review().await?;
+            approve.commit().await?;
         }
         let tree = folder.to_owned();
         return run_on_blocking_thread(move || {
@@ -751,7 +736,7 @@ pub(in crate::git::worktree) async fn remove_record_and_folder(
         return Err(changed());
     }
     let (record, original) = source.recheck(folder).await.map_err(check)?;
-    if let Some(approve) = approval {
+    if let Some(mut approve) = approval {
         if has_new_work(git, place, folder).await?
             || record_busy(&record)
                 .await
@@ -759,7 +744,24 @@ pub(in crate::git::worktree) async fn remove_record_and_folder(
         {
             return Err(changed());
         }
-        approve.await?;
+        approve.review().await?;
+        // Hosting may have waited. Re-read the whole checkout before the final
+        // process scan so a late change cannot cause a partial removal.
+        let tree = folder.to_owned();
+        let selected_record = record.clone();
+        let expected = (checkout.digest(), payload.digest());
+        let current = run_on_blocking_thread(move || {
+            Ok((
+                Payload::checkout(&tree)?.digest(),
+                Payload::cleanup_record(&selected_record, false)?.digest(),
+            ))
+        })
+        .await
+        .map_err(|error| WorktreeCleanupError::Removal(error.into()))?;
+        if current != expected {
+            return Err(changed());
+        }
+        approve.commit().await?;
     }
     let folder = folder.to_path_buf();
     run_on_blocking_thread(move || {

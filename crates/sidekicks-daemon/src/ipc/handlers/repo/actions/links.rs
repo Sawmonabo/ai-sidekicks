@@ -5,6 +5,7 @@ use std::sync::Arc;
 use futures::{FutureExt as _, StreamExt as _, stream};
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitSessionRequest,
+    ReviewContext,
 };
 use sidekicks_contracts::git::links::{
     ChangeRequestLink, ChangeRequestPreference, ChangeRequestTarget,
@@ -320,7 +321,17 @@ impl Actions {
             .await
             .detail
             .map_err(refusal)?;
-        let mut updated = previous.clone();
+        let mut updated = if previous.linked
+            || previous.request_id.as_ref() == Some(&observed.review_context.request_id)
+        {
+            previous.clone()
+        } else {
+            // Explicitly linking a replacement after unlinking cannot revive old grants.
+            PortableLink::new(request)
+        };
+        if !updated.bind_request(&observed) {
+            return Err(unavailable("Request changed · Unlink before linking again"));
+        }
         updated.linked = true;
         updated.settle(&observed);
         self.save(session, &previous, &updated).await?;
@@ -358,46 +369,58 @@ impl Actions {
             .ok_or_else(|| unavailable("Request no longer linked"))?;
         let mut updated = previous.clone();
         match input.change {
-            ChangeRequestPreference::Watch { value } => {
-                if previous.link.watch == value && !previous.link.paused {
+            ChangeRequestPreference::StopWatching {} => {
+                if previous.link.watch == RequestWatch::Off {
                     return Ok(previous.link);
                 }
-                if value == RequestWatch::Off {
-                    updated.position = links::watch::Position::default();
-                } else {
-                    let checkout = self.checkout(session).await?;
-                    let detail = self
-                        .requests
-                        .observe(&checkout, &request, previous.viewer.as_ref(), true)
-                        .await
-                        .detail
-                        .map_err(refusal)?;
-                    if previous.link.merged || detail.state != ChangeRequestState::Open {
-                        return Err(unavailable("Request no longer open"));
-                    }
-                    if previous.cleanup_pending()
-                        && previous.viewer.as_ref() != Some(&detail.review_context.viewer_id)
-                    {
-                        return Err(unavailable(
-                            "Account changed · Review the cleanup preference first",
-                        ));
-                    }
-                    if previous.link.paused
-                        && previous.link.watch == value
-                        && previous.viewer.as_ref() == Some(&detail.review_context.viewer_id)
-                    {
-                        if previous.watch_grant().is_none() {
-                            updated.position.resume(value);
-                        }
-                    } else {
-                        updated.position = links::watch::Position::start(&detail, value);
-                    }
-                    updated.viewer = Some(detail.review_context.viewer_id);
+                updated.position = links::watch::Position::default();
+                updated.link.watch = RequestWatch::Off;
+                updated.link.paused = false;
+            }
+            ChangeRequestPreference::Watch {
+                review_context,
+                follow_up,
+            } => {
+                let checkout = self.checkout(session).await?;
+                let detail = self
+                    .requests
+                    .observe(&checkout, &request, previous.viewer.as_ref(), true)
+                    .await
+                    .detail
+                    .map_err(refusal)?;
+                confirm_request(&mut updated, &detail, &review_context)?;
+                if previous.link.merged || detail.state != ChangeRequestState::Open {
+                    return Err(unavailable("Request no longer open"));
                 }
+                let same_request = previous.matches_request(&detail);
+                if previous.link.cleanup == RequestCleanup::Remove && !same_request {
+                    return Err(unavailable(
+                        "Account or request changed · Review the cleanup preference first",
+                    ));
+                }
+                let value = if follow_up {
+                    RequestWatch::FollowUp
+                } else {
+                    RequestWatch::Notify
+                };
+                if previous.link.watch == value && same_request {
+                    if !previous.link.paused {
+                        return Ok(previous.link);
+                    }
+                    if previous.watch_grant().is_none() {
+                        updated.position.resume(value);
+                    }
+                } else {
+                    updated.position = links::watch::Position::start(&detail, value);
+                }
+                updated.viewer = Some(review_context.viewer_id);
                 updated.link.watch = value;
                 updated.link.paused = false;
             }
-            ChangeRequestPreference::Cleanup { value } => {
+            ChangeRequestPreference::Cleanup {
+                value,
+                review_context,
+            } => {
                 if matches!(
                     previous.link.cleanup_result,
                     Some(RequestCleanupResult::Removed {})
@@ -414,13 +437,25 @@ impl Actions {
                         .await
                         .detail
                         .map_err(refusal)?;
+                    if let Some(expected) = review_context {
+                        confirm_request(&mut updated, &detail, &expected)?;
+                    } else if previous.cleanup_tree.is_none() {
+                        return Err(unavailable("Reload the request before choosing removal"));
+                    }
+                    if previous.cleanup_tree.is_some() && !previous.matches_request(&detail) {
+                        return Err(unavailable(
+                            "Retry removal with the original hosting account",
+                        ));
+                    }
                     if detail.state == ChangeRequestState::Closed {
                         return Err(unavailable("Request closed without merging"));
                     }
                     if previous.link.watch != RequestWatch::Off
-                        && previous.viewer.as_ref() != Some(&detail.review_context.viewer_id)
+                        && !previous.matches_request(&detail)
                     {
-                        return Err(unavailable("Account changed · Check the watch first"));
+                        return Err(unavailable(
+                            "Account or request changed · Check the watch first",
+                        ));
                     }
                     if checkout
                         .request_number(request.number)
@@ -512,6 +547,24 @@ impl Actions {
         }
         Ok(())
     }
+}
+
+// Watch and cleanup consent follow changes to the same request, including new commits.
+fn confirm_request(
+    record: &mut PortableLink,
+    detail: &ChangeRequestDetail,
+    expected: &ReviewContext,
+) -> Result<(), HandlerError> {
+    if expected.viewer_id != detail.review_context.viewer_id {
+        return Err(unavailable("Account changed · Reload the request"));
+    }
+    if expected.request_id != detail.review_context.request_id {
+        return Err(unavailable("Request changed · Reload the request"));
+    }
+    if !record.bind_request(detail) {
+        return Err(unavailable("Request changed · Unlink before linking again"));
+    }
+    Ok(())
 }
 
 /// Check the host, request number and URL together at the IPC boundary.

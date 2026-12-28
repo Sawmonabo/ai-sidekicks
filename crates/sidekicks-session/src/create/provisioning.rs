@@ -603,10 +603,12 @@ impl SessionCreation {
         )?;
         appends[0].1.transactional_prelude.extend(guards);
         if let Some(head) = &session.request_head {
-            appends[0].1.transactional_prelude.push(links::ensure(
-                session_id,
-                &PortableLink::new(head.request.clone()),
-            ));
+            let mut link = PortableLink::new(head.request.clone());
+            link.request_id = Some(head.review_context.request_id.clone());
+            appends[0]
+                .1
+                .transactional_prelude
+                .push(links::ensure(session_id, &link));
         }
         #[cfg(test)]
         self.activated_append_pause.pass().await;

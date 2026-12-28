@@ -36,7 +36,7 @@ use super::removed_store::{
     PendingKeptCopy, RemovedWorktreeStore, is_kept_folder, kept_folder_for_tree,
 };
 use super::risks::{RiskRead, local_file_risks};
-use super::service::cleanup::{CleanupStep, WorktreeCleanupError, remove_record_and_folder};
+use super::service::cleanup::{Approval, CleanupStep, remove_record_and_folder};
 use super::staged_changes::StagedChangesWorktree;
 use super::stale_record::{KeptRecord, StaleRecordTools, remove_stale_record_and_refs};
 use super::tree_records::hold_records;
@@ -289,23 +289,18 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
             check_tree(&root, &tree)?;
             require_absolute(&cleanup.source.registered.common)?;
             require_absolute(&cleanup.source.record)?;
-            let check: Option<futures::future::BoxFuture<'_, _>> = if merged {
-                Some(Box::pin(async {
-                    tokio::time::timeout(GIT_COMMAND_TIMEOUT + wsl::CALL_DEADLINE, async {
-                        stream.reply(&()).await?;
-                        stream.read_reply::<()>().await
-                    })
-                    .await
-                    .map_err(|error| WorktreeCleanupError::Removal(error.into()))?
-                    .map_err(WorktreeCleanupError::Removal)
-                }))
-            } else {
-                None
-            };
-            let count = remove_record_and_folder(git, *cleanup, &tree, step, Vec::new(), check)
+            if merged {
+                tokio::time::timeout(wsl::CALL_DEADLINE, stream.read_reply::<()>()).await??;
+            }
+            let approval = merged.then_some(Approval::Guest(&mut stream));
+            let result = remove_record_and_folder(git, *cleanup, &tree, step, Vec::new(), approval)
                 .await
-                .map_err(io::Error::other)?;
-            stream.reply(&count).await
+                .map_err(io::Error::other);
+            if merged {
+                stream.finish_write::<(), u64>(result).await
+            } else {
+                stream.reply(&result?).await
+            }
         }
         Task::Measure(kept) => {
             check_kept(&root, &kept)?;

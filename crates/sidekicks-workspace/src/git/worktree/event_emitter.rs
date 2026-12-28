@@ -166,8 +166,8 @@ impl WorktreeEventEmitter {
     }
 
     /// Appends `worktree.retired`, the terminal state, naming the kept copy `removed_worktree_id`
-    /// on a discard. It is appended before any disk change, so it does not mean the folder is
-    /// gone. Fails as [`SessionEventEmitError`] says.
+    /// on a discard. Explicit retirement can precede disk cleanup. Automatic removal
+    /// after merge waits for disk confirmation. Fails as [`SessionEventEmitError`] says.
     pub(crate) async fn emit_worktree_retired(
         &self,
         input: EmitWorktreeEventInput,

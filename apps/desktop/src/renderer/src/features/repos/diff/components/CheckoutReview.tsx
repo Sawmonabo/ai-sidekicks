@@ -494,7 +494,15 @@ export function CheckoutReview({
             review={review}
             request={selected}
             link={link}
-            state={host.failed ? undefined : request?.state}
+            detail={
+              !host.failed &&
+              host.readAt &&
+              request &&
+              target &&
+              draftKey(target) === draftKey(request)
+                ? request
+                : undefined
+            }
             refresh={relationships.refresh}
           />
         )}

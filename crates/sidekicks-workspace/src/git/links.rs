@@ -120,7 +120,9 @@ pub struct PortableLink {
     pub link: ChangeRequestLink,
     /// False for an explicit removal that masks an older opening.
     pub linked: bool,
-    /// The hosting account that granted permission to watch.
+    /// A host may reuse a repository path and number. Keep the permanent identity once known.
+    pub request_id: Option<HostHandle>,
+    /// The hosting account that granted permission to watch or remove a worktree.
     pub viewer: Option<HostHandle>,
     /// The last observed and delivered changes.
     pub position: watch::Position,
@@ -157,6 +159,7 @@ impl PortableLink {
                 cleanup_result: None,
             },
             linked: true,
+            request_id: None,
             viewer: None,
             position: watch::Position::default(),
             merged_head: None,
@@ -171,11 +174,37 @@ impl PortableLink {
             && self.link.watch == RequestWatch::FollowUp
             && !self.link.merged
             && self.viewer.is_some()
+            && self.request_id.is_some()
         {
             self.position.grant
         } else {
             None
         }
+    }
+
+    /// Bind the first verified detail to a historical URL. Never silently rebind an existing link.
+    pub fn bind_request(&mut self, detail: &ChangeRequestDetail) -> bool {
+        if !self.refers_to(detail) {
+            return false;
+        }
+        self.request_id
+            .get_or_insert_with(|| detail.review_context.request_id.clone());
+        true
+    }
+
+    /// An existing watch or cleanup grant requires the original hosting account and request.
+    pub fn matches_request(&self, detail: &ChangeRequestDetail) -> bool {
+        self.viewer.as_ref() == Some(&detail.review_context.viewer_id)
+            && self.request_id.is_some()
+            && self.refers_to(detail)
+    }
+
+    fn refers_to(&self, detail: &ChangeRequestDetail) -> bool {
+        self.request_id
+            .as_ref()
+            .is_none_or(|id| id == &detail.review_context.request_id)
+            && detail.number == self.link.request.number
+            && ChangeRequestIdentity::from_url(&detail.url).as_ref() == Some(&self.link.request)
     }
 
     /// A paused watch can still have independently authorized cleanup.
@@ -185,7 +214,11 @@ impl PortableLink {
 
     /// A settled request stops delivery. Only a confirmed merge can justify cleanup.
     pub fn settle(&mut self, detail: &ChangeRequestDetail) {
-        if detail.state == ChangeRequestState::Open {
+        // Repeated host reads cannot move the first confirmed merge onto another commit.
+        if self.merged_head.is_some()
+            || detail.state == ChangeRequestState::Open
+            || !self.bind_request(detail)
+        {
             return;
         }
         if detail.state == ChangeRequestState::Closed && self.link.cleanup == RequestCleanup::Remove
@@ -457,12 +490,16 @@ pub fn restore(
         if record.link.request.repository().is_none()
             || !seen.insert(record.link.request.clone())
             || record.link.merged != record.merged_head.is_some()
+            || record.link.merged && record.request_id.is_none()
             || record.position.grant.is_some() && record.link.watch != RequestWatch::FollowUp
             || record.link.watch == RequestWatch::FollowUp
                 && !record.link.paused
                 && record.position.grant.is_none()
             || (record.link.watch != RequestWatch::Off
-                && (!record.linked || record.link.merged || record.viewer.is_none()))
+                && (!record.linked
+                    || record.link.merged
+                    || record.viewer.is_none()
+                    || record.request_id.is_none()))
         {
             return Err(LinkError::Invalid);
         }

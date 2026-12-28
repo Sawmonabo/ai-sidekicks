@@ -198,7 +198,7 @@ pub(in crate::git::worktree) async fn request<T: serde::de::DeserializeOwned>(
     place: &WslPlace,
     task: Task,
 ) -> io::Result<T> {
-    wsl::request(git.spawner(), place, &Request(Work::Creation(task))).await
+    git.guest_read(place, &Request(Work::Creation(task))).await
 }
 
 /// The worktrees folder under the home that owns this project.

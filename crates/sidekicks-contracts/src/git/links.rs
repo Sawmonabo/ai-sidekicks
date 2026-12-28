@@ -46,6 +46,11 @@ pub enum RequestCleanupResult {
         /// Why removal did not proceed.
         reason: NonEmptyText,
     },
+    /// Cleanup started, but the original checkout may only be partially present.
+    Incomplete {
+        /// What to inspect before retrying.
+        reason: NonEmptyText,
+    },
     /// Physical cleanup completed.
     Removed {},
 }
@@ -114,18 +119,35 @@ pub struct GitChangeRequestUnlinkRequest {
 }
 
 /// A change to one preference cannot overwrite another window's independent choice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
 pub enum ChangeRequestPreference {
-    /// Start, resume or stop watching.
+    /// Start or resume watching under the hosting identity shown in Review.
     Watch {
-        /// The delivery preference.
-        value: RequestWatch,
+        /// The account and permanent request identities shown to the person.
+        review_context: ReviewContext,
+        /// Whether updates may also start work in the session.
+        follow_up: bool,
     },
+    /// Revoke permission locally, even without access to the host.
+    StopWatching {},
     /// Set the cleanup preference separately from watch consent.
     Cleanup {
         /// The choice for a confirmed merge.
         value: RequestCleanup,
+        /// Required for new removal consent. A retry can use the original identity.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ReviewContext")]
+        review_context: Option<ReviewContext>,
     },
 }
 

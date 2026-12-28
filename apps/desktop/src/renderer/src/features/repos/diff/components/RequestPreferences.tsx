@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type {
   ChangeRequestIdentity,
-  ChangeRequestState,
+  ChangeRequestDetail,
 } from "@ai-sidekicks/contracts/git/hosting";
 import type {
   ChangeRequestLink,
@@ -10,7 +10,7 @@ import type {
 } from "@ai-sidekicks/contracts/git/links";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { requestLabel } from "#renderer/lib/change-request.js";
+import { requestLabel, requestRepository } from "#renderer/lib/change-request.js";
 import { failedActWords } from "#renderer/lib/code-words.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { actionFailure } from "../../acts/failure.js";
@@ -28,27 +28,32 @@ export function RequestPreferences({
   review,
   request,
   link,
-  state,
+  detail,
   refresh,
 }: {
   readonly review: ReviewSession;
   readonly request: ChangeRequestIdentity;
   readonly link: ChangeRequestLink | undefined;
-  readonly state: ChangeRequestState | undefined;
+  readonly detail: ChangeRequestDetail | undefined;
   readonly refresh: () => void;
 }): React.JSX.Element {
   const { bridge, session, sessionId } = review;
+  const state = detail?.state;
   const { pending, reading, run, clear } = useReviewAct(session, request.url);
   const [action, setAction] = useState("");
   function configure(change: ChangeRequestPreference): void {
-    setAction(change.kind === "watch" ? "change watch" : "change worktree cleanup");
+    setAction(change.kind === "cleanup" ? "change worktree cleanup" : "change watch");
     run(
       () => callDaemon(bridge, "git.changeRequest.configure", { sessionId, request, change }),
       refresh,
     );
   }
+  function watch(followUp: boolean): void {
+    if (!detail) return;
+    configure({ kind: "watch", reviewContext: detail.reviewContext, followUp });
+  }
   const watching = link && link.watch !== "off";
-  const retryRemoval = link?.cleanupResult?.kind === "kept";
+  const retryRemoval = link?.cleanupResult !== undefined && link.cleanupResult.kind !== "removed";
   const merged = link?.merged || state === "merged";
   return (
     <section>
@@ -58,7 +63,7 @@ export function RequestPreferences({
             {link.paused && (
               <AnnouncedLine element="span" words="Watch paused" politeness="polite" />
             )}
-            {!merged && state === "open" && (
+            {!merged && detail?.state === "open" && (
               <details>
                 <summary>
                   {link.paused
@@ -69,12 +74,16 @@ export function RequestPreferences({
                         ? "Watching · Notifications only"
                         : "Watch"}
                 </summary>
+                <div>
+                  <bdi>{requestRepository(request)}</bdi> ·{" "}
+                  {requestLabel(request.hostKind, request.number)} · <bdi>{detail.viewerLogin}</bdi>
+                </div>
                 <div className="meridian-review__line">
                   <button
                     type="button"
                     className="meridian-clickable-word"
                     disabled={pending || (!link.paused && link.watch === "notify")}
-                    onClick={() => configure({ kind: "watch", value: "notify" })}
+                    onClick={() => watch(false)}
                   >
                     Notifications only
                   </button>
@@ -84,7 +93,7 @@ export function RequestPreferences({
                   type="button"
                   className="meridian-clickable-word"
                   disabled={pending || (!link.paused && link.watch === "followUp")}
-                  onClick={() => configure({ kind: "watch", value: "followUp" })}
+                  onClick={() => watch(true)}
                 >
                   Allow Sidekick follow-up
                 </button>
@@ -95,7 +104,7 @@ export function RequestPreferences({
                 type="button"
                 className="meridian-clickable-word"
                 disabled={pending}
-                onClick={() => configure({ kind: "watch", value: "off" })}
+                onClick={() => configure({ kind: "stopWatching" })}
               >
                 Stop watching
               </button>
@@ -123,7 +132,14 @@ export function RequestPreferences({
                           (link.cleanup === value && !link.cleanupResult) ||
                           (value === "remove" && !state && !retryRemoval)
                         }
-                        onClick={() => configure({ kind: "cleanup", value })}
+                        onClick={() =>
+                          configure({
+                            kind: "cleanup",
+                            value,
+                            ...(value === "remove" &&
+                              detail && { reviewContext: detail.reviewContext }),
+                          })
+                        }
                       >
                         {value === "remove" && retryRemoval
                           ? "Retry safe removal"
@@ -172,12 +188,15 @@ export function RequestPreferences({
           </button>
         )}
       </div>
+      {link?.merged && link.cleanup === "remove" && !link.cleanupResult && (
+        <AnnouncedLine element="div" politeness="polite" words="Worktree removal pending" />
+      )}
       {link?.cleanupResult && (
         <AnnouncedLine
           element="div"
           politeness="polite"
           words={
-            link.cleanupResult.kind === "kept" ? link.cleanupResult.reason : "Worktree removed"
+            link.cleanupResult.kind === "removed" ? "Worktree removed" : link.cleanupResult.reason
           }
         />
       )}

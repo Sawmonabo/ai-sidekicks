@@ -106,9 +106,10 @@ CREATE TABLE worktrees (
   -- or its upstream holds. The merged checks run on it once the tip holds no work of its own. NULL
   -- while none was seen, so a branch that only caught up with its base never reads merged.
   own_work_commit       TEXT,
-  -- NULL only for ordinary retirements. Unadopted setup stores either a digest
-  -- of checkout contents, staged objects and history, or an unverified outcome
-  -- that always keeps the tree.
+  -- Ordinary retirement leaves this NULL. Unadopted setup stores a digest or
+  -- an unverified result. A merged request reserves its original tree with
+  -- the request identity, merged commit and digest of checkout and Git state.
+  -- Only that request can resume removal. The ordinary sweep skips it.
   retired_setup         TEXT CHECK (retired_setup IS NULL OR json_valid(retired_setup)),
   -- The cleanup decision, original registration, checkout and exact facts and
   -- digests of HEAD, gitdir, commondir and .git are written together before
@@ -116,7 +117,9 @@ CREATE TABLE worktrees (
   cleanup_started_at    TEXT,
   cleanup_source        TEXT CHECK (cleanup_source IS NULL OR
                                    (cleanup_started_at IS NOT NULL AND json_valid(cleanup_source))),
-  -- Stamped once the folder is gone, kept aside, or left on disk for good.
+  -- Ordinary cleanup stamps a folder gone, kept aside or left on disk.
+  -- Merged cleanup stamps only confirmed removal, together with the request
+  -- result and named retirement event. An incomplete attempt keeps the slot.
   cleaned_at            TEXT
 ) STRICT;
 

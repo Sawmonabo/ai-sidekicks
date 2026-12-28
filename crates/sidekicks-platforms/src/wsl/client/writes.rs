@@ -33,6 +33,9 @@ pub enum WritePolicy {
     Publish,
     /// Maintenance uses only the current live channel.
     RunningOnly,
+    /// Keep an existing guest alive for a destructive operation. Bound its
+    /// checks but retain the receipt until its last file call settles.
+    Retire(Duration),
     /// No later writer can use an owner while a rename is still outstanding.
     Relocate,
 }
@@ -359,17 +362,23 @@ where
     Read: Future<Output = (bool, io::Result<T>)> + Send + 'static,
 {
     let kind = match policy {
-        WritePolicy::Prepare | WritePolicy::Publish => StreamKind::Publisher,
+        WritePolicy::Prepare | WritePolicy::Publish | WritePolicy::Retire(_) => {
+            StreamKind::Publisher
+        }
         WritePolicy::AllowBoot => StreamKind::Foreground,
         WritePolicy::Relocate | WritePolicy::RunningOnly => StreamKind::Observer,
     };
-    let channel = if kind == StreamKind::Observer {
+    let channel = if kind == StreamKind::Observer || matches!(policy, WritePolicy::Retire(_)) {
         live_channel(spawner, place).ok_or(io::ErrorKind::NotConnected)?
     } else {
         connect(spawner, place, LaunchPolicy::AllowBoot, None).await?
     };
     let mut receipt = Receipt::reserve(spawner, &channel, owner, policy == WritePolicy::Relocate)?;
-    let deadline = Instant::now() + CALL_DEADLINE;
+    let deadline = Instant::now()
+        + match policy {
+            WritePolicy::Retire(bound) => bound,
+            _ => CALL_DEADLINE,
+        };
     let mut stream = channel.open(operation, kind).await?;
     if let Some((control, body)) = payload {
         channel
