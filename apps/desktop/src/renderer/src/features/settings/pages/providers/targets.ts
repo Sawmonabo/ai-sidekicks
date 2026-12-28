@@ -1,3 +1,7 @@
+import {
+  ACCOUNT_SWITCH_DEFAULTS,
+  type AccountSwitchPolicy,
+} from "@ai-sidekicks/contracts/machine/settings";
 import type { Place } from "@ai-sidekicks/contracts/place";
 import type {
   ProviderAccountListResponse,
@@ -176,22 +180,11 @@ export function sectionAccounts(
   });
 }
 
-/** Keep the switch findable even when its account moves in the preference order. */
-export function switchingAccountControl(
-  account: ListedProviderAccount,
-  group: SettingsControlWith<"heading">,
-): SettingsControl {
-  return {
-    id: `switch-account-${account.accountId}`,
-    label: account.label,
-    heading: `${group.heading} › ${group.label}`,
-  };
-}
-
 /** One searchable group per provider, separate from selecting an account now. */
 export function accountSwitchControls(
   { provider, name }: ProviderSection,
   accounts: readonly ListedProviderAccount[],
+  policies: readonly AccountSwitchPolicy[] | undefined,
 ) {
   const available = accounts.filter((account) => showsUsageControls(account, false));
   const panel = { id: `switching-${provider}`, label: "Account switching", heading: name };
@@ -225,7 +218,30 @@ export function accountSwitchControls(
       heading,
     },
   } satisfies Record<string, SettingsControl>;
-  return { controls, available };
+  const expected = policies?.find((saved) => saved.provider === provider) ?? null;
+  const byId = new Map(available.map((account) => [account.accountId, account]));
+  const ordered: ListedProviderAccount[] = [];
+  for (const id of expected?.accounts ?? ACCOUNT_SWITCH_DEFAULTS.accounts) {
+    const account = byId.get(id);
+    if (account) {
+      ordered.push(account);
+      byId.delete(id);
+    }
+  }
+  // The picker draws no individual switches until the saved order is known.
+  const rows =
+    policies === undefined
+      ? []
+      : [...ordered, ...byId.values()].map(({ accountId, label, isDefault }, index) => {
+          const included = index < ordered.length;
+          const control: SettingsControl = {
+            id: `switch-account-${accountId}`,
+            heading: `${heading} › ${controls.accounts.label}`,
+            label: `${included ? formatCount(index + 1) + " · " : ""}${label}${isDefault ? " · Default" : ""}`,
+          };
+          return { accountId, label, included, control };
+        });
+  return { controls, expected, rows };
 }
 
 /** Prompt on the masked field for a new or replacement token. */
@@ -351,6 +367,7 @@ export function showsSignOut(account: ProviderAccount): boolean {
 export function providerControlsFor(
   sections: readonly ProviderSection[],
   accounts: ProviderAccountListResponse | undefined,
+  policies: readonly AccountSwitchPolicy[] | undefined,
 ): SettingsControl[] {
   const registry = accounts && listedAccountRegistry(accounts, sections);
   return sections.flatMap((section) =>
@@ -358,6 +375,7 @@ export function providerControlsFor(
       section,
       registry,
       accounts && readinessForProvider(accounts.readiness, section.provider),
+      policies,
     ),
   );
 }
@@ -366,6 +384,7 @@ function controlsForSection(
   section: ProviderSection,
   registry: ReturnType<typeof listedAccountRegistry> | undefined,
   readiness: ProviderReadiness | undefined,
+  policies: readonly AccountSwitchPolicy[] | undefined,
 ): SettingsControl[] {
   const controls = sectionControls(section);
   const result: SettingsControl[] = [controls.available];
@@ -411,16 +430,16 @@ function controlsForSection(
     for (const action of actions) result.push({ ...action, heading: `${heading} › ${label}` });
   }
   const {
-    available,
+    rows: switches,
     controls: { panel, enabled, accounts: group, ...remaining },
-  } = accountSwitchControls(section, accounts);
+  } = accountSwitchControls(section, accounts, policies);
   result.push(
     registrationControl(section, accounts.length > 0),
     tokenControl(section.provider, section.name),
     panel,
     enabled,
     group,
-    ...available.map((account) => switchingAccountControl(account, group)),
+    ...switches.map((row) => row.control),
     ...Object.values(remaining),
   );
   return result;

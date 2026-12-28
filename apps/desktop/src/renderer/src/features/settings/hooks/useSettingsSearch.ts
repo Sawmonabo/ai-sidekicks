@@ -4,11 +4,12 @@
 // lit one. A new term lights its first hit again, so a highlight never names a row of the list
 // the person typed past.
 
-import { useCallback, useContext, useMemo, useState } from "react";
+import { useCallback, useContext, useMemo, useState, useSyncExternalStore } from "react";
 
 import { movedRowIndex, type WindowedRowMove } from "#renderer/hooks/useWindowedRovingIndex.js";
 import { useFuzzyMatcher } from "#renderer/hooks/useFuzzyMatcher.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
+import { useMachineSettingsStore } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { useProviderAccountRead } from "#renderer/services/provider-accounts/hooks/useProviderAccountRead.js";
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
@@ -62,6 +63,10 @@ export function useSettingsSearch(
       : undefined;
   const { state } = useProviderAccountRead(bridge, clock, sections !== undefined);
   const accounts = state.kind === "loaded" ? state.value : state.lastRegistry;
+  const settings = useMachineSettingsStore(bridge, sections !== undefined);
+  const readPolicies = () =>
+    sections && settings.value?.snapshot().reading?.settings.accountSwitching;
+  const policies = useSyncExternalStore(settings.subscribe, readPolicies, readPolicies);
   const projects = useProjectList(
     projectListFeedFor(bridge),
     enabled && !!pages.descriptorFor("projects"),
@@ -71,11 +76,11 @@ export function useSettingsSearch(
       pages.entries({
         general: update ? [update] : [],
         keyboard: reset ? [reset] : [],
-        providers: sections ? providerControlsFor(sections, accounts) : [],
+        providers: sections ? providerControlsFor(sections, accounts, policies) : [],
         projects: projectControlList(projects, bridge.native.openInEditor !== undefined),
         devices: webMachineName === undefined ? [] : deviceControlList(bridge),
       }),
-    [accounts, bridge, pages, projects, sections, update, reset, webMachineName],
+    [accounts, bridge, pages, policies, projects, sections, update, reset, webMachineName],
   );
   // The matcher can become ready after the list opens. Keep a moved highlight on the same
   // destination through rescoring and through late project or account arrivals.

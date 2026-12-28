@@ -24,14 +24,14 @@ import { PreferenceRow } from "#renderer/features/settings/components/Preference
 import { PreferenceToggleRow } from "#renderer/features/settings/components/PreferenceToggleRow.js";
 import { settingsControlAnchor } from "#renderer/features/settings/control/anchor.js";
 import { useSettingsFileLoadingDelay } from "#renderer/features/settings/hooks/useSettingsFileLoadingDelay.js";
-import type { SettingsControl, SettingsControlWith } from "#renderer/features/settings/types.js";
+import type { SettingsControl } from "#renderer/features/settings/types.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
-import { formatCount, formatExactPercent } from "#renderer/lib/wire/figures.js";
+import { formatExactPercent } from "#renderer/lib/wire/figures.js";
 import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { accountSwitchingKey } from "#renderer/services/machine-settings/snapshot.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { accountSwitchControls, switchingAccountControl } from "../targets.js";
+import { accountSwitchControls } from "../targets.js";
 import { ProviderDisclosure } from "./ProviderDisclosure.js";
 
 const preferenceLabels: Record<AccountSwitchPreference, string> = {
@@ -54,12 +54,14 @@ export function AccountSwitching({
   readonly preferences: MachineSettingsBinding;
 }): ReactNode {
   const { provider } = section;
-  const { controls, available } = accountSwitchControls(section, accounts);
+  const { controls, expected, rows } = accountSwitchControls(
+    section,
+    accounts,
+    preferences.snapshot.reading?.settings.accountSwitching,
+  );
   const delayed = useSettingsFileLoadingDelay(preferences.snapshot, useClock());
   const key = accountSwitchingKey(provider);
   const pending = preferences.isPending(key);
-  const expected =
-    preferences.settings.accountSwitching.find((saved) => saved.provider === provider) ?? null;
   const policy: AccountSwitchPolicy = expected ?? {
     ...ACCOUNT_SWITCH_DEFAULTS,
     provider,
@@ -100,11 +102,13 @@ export function AccountSwitching({
         renderWriteRefusal={(refusal) =>
           refusal.code === MACHINE_ACCOUNT_SWITCHING_CHANGED_CODE ? (
             <>
-              <InlineRefusal
-                isQuiet
-                code={refusal.code}
-                detail="Account settings changed elsewhere. Review them and choose again."
-              />
+              <div className="meridian-settings-switch-conflict">
+                <InlineRefusal
+                  isQuiet
+                  code={refusal.code}
+                  detail="Account settings changed elsewhere. Review them and choose again."
+                />
+              </div>
               <MachineSettingsReadFailure preferences={preferences} />
             </>
           ) : (
@@ -140,8 +144,7 @@ export function AccountSwitching({
         "accounts",
         <SwitchAccounts
           control={controls.accounts}
-          accounts={available}
-          selected={policy.accounts}
+          rows={rows}
           pending={pending}
           onChange={(accounts) => change({ accounts })}
         />,
@@ -182,27 +185,16 @@ export function AccountSwitching({
 
 function SwitchAccounts({
   control,
-  accounts,
-  selected,
+  rows,
   pending,
   onChange,
 }: {
-  readonly control: SettingsControlWith<"heading">;
-  readonly accounts: readonly ListedProviderAccount[];
-  readonly selected: AccountSwitchPolicy["accounts"];
+  readonly control: SettingsControl;
+  readonly rows: ReturnType<typeof accountSwitchControls>["rows"];
   readonly pending: boolean;
   readonly onChange: (accounts: AccountSwitchPolicy["accounts"]) => void;
 }): ReactNode {
-  const byId = new Map(accounts.map((account) => [account.accountId, account]));
-  const ordered: ListedProviderAccount[] = [];
-  for (const id of selected) {
-    const account = byId.get(id);
-    if (account) {
-      ordered.push(account);
-      byId.delete(id);
-    }
-  }
-  const ids = ordered.map((account) => account.accountId);
+  const ids = rows.filter((row) => row.included).map((row) => row.accountId);
   function move(from: number, to: number): void {
     const moved = [...ids];
     moved.splice(from, 1);
@@ -220,18 +212,16 @@ function SwitchAccounts({
         <h4 className="meridian-settings-page__section-head">{control.label}</h4>
         <p className="meridian-settings-page__aside">{control.hint}</p>
       </div>
-      {[...ordered, ...byId.values()].map((account, index) => {
-        const { accountId, label, isDefault } = account;
-        const included = index < ids.length;
+      {rows.map(({ accountId, label, included, control: target }, index) => {
         return (
           <div
             key={accountId}
             className="meridian-settings-page__actions"
             tabIndex={-1}
-            {...settingsControlAnchor(switchingAccountControl(account, control))}
+            {...settingsControlAnchor(target)}
           >
             <Switch
-              label={`${included ? formatCount(index + 1) + " · " : ""}${label}${isDefault ? " · Default" : ""}`}
+              label={target.label}
               checked={included}
               disabled={pending}
               onCheckedChange={(checked) =>

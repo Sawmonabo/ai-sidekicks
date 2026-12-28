@@ -1,3 +1,7 @@
+.meridian-settings-switch-conflict {
+  --meridian-refusal-quiet-color: var(--meridian-red-text);
+}
+
 .meridian-settings-switch-threshold {
   display: flex;
   align-items: center;
