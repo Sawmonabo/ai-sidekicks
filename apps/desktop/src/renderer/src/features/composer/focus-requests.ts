@@ -7,22 +7,24 @@
 import type { Unsubscribe } from "#shared/preload-api.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 
-/** The one thing the ask carries: that somebody asked. */
-export type ComposerFocusRequest = Readonly<Record<string, never>>;
-
-const composerFocusRequests = new Emitter<ComposerFocusRequest>("composer focus request");
-
-/** Ask whichever composer is mounted to take the caret; nobody answers when none is mounted. */
-export function requestComposerFocus(): void {
-  composerFocusRequests.emit({});
+/** Typing targets the session and window of the original keydown. Explicit focus has no key. */
+export interface ComposerFocusRequest {
+  readonly sessionId: string;
+  readonly event: KeyboardEvent;
 }
 
-/**
- * The composer's side: take the caret when asked. The sink is called with no argument so the
- * seam never grows a payload; unsubscribe on unmount.
- */
-export function subscribeToComposerFocus(takeFocus: () => void): Unsubscribe {
-  return composerFocusRequests.subscribe(() => {
-    takeFocus();
-  });
+const composerFocusRequests = new Emitter<ComposerFocusRequest | undefined>(
+  "composer focus request",
+);
+
+/** Ask whichever composer is mounted to take the caret; nobody answers when none is mounted. */
+export function requestComposerFocus(typing?: ComposerFocusRequest): void {
+  composerFocusRequests.emit(typing);
+}
+
+/** The mounted command target decides whether its line may take the caret. */
+export function subscribeToComposerFocus(
+  takeFocus: (typing?: ComposerFocusRequest) => void,
+): Unsubscribe {
+  return composerFocusRequests.subscribe(takeFocus);
 }

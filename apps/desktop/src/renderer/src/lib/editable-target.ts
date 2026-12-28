@@ -133,6 +133,38 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   return target.closest(EDITABLE_ROLE_SELECTOR) !== null;
 }
 
+/** After focused controls and shortcuts have had the press, can typing move to a draft? */
+export function isUnclaimedPrintable(event: KeyboardEvent): boolean {
+  const { target } = event;
+  if (
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.repeat ||
+    event.ctrlKey ||
+    event.altKey ||
+    event.shiftKey ||
+    event.metaKey ||
+    event.getModifierState("AltGraph") ||
+    !/^[^\p{C}]$/u.test(event.key) ||
+    !isHTMLElement(target) ||
+    target !== target.ownerDocument.activeElement ||
+    isEditableTarget(target) ||
+    isTerminalTarget(target) ||
+    isInlineConfirmTarget(target) ||
+    target.closest('input,[role="application"]') ||
+    (event.key === " " &&
+      target.closest('button,summary,[role="button"],[role="checkbox"],[role="switch"]'))
+  )
+    return false;
+  const document = target.ownerDocument;
+  return (
+    !hasKeyboardOverlay(document) &&
+    ![...document.querySelectorAll('[role="listbox"],[role="dialog"][aria-modal="false"]')].some(
+      isVisibleKeyTarget,
+    )
+  );
+}
+
 /**
  * Whether an Escape is still the screen's: no widget it passed through claimed it. A disabled
  * control kept focusable cancels every key but Tab so none can press it, and that cancel claims

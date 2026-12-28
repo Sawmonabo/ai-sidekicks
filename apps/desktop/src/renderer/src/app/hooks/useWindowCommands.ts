@@ -18,6 +18,7 @@ import { useTranscriptHoldsRunGroup } from "#renderer/features/transcript/index.
 import { PREVIEW_SELECTOR } from "#renderer/features/preview/index.js";
 import { useIsFocusInPane } from "#renderer/features/sessions/index.js";
 import {
+  requestComposerFocus,
   useCanMoveToBackground,
   useSidekicksBadgeVisible,
 } from "#renderer/features/composer/index.js";
@@ -153,8 +154,13 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
     if (!canTakeChords || keybindingSnapshot.recording) {
       return undefined;
     }
-    return keyBindings.install(ownerWindow);
-  }, [keyBindings, keybindingSnapshot.recording, ownerWindow, canTakeChords]);
+    return keyBindings.install(
+      ownerWindow,
+      route.kind === "session" && !paletteOpen
+        ? (event) => requestComposerFocus({ sessionId: route.sessionId, event })
+        : undefined,
+    );
+  }, [keyBindings, keybindingSnapshot.recording, ownerWindow, canTakeChords, route, paletteOpen]);
 
   // A local hint can sit outside the scope that takes its key, such as Find with no query.
   const readBoundChord = useCallback(

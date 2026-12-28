@@ -2,6 +2,7 @@ import { useCallback, useEffect } from "react";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { LogoMark } from "#renderer/components/LogoMark/LogoMark.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { isTerminalTarget } from "#renderer/lib/editable-target.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import "./WindowCaption.css";
@@ -30,18 +31,31 @@ export function WindowCaption({
     const cancel = (): void => {
       pending = false;
     };
+    const inTerminal = (event: KeyboardEvent): boolean =>
+      isTerminalTarget(event.target) || isTerminalTarget(owner.document.activeElement);
+    const menuKey = (event: KeyboardEvent): boolean =>
+      event.key === "Alt" &&
+      event.code !== "AltRight" &&
+      !event.isComposing &&
+      !event.getModifierState("AltGraph") &&
+      !event.defaultPrevented &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey;
     const press = (event: KeyboardEvent): void => {
       if (event.repeat) return;
-      pending =
-        event.key === "Alt" &&
-        event.code !== "AltRight" &&
-        !event.defaultPrevented &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.shiftKey;
+      pending = menuKey(event);
+      if (pending && inTerminal(event)) {
+        // Keep the native menu hidden too. The shell still gets the Alt-modified keys.
+        event.preventDefault();
+        cancel();
+      }
     };
     const release = (event: KeyboardEvent): void => {
-      if (pending && event.key === "Alt" && !event.defaultPrevented) showMenu();
+      if (menuKey(event)) {
+        if (inTerminal(event)) event.preventDefault();
+        else if (pending) showMenu();
+      }
       cancel();
     };
     owner.addEventListener("keydown", press, true);

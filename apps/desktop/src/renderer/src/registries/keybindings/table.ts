@@ -1,4 +1,4 @@
-// The binding set, one listener and the dispatch. Chord parsing is tinykeys via
+// The binding set and the dispatch. Chord parsing is tinykeys via
 // `chord.ts`; `tinykeys()` itself is not used because:
 //
 //   1. It takes a static chord-to-handler map, but our bindings are `when`-scoped, so the handler
@@ -7,7 +7,7 @@
 //      so "open the palette" works while typing and "delete the selected row" does not.
 //   3. It arms a `setTimeout` for multi-press sequences; only single-press chords are bound.
 //
-// `install` adds exactly one `keydown` listener, not one per binding: separate listeners could
+// `install` uses one capture listener shared by all bindings. Separate listeners could
 // let two bindings on one chord both fire. Conflicts are decided before install, in
 // `conflicts.ts`. The listener uses the capture phase so a focused widget cannot
 // `stopPropagation` a press first; the text-entry guard runs first, so the table declines
@@ -23,6 +23,7 @@ import {
   isInlineConfirmTarget,
   isTerminalTarget,
   isTextEntryTarget,
+  isUnclaimedPrintable,
 } from "#renderer/lib/editable-target.js";
 import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/services/platform/live-bridge.js";
@@ -103,7 +104,7 @@ export class KeybindingConflictError extends RefusalError {
   }
 }
 
-/** The binding table: installed bindings, at most one listener, and the last diagnostics. */
+/** One installation handles the bindings and optional fallback for unclaimed typing. */
 export class KeybindingTable {
   readonly #registry: CommandRegistry;
   readonly #onWindowKey: KeybindingTableOptions["onWindowKey"];
@@ -171,11 +172,11 @@ export class KeybindingTable {
   }
 
   /**
-   * Attaches the one listener and returns its disposer. Installing twice without disposing throws,
+   * Attaches key handling and returns its disposer. Installing twice without disposing throws,
    * since two listeners would run every command twice. A disposer clears the installed marker only
    * while it still owns it, so a stale disposer cannot report the table uninstalled.
    */
-  public install(target: KeybindingTarget): () => void {
+  public install(target: KeybindingTarget, onTyping?: (event: KeyboardEvent) => void): () => void {
     if (this.#detachListener !== undefined) {
       throw new Error(
         "this KeybindingTable is already installed; dispose " +
@@ -185,9 +186,15 @@ export class KeybindingTable {
     const listener = (event: KeyboardEvent): void => {
       this.handleKeyDown(event);
     };
+    // Wait until the focused widget has had its turn, including local shortcuts.
+    const typing = (event: KeyboardEvent): void => {
+      if (isUnclaimedPrintable(event)) onTyping?.(event);
+    };
     target.addEventListener("keydown", listener, { capture: true });
+    if (onTyping) target.addEventListener("keydown", typing, { capture: false });
     const detach = (): void => {
       target.removeEventListener("keydown", listener, { capture: true });
+      if (onTyping) target.removeEventListener("keydown", typing, { capture: false });
       if (this.#detachListener === detach) {
         this.#detachListener = undefined;
       }
@@ -196,7 +203,7 @@ export class KeybindingTable {
     return detach;
   }
 
-  /** Whether a listener is currently attached. */
+  /** Whether the table is currently attached. */
   public get installed(): boolean {
     return this.#detachListener !== undefined;
   }

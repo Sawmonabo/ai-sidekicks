@@ -4,12 +4,25 @@
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { useSessionViews } from "#renderer/store/window/hooks/useSessionViews.js";
-import { isPlainEscape } from "#renderer/lib/editable-target.js";
-import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
+import { visibleSessionsTrackList } from "#renderer/store/window/store.js";
+import { ViewDismissalsContext } from "#renderer/hooks/useViewDismissal.js";
+import { isPlainEscape, isVisibleKeyTarget } from "#renderer/lib/editable-target.js";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from "react";
 import { wakeMarkdownWorker } from "#renderer/components/Markdown/worker/wake.js";
 import { useVoiceControls, type SpeechLine } from "../../voice/hooks/useVoiceControls.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { subscribeToComposerFocus } from "../../focus-requests.js";
+import { useHasPendingApprovals } from "../../approval/components/PendingApprovals.js";
+import { useQuestionAccess } from "../../question-card/QueuedQuestions.js";
+import { useHasWaitingQuestion } from "../../question-card/SessionQuestions.js";
+import { readComposerTarget } from "../../target.js";
 import { type SessionShape } from "@ai-sidekicks/contracts/session/methods";
 import { type ComposerProps } from "#renderer/registries/composer/registry.js";
 import { COMPOSER_DRAFT_MAX_ROWS } from "../../bounds.js";
@@ -76,6 +89,7 @@ export function MessageLine(
   props: Pick<DraftLineProps, "draftStore" | "scrollerRef" | "send" | "returning"> & {
     readonly speech?: SpeechLine | undefined;
     readonly bridge?: ComposerProps["bridge"];
+    readonly frameStore?: ComposerProps["frameStore"];
     readonly sessionStore?: ComposerProps["sessionStore"];
     readonly draftKey: string;
     readonly shape: SessionShape | undefined;
@@ -98,7 +112,7 @@ export function MessageLine(
     },
     [writeInput, recall],
   );
-  const { sessionStore } = props;
+  const { sessionStore, frameStore } = props;
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
       // A message on its way: its text and the reply's are parsed soon, so the parser starts now.
@@ -118,18 +132,62 @@ export function MessageLine(
     [sessionStore, recall],
   );
 
-  // Lets a view elsewhere in the window ask for the caret. The ask carries nothing, and one
-  // arriving while no composer is mounted reaches nobody.
   const { isCommandTarget, isFocused, isFrameFolded } = useSessionViews();
-  useEffect(
-    () =>
-      isCommandTarget
-        ? subscribeToComposerFocus(() => {
-            lineRef.current?.focus();
-          })
-        : undefined,
-    [isCommandTarget],
-  );
+  const view = useContext(ViewDismissalsContext);
+  const waiting = useHasWaitingQuestion();
+  const approval = useHasPendingApprovals();
+  const questions = useQuestionAccess();
+  useLayoutEffect(() => {
+    if (!isCommandTarget) return;
+    return subscribeToComposerFocus((typing) => {
+      const line = lineRef.current;
+      if (!line) return;
+      if (!typing) {
+        line.focus();
+        return;
+      }
+      if (
+        typing.event.currentTarget !== line.ownerDocument.defaultView ||
+        !sessionStore ||
+        sessionStore.sessionId !== typing.sessionId ||
+        !frameStore ||
+        frameStore.activeSessionId !== typing.sessionId ||
+        visibleSessionsTrackList(frameStore.getState()) !== undefined ||
+        !isVisibleKeyTarget(line) ||
+        line.disabled ||
+        line.readOnly ||
+        line.value !== (draftStore.read(draftKey)?.text ?? "") ||
+        sessionStore.composerRequests.editSnapshot() ||
+        waiting ||
+        approval ||
+        questions?.current() === false ||
+        view?.dismissals.first(typing.event)
+      )
+        return;
+      const state = sessionStore.snapshot();
+      if (
+        !state.initialized ||
+        state.isReplaying ||
+        state.degradedCause ||
+        readComposerTarget(sessionStore).kind === "run"
+      )
+        return;
+      // Focus before the browser's text insertion so the ordinary input and undo path runs once.
+      line.focus({ preventScroll: true });
+      line.setSelectionRange(line.value.length, line.value.length);
+    });
+  }, [
+    isCommandTarget,
+    sessionStore,
+    frameStore,
+    draftStore,
+    draftKey,
+    waiting,
+    approval,
+    questions,
+    view,
+    lineRef,
+  ]);
   // Claim entry once. Revealing a mounted conversation restores typing only if the
   // previous control disappeared, so another editor or a terminal keeps its focus.
   const wasFocused = useRef<boolean | undefined>(undefined);
