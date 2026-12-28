@@ -162,6 +162,27 @@ impl Pending {
         }
         Ok(())
     }
+
+    // A retry can see a rename whose directory flush never completed.
+    // Confirm that the same verified file still owns the name after flushing.
+    fn flush_publication(
+        &self,
+        folder: &StoredTree,
+        facts: FileFacts,
+        cancel: &CancellationToken,
+    ) -> Result<(), TransferError> {
+        self.check(facts)?;
+        check_cancel(cancel)?;
+        folder.flush_ancestry()?;
+        if folder
+            .held()?
+            .open_isolated_file(folder.path(), Path::new(PLANNING_TRANSCRIPT_FILE_NAME))?
+            .is_none_or(|(_, current)| current != facts)
+        {
+            return Err(changed());
+        }
+        check_cancel(cancel)
+    }
 }
 
 impl TranscriptCopy {
@@ -217,6 +238,9 @@ impl TranscriptCopy {
             let current = seed.existing_transcript(&data, session, || {
                 check_cancel(&stop).map_err(io::Error::other)
             })?;
+            if let (Some(pending), Some(facts)) = (&pending, current) {
+                pending.flush_publication(&folder, facts, &stop)?;
+            }
             folder.verify()?;
             Ok::<_, TransferError>((folder, current, pending, data, seed))
         })
@@ -237,9 +261,13 @@ impl TranscriptCopy {
                 folder
             };
             let selected = folder.clone();
-            let original = run_blocking(move || selected.run_identity())
-                .await
-                .map_err(io::Error::other)??;
+            let original = run_blocking(move || {
+                // The reservation must never outlive an unflushed directory creation.
+                selected.flush_ancestry()?;
+                selected.run_identity()
+            })
+            .await
+            .map_err(io::Error::other)??;
             let pending = Pending {
                 session,
                 transfer,
@@ -258,8 +286,8 @@ impl TranscriptCopy {
             pending.reserve(writer).await?;
             (pending, folder)
         };
-        let facts = if let Some(facts) = current {
-            facts
+        let (mut pending, facts) = if let Some(facts) = current {
+            (pending, facts)
         } else {
             let target = folder.path().join(pending.ticket.as_str());
             let worker = Arc::clone(&hold);
@@ -287,19 +315,17 @@ impl TranscriptCopy {
                 check_cancel(&cancel)?;
                 stage.publish_new_while(name, || folder.verify())?;
                 stage.keep();
-                folder.flush_ancestry()?;
                 let facts = seed
                     .existing_transcript(&data, session, || {
                         check_cancel(&cancel).map_err(io::Error::other)
                     })?
                     .ok_or_else(changed)?;
-                folder.verify()?;
-                Ok::<_, TransferError>(facts)
+                pending.flush_publication(&folder, facts, &cancel)?;
+                Ok::<_, TransferError>((pending, facts))
             })
             .await
             .map_err(io::Error::other)??
         };
-        pending.check(facts)?;
         if pending.proof.published.is_none() {
             pending.proof.published = Some(facts);
             pending.save(writer).await?;
