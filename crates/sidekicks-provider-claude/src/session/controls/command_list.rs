@@ -83,7 +83,7 @@ impl ClaudeSessionControls {
             return;
         };
         if let Some(current) = self.live_list(session_id) {
-            self.notify(session_id, &listeners, order, current);
+            self.notify(session_id, &listeners, order, &current);
         }
     }
 
@@ -133,7 +133,7 @@ impl ClaudeSessionControls {
             }
             if let Some(live) = controls.live_list(session_id) {
                 if order == 0 {
-                    controls.notify(session_id, &followers, order, live);
+                    controls.notify(session_id, &followers, order, &live);
                 }
                 return;
             }
@@ -162,7 +162,7 @@ impl ClaudeSessionControls {
             if !controls.run_start.restarts.is_stopped()
                 && let Some(list) = controls.live_list(session_id).or(at_rest)
             {
-                controls.notify(session_id, &followers, order, list);
+                controls.notify(session_id, &followers, order, &list);
             }
         }));
     }
@@ -172,7 +172,7 @@ impl ClaudeSessionControls {
         session_id: SessionId,
         followers: &[u64],
         order: u64,
-        list: ProviderCommandListResponse,
+        list: &ProviderCommandListResponse,
     ) {
         for id in followers {
             let listener = self

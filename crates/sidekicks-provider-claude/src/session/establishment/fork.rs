@@ -18,6 +18,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::runtime_binding::store::{RuntimeBindingRebind, mint_runtime_binding_id};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
@@ -240,7 +241,7 @@ impl ClaudeSessionEstablishment {
         let session_id = params.session_id;
         let forked_provider_session_id = start.provider_session_id.clone();
         let rebind = |resume_handle: &str, left: Vec<LeftConversation>| RuntimeBindingRebind {
-            live_route: Default::default(),
+            live_route: LiveRoutePatch::default(),
             binding_id: params.binding_id.clone(),
             resume_handle: resume_handle.to_owned(),
             left_conversations: left,

@@ -108,7 +108,9 @@ impl ClaudeOfferedLevels {
     ) -> Self {
         let sandbox = match sandbox {
             SandboxReadiness::Ready => required_sandbox(declaration.sandbox_enabled),
-            other => other,
+            other @ (SandboxReadiness::Unsupported
+            | SandboxReadiness::Refused(_)
+            | SandboxReadiness::Unread) => other,
         };
         Self {
             auto_mode_models: declaration.auto_mode_models,

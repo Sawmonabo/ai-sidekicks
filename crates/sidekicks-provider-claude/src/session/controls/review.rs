@@ -3,7 +3,6 @@
 //! the turn Claude Code starts by itself with a review written for its next turn. The staged set
 //! alone is reviewed by a one-turn process apart from the session's own.
 
-use std::future::Future;
 use std::sync::Arc;
 
 use sidekicks_contracts::run::id::RunId;
@@ -63,12 +62,16 @@ impl ClaudeSessionControls {
                 .start_queued_staged_review(&live, run, admission, params.delivery.clone())
                 .await;
         };
-        self.run_review(
-            session_id,
-            target,
-            self.run_start.start_run(params, &text, &[]),
-        )
-        .await
+        // Hold the review before the turn starts so an immediate finish waits for its notice.
+        self.lock()
+            .reviews
+            .insert(session_id, ClaudeReviewProgress::default());
+        if let Err(error) = self.run_start.start_run(params, &text, &[]).await {
+            self.lock().reviews.remove(&session_id);
+            return Err(error);
+        }
+        self.post_review_started(session_id, target).await;
+        Ok(())
     }
 
     /// Begins the review of `target` that a turn Claude Code started by itself opened with, a
@@ -82,25 +85,6 @@ impl ClaudeSessionControls {
             .reviews
             .insert(session_id, ClaudeReviewProgress::default());
         self.post_review_started(session_id, target).await;
-    }
-
-    // Runs the review's turn start between its notices. The review is held before the turn
-    // starts, so a turn that ends at once still finishes it, and its finish waits for its start.
-    async fn run_review(
-        &self,
-        session_id: SessionId,
-        target: SessionReviewTarget,
-        start: impl Future<Output = Result<(), DriverError>>,
-    ) -> Result<(), DriverError> {
-        self.lock()
-            .reviews
-            .insert(session_id, ClaudeReviewProgress::default());
-        if let Err(error) = start.await {
-            self.lock().reviews.remove(&session_id);
-            return Err(error);
-        }
-        self.post_review_started(session_id, target).await;
-        Ok(())
     }
 
     // Posts the start notice of the review held for the session, then its finish where its turn

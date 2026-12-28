@@ -12,7 +12,7 @@ use serde::ser::{SerializeMap, Serializer};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::hook_pauses::{
-    HELD_TARGET_REASON, HookPauses, PAUSED_REASON, PausedRole,
+    HELD_TARGET_REASON, HookPause, HookPauses, PAUSED_REASON, PausedRole,
 };
 use sidekicks_provider::driver::run_control::HelperStopReason;
 use sidekicks_std::scheduler::ScheduledJobHandle;
@@ -95,7 +95,7 @@ pub(crate) struct ClaudeReleasedCallback {
     /// The capture its call takes before the answer, an edit's copy or a command's window; set
     /// only on a call the continue lets run.
     pub(crate) capture: Option<ClaudeToolCapture>,
-    /// A passed SendMessage checks this recipient again just before its answer.
+    /// A passed `SendMessage` checks this recipient again just before its answer.
     pub(crate) message_target: Option<String>,
 }
 
@@ -169,7 +169,7 @@ impl ClaudeRunPauses {
         let held = self
             .helper_pauses
             .get(&(session_id, agent_id.to_owned()))
-            .map(|pause| pause.detail());
+            .map(HookPause::detail);
         self.stopped_helpers
             .stop(session_id, agent_id, reason, held);
     }
@@ -330,7 +330,7 @@ impl ClaudeRunPauses {
 
     /// Each pause keeps its own identity, even across turns of the same run.
     pub(crate) fn lead_pause(&self, session_id: &SessionId) -> Option<&Arc<RunId>> {
-        self.lead_pauses.get(session_id).map(|pause| pause.detail())
+        self.lead_pauses.get(session_id).map(HookPause::detail)
     }
 
     /// The lead run whose pause already took effect and still holds, or `None`.

@@ -77,7 +77,7 @@ impl ClaudeProcessAccount {
         Self(Arc::new(Mutex::new(ClaudeProcessSignIn {
             launch_account: provider_account_id.clone(),
             admission: Arc::new(()),
-            moved: Default::default(),
+            moved: tokio::sync::watch::Sender::default(),
             provider_account_id,
             truncated: false,
             moves: VecDeque::new(),

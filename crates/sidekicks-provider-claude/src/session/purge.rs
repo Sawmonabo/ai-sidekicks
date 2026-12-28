@@ -386,9 +386,9 @@ impl Transcript {
                 },
             )?;
             if !created
-                && !parent
+                && parent
                     .open_isolated_file(&path, Path::new(&name))?
-                    .is_some_and(|(_, facts)| facts.size == 0)
+                    .is_none_or(|(_, facts)| facts.size != 0)
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }

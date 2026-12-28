@@ -370,8 +370,7 @@ impl ClaudeCodeProcess {
             );
             let mut check = selection
                 .as_ref()
-                .map(ClaudeProbeFolders::guest_check)
-                .unwrap_or_default();
+                .map_or_default(ClaudeProbeFolders::guest_check);
             let mut progress = |event| {
                 if let Some(dispatch) = &continuation {
                     match event {

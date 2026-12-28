@@ -129,7 +129,9 @@ fn transform(
         }
         let path = match &kind {
             Record::Lead => project.join(format!("{native}.jsonl")),
-            _ => project.join(&native).join(key),
+            Record::Helper(_) | Record::Metadata(_) | Record::Result => {
+                project.join(&native).join(key)
+            }
         };
         let input = NativeHistory::read_file(root, index)?;
         let output = prepared.stage(root, path, |writer| {
@@ -525,13 +527,13 @@ fn record(key: &str) -> io::Result<Record> {
     match directory {
         "subagents" => {
             let agent = name.strip_prefix("agent-").ok_or_else(invalid)?;
-            let id = agent
-                .strip_suffix(".jsonl")
+            let transcript = agent.strip_suffix(".jsonl");
+            let id = transcript
                 .or_else(|| agent.strip_suffix(".meta.json"))
                 .filter(|id| safe(id) && id.len() <= 128 && !id.eq_ignore_ascii_case("model-calls"))
                 .ok_or_else(invalid)?;
             let id = SubagentId::new(id.to_owned()).map_err(io::Error::other)?;
-            return Ok(if agent.ends_with(".jsonl") {
+            return Ok(if transcript.is_some() {
                 Record::Helper(id)
             } else {
                 Record::Metadata(id)

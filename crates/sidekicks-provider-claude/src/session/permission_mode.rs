@@ -324,36 +324,33 @@ impl ClaudePermissionModeRecord {
         raw_wire_type: &str,
         provider_account_id: &ProviderAccountId,
     ) {
-        match word.parse::<ClaudePermissionMode>() {
-            Ok(mode) => {
-                // Serialize a status with the acknowledgment's watch comparison and update.
+        if let Ok(mode) = word.parse::<ClaudePermissionMode>() {
+            // Serialize a status with the acknowledgment's watch comparison and update.
+            let mut sends = lock(&self.sends);
+            sends.unknown = false;
+            if mode != sends.running {
+                sends.callbacks.send_replace(());
+            }
+            self.newest_report.send_replace(Some(mode));
+        } else {
+            {
                 let mut sends = lock(&self.sends);
-                sends.unknown = false;
-                if mode != sends.running {
-                    sends.callbacks.send_replace(());
-                }
-                self.newest_report.send_replace(Some(mode));
+                sends.callbacks.send_replace(());
+                sends.unknown = true;
+                // An earlier reply cannot restore coverage. Keep the last
+                // recognized mode for the process's existing Auto fence.
+                self.newest_report.send_modify(|_| {});
             }
-            Err(_) => {
-                {
-                    let mut sends = lock(&self.sends);
-                    sends.callbacks.send_replace(());
-                    sends.unknown = true;
-                    // An earlier reply cannot restore coverage. Keep the last
-                    // recognized mode for the process's existing Auto fence.
-                    self.newest_report.send_modify(|_| {});
-                }
-                lock(&self.unknown_reports).report(&DriverDiagnosticRecord {
-                    provider: DESCRIPTOR.provider_id(),
-                    provider_account_id: Some(provider_account_id.clone()),
-                    kind: DriverDiagnosticKind::PermissionModeUnknown,
-                    raw_wire_type: Some(raw_wire_type.to_owned()),
-                    disposition_reason: "Claude Code reported a permission mode the driver does \
+            lock(&self.unknown_reports).report(&DriverDiagnosticRecord {
+                provider: DESCRIPTOR.provider_id(),
+                provider_account_id: Some(provider_account_id.clone()),
+                kind: DriverDiagnosticKind::PermissionModeUnknown,
+                raw_wire_type: Some(raw_wire_type.to_owned()),
+                disposition_reason: "Claude Code reported a permission mode the driver does \
                                          not know, so it is not taken as a mode"
-                        .to_owned(),
-                    details: Map::from_iter([("permissionMode".to_owned(), Value::from(word))]),
-                });
-            }
+                    .to_owned(),
+                details: Map::from_iter([("permissionMode".to_owned(), Value::from(word))]),
+            });
         }
     }
 

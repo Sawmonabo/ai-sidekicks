@@ -387,7 +387,7 @@ impl ClaudeOutputReader {
             ("control_response", _)
             | (_, ClaudeProcessOutput::ControlReplies)
             | ("control_request" | "control_cancel_request", ClaudeProcessOutput::Frames) => {
-                record.await
+                record.await;
             }
             ("control_request" | "control_cancel_request", ClaudeProcessOutput::OrderedStream) => {
                 record.await;
@@ -445,9 +445,12 @@ impl ClaudeOutputReader {
                             return ControlFlow::Continue(None);
                         }
                         ClaudeInboundRequestBody::Rejected(_) => {}
-                        _ => {
+                        ClaudeInboundRequestBody::CanUseTool(_)
+                        | ClaudeInboundRequestBody::HookCallback(_)
+                        | ClaudeInboundRequestBody::McpMessage(_)
+                        | ClaudeInboundRequestBody::Elicitation(_) => {
                             request.body =
-                                ClaudeInboundRequestBody::Rejected(ClaudeInboundError::Unavailable)
+                                ClaudeInboundRequestBody::Rejected(ClaudeInboundError::Unavailable);
                         }
                     }
                 }
@@ -482,11 +485,12 @@ impl ClaudeOutputReader {
                         _reply: reply,
                         failure: request.request_id.failure.clone(),
                         notes: request.request_id.notes.clone(),
-                        tool_withdrawal: match &request.body {
-                            ClaudeInboundRequestBody::McpMessage(message) => {
-                                Some(message.withdrawal.clone())
-                            }
-                            _ => None,
+                        tool_withdrawal: if let ClaudeInboundRequestBody::McpMessage(message) =
+                            &request.body
+                        {
+                            Some(message.withdrawal.clone())
+                        } else {
+                            None
                         },
                         withdrawn: request.request_id.withdrawn.clone(),
                         kind,
@@ -523,7 +527,9 @@ impl ClaudeOutputReader {
         if let Some(active) = self.asked_ids.get(&answer.request_id) {
             let failure = match &active.kind {
                 RequestKind::Rejected(error) => Some(error),
-                _ => active.failure.get(),
+                RequestKind::Dialog | RequestKind::Plan(_) | RequestKind::Other => {
+                    active.failure.get()
+                }
             };
             let matches = match failure {
                 Some(error) => error.echoed(&answer.outcome),

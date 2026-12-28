@@ -31,7 +31,8 @@ struct Helper {
 struct Metadata {
     agent_id: Option<String>,
     session_id: Option<String>,
-    parent_agent_id: Option<String>,
+    #[serde(rename = "parentAgentId")]
+    parent: Option<String>,
     tool_use_id: Option<String>,
 }
 
@@ -39,7 +40,7 @@ impl Lineage {
     pub(super) fn boundary(&mut self, kind: &Record) {
         self.compacted.insert(match kind {
             Record::Helper(agent) => Some(agent.as_str().to_owned()),
-            _ => None,
+            Record::Lead | Record::Metadata(_) | Record::Result => None,
         });
     }
 
@@ -93,7 +94,7 @@ impl Lineage {
                 Some(id)
             }
             Record::Lead => None,
-            _ => return Err(invalid()),
+            Record::Metadata(_) | Record::Result => return Err(invalid()),
         };
         let message: Value = serde_json::from_str(row.get("message").ok_or_else(invalid)?.get())?;
         if message["role"] != role {
@@ -166,7 +167,7 @@ impl Lineage {
         let mut claimed = BTreeSet::new();
         for (agent, helper) in &self.helpers {
             let meta = helper.metadata.as_ref();
-            let expected = meta.and_then(|m| m.parent_agent_id.as_ref());
+            let expected = meta.and_then(|m| m.parent.as_ref());
             let call = meta
                 .and_then(|m| m.tool_use_id.as_ref())
                 .or_else(|| answered.get(agent).copied());

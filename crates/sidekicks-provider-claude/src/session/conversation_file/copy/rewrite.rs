@@ -28,7 +28,7 @@ fn rename(value: &mut Value, names: &Names) {
                 }
             }
         }
-        _ => {}
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::Object(_) => {}
     }
 }
 

@@ -116,7 +116,7 @@ pub(crate) struct ClaudeInboundRequest {
 #[derive(Debug)]
 pub(crate) enum ClaudeInboundRequestBody {
     /// Whether a tool call may run.
-    CanUseTool(ClaudeToolUseAsk),
+    CanUseTool(Box<ClaudeToolUseAsk>),
     /// One of the daemon's own hooks fired.
     HookCallback(ClaudeHookCallback),
     /// A choice Claude Code asks the person.
@@ -426,9 +426,8 @@ impl ClaudeControlFrameReader {
 
     /// A request with no usable id cannot be answered.
     pub(crate) fn read_request(&mut self, frame: &str) -> Option<ClaudeInboundRequestEvent> {
-        let read = read_object::<ControlRequestFrame>(frame);
-        let request_id = read.as_ref().and_then(|frame| frame.request_id.clone());
-        let request = read.and_then(|frame| frame.request);
+        let (request_id, request) = read_object::<ControlRequestFrame>(frame)
+            .map_or_default(|frame| (frame.request_id, frame.request));
         let subtype = request
             .as_deref()
             .and_then(|request| read_object::<RequestSubtype>(request.get()))
@@ -477,7 +476,7 @@ impl ClaudeControlFrameReader {
                         .and_then(|input| read_object::<ClaudePlanInput>(input.get()))
                         .map(Box::new);
                 }
-                ClaudeInboundRequestBody::CanUseTool(ask)
+                ClaudeInboundRequestBody::CanUseTool(Box::new(ask))
             }),
             "hook_callback" => read_body(request, ClaudeInboundRequestBody::HookCallback),
             "request_user_dialog" => {
@@ -535,7 +534,11 @@ impl ClaudeControlFrameReader {
             {
                 return None;
             }
-            _ => {}
+            ClaudeInboundRequestBody::CanUseTool(_)
+            | ClaudeInboundRequestBody::McpMessage(_)
+            | ClaudeInboundRequestBody::Elicitation(_)
+            | ClaudeInboundRequestBody::RequestUserDialog(_)
+            | ClaudeInboundRequestBody::Rejected(_) => {}
         }
         Some(body)
     }

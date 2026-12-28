@@ -219,49 +219,52 @@ impl ClaudeSessionEstablishment {
             Option<Arc<ClaudeCommandChannel>>,
         ) -> Result<Spawned, ClaudeEstablishmentError>,
     {
-        let session_id = request.session_id;
-        let context = context::resolve_claude_spawn_context(
-            &self.sources,
-            None,
-            request.session_id,
-            request.provider_account_id.clone(),
-            &request.row_values,
-        )
-        .await?
-        .in_conversation_home(&self.sources, request.conversation_home.as_deref())
-        .await
-        .map_err(|error| context::ClaudeSpawnContextError::Place(Box::new(error)))?;
-        let channels = &self.sources.command_channels;
-        let opening = channels
-            .open(
-                session_id,
-                context
-                    .guest
-                    .as_deref()
-                    .map(|guest| (&self.sources.spawner, guest)),
+        // Keep context resolution and process bring-up in one allocation per launch.
+        Box::pin(async move {
+            let session_id = request.session_id;
+            let context = context::resolve_claude_spawn_context(
+                &self.sources,
+                None,
+                request.session_id,
+                request.provider_account_id.clone(),
+                &request.row_values,
             )
+            .await?
+            .in_conversation_home(&self.sources, request.conversation_home.as_deref())
             .await
-            .map_err(ClaudeEstablishmentError::CommandChannel)?;
-        // Keep the process bring-up off the stack of every caller that can trigger a relaunch.
-        let spawned = Box::pin(spawn(
-            request,
-            context,
-            opening
-                .as_ref()
-                .map(|opening| Arc::clone(opening.channel())),
-        ))
-        .await;
-        if spawned.is_err()
-            && matches!(opening, Some(ClaudeSessionChannel::Opened(_)))
-            && let Err(error) = channels.close(session_id).await
-        {
-            tracing::error!(
-                %session_id,
-                error = &error as &(dyn Error + 'static),
-                "a failed spawn's command channel could not be removed"
-            );
-        }
-        spawned
+            .map_err(|error| context::ClaudeSpawnContextError::Place(Box::new(error)))?;
+            let channels = &self.sources.command_channels;
+            let opening = channels
+                .open(
+                    session_id,
+                    context
+                        .guest
+                        .as_deref()
+                        .map(|guest| (&self.sources.spawner, guest)),
+                )
+                .await
+                .map_err(ClaudeEstablishmentError::CommandChannel)?;
+            let spawned = spawn(
+                request,
+                context,
+                opening
+                    .as_ref()
+                    .map(|opening| Arc::clone(opening.channel())),
+            )
+            .await;
+            if spawned.is_err()
+                && matches!(opening, Some(ClaudeSessionChannel::Opened(_)))
+                && let Err(error) = channels.close(session_id).await
+            {
+                tracing::error!(
+                    %session_id,
+                    error = &error as &(dyn Error + 'static),
+                    "a failed spawn's command channel could not be removed"
+                );
+            }
+            spawned
+        })
+        .await
     }
 
     // The start of a create or resume: the context resolved, the legs and callback tools bound,

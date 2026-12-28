@@ -404,7 +404,7 @@ async fn list_home(
                             title,
                         });
                 }
-                Ok(None) => continue,
+                Ok(None) => {}
                 Err(_) => listing.unreadable.push(file),
             }
         }

@@ -29,6 +29,7 @@ use sidekicks_provider::driver::session_control::{
     ContinueReceipt, DriverResumeResult, LiveRunResume, OpenTurnResume, ProviderTurnAnswer,
     ResumeSessionParams, ResumedRunAnswer, answer_every_run_gone,
 };
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistrationError;
 use tokio::sync::watch;
@@ -201,12 +202,12 @@ impl ClaudeSessionEstablishment {
         let began_at = Timestamp::now();
         let answer = match self.try_resume(params, began_at, conversation).await {
             Ok(answer) => answer,
-            Err(error @ ClaudeEstablishmentError::Writer(_)) => return Err(error.into()),
             Err(
-                error @ ClaudeEstablishmentError::Session(ClaudeSessionError::Unavailable {
+                error @ (ClaudeEstablishmentError::Writer(_)
+                | ClaudeEstablishmentError::Session(ClaudeSessionError::Unavailable {
                     reason: ClaudeSessionUnavailableReason::AgentFolderChanged,
                     ..
-                }),
+                })),
             ) => return Err(error.into()),
             Err(error) => {
                 let mut result = failed_resume(RecoveryCondition::RecoveryNeeded, &error);
@@ -856,7 +857,7 @@ fn resumed(
     DriverResumeResult::Resumed {
         runs_settled: false,
         carried_continue,
-        live_route: Default::default(),
+        live_route: LiveRoutePatch::default(),
         binding_id,
         resume_handle: NonEmptyText::new(resume_handle)
             .expect("a resumed conversation's id is never empty"),

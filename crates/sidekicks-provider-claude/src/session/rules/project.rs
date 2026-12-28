@@ -28,16 +28,24 @@ use crate::session::permissions::{
 pub(crate) enum Edit {
     /// The live process handles its own allow. Update every remaining folder together.
     Grant {
+        /// The person's home on the target filesystem.
         home_folder: PathBuf,
+        /// The working folder of the process that handled its own allow.
         own_path: PathBuf,
+        /// Other project folders covered by this grant.
         project_folders: Vec<PathBuf>,
+        /// The permission to retain.
         rule: ProviderAskRule,
     },
     /// Remove the rule from a project folder before recording its revocation.
     Revoke {
+        /// The person's home on the target filesystem.
         home_folder: PathBuf,
+        /// The working folder whose project settings hold the rule.
         project_folder: PathBuf,
+        /// The permission to remove.
         rule: ProviderAskRule,
+        /// The requested change to the rule file.
         change: RuleFileChange,
     },
 }

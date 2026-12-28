@@ -191,28 +191,30 @@ impl ClaudeDriver {
     }
 
     fn structured_error(error: ClaudeLaunchError) -> DriverError {
-        match error {
-            ClaudeLaunchError::TurnStopped | ClaudeLaunchError::Unanswered { .. } => {
-                DomainError::new(
-                    "Claude Code did not answer in time.",
-                    RefusalCode::ProviderTimeout,
-                )
+        if matches!(
+            error,
+            ClaudeLaunchError::TurnStopped | ClaudeLaunchError::Unanswered { .. }
+        ) {
+            return DomainError::new(
+                "Claude Code did not answer in time.",
+                RefusalCode::ProviderTimeout,
+            )
+            .into();
+        }
+        let ClaudeLaunchError::TurnErrored {
+            text,
+            account_error,
+        } = error
+        else {
+            return error.into();
+        };
+        if let Some(code) = account_error {
+            let words = sidekicks_provider::driver::contract::error::read_provider_words(&text);
+            DomainError::new("Claude Code could not use this account.", code)
+                .with_detail(serde_json::json!({"providerFailureDetail":words}))
                 .into()
-            }
-            ClaudeLaunchError::TurnErrored {
-                text,
-                account_error: Some(code),
-            } => {
-                let words = sidekicks_provider::driver::contract::error::read_provider_words(&text);
-                DomainError::new("Claude Code could not use this account.", code)
-                    .with_detail(serde_json::json!({"providerFailureDetail":words}))
-                    .into()
-            }
-            ClaudeLaunchError::TurnErrored {
-                text,
-                account_error: None,
-            } => DriverError::Internal(text.into()),
-            error => error.into(),
+        } else {
+            DriverError::Internal(text.into())
         }
     }
 

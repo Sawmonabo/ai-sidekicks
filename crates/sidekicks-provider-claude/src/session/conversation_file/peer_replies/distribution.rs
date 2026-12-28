@@ -64,25 +64,35 @@ impl Request {
                     Some(file) => TranscriptSource::File(file),
                     None => TranscriptSource::Folder(key.config_folder.join("projects")),
                 };
-                let (mut input, output) = stream.split();
-                let (send, mut drains) = mpsc::channel(1);
-                // The receiver reads one drain at a time. A dropped drain means the
-                // transcript is still missing, so the host makes the normal final read.
-                let controls = async {
-                    loop {
-                        input.read_reply::<()>().await?;
-                        let (drained, answer) = oneshot::channel();
-                        if send.send(drained).await.is_err() || answer.await.is_err() {
-                            return Ok(());
-                        }
-                    }
-                };
-                tokio::select! {
-                    ended = controls => ended,
-                    ended = follow_local(key, source, start, &mut drains, Either::Right(output)) => ended,
-                }
+                serve_watch(stream, key, source, start).await
             }
         }
+    }
+}
+
+// End the watch when either the host stops sending drains or the local reader exits.
+async fn serve_watch(
+    stream: WslStream,
+    key: &TranscriptKey,
+    source: TranscriptSource,
+    start: u64,
+) -> io::Result<()> {
+    let (mut input, output) = stream.split();
+    let (send, mut drains) = mpsc::channel(1);
+    // The receiver reads one drain at a time. A dropped drain means the
+    // transcript is still missing, so the host makes the normal final read.
+    let controls = async {
+        loop {
+            input.read_reply::<()>().await?;
+            let (drained, answer) = oneshot::channel();
+            if send.send(drained).await.is_err() || answer.await.is_err() {
+                return Ok(());
+            }
+        }
+    };
+    tokio::select! {
+        ended = controls => ended,
+        ended = follow_local(key, source, start, &mut drains, Either::Right(output)) => ended,
     }
 }
 

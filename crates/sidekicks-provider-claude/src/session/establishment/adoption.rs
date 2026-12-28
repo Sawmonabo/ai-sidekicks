@@ -189,18 +189,16 @@ impl ClaudeSessionEstablishment {
         // Reserve before any frame is read. Cancellation at any await before
         // installation drops exactly this reservation, even without an error return.
         let hold = if let Some(turn) = &continued_turn {
-            match self.routes.hold_continue(session_id, &turn.run, None) {
-                Ok(hold) => Some(hold),
-                Err(_) => {
-                    callback_tools.roll_back();
-                    return Err(crate::run::start::claude_session_unavailable(
-                        crate::session::errors::ClaudeSessionUnavailableReason::SessionTurnInFlight,
-                        session_id,
-                        Some(turn.run.run_id),
-                    )
-                    .into());
-                }
-            }
+            let Ok(hold) = self.routes.hold_continue(session_id, &turn.run, None) else {
+                callback_tools.roll_back();
+                return Err(crate::run::start::claude_session_unavailable(
+                    crate::session::errors::ClaudeSessionUnavailableReason::SessionTurnInFlight,
+                    session_id,
+                    Some(turn.run.run_id),
+                )
+                .into());
+            };
+            Some(hold)
         } else {
             None
         };
@@ -391,7 +389,7 @@ impl ClaudeSessionEstablishment {
             tool_conversation,
             agent_id,
             provider_session_id: provider_session_id.clone(),
-            overlapped_terminal: Default::default(),
+            overlapped_terminal: AtomicBool::default(),
             channel: Arc::clone(&started.channel),
             document_environment: started.document_environment.clone(),
             spawn_binding,

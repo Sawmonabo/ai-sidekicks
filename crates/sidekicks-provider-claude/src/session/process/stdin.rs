@@ -67,7 +67,7 @@ impl LineGuard {
     fn continuation(&self) -> Option<&ClaudeContinueWrite> {
         match self {
             Self::User(hand, _) => hand.continuation.as_ref(),
-            _ => None,
+            Self::Control(..) | Self::Task(..) | Self::Inbound(..) | Self::Hook(_) => None,
         }
     }
 
@@ -201,7 +201,7 @@ impl ClaudeInputWriter {
                 response,
             },
             Err(failure) => {
-                let _ = request_id.failure.set(failure.clone());
+                request_id.failure.get_or_init(|| failure.clone());
                 let (error, error_code) = failure.detail();
                 ControlReply::Error {
                     request_id: wire,
@@ -259,35 +259,34 @@ impl ClaudeInputWriter {
         if self.lines.send(line).is_err() {
             return failed(ClaudeWriteDelivery::Unsent, input_closed());
         }
-        let settled = match tokio::time::timeout(deadline, &mut answered).await {
-            Ok(answer) => answer,
-            Err(_) => {
-                let user = take_back_on_drop.user.as_ref();
-                let timeout = || {
-                    io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "the Claude Code process did not take the line in time",
-                    )
-                };
-                if take_back(&state) {
-                    // A writer refusal discovered while another line blocked stdin
-                    // takes precedence only when we know this line never left.
-                    let cause = user
-                        .and_then(|hand| hand.check(0).err())
-                        .filter(|error| DesktopWriterRefusal::is_among_causes(error))
-                        .unwrap_or_else(timeout);
-                    return failed(ClaudeWriteDelivery::Unsent, cause);
-                }
-                if !withdraw_on_timeout {
-                    return failed(delivery_of(&state), timeout());
-                }
-                // WRITING can still mean a full pipe before the first byte. The
-                // writer selects withdrawal ahead of the pipe and closes it only
-                // if it has already accepted a partial frame.
-                drop(withdraw);
-                drop(take_back_on_drop);
-                answered.await
+        let settled = if let Ok(answer) = tokio::time::timeout(deadline, &mut answered).await {
+            answer
+        } else {
+            let user = take_back_on_drop.user.as_ref();
+            let timeout = || {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the Claude Code process did not take the line in time",
+                )
+            };
+            if take_back(&state) {
+                // A writer refusal discovered while another line blocked stdin
+                // takes precedence only when we know this line never left.
+                let cause = user
+                    .and_then(|hand| hand.check(0).err())
+                    .filter(|error| DesktopWriterRefusal::is_among_causes(error))
+                    .unwrap_or_else(timeout);
+                return failed(ClaudeWriteDelivery::Unsent, cause);
             }
+            if !withdraw_on_timeout {
+                return failed(delivery_of(&state), timeout());
+            }
+            // WRITING can still mean a full pipe before the first byte. The
+            // writer selects withdrawal ahead of the pipe and closes it only
+            // if it has already accepted a partial frame.
+            drop(withdraw);
+            drop(take_back_on_drop);
+            answered.await
         };
         settled.unwrap_or_else(|_| failed(delivery_of(&state), input_closed()))
     }

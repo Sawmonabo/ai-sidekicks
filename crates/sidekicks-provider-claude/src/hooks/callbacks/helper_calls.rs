@@ -109,7 +109,9 @@ pub(crate) async fn route_helper_start(
 /// Kept from the pre-tool answer until the task start or the call's withdrawal.
 #[derive(Debug)]
 pub(crate) struct ClaudeHelperOpening {
+    /// The original request and its caller.
     pub(crate) call: ClaudeHelperCall,
+    /// The reserved place, when helper admission is active.
     pub(crate) opening: Option<Box<dyn HelperOpening>>,
 }
 
@@ -144,7 +146,10 @@ pub(crate) async fn answer_helper_call(
                     None => start.routes.lead_run_on(session_id).map(|lead| lead.run_id),
                 };
                 let parent = caller().ok_or_else(unavailable)?;
-                let live = start.live_session(session_id).map_err(|_| unavailable())?;
+                let live = start
+                    .slots
+                    .live_session(session_id)
+                    .ok_or_else(unavailable)?;
                 let exempt_from_parallel_limit = lock(&live.settings)
                     .ultracode
                     .is_some_and(|value| value.is_on);
@@ -252,14 +257,17 @@ pub(crate) async fn route_message_target(
     }
 }
 
+// The checkpoint port and live session used to resume held tool calls.
+type ReleaseSources<'a> = (
+    Option<&'a Arc<dyn EditCheckpoint>>,
+    Option<(Arc<ClaudeSessionStream>, &'a ClaudeRunStart)>,
+);
+
 /// Return whether any hold was lost. Keep the original order, taking each edit's copy or
 /// opening its command window before answering. A message's recipient can be paused or
 /// stopped during those waits, so check again immediately before its answer.
 pub(crate) async fn answer_released_callbacks(
-    (edit_checkpoint, stream): (
-        Option<&Arc<dyn EditCheckpoint>>,
-        Option<(Arc<ClaudeSessionStream>, &ClaudeRunStart)>,
-    ),
+    (edit_checkpoint, stream): ReleaseSources<'_>,
     command_windows: &ClaudeCommandWindows,
     channel: &dyn ClaudeProcessChannel,
     (session_id, agent_id, pauses): (&SessionId, &str, &Mutex<ClaudeRunPauses>),

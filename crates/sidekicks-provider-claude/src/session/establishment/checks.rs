@@ -55,7 +55,7 @@ impl ClaudeSessionEstablishment {
                 let context = read_claude_draft_context(opening_usage.as_deref(), None);
                 let model =
                     resolve_claude_model(&started.initialize, context.as_ref(), None, None)?;
-                legs.model = model.model_id.as_str().to_owned();
+                model.model_id.as_str().clone_into(&mut legs.model);
                 let opening = context
                     .as_ref()
                     .map(|value| (&started.spawned_version.cli_version, value));

@@ -13,6 +13,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_policy::read_only_command::is_read_only_command;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -104,7 +105,7 @@ impl ClaudeRecordRows {
                 {
                     match &mut delivery.event.row {
                         ClaudeRow::Late(LateAppendableRow::AgentToolCallInvoked(open)) => {
-                            let server = open.mcp_server_label.as_ref().map(|label| label.as_str());
+                            let server = open.mcp_server_label.as_ref().map(FreeFormText::as_str);
                             if let Some(owner) = positions.comparison.tool(id, server) {
                                 positions.calls.insert(id.to_owned(), owner);
                                 invocation = Some(owner);
@@ -125,15 +126,17 @@ impl ClaudeRecordRows {
                                 shared = owner.settled;
                             }
                         }
-                        _ => {}
+                        ClaudeRow::Late(_) | ClaudeRow::AfterRun(_) | ClaudeRow::Thinking(_) => {}
                     }
                 }
-                let advisor_outcome = match &delivery.event.row {
-                    ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(activity)) => {
+                let advisor_outcome =
+                    if let ClaudeRow::Late(LateAppendableRow::AgentToolCallCompleted(activity)) =
+                        &delivery.event.row
+                    {
                         activity.advisor.as_ref().and_then(|call| call.outcome)
-                    }
-                    _ => None,
-                };
+                    } else {
+                        None
+                    };
                 let body = delivery.event.body;
                 let draft = match delivery.event.row {
                     ClaudeRow::Late(row) | ClaudeRow::AfterRun(row) => {

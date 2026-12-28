@@ -46,8 +46,11 @@ pub(crate) struct Claim {
 pub(crate) enum CopyReply {
     /// A publication checked against the receipt on its own disk.
     Published {
+        /// The host's claim on the published transcript.
         claim: Claim,
+        /// Digest of the published bytes, checked again when reading the copy.
         digest: [u8; 32],
+        /// Original and copied prompt ids recovered on the receiving host.
         #[serde(skip)]
         prompts: CopiedPrompts,
     },
@@ -85,14 +88,22 @@ pub(crate) enum Cut {
 pub(crate) enum Operation {
     /// Verify the cut and publish an exclusively created copy.
     Publish {
+        /// The owner and native identity reserved for this copy.
         claim: Claim,
+        /// The last row or turn to include.
         through: Cut,
+        /// The title to record in the copied transcript.
         title: String,
     },
     /// Look up the one receipt for this exact source.
     Pending,
     /// Retire the receipt and, only for an unclaimed fork, its unchanged copy.
-    Settle { claim: Claim, keep: bool },
+    Settle {
+        /// The exact publication whose receipt can be retired.
+        claim: Claim,
+        /// Whether the new binding has claimed the copy.
+        keep: bool,
+    },
 }
 
 /// A copied transcript must not appear in the import picker before it has a binding.
@@ -138,9 +149,11 @@ impl Source {
                     .ok_or(io::ErrorKind::NotFound)?;
                 publication::publish(self, file, claim, &through, title).await
             }
-            operation => publication::receipt(self, operation)
-                .await
-                .map(CopyReply::Receipt),
+            operation @ (Operation::Pending | Operation::Settle { .. }) => {
+                publication::receipt(self, operation)
+                    .await
+                    .map(CopyReply::Receipt)
+            }
         }
     }
 }

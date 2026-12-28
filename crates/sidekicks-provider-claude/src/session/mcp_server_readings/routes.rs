@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::redaction::sanitize_failure_reason;
@@ -48,7 +49,7 @@ impl LiveClaudeSession {
         let level = lock(&self.settings)
             .execution_posture
             .as_ref()
-            .map(|posture| posture.permission_level());
+            .map(ExecutionPosture::permission_level);
         let mut hash = blake3::Hasher::new();
         serde_json::to_writer(
             &mut hash,
@@ -540,11 +541,17 @@ impl LiveClaudeSession {
             Ok(answer) => answer,
             Err(error) => {
                 self.route_failure("the signed-in tool server setup", &error);
-                let refused = match &error {
-                    ClaudeSessionError::ControlRequestRefused { provider_error, .. } => Some(
-                        sanitize_failure_reason(provider_error, FAILURE_TEXT_MAX_CODE_POINTS),
-                    ),
-                    _ => None,
+                let refused = if let ClaudeSessionError::ControlRequestRefused {
+                    provider_error,
+                    ..
+                } = &error
+                {
+                    Some(sanitize_failure_reason(
+                        provider_error,
+                        FAILURE_TEXT_MAX_CODE_POINTS,
+                    ))
+                } else {
+                    None
                 };
                 let installed = &lock(&self.mcp_server_readings).installed;
                 for row in &mut read.emissions {
@@ -608,10 +615,11 @@ impl ClaudeDriver {
             .map_or_else(|| self.parts().cloned(), Ok)?;
         let live = parts.run_start.live_session(session_id)?;
         let server_name = claude_reported_server_name(&binding);
-        let missing = || DriverError::from(not_a_session_server(binding.server_name()));
+        let missing = || not_a_session_server(binding.server_name());
         let refresh = Arc::clone(&lock(&live.mcp_server_readings).refresh);
         let status = refresh.lock().await;
-        let name = McpServerName::new(server_name.clone()).map_err(|_| missing())?;
+        let name = McpServerName::new(server_name.clone())
+            .map_err(|error| missing().with_source(error))?;
         if live
             .spawn_bound_legs
             .on_mcp_server_status
@@ -623,7 +631,7 @@ impl ClaudeDriver {
                 .mcp_binding(&name)
                 .is_none_or(|(current, enabled)| current != binding || !enabled)
         {
-            return Err(missing());
+            return Err(missing().into());
         }
         // Reconnecting replaces the native connection even if the command stays identical.
         if let Some(resources) = &mut lock(&live.mcp_server_readings).resources {

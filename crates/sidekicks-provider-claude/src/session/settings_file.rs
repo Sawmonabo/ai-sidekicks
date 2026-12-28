@@ -25,6 +25,7 @@ use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
+use sidekicks_store::database::stored_column::StoredJsonFault;
 
 use crate::session::person_files::ClaudePersonFiles;
 use crate::session::rules::{
@@ -53,6 +54,9 @@ pub(crate) enum ClaudeSettingsFileError {
     Refused {
         /// The settings file.
         path: PathBuf,
+        /// A parser failure stripped of file contents, absent for a shape mismatch.
+        #[source]
+        failure: Option<io::Error>,
     },
     /// The file could not be read.
     #[error("reading {} failed", path.display())]
@@ -236,6 +240,11 @@ pub(crate) async fn read_claude_settings_json(
     }
 }
 
+// Parser messages can quote private settings. Keep only the fault category and location.
+fn invalid_settings_json(error: serde_json::Error) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, StoredJsonFault::from(error))
+}
+
 /// Require a readable settings object before authorizing an update. A missing
 /// file sets nothing, but access errors and malformed JSON leave policy unknown.
 pub(crate) async fn read_update_settings(file: &Path) -> io::Result<Option<Map<String, Value>>> {
@@ -251,7 +260,7 @@ pub(crate) async fn read_update_settings(file: &Path) -> io::Result<Option<Map<S
     };
     serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))
         .map(Some)
-        .map_err(|_| ErrorKind::InvalidData.into())
+        .map_err(invalid_settings_json)
 }
 
 /// One settings file as its JSON object, or `None` when the daemon cannot read it, a folder stands
@@ -577,7 +586,8 @@ pub(crate) async fn read_settings_file(
     read_settings_bytes(file)
         .await
         .and_then(|bytes| {
-            String::from_utf8(bytes).map_err(|_| io::Error::from(ErrorKind::InvalidData))
+            String::from_utf8(bytes)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.utf8_error()))
         })
         .none_if_missing()
         .map_err(|failure| ClaudeSettingsFileError::Read {
@@ -634,14 +644,23 @@ pub(crate) fn edit_settings_object(
     text: &str,
     edit: impl FnOnce(&CstObject) -> Result<bool, ClaudeSettingsFileError>,
 ) -> Result<Option<String>, ClaudeSettingsFileError> {
-    let refused = || ClaudeSettingsFileError::Refused {
+    let refused = |failure| ClaudeSettingsFileError::Refused {
         path: file.to_path_buf(),
+        failure,
     };
     // The CST parser lets comments through whatever its options say, so serde reads the file as
     // strict JSON first: Claude Code reads it with a strict parser and drops a file that fails.
-    serde_json::from_str::<IgnoredAny>(text).map_err(|_parse_error| refused())?;
-    let root =
-        CstRootNode::parse(text, &ParseOptions::default()).map_err(|_parse_error| refused())?;
-    let settings = root.object_value().ok_or_else(refused)?;
+    serde_json::from_str::<IgnoredAny>(text)
+        .map_err(|error| refused(Some(invalid_settings_json(error))))?;
+    let root = CstRootNode::parse(text, &ParseOptions::default()).map_err(|error| {
+        // The CST parser can include the invalid escape itself in its error.
+        let location = format!(
+            "settings syntax fault at line {}, column {}",
+            error.line_display(),
+            error.column_display()
+        );
+        refused(Some(io::Error::new(ErrorKind::InvalidData, location)))
+    })?;
+    let settings = root.object_value().ok_or_else(|| refused(None))?;
     Ok(edit(&settings)?.then(|| root.to_string()))
 }

@@ -143,7 +143,9 @@ pub(crate) enum Request {
     },
     /// Check a cloud pull against its exact account and requested session.
     PullSnapshot {
+        /// The account whose cloud copy the session requested.
         account: ProviderAccountId,
+        /// The native session id to verify on disk.
         handle: String,
     },
     /// Stage or settle the reserved copy on this disk.

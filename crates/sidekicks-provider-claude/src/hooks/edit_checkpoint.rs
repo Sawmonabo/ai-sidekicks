@@ -23,10 +23,15 @@ use crate::session::transport::inbound::ClaudeInboundRequestId;
 /// A denied or withdrawn call has no missing copy to report.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeEdit {
+    /// The file resolved to a path the checkpoint service can capture.
     Named(ClaudeFileTool, EditCheckpointRequest),
+    /// The hook identified an edit but supplied no usable path.
     Unnamed {
+        /// The session whose transcript may need a missing-copy notice.
         session_id: SessionId,
+        /// The file-changing tool from the hook.
         tool: ClaudeFileTool,
+        /// The native call identifier, if the hook supplied one.
         tool_use_id: Option<String>,
     },
 }

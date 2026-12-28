@@ -41,6 +41,7 @@ use crate::session::transport::control::{
     LOCAL_SETTINGS_SOURCE, POLICY_SETTINGS_SOURCE, PROJECT_SETTINGS_SOURCE, USER_SETTINGS_SOURCE,
 };
 
+/// Effective rules and the folders used to identify their settings files.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Report {
     pub(super) home: PathBuf,
@@ -56,7 +57,8 @@ pub(crate) struct Report {
 pub(crate) struct Rule {
     behavior: String,
     source: String,
-    rule: String,
+    #[serde(rename = "rule")]
+    text: String,
     description: Option<Description>,
     editability: String,
     #[serde(default)]
@@ -67,7 +69,7 @@ impl Rule {
     /// A restriction held by the command line, including initialize delivery.
     pub(super) fn cli_deny(&self) -> Option<&str> {
         (!self.not_in_effect && self.source == "cliArg" && self.behavior == "deny")
-            .then_some(self.rule.as_str())
+            .then_some(self.text.as_str())
     }
 
     /// The tool whose calls might run under a standing grant in dontAsk mode.
@@ -76,9 +78,9 @@ impl Rule {
             return None;
         }
         Some(
-            self.rule
+            self.text
                 .split_once('(')
-                .map_or(self.rule.as_str(), |(tool, _)| tool)
+                .map_or(self.text.as_str(), |(tool, _)| tool)
                 .trim(),
         )
     }
@@ -99,11 +101,16 @@ struct Listing {
     revoked: bool,
 }
 
+/// A request handled beside the session's files in the distribution.
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
+    /// Perform a session operation using the guest's filesystem.
     Session(crate::session::distribution::Request),
+    /// Check whether the usage limits lookup failed because sign-in was refused.
     LimitsSignInRefusal(Uuid),
+    /// Attribute effective rules to files, optionally revoking one by id.
     Read(Report, Option<ProviderStandingRuleId>),
+    /// Apply the requested project rule change.
     Project(super::project::Edit),
 }
 
@@ -299,7 +306,7 @@ impl Report {
                 continue;
             }
             let Some(origin) = self.origin(files, &rule.source, |settings| {
-                holds(settings, &["permissions", &rule.behavior], &rule.rule)
+                holds(settings, &["permissions", &rule.behavior], &rule.text)
             })?
             else {
                 continue;
@@ -309,7 +316,7 @@ impl Report {
                 origin.file.as_ref(),
                 origin.scope.as_ref(),
                 &rule.behavior,
-                &rule.rule,
+                &rule.text,
             );
             if Some(&rule_id) == revoke {
                 if rule.editability != "persistent" || origin.scope.is_none() {
@@ -320,13 +327,13 @@ impl Report {
                     .await
                     .map_err(|error| RuleRefusal::Refused(error.to_string()))?;
                 result.revoked =
-                    remove_list_entries(&hold, &rule.behavior, |entry| entry == rule.rule)
+                    remove_list_entries(&hold, &rule.behavior, |entry| entry == rule.text)
                         .await
                         .map_err(|error| RuleRefusal::Refused(error.to_string()))?;
                 return Ok(result);
             }
             if rule.behavior == "deny"
-                && let Some(pattern) = deny_pattern(&rule.rule)
+                && let Some(pattern) = deny_pattern(&rule.text)
             {
                 result.paths.push(origin.path(pattern, self.place.clone())?);
             }
@@ -344,7 +351,7 @@ impl Report {
                 source_path: origin.file,
                 scope: origin.scope,
                 decision: FreeFormText::new(rule.behavior.clone()).map_err(too_long)?,
-                text: FreeFormText::new(rule.rule.clone()).map_err(too_long)?,
+                text: FreeFormText::new(rule.text.clone()).map_err(too_long)?,
                 description: description
                     .map(FreeFormText::new)
                     .transpose()

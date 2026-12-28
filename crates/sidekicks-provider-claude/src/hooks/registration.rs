@@ -96,6 +96,7 @@ pub(crate) enum ClaudeDialogKind {
 }
 
 /// The launch's effective switch-offs. Inline servers cannot override managed configuration.
+#[derive(Clone, Copy)]
 pub(crate) struct HelperServers<'a> {
     /// Resolved declarations at this launch, keyed by provider name.
     pub(crate) bindings: &'a HashMap<McpServerName, McpServerBindingRef>,
@@ -107,6 +108,7 @@ pub(crate) struct HelperServers<'a> {
     pub(crate) managed: bool,
 }
 
+#[derive(Clone, Copy)]
 enum ServerSource {
     Configured,
     Inline,
@@ -195,9 +197,13 @@ impl HelperServers<'_> {
 /// The chosen main agent uses the original definition even after a pack refresh.
 /// Hold private server declarations only until this process is initialized.
 pub(crate) struct MainAgent<'a> {
+    /// The selected agent's native role at launch.
     pub(crate) role: &'a AgentNativeRole,
+    /// Instructions and tools for this agent.
     pub(crate) settings: &'a AgentSettings,
+    /// Native restrictions that remain in force for this process.
     pub(crate) access: &'a AgentNativeAccess,
+    /// Server declarations to check against this launch's grants.
     pub(crate) servers: Option<Vec<HelperServer>>,
 }
 
@@ -221,9 +227,9 @@ impl MainAgent<'_> {
                 ..HelperBehavior::default()
             },
             mcp_servers: self.servers.map(|entries| {
-                grants
-                    .map(|grants| grants.admitted(&entries, ClaudeAgentTools::of(legs).as_ref()))
-                    .unwrap_or_default()
+                grants.map_or_default(|grants| {
+                    grants.admitted(&entries, ClaudeAgentTools::of(legs).as_ref())
+                })
             }),
             tools: self
                 .settings
@@ -454,9 +460,7 @@ fn compose_claude_agents(
             (
                 definition.name.clone(),
                 ClaudeAgentDefinition {
-                    behavior: native
-                        .map(|fields| fields.behavior.clone())
-                        .unwrap_or_default(),
+                    behavior: native.map_or_default(|fields| fields.behavior.clone()),
                     disallowed_tools: native
                         .and_then(|fields| fields.access.disallowed_tools.clone()),
                     max_turns: crate::run::helpers::TurnLimit::of(
@@ -465,9 +469,7 @@ fn compose_claude_agents(
                     )
                     .native,
                     mcp_servers: definition.servers.as_ref().map(|entries| {
-                        servers
-                            .map(|grants| grants.admitted(entries, tools.as_ref()))
-                            .unwrap_or_default()
+                        servers.map_or_default(|grants| grants.admitted(entries, tools.as_ref()))
                     }),
                     description: definition.description.clone(),
                     prompt: definition.prompt(),

@@ -743,13 +743,16 @@ impl NotedWrapperCalls for ClaudeCommandWindows {
         let mut windows = lock(&self.windows);
         let matches = windows
             .iter_mut()
-            .filter_map(|((session, id), entry)| match &mut entry.state {
-                ClaudeCommandWindowState::Noted {
+            .filter_map(|((session, id), entry)| {
+                let ClaudeCommandWindowState::Noted {
                     line: noted,
                     shared_starts,
                     ..
-                } if *session == session_id && noted == line => Some((id, shared_starts)),
-                _ => None,
+                } = &mut entry.state
+                else {
+                    return None;
+                };
+                (*session == session_id && noted == line).then_some((id, shared_starts))
             })
             .collect::<Vec<_>>();
         if matches.is_empty() {
@@ -760,7 +763,7 @@ impl NotedWrapperCalls for ClaudeCommandWindows {
             // attaching another caller's output, input or Stop to a guessed tool id.
             let count = matches
                 .iter()
-                .find_map(|(_, starts)| starts.as_ref().cloned())
+                .find_map(|(_, starts)| (**starts).clone())
                 .unwrap_or_default();
             count.fetch_add(1, Ordering::Relaxed);
             for (_, slot) in matches {

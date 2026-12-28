@@ -206,7 +206,7 @@ impl ClaudeInboundRequests {
         let ClaudeInboundRequest { request_id, body } = request;
         match body {
             ClaudeInboundRequestBody::CanUseTool(ask) => {
-                self.take_tool_ask(session, request_id, ask).await;
+                self.take_tool_ask(session, request_id, *ask).await;
             }
             ClaudeInboundRequestBody::HookCallback(callback) => {
                 self.take_hook_callback(session, request_id, &callback)
@@ -875,7 +875,9 @@ async fn reject_request(
     request_id: ClaudeInboundRequestId,
     error: ClaudeInboundError,
 ) {
-    let _ = write_claude_answer(
+    // The writer handles failure and withdrawal. A rejection leaves no grant to undo
+    // or held request to retry, even when the writer reports that no bytes were sent.
+    let _delivery = write_claude_answer(
         &*session.channel,
         &session.stream.session_id(),
         &session.stream.provider_account_id(),

@@ -227,8 +227,10 @@ impl ClaudeSessionError {
         code: RefusalCode,
         message: &str,
     ) -> Result<DomainError, Self> {
+        if self.unsupported_control().is_some() {
+            return Err(self);
+        }
         match self {
-            error if error.unsupported_control().is_some() => Err(error),
             Self::ControlRequestRefused {
                 ref provider_error, ..
             } => {

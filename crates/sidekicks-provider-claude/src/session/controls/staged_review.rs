@@ -245,7 +245,7 @@ impl ClaudeSessionControls {
         tokio::spawn(async move {
             controls
                 .review_staged(&live, run, &stop, delivery, started)
-                .await
+                .await;
         });
         let result = answer
             .await
@@ -302,9 +302,10 @@ impl ClaudeSessionControls {
                 ))
             }
             (Err(error), Some(started)) => {
-                let failure = match error {
-                    ClaudeStagedReviewError::Turn(error) => error.into(),
-                    error => DriverError::Internal(Box::new(error)),
+                let failure = if let ClaudeStagedReviewError::Turn(error) = error {
+                    error.into()
+                } else {
+                    DriverError::Internal(Box::new(error))
                 };
                 let _unheard = started.send(Err(failure));
                 None

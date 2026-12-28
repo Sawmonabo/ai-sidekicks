@@ -110,13 +110,16 @@ impl ClaudeCallbackAtRead {
 }
 
 impl ClaudeMcpOpening {
-    fn observe(&mut self, reported: &Option<ClaudeMcpTool>) {
-        if self.conflicted || reported.is_none() {
+    fn observe(&mut self, reported: Option<&ClaudeMcpTool>) {
+        let Some(reported) = reported else {
+            return;
+        };
+        if self.conflicted {
             return;
         }
         if self.tool.is_none() {
-            self.tool.clone_from(reported);
-        } else if &self.tool != reported {
+            self.tool = Some(reported.clone());
+        } else if self.tool.as_ref() != Some(reported) {
             self.tool = None;
             self.conflicted = true;
         }
@@ -131,7 +134,7 @@ impl ClaudeMcpOpening {
             self.tool = None;
             self.conflicted = true;
         } else {
-            self.observe(&other.tool);
+            self.observe(other.tool.as_ref());
         }
     }
 }
@@ -263,7 +266,7 @@ impl LiveClaudeSession {
         let calls = readings.calls.entry(thread.clone()).or_default();
         for (id, name) in &observation.mcp_tool_calls {
             if let Some(call) = calls.get_mut(id) {
-                call.observe(name);
+                call.observe(name.as_ref());
             } else if room > 0 {
                 room -= 1;
                 calls.insert(
@@ -375,7 +378,9 @@ impl LiveClaudeSession {
                 role = route.role;
                 (run, current)
             }
-            _ => return None,
+            ClaudeToolCallThread::Session(None) | ClaudeToolCallThread::UnresolvedParent(_) => {
+                return None;
+            }
         };
         let helper = callback
             .lead
@@ -445,7 +450,7 @@ impl LiveClaudeSession {
             standing = standing
                 .requiring(move || matches!(original.has_changed(), Ok(false)))
                 .until(async move {
-                    let _ = event.changed().await;
+                    let _changed_or_closed = event.changed().await;
                 });
         }
         // Progress may precede Claude's server hook. Use the name it actually delivered,
@@ -554,24 +559,23 @@ impl LiveClaudeSession {
         let mut readings = lock(&self.mcp_server_readings);
         readings.prune_pending_calls();
         let opening = call_id.and_then(|id| {
-            let calls = match agent_id {
-                Some(helper) => readings
+            let calls = if let Some(helper) = agent_id {
+                readings
                     .calls
-                    .get(&ClaudeToolCallThread::Helper(helper.to_owned()))?,
-                None => {
-                    // A permission ask without a helper id requires an unambiguous lead call.
-                    let mut candidates = readings
-                        .calls
-                        .iter()
-                        .filter(|(_, calls)| calls.contains_key(id));
-                    let (ClaudeToolCallThread::Session(_), calls) = candidates.next()? else {
-                        return None;
-                    };
-                    if candidates.next().is_some() {
-                        return None;
-                    }
-                    calls
+                    .get(&ClaudeToolCallThread::Helper(helper.to_owned()))?
+            } else {
+                // A permission ask without a helper id requires an unambiguous lead call.
+                let mut candidates = readings
+                    .calls
+                    .iter()
+                    .filter(|(_, calls)| calls.contains_key(id));
+                let (ClaudeToolCallThread::Session(_), calls) = candidates.next()? else {
+                    return None;
+                };
+                if candidates.next().is_some() {
+                    return None;
                 }
+                calls
             };
             calls.get(id)
         });

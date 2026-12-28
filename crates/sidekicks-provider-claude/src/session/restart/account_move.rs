@@ -221,11 +221,12 @@ impl ClaudeSessionAccountMoves {
     // Person switches share the final landing. Superseded driver requests are canceled,
     // so a later switch's success or failure never answers an earlier hand-back.
     fn join(&mut self, asked: ClaudeAskedAccountMove) {
+        use ClaudeAccountMoveAsker::{HandBack, Person, Token};
+
         let Some(waiting) = self.next.as_mut() else {
             self.next = Some(asked);
             return;
         };
-        use ClaudeAccountMoveAsker::{HandBack, Person, Token};
         if matches!(
             (&waiting.asker, &asked.asker),
             (Person(_), Token(_) | HandBack(_)) | (Token(_), HandBack(_))
@@ -481,9 +482,10 @@ impl ClaudeSessionRestarts {
                     Some(standing)
                 })
                 .await?;
-            let permit = match &checked {
-                ClaudeSessionStanding::Live(live) => self.check_live_writer(live).await,
-                _ => Ok(()),
+            let permit = if let ClaudeSessionStanding::Live(live) = &checked {
+                self.check_live_writer(live).await
+            } else {
+                Ok(())
             };
             let mut table = lock(&self.table);
             let standing = self.standing_in(&table, session_id);

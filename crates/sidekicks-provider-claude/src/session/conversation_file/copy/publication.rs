@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::wire::id::IdError;
 use sidekicks_platforms::{
     ConditionalWrite, DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, HeldTemporary,
     file_facts_of, is_regular_write_stage, retain_file_attributes, write_file_atomically_while,
@@ -47,11 +48,12 @@ enum Proof {
     Complete([u8; 32]),
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The original Claude Code conversation or its copy changed.")]
+struct CopyChanged(#[source] Option<IdError>);
+
 fn invalid() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "The original Claude Code conversation or its copy changed.",
-    )
+    io::Error::new(io::ErrorKind::InvalidData, CopyChanged(None))
 }
 
 fn check(ok: bool) -> io::Result<()> {
@@ -272,7 +274,9 @@ async fn published_prompts(
                 let copied = entry.uuid.as_deref().ok_or_else(invalid)?;
                 // Terminal prompts may not have a queue-compatible id.
                 if let Ok(id) = QueueItemId::new(original) {
-                    let new_id = QueueItemId::new(copied).map_err(|_| invalid())?;
+                    let new_id = QueueItemId::new(copied).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidData, CopyChanged(Some(error)))
+                    })?;
                     check(new_id != id && prompts.insert(id, new_id).is_none())?;
                 }
             }

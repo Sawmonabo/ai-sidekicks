@@ -285,7 +285,7 @@ impl ChainLinks {
             && target.generation < self.generation
         {
             let generation = target.generation;
-            self.tip = self.tips[generation].clone();
+            self.tip.clone_from(&self.tips[generation]);
             self.rows.retain(|_, row| row.generation <= generation);
             self.preserved
                 .retain(|p| self.rows.contains_key(&p.anchor_uuid));
@@ -293,9 +293,9 @@ impl ChainLinks {
         self.relink()?;
         let mut branch = Vec::new();
         let mut next = self.tip;
-        while let Some(id) = next {
-            let row = self.rows.remove(&id).ok_or_else(invalid)?;
-            next = row.parent.clone();
+        while let Some(id) = next.as_ref() {
+            let row = self.rows.remove(id).ok_or_else(invalid)?;
+            next.clone_from(&row.parent);
             branch.push(row);
         }
         branch.reverse();

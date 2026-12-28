@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -522,7 +523,7 @@ impl ClaudeSessionTask {
                     session_id,
                     to: &to,
                     senders: self.stream.turn_senders(),
-                    daemon_inbox: daemon_inbox.as_ref().map(|address| address.as_str()),
+                    daemon_inbox: daemon_inbox.as_ref().map(FilesystemPath::as_str),
                     agent_tree: services.agent_tree_lookup.port().cloned(),
                     directory: services.session_directory_lookup.port().cloned(),
                     registry: ClaudePeerRegistry::for_process(&services.sources, live),

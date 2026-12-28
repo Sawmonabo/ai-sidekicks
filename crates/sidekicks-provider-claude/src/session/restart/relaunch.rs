@@ -77,15 +77,12 @@ impl ClaudeSessionRestarts {
         // Independent processes do not enter the lead's crash restart window.
         let mark = self
             .after_settlement(id, |table, standing| {
-                let stream = match standing {
-                    ClaudeSessionStanding::Live(live) => self.live_stream(&live),
-                    _ => None,
+                let stream = if let ClaudeSessionStanding::Live(live) = standing {
+                    self.live_stream(&live)
+                } else {
+                    None
                 };
-                self.mark_relaunching_in(
-                    table,
-                    id,
-                    stream.as_ref().map(Arc::downgrade).unwrap_or_default(),
-                )
+                self.mark_relaunching_in(table, id, stream.as_ref().map_or_default(Arc::downgrade))
             })
             .await;
         let current = self
@@ -257,7 +254,7 @@ impl ClaudeSessionRestarts {
         let Some((stream, relaunching, close)) = self
             .after_settlement(live.session_id, |table, _| {
                 let stream = self.live_stream(live);
-                let draining = stream.as_ref().map(Arc::downgrade).unwrap_or_default();
+                let draining = stream.as_ref().map_or_default(Arc::downgrade);
                 let (mark, close) = if let ClaudeRelaunch::Build(change) = &reason {
                     // The writer check can overlap a new turn or a newer target.
                     let id = live.session_id;
@@ -319,10 +316,11 @@ impl ClaudeSessionRestarts {
         loop {
             let settled = {
                 let mut table = lock(&self.table);
-                match self.standing_in(&table, session_id) {
-                    ClaudeSessionStanding::Settling(settled) => settled,
-                    standing => return take(&mut table, standing),
-                }
+                let standing = self.standing_in(&table, session_id);
+                let ClaudeSessionStanding::Settling(settled) = standing else {
+                    return take(&mut table, standing);
+                };
+                settled
             };
             settled.wait().await;
         }

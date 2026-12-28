@@ -768,6 +768,7 @@ fn edit_permission_lists(
 fn refused(file: &Path) -> ClaudeSettingsFileError {
     ClaudeSettingsFileError::Refused {
         path: file.to_path_buf(),
+        failure: None,
     }
 }
 
