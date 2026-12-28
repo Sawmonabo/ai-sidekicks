@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{
     SessionShape, SessionState, UNTITLED_CHAT_NAME, UNTITLED_PROJECT_NAME,
@@ -22,6 +23,7 @@ use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::{StatementResult, WriteStatement, json_list_value};
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::database::writer::{CommitHook, DatabaseWriter, WriteError};
+use sidekicks_store::events::session::ownership::writable_statement;
 use sidekicks_workspace::project::records::session_project_sql;
 
 /// Composer sends and directory reads use the stored first message, including attachment previews.
@@ -198,7 +200,7 @@ const SESSION_CHECK_STATEMENT_INDEX: usize = 0;
 
 /// Where [`write_while_session_exists`] puts the change, the position a write refused by the
 /// change's own row count names.
-pub const SESSION_CHANGE_STATEMENT_INDEX: usize = 1;
+pub const SESSION_CHANGE_STATEMENT_INDEX: usize = 2;
 
 /// Writes `change` only while `session_id` has a directory row, the check at the write's start and
 /// the change at [`SESSION_CHANGE_STATEMENT_INDEX`] in one write, so a purge cannot land between
@@ -221,7 +223,11 @@ pub(crate) async fn write_session_change(
     change: WriteStatement,
     on_commit: Option<CommitHook>,
 ) -> Result<StatementResult, SessionWriteError> {
-    let statements = vec![session_exists_statement(session_id), change];
+    let statements = vec![
+        session_exists_statement(session_id),
+        writable_statement(*session_id),
+        change,
+    ];
     let result = match on_commit {
         Some(hook) => writer.write_then(statements, hook).await,
         None => writer.write(statements).await,
@@ -232,6 +238,13 @@ pub(crate) async fn write_session_change(
             statement_index: SESSION_CHECK_STATEMENT_INDEX,
             ..
         }) => Err(session_not_found(session_id).into()),
+        Err(WriteError::Refused {
+            statement_index: 1, ..
+        }) => Err(DomainError::new(
+            sidekicks_store::events::session::ownership::READ_ONLY,
+            RefusalCode::SessionChangeRefused,
+        )
+        .into()),
         Err(error) => Err(error.into()),
     }
 }

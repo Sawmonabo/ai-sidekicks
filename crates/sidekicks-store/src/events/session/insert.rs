@@ -29,6 +29,7 @@ use crate::database::statement::DATABASE_NOW_SQL;
 use crate::events::content::append::stored_index;
 use crate::events::content::codec::{BodyEncoder, StoredBody};
 use crate::events::session::appender::UnsequencedEventEnvelope;
+use crate::events::session::ownership::{READ_ONLY, writable};
 use crate::transcript::rejoin::ROW_ENDING_EVENT_TYPES_SQL;
 
 /// The instant the daemon's clock counts from: the first read of [`monotonic_ns_now`], which the
@@ -115,6 +116,9 @@ pub struct SessionEventRow {
 /// Why a row was not written.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionEventInsertError {
+    /// A transfer has closed admission on this computer.
+    #[error("{READ_ONLY}")]
+    ReadOnly,
     /// SQLite refused a statement, or the stored head is not an integer.
     #[error("the session_events row write failed")]
     Database(#[from] rusqlite::Error),
@@ -152,6 +156,10 @@ pub fn insert_session_event(
     row: &SessionEventRow,
 ) -> Result<SafeInt<0>, SessionEventInsertError> {
     let event = &*row.envelope;
+    // Activation releases the incoming owner in the prelude of this same transaction.
+    if !writable(connection, event.session_id())? {
+        return Err(SessionEventInsertError::ReadOnly);
+    }
     let session_id = event.session_id().text();
     let run = event.run();
     let run_id = run.map(|run| run.run_id.text());

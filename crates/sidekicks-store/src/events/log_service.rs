@@ -53,6 +53,7 @@ use crate::events::session::append_lock::{SESSION_APPEND_LOCK, SessionAppendHold
 use crate::events::session::appender::UnsequencedEventEnvelope;
 use crate::events::session::followers::{CommittedEvent, SessionEventFollowers};
 use crate::events::session::insert::{SessionEventRow, monotonic_ns_now};
+use crate::events::session::ownership::READ_ONLY;
 use crate::events::session::read::{
     DamagedFromSequenceReader, SessionEventFilter, SessionEventReads, SessionLogReadError,
     resolve_event_cursor,
@@ -65,11 +66,9 @@ pub mod test_fixture;
 /// The most events a read after a cursor returns when the caller names no limit.
 const DEFAULT_EVENT_READ_LIMIT: u32 = 100;
 
-/// The distinct statements run on the service's read connections: the head, the rows after a
-/// position, those rows of chosen types, and a window of rows; and the four turn attribution
-/// reads a session's event stream runs on the same connection, the rollbacks before a position,
-/// the turns between two, a tool call's opening and a sent message's move.
-pub const EVENT_LOG_STATEMENT_CAPACITY: usize = 8;
+/// The head, rows after a position, rows of chosen types, a window of rows, four turn
+/// attribution reads, and the ownership check shared by session writers.
+pub const EVENT_LOG_STATEMENT_CAPACITY: usize = 9;
 
 /// How the append path names itself in a refusal.
 const APPEND_REFUSER: &str = "EventLogService::append";
@@ -97,6 +96,9 @@ pub(crate) type SessionWriteCheck =
 /// message a person reads.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionAppendRefusal {
+    /// A transfer closed local admission before the append committed.
+    #[error("{READ_ONLY}")]
+    ReadOnly,
     /// The restart's recovery is still rebuilding the session.
     #[error("{message}")]
     Rebuilding {
@@ -207,7 +209,7 @@ pub enum EventAppendError {
     /// The writer did not keep the write: a guarded statement refused it
     /// ([`WriteError::Refused`]), SQLite failed it, or the writer was ended or closed.
     #[error("the event's write was not kept")]
-    Write(#[from] WriteError),
+    Write(#[source] WriteError),
 }
 
 /// Why a read of the log failed.

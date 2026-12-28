@@ -110,6 +110,10 @@ impl From<SessionAppendRefusal> for DomainError {
     /// details as the fields.
     fn from(refusal: SessionAppendRefusal) -> Self {
         match refusal {
+            SessionAppendRefusal::ReadOnly => Self::new(
+                sidekicks_store::events::session::ownership::READ_ONLY,
+                RefusalCode::SessionChangeRefused,
+            ),
             SessionAppendRefusal::Rebuilding { message, details } => {
                 Self::new(message, RefusalCode::SessionRebuilding).with_detail(details)
             }

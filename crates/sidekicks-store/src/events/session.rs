@@ -6,6 +6,7 @@ pub mod append_lock;
 pub mod appender;
 pub mod followers;
 pub mod insert;
+pub mod ownership;
 pub mod pending;
 pub mod read;
 pub mod skipped_ranges;
