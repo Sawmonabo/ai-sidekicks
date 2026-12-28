@@ -17,14 +17,15 @@ use super::{
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::registry::{CodexServiceRegistry, OneHome, home_socket_path};
 use crate::service::supervisor::test_service::{
-    APP_SERVER_STAND_IN, CODEX_HOME_NAME, CodexServiceScript, RESUMED_TURN_NAME, STOP_IGNORED_NAME,
-    ScriptedCodexService, TestCodexProgram, UnheardEvents, bind_test_listener, next_socket_request,
-    script_codex_service, send_on_socket, start_scripted_joined_service,
-    start_scripted_terminal_service, test_codex_service_dependencies, write_codex_service_script,
+    APP_SERVER_STAND_IN, CodexServiceScript, ProgramPerHome, RESUMED_TURN_NAME, STOP_IGNORED_NAME,
+    TestCodexProgram, UnheardEvents, bind_test_listener, next_socket_request, script_codex_service,
+    send_on_socket, start_scripted_joined_service, start_scripted_terminal_service,
+    test_codex_service_dependencies, write_codex_service_script,
 };
 use crate::service::supervisor::{CodexService, CodexServiceDependencies, CodexServiceSocket};
 use crate::session::side_questions::test_copies::accept_copy;
 use crate::transport::connection::CODEX_REQUEST_TIMEOUT;
+use crate::transport::connection::scripted_service::ScriptedService;
 
 /// The conversation a person typed in a terminal.
 const THREAD: &str = "typed-thread";
@@ -93,8 +94,8 @@ async fn an_unread_turn_end_past_the_window_is_answered_from_the_stored_turn() {
     let while_away = lock(&recorded.readings).clone();
     scripted.publish_up(connection);
     let turn = json!({"id": TURN, "status": "completed", "completedAt": 1_767_000_000});
-    answer_turn_list(&mut scripted, &turn).await;
-    answer_reply(&mut scripted, REPLY).await;
+    answer_turn_list(&mut scripted.script, &turn).await;
+    answer_reply(&mut scripted.script, REPLY).await;
     await_publishing(publishing).await;
 
     assert!(while_away.is_empty(), "the wait stays open: {while_away:?}");
@@ -168,24 +169,24 @@ async fn an_unread_turn_end_reads_not_reachable_only_once_the_homes_service_is_d
 
 // Answers the conversation's stored turn list with `turn` alone on it, asserting it is the first
 // request, asked newest first with no items, so no check that a terminal holds it comes first.
-async fn answer_turn_list(scripted: &mut ScriptedCodexService, turn: &Value) {
-    let turns = scripted.next_request("thread/turns/list").await;
+async fn answer_turn_list(script: &mut ScriptedService, turn: &Value) {
+    let turns = script.next_sent().await;
+    assert_eq!(turns["method"], "thread/turns/list", "{turns}");
     assert_eq!(turns["params"]["threadId"], THREAD);
     assert_eq!(turns["params"]["itemsView"], "notLoaded");
     assert!(turns["params"]["sortDirection"].is_null(), "{turns}");
-    scripted
-        .script
-        .answer(&turns, &json!({"data": [turn], "nextCursor": null}));
+    script.answer(&turns, &json!({"data": [turn], "nextCursor": null}));
 }
 
 // Answers the read of the turn's items, newest first, with its reply `text`.
-async fn answer_reply(scripted: &mut ScriptedCodexService, text: &str) {
-    let items = scripted.next_request("thread/items/list").await;
+async fn answer_reply(script: &mut ScriptedService, text: &str) {
+    let items = script.next_sent().await;
+    assert_eq!(items["method"], "thread/items/list", "{items}");
     assert_eq!(items["params"]["turnId"], TURN);
     assert_eq!(items["params"]["sortDirection"], "desc");
     let reply = json!({"type": "agentMessage", "id": "m-1", "text": text});
     let page = json!({"data": [{"turnId": TURN, "item": reply}], "nextCursor": null});
-    scripted.script.answer(&items, &page);
+    script.answer(&items, &page);
 }
 
 // The readings a test records, and where a turn's end publishes them.
@@ -258,19 +259,21 @@ async fn read_unread_turn_end(row: ServiceWhileWaiting) -> Vec<SessionMessageRea
             assert!(in_the_gap.is_empty(), "the wait stays open: {in_the_gap:?}");
             followed.publish_reconnecting();
             followed.publish_up(connection);
-            answer_turn_list(&mut followed, &turn).await;
-            answer_reply(&mut followed, REPLY).await;
+            answer_turn_list(&mut followed.script, &turn).await;
+            answer_reply(&mut followed.script, REPLY).await;
             await_publishing(publishing).await;
             None
         }
         ServiceWhileWaiting::Replaced => {
-            let mut replacement = start_scripted_terminal_service();
-            let registry = CodexServiceRegistry::holding(&replacement);
+            let registry = CodexServiceRegistry::holding(&followed);
+            let (replacement, mut script) =
+                script_personal_service(&followed.dependencies, CodexServiceKind::Terminal);
+            registry.hold(&replacement);
             let set_aside = followed.publish_stopped();
             let publishing =
                 publish_unread_turn_end(&registry, &followed.service, MESSAGE, &readings);
-            answer_turn_list(&mut replacement, &turn).await;
-            answer_reply(&mut replacement, REPLY).await;
+            answer_turn_list(&mut script, &turn).await;
+            answer_reply(&mut script, REPLY).await;
             await_publishing(publishing).await;
             set_aside
         }
@@ -307,7 +310,7 @@ async fn read_unread_turn_end(row: ServiceWhileWaiting) -> Vec<SessionMessageRea
             let publishing =
                 publish_unread_turn_end(&registry, &followed.service, MESSAGE, &readings);
             let running = json!({"id": TURN, "status": "inProgress"});
-            answer_turn_list(&mut followed, &running).await;
+            answer_turn_list(&mut followed.script, &running).await;
             let mut seat = tokio::time::timeout(DEADLOCK_BOUND, accept_copy(&listener))
                 .await
                 .expect("a turn still in progress takes a seat");
@@ -319,8 +322,8 @@ async fn read_unread_turn_end(row: ServiceWhileWaiting) -> Vec<SessionMessageRea
             let resumed = json!({"thread": thread, "initialTurnsPage": newest});
             send_on_socket(&mut seat, json!({"id": resume["id"], "result": resumed})).await;
             drop(seat);
-            answer_turn_list(&mut followed, &turn).await;
-            answer_reply(&mut followed, REPLY).await;
+            answer_turn_list(&mut followed.script, &turn).await;
+            answer_reply(&mut followed.script, REPLY).await;
             await_publishing(publishing).await;
             tokio::time::pause();
             None
@@ -331,8 +334,8 @@ async fn read_unread_turn_end(row: ServiceWhileWaiting) -> Vec<SessionMessageRea
                 publish_unread_turn_end(&registry, &followed.service, MESSAGE, &readings);
             // Never answered, so its deadline passes on the live connection.
             let _unanswered = followed.next_request("thread/turns/list").await;
-            answer_turn_list(&mut followed, &turn).await;
-            answer_reply(&mut followed, REPLY).await;
+            answer_turn_list(&mut followed.script, &turn).await;
+            answer_reply(&mut followed.script, REPLY).await;
             await_publishing(publishing).await;
             None
         }
@@ -342,8 +345,8 @@ async fn read_unread_turn_end(row: ServiceWhileWaiting) -> Vec<SessionMessageRea
                 publish_unread_turn_end(&registry, &followed.service, MESSAGE, &readings);
             let listed = followed.next_request("thread/turns/list").await;
             followed.script.answer(&listed, &json!({"data": "no page"}));
-            answer_turn_list(&mut followed, &turn).await;
-            answer_reply(&mut followed, REPLY).await;
+            answer_turn_list(&mut followed.script, &turn).await;
+            answer_reply(&mut followed.script, REPLY).await;
             await_publishing(publishing).await;
             None
         }
@@ -359,8 +362,8 @@ async fn read_unread_turn_end(row: ServiceWhileWaiting) -> Vec<SessionMessageRea
                     .script
                     .send(&json!({"jsonrpc": "2.0", "id": listed["id"], "error": overloaded}));
             }
-            answer_turn_list(&mut followed, &turn).await;
-            answer_reply(&mut followed, REPLY).await;
+            answer_turn_list(&mut followed.script, &turn).await;
+            answer_reply(&mut followed.script, REPLY).await;
             await_publishing(publishing).await;
             None
         }
@@ -380,8 +383,8 @@ async fn read_unread_turn_end(row: ServiceWhileWaiting) -> Vec<SessionMessageRea
             followed.script.send(
                 &json!({"jsonrpc": "2.0", "method": "thread/status/changed", "params": change}),
             );
-            answer_turn_list(&mut followed, &turn).await;
-            answer_reply(&mut followed, REPLY).await;
+            answer_turn_list(&mut followed.script, &turn).await;
+            answer_reply(&mut followed.script, REPLY).await;
             await_publishing(publishing).await;
             None
         }
@@ -394,6 +397,27 @@ async fn read_unread_turn_end(row: ServiceWhileWaiting) -> Vec<SessionMessageRea
     recorded_turns(&recorded, &followed.service)
 }
 
+// Both a replacement and a joined service use the personal folder selected by the registry.
+fn script_personal_service(
+    dependencies: &Arc<CodexServiceDependencies>,
+    kind: CodexServiceKind,
+) -> (Arc<CodexService>, ScriptedService) {
+    let home = CodexServiceHome {
+        codex_home: dependencies.personal_home.current(),
+        kind: CodexHomeKind::PersonalFolder,
+    };
+    let socket = home_socket_path(&home.codex_home);
+    script_codex_service(
+        home,
+        CodexServiceSocket {
+            path: socket.clone(),
+            home_socket: socket,
+        },
+        kind,
+        Arc::clone(dependencies),
+    )
+}
+
 // The person's own Codex folder under `folder`, with a `codex` there that starts the stand-in,
 // whose services list `stored` as the turn of every conversation and, where `is_stop_ignored`,
 // ignore the stop until it is forced, and the dependencies its services share.
@@ -401,37 +425,27 @@ fn stand_in_folder(
     folder: &Path,
     stored: &Value,
     is_stop_ignored: bool,
-) -> (
-    CodexServiceHome,
-    CodexServiceScript,
-    Arc<CodexServiceDependencies>,
-) {
-    let home = CodexServiceHome {
-        codex_home: folder.join("home"),
-        kind: CodexHomeKind::PersonalFolder,
-    };
-    std::fs::create_dir_all(&home.codex_home).expect("the person's folder is made");
+) -> (CodexServiceScript, Arc<CodexServiceDependencies>) {
     let script = write_codex_service_script(folder, APP_SERVER_STAND_IN, None);
-    let mut environment = vec![
-        (
-            CODEX_HOME_NAME.to_owned(),
-            home.codex_home.display().to_string(),
-        ),
-        (RESUMED_TURN_NAME.to_owned(), stored.to_string()),
-    ];
+    let mut environment = vec![(RESUMED_TURN_NAME.to_owned(), stored.to_string())];
     if is_stop_ignored {
         environment.push((STOP_IGNORED_NAME.to_owned(), "1".to_owned()));
     }
     let dependencies = test_codex_service_dependencies(
         folder,
-        Arc::new(TestCodexProgram {
-            program: script.path().to_owned(),
-            environment,
+        Arc::new(ProgramPerHome {
+            program: TestCodexProgram {
+                program: script.path().to_owned(),
+                environment,
+            },
+            records_folder: folder.to_owned(),
         }),
         Arc::new(UnheardEvents),
         Arc::new(UnrecordedChildren),
     );
-    (home, script, dependencies)
+    std::fs::create_dir_all(dependencies.personal_home.current())
+        .expect("the person's folder is made");
+    (script, dependencies)
 }
 
 // The stored turn, failed with `STORED_FAILURE`, that a service of the daemon's own lists.
@@ -446,19 +460,14 @@ fn stored_failed_turn() -> Value {
 // daemon's own started.
 async fn read_past_a_silent_joined_service() -> (Vec<Vec<SessionMessageReading>>, usize) {
     let folder = short_socket_folder().expect("a scratch folder is made");
-    let (home, script, dependencies) = stand_in_folder(folder.path(), &stored_failed_turn(), false);
-    let socket = home_socket_path(&home.codex_home);
-    let (joined, mut joined_script) = script_codex_service(
-        home.clone(),
-        CodexServiceSocket {
-            path: socket.clone(),
-            home_socket: socket,
-        },
-        CodexServiceKind::Joined,
-        Arc::clone(&dependencies),
+    let (script, dependencies) = stand_in_folder(folder.path(), &stored_failed_turn(), false);
+    let (joined, mut joined_script) =
+        script_personal_service(&dependencies, CodexServiceKind::Joined);
+    let registry = CodexServiceRegistry::holding_service_on(
+        &joined,
+        dependencies,
+        Arc::new(OneHome(joined.home().clone())),
     );
-    let registry =
-        CodexServiceRegistry::holding_service_on(&joined, dependencies, Arc::new(OneHome(home)));
     let waits = [MESSAGE, OTHER_MESSAGE].map(|message| {
         let (recorded, readings) = recorded_readings();
         let publishing = publish_unread_turn_end(&registry, &joined, message, &readings);

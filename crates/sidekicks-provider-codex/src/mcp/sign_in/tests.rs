@@ -134,7 +134,7 @@ fn codex_sign_in_fixture() -> CodexSignInFixture {
         Arc::new(UnrecordedChildren),
     );
     let person_home = CodexServiceHome {
-        codex_home: folder.path().join("home"),
+        codex_home: dependencies.personal_home.current(),
         kind: CodexHomeKind::PersonalFolder,
     };
     std::fs::create_dir_all(&person_home.codex_home).expect("the person's folder is made");
