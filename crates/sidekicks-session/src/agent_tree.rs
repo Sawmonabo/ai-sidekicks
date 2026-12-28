@@ -17,6 +17,7 @@ use sidekicks_contracts::run::queue::QueueItemState;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::events::session::read::readable_event_sql;
 
@@ -78,12 +79,19 @@ fn live_child_sql(run: &str) -> String {
     )
 }
 
-static LATEST_CHILD_RUN: LazyLock<String> = LazyLock::new(|| {
-    child_runs_sql(&format!(
-        "r.reached_by IN ('{}','{}')
-        ORDER BY {} DESC, queued.sequence DESC LIMIT 1",
+/// Child conversations a person can address again after their run finishes.
+pub(crate) static STANDALONE_CHILD_SOURCES_SQL: LazyLock<String> = LazyLock::new(|| {
+    sql_list_of([
         <&'static str>::from(ChildRunProvenance::BridgeRun),
         <&'static str>::from(ChildRunProvenance::WorkflowStep),
+    ])
+});
+
+static LATEST_CHILD_RUN: LazyLock<String> = LazyLock::new(|| {
+    child_runs_sql(&format!(
+        "r.reached_by IN ({})
+        ORDER BY {} DESC, queued.sequence DESC LIMIT 1",
+        *STANDALONE_CHILD_SOURCES_SQL,
         live_child_sql("r"),
     ))
 });

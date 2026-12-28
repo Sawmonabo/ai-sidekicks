@@ -80,7 +80,9 @@ impl RunQueue {
                                 .run_with_lead_free(
                                     press.params.session_id,
                                     LeadWake::IfNeeded,
-                                    |_| async move { press.driver.override_denial(press.params).await },
+                                    |_| async move {
+                                        press.driver.override_denial(press.params).await
+                                    },
                                 )
                                 .await
                                 .map_err(approval_error)?
@@ -119,35 +121,38 @@ impl RunQueue {
             independent_agent: Some(owner.agent_id),
         };
         let follows = press.params.account_pin.is_none();
-        loop {
-            if follows {
-                deps.provider_sessions
-                    .wait_for_landing(target, &provider)
-                    .await?;
-            }
-            let leg = read_agent_leg(
+        let current_leg = || {
+            read_agent_leg(
                 &deps.pool,
                 &*deps.read_damaged_from_sequence,
                 session_id,
                 owner.agent_id,
                 provider.clone(),
             )
-            .await
-            .map_err(ProviderSessionError::from)?
-            .filter(|leg| {
-                leg.resume_handle == press.params.resume_handle
-                    && leg
-                        .resume_handle
-                        .as_ref()
-                        .is_some_and(|handle| !handle.is_empty())
-                    && press
-                        .params
-                        .account_pin
-                        .as_ref()
-                        .is_none_or(|pin| *pin == leg.spawn_config.provider_account_id)
-            })
-            .ok_or_else(unavailable)?;
-            let _place = if press
+        };
+        loop {
+            if follows {
+                deps.provider_sessions
+                    .wait_for_landing(target, &provider)
+                    .await?;
+            }
+            let leg = current_leg()
+                .await
+                .map_err(ProviderSessionError::from)?
+                .filter(|leg| {
+                    leg.resume_handle == press.params.resume_handle
+                        && leg
+                            .resume_handle
+                            .as_ref()
+                            .is_some_and(|handle| !handle.is_empty())
+                        && press
+                            .params
+                            .account_pin
+                            .as_ref()
+                            .is_none_or(|pin| *pin == leg.spawn_config.provider_account_id)
+                })
+                .ok_or_else(unavailable)?;
+            let place = if press
                 .driver
                 .starts_agent_process(
                     owner.agent_id,
@@ -170,20 +175,49 @@ impl RunQueue {
                     LeadWake::Existing(GoalConversation::Independent(Arc::clone(&leg))),
                     |account| async move {
                         let _account = account;
-                        if follows
-                            && deps
+                        // The switch can land completely while this press waits
+                        // for memory, credentials or the queue. Check before using
+                        // the stored payer for any writer or grant decisions.
+                        if follows {
+                            if deps
                                 .provider_sessions
                                 .pending_move(target, &leg.provider_name)
                                 .is_some()
-                        {
-                            return Ok(None);
+                            {
+                                return Ok(None);
+                            }
+                            let current = current_leg()
+                                .await
+                                .map_err(ProviderSessionError::from)?
+                                .ok_or_else(unavailable)?;
+                            if current.id != leg.id
+                                || current.spawn_config.provider_account_id
+                                    != leg.spawn_config.provider_account_id
+                            {
+                                return Ok(None);
+                            }
                         }
                         admission.resume_helper_owner(press, &leg).await
                     },
                 )
-                .await??;
-            if let Some(answer) = answer {
-                return Ok(answer);
+                .await;
+            drop(place);
+            // Only the outer result proves that the callback never ran. A busy
+            // answer from the driver inside the callback must reach the caller.
+            match answer {
+                Ok(result) => {
+                    if let Some(answer) = result? {
+                        return Ok(answer);
+                    }
+                }
+                Err(QueueError::ProviderSession(ProviderSessionError::Driver(
+                    DriverError::SessionTurnInFlight { .. },
+                ))) => {
+                    deps.provider_sessions
+                        .wait_for_existing_start(session_id, provider.clone())
+                        .await?;
+                }
+                Err(error) => return Err(error),
             }
         }
     }

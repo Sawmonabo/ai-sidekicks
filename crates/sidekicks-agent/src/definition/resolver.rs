@@ -99,18 +99,31 @@ pub(super) async fn resolve_binding(
     let larger_window = request
         .larger_window
         .unwrap_or_else(|| saved.and_then(|row| row.larger_window).or(default_window));
-    let model_id = check_model(
-        providers,
-        &models,
-        SelectedModel {
+    // A new agent must explicitly select a known larger window. A model with
+    // its own larger ID but no reported token count can only be selected by ID.
+    let larger = larger_window.is_some();
+    let model = model_for_binding(&models, model_id.as_str(), larger)
+        .filter(|row| !row.larger_window || larger || row.context_window.is_none())
+        .ok_or_else(|| model_unavailable(definition_id, &provider_name, &model_id))?;
+    let model_id = model.native_id().clone();
+    let output_speed = request.output_speed.flatten();
+    if let Some(speed) = &output_speed {
+        providers
+            .check_capability(&provider_name, DriverCapabilityFlag::OutputSpeed)
+            .map_err(DriverError::from)?;
+        let descriptor = providers
+            .descriptor(&provider_name)
+            .map_err(DriverError::from)?;
+        ProviderAxisInvalid::check_output_speed(
             agent_id,
-            definition_id,
-            provider_name: &provider_name,
-            model_id: &model_id,
-            larger: larger_window.is_some(),
-            speed: request.output_speed.as_ref().and_then(Option::as_ref),
-        },
-    )?;
+            speed.as_str(),
+            &models,
+            model_id.as_str(),
+            larger,
+            descriptor.standard_output_speed,
+        )
+        .map_err(DriverError::from)?;
+    }
     let options = request.options.flatten();
     if options.is_some() {
         driver.check_lead_binding(LeadBindingCheckParams {
@@ -125,7 +138,7 @@ pub(super) async fn resolve_binding(
         effort: request
             .effort
             .unwrap_or_else(|| saved.and_then(|row| row.effort.clone())),
-        output_speed: request.output_speed.flatten(),
+        output_speed,
         options,
         larger_window,
     };
@@ -186,66 +199,23 @@ pub(super) fn select_binding(
     Ok((provider, binding))
 }
 
-struct SelectedModel<'a> {
-    agent_id: AgentId,
+fn model_unavailable(
     definition_id: Option<AgentDefinitionId>,
-    provider_name: &'a ProviderId,
-    model_id: &'a ProviderToken,
-    larger: bool,
-    speed: Option<&'a ProviderToken>,
+    provider_name: &ProviderId,
+    model_id: &ProviderToken,
+) -> AgentResolutionError {
+    AgentResolutionError::Refused(
+        WorkflowStepAgentResolutionRefusedDetails::ModelUnavailable {
+            definition_id,
+            provider_name: provider_name.clone(),
+            model_id: Some(model_id.clone()),
+        },
+    )
 }
 
-fn check_model(
-    providers: &ProviderRegistry,
-    models: &[ProviderModel],
-    selected: SelectedModel<'_>,
-) -> Result<ProviderToken, AgentResolutionError> {
-    let SelectedModel {
-        agent_id,
-        definition_id,
-        provider_name,
-        model_id,
-        larger,
-        speed,
-    } = selected;
-    // A new agent must explicitly select a known larger window. A model with
-    // its own larger ID but no reported token count can only be selected by ID.
-    let Some(model) = model_for_binding(models, model_id.as_str(), larger)
-        .filter(|row| !row.larger_window || larger || row.context_window.is_none())
-    else {
-        return Err(AgentResolutionError::Refused(
-            WorkflowStepAgentResolutionRefusedDetails::ModelUnavailable {
-                definition_id,
-                provider_name: provider_name.clone(),
-                model_id: Some(model_id.clone()),
-            },
-        ));
-    };
-    let model_id = model.native_id().clone();
-    // Only a run can choose speed or session options. Check those choices against
-    // the same provider and model as the rest of this binding.
-    if let Some(speed) = speed {
-        providers
-            .check_capability(provider_name, DriverCapabilityFlag::OutputSpeed)
-            .map_err(DriverError::from)?;
-        let descriptor = providers
-            .descriptor(provider_name)
-            .map_err(DriverError::from)?;
-        ProviderAxisInvalid::check_output_speed(
-            agent_id,
-            speed.as_str(),
-            models,
-            model_id.as_str(),
-            larger,
-            descriptor.standard_output_speed,
-        )
-        .map_err(DriverError::from)?;
-    }
-    Ok(model_id)
-}
-
-/// Recheck the already selected model and speed on the actual conversation at dispatch.
-/// A changed payer cannot silently substitute its default model.
+/// Require the actual payer to recognize the saved model, including its resolved alias.
+/// The driver applies carried speed requests and reports any fallback.
+/// Fails if the account, catalog or model is unavailable.
 pub async fn check_dispatch_model(
     pool: &DatabaseReadPool,
     providers: &ProviderRegistry,
@@ -270,18 +240,12 @@ pub async fn check_dispatch_model(
         Some((session_id, agent.agent_id)),
     )
     .await?;
-    check_model(
-        providers,
+    model_for_binding(
         &models,
-        SelectedModel {
-            agent_id: agent.agent_id,
-            definition_id,
-            provider_name: &binding.provider_name,
-            model_id: &binding.model_id,
-            larger: binding.larger_window.is_some(),
-            speed: binding.output_speed.as_ref(),
-        },
-    )?;
+        binding.model_id.as_str(),
+        binding.larger_window.is_some(),
+    )
+    .ok_or_else(|| model_unavailable(definition_id, &binding.provider_name, &binding.model_id))?;
     Ok(())
 }
 

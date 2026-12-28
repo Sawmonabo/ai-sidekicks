@@ -25,6 +25,7 @@ use sidekicks_store::events::session::read::{
 use super::{
     SessionLead, agent_bindings_cte, lead_binding_guard, queued_run_agent_sql, read_lead_revision,
 };
+use crate::agent_tree::STANDALONE_CHILD_SOURCES_SQL;
 use crate::run::stored_leg::{LeadBinding, read_agent_runtime_binding};
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
@@ -51,21 +52,18 @@ static LOCAL_SESSIONS: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Native helpers share their parent's agent id. An open bridge keeps its process between turns.
-// People can resume their own independent agents after completion or a limit stop.
-// A finished workflow or a closed bridge alone does not keep an agent available.
-static ACTIVE_AGENTS: LazyLock<String> = LazyLock::new(|| {
+// Native helpers share their parent's agent id. Standalone conversations, including
+// completed workflow steps, can take a later turn even without a prior device message.
+// A bridge handle can close explicitly. Opening a process is never required here.
+static FOLLOWING_AGENTS: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {} AS agent FROM runs AS r
          JOIN session_events AS queued ON queued.session_id = r.session_id
           AND queued.run_id = r.run_id AND queued.type = '{}'
          WHERE r.session_id = @session_id AND r.parent_run_id IS NOT NULL
            AND (r.state NOT IN ({}) OR r.state = '{}' OR (
-             json_type(queued.payload, '$.resolvedAgent') = 'object'
-             AND json_extract(queued.payload, '$.workflow') IS NULL
-             AND EXISTS (SELECT 1 FROM queue_items q
-                         WHERE q.session_id = r.session_id AND q.target_run_id = r.run_id
-                           AND q.device_id IS NOT NULL)
+             r.reached_by IN ({})
+             AND json_type(queued.payload, '$.resolvedAgent') = 'object'
              AND NOT EXISTS (SELECT 1 FROM agent_bridge_handles b
                              WHERE b.session_id = r.session_id AND b.bridged_agent_id =
                                json_extract(queued.payload, '$.resolvedAgent.agentId'))
@@ -76,6 +74,7 @@ static ACTIVE_AGENTS: LazyLock<String> = LazyLock::new(|| {
         SessionEventType::AgentRunQueued.as_str(),
         *RUN_TERMINAL_STATES_SQL,
         <&'static str>::from(RunState::Interrupted),
+        *STANDALONE_CHILD_SOURCES_SQL,
         readable_event_sql("queued"),
     )
 });
@@ -176,7 +175,7 @@ pub fn read_followers(
             Err(source) => followers.push(Err(unreadable(source))),
         };
         collect(Ok(MoveTarget::from(session_id)));
-        let mut statement = snapshot.prepare_cached(&ACTIVE_AGENTS)?;
+        let mut statement = snapshot.prepare_cached(&FOLLOWING_AGENTS)?;
         let agents = statement.query_map(
             named_params! {
                 "@session_id": session_id.text().as_str(),

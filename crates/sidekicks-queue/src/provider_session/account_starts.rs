@@ -173,9 +173,22 @@ impl ProviderSessions {
         provider: ProviderId,
     ) -> Result<KeyReadHold<'_, ProviderId>, ProviderSessionError> {
         self.account_starts
-            .port()
-            .and_then(|starts| starts.provider_locks().try_read(provider))
+            .require_port()?
+            .provider_locks()
+            .try_read(provider)
             .ok_or_else(|| DriverError::SessionTurnInFlight { session_id }.into())
+    }
+
+    /// After an unsent start lost a try-lock under the queue, wait outside all
+    /// holds. Neither lock may wait on the other. Fails on shutdown or session close.
+    pub(crate) async fn wait_for_existing_start(
+        &self,
+        session_id: SessionId,
+        provider: ProviderId,
+    ) -> Result<(), ProviderSessionError> {
+        drop(self.read_start_provider(session_id, provider).await?);
+        drop(self.hold_start(session_id).await?);
+        Ok(())
     }
 
     /// Keep sign-ins and switches off the target account until the start finishes.
@@ -201,14 +214,10 @@ impl ProviderSessions {
         account: ProviderAccountId,
         credentials: Option<Arc<InFlightGuard>>,
     ) -> Result<StartAccountHold<'_>, ProviderSessionError> {
-        let guards = if let (Some(guard), Some(starts)) = (credentials, self.account_starts.port())
-        {
-            let read = tokio::select! {
-                read = starts.provider_locks().read(provider.clone()) => read,
-                () = self.deps.stop.cancelled() => {
-                    return Err(ProviderSessionError::daemon_stopping(session_id));
-                }
-            };
+        let guards = if let Some(guard) = credentials {
+            let read = self
+                .read_start_provider(session_id, provider.clone())
+                .await?;
             Some((guard, read))
         } else {
             None
@@ -219,6 +228,20 @@ impl ProviderSessions {
             account,
             _guards: guards,
         })
+    }
+
+    async fn read_start_provider(
+        &self,
+        session_id: SessionId,
+        provider: ProviderId,
+    ) -> Result<KeyReadHold<'_, ProviderId>, ProviderSessionError> {
+        let locks = self.account_starts.require_port()?.provider_locks();
+        tokio::select! {
+            read = locks.read(provider) => Ok(read),
+            () = self.deps.stop.cancelled() => {
+                Err(ProviderSessionError::daemon_stopping(session_id))
+            }
+        }
     }
 
     // Has the switch follow the current account of `leg`'s provider where the account `leg`
