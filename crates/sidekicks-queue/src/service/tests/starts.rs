@@ -24,6 +24,7 @@ use sidekicks_provider::driver::run_control::DaemonTurnBindingResolver as _;
 use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::port::run_host::{DaemonTurnHeld, RunHost, RunHostError};
 use sidekicks_provider::run::start_request::{DaemonTurnStartRequest, DriverStep};
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::runtime_binding::store::{RuntimeBindingRelaunch, RuntimeBindingStore};
 use sidekicks_provider::runtime_binding::test_store::{spawned_build, test_provider_account_id};
 use sidekicks_session::queue_store::RecordedQueueItemState;
@@ -130,7 +131,7 @@ async fn a_run_admitted_during_a_relaunch_is_bound_on_the_relaunched_leg() {
     bindings
         .record_relaunch(&RuntimeBindingRelaunch {
             returning_payer: None,
-            live_route: Default::default(),
+            live_route: LiveRoutePatch::default(),
             predecessor_id: fixture.run_binding_id(first_run_id),
             binding_id: RuntimeBindingId::new(mint_uuid_v7().to_string())
                 .expect("a UUID is a binding id"),

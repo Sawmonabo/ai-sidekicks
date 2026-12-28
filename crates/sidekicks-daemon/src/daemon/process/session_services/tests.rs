@@ -18,6 +18,7 @@ use sidekicks_artifact::test_store::test_memory_gate;
 use sidekicks_artifact::validation::ArtifactPipeline;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::machine::id::MachineId;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::events::SessionLifecycleChangePayload;
@@ -405,7 +406,7 @@ async fn fixture() -> Fixture {
         machine,
         machine_device_id: DeviceId::new(TEST_MACHINE_DEVICE.to_owned())
             .expect("the test names a device"),
-        live_settings: tokio::sync::watch::channel(Default::default()).1,
+        live_settings: tokio::sync::watch::channel(MachineSettings::default()).1,
         settings_file: Arc::new(MachineSettingsFile::new(machine_settings_file_path(
             home.path(),
         ))),

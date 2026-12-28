@@ -99,7 +99,7 @@ async fn a_send_past_a_stale_guard_is_refused_by_that_guard_and_writes_nothing(
         StaleGuard::RunEnded => end_run(&fixture),
         // The message reads queued, not not delivered, so no retry may supersede it.
         StaleGuard::RetriedMessageWaiting => {
-            retries = Some(record(&fixture, new_item(&fixture)).await);
+            retries = Some(record(&fixture, new_item(&fixture)).await.id);
         }
     }
     let stored_before = stored_counts(&fixture.database);
@@ -276,7 +276,7 @@ fn new_item(fixture: &Fixture) -> NewQueueItem {
 }
 
 /// Sends `item` into the fixture's live run, retrying `retries` when it is given.
-fn live_send(item: NewQueueItem, retries: Option<QueueItemRecord>) -> RecordedSend {
+fn live_send(item: NewQueueItem, retries: Option<QueueItemId>) -> RecordedSend {
     RecordedSend {
         is_resend: false,
         cancel_before_queue: None,

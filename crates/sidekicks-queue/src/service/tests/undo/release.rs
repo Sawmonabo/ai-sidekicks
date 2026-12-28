@@ -568,9 +568,8 @@ async fn resend_of(
         output_speed_for_turn: None,
     };
     let session_id = fixture.session_id;
-    let point = cut
-        .map(|(_, reach)| reach.reach.checkpoint.clone())
-        .unwrap_or_else(|| Checkpoint {
+    let point = cut.map_or_else(
+        || Checkpoint {
             boundary: CheckpointBoundary::BeforeMessage,
             checkpoint_id: SnapshotId::new(mint_uuid_v7().to_string()).expect("a snapshot id"),
             session_id,
@@ -578,7 +577,9 @@ async fn resend_of(
             run_id,
             turn_number: SafeInt::new(1).expect("the first turn"),
             turn: super::epoch_position(0, 1),
-        });
+        },
+        |(_, reach)| reach.reach.checkpoint.clone(),
+    );
     let identity = RestoreIdentity::new(
         &SessionRestoreRequest {
             session_id,

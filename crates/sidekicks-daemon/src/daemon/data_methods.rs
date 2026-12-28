@@ -239,7 +239,7 @@ mod tests {
         _database: TestDatabase,
     }
 
-    async fn data_verbs() -> DataVerbs {
+    fn data_verbs() -> DataVerbs {
         let database = TestDatabase::new(crate::daemon::schema::schema_parts());
         database.opener()().expect("the test creates its database");
         let data_folder = tempfile::tempdir().expect("the data folder is made");
@@ -335,7 +335,7 @@ mod tests {
     // by the refusal answered under another code.
     #[tokio::test]
     async fn an_erase_the_keychain_refuses_answers_store_unavailable_and_erases_nothing() {
-        let verbs = data_verbs().await;
+        let verbs = data_verbs();
         let refused = verbs
             .registry
             .dispatch(
@@ -359,7 +359,7 @@ mod tests {
     // stream that waits on past the end, and by an unknown job answered under another code.
     #[tokio::test]
     async fn an_export_streams_to_its_end_and_an_unknown_job_is_not_found() {
-        let verbs = data_verbs().await;
+        let verbs = data_verbs();
         let destination = verbs.data_folder.path().join("export");
         let Ok(Reply::Result(started)) = verbs
             .registry
@@ -425,7 +425,7 @@ mod tests {
     #[case::parent_is_a_file(true)]
     #[tokio::test]
     async fn an_export_folder_that_cannot_be_made_is_not_writable(#[case] is_parent_a_file: bool) {
-        let verbs = data_verbs().await;
+        let verbs = data_verbs();
         let parent = verbs.data_folder.path().join("parent");
         if is_parent_a_file {
             fs::write(&parent, b"").expect("the parent is written as a file");

@@ -45,8 +45,7 @@ use crate::delivery::{QueueDelivery, QueueWithdrawal};
 use crate::error::QueueError;
 use crate::read;
 use crate::recorder::{
-    QueueRecordError, QueueRecorder, RecordSendError, RecordedSend, SendRefusal, SendRoute,
-    session_agent_queued,
+    QueueRecorder, RecordSendError, RecordedSend, SendRefusal, SendRoute, session_agent_queued,
 };
 use crate::refusals::{
     RetryItemKind, UnreturnedReason, change_refused, left_queue_refusal, queue_item_not_found,
@@ -174,10 +173,16 @@ pub(crate) enum SendTarget {
         AppendCancellation,
         Vec<sidekicks_store::database::statement::WriteStatement>,
     ),
-    /// Retry a not-delivered message.
-    Retry(Box<QueueItemRecord>),
+    /// Retry a not-delivered item in its original queue.
+    Retry(QueueItemId, Option<ChildHandle>),
     /// Continue an interruption whose trigger and version have already been checked.
     Limit(LimitRelease),
+}
+
+impl SendTarget {
+    fn retry(item: QueueItemRecord) -> Self {
+        Self::Retry(item.id, item.child_handle)
+    }
 }
 
 /// Writes a person's sends, edits and retries; the caller holds the queue's session lock.
@@ -222,7 +227,7 @@ impl QueueSends {
             Some(SendTarget::Undo) => is_resend = true,
             Some(SendTarget::Guarded(cancel)) => cancel_before_queue = Some(cancel),
             Some(SendTarget::Plan(cancel)) => canceled = Some(cancel),
-            Some(SendTarget::Retry(item)) => retries = Some(*item),
+            Some(SendTarget::Retry(id, handle)) => retries = Some((id, handle)),
             Some(SendTarget::Limit(release)) => limit = Some(release),
             Some(SendTarget::First(destination)) => first_send = Some(destination),
             Some(SendTarget::Turn(turn)) => retry_turn = Some((turn, Vec::new())),
@@ -282,6 +287,8 @@ impl QueueSends {
             };
             let continues = matches!(route, SendRoute::InterruptedRun);
             let reached = self.deps.admission.reached_limit(session_id).await?;
+            #[cfg(test)]
+            self.route_write_pause.pass().await;
             let send = RecordedSend {
                 is_resend,
                 cancel_before_queue: cancel_before_queue.clone(),
@@ -299,11 +306,9 @@ impl QueueSends {
                 },
                 item: new_item(session_id, &item, run_id, None, retries.is_some()),
                 route,
-                retries: retries.clone(),
+                retries: retries.as_ref().map(|(id, _)| *id),
                 attachments: attachments.clone(),
             };
-            #[cfg(test)]
-            self.route_write_pause.pass().await;
             if canceled
                 .as_ref()
                 .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
@@ -325,11 +330,9 @@ impl QueueSends {
                 }
                 Err(SendFailure::RouteChanged) => return Err(run_changed(session_id).into()),
                 Err(SendFailure::RetryChanged) => {
-                    let retried = retries.expect("only a retry has a retry guard");
+                    let (id, handle) = retries.expect("only a retry has a retry guard");
                     // The agent took the failed message after all, or another retry replaced it.
-                    let left = self
-                        .replacement_target(session_id, retried.id, retried.child_handle)
-                        .await?;
+                    let left = self.replacement_target(session_id, id, handle).await?;
                     return Err(left_queue_refusal(&left).into());
                 }
                 Err(SendFailure::Error(error)) => return Err(*error),
@@ -418,7 +421,7 @@ impl QueueSends {
                     destination: message.destination,
                     run_config: message.run_config,
                 };
-                self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
+                self.send(hold, item, Some(SendTarget::retry(replaces)))
                     .await
             }
             (QueueItemBody::Review { .. }, RecordedQueueItemState::Queued) => Err(change_refused(
@@ -445,7 +448,7 @@ impl QueueSends {
                     destination: message.destination,
                     run_config: message.run_config,
                 };
-                self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
+                self.send(hold, item, Some(SendTarget::retry(replaces)))
                     .await
             }
             (QueueItemBody::Compaction {}, RecordedQueueItemState::Queued) => Err(change_refused(
@@ -484,7 +487,7 @@ impl QueueSends {
                     destination: message.destination,
                     run_config: message.run_config,
                 };
-                self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
+                self.send(hold, item, Some(SendTarget::retry(replaces)))
                     .await
             }
             (QueueItemBody::PlanMessage { .. }, RecordedQueueItemState::Queued) => {
@@ -519,7 +522,7 @@ impl QueueSends {
                 }
                 let message = QueueSendMessage { body, ..message };
                 let item = QueueSendItem::person(message, device_id);
-                self.send(hold, item, Some(SendTarget::Retry(Box::new(replaces))))
+                self.send(hold, item, Some(SendTarget::retry(replaces)))
                     .await
             }
             (QueueItemBody::Message(_), RecordedQueueItemState::Queued) => {
@@ -616,7 +619,7 @@ impl QueueSends {
                     {
                         return Err(not_own_words_refusal(id).into());
                     }
-                    Some(old)
+                    Some(old.id)
                 }
                 RecordedQueueItemState::Queued
                 | RecordedQueueItemState::Admitted
@@ -695,7 +698,7 @@ impl QueueSends {
             spend_limit: self.deps.admission.reached_limit(*hold.key()).await?,
             item,
             route: SendRoute::Edit {
-                replaces: Box::new(replaces.clone()),
+                replaces: replaces.id,
             },
             retries: None,
             attachments,
@@ -727,7 +730,7 @@ impl QueueSends {
         });
         let device = send.item.device_id.clone();
         let child = send.item.child_handle.clone();
-        let retry = send.retries.as_ref().map(|item| item.id);
+        let retry = send.retries;
         let resend = send.is_resend;
         let write = self.deps.recorder.record_send(send);
         let result = if let Some(id) = retry {

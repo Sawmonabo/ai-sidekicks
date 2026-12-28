@@ -30,6 +30,7 @@ use sidekicks_store::events::test_log::AT;
 use super::{READ_PAGE_MAX_BYTES, page_cut, read_session};
 use crate::agent_tools::AgentToolError;
 use crate::agent_tools::session::read::output::LineCursorKey;
+use crate::agent_tools::session::remote::Reports;
 use crate::daemon::schema::schema_parts;
 use crate::orchestration::session_directory::SessionDirectory;
 
@@ -64,7 +65,7 @@ async fn session_read_on_an_ambiguous_name_answers_the_choices_and_reads_nothing
         &sessions,
         &cursor_key,
         &caller,
-        Default::default(),
+        Reports::default(),
         None,
         arguments,
     )
@@ -130,7 +131,7 @@ async fn an_answer_past_a_page_reads_on_by_its_lines() {
             &sessions,
             &cursor_key,
             &caller,
-            Default::default(),
+            Reports::default(),
             None,
             arguments,
         )
@@ -231,7 +232,7 @@ async fn a_message_past_a_page_reads_on_by_its_lines_to_its_last() {
             sessions,
             &cursor_key,
             caller,
-            Default::default(),
+            Reports::default(),
             None,
             arguments,
         )
@@ -292,7 +293,7 @@ async fn a_message_past_a_page_reads_on_by_its_lines_to_its_last() {
         sessions,
         &other_key,
         caller,
-        Default::default(),
+        Reports::default(),
         None,
         arguments,
     )
@@ -395,7 +396,7 @@ async fn a_search_finds_text_past_a_long_lines_first_page_across_two_parts() {
             &sessions,
             &cursor_key,
             &caller,
-            Default::default(),
+            Reports::default(),
             None,
             arguments,
         )

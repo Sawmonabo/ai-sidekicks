@@ -57,6 +57,7 @@ use sidekicks_store::events::log_service::test_fixture::TestLog;
 use sidekicks_store::events::log_service::{EVENT_LOG_STATEMENT_CAPACITY, EventLogAppendOptions};
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use sidekicks_workflow::engine::files::WorkflowFileWrites;
 use sidekicks_workspace::event_emitter::WorkspaceEventEmitter;
 use sidekicks_workspace::git::process::test_git_runner;
 use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
@@ -251,7 +252,7 @@ pub(crate) async fn test_purge(
     let storage = super::RemovalRoot::open(home.path()).expect("the test holds its data folder");
     let command_windows = Arc::new(CommandWindows::new(CommandWindowsDeps {
         appender,
-        file_writes: Default::default(),
+        file_writes: WorkflowFileWrites::default(),
         pool: Arc::clone(&reads),
         writer: Arc::clone(&log.writer),
         captures: Arc::new(CommandCaptureService::new(

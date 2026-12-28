@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path};
 use std::str::FromStr as _;
+use std::sync::Arc;
 
 use rstest::rstest;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -80,7 +81,7 @@ fn a_clone_root_is_copied_from_where_its_clones_are(
             });
             (state, held)
         });
-    let root = volume_clone_root(home, &data_folder, &volume_folder, Default::default(), read)
+    let root = volume_clone_root(home, &data_folder, &volume_folder, Arc::default(), read)
         .expect("the root is under the home folder");
     let listed = MirrorRoot::under_home(root.name().to_owned(), home, &place).expect("a root");
     let restored = || {
@@ -99,12 +100,12 @@ fn a_clone_root_is_copied_from_where_its_clones_are(
                 &HeldFolder::open(&volume).expect("held"),
             )
             .expect("the selected volume")
-            .registered_clones(Default::default(), Some((&data_folder, &place))),
+            .registered_clones(Arc::default(), Some((&data_folder, &place))),
         ),
         ExpectedSource::Place => {
-            listed.selected(restored().registered_clones(Default::default(), None))
+            listed.selected(restored().registered_clones(Arc::default(), None))
         }
-        ExpectedSource::KeptAsIs => listed.retaining_clones(Default::default()),
+        ExpectedSource::KeptAsIs => listed.retaining_clones(Arc::default()),
     };
     assert_eq!(root, expected_root);
 }
@@ -132,7 +133,7 @@ fn a_clone_root_is_one_plain_name_under_the_home_folder(#[case] volume_id: &str)
         home,
         &data_folder,
         &volume_folder,
-        Default::default(),
+        Arc::default(),
         Ok((VolumeFolderState::Absent, None)),
     )
     .expect("the root is under the home folder");

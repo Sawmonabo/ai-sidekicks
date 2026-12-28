@@ -41,6 +41,7 @@ use sidekicks_provider::driver::test_registry::{
 };
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::runtime_binding::store::{CreateRuntimeBindingInput, RuntimeBindingStore};
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, spawn_config_on, spawned_build, test_provider_account_id,
@@ -333,7 +334,7 @@ impl Opening {
                     Ok(DriverResumeResult::Resumed {
                         runs_settled: false,
                         carried_continue,
-                        live_route: Default::default(),
+                        live_route: LiveRoutePatch::default(),
                         binding_id,
                         resume_handle: NonEmptyText::new("conversation-1".to_owned())
                             .expect("a resume handle"),

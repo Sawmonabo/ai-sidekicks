@@ -138,7 +138,7 @@ async fn an_erase_runs_in_order_and_keeps_backups_and_project_folders() {
     let root = data_lock.root().clone();
     let data_lock = Mutex::new(Some(data_lock));
     let erase = Arc::new(DataErase::new(DataEraseDeps {
-        jobs: Default::default(),
+        jobs: Arc::default(),
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("spawner"),
         data_folder: root,
@@ -354,7 +354,7 @@ async fn an_erase_that_ends_before_it_answers_fails_and_admits_the_next() {
     let sign_outs = Arc::new(Mutex::new(0_usize));
     let sign_out_count = Arc::clone(&sign_outs);
     let erase = Arc::new(DataErase::new(DataEraseDeps {
-        jobs: Default::default(),
+        jobs: Arc::default(),
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("spawner"),
         data_folder: data_lock.root().clone(),
@@ -463,7 +463,7 @@ async fn an_erase_removes_every_sessions_other_volume_folder_and_names_each_left
     let root = data_lock.root().clone();
     let data_lock = Mutex::new(Some(data_lock));
     let erase = Arc::new(DataErase::new(DataEraseDeps {
-        jobs: Default::default(),
+        jobs: Arc::default(),
         spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("spawner"),
         data_folder: root,

@@ -323,7 +323,13 @@ impl RunQueue {
             if let Some(destination) = failure.policy.ready(model.as_str()).await
                 && source.payer() == Some(&destination.0)
             {
-                let Some(prepared) = authority.prepare(self.prepare_quota(session)).await else {
+                // Let cancellation poll only a reference and drop the preparation before
+                // taking the session lock or attempting another capacity check.
+                let prepared = {
+                    let work = std::pin::pin!(self.prepare_quota(session));
+                    authority.prepare(work).await
+                };
+                let Some(prepared) = prepared else {
                     return Ok(());
                 };
                 let prepared = prepared?;

@@ -422,6 +422,7 @@ mod tests {
     use sidekicks_platforms::{CredentialStore, Spawner, UnendedProcess};
     use sidekicks_provider::account::credential_home::CredentialHome;
     use sidekicks_provider::account::credential_home::marks::{mark_minted, mark_removed};
+    use sidekicks_provider::account::registry::HomePlacements;
     use sidekicks_provider::command_search::ProviderCommandSearch;
     use sidekicks_provider::driver::HelperModeServices;
     use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
@@ -487,7 +488,7 @@ mod tests {
             &claude,
             descriptor,
             select(&homes[2]),
-            Default::default(),
+            HomePlacements::default(),
         )
         .expect("the removed account is marked");
         mark_minted(&data, &marked[1], &claude, descriptor)

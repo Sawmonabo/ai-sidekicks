@@ -10,6 +10,7 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::driver::usage_limit::ProviderUsageLimitSignal;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::account::observer::{OBSERVATION_INTERVAL, ProviderAccountObserver};
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::driver::contract::account::{ProviderObserveLegs, QuotaPeriod};
@@ -89,7 +90,7 @@ impl Readings<'_> {
             {
                 return None;
             }
-            window.label.as_ref().map(|text| text.as_str())
+            window.label.as_ref().map(FreeFormText::as_str)
         });
         self.legs.quota_applies(id.as_str(), label, model)
     }

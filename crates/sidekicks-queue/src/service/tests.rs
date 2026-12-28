@@ -60,6 +60,7 @@ use sidekicks_provider::driver::test_registry::{
 };
 use sidekicks_provider::driver::test_registry::{register_test_pack, registered_test_accounts};
 use sidekicks_provider::process_identity::{ProcessStandIn, ProviderProcessIds};
+use sidekicks_provider::runtime_binding::store::metadata::LiveRoutePatch;
 use sidekicks_provider::runtime_binding::test_store::{
     resumable_binding_input, spawned_build, test_provider_account_id,
 };
@@ -400,7 +401,7 @@ fn resumed_with_runs_waiting(
         Ok(DriverResumeResult::Resumed {
             runs_settled: false,
             carried_continue: None,
-            live_route: Default::default(),
+            live_route: LiveRoutePatch::default(),
             binding_id: params.binding_id,
             resume_handle: NonEmptyText::new("conversation-1".to_owned()).expect("a resume handle"),
             spawned_version: spawned_build("1.0.0", "/opt/provider/bin"),

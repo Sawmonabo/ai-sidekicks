@@ -310,7 +310,7 @@ async fn an_erase_over_a_started_daemon_closes_it_and_the_stop_after_fails_nothi
     assert!(home.run_folder.socket_path.exists() && monitor_socket.exists());
     let end_process = process.accept_stop();
     let erase = Arc::new(DataErase::new(DataEraseDeps {
-        jobs: Default::default(),
+        jobs: Arc::default(),
         spawner: process.spawner.clone(),
         data_folder: process
             .data_folder_lock
@@ -526,7 +526,7 @@ async fn the_started_client_reads_prompts_and_stops_before_the_database_closes()
     );
     let held = probe.hold();
 
-    let (stopped, ()) = tokio::join!(Box::pin(process.stop(DaemonStopReason::Stop)), async {
+    let (stopped, ()) = tokio::join!(process.stop(DaemonStopReason::Stop), async {
         tokio::time::timeout(STOP_WAIT, probe.closed())
             .await
             .expect("the stop closes the tool servers' connections");

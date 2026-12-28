@@ -92,8 +92,8 @@ pub(crate) enum SendRoute {
     InterruptedRun,
     /// The waiting item the send edits, which reads superseded in the same write.
     Edit {
-        /// The item it replaces, boxed to keep the route small beside the others.
-        replaces: Box<QueueItemRecord>,
+        /// The waiting item whose place the edit takes.
+        replaces: QueueItemId,
     },
 }
 
@@ -119,7 +119,7 @@ pub(crate) struct RecordedSend {
     /// A held message carries its own spend notice in this same write.
     pub(crate) spend_limit: Option<sidekicks_contracts::session::cost::UsdMicros>,
     /// The not-delivered message a retry sends again.
-    pub(crate) retries: Option<QueueItemRecord>,
+    pub(crate) retries: Option<QueueItemId>,
     /// The files recorded on the message, in staging order.
     pub(crate) attachments: Vec<MessageAttachmentSummary>,
 }
@@ -323,18 +323,18 @@ impl QueueRecorder {
             // next start takes it with the rest.
             SendRoute::Edit { replaces } => {
                 statements.push(leave_queued_statement(
-                    &replaces.id,
+                    &replaces,
                     &QueueItemExit::Superseded,
                     &item.now,
                 ));
-                Some(*replaces)
+                Some(replaces)
             }
         };
         let is_retry = retries.is_some();
         if let Some(retried) = &retries {
             statements.insert(
                 RETRY_GUARD_STATEMENT_INDEX,
-                supersede_undelivered_statement(&retried.id, &item.now),
+                supersede_undelivered_statement(retried, &item.now),
             );
         }
         if let Some(release) = release {
@@ -365,7 +365,7 @@ impl QueueRecorder {
             let superseded =
                 SessionEvent::AgentQueueItemSuperseded(AgentQueueItemSupersededPayload {
                     session_id: item.session_id,
-                    queue_item_id: replaced.id,
+                    queue_item_id: replaced,
                     state: AgentQueueItemSupersededState::Value,
                     replaced_by_queue_item_id: item.id,
                 });

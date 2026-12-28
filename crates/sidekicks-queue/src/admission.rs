@@ -196,7 +196,7 @@ impl QueueAdmission {
     pub(crate) fn new(deps: QueueAdmissionDeps) -> Self {
         Self {
             deps,
-            quota: Default::default(),
+            quota: crate::service::quota::QuotaWaits::default(),
             switches: PortRegistration::new("agent switches"),
             spend: PortRegistration::new("session spend"),
             state: Mutex::new(AdmissionState::default()),

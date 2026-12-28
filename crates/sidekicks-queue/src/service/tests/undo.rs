@@ -4,7 +4,7 @@
 //! message ahead of the held sends, and the ends a retried undo comes to. The scenes and the
 //! fixture's writes they share are here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -137,7 +137,7 @@ fn applied_in_place() -> RewindAnswer {
 /// conversation `resume_handle` under the build `2.0.0` at `/opt/provider/fork`.
 fn applied_on_fork(binding_id: &RuntimeBindingId, resume_handle: &str) -> RewindAnswer {
     let fork = ForkedBinding {
-        prompts: Default::default(),
+        prompts: BTreeMap::new(),
         binding_id: binding_id.clone(),
         resume_handle: NonEmptyText::new(resume_handle.to_owned()).expect("a resume handle"),
         spawned_version: spawned_build("2.0.0", "/opt/provider/fork"),

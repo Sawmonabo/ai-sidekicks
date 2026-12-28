@@ -13,6 +13,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::account::record::{
     BillingMode, ProviderAccountHealthState, ProviderAccountId,
 };
@@ -241,9 +242,9 @@ async fn a_switch_moves_each_session_off_the_target_and_settles_each_lead_at_its
         Some((old.clone(), false))
     );
     let mut moved = vec![reviewed, refused, handed_back, hand_back_failed];
-    moved.sort_by_key(|session| session.text().as_str().to_owned());
+    moved.sort_unstable();
     let mut moving = made.moving_sessions;
-    moving.sort_by_key(|session| session.text().as_str().to_owned());
+    moving.sort_unstable();
     assert_eq!(moving, moved);
     assert_eq!(fixture.current().await, std::slice::from_ref(&to));
 
@@ -255,13 +256,13 @@ async fn a_switch_moves_each_session_off_the_target_and_settles_each_lead_at_its
         .iter()
         .map(|session| session.target.session_id)
         .collect();
-    sent.sort_by_key(|session| session.text().as_str().to_owned());
+    sent.sort_unstable();
     assert_eq!(sent, moved);
 
     let mut rechecked = lock(&fixture.level_moves.0).clone();
-    rechecked.sort_by_key(|id| id.to_string());
+    rechecked.sort_unstable();
     let mut expected = vec![reviewed, handed_back, handed_back, hand_back_failed];
-    expected.sort_by_key(|id| id.to_string());
+    expected.sort_unstable();
     assert_eq!(rechecked, expected);
     let reviewed_events = fixture.appended(reviewed);
     let kinds: Vec<&str> = reviewed_events
@@ -551,7 +552,7 @@ async fn fixture_switching_through(holding: Option<replaced::HoldingSwitchLegs>)
     // No provider here has a limits read, so a switch's read of a sign-in fails.
     let publisher = Arc::new(ProviderAccountNotifications::new());
     let observer = Arc::new(ProviderAccountObserver::new(ProviderAccountObserverDeps {
-        settings: watch::channel(Default::default()).1,
+        settings: watch::channel(MachineSettings::default()).1,
         registry: Arc::clone(&accounts),
         account_reader: Arc::clone(&account_reader),
         legs: HashMap::new(),

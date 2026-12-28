@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
@@ -202,8 +202,8 @@ async fn two_paused_helpers_continue_their_lead_once_both_are_continued() {
     let delivered = DeliveredMessages::default();
     let continued_words = ContinuedWords {
         trigger: None,
-        waits: Default::default(),
-        hand: Default::default(),
+        waits: OnceLock::new(),
+        hand: OnceLock::new(),
         kept: Box::new(move || {
             Box::pin(async move {
                 Ok(HashMap::from([(
@@ -318,8 +318,8 @@ async fn a_continue_of_a_lead_held_behind_a_waiting_helper_goes_once_the_helper_
     let delivered = DeliveredMessages::default();
     let continued_words = ContinuedWords {
         trigger: None,
-        waits: Default::default(),
-        hand: Default::default(),
+        waits: OnceLock::new(),
+        hand: OnceLock::new(),
         kept: Box::new(move || {
             Box::pin(async move {
                 Ok(HashMap::from([(
@@ -347,8 +347,8 @@ async fn a_continue_of_a_lead_held_behind_a_waiting_helper_goes_once_the_helper_
         .expect("the helper's answer continues the lead");
     let nothing_kept = ContinuedWords {
         trigger: None,
-        waits: Default::default(),
-        hand: Default::default(),
+        waits: OnceLock::new(),
+        hand: OnceLock::new(),
         kept: Box::new(|| Box::pin(async { Ok(HashMap::new()) })),
         messages: &delivered,
     };
@@ -436,8 +436,8 @@ async fn resume_after_answer(opening: &Opening) -> Result<(), ProviderSessionErr
     let no_messages = DeliveredMessages::default();
     let continued_words = ContinuedWords {
         trigger: None,
-        waits: Default::default(),
-        hand: Default::default(),
+        waits: OnceLock::new(),
+        hand: OnceLock::new(),
         kept: Box::new(|| Box::pin(async { Ok(HashMap::new()) })),
         messages: &no_messages,
     };

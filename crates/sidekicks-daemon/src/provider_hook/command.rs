@@ -258,11 +258,17 @@ mod tests {
                 .await
                 .unwrap()
             {
-                FileAnswer::Completed(output) if output.status.success() => {
+                FileAnswer::Completed(output) => {
+                    assert!(
+                        output.status.success(),
+                        "the helper exited with {}",
+                        output.status
+                    );
                     String::from_utf8(output.stdout).unwrap()
                 }
                 FileAnswer::Skip => String::new(),
-                _ => panic!("the matching command failed"),
+                FileAnswer::Exit(status) => panic!("unexpected native command exit: {status}"),
+                FileAnswer::Failed(error) => panic!("the matching command failed: {error}"),
             }
         };
         let answer: Value = serde_json::from_str(&invoke(&input).await).unwrap();

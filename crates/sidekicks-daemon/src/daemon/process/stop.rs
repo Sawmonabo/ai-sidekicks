@@ -853,34 +853,34 @@ impl DaemonProcess {
         }
     }
 
-    /// Stops the daemon for `reason`: its work within the drain bound, each step it waits on
-    /// recorded in the status file, then its data folder; a part the erase already closed is
-    /// skipped. The record ends, as why the stop failed or no file, before the data folder's lock
-    /// goes last, so a start that takes the lock next meets no write of this stop. Fails with every
-    /// step's failure, each step having run.
-    pub(crate) async fn stop(
+    /// Drains work within the bound, then closes the data folder, skipping parts already
+    /// closed by an erase. Records each wait and the final status before releasing the
+    /// folder lock to the next start. Returns all failures after every step has run.
+    pub(crate) fn stop(
         mut self,
         reason: DaemonStopReason,
-    ) -> Result<(), SettleFailures<DaemonStopFailure>> {
-        // Once the erase owns the lock, this stop must make no more writes.
-        if self.data_folder_lock.is_some() {
-            self.stop_record.begin();
-        }
-        let mut failures = stop_work(&mut self, reason, DAEMON_STOP_DRAIN_BOUND).await;
-        failures.extend(close_data_folder_contents(&mut self).await);
-        let is_intent_unsaved = failures
-            .iter()
-            .any(|failure| matches!(failure, DaemonStopFailure::StopIntent(_)));
-        self.stop_record.write_end(is_intent_unsaved).await;
-        drop(self.data_folder_lock.take());
-        settle_all(
-            failures
-                .into_iter()
-                .map(Err)
-                .collect::<Vec<Result<(), _>>>(),
-            "the daemon's stop",
-        )
-        .map(drop)
+    ) -> impl Future<Output = Result<(), SettleFailures<DaemonStopFailure>>> {
+        Box::pin(async move {
+            // Once the erase owns the lock, this stop must make no more writes.
+            if self.data_folder_lock.is_some() {
+                self.stop_record.begin();
+            }
+            let mut failures = stop_work(&mut self, reason, DAEMON_STOP_DRAIN_BOUND).await;
+            failures.extend(close_data_folder_contents(&mut self).await);
+            let is_intent_unsaved = failures
+                .iter()
+                .any(|failure| matches!(failure, DaemonStopFailure::StopIntent(_)));
+            self.stop_record.write_end(is_intent_unsaved).await;
+            drop(self.data_folder_lock.take());
+            settle_all(
+                failures
+                    .into_iter()
+                    .map(Err)
+                    .collect::<Vec<Result<(), _>>>(),
+                "the daemon's stop",
+            )
+            .map(drop)
+        })
     }
 }
 
