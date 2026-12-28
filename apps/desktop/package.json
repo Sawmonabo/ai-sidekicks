@@ -121,6 +121,7 @@
     "mdast-util-to-markdown": "2.2.0",
     "memlab": "2.0.5",
     "overlayscrollbars": "2.16.0",
+    "p-limit": "7.3.3",
     "perfect-freehand": "1.2.3",
     "playwright": "1.64.0",
     "pngjs": "7.0.0",

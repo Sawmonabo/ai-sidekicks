@@ -1,3 +1,5 @@
+import pLimit from "p-limit";
+
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type { RepoMountListEntry } from "@ai-sidekicks/contracts/repo/folders";
 import type { WorktreeStatusReadResponse } from "@ai-sidekicks/contracts/worktree/lifecycle";
@@ -50,21 +52,22 @@ export function readFolderInventory(
       const { mounts } = unwrapDaemonReply(
         await callDaemon(bridge, "repoMount.list", {}, { signal }),
       );
+      signal.throwIfAborted();
       const projects = new Set<ProjectId>();
       for (const { origin } of mounts) {
         if (origin.kind === "worktree") projects.add(origin.projectId);
       }
-      const statuses = new Map<ProjectId, Status>();
-      const remaining = projects.values();
-      const readNext = async (): Promise<void> => {
-        for (const projectId of remaining) {
-          if (signal.aborted) return;
+      const limit = pLimit({ concurrency: 4, rejectOnClear: true });
+      signal.addEventListener("abort", limit.clearQueue, { once: true });
+      try {
+        const statuses = await limit.map(projects, async (projectId) => {
           const reply = await callDaemon(bridge, "worktree.status.read", { projectId }, { signal });
-          statuses.set(projectId, reply);
-        }
-      };
-      await Promise.all(Array.from({ length: Math.min(4, projects.size) }, readNext));
-      return { mounts, statuses };
+          return [projectId, reply] as const;
+        });
+        return { mounts, statuses: new Map(statuses) };
+      } finally {
+        signal.removeEventListener("abort", limit.clearQueue);
+      }
     },
   });
 }
