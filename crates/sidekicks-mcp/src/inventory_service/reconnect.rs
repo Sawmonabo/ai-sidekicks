@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use sidekicks_contracts::mcp::server::inventory::{McpOverrideOrigin, McpServerLegStatus};
+use sidekicks_contracts::mcp::server::inventory::McpServerLegStatus;
 use sidekicks_contracts::mcp::server::requests::{
     McpServerReconnectRequest, McpServerReconnectResponse,
 };
@@ -24,7 +24,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLe
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 
 use super::{McpBindingRead, McpInventoryService, collect_plugin_checks};
-use crate::binding::resolver::placed_root_path;
+use crate::binding::resolver::{has_override, placed_root_path};
 use crate::binding::store::McpBindingKey;
 use crate::binding::{binding_fields, declared_root};
 use crate::client::McpClient;
@@ -345,7 +345,7 @@ impl McpInventoryService {
     ) -> Result<Option<McpConfiguredServer>, McpRefusal> {
         let account = &scope.account;
         let root = scope.roots.project.as_ref();
-        let selected = self.selected_server(read, driver, root, Some(account), false)?;
+        let selected = self.selected_server(read, driver, root, Some(account), None, false)?;
         let row = read.row_for(Some(account))?;
         let declaration = &row.declaration;
         let binding = &declaration.binding;
@@ -373,23 +373,15 @@ impl McpInventoryService {
                 cause: None,
                 source: None,
             })?;
-        let applies = |origin: &McpOverrideOrigin| match origin {
-            McpOverrideOrigin::Placed(path) => Some(path) == root || Some(path) == working,
-            McpOverrideOrigin::ManagedLayer(layer) => layer
-                .provider_account_id
-                .as_ref()
-                .is_none_or(|id| id == account),
-        };
         if scope.disabled
             || row.own_switch() != Some(true)
-            || declaration.disabled_in.iter().any(applies)
+            || has_override(&declaration.disabled_in, Some(account), &[root, working])
             || declared_root(binding).is_some_and(|project| Some(&project) != root)
             || matches!(
                 binding,
                 McpServerBindingRef::Connector { scope_ref, .. } if scope_ref != account
             )
             || declaration.plugin_verdict.is_some()
-            || (selected.is_none() && declaration.superseded_in.iter().any(applies))
             || read
                 .context
                 .attached_projects

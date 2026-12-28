@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
+use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
 use sidekicks_contracts::mcp::server::{McpBindingScope, McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::{Place, PlacedPath};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -616,43 +617,59 @@ impl McpAttributionTable {
     /// reading. A missing name or report leaves the ordinary selection in force.
     pub(crate) fn permits_call(
         &self,
-        binding: &McpServerBindingRef,
+        declaration: &McpServerDeclaration,
         root: Option<&PlacedPath>,
         account: Option<&ProviderAccountId>,
+        working: Option<&PlacedPath>,
     ) -> bool {
+        let binding = &declaration.binding;
         let provider = binding.provider();
         let name = binding.server_name();
         let roots = lock(&self.roots);
-        if let Some(account) = account
-            && let Some(servers) = roots.account_servers(provider, account)
-        {
-            if let Some(root) = root {
-                // Plugin reports use the provider's qualified name.
-                if !matches!(binding, McpServerBindingRef::Plugin { .. })
-                    && let Some(load) = servers.root_loads.get(root)
-                {
-                    if let Some(winner) = load.bindings.get(name) {
-                        return winner == binding && !load.disabled.contains(name);
-                    }
-                    if matches!(binding, McpServerBindingRef::Project { .. })
-                        && load.rejected_projects.contains(name)
-                    {
-                        return false;
-                    }
-                }
-            } else if matches!(
+        let servers = account.and_then(|id| roots.account_servers(provider, id));
+        // Plugin reports use the provider's qualified name.
+        let load = root
+            .filter(|_| !matches!(binding, McpServerBindingRef::Plugin { .. }))
+            .and_then(|path| servers?.root_loads.get(path));
+        let winner = load.and_then(|load| load.bindings.get(name));
+        // Only the conflicting personal reading of this folder yields to the
+        // account's reported winner. Administrator overrides still apply.
+        let project_fallback = root.filter(|_| winner.is_none());
+        // Managed calls resolve the working folder separately with its own report.
+        let working_fallback =
+            working.filter(|path| Some(*path) != root && declaration.managed_account().is_none());
+        if has_override(
+            &declaration.superseded_in,
+            account,
+            &[project_fallback, working_fallback],
+        ) {
+            return false;
+        }
+        if let Some(load) = load {
+            if let Some(winner) = winner {
+                return winner == binding && !load.disabled.contains(name);
+            }
+            if matches!(binding, McpServerBindingRef::Project { .. })
+                && load.rejected_projects.contains(name)
+            {
+                return false;
+            }
+        }
+        if root.is_none()
+            && let Some(servers) = servers
+            && matches!(
                 binding,
                 McpServerBindingRef::Managed { .. } | McpServerBindingRef::User { .. }
-            ) && let Some(rows) = &servers.declarations
-                && let Some(winner) = rows.iter().find(|row| {
-                    matches!(row.binding, McpServerBindingRef::Managed { .. })
-                        && row.binding.provider() == provider
-                        && row.binding.server_name() == name
-                        && row.managed_account() == Some((account, true))
-                })
-            {
-                return &winner.binding == binding;
-            }
+            )
+            && let Some(rows) = &servers.declarations
+            && let Some(winner) = rows.iter().find(|row| {
+                matches!(row.binding, McpServerBindingRef::Managed { .. })
+                    && row.binding.provider() == provider
+                    && row.binding.server_name() == name
+                    && row.managed_account() == Some((&servers.provider_account_id, true))
+            })
+        {
+            return &winner.binding == binding;
         }
         roots
             .bindings(provider, root)
@@ -673,6 +690,21 @@ impl McpAttributionTable {
             .get(server_name)
             .cloned()
     }
+}
+
+/// Whether a switch or superseding declaration applies in these folders or to this account.
+pub(crate) fn has_override(
+    origins: &[McpOverrideOrigin],
+    account: Option<&ProviderAccountId>,
+    folders: &[Option<&PlacedPath>],
+) -> bool {
+    origins.iter().any(|origin| match origin {
+        McpOverrideOrigin::Placed(path) => folders.contains(&Some(path)),
+        McpOverrideOrigin::ManagedLayer(layer) => layer
+            .provider_account_id
+            .as_ref()
+            .is_none_or(|id| Some(id) == account),
+    })
 }
 
 /// The canonical project root and distribution used by a binding or a live session.

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::mcp::server::inventory::{
-    McpOverrideOrigin, McpServerIdempotencyClass, McpToolOverride, McpToolReading, McpToolSetting,
+    McpServerIdempotencyClass, McpToolOverride, McpToolReading, McpToolSetting,
 };
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerBindingRef, McpToolName};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -19,7 +19,7 @@ use sidekicks_workflow::engine::ports::tool_call::StepToolTarget;
 
 use super::{AUTHORIZATION_ATTEMPTS, McpBindingKey, McpInventoryService, collect_plugin_checks};
 use crate::binding::declared_root;
-use crate::binding::resolver::placed_root_path;
+use crate::binding::resolver::{has_override, placed_root_path};
 
 /// The authority a step must still have when its approved call is dispatched.
 pub(crate) struct WorkflowToolApproval {
@@ -168,8 +168,14 @@ impl McpInventoryService {
         if declared_root(binding).is_some_and(|declared| root != Some(&declared)) {
             return Err("This MCP server belongs to another project.".into());
         }
-        let selected =
-            self.selected_server(&read, driver.as_ref(), root, account.as_ref(), true)?;
+        let selected = self.selected_server(
+            &read,
+            driver.as_ref(),
+            root,
+            account.as_ref(),
+            execution.as_ref(),
+            true,
+        )?;
         let row = read.row_for(account.as_ref())?;
         let stored = row
             .stored
@@ -188,7 +194,14 @@ impl McpInventoryService {
                     true,
                 )?
             } else if managed {
-                self.selected_server(&read, driver.as_ref(), Some(path), account.as_ref(), true)?
+                self.selected_server(
+                    &read,
+                    driver.as_ref(),
+                    Some(path),
+                    account.as_ref(),
+                    None,
+                    true,
+                )?
             } else {
                 None
             }
@@ -201,26 +214,19 @@ impl McpInventoryService {
         if plugin.map(|entry| entry.receipt) != active_plugin.map(|entry| entry.receipt) {
             return Err("The selected plugin is different in the working folder.".into());
         }
-        let applies = |origin: &McpOverrideOrigin| match origin {
-            McpOverrideOrigin::Placed(path) => {
-                Some(path) == root || Some(path) == execution.as_ref()
-            }
-            McpOverrideOrigin::ManagedLayer(layer) => layer
-                .provider_account_id
-                .as_ref()
-                .is_none_or(|id| Some(id) == account.as_ref()),
-        };
         if row.own_switch() != Some(true)
             || target
                 .project
                 .is_some_and(|project| stored.switched_off_in.contains(&project))
-            || declaration.disabled_in.iter().any(applies)
+            || has_override(
+                &declaration.disabled_in,
+                account.as_ref(),
+                &[root, execution.as_ref()],
+            )
         {
             return Err("The MCP server is disabled.".into());
         }
-        if declaration.plugin_verdict.is_some()
-            || (selected.is_none() && declaration.superseded_in.iter().any(applies))
-        {
+        if declaration.plugin_verdict.is_some() {
             return Err("This project does not load the selected MCP server.".into());
         }
         let defaults = match plugin {

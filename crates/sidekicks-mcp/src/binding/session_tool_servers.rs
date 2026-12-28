@@ -4,7 +4,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use sidekicks_contracts::mcp::server::inventory::McpOverrideOrigin;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -20,7 +19,7 @@ use sidekicks_workspace::project::records::AttachedProjectRoot;
 
 use crate::binding::resolver::{
     McpAttributionTable, McpBindingRow, McpFirstFill, McpNativeLaunch, attached_root_path,
-    resolve_declared_rows,
+    has_override, resolve_declared_rows,
 };
 use crate::binding::store::{McpBindingKey, McpBindingStore, McpBindingStoreError};
 use crate::inventory_service::{McpInventoryError, McpInventoryService};
@@ -142,13 +141,7 @@ impl McpSessionToolServers {
             }
             let key = McpBindingKey::of(binding);
             let record = stored.bindings.get(&key);
-            let disabled = row.disabled_in.iter().any(|origin| match origin {
-                McpOverrideOrigin::Placed(path) => Some(path) == root.as_ref(),
-                McpOverrideOrigin::ManagedLayer(layer) => layer
-                    .provider_account_id
-                    .as_ref()
-                    .is_none_or(|id| id == account),
-            });
+            let disabled = has_override(&row.disabled_in, Some(account), &[root.as_ref()]);
             let default = !crate::binding::resolver::is_off_by_default(&row.config);
             let enabled = !row.is_switch_kept_by_daemon
                 || record

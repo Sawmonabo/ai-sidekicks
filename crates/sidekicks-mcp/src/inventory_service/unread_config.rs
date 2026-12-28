@@ -10,7 +10,7 @@ use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpConfiguredServer, McpFailedAccount, McpFailedRoot,
+    McpConfiguredServer, McpFailedAccount, McpFailedRoot, McpServerDeclaration,
 };
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -41,7 +41,7 @@ impl McpBindingRead {
         &self,
         root: Option<&PlacedPath>,
         account: Option<&ProviderAccountId>,
-    ) -> Result<(), McpRefusal> {
+    ) -> Result<&McpServerDeclaration, McpRefusal> {
         let binding = &self.row.declaration.binding;
         self.unread.check_binding(binding, account)?;
         if self
@@ -66,7 +66,7 @@ impl McpBindingRead {
                 binding: Box::new(binding.clone()),
             });
         }
-        Ok(())
+        Ok(declaration)
     }
 }
 
@@ -160,10 +160,11 @@ impl McpInventoryService {
         driver: &dyn ProviderDriver,
         root: Option<&PlacedPath>,
         account: Option<&ProviderAccountId>,
+        working: Option<&PlacedPath>,
         for_execution: bool,
     ) -> Result<Option<McpConfiguredServer>, McpRefusal> {
-        read.check_call(root, account)?;
-        let binding = &read.row.declaration.binding;
+        let declaration = read.check_call(root, account)?;
+        let binding = &declaration.binding;
         let refused = || McpRefusal::ServerNotRunning {
             binding: Box::new(binding.clone()),
         };
@@ -172,7 +173,7 @@ impl McpInventoryService {
         if driver.session_mcp_servers().is_none()
             || matches!(binding, McpServerBindingRef::Connector { .. })
         {
-            if !table.permits_call(binding, root, account) {
+            if !table.permits_call(declaration, root, account, working) {
                 return Err(refused());
             }
             return Ok(None);
@@ -218,7 +219,7 @@ impl McpInventoryService {
     ) -> Result<Option<McpConfiguredServer>, McpRefusal> {
         let binding = &principal.binding;
         let Some(root) = declared_root(binding) else {
-            return self.selected_server(read, driver, Some(working), account, for_execution);
+            return self.selected_server(read, driver, Some(working), account, None, for_execution);
         };
         let refused = || McpRefusal::ServerNotRunning {
             binding: Box::new(binding.clone()),
