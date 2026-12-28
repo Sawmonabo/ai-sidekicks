@@ -87,8 +87,15 @@ export function useSessionShells(
   );
   // Every change keeps the shown tabs to the listed ones and adds the active one.
   const publish = useCallback(
-    (update: (current: SessionShellsState) => SessionShellsState) => {
-      publishState((current) => withActiveShellShown(update(current), current.activeTerminalId));
+    (
+      update: (current: SessionShellsState) => SessionShellsState,
+      listing?: readonly TerminalListEntry[],
+    ) => {
+      publishState((current) => {
+        // Restore the focused half before an awaited tab can take its place.
+        const view = listing ? restoreLayout(current, listing) : current;
+        return withActiveShellShown(update(view), view.activeTerminalId);
+      });
     },
     [publishState],
   );
@@ -220,22 +227,21 @@ export function useSessionShells(
       }
       const deliberateOpen = isFirstRead && !isPassive && requested === undefined;
       const focus = deliberateOpen ? visitFocus.current : undefined;
-      publish((current) => {
-        const view = restoreLayout(current, terminals);
+      publish((view) => {
         const vanished =
           checking !== undefined &&
-          current.awaitedTerminalId === checking &&
+          view.awaitedTerminalId === checking &&
           !terminals.some((shell) => shell.terminalId === view.awaitedTerminalId);
         return {
           ...view,
           ...activeShellAfter(view, terminals, focus),
           ...(vanished && { awaitedTerminalId: undefined, splitFrom: undefined }),
           terminals,
-          heldTerminalIdsAsked: current.heldTerminalIdsAsked.filter((asked) =>
+          heldTerminalIdsAsked: view.heldTerminalIdsAsked.filter((asked) =>
             terminals.some((shell) => shell.terminalId === asked),
           ),
         };
-      });
+      }, terminals);
       if (deliberateOpen && terminals.length === 0) {
         requestShell(focus, { endedOnArrival: [...endedOnArrival] });
       }
