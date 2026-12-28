@@ -143,6 +143,11 @@ interface DaemonStatusReadResponse {
   // The service's own process as the system knows it, by which a client that found it running ends
   // it and never a process that took over its id.
   processIdentity: ProcessIdentity;
+  // On Linux the service reports the file identity of its mapped executable when available.
+  // The standalone updater pins the answering process and requires this value to match the
+  // selected file. Other systems check the process directly and omit this field.
+  processImage?: string;
+  version: string; // the running service's release version
   protocolVersion: string;
   transportEndpoint: string;
   // The service's own facts for Settings › Runtime and `sidekicks daemon status`. Processor and
@@ -151,7 +156,6 @@ interface DaemonStatusReadResponse {
   // own processes and nothing else: the daemon and every process it started, and on Windows, for
   // each running WSL server, its `wsl.exe` and its process tree read inside the distribution; the
   // WSL virtual machine is not counted.
-  version: string;
   startedAt: string; // ISO 8601
   uptimeMs: number; // how long the service has run, as of this reply
   // percent of the whole machine, 0 to 100; null when the reading failed at this call
@@ -172,6 +176,16 @@ interface DaemonStatusReadResponse {
   // A public reason when the local tool listener or its credential could not be prepared.
   // Runtime shows this only while app tools are unavailable.
   appToolsFailure?: string;
+  // Present when wake is on and the system uses a helper. Omitted during a settings change
+  // or if the service cannot read the helper's state.
+  wakeHelper?: { state: "installed" | "turnedOff" | "missing" };
+  hostedAccount:
+    | { state: "signedIn"; userId: UserId }
+    | {
+        state: "signedOut";
+        // Present only when the relay ended this machine's sign-in.
+        cause?: "machineKeyChanged" | "reusedSignIn" | "machineRemoved" | "unusedSignIn";
+      };
   // The file the daemon keeps its secrets in, mode 0600, present ONLY on Linux while the file
   // holds an item or cannot be opened, and on a Mac while its secrets are in `secrets.json`:
   // from the logged-out service's takeover until `sidekicks daemon uninstall` moves them back,
@@ -220,6 +234,8 @@ interface DaemonStatusReadResponse {
     // Where it stands, a union tagged by `state`; `since` is when WSL stopped answering (ISO 8601).
     status: { state: "running" } | { state: "stopped" } | { state: "notAnswering"; since: string };
     sessionCount: number;
+    // The last upgrade that fell back to an earlier release, until the intended version starts.
+    rollback?: { attempted: string; restored: string; reason: string };
   }>;
   // The relay block, present ONLY while a relay is configured — absent otherwise, never an empty
   // block and never a disabled one, in the text output and the machine-readable output alike. Its
