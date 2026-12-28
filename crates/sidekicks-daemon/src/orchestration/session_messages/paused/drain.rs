@@ -4,7 +4,8 @@ use super::super::peers::Admission;
 use super::{Progress, SessionMessageService, SessionSendError, initial_state};
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::messaging::SessionMessageState;
+use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::error::is_session_turn_in_flight;
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt, SessionMessageSender,
@@ -27,6 +28,18 @@ impl SessionMessageService {
     pub(in crate::orchestration::session_messages) async fn drain_running(
         &self,
         target: SessionId,
+    ) -> Result<(), SessionSendError> {
+        let mut pending = Vec::new();
+        let result = self.drain_held(target, &mut pending).await;
+        // Earlier transfers still need observation if a later queue write failed.
+        self.follow_receipts(pending);
+        result
+    }
+
+    async fn drain_held(
+        &self,
+        target: SessionId,
+        pending: &mut Vec<SessionMessageUpdatedPayload>,
     ) -> Result<(), SessionSendError> {
         while !self.stop.is_cancelled() {
             let head = self.delivery_head(target).await?;
@@ -77,11 +90,15 @@ impl SessionMessageService {
             // A reserved message might have arrived before a crash or a lost answer.
             // A grant controls dispatch, never observation of a previous handoff.
             if held.attempts > 0 {
+                let reminder = held.source == MessageSource::Hosted(target)
+                    && matches!(delivery.kind, SessionMessageKind::Reminder { .. });
                 let receipt = self.queued_receipt(&held, &context, &delivery).await;
                 match receipt {
                     Ok(SessionMessageReceipt::Absent)
                         if held.attempts == 1 && !webhook && !remote => {}
-                    Ok(SessionMessageReceipt::Absent) => {
+                    // After repeated interrupted reservations, a reminder goes to
+                    // the open-send observer for fresh proof before another handoff.
+                    Ok(SessionMessageReceipt::Absent) if !reminder => {
                         send.state = SessionMessageState::NotDelivered;
                         send.reason = Some("The provider did not take this message.".into());
                         self.write_move(send, &context, None, Progress::Continued(&held))
@@ -103,7 +120,8 @@ impl SessionMessageService {
                                     && !webhook
                                 {
                                     tracing::warn!(
-                                        error = &error as &(dyn std::error::Error + 'static),
+                                        error = &RedactedError::new(&error)
+                                            as &(dyn std::error::Error + 'static),
                                         "could not verify a queued message"
                                     );
                                 }
@@ -130,6 +148,12 @@ impl SessionMessageService {
                             self.resume_receipt(send, context, turn);
                         } else {
                             self.states.accepted(&send.message_id);
+                            // A crash can precede the open-send write. Once transferred,
+                            // follow the same receipt even if the original turn is still busy.
+                            if reminder {
+                                send.content = None;
+                                pending.push(send);
+                            }
                         }
                         continue;
                     }

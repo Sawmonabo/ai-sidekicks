@@ -10,9 +10,11 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 
 use crate::driver::contract::error::DriverError;
+use crate::driver::session_messages::SessionMessageDelivery;
 
 /// Where the lead can accept context without starting another turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +244,14 @@ pub struct WebhookHandoff {
 
 /// The driver's port for reporting a delivery and collecting the sender's pending notes.
 pub trait SessionMessageReadingPublisher: Send + Sync {
+    /// Reload a held reminder at the point of delivery. A retired send has no body.
+    /// Fails if the durable receipt cannot be read.
+    fn held_reminder(
+        &self,
+        session_id: SessionId,
+        id: QueueItemId,
+    ) -> BoxFuture<'_, Result<Option<SessionMessageDelivery>, DriverError>>;
+
     /// Check the actual account and conversation immediately before handing over external data.
     /// Fails when the current subscription or its destination cannot be read.
     fn verify_webhook(&self, handoff: WebhookHandoff) -> BoxFuture<'_, Result<bool, DriverError>>;

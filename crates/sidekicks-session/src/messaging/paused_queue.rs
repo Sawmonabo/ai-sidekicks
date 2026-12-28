@@ -601,7 +601,7 @@ pub struct TerminalReceiver {
 
 /// A pending provider read, including the original terminal even before a turn was observed.
 pub struct PendingSend {
-    /// Latest disposition combined with the original event.
+    /// Latest disposition and original inputs, excluding the reminder body.
     pub send: SessionMessageUpdatedPayload,
     /// Private resolution of a terminal destination.
     pub receiver: Option<TerminalReceiver>,
@@ -675,7 +675,11 @@ pub fn open_sends(reader: &Connection) -> rusqlite::Result<Vec<PendingSend>> {
                 text_column(row, 1, |text| serde_json::from_str(&text))?;
             check_route(&original, &latest)?;
             latest.attachments = original.attachments;
-            latest.content = original.content;
+            // The receiver's original event owns a reminder until delivery. Never
+            // accumulate all pending notes in the startup snapshot.
+            latest.content = original
+                .content
+                .filter(|kind| !matches!(kind, SessionMessageKind::Reminder { .. }));
             let receiver = optional_text_column(row, 2, ProviderId::new)?
                 .zip(row.get(3)?)
                 .map(|(provider, conversation)| TerminalReceiver {

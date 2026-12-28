@@ -8,6 +8,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{
     SessionMessageKind, SessionMessageState, SessionMessageUpdatedPayload, SessionWaitEnd,
 };
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::run_control::FindTakenMessagesParams;
 use sidekicks_provider::driver::session_messages::{SessionMessageReceipt, TerminalTurn};
 use sidekicks_provider::port::session_message_reading_publisher::{
@@ -151,11 +152,18 @@ impl SessionMessageService {
             self.recover_task_result(&context, message).await?;
         }
         tasks.recover_questions(restored.questions).await;
-        let pending = restored.pending;
+        self.follow_receipts(restored.pending);
+        self.recover_deliveries().await?;
+        self.arm_reminders().await;
+        Ok(())
+    }
+
+    pub(super) fn follow_receipts(&self, pending: Vec<SessionMessageUpdatedPayload>) {
         // Register all members of merged turns before following any replies.
         // Provider reads are serialized off the startup path.
-        if !pending.is_empty() {
-            let service = std::sync::Arc::clone(self);
+        if !pending.is_empty()
+            && let Some(service) = self.own.upgrade()
+        {
             tokio::spawn(async move {
                 let mut remaining = pending
                     .into_iter()
@@ -173,7 +181,7 @@ impl SessionMessageService {
                 while !remaining.is_empty() {
                     let mut changes = service.terminal_changes();
                     let mut delivered = Vec::new();
-                    let mut awaiting_terminal = Vec::new();
+                    let mut awaiting_evidence = Vec::new();
                     for (mut send, message) in remaining {
                         if matches!(
                             send.state,
@@ -192,7 +200,7 @@ impl SessionMessageService {
                             {
                                 None => return,
                                 Some(Ok(true)) => {
-                                    awaiting_terminal.push((send, message));
+                                    awaiting_evidence.push((send, message));
                                     continue;
                                 }
                                 Some(Ok(false)) => {}
@@ -209,7 +217,7 @@ impl SessionMessageService {
                                                 | SessionMessageState::Queued
                                         )
                                     {
-                                        awaiting_terminal.push((send, message));
+                                        awaiting_evidence.push((send, message));
                                     }
                                     continue;
                                 }
@@ -231,7 +239,7 @@ impl SessionMessageService {
                     for send in delivered {
                         service.follow_answer(send);
                     }
-                    remaining = awaiting_terminal;
+                    remaining = awaiting_evidence;
                     if remaining.is_empty()
                         || service
                             .stop
@@ -244,13 +252,10 @@ impl SessionMessageService {
                 }
             });
         }
-        self.recover_deliveries().await?;
-        self.arm_reminders().await;
-        Ok(())
     }
 
     // A normal send never goes back through dispatch here.
-    // True means the original terminal is awaiting a future availability reading.
+    // True means a terminal or a held reminder is waiting for fresh delivery evidence.
     async fn recheck(
         &self,
         send: &mut SessionMessageUpdatedPayload,
@@ -266,6 +271,7 @@ impl SessionMessageService {
             .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
         let mut opening = None;
         let mut receipt = None;
+        let mut reminder = None;
         if !send.is_terminal_target {
             if (self.directory.read_damaged_from_sequence)(&target).is_some() {
                 return Ok(false);
@@ -294,7 +300,16 @@ impl SessionMessageService {
                     });
                 }
                 SessionMessageState::NotDelivered => receipt = Some(SessionMessageReceipt::Absent),
-                SessionMessageState::Sent | SessionMessageState::Held => {}
+                SessionMessageState::Sent => {
+                    // Codex can hold a reminder until a tool boundary without having
+                    // written it yet. A still-running turn cannot prove absence.
+                    if context.source == MessageSource::Hosted(target)
+                        && matches!(row.content, Some(SessionMessageKind::Reminder { .. }))
+                    {
+                        reminder = Some(self.log.change_count(&target));
+                    }
+                }
+                SessionMessageState::Held => {}
                 SessionMessageState::Refused => {
                     let reading = SessionMessageReading::Refused {
                         message_id,
@@ -355,19 +370,38 @@ impl SessionMessageService {
         }
         let receipt = match receipt {
             Some(receipt) => receipt,
-            None => {
-                self.provider_receipt(&context, message, id, opening)
-                    .await?
-            }
+            None => match self.provider_receipt(&context, message, id, opening).await {
+                Ok(receipt) => receipt,
+                Err(error) if reminder.is_some() => {
+                    tracing::warn!(
+                        error = &RedactedError::new(&error) as &(dyn std::error::Error + 'static),
+                        "could not confirm a reminder after restart"
+                    );
+                    SessionMessageReceipt::Unconfirmed
+                }
+                Err(error) => return Err(error),
+            },
         };
         if let SessionMessageReceipt::Awaiting(changed) = receipt {
             changes.push(changed);
             return Ok(true);
         }
-        if send.is_terminal_target && matches!(receipt, SessionMessageReceipt::Unconfirmed) {
-            return Ok(true);
+        if matches!(receipt, SessionMessageReceipt::Unconfirmed) {
+            if let Some(mut changed) = reminder {
+                changes.push(Box::pin(async move {
+                    let _closed = changed.changed().await;
+                }));
+                return Ok(true);
+            }
+            return Ok(send.is_terminal_target);
         }
-        let Some(reading) = receipt.reading(message_id, message) else {
+        // Only a verified absence in the original provider's history can give back
+        // this claim. The ordinary queue owns pause, writer checks and the same id.
+        let reading = if reminder.is_some() && matches!(receipt, SessionMessageReceipt::Absent) {
+            SessionMessageReading::GivenBack { message_id }
+        } else if let Some(reading) = receipt.reading(message_id, message) {
+            reading
+        } else {
             return Ok(false);
         };
         let Some(change) = self.states.read(&reading, Some(send)) else {

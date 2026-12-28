@@ -68,6 +68,7 @@ use crate::driver::ports::{
 };
 use crate::driver::registry::ProviderRegistry;
 use crate::driver::session_control::{SessionToolServer, SubagentDefinition};
+use crate::driver::session_messages::SessionMessageDelivery;
 use crate::driver::session_pack::{
     NativeAgentRead, SessionPackSource, SessionPacks, SkillPack, SkillPreparation,
 };
@@ -619,6 +620,14 @@ impl MessageGivenBackListener for RecordedQueue {
 }
 
 impl SessionMessageReadingPublisher for RecordedQueue {
+    fn held_reminder(
+        &self,
+        _: SessionId,
+        _: QueueItemId,
+    ) -> BoxFuture<'_, Result<Option<SessionMessageDelivery>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn verify_webhook(
         &self,
         _: crate::port::session_message_reading_publisher::WebhookHandoff,

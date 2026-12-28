@@ -523,6 +523,7 @@ impl SessionPurge {
             .await?;
         if let Some(service) = messages {
             service.forget_sender_notes(session_id);
+            service.arm_reminders().await;
         }
         deps.recovery.mark_session_deleted(&session_id);
         // A name left behind only makes a later start read it and settle nothing.

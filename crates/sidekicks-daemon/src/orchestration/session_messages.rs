@@ -5,9 +5,12 @@ use std::sync::{Arc, Weak};
 
 use sidekicks_artifact::staging::StagedAttachmentStore;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageState;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::session_messages::SessionMessageDelivery;
 use sidekicks_provider::port::run_state_publisher::RunStatePublisher;
 use sidekicks_provider::port::session_message_reading_publisher::{
     DeliveryBoundary, DeliveryNotes, NoteSubmission, SessionInboxMessage, SessionInboxRoute,
@@ -68,7 +71,7 @@ pub(crate) struct SessionMessageService {
     /// Refreshes both sessions' previews after a message changes.
     pub(crate) list_feed: Arc<SessionListFeed>,
     /// Serialize sends and their receipt checks through admission, never through a local wait.
-    pub(crate) submissions: KeyedLock<sidekicks_contracts::run::queue::QueueItemId>,
+    pub(crate) submissions: KeyedLock<QueueItemId>,
     /// Orders handoffs, pause changes and queue drains for the same sessions.
     pub(crate) deliveries: KeyedLock<SessionId>,
     open_sessions: Arc<OpenSessions>,
@@ -242,15 +245,23 @@ impl SessionMessageService {
 }
 
 impl SessionMessageReadingPublisher for SessionMessageService {
+    fn held_reminder(
+        &self,
+        session_id: SessionId,
+        id: QueueItemId,
+    ) -> futures::future::BoxFuture<'_, Result<Option<SessionMessageDelivery>, DriverError>> {
+        Box::pin(async move {
+            self.read_reminder(session_id, id)
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))
+        })
+    }
+
     fn verify_webhook(
         &self,
         handoff: sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff,
-    ) -> futures::future::BoxFuture<
-        '_,
-        Result<bool, sidekicks_provider::driver::contract::error::DriverError>,
-    > {
+    ) -> futures::future::BoxFuture<'_, Result<bool, DriverError>> {
         Box::pin(async move {
-            use sidekicks_provider::driver::contract::error::DriverError;
             let session_id = handoff.session_id;
             let allowed = self
                 .verify_destination(handoff)
@@ -273,20 +284,13 @@ impl SessionMessageReadingPublisher for SessionMessageService {
         &self,
         session_id: SessionId,
         message: Option<SessionInboxMessage>,
-    ) -> futures::future::BoxFuture<
-        '_,
-        Result<SessionInboxRoute, sidekicks_provider::driver::contract::error::DriverError>,
-    > {
+    ) -> futures::future::BoxFuture<'_, Result<SessionInboxRoute, DriverError>> {
         Box::pin(async move {
             self.stop
                 .run_until_cancelled(self.receive_inbox(session_id, message))
                 .await
                 .unwrap_or(Ok(SessionInboxRoute::Consumed))
-                .map_err(|error| {
-                    sidekicks_provider::driver::contract::error::DriverError::Internal(Box::new(
-                        error,
-                    ))
-                })
+                .map_err(|error| DriverError::Internal(Box::new(error)))
         })
     }
 
@@ -298,10 +302,7 @@ impl SessionMessageReadingPublisher for SessionMessageService {
         &self,
         session_id: SessionId,
         submission: NoteSubmission,
-    ) -> futures::future::BoxFuture<
-        '_,
-        Result<Option<DeliveryNotes<'_>>, sidekicks_provider::driver::contract::error::DriverError>,
-    > {
+    ) -> futures::future::BoxFuture<'_, Result<Option<DeliveryNotes<'_>>, DriverError>> {
         Box::pin(self.claim_notes(session_id, submission))
     }
 

@@ -1,18 +1,29 @@
 //! One wall-clock timer covers reminders across sessions, including overdue notes on restart.
 
+use std::error::Error;
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use futures::future::BoxFuture;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::driver::session_messages::SessionMessageKind;
+use sidekicks_ipc::redaction::RedactedError;
+use sidekicks_provider::driver::session_messages::{
+    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageTarget,
+};
+use sidekicks_provider::port::session_message_reading_publisher::{
+    SessionMessageReading, SessionMessageReadingPublisher,
+};
 use sidekicks_session::messaging::SessionMessagingError;
+use sidekicks_session::messaging::paused_queue::{MessageSource, read_open_send};
 use sidekicks_std::scheduler::armed_instant::{ArmedInstant, InstantJob};
+use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::SessionMessageService;
+use super::send::SessionSendError;
 
 impl SessionMessageService {
     /// Persist before rearming, so an interruption between the two loses no reminder.
@@ -27,7 +38,62 @@ impl SessionMessageService {
         Ok(())
     }
 
-    pub(super) async fn arm_reminders(self: &Arc<Self>) {
+    // The driver may reach a boundary before its handoff has returned. The same
+    // delivery gate orders this read after the transfer from the queue to the open send.
+    pub(super) async fn read_reminder(
+        &self,
+        session: SessionId,
+        id: QueueItemId,
+    ) -> Result<Option<SessionMessageDelivery>, SessionSendError> {
+        let _hold = self.deliveries.acquire(session).await;
+        let key = id.to_string();
+        let Some(context) = self.states.context(&key) else {
+            return Ok(None);
+        };
+        let source = MessageSource::Hosted(session);
+        if self.stop.is_cancelled()
+            || context.source != source
+            || context.target_session_id != session
+            || !self.accepting(session).await?
+        {
+            return Ok(None);
+        }
+        if self.paused(session).await? || !self.can_drain(session, source).await? {
+            self.publish(SessionMessageReading::GivenBack { message_id: key });
+            return Ok(None);
+        }
+        self.directory
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let Some((_, send)) = read_open_send(reader, &key)? else {
+                    return Ok(None);
+                };
+                let Some(kind @ SessionMessageKind::Reminder { .. }) = send.content else {
+                    return Err(SessionSendError::Denied);
+                };
+                if send.message_id != key
+                    || send.receiver_conversation != context.selected_conversation
+                    || send.target_session_id != session
+                    || send.source_session_id != source.address()
+                    || send.sender_origin != source.origin()
+                    || send.is_terminal_target
+                {
+                    return Err(SessionSendError::Denied);
+                }
+                Ok(Some(SessionMessageDelivery {
+                    target: SessionMessageTarget::Hosted(session),
+                    sender: SessionMessageSender::Session(session),
+                    sender_name: send.source_name,
+                    message_id: id,
+                    attachments: send.attachments,
+                    kind,
+                }))
+            })
+            .await
+    }
+
+    /// Refresh after a committed schedule change, including a session purge.
+    pub(crate) async fn arm_reminders(self: &Arc<Self>) {
         let _arming = self.arming.lock().await;
         match self.reminders.earliest_due().await {
             Ok(next) => ArmedInstant::arm(
@@ -36,7 +102,14 @@ impl SessionMessageService {
                     SystemTime::from(due.timestamp().expect("a stored reminder has a time"))
                 }),
             ),
-            Err(error) => ArmedInstant::retry_while_empty(self, &error),
+            Err(error) => {
+                tracing::warn!(
+                    error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                    "could not refresh the next reminder"
+                );
+                // A later job cannot cover an earlier reminder that just committed.
+                ArmedInstant::schedule_retry_after_failure(self);
+            }
         }
     }
 }
@@ -82,9 +155,7 @@ impl InstantJob for SessionMessageService {
                         .arrive(
                             due.session_id,
                             false,
-                            sidekicks_session::messaging::paused_queue::MessageSource::Hosted(
-                                due.session_id,
-                            ),
+                            MessageSource::Hosted(due.session_id),
                             "Reminder".into(),
                             message,
                             due.id.message_id(),

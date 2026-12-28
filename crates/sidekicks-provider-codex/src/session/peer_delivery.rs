@@ -17,6 +17,7 @@ use futures::FutureExt as _;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
     RunOpening, RunOpeningItem, StartRunParams,
@@ -181,11 +182,33 @@ enum HeldPlace {
     Last,
 }
 
-type CodexHeldMessage = Arc<SessionMessageDelivery>;
+// A held reminder can be arbitrarily long. The daemon has already committed
+// its complete text under this id, including both original times.
+enum CodexHeldMessage {
+    Reminder(QueueItemId),
+    Delivery(Arc<SessionMessageDelivery>),
+}
+
+impl CodexHeldMessage {
+    fn new(message: Arc<SessionMessageDelivery>) -> Self {
+        if matches!(message.kind, SessionMessageKind::Reminder { .. }) {
+            Self::Reminder(message.message_id)
+        } else {
+            Self::Delivery(message)
+        }
+    }
+
+    fn id(&self) -> QueueItemId {
+        match self {
+            Self::Reminder(id) => *id,
+            Self::Delivery(message) => message.message_id,
+        }
+    }
+}
 
 #[derive(Clone)]
 enum IdleTurn {
-    Message(CodexHeldMessage),
+    Message(Arc<SessionMessageDelivery>),
     Approval(Arc<IdleApproval>),
 }
 
@@ -224,7 +247,11 @@ impl CodexPeerDelivery {
             return Ok(SessionMessageSent::Queued);
         }
         if is_behind_held {
-            self.hold(session_id, VecDeque::from([message]), HeldPlace::Last);
+            self.hold(
+                session_id,
+                VecDeque::from([CodexHeldMessage::new(message)]),
+                HeldPlace::Last,
+            );
             return Ok(SessionMessageSent::Sent);
         }
         match self
@@ -237,10 +264,43 @@ impl CodexPeerDelivery {
                 Ok(SessionMessageSent::Queued)
             }
             Err(CodexError::SessionTurnInFlight { .. }) => {
-                self.hold(session_id, VecDeque::from([message]), HeldPlace::Last);
+                self.hold(
+                    session_id,
+                    VecDeque::from([CodexHeldMessage::new(message)]),
+                    HeldPlace::Last,
+                );
                 Ok(SessionMessageSent::Sent)
             }
             Err(error) => Err(error.into()),
+        }
+    }
+
+    // A disappeared claim cannot be delivered. A failed read leaves the reminder
+    // unhanded, so it can return to its original queue.
+    async fn resolve_held(
+        &self,
+        session: SessionId,
+        held: CodexHeldMessage,
+    ) -> Option<Arc<SessionMessageDelivery>> {
+        match held {
+            CodexHeldMessage::Delivery(message) => Some(message),
+            CodexHeldMessage::Reminder(id) => {
+                let readings = self.dependencies.readings.port()?;
+                match readings.held_reminder(session, id).await {
+                    Ok(message) => message.map(Arc::new),
+                    Err(error) => {
+                        tracing::warn!(
+                            %session, %id,
+                            error = &RedactedError::new(&error) as &(dyn Error + 'static),
+                            "could not read a held reminder"
+                        );
+                        self.publish(SessionMessageReading::GivenBack {
+                            message_id: id.to_string(),
+                        });
+                        None
+                    }
+                }
+            }
         }
     }
 
@@ -254,7 +314,10 @@ impl CodexPeerDelivery {
         }
         let delivery = Arc::clone(self);
         self.dependencies.tasks.spawn(async move {
-            while let Some(message) = held.pop_front() {
+            while let Some(item) = held.pop_front() {
+                let Some(message) = delivery.resolve_held(session_id, item).await else {
+                    continue;
+                };
                 let sent = &delivery.dependencies.sent;
                 sent.track(session_id, run_id, Arc::clone(&message), false);
                 let steered = delivery.deliver_to_run(run_id, &message).await;
@@ -268,7 +331,7 @@ impl CodexPeerDelivery {
                     continue;
                 }
                 if matches!(error, DriverError::SteerTurnEnded(_)) {
-                    held.push_front(message);
+                    held.push_front(CodexHeldMessage::new(message));
                     delivery.hold(session_id, held, HeldPlace::First);
                     return;
                 }
@@ -289,7 +352,7 @@ impl CodexPeerDelivery {
         self.give_back(taken);
     }
 
-    /// Retire the closed process and return unsent tasks to their original queue.
+    /// Retire the closed process and return unsent tasks and reminders to their queue.
     pub(crate) fn forget_session(&self, session_id: SessionId) {
         self.dependencies.sent.forget_session(session_id);
         let held = lock(&self.held)
@@ -302,14 +365,18 @@ impl CodexPeerDelivery {
     // result. The daemon can resume that result when the original route returns.
     fn release_unhanded(&self, held: VecDeque<CodexHeldMessage>) {
         for message in held {
-            let message_id = message.message_id.to_string();
-            self.publish(
-                if matches!(message.target, SessionMessageTarget::Caller { .. }) {
-                    SessionMessageReading::GivenBack { message_id }
-                } else {
-                    SessionMessageReading::NotDelivered { message_id }
-                },
-            );
+            let message_id = message.id().to_string();
+            let return_to_queue = match message {
+                CodexHeldMessage::Reminder(_) => true,
+                CodexHeldMessage::Delivery(message) => {
+                    matches!(message.target, SessionMessageTarget::Caller { .. })
+                }
+            };
+            self.publish(if return_to_queue {
+                SessionMessageReading::GivenBack { message_id }
+            } else {
+                SessionMessageReading::NotDelivered { message_id }
+            });
         }
     }
 
@@ -317,7 +384,7 @@ impl CodexPeerDelivery {
     fn give_back(&self, messages: VecDeque<CodexHeldMessage>) {
         for message in messages {
             self.publish(SessionMessageReading::GivenBack {
-                message_id: message.message_id.to_string(),
+                message_id: message.id().to_string(),
             });
         }
     }
@@ -396,7 +463,13 @@ impl CodexPeerDelivery {
             }
             (first, is_more_held)
         };
-        let Some(message) = first else {
+        let Some(first) = first else {
+            return;
+        };
+        let Some(message) = self.resolve_held(session_id, first).await else {
+            if is_more_held {
+                self.hold(session_id, VecDeque::new(), HeldPlace::Last);
+            }
             return;
         };
         match self
@@ -406,7 +479,11 @@ impl CodexPeerDelivery {
             Ok(_run_id) if is_more_held => self.hold(session_id, VecDeque::new(), HeldPlace::Last),
             Ok(_run_id) => {}
             Err(CodexError::SessionTurnInFlight { .. }) => {
-                self.hold(session_id, VecDeque::from([message]), HeldPlace::First);
+                self.hold(
+                    session_id,
+                    VecDeque::from([CodexHeldMessage::new(message)]),
+                    HeldPlace::First,
+                );
             }
             Err(error) => {
                 self.publish_unhanded(message.message_id, error.into());

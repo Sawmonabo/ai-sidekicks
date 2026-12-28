@@ -16,6 +16,7 @@ use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 
+use super::CodexHeldMessage;
 use crate::messages::{CODEX_TURN_FAILED_UNNAMED_NOTICE, compose_codex_wake_up_text};
 use crate::session::state::CodexSessionRecord;
 
@@ -28,7 +29,7 @@ pub(crate) struct CodexPeerMessages {
 
 struct HandedMessage {
     run_id: RunId,
-    message: Arc<SessionMessageDelivery>,
+    message: CodexHeldMessage,
     hand: Hand,
 }
 
@@ -71,7 +72,7 @@ impl CodexPeerMessages {
             (session_id, message.message_id),
             HandedMessage {
                 run_id,
-                message,
+                message: CodexHeldMessage::new(message),
                 hand: if opens_turn {
                     Hand::Opening
                 } else {
@@ -133,6 +134,13 @@ impl CodexPeerMessages {
         }) = lock(&self.sent).remove(&(session_id, message_id))
         else {
             return false;
+        };
+        let CodexHeldMessage::Delivery(message) = message else {
+            self.publish(SessionMessageReading::Delivered {
+                message_id: message_id.to_string(),
+                turn_record: None,
+            });
+            return true;
         };
         let opens_turn = hand == Hand::Opening;
         let peer_turn_number = record

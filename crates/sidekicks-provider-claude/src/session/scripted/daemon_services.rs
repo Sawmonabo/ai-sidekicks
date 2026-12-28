@@ -50,6 +50,7 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnProcess, HelperReservation, NativeHelperStart,
 };
 use sidekicks_provider::driver::session_control::SessionToolServer;
+use sidekicks_provider::driver::session_messages::SessionMessageDelivery;
 use sidekicks_provider::driver::test_registry::new_agent_id;
 use sidekicks_provider::port::permission_ask::{
     PermissionAskPort, ProviderPermissionAsk, ProviderPermissionAskWithdrawal,
@@ -355,6 +356,14 @@ impl MessageTakenListener for RecordingPorts {
 }
 
 impl SessionMessageReadingPublisher for RecordingPorts {
+    fn held_reminder(
+        &self,
+        _: SessionId,
+        _: QueueItemId,
+    ) -> BoxFuture<'_, Result<Option<SessionMessageDelivery>, DriverError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn verify_webhook(
         &self,
         _: sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff,

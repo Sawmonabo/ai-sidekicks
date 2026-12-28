@@ -127,7 +127,8 @@ pub(crate) struct ClaudeHostedMessages {
 
 struct Sent {
     session_id: SessionId,
-    delivery: SessionMessageDelivery,
+    // A reminder only needs its receipt. The daemon owns its unbounded text.
+    delivery: Option<Box<SessionMessageDelivery>>,
 }
 
 /// A turn's arrivals before its run opens, and the answer owed to its opening messages.
@@ -147,7 +148,8 @@ impl ClaudeHostedMessages {
             delivery.message_id.to_string(),
             Sent {
                 session_id,
-                delivery: delivery.clone(),
+                delivery: (!matches!(delivery.kind, SessionMessageKind::Reminder { .. }))
+                    .then(|| Box::new(delivery.clone())),
             },
         );
     }
@@ -183,10 +185,12 @@ impl ClaudeHostedMessages {
                 .get(id)
                 .filter(|sent| sent.session_id == arrival.session_id);
             if arrival.is_turn_start
-                && !sent.is_some_and(|sent| {
-                    matches!(&sent.delivery.sender, SessionMessageSender::Session(_))
-                        && matches!(&sent.delivery.kind, SessionMessageKind::Message { .. })
-                })
+                && !sent
+                    .and_then(|sent| sent.delivery.as_ref())
+                    .is_some_and(|delivery| {
+                        matches!(&delivery.sender, SessionMessageSender::Session(_))
+                            && matches!(&delivery.kind, SessionMessageKind::Message { .. })
+                    })
             {
                 turn.mixed_opening = true;
             }
@@ -221,24 +225,30 @@ impl ClaudeHostedMessages {
             ids.push(arrival.message_id.clone());
         }
         let mut arrivals = Vec::new();
+        let mut arrival = arrival;
+        let body = arrival.body.take();
         for id in ids {
             let mut item = arrival.clone();
             item.message_id.clone_from(&id);
-            if let Some(sent) = take_for(&mut pending, arrival.session_id, &id) {
-                item.attachments = sent.delivery.attachments;
-                let answers = sent.delivery.sender.session_id().is_some();
+            let sent = take_for(&mut pending, arrival.session_id, &id);
+            if !matches!(sent, Some(Sent { delivery: None, .. })) {
+                item.body.clone_from(&body);
+            }
+            if let Some(delivery) = sent.and_then(|sent| sent.delivery) {
+                item.attachments = delivery.attachments;
+                let answers = delivery.sender.session_id().is_some();
                 if let SessionMessageSender::External {
                     address,
                     message_id,
-                } = sent.delivery.sender
+                } = delivery.sender
                 {
                     item.from = address;
-                    item.from_name = Some(sent.delivery.sender_name);
+                    item.from_name = Some(delivery.sender_name);
                     item.from_session = None;
                     item.sender_message_id = Some(message_id);
                     item.sender_process_id = None;
                 }
-                match sent.delivery.kind {
+                match delivery.kind {
                     SessionMessageKind::Message {
                         body, hop_chain, ..
                     } => {
