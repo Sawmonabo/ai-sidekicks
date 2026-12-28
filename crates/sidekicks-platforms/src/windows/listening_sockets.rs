@@ -22,7 +22,7 @@ use crate::{ListeningSocket, pin_process_for_inspection, read_program_path};
 #[derive(PartialEq, Eq)]
 pub(crate) enum Owner {
     /// A Windows component that carries a guest's loopback socket.
-    Relay,
+    Relay(u32),
     /// A Windows process that cannot be identified as a WSL relay.
     Other,
     /// No Windows listener, including with mirrored networking.
@@ -32,6 +32,17 @@ pub(crate) enum Owner {
 /// Looks up the owner before dialing, including other accounts and wildcard binds. Unknown
 /// processes never authorize sending page data to a Windows listener.
 pub(crate) fn owner(address: SocketAddr) -> io::Result<Owner> {
+    // The IPv6 owner table does not say whether a wildcard also accepts IPv4.
+    // Neither it nor a mapped bind can prove a direct IPv4 route.
+    if address.is_ipv4()
+        && table(true)?.iter().any(|listener| {
+            let bound = listener.address;
+            bound.port() == address.port()
+                && (bound.ip().is_unspecified() || bound.ip().to_canonical() == address.ip())
+        })
+    {
+        return Ok(Owner::Other);
+    }
     let mut found = Owner::None;
     for listener in table(address.is_ipv6())? {
         let bound = listener.address;
@@ -41,10 +52,12 @@ pub(crate) fn owner(address: SocketAddr) -> io::Result<Owner> {
         let Some(process) = pin_process_for_inspection(listener.process_id)? else {
             return Ok(Owner::Other);
         };
-        if !read_program_path(&process)?.is_some_and(|path| is_relay(&path)) {
+        if matches!(found, Owner::Relay(id) if id != listener.process_id)
+            || !read_program_path(&process)?.is_some_and(|path| is_relay(&path))
+        {
             return Ok(Owner::Other);
         }
-        found = Owner::Relay;
+        found = Owner::Relay(listener.process_id);
     }
     Ok(found)
 }

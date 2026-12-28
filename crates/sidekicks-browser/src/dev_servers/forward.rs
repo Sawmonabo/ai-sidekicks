@@ -9,6 +9,7 @@ use std::sync::{Arc, Weak};
 use sidekicks_contracts::place::WslPlace;
 use sidekicks_platforms::Spawner;
 use sidekicks_platforms::wsl;
+use sidekicks_platforms::wsl::loopback::NetworkingMode;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -50,6 +51,7 @@ impl Forwards {
         &self,
         place: Option<&WslPlace>,
         endpoint: Endpoint,
+        mode: Option<NetworkingMode>,
         spawner: &Spawner,
         stop: &CancellationToken,
     ) -> io::Result<Arc<Route>> {
@@ -73,18 +75,23 @@ impl Forwards {
             return Ok(Arc::clone(route));
         }
         let ended = wsl::server_disconnect(spawner, place).ok_or(io::ErrorKind::NotConnected)?;
-        let occupied = active.iter().any(|(other, route)| {
-            other != &key
-                && route
-                    .upgrade()
-                    .is_some_and(|route| route.address == endpoint.loopback() && route.running())
-        });
+        let occupied = active
+            .iter()
+            .filter_map(|(other, route)| {
+                let route = route.upgrade()?;
+                (other != &key && route.running()).then_some(route.address)
+            })
+            .collect();
         let mut route = Route {
             address: endpoint.loopback(),
             endpoint,
             task: None,
         };
-        if let Some(listener) = endpoint.reserve_forward(occupied).await? {
+        let listener = endpoint.reserve_forward(&occupied, mode).await?;
+        if ended.is_cancelled() {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        if let Some(listener) = listener {
             route.address = listener.local_addr()?;
             let stop = stop.clone();
             let spawner = spawner.clone();
@@ -104,7 +111,7 @@ impl Forwards {
                 }
             }));
         } else if let Some(route) = existing {
-            // Keep the same weak entry for all pages using the verified native relay.
+            // Keep the same weak entry for all pages using WSL's verified route.
             return Ok(route);
         }
         let route = Arc::new(route);

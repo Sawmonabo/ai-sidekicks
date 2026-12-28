@@ -163,6 +163,7 @@ impl Guest {
             }
             sidekicks_browser::dev_servers::ReadListeners::SERVICE => {
                 sidekicks_browser::dev_servers::serve(
+                    &self.spawner,
                     arguments,
                     stream,
                     sidekicks_shell::wsl::shell_process_ids,

@@ -13,6 +13,37 @@ use super::channel::StreamKind;
 use super::{Operation, WslStream};
 use crate::Spawner;
 
+/// A running guest's networking mode for which Windows can verify a direct route.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum NetworkingMode {
+    /// WSL carries connections through a relay listening on Windows.
+    Nat,
+    /// The VM shares loopback with Windows, except where listeners conflict.
+    Mirrored,
+}
+
+impl NetworkingMode {
+    /// Query the current guest only. An unavailable reading requires a dedicated forward.
+    pub async fn guest(spawner: &Spawner) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        match crate::linux::loopback_listener::networking_mode(spawner).await {
+            Ok(mode) => mode,
+            Err(error) => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    "Could not confirm WSL's networking mode"
+                );
+                None
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = spawner;
+            None
+        }
+    }
+}
+
 /// Native discovery is limited to loopback. Only the guest can additionally
 /// admit a socket bound to an actual interface of that distribution.
 #[derive(Default)]
@@ -97,28 +128,30 @@ impl Endpoint {
         }
     }
 
-    /// Only a guest loopback socket can use WSL's own relay. A guest-only
-    /// interface always requires a distinct Windows listener.
+    /// Only an unclaimed loopback socket in a known mode can use WSL's route.
+    /// Fail if Windows cannot reserve a listener for an unconfirmed route.
     pub async fn reserve_forward(
         self,
-        occupied: bool,
+        occupied: &HashSet<SocketAddr>,
+        mode: Option<NetworkingMode>,
     ) -> io::Result<Option<tokio::net::TcpListener>> {
         #[cfg(windows)]
         {
             crate::windows::loopback_listener::reserve_forward(
                 self.loopback(),
-                !occupied && self.address.ip().is_loopback(),
+                occupied,
+                mode.filter(|_| self.address.ip().is_loopback()),
             )
             .await
         }
         #[cfg(not(windows))]
         {
-            let _ = occupied;
+            let _ = (occupied, mode);
             Err(io::ErrorKind::Unsupported.into())
         }
     }
 
-    /// Do not boot a distribution. Unlike discovery, an active connection keeps it running.
+    /// Do not boot a distribution. An active connection keeps it running.
     pub async fn connect(self, spawner: &Spawner, place: &WslPlace) -> io::Result<WslStream> {
         let channel =
             super::client::live_channel(spawner, place).ok_or(io::ErrorKind::NotConnected)?;

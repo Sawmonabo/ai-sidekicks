@@ -13,10 +13,10 @@ use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_contracts::wire::integer::Port;
 use sidekicks_contracts::wire::text::NonEmptyText;
 pub(super) use sidekicks_platforms::wsl::loopback::Endpoint;
-use sidekicks_platforms::wsl::loopback::ListenerAddresses;
+use sidekicks_platforms::wsl::loopback::{ListenerAddresses, NetworkingMode};
 use sidekicks_platforms::wsl::{Operation, WslStream};
 use sidekicks_platforms::{
-    ParentProcess, PathRules, pin_process_for_inspection, read_listening_sockets,
+    ParentProcess, PathRules, Spawner, pin_process_for_inspection, read_listening_sockets,
     read_parent_process, read_process_arguments, read_process_working_folder,
 };
 
@@ -26,13 +26,15 @@ use super::shared::Listener;
 #[derive(Serialize, Deserialize)]
 pub struct ReadListeners {
     pub(super) scopes: Vec<Scope>,
-    pub(super) ports: HashSet<Port>,
+    /// Observations include shared ports. Only a page opening needs a network route.
+    pub(super) observing: Option<HashSet<Port>>,
 }
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Scan {
     pub(super) groups: Vec<Vec<Candidate>>,
     pub(super) listeners: Vec<Listener>,
+    pub(super) networking: Option<NetworkingMode>,
 }
 
 impl Operation for ReadListeners {
@@ -80,6 +82,7 @@ impl Candidate {
 
 /// Answers a distribution request using that distribution's process tree and network namespace.
 pub async fn serve(
+    spawner: &Spawner,
     arguments: serde_json::Value,
     mut stream: WslStream,
     shell_process_ids: fn(&[TerminalId]) -> Vec<u32>,
@@ -88,12 +91,30 @@ pub async fn serve(
     for scope in &mut query.scopes {
         scope.roots.extend(shell_process_ids(&scope.terminals));
     }
-    stream.reply(&query.read(true).await?).await
+    let opening = query.observing.is_none();
+    let mut scan = query.read(true).await?;
+    if opening
+        && scan
+            .groups
+            .iter()
+            .flatten()
+            .any(|candidate| candidate.endpoint.address.ip().is_loopback())
+    {
+        scan.networking = NetworkingMode::guest(spawner).await;
+    }
+    stream.reply(&scan).await
 }
 
 type Probes = HashMap<Endpoint, Option<bool>>;
 
 impl ReadListeners {
+    /// Only observations can request shared listeners outside a project.
+    pub(super) fn observes(&self, port: Port) -> bool {
+        self.observing
+            .as_ref()
+            .is_some_and(|ports| ports.contains(&port))
+    }
+
     /// Reads one local process table and probes each new project listener once.
     pub(super) async fn read(self, guest: bool) -> io::Result<Scan> {
         let (mut scan, mut probes) = tokio::task::spawn_blocking(move || {
@@ -155,7 +176,7 @@ impl ReadListeners {
             .iter()
             .filter_map(|socket| {
                 let port = Port::new(socket.address.port())?;
-                self.ports.contains(&port).then_some(socket.process_id)
+                self.observes(port).then_some(socket.process_id)
             })
             .collect();
         for socket in sockets {
@@ -186,7 +207,7 @@ impl ReadListeners {
                     }
                 }
             });
-            if self.ports.contains(&port)
+            if self.observes(port)
                 && Endpoint::shared_address(address)
                 && owner.as_ref().is_none_or(|owner| !owner.relay)
             {
@@ -256,7 +277,14 @@ impl ReadListeners {
             });
             group.dedup_by_key(|row| row.endpoint);
         }
-        Ok((Scan { groups, listeners }, probes))
+        Ok((
+            Scan {
+                groups,
+                listeners,
+                networking: None,
+            },
+            probes,
+        ))
     }
 }
 

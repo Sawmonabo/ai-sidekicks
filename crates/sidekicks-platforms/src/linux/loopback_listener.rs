@@ -1,9 +1,50 @@
-//! A native wildcard-port check for the Linux IPv4 loopback listener's retry.
+//! Native loopback ownership and the effective networking mode of a WSL guest.
 
 use std::io;
 use std::net::Ipv4Addr;
+use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::net::TcpSocket;
+use tokio::process::Command;
+
+use crate::wsl::loopback::NetworkingMode;
+use crate::{Spawner, start_child_tree};
+
+/// Ask WSL init for this VM's mode. Files edited since boot need not match the live VM.
+/// Return none for unsupported modes and fail on spawn, deadline or output errors.
+pub(crate) async fn networking_mode(spawner: &Spawner) -> io::Result<Option<NetworkingMode>> {
+    let mut child = spawner
+        .run(|| {
+            let mut command = Command::new("/bin/wslinfo");
+            command
+                .arg("--networking-mode")
+                .env_clear()
+                .current_dir("/")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            start_child_tree(command, std::process::id())
+        })
+        .await??;
+    let output = tokio::time::timeout(Duration::from_secs(1), child.wait_with_output(None, 64))
+        .await
+        .map_err(io::Error::from)
+        .and_then(|result| result.map_err(io::Error::other));
+    let output = match output {
+        Ok(output) if output.status.success() => output,
+        Ok(_) => return Ok(None),
+        Err(error) => {
+            child.end_tree().await?;
+            return Err(error);
+        }
+    };
+    Ok(match output.stdout.trim_ascii() {
+        b"nat" => Some(NetworkingMode::Nat),
+        b"mirrored" => Some(NetworkingMode::Mirrored),
+        _ => None,
+    })
+}
 
 /// Acquires a non-listening, exclusive bind on an alternate loopback address. A wildcard holder
 /// overlaps either alternate address, while a listener on only one can coexist with the other.

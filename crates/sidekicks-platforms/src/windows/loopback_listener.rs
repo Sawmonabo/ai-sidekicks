@@ -2,14 +2,19 @@
 //! bind takes its address for itself alone (`SO_EXCLUSIVEADDRUSE`) and none reuses one
 //! (`SO_REUSEADDR`), which on Windows lets a later socket bind a port another socket holds.
 
+use std::collections::HashSet;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::windows::io::AsRawSocket as _;
+use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpSocket};
 use windows_sys::Win32::Networking::WinSock::{
     SO_EXCLUSIVEADDRUSE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSAEACCES, WSAGetLastError, setsockopt,
 };
+
+use super::listening_sockets::{Owner, owner};
+use crate::wsl::loopback::NetworkingMode;
 
 /// How many connections the listener queues before it accepts them, as Tokio's own bind does.
 const LISTEN_BACKLOG: u32 = 1024;
@@ -89,46 +94,59 @@ fn bind_alone(address: SocketAddr) -> io::Result<TcpSocket> {
 /// Otherwise reserves the requested port, or the next free number in its family.
 pub(crate) async fn reserve_forward(
     address: SocketAddr,
-    allow_existing: bool,
+    occupied: &HashSet<SocketAddr>,
+    mode: Option<NetworkingMode>,
 ) -> io::Result<Option<TcpListener>> {
-    use std::time::Duration;
-
-    use super::listening_sockets::{Owner, owner};
-
     if !address.ip().is_loopback() || address.port() == 0 {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let read_owner = || tokio::task::spawn_blocking(move || owner(address));
-    let before = if allow_existing {
-        read_owner().await??
-    } else {
-        Owner::Other
-    };
-    // A mirrored socket can accept connections without any entry in the Windows TCP table.
-    // Never send data to a conflicting Windows program, even for a mirrored ignored port.
-    if before != Owner::Other
-        && tokio::time::timeout(
-            Duration::from_millis(300),
-            tokio::net::TcpStream::connect(address),
-        )
-        .await
-        .is_ok_and(|attempt| attempt.is_ok())
-        && read_owner().await?? == before
+    if let Some(mode) = mode
+        && !occupied.contains(&address)
     {
-        return Ok(None);
+        match direct_route(address, mode).await {
+            Ok(true) => return Ok(None),
+            Ok(false) => {}
+            Err(error) => tracing::debug!(
+                error = &error as &dyn std::error::Error,
+                "Could not confirm the owner of WSL's loopback route"
+            ),
+        }
     }
-    let mut candidate = address;
-    loop {
+    for port in address.port()..=u16::MAX {
+        let candidate = SocketAddr::new(address.ip(), port);
+        // Mirrored ports in use by another page may still be bindable on Windows.
+        if occupied.contains(&candidate) {
+            continue;
+        }
         match listen(candidate) {
             Ok(listener) => return Ok(Some(listener)),
             Err(error) if error.kind() == ErrorKind::AddrInUse => {
-                let Some(next) = candidate.port().checked_add(1) else {
-                    return Err(error);
-                };
-                candidate.set_port(next);
                 tokio::task::yield_now().await;
             }
             Err(error) => return Err(error),
         }
     }
+    Err(ErrorKind::AddrInUse.into())
+}
+
+async fn direct_route(address: SocketAddr, mode: NetworkingMode) -> io::Result<bool> {
+    const PROBE_WAIT: Duration = Duration::from_millis(300);
+    let read_owner = || tokio::task::spawn_blocking(move || owner(address));
+    let mut before = read_owner().await??;
+    if matches!(mode, NetworkingMode::Nat) && before == Owner::None {
+        // Discovery may have seen the bind before the relay learned about it.
+        tokio::time::sleep(PROBE_WAIT).await;
+        before = read_owner().await??;
+    }
+    // NAT needs the relay itself. Mirrored loopback has no Windows owner.
+    // Check even an ignored port and probe only the listener's actual family.
+    let expected = match mode {
+        NetworkingMode::Nat => matches!(before, Owner::Relay(_)),
+        NetworkingMode::Mirrored => before == Owner::None,
+    };
+    Ok(expected
+        && tokio::time::timeout(PROBE_WAIT, tokio::net::TcpStream::connect(address))
+            .await
+            .is_ok_and(|attempt| attempt.is_ok())
+        && read_owner().await?? == before)
 }

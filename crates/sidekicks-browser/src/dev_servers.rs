@@ -207,26 +207,23 @@ impl Discovery {
     ) -> io::Result<discovery::Scan> {
         let request = ReadListeners {
             scopes,
-            ports: observing.cloned().unwrap_or_default(),
+            observing: observing.cloned(),
         };
         let Some(place) = place else {
             return request.read(false).await;
         };
-        let scan: discovery::Scan = if observing.is_some() {
-            let Some(scan) = tokio::time::timeout(
-                Duration::from_secs(30),
-                wsl::request_if_running(&self.spawner, place, &request),
-            )
-            .await??
-            else {
-                return Ok(discovery::Scan {
-                    groups: vec![Vec::new(); request.scopes.len()],
-                    listeners: Vec::new(),
-                });
-            };
-            scan
-        } else {
-            wsl::request(&self.spawner, place, &request).await?
+        // An open, like a background scan, must not wake a distribution to check its ports.
+        let Some(scan): Option<discovery::Scan> = tokio::time::timeout(
+            Duration::from_secs(30),
+            wsl::request_if_running(&self.spawner, place, &request),
+        )
+        .await??
+        else {
+            return Ok(discovery::Scan {
+                groups: vec![Vec::new(); request.scopes.len()],
+                listeners: Vec::new(),
+                networking: None,
+            });
         };
         if scan.groups.len() != request.scopes.len()
             || scan
@@ -236,8 +233,7 @@ impl Discovery {
                 .any(|candidate| !candidate.valid())
             || scan.listeners.iter().any(|listener| {
                 !Endpoint::shared_address(listener.address)
-                    || Port::new(listener.address.port())
-                        .is_none_or(|port| !request.ports.contains(&port))
+                    || Port::new(listener.address.port()).is_none_or(|port| !request.observes(port))
             })
         {
             return Err(io::ErrorKind::InvalidData.into());
@@ -466,12 +462,8 @@ impl<L: PageLink + 'static> Browser<L> {
             .or_else(|| prior.and_then(|endpoint| Port::new(endpoint.address.port())))
             .unwrap_or(displayed);
         scope.requested.push(port);
-        let rows = discovery
-            .scan(place.as_ref(), vec![scope], None)
-            .await?
-            .groups
-            .pop()
-            .expect("one session");
+        let mut scan = discovery.scan(place.as_ref(), vec![scope], None).await?;
+        let rows = scan.groups.pop().expect("one session");
         let matching = rows.iter().filter(|candidate| {
             let local = candidate.endpoint.loopback();
             local.port() == port.get()
@@ -514,6 +506,7 @@ impl<L: PageLink + 'static> Browser<L> {
             .route(
                 place.as_ref(),
                 candidate.endpoint,
+                scan.networking,
                 &discovery.spawner,
                 &discovery.stop,
             )
