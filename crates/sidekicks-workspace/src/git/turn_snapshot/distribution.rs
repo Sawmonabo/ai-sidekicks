@@ -3,7 +3,7 @@
 
 use std::error::Error;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 
@@ -38,7 +38,7 @@ use super::source::CheckoutSource;
 use super::uncommitted_work::{RestoreTarget, TreeRunCaptures, put_back_uncommitted_work};
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::GitRunner;
-use crate::wsl::{Request, Work, distribution_place, require_absolute};
+use crate::wsl::{Request, Work, distribution_place, mounted, require_absolute};
 
 static RECORDER: OnceLock<CommandCaptureService> = OnceLock::new();
 
@@ -90,17 +90,6 @@ impl Location {
         require_absolute(&common)?;
         Ok((owner, common, self.lineage))
     }
-}
-
-fn mounted(data: &Path, owner: &Path) -> io::Result<PathBuf> {
-    if owner.as_os_str().is_empty()
-        || !owner
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-    {
-        return Err(io::Error::other("invalid snapshot owner folder"));
-    }
-    Ok(data.join(owner))
 }
 
 /// Work sent to the private snapshot service.

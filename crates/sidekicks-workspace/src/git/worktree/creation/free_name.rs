@@ -71,6 +71,14 @@ struct TakenNames {
     common_folder: PathBuf,
 }
 
+/// A transfer fills a fresh tree from a verified index, without checkout hooks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AddKind {
+    New,
+    Existing,
+    Transfer,
+}
+
 // What one `worktree add` did.
 enum AddOutcome {
     Made(MadeTree),
@@ -94,9 +102,9 @@ impl NameWalk<'_> {
         collision: NameCollision,
         base_ref: &GitRefName,
         row: &mut CreatingRow<'_>,
-        existing: bool,
+        kind: AddKind,
     ) -> Result<MadeTree, WorktreeCreationError> {
-        let collision = if existing {
+        let collision = if kind == AddKind::Existing {
             NameCollision::Refuse
         } else {
             collision
@@ -145,7 +153,7 @@ impl NameWalk<'_> {
                 },
             }
             match self
-                .add_worktree(name, base_ref, &common_folder, existing)
+                .add_worktree(name, base_ref, &common_folder, kind)
                 .await?
             {
                 AddOutcome::Made(tree) => return Ok(tree),
@@ -313,7 +321,7 @@ impl NameWalk<'_> {
         name: WorktreeName,
         base_ref: &GitRefName,
         common_folder: &Path,
-        existing: bool,
+        kind: AddKind,
     ) -> Result<AddOutcome, WorktreeCreationError> {
         if let Some(parent) = name.folder_path.parent() {
             disk::ensure_parent(self.git, self.place(), parent)
@@ -333,7 +341,7 @@ impl NameWalk<'_> {
                 .map_err(|failure| {
                     create_failed(WorktreeCreateFailureReason::GitInvocationFailed, failure)
                 })?;
-        let mut arguments = if existing {
+        let mut arguments = if kind == AddKind::Existing {
             if is_branch_new {
                 return Err(refused(WorktreeCreateFailureReason::BaseRefUnresolved));
             }
@@ -344,6 +352,9 @@ impl NameWalk<'_> {
                 &["worktree", "add", "-b", &name.branch_name],
             )
         };
+        if kind == AddKind::Transfer {
+            arguments.push("--no-checkout".into());
+        }
         let reason = mint_uuid_v7().to_string();
         arguments.extend([
             OsString::from("--lock"),
@@ -372,9 +383,15 @@ impl NameWalk<'_> {
         let base = CreationBase {
             commit: self.base_commit(base_ref).await?,
             created_branch: is_branch_new,
+            transfer: kind == AddKind::Transfer,
         };
         super::require_repository(self.git, self.mount).await?;
-        let added = self.git.run(self.place(), GitCall::write(arguments)).await;
+        let add = if base.transfer {
+            GitCall::read(arguments).with_environment("GIT_ALLOW_PROTOCOL", "")
+        } else {
+            GitCall::write(arguments)
+        };
+        let added = self.git.run(self.place(), add).await;
         let claim = disk::claim_added(
             self.git,
             self.place(),
@@ -575,7 +592,7 @@ mod tests {
                 name,
                 &CreationFixture::base_ref(),
                 &fixture.repository.join(".git"),
-                false,
+                super::AddKind::New,
             )
             .await
             .expect("the taken folder is an outcome, not a failure");

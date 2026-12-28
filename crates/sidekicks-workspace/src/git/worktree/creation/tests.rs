@@ -468,6 +468,7 @@ async fn added_tree(fixture: &CreationFixture) -> MadeTree {
         name,
         base: crate::git::worktree::rows::CreationBase {
             created_branch: true,
+            transfer: false,
             commit,
         },
         hook_output: None,

@@ -122,6 +122,10 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         worktree_id: &WorktreeId,
         base: Option<&CreationBase>,
     ) -> Vec<Box<dyn Error + Send + Sync>> {
+        // A durable transfer resumes or cancels its own pending checkout.
+        if base.is_some_and(|base| base.transfer) {
+            return Vec::new();
+        }
         let worktrees = &self.deps.worktrees;
         let row = match worktrees.require_worktree(worktree_id).await {
             Ok(row) => row,

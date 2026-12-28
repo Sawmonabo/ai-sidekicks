@@ -2,7 +2,7 @@
 //! service keeps the records. Resolution, Git and folder admission run on the owning disk.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -29,6 +29,18 @@ use crate::trust_envelope::{WorkspaceExecutionRootCandidate, validate_execution_
 
 pub(crate) mod folders;
 
+/// Locate private host data on the mounted disk, refusing names outside its root.
+pub(crate) fn mounted(data: &Path, owner: &Path) -> io::Result<PathBuf> {
+    if owner.as_os_str().is_empty()
+        || !owner
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(io::Error::other("invalid private workspace folder"));
+    }
+    Ok(data.join(owner))
+}
+
 /// Operations dispatched by the Linux helper on its workspace streams.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
@@ -45,6 +57,7 @@ pub(crate) enum Work {
     PatchIndex(PathBuf),
     PatchDrain(Box<CheckoutSource>),
     Copies(crate::git::worktree::copies::Task),
+    Transfer(crate::git::transfer::distribution::Task),
     Snapshot(crate::git::turn_snapshot::distribution::Task),
     Setup(crate::git::worktree::setup::distribution::Task),
     RealPath(PathBuf),
@@ -105,6 +118,7 @@ pub async fn serve(
         Work::Setup(task) => {
             crate::git::worktree::setup::distribution::serve(git.spawner(), task, stream).await
         }
+        Work::Transfer(task) => crate::git::transfer::distribution::serve(git, task, stream).await,
         Work::Snapshot(task) => {
             crate::git::turn_snapshot::distribution::serve(git, task, stream).await
         }

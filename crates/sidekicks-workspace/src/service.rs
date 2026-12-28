@@ -450,7 +450,7 @@ impl WorkspaceService {
             workspace_id,
             insert,
             hold: _hold,
-        } = self.prepare_binding(&mount, &target).await?;
+        } = self.prepare_binding(&mount, &target, None).await?;
         // A session's own workspace's birth event names the mount, the one place a transcript
         // reader learns which mount the workspace is on; a run-owned one writes no event.
         let appended = self

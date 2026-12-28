@@ -9,10 +9,11 @@
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
+use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPhase};
 use sidekicks_contracts::transcript::run_facts::RunStateEventType;
 use strum::VariantArray as _;
 
-use crate::database::sql_list::sql_list_of;
+use crate::database::sql_list::{sql_list_of, sql_list_of_every};
 use crate::machine::schema::MACHINE_SCHEMA_SQL;
 
 mod compaction_calibrations;
@@ -137,6 +138,18 @@ pub fn schema_parts() -> SchemaParts {
         .with_part(SchemaPart::new(
             "session_directory",
             session_directory::session_directory_schema_sql(),
+        ))
+        .with_part(SchemaPart::new(
+            "session_transfers",
+            format!(
+                include_str!("schema/session_transfers.sql"),
+                modes = sql_list_of_every::<SessionTransferMode>(),
+                phases = sql_list_of_every::<SessionTransferPhase>(),
+            ),
+        ))
+        .with_part(SchemaPart::new(
+            "session_transfer_blocks",
+            include_str!("schema/session_transfer_blocks.sql"),
         ))
         .with_part(SchemaPart::new("machine", MACHINE_SCHEMA_SQL))
         .with_part(SchemaPart::new(

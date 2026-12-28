@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId};
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -20,6 +20,7 @@ use super::{
 };
 use crate::event_emitter::{EmitWorkspaceEventInput, preparing_draft};
 use crate::git::turn_snapshot::source::CheckoutSource;
+use crate::git::worktree::creation::fork::ForkWorktree;
 use crate::git::worktree::occupancy::FolderWriteHold;
 use crate::repo::errors::RepoRefusal;
 use crate::trust_envelope::{AdmittedExecutionRoot, same_location};
@@ -103,6 +104,53 @@ impl WorkspaceService {
         if mount.managed_session_id.is_some() {
             return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
         }
+        self.incoming(&mount, session_id, directory, None).await
+    }
+
+    /// Admit a transferred session. Publish an incoming checkout before this binding in
+    /// the same transaction. A returning session leaves its previous workspace as history.
+    /// Refuse a managed folder owned by another session or a changed reservation.
+    pub async fn bind_transfer(
+        &self,
+        session_id: SessionId,
+        repo_mount_id: RepoMountId,
+        directory: &Path,
+        tree: Option<&ForkWorktree>,
+    ) -> Result<ImportBinding, WorkspaceServiceError> {
+        let mount = self.require_attached_mount(repo_mount_id).await?;
+        if mount
+            .managed_session_id
+            .is_some_and(|owner| owner != session_id)
+        {
+            return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
+        }
+        let mut binding = self.incoming(&mount, session_id, directory, tree).await?;
+        binding.append.1.transactional_prelude.insert(
+            0,
+            WriteStatement {
+                sql: Cow::Borrowed(
+                    "UPDATE workspaces SET state = @archived, updated_at = @now
+                WHERE session_id = @session_id AND state <> @archived AND workflow_run_id IS NULL",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@archived", <&'static str>::from(WorkspaceState::Archived)),
+                    text_binding("@now", WireInstant::now().as_str()),
+                    text_binding("@session_id", session_id.text().as_str()),
+                ]),
+                expected_row_count: None,
+            },
+        );
+        Ok(binding)
+    }
+
+    async fn incoming(
+        &self,
+        mount: &AttachedMount,
+        session_id: SessionId,
+        directory: &Path,
+        tree: Option<&ForkWorktree>,
+    ) -> Result<ImportBinding, WorkspaceServiceError> {
+        let repo_mount_id = mount.id;
         let target = WorkspaceBindTarget {
             session_id,
             repo_mount_id,
@@ -110,7 +158,7 @@ impl WorkspaceService {
             named_folder: Some(directory),
             workflow_run_id: None,
         };
-        let binding = self.prepare_binding(&mount, &target).await?;
+        let binding = self.prepare_binding(mount, &target, tree).await?;
         let event = preparing_draft(EmitWorkspaceEventInput {
             session_id,
             workspace_id: binding.workspace_id,
@@ -128,6 +176,7 @@ impl WorkspaceService {
         &self,
         mount: &AttachedMount,
         target: &WorkspaceBindTarget<'_>,
+        tree: Option<&ForkWorktree>,
     ) -> Result<PendingBinding, WorkspaceServiceError> {
         let WorkspaceBindTarget {
             session_id,
@@ -167,6 +216,20 @@ impl WorkspaceService {
         {
             return Err(super::root_mismatch().into());
         }
+        let owner = if let Some(tree) = tree {
+            if owner.is_some() {
+                return Err(root_mismatch().into());
+            }
+            tree.require_current(&self.resolver.git)
+                .await
+                .map_err(|error| WorkspaceServiceError::Folder(std::io::Error::other(error)))?;
+            Some(
+                tree.transfer_owner(session_id, repo_mount_id, &current.checkout_root)
+                    .ok_or_else(root_mismatch)?,
+            )
+        } else {
+            verified
+        };
         let workspace_id = new_workspace_id();
         let workflow_run_text = workflow_run_id.map(|workflow_run_id| workflow_run_id.text());
         let mut bindings = Vec::from(owner_bindings(owner.as_ref()));

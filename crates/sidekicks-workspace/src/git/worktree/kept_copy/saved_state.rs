@@ -124,8 +124,8 @@ fn at(path: &Path) -> impl FnOnce(io::Error) -> SavedStateError {
     move |source| SavedStateError::File { path, source }
 }
 
-// A replace ref must not substitute another object for the one the kept index needs.
-fn frozen_object_read(folder: &Path, arguments: &[&str]) -> Vec<OsString> {
+/// A replace ref must not substitute another object for the one the kept index needs.
+pub(crate) fn frozen_object_read(folder: &Path, arguments: &[&str]) -> Vec<OsString> {
     let mut call = background_read(folder, &USE_REPLACE_REFS_PIN);
     call.extend(arguments.iter().map(OsString::from));
     call
@@ -401,6 +401,18 @@ fn record_name_of(record_folder: &Path) -> Result<&str, SavedStateError> {
         ))
 }
 
+/// Read the effective local LFS location before copying verified pointer contents.
+/// Fails if the checkout or its stores cannot be identified.
+pub(crate) async fn lfs_store(git: &GitRunner, tree: &Path) -> Result<PathBuf, SavedStateError> {
+    let common = crate::git::process::read_git_common_folder(git, None, tree, None).await?;
+    let record = crate::git::worktree::reads::read_tree_git_folder(git, None, tree).await?;
+    Ok(
+        RepositoryStoreSettings::read(git, None, tree, &common, &record)
+            .await?
+            .lfs,
+    )
+}
+
 /// Keeps in `kept_folder` the LFS object each staged pointer among `objects` names, from the
 /// repository of `tree_folder`, whose store is `lfs_store`; an object the store lacks is an
 /// alternate's to keep. Fails on a Git or copy error, an invalid reply or a blob lost after sizing.
@@ -475,9 +487,12 @@ pub(crate) async fn keep_lfs_objects(
     .await
 }
 
-// The LFS object a pointer blob names: a blob that starts with git-lfs's version line and holds
-// an `oid sha256:<64 hex>` line.
-fn pointed_lfs_object(blob: &[u8]) -> Option<String> {
+/// The LFS object a pointer blob names: a blob that starts with git-lfs's version line and holds
+/// an `oid sha256:<64 hex>` line.
+pub(crate) fn pointed_lfs_object(blob: &[u8]) -> Option<String> {
+    if blob.len() > LFS_POINTER_MAX_BYTES {
+        return None;
+    }
     let text = std::str::from_utf8(blob).ok()?;
     if !text.starts_with(LFS_POINTER_VERSION_LINE) {
         return None;

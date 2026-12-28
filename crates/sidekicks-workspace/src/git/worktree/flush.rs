@@ -38,12 +38,12 @@ pub(crate) enum DiskFlushError {
 /// Original parents selected while publishing the entries of one operation.
 /// A shared shard keeps its first selection even when several files reach it.
 #[derive(Debug, Default)]
-pub(super) struct FolderWrites(HashMap<PathBuf, (Arc<CopyRoot>, DirectoryIdentity)>);
+pub(in crate::git) struct FolderWrites(HashMap<PathBuf, (Arc<CopyRoot>, DirectoryIdentity)>);
 
 impl FolderWrites {
     /// Select the closest existing ancestor of a configured store.
     /// Fail on a redirected root or an unreadable entry.
-    pub(super) fn existing_root(path: &Path) -> io::Result<Arc<CopyRoot>> {
+    pub(in crate::git) fn existing_root(path: &Path) -> io::Result<Arc<CopyRoot>> {
         for folder in path.ancestors() {
             if let Some(root) = CopyRoot::open_if_present(folder)? {
                 return Ok(Arc::new(root));
@@ -63,7 +63,17 @@ impl FolderWrites {
 
     /// Make any missing parents outermost first, through the selected root.
     /// Keep both ends of each new directory entry for the final flush.
-    pub(super) fn ensure(&mut self, root: &Arc<CopyRoot>, folder: &Path) -> io::Result<()> {
+    pub(in crate::git) fn ensure(&mut self, root: &Arc<CopyRoot>, folder: &Path) -> io::Result<()> {
+        self.ensure_recording(root, folder, |_, _| {})
+    }
+
+    /// Report only directories created by this operation, excluding concurrent creations.
+    pub(in crate::git) fn ensure_recording(
+        &mut self,
+        root: &Arc<CopyRoot>,
+        folder: &Path,
+        mut created: impl FnMut(&Path, DirectoryIdentity),
+    ) -> io::Result<()> {
         let mut missing = Vec::new();
         let mut path = folder;
         let mut held = loop {
@@ -77,7 +87,12 @@ impl FolderWrites {
         for next in missing.into_iter().rev() {
             let name = next.file_name().ok_or(io::ErrorKind::InvalidInput)?;
             held = match held.create_held_child(path, name) {
-                Ok(child) => child,
+                Ok(child) => {
+                    let id = DirectoryIdentity::read(next)?;
+                    child.require_identity(next, id)?;
+                    created(next, id);
+                    child
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => root.folder(next)?,
                 Err(error) => return Err(error),
             };
@@ -95,7 +110,7 @@ impl FolderWrites {
     }
 
     /// Recheck a selected directory from its original root before using it.
-    pub(super) fn selected(&self, path: &Path) -> io::Result<HeldFolder> {
+    pub(in crate::git) fn selected(&self, path: &Path) -> io::Result<HeldFolder> {
         let (root, identity) = self.0.get(path).ok_or(io::ErrorKind::InvalidInput)?;
         let held = root.folder(path)?;
         held.require_identity(path, *identity)?;
@@ -103,7 +118,7 @@ impl FolderWrites {
     }
 
     /// Reject a displaced parent before registering the restored checkout.
-    pub(super) fn check(&self) -> io::Result<()> {
+    pub(in crate::git) fn check(&self) -> io::Result<()> {
         for path in self.0.keys() {
             self.selected(path)?;
         }

@@ -26,6 +26,7 @@ pub mod restore;
 pub mod search;
 pub mod tags;
 pub mod tool;
+pub mod transfer;
 
 /// The topic's TypeScript modules, its folders' among them.
 pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
@@ -49,4 +50,6 @@ pub(crate) const TYPESCRIPT_MODULES: &[&TypeScriptModule] = &[
     &restore::TYPESCRIPT_MODULE,
     &tags::TYPESCRIPT_MODULE,
     &tool::TYPESCRIPT_MODULE,
+    &transfer::TYPESCRIPT_MODULE,
+    &transfer::blocks::TYPESCRIPT_MODULE,
 ];

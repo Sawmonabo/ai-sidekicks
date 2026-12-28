@@ -1,0 +1,543 @@
+//! Materialize a separate checkout from selected Git blobs and literal working bytes.
+//! Only local receipts, never names supplied in the portable inventory, authorize undo.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::release_manifest::Sha256Hex;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_platforms::{
+    CopyAccess, DirectoryIdentity, FileFacts, HeldFolder, file_facts_of, file_mode_of,
+    rename_without_replacing,
+};
+use sidekicks_std::file::atomic_write::write_and_flush;
+use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
+use sidekicks_std::file::hashing_copy::copy_with_sha256;
+
+use super::{
+    Content, INDEX, Installation, Inventory, TransferError, WorkingFile, destination_head, files,
+    objects,
+};
+use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitRunner};
+use crate::git::turn_snapshot::command_capture::before_images::{BeforeImage, BeforeImages};
+use crate::git::worktree::flush::FolderWrites;
+use crate::git::worktree::kept_copy::saved_state::{lfs_object_path, lfs_store};
+use crate::git::worktree::reads::read_tree_git_folder;
+use crate::git::worktree::tree_records::INDEX_FILE_NAME;
+
+pub(super) const RECEIPT: &str = "workspace-receipt";
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Receipt {
+    target: PathBuf,
+    root: DirectoryIdentity,
+    inventory: Sha256Hex,
+    files: BTreeMap<FilesystemPath, FileFacts>,
+    directories: BTreeMap<PathBuf, DirectoryIdentity>,
+    index: Option<FileFacts>,
+}
+
+struct InstallationFiles {
+    target: PathBuf,
+    payload: PathBuf,
+    receipt_path: PathBuf,
+    receipt: Receipt,
+    folders: FolderWrites,
+    root: Arc<CopyRoot>,
+    chat: bool,
+}
+
+pub(super) async fn apply(
+    git: &GitRunner,
+    payload: &Path,
+    target: &Path,
+    action: Installation,
+    abort: bool,
+) -> Result<(), TransferError> {
+    let inventory = files::inventory(payload).await?;
+    if matches!(action, Installation::Objects) {
+        if let Some(id) = &inventory.pack {
+            objects::import(git, target, payload, id).await?;
+        }
+        return verify_objects(git, target, payload, &inventory).await;
+    }
+    let checkout = matches!(action, Installation::Checkout);
+    if inventory.head.is_some() != checkout {
+        return Err(TransferError::Invalid);
+    }
+    let own_folder = matches!(action, Installation::Folder);
+    let chat = matches!(action, Installation::Chat);
+    let payload = payload.to_owned();
+    let target = target.to_owned();
+    let setup = tokio::task::spawn_blocking(move || {
+        InstallationFiles::open(payload, target, own_folder, chat, abort)
+    })
+    .await??;
+    let Some(mut installation) = setup else {
+        return Ok(());
+    };
+    let mut index = objects::Index::new();
+    if checkout {
+        let listing = files::read(&installation.payload, INDEX).await?;
+        index = objects::parse_index(&listing)?;
+    }
+    let mut by_object: BTreeMap<GitObjectId, Vec<WorkingFile>> = BTreeMap::new();
+    let mut literal = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in inventory.files {
+        files::relative(&entry.path)?;
+        if !seen.insert(entry.path.clone()) {
+            return Err(TransferError::Invalid);
+        }
+        if let Some(Some((object, _))) = index.remove(&entry.path) {
+            by_object.entry(object).or_default().push(entry);
+        } else if matches!(entry.content, Content::Deleted) {
+            return Err(TransferError::Invalid);
+        } else {
+            literal.push(entry);
+        }
+    }
+    if !index.is_empty()
+        || installation
+            .receipt
+            .files
+            .keys()
+            .any(|path| !seen.contains(path))
+    {
+        return Err(TransferError::Invalid);
+    }
+    if abort {
+        let mut entries = literal;
+        entries.extend(by_object.into_values().flatten());
+        let mut installation = tokio::task::spawn_blocking(move || {
+            installation.check_undo(&entries)?;
+            Ok::<_, TransferError>(installation)
+        })
+        .await??;
+        if let Some(head) = &inventory.head {
+            let listing = files::read(&installation.payload, INDEX).await?;
+            installation.index(git, head, listing, true).await?;
+        }
+        return tokio::task::spawn_blocking(move || installation.undo(own_folder)).await?;
+    }
+    let tree = installation.target.clone();
+    let mut images =
+        BeforeImages::in_checkout(git, None, &tree, by_object.keys().cloned().collect())
+            .await
+            .map_err(io::Error::other)?;
+    while let Some(batch) = images.next_batch().await.map_err(io::Error::other)? {
+        let entries: Vec<_> = batch
+            .into_iter()
+            .map(|(id, image)| {
+                (
+                    by_object
+                        .remove(&id)
+                        .expect("one answer per selected object"),
+                    image,
+                )
+            })
+            .collect();
+        installation = tokio::task::spawn_blocking(move || {
+            installation.checkpoint(|files| {
+                for (entries, image) in entries {
+                    let blob = match &image {
+                        BeforeImage::Read(bytes) => {
+                            Some((files::hex(&Sha256::digest(bytes)), bytes.as_ref()))
+                        }
+                        BeforeImage::OverBound { .. } => None,
+                        BeforeImage::Missing => return Err(TransferError::Invalid),
+                    };
+                    for entry in entries {
+                        files.restore(&entry, blob.as_ref())?;
+                    }
+                }
+                Ok(())
+            })
+        })
+        .await??;
+    }
+    let mut installation = tokio::task::spawn_blocking(move || {
+        installation.checkpoint(|files| {
+            for entry in literal {
+                files.restore(&entry, None)?;
+            }
+            files.folders.check()?;
+            files.verify(checkout)?;
+            Ok(())
+        })
+    })
+    .await??;
+    if let Some(head) = &inventory.head {
+        let listing = files::read(&installation.payload, INDEX).await?;
+        installation.index(git, head, listing, false).await?;
+    }
+    Ok(())
+}
+
+async fn verify_objects(
+    git: &GitRunner,
+    target: &Path,
+    payload: &Path,
+    inventory: &Inventory,
+) -> Result<(), TransferError> {
+    let head = inventory.head.as_ref().ok_or(TransferError::Invalid)?;
+    git.run(
+        None,
+        objects::command(
+            target,
+            &["cat-file", "-e", &format!("{}^{{commit}}", head.as_str())],
+        ),
+    )
+    .await?;
+    let listing = files::read(payload, INDEX).await?;
+    let blobs = objects::blobs(git, target, &objects::parse_index(&listing)?).await?;
+    if !blobs.lfs.iter().eq(inventory.lfs.iter()) {
+        return Err(TransferError::Invalid);
+    }
+    if blobs.lfs.is_empty() {
+        return Ok(());
+    }
+    let store = lfs_store(git, target).await.map_err(io::Error::other)?;
+    let payload = payload.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let from = CopyRoot::open(&payload)?;
+        let root = FolderWrites::existing_root(&store)?;
+        let mut folders = FolderWrites::default();
+        for id in blobs.lfs {
+            let destination = lfs_object_path(&store, id.as_str());
+            let folder = destination.parent().ok_or(TransferError::Invalid)?;
+            folders.ensure(&root, folder)?;
+            if root.source_if_present(&destination)?.is_none() {
+                let (body, facts) =
+                    files::open(&payload, Path::new(id.as_str()))?.ok_or(TransferError::Invalid)?;
+                if files::digest(body, facts)? != id {
+                    return Err(TransferError::Invalid);
+                }
+                from.source(&payload.join(id.as_str()))?.clone_or_copy(
+                    &root,
+                    &destination,
+                    CopyPolicy::Create,
+                    || folders.check(),
+                )?;
+            }
+            let (file, facts) =
+                files::open(folder, Path::new(id.as_str()))?.ok_or(TransferError::Invalid)?;
+            if files::digest(file, facts)? != id {
+                return Err(TransferError::Invalid);
+            }
+        }
+        folders.check()?;
+        Ok(())
+    })
+    .await?
+}
+
+impl InstallationFiles {
+    fn open(
+        payload: PathBuf,
+        target: PathBuf,
+        own_folder: bool,
+        chat: bool,
+        abort: bool,
+    ) -> Result<Option<Self>, TransferError> {
+        let local = payload.parent().ok_or(TransferError::Invalid)?;
+        let receipt_path = local.join(RECEIPT);
+        let (inventory, facts) =
+            files::open(&payload, Path::new(super::INVENTORY))?.ok_or(TransferError::Invalid)?;
+        let digest = files::digest(inventory, facts)?;
+        let receipt = if let Some((file, facts)) = files::open(local, Path::new(RECEIPT))? {
+            if facts.size > GIT_OUTPUT_MAX_BYTES as u64 {
+                return Err(TransferError::Invalid);
+            }
+            let receipt: Receipt =
+                serde_json::from_reader(io::BufReader::new(file.take(facts.size)))?;
+            if receipt.target != target || receipt.inventory != digest {
+                return Err(TransferError::Conflict);
+            }
+            receipt
+        } else {
+            if abort {
+                return Ok(None);
+            }
+            if own_folder {
+                let parent = target.parent().ok_or(TransferError::Invalid)?;
+                let held = HeldFolder::open(parent)?;
+                held.create_held_private_child(
+                    parent,
+                    target.file_name().ok_or(TransferError::Invalid)?,
+                )?;
+                held.flush(parent)?;
+            }
+            let receipt = Receipt {
+                target: target.clone(),
+                root: DirectoryIdentity::read(&target)?,
+                inventory: digest,
+                files: BTreeMap::new(),
+                directories: BTreeMap::new(),
+                index: None,
+            };
+            receipt.write(&receipt_path)?;
+            receipt
+        };
+        if abort && own_folder && CopyRoot::open_if_present(&target)?.is_none() {
+            return Ok(None);
+        }
+        let root = Arc::new(CopyRoot::open(&target)?);
+        root.folder(&target)?
+            .require_identity(&target, receipt.root)?;
+        Ok(Some(Self {
+            target,
+            payload,
+            receipt_path,
+            receipt,
+            folders: FolderWrites::default(),
+            root,
+            chat,
+        }))
+    }
+
+    async fn index(
+        &mut self,
+        git: &GitRunner,
+        head: &GitObjectId,
+        listing: Vec<u8>,
+        abort: bool,
+    ) -> Result<(), TransferError> {
+        if destination_head(git, None, &self.target).await? != *head {
+            return Err(TransferError::Conflict);
+        }
+        let record = read_tree_git_folder(git, None, &self.target).await?;
+        let path = record.join(INDEX_FILE_NAME);
+        let current =
+            crate::git::worktree::tree_records::ownership::link_facts(&record, INDEX_FILE_NAME)?;
+        if current != self.receipt.index {
+            return Err(TransferError::Conflict);
+        }
+        if current.is_none() {
+            if abort {
+                return Ok(());
+            }
+            let scratch = tempfile::tempdir_in(&record)?;
+            let index = scratch.path().join(INDEX_FILE_NAME);
+            let call = if listing.is_empty() {
+                objects::command(&self.target, &["read-tree", "--empty"])
+            } else {
+                objects::command(&self.target, &["update-index", "-z", "--index-info"])
+                    .with_input(listing.clone())
+            }
+            .with_environment("GIT_INDEX_FILE", &index);
+            git.run(None, call).await?;
+            rename_without_replacing(&index, &path)?;
+            self.receipt.index = Some(sidekicks_platforms::file_facts(&path)?);
+            self.receipt.write(&self.receipt_path)?;
+            scratch.close()?;
+        }
+        if objects::index(git, &self.target).await? != listing {
+            return Err(TransferError::Conflict);
+        }
+        if abort && let Some(facts) = current {
+            CopyRoot::open(&record)?.remove_copy(&path, facts)?;
+            self.receipt.index = None;
+            self.receipt.write(&self.receipt_path)?;
+        }
+        Ok(())
+    }
+
+    fn checkpoint(
+        mut self,
+        apply: impl FnOnce(&mut Self) -> Result<(), TransferError>,
+    ) -> Result<Self, TransferError> {
+        let result = apply(&mut self);
+        self.receipt.write(&self.receipt_path)?;
+        result?;
+        Ok(self)
+    }
+
+    fn restore(
+        &mut self,
+        entry: &WorkingFile,
+        blob: Option<&(Sha256Hex, &[u8])>,
+    ) -> Result<(), TransferError> {
+        let relative = files::relative(&entry.path)?;
+        let existing = files::open(&self.target, relative)?;
+        let Content::File {
+            digest,
+            permissions,
+        } = &entry.content
+        else {
+            if existing.is_some() {
+                return Err(TransferError::Conflict);
+            }
+            return Ok(());
+        };
+        let path = self.target.join(relative);
+        let folder = path.parent().ok_or(TransferError::Invalid)?;
+        self.folders
+            .ensure_recording(&self.root, folder, |path, id| {
+                self.receipt.directories.insert(path.to_owned(), id);
+            })?;
+        let held = self.folders.selected(folder)?;
+        if *permissions > 0o777 || *permissions & 0o400 == 0 {
+            return Err(TransferError::Invalid);
+        }
+        let mut mode = held
+            .creation_mode(*permissions)?
+            .ok_or(TransferError::Unsupported)?;
+        if *permissions & 0o222 == 0 {
+            mode &= !0o222;
+        }
+        if let Some((file, facts)) = existing {
+            let owned = self.receipt.files.get(&entry.path);
+            if !(owned == Some(&facts) || self.chat && owned.is_none())
+                || file_mode_of(&file)? != mode
+                || files::digest(file, facts)? != *digest
+            {
+                return Err(TransferError::Conflict);
+            }
+            return Ok(());
+        }
+        if self.receipt.files.contains_key(&entry.path) {
+            return Err(TransferError::Conflict);
+        }
+        let created = held
+            .copy_file_while(
+                &path,
+                CopyAccess::Exact {
+                    mode,
+                    replacing: None,
+                },
+                None,
+                |_, _| Err(io::ErrorKind::Unsupported.into()),
+                |output, _| {
+                    let actual = if let Some((_, bytes)) =
+                        blob.filter(|(expected, _)| expected == digest)
+                    {
+                        let mut input = *bytes;
+                        copy_with_sha256(&mut input, output, |_| {})?
+                    } else {
+                        let (file, facts) = files::open(&self.payload, Path::new(digest.as_str()))?
+                            .ok_or(io::ErrorKind::NotFound)?;
+                        copy_with_sha256(&mut file.take(facts.size), output, |_| {})?
+                    };
+                    if files::hex(&actual) != *digest {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    Ok(())
+                },
+                || {
+                    self.root
+                        .folder(&self.target)?
+                        .require_identity(&self.target, self.receipt.root)
+                },
+            )
+            .map_err(io::Error::other)?
+            .ok_or(TransferError::Conflict)?;
+        let saved = file_facts_of(&created)?;
+        self.receipt.files.insert(entry.path.clone(), saved);
+        let (file, facts) = files::open(&self.target, relative)?.ok_or(TransferError::Conflict)?;
+        if saved != facts || files::digest(file, facts)? != *digest {
+            return Err(TransferError::Conflict);
+        }
+        Ok(())
+    }
+
+    fn verify(&self, checkout: bool) -> Result<(), TransferError> {
+        self.root
+            .folder(&self.target)?
+            .require_identity(&self.target, self.receipt.root)?;
+        for (name, facts) in &self.receipt.files {
+            let relative = files::relative(name)?;
+            if files::open(&self.target, relative)?.is_none_or(|(_, current)| current != *facts) {
+                return Err(TransferError::Conflict);
+            }
+        }
+        if self.chat {
+            return Ok(());
+        }
+        let mut pending = vec![self.target.clone()];
+        while let Some(folder) = pending.pop() {
+            for item in std::fs::read_dir(&folder)? {
+                let path = item?.path();
+                if checkout && path == self.target.join(crate::git::GIT_ENTRY_NAME) {
+                    continue;
+                }
+                if let Some(identity) = self.receipt.directories.get(&path) {
+                    self.root
+                        .folder(&path)?
+                        .require_identity(&path, *identity)?;
+                    pending.push(path);
+                } else {
+                    let relative = path.strip_prefix(&self.target).map_err(io::Error::other)?;
+                    let name = sidekicks_platforms::PathRules::NATIVE.posix_form(relative);
+                    let key = FilesystemPath::new(name).map_err(io::Error::other)?;
+                    if !self.receipt.files.contains_key(&key) {
+                        return Err(TransferError::Conflict);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_undo(&self, entries: &[WorkingFile]) -> Result<(), TransferError> {
+        for entry in entries {
+            let Some(facts) = self.receipt.files.get(&entry.path) else {
+                continue;
+            };
+            let relative = files::relative(&entry.path)?;
+            let Some((file, current)) = files::open(&self.target, relative)? else {
+                continue;
+            };
+            let Content::File { digest, .. } = &entry.content else {
+                return Err(TransferError::Invalid);
+            };
+            if current != *facts || files::digest(file, current)? != *digest {
+                return Err(TransferError::Conflict);
+            }
+        }
+        for (path, identity) in &self.receipt.directories {
+            if let Some(held) = self.root.folder_if_present(path)? {
+                held.require_identity(path, *identity)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn undo(self, own_folder: bool) -> Result<(), TransferError> {
+        for (path, facts) in &self.receipt.files {
+            let relative = files::relative(path)?;
+            if files::open(&self.target, relative)?.is_some() {
+                self.root.remove_copy(&self.target.join(relative), *facts)?;
+            }
+        }
+        for (path, identity) in self.receipt.directories.iter().rev() {
+            if let Some(held) = self.root.folder_if_present(path)? {
+                held.require_identity(path, *identity)?;
+                held.remove_empty(path)?;
+            }
+        }
+        if own_folder {
+            let held = self.root.folder(&self.target)?;
+            held.require_identity(&self.target, self.receipt.root)?;
+            held.remove_empty(&self.target)?;
+        }
+        Ok(())
+    }
+}
+
+impl Receipt {
+    fn write(&self, path: &Path) -> Result<(), TransferError> {
+        let bytes = serde_json::to_vec(self)?;
+        if bytes.len() > GIT_OUTPUT_MAX_BYTES {
+            return Err(TransferError::Unsupported);
+        }
+        write_and_flush(path, &bytes, 0o600).map_err(io::Error::other)?;
+        Ok(())
+    }
+}

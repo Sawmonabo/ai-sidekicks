@@ -59,7 +59,7 @@ use crate::git::process::{
     CONFIG_UNSET_EXIT_CODE, GitCall, GitError, GitRunner, background_read, strip_line_end,
 };
 use crate::machine_settings::MachineSettingsReader;
-use crate::project::records::{AttachedProjectRoot, ProjectReadError, ProjectRecords};
+use crate::project::records::{ProjectReadError, ProjectRecords};
 use crate::project::service::clone_record::{CloneTarget, CloningProject};
 use crate::project::service::{ProjectService, ProjectServiceError};
 use crate::repo::errors::RepoRefusal;
@@ -639,7 +639,8 @@ impl CloneService {
             .filter(|root| root.vcs_type == VcsType::Git && root.place.as_ref() == place);
         let mut origins = stream::iter(repositories)
             .map(|root| async move {
-                let origin = self.read_origin_key(&root).await;
+                let origin =
+                    repository_key(&self.git, root.place.as_ref(), &root.canonical_root).await;
                 (root.project_id, origin)
             })
             .buffered(processor_count());
@@ -656,28 +657,26 @@ impl CloneService {
         }
         Ok(None)
     }
+}
 
-    // The repository the project's `origin` names, or `None` when it has none.
-    async fn read_origin_key(
-        &self,
-        root: &AttachedProjectRoot,
-    ) -> Result<Option<String>, OriginReadError> {
-        let call = GitCall::read(background_read(
-            &root.canonical_root,
-            &["config", "--get", "remote.origin.url"],
-        ));
-        let output = match self.git.run(root.place.as_ref(), call).await {
-            Ok(output) => output,
-            Err(error) if error.exit_code() == Some(CONFIG_UNSET_EXIT_CODE) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let origin = String::from_utf8_lossy(&strip_line_end(output.stdout)).into_owned();
-        Ok(Some(
-            Storage::new(&self.git, root.place.as_ref())
-                .key(&origin)
-                .await?,
-        ))
-    }
+/// Reads the repository key of the checkout's origin. Fails on a Git or resolution
+/// error and returns none when the checkout has no origin.
+pub async fn repository_key(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+) -> Result<Option<String>, OriginReadError> {
+    let call = GitCall::read(background_read(
+        root,
+        &["config", "--get", "remote.origin.url"],
+    ));
+    let output = match git.run(place, call).await {
+        Ok(output) => output,
+        Err(error) if error.exit_code() == Some(CONFIG_UNSET_EXIT_CODE) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let origin = String::from_utf8_lossy(&strip_line_end(output.stdout)).into_owned();
+    Ok(Some(Storage::new(git, place).key(&origin).await?))
 }
 
 impl CloneServiceError {
@@ -712,11 +711,13 @@ fn canceled_start() -> CloneServiceError {
     .into()
 }
 
-// Why an attached project's origin could not be read.
+/// Why an attached project's origin could not be read.
 #[derive(Debug, thiserror::Error)]
-enum OriginReadError {
+pub enum OriginReadError {
+    /// Git could not read the origin setting.
     #[error("git could not read the origin")]
     Git(#[from] GitError),
+    /// The origin address could not be resolved.
     #[error("the origin's repository could not be read")]
     Key(#[from] io::Error),
 }

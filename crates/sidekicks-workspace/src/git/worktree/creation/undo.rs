@@ -225,7 +225,16 @@ pub(super) async fn remove_here(
         Some(_) => return Err(changed()),
         None => false,
     };
-    let rebuilding = matches!(rollback, Rollback::Rebuild { .. });
+    // A transfer never checked out its base. The transfer owner already removed the
+    // exact files it wrote. Preserve any other files just like an interrupted rebuild.
+    let keep_leftovers = matches!(
+        rollback,
+        Rollback::Rebuild { .. }
+            | Rollback::Add {
+                base: CreationBase { transfer: true, .. },
+                ..
+            }
+    );
     let mut checkout = None;
     if present {
         if matches!(rollback, Rollback::Missing { .. })
@@ -257,7 +266,7 @@ pub(super) async fn remove_here(
         if &current != registration && !(restored && registration.same_moved_tree(&current)) {
             return Err(changed());
         }
-        if !rebuilding
+        if !keep_leftovers
             && !read_uncommitted_paths(git, None, folder, IgnoredFiles::Listed)
                 .await
                 .map_err(io::Error::other)?
@@ -268,7 +277,7 @@ pub(super) async fn remove_here(
         checkout = Some(current);
     }
     let index = check_index(&rollback, git, repository, &common, &record).await?;
-    if rebuilding {
+    if keep_leftovers {
         rollback.check_head(git, repository, folder).await?;
         keep_partial_checkout(
             git,

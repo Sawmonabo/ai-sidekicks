@@ -304,6 +304,8 @@ pub(crate) struct CreationBase {
     pub(crate) commit: GitObjectId,
     /// True only for a branch created by this add.
     pub(crate) created_branch: bool,
+    /// A durable session transfer owns this reservation across restarts.
+    pub(crate) transfer: bool,
 }
 
 static CREATION_GUARD: LazyLock<String> = LazyLock::new(|| {

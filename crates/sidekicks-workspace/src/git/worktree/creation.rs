@@ -350,7 +350,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
 
         let worktree_id = input.worktree_id;
         let tree = self
-            .begin_tree(&input, &mount, &base_ref, Some(&self.deps.events))
+            .begin_tree(&input, &mount, &base_ref, Some(&self.deps.events), false)
             .await?;
         let carried = match &input.carry_uncommitted_from {
             None => None,
@@ -472,13 +472,19 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         mount: &AttachedMountRow,
         base_ref: &GitRefName,
         events: Option<&WorktreeEventEmitter>,
+        transfer: bool,
     ) -> Result<MadeTree, WorktreeCreationError> {
         // Opened before git runs, so the card the tree's `worktree.created` names is already open.
         let worktree_id = input.worktree_id;
-        self.deps.setup.begin(worktree_id);
+        if !transfer {
+            self.deps.setup.begin(worktree_id);
+        }
         let mut row = CreatingRow::new(&self.deps.writer, events, input, base_ref);
         // Unverified artifacts survive a failed walk, named by its failed row.
-        match self.make_tree(input, mount, base_ref, &mut row).await {
+        match self
+            .make_tree(input, mount, base_ref, &mut row, transfer)
+            .await
+        {
             Ok(tree) => {
                 let write = tree.write(CreationWrite::Register, &worktree_id, mount);
                 if let Err(error) = self.deps.writer.write(vec![write]).await {
@@ -552,6 +558,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         mount: &AttachedMountRow,
         base_ref: &GitRefName,
         row: &mut CreatingRow<'_>,
+        transfer: bool,
     ) -> Result<MadeTree, WorktreeCreationError> {
         let base = self
             .deps
@@ -572,9 +579,15 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 WorktreeNamePlan::for_branch_name(base, branch_name)
             }
         };
-        let existing = matches!(input.name, WorktreeNameRequest::ExistingBranch(_));
+        let kind = if transfer {
+            free_name::AddKind::Transfer
+        } else if matches!(input.name, WorktreeNameRequest::ExistingBranch(_)) {
+            free_name::AddKind::Existing
+        } else {
+            free_name::AddKind::New
+        };
         self.name_walk(mount)
-            .make_tree_at_first_free_name(&plan, input.on_collision, base_ref, row, existing)
+            .make_tree_at_first_free_name(&plan, input.on_collision, base_ref, row, kind)
             .await
     }
 

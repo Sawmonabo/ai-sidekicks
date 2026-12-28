@@ -30,7 +30,7 @@ pub(crate) async fn read_uncommitted_paths(
     ignored: IgnoredFiles,
 ) -> Result<Vec<PathBuf>, GitError> {
     let mut paths = Vec::new();
-    visit_changes(git, place, folder, ignored, |path, _| {
+    visit_changes(git, place, folder, ignored, |path, _, _| {
         paths.push(path_from_program_output(path.to_vec()).map_err(GitError::PathText)?);
         Ok(())
     })
@@ -45,22 +45,30 @@ pub(crate) async fn count_changes(
     folder: &Path,
 ) -> Result<usize, GitError> {
     let mut count = 0;
-    visit_changes(git, place, folder, IgnoredFiles::LeftOut, |_, original| {
-        if !original {
-            count += 1;
-        }
-        Ok(())
-    })
+    visit_changes(
+        git,
+        place,
+        folder,
+        IgnoredFiles::LeftOut,
+        |_, original, _| {
+            if !original {
+                count += 1;
+            }
+            Ok(())
+        },
+    )
     .await?;
     Ok(count)
 }
 
-async fn visit_changes(
+/// Visit status paths and their original porcelain fields without decoding file names.
+/// Fails for an incomplete status read or if the visitor refuses an entry.
+pub(crate) async fn visit_changes(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
     ignored: IgnoredFiles,
-    mut visit: impl FnMut(&[u8], bool) -> Result<(), GitError>,
+    mut visit: impl FnMut(&[u8], bool, &[u8]) -> Result<(), GitError>,
 ) -> Result<(), GitError> {
     let ignored = match ignored {
         IgnoredFiles::LeftOut => "--ignored=no",
@@ -92,7 +100,7 @@ async fn visit_changes(
                 let original = fields
                     .next()
                     .ok_or_else(|| malformed("git listed a rename without its original path"))?;
-                visit(original, true)?;
+                visit(original, true, field)?;
                 last_part(field, 10)?
             }
             Some(b'u') => last_part(field, 11)?,
@@ -101,7 +109,7 @@ async fn visit_changes(
             })?,
             Some(_) | None => continue,
         };
-        visit(path, false)?;
+        visit(path, false, field)?;
     }
     Ok(())
 }

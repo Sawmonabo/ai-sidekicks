@@ -13,6 +13,7 @@ pub mod index_objects;
 pub mod operations;
 pub mod process;
 pub mod repository;
+pub mod transfer;
 pub mod turn_snapshot;
 pub mod worktree;
 

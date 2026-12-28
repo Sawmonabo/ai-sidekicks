@@ -40,6 +40,7 @@ use crate::trust_envelope::linux_suffix;
 use crate::wsl::distribution_place;
 
 mod line_endings;
+mod transfer;
 pub(in crate::git) use line_endings::unconverted_paths;
 use line_endings::{Blob, CheckoutRules, Conversion, LineEndings, attributes_call, split_action};
 
@@ -479,7 +480,9 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             .await?;
         let rules =
             CheckoutRules::before_add(&self.deps.git, &mount, base_ref.as_str(), paths).await;
-        let tree = self.begin_tree(&input, &mount, &base_ref, None).await?;
+        let tree = self
+            .begin_tree(&input, &mount, &base_ref, None, false)
+            .await?;
         let conversions = if tree.base.commit.as_str() == base_ref.as_str() {
             rules.before_setup(&self.deps.git, &mount, &tree).await
         } else {
