@@ -167,7 +167,11 @@ pub fn usage_turn_projection_statements(
     if event_type == SessionEventType::UsageTokenCountRecorded {
         let recorded = UsageTokenCountRecordedPayload::deserialize(envelope.payload())?;
         let link = recorded.sighting.as_ref().map(|sighting| {
-            sightings::link_sighting_record_statement(sighting, envelope.id.as_str())
+            sightings::link_sighting_record_statement(
+                sighting,
+                &recorded.provider_account_id,
+                envelope.id.as_str(),
+            )
         });
         let row = insert_usage_turn_statement(
             envelope.id.as_str(),
@@ -211,7 +215,6 @@ pub fn sessionless_usage_turn_statement(
 ) -> WriteStatement {
     let mut bindings = vec![
         text_binding("@turn_id", turn_id.as_str()),
-        text_binding("@account_id", provider_account_id.as_str()),
         generation.map_or((Cow::Borrowed("@generation"), Value::Null), |generation| {
             credential_generation_binding("@generation", generation)
         }),
@@ -249,13 +252,14 @@ pub fn sessionless_usage_turn_statement(
     bindings.extend(billing_bindings(billing_turn));
     bindings.push(billing_plan_binding(billing_uses_plan));
     let Some(sighting) = sighting else {
+        bindings.push(text_binding("@account_id", provider_account_id.as_str()));
         return WriteStatement {
             sql: Cow::Borrowed(INSERT_SESSIONLESS_USAGE_TURN_SQL),
             bindings: StatementBindings::Named(bindings),
             expected_row_count: None,
         };
     };
-    bindings.extend(sightings::sighting_bindings(sighting));
+    bindings.extend(sightings::sighting_bindings(sighting, provider_account_id));
     WriteStatement {
         sql: Cow::Borrowed(INSERT_SIGHTED_SESSIONLESS_USAGE_TURN_SQL.as_str()),
         bindings: StatementBindings::Named(bindings),

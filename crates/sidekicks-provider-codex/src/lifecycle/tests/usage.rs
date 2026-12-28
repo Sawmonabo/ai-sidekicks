@@ -301,13 +301,15 @@ impl GatedUsage {
             .clone()
             .unwrap_or_else(test_provider_account_id);
         loop {
-            let is_passed_over = read_sighting_passed_over(&record.database.reader(), sighting)
-                .expect("the sighting reads");
+            let is_passed_over =
+                read_sighting_passed_over(&record.database.reader(), sighting, &account)
+                    .expect("the sighting reads");
             if is_passed_over {
                 let marked = record
                     .writer
                     .write(Vec::from(mark_sighting_statements(
                         sighting,
+                        &account,
                         None,
                         None,
                         metered.delta.billing_turn.as_ref(),

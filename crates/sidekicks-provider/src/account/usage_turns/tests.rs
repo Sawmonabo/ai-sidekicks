@@ -383,6 +383,7 @@ fn a_rebuild_rewrites_event_rows_once_and_keeps_a_sessionless_row() {
         &log.writer,
         &sightings::mark_sighting_statements(
             &sighting,
+            &account,
             Some(log.session_id),
             Some(log.run_id),
             Some(&turn),

@@ -34,12 +34,12 @@ use sidekicks_store::database::statement::{
 
 use crate::driver::contract::account::WindowTurnSpend;
 
-/// Whether a sighting is passed over, as SQL over its `@match_key`, `@source` and
-/// `@sighting_key`: its source's own id is recorded already, or a record of its key holds no
-/// sighting from its source.
+/// An exact sighting ID identifies a replay even after an account move. Equal counts can
+/// pair different feeds only on the same payer, once per source and occurrence.
 pub(super) const SIGHTING_PASSED_OVER_CONDITION: &str = "(EXISTS (SELECT 1 FROM usage_sightings
                                     WHERE sighting_key = @sighting_key)
-  OR EXISTS (SELECT 1 FROM usage_sightings WHERE match_key = @match_key
+  OR EXISTS (SELECT 1 FROM usage_sightings
+             WHERE match_key = @match_key AND account_id = @account_id
              GROUP BY record_id HAVING SUM(source = @source) = 0))";
 
 // A new record for a sighting, the first of its request, on its session and account: one row,
@@ -91,7 +91,7 @@ SELECT record_id, @match_key, @source, @sighting_key,
                  AND opener.token_count IS NOT NULL))
   THEN @run_id END, @billing_thread, @billing_turn
 FROM usage_sightings
-WHERE match_key = @match_key
+WHERE match_key = @match_key AND account_id = @account_id
   AND NOT EXISTS (SELECT 1 FROM usage_sightings WHERE sighting_key = @sighting_key)
 GROUP BY record_id HAVING SUM(source = @source) = 0
 ORDER BY record_id LIMIT 1
@@ -104,7 +104,7 @@ SET usage_row_id = @event_id,
     billing_account_plan = (SELECT billing_account_plan FROM provider_account_usage_turns
                              WHERE turn_id = @event_id)
 WHERE sighting_id = (SELECT MAX(sighting_id) FROM usage_sightings
-                     WHERE match_key = @match_key AND source = @source)
+                     WHERE match_key = @match_key AND account_id = @account_id AND source = @source)
   AND usage_row_id IS NULL";
 
 // An account's records, each whole, but for one with a sighting that counts toward a run that has
@@ -140,15 +140,16 @@ static SIGHTING_PASSED_OVER_SQL: LazyLock<String> =
     LazyLock::new(|| format!("SELECT {SIGHTING_PASSED_OVER_CONDITION}"));
 
 /// Whether `sighting` is passed over as the store stands, read on `connection`: its source's own
-/// id recorded already, or a record of its key holding no sighting from its source, which
+/// id recorded already, or a record on the same account and key missing this source, which
 /// [`mark_sighting_statements`] marks; any other opens its record with
 /// [`open_sighting_record_statement`]. Each of those decides again in its own write, so a write
 /// queued since the read only sends the sighting back to be read again. Fails as SQLite does.
 pub fn read_sighting_passed_over(
     connection: &Connection,
     sighting: &UsageSighting,
+    provider_account_id: &ProviderAccountId,
 ) -> rusqlite::Result<bool> {
-    let bindings = sighting_bindings(sighting);
+    let bindings = sighting_bindings(sighting, provider_account_id);
     connection
         .prepare_cached(&SIGHTING_PASSED_OVER_SQL)?
         .query_row(named_bindings(&bindings).as_slice(), |row| row.get(0))
@@ -156,18 +157,15 @@ pub fn read_sighting_passed_over(
 
 /// The statement a priced row's own write carries for `sighting`, the row's on `session_id` under
 /// `provider_account_id`: it opens the sighting's record and is refused, so the row is not written,
-/// where the source's own id is recorded already or an older record of its key holds no sighting
+/// where the source's own id is recorded already or a record on this payer and key has no sighting
 /// from its source, which the store came to hold since [`read_sighting_passed_over`] read it.
 pub fn open_sighting_record_statement(
     sighting: &UsageSighting,
     session_id: SessionId,
     provider_account_id: &ProviderAccountId,
 ) -> WriteStatement {
-    let mut bindings = sighting_bindings(sighting);
-    bindings.extend([
-        text_binding("@session_id", session_id.text().as_str()),
-        text_binding("@account_id", provider_account_id.as_str()),
-    ]);
+    let mut bindings = sighting_bindings(sighting, provider_account_id);
+    bindings.push(text_binding("@session_id", session_id.text().as_str()));
     WriteStatement {
         sql: Cow::Borrowed(OPEN_SIGHTING_RECORD_SQL.as_str()),
         bindings: StatementBindings::Named(bindings),
@@ -179,7 +177,7 @@ pub fn open_sighting_record_statement(
 /// row's own write, the row charged to `provider_account_id` for `spend`: the first opens the
 /// sighting's record on no session, with the row's tokens, where the sighting is not passed over
 /// and the account is registered, as the row is then written, and answers a row where it did; the
-/// second marks the oldest record of its key that holds no sighting from its source, counting
+/// second marks the oldest record on this payer and key missing its source, counting
 /// toward no run, where it is passed over; the third answers a row where its source's own id is
 /// recorded. So a request a session's file read priced first is not charged again, and one charged
 /// here first passes a later file read over and counts toward the run a later sighting is seen on.
@@ -192,13 +190,13 @@ pub fn sessionless_sighting_statements(
 ) -> [WriteStatement; 3] {
     let token_count =
         spend.input_tokens.map_or(0, i64::from) + spend.output_tokens.map_or(0, i64::from);
-    let mut bindings = sighting_bindings(sighting);
+    let mut bindings = sighting_bindings(sighting, provider_account_id);
     bindings.extend([
-        text_binding("@account_id", provider_account_id.as_str()),
         text_binding("@usage_row_id", usage_row_id),
         (Cow::Borrowed("@token_count"), Value::Integer(token_count)),
     ]);
-    let [mark, recorded] = mark_sighting_statements(sighting, None, None, billing_turn);
+    let [mark, recorded] =
+        mark_sighting_statements(sighting, provider_account_id, None, None, billing_turn);
     [
         WriteStatement {
             sql: Cow::Borrowed(OPEN_SESSIONLESS_SIGHTING_RECORD_SQL.as_str()),
@@ -213,11 +211,16 @@ pub fn sessionless_sighting_statements(
 /// The statement a priced row's live write carries after its event, as `event_id`, for the record
 /// [`open_sighting_record_statement`] opened in that write for `sighting`: it links the record to
 /// the row, whose tokens a run the request is later seen on counts.
-pub fn link_sighting_record_statement(sighting: &UsageSighting, event_id: &str) -> WriteStatement {
+pub fn link_sighting_record_statement(
+    sighting: &UsageSighting,
+    provider_account_id: &ProviderAccountId,
+    event_id: &str,
+) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(LINK_SIGHTING_RECORD_SQL),
         bindings: StatementBindings::Named(vec![
             text_binding("@event_id", event_id),
+            text_binding("@account_id", provider_account_id.as_str()),
             text_binding("@match_key", sighting.match_key.as_str()),
             text_binding("@source", sighting.source.into()),
         ]),
@@ -227,7 +230,7 @@ pub fn link_sighting_record_statement(sighting: &UsageSighting, event_id: &str) 
 
 /// The two statements of the one write that passes `sighting` over, seen on `session_id`'s
 /// `run_id` or on the session's own spend, or outside any session with neither: the first marks
-/// the oldest record of its key that holds no sighting from its source and returns a row where it
+/// the oldest record on this payer and key missing its source and returns a row where it
 /// did, counting the record's row toward `run_id` where that row was the session's own or no
 /// session's and nothing counted it yet; the second returns a row where the source's own id is
 /// recorded already. Where neither did, the record moved since [`read_sighting_passed_over`] read
@@ -235,11 +238,12 @@ pub fn link_sighting_record_statement(sighting: &UsageSighting, event_id: &str) 
 /// [`is_sighting_passed_over`] and [`counted_record`].
 pub fn mark_sighting_statements(
     sighting: &UsageSighting,
+    provider_account_id: &ProviderAccountId,
     session_id: Option<SessionId>,
     run_id: Option<RunId>,
     billing_turn: Option<&UsageBillingTurn>,
 ) -> [WriteStatement; 2] {
-    let mut bindings = sighting_bindings(sighting);
+    let mut bindings = sighting_bindings(sighting, provider_account_id);
     bindings.extend(super::billing_bindings(billing_turn));
     bindings.extend([
         (
@@ -310,8 +314,12 @@ pub fn release_ended_run_sightings_statement(run_id: RunId) -> WriteStatement {
 }
 
 /// The bindings of `sighting` that `SIGHTING_PASSED_OVER_CONDITION` reads.
-pub(super) fn sighting_bindings(sighting: &UsageSighting) -> Vec<(Cow<'static, str>, Value)> {
+pub(super) fn sighting_bindings(
+    sighting: &UsageSighting,
+    provider_account_id: &ProviderAccountId,
+) -> Vec<(Cow<'static, str>, Value)> {
     vec![
+        text_binding("@account_id", provider_account_id.as_str()),
         text_binding("@match_key", sighting.match_key.as_str()),
         text_binding("@source", sighting.source.into()),
         nullable_text_binding(

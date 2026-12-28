@@ -21,8 +21,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, join_all};
 use sidekicks_contracts::event::usage::{
-    UsageCostSource, UsageCostUpdatedPayload, UsagePricedEvent, UsageSighting,
-    UsageTokenCountRecordedPayload,
+    UsageCostSource, UsageCostUpdatedPayload, UsagePricedEvent, UsageTokenCountRecordedPayload,
 };
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -240,7 +239,9 @@ impl UsageRecord {
                     provider_account_id,
                 )?;
                 let is_passed_over = match &read_sighting {
-                    Some(sighting) => read_sighting_passed_over(reader, sighting)?,
+                    Some(sighting) => {
+                        read_sighting_passed_over(reader, sighting, &target.provider_account_id)?
+                    }
                     None => false,
                 };
                 let changed_limit = match target.run_id {
@@ -361,7 +362,7 @@ impl UsageRecord {
                     counted_record: None,
                 } => return Ok(None),
                 SightingWrite::Moved => {
-                    is_passed_over = self.read_sighting(payload.sighting.as_ref()).await?;
+                    is_passed_over = self.read_sighting(&payload).await?;
                 }
             }
         };
@@ -397,6 +398,7 @@ impl UsageRecord {
                 .writer
                 .write(Vec::from(mark_sighting_statements(
                     sighting,
+                    &payload.provider_account_id,
                     Some(payload.session_id),
                     payload.run_id,
                     payload.billing_turn.as_ref(),
@@ -421,17 +423,18 @@ impl UsageRecord {
         }
     }
 
-    // Whether `sighting` is passed over as the store stands now; `false` for a row with none.
+    // Recheck the same payer even if the binding has moved since the row was prepared.
     async fn read_sighting(
         &self,
-        sighting: Option<&UsageSighting>,
+        payload: &UsageTokenCountRecordedPayload,
     ) -> Result<bool, UsageRecordError> {
-        let Some(sighting) = sighting.cloned() else {
+        let Some(sighting) = payload.sighting.clone() else {
             return Ok(false);
         };
+        let account = payload.provider_account_id.clone();
         self.pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, UsageRecordError>(read_sighting_passed_over(reader, &sighting)?)
+                Ok::<_, UsageRecordError>(read_sighting_passed_over(reader, &sighting, &account)?)
             })
             .await
     }
