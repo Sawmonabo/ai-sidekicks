@@ -182,10 +182,7 @@ pub(crate) async fn remove_stale_record_and_refs(
     let status = if copy.retired || !exists(&kept.join(KEPT_TREE_ENTRY)).await? {
         RecordRetirement::Settled
     } else {
-        Box::pin(retire_record(
-            tools, git, place, target, &copy, common, name,
-        ))
-        .await?
+        retire_record(tools, git, place, target, Arc::new(copy), common, name).await?
     };
     if clear_names && !Box::pin(remove_unmarked_names(tools, target, records_hold)).await? {
         return Ok(RecordRetirement::Deferred);
@@ -198,7 +195,7 @@ async fn retire_record(
     git: &GitRunner,
     place: Option<&Place>,
     target: KeptRecord<'_>,
-    copy: &CopyIdentity,
+    copy: Arc<CopyIdentity>,
     common: &Path,
     name: &str,
 ) -> Result<RecordRetirement, StaleRecordError> {
@@ -208,7 +205,6 @@ async fn retire_record(
         original,
         ..
     } = target;
-    let copy = *copy;
     let guard = Claims {
         tools,
         record,
@@ -217,7 +213,7 @@ async fn retire_record(
     let captured = CapturedFolder {
         name: record.to_path_buf(),
         saved: kept.join(KEPT_RECORD_ENTRY),
-        copy,
+        copy: Arc::clone(&copy),
         identity: copy.record,
         links: Some(copy.links),
     };
@@ -235,7 +231,7 @@ async fn retire_record(
         let refs = CapturedFolder {
             name: payload.tree_refs_folder(name),
             saved: kept.join(KEPT_REF_STORE_ENTRY),
-            copy,
+            copy: Arc::clone(&copy),
             identity: identity.folder.identity,
             links: None,
         };
@@ -288,6 +284,7 @@ async fn retire_record(
             }
             let kept_path = kept.to_path_buf();
             let live = record.to_path_buf();
+            let copy = Arc::clone(&copy);
             joined(
                 tokio::task::spawn_blocking(move || {
                     copy.require_captured_record(&kept_path, &live)
@@ -302,6 +299,7 @@ async fn retire_record(
         }
     } else {
         let folder = kept.to_path_buf();
+        let copy = Arc::clone(&copy);
         joined(tokio::task::spawn_blocking(move || copy.require_captured_tree(&folder)).await)
             .map_err(at(kept))?;
     }
@@ -329,7 +327,10 @@ async fn retire_record(
             return Ok(RecordRetirement::Deferred);
         }
     }
-    copy.finish_retirement(kept).await.map_err(at(kept))?;
+    Arc::unwrap_or_clone(copy)
+        .finish_retirement(kept)
+        .await
+        .map_err(at(kept))?;
     Ok(if removed {
         RecordRetirement::Removed
     } else {
@@ -398,7 +399,7 @@ impl Claims<'_> {
 struct CapturedFolder {
     name: PathBuf,
     saved: PathBuf,
-    copy: CopyIdentity,
+    copy: Arc<CopyIdentity>,
     identity: EntryIdentity,
     links: Option<RecordLinks>,
 }
@@ -680,7 +681,7 @@ mod tests {
     use rstest::rstest;
     use rusqlite::params;
     use sidekicks_contracts::worktree::lifecycle::WorktreeState;
-    use sidekicks_platforms::{make_folder_link, real_path};
+    use sidekicks_platforms::{make_folder_link, real_path, rename_without_replacing};
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
     use sidekicks_store::database::writer::test_file::TestDatabase;
     use sidekicks_store::events::log_service::test_fixture::open_log;
@@ -690,6 +691,7 @@ mod tests {
         StaleRecordTools, folder_identity,
     };
     use crate::git::worktree::claims::KeptCopyClaims;
+    use crate::git::worktree::kept_copy::identity::ChildFolderIdentity;
     use crate::git::worktree::kept_copy::original::EntryStamp;
     use crate::git::worktree::path_holds::PathHolds;
     use crate::git::worktree::removal::new_removed_worktree_id;
@@ -783,17 +785,23 @@ mod tests {
         .expect("the kept folder is claimed");
         let tree = kept.join(KEPT_TREE_ENTRY);
         let saved = kept.join(KEPT_RECORD_ENTRY);
-        fs::create_dir(&tree).expect("the kept tree is made");
+        let staged = kept.join("staged");
+        fs::create_dir(&staged).expect("the copy stage is made");
+        let selected = ChildFolderIdentity::read(&staged).expect("the stage is identified");
+        let copy = copy.staging(&kept, selected).expect("the stage is claimed");
         fs::write(
-            tree.join(".git"),
+            staged.join(".git"),
             format!("gitdir: {}\n", record_folder.display()),
         )
         .expect("the kept pointer is written");
+        let copy = copy.with_copy(&staged).expect("the staged tree is claimed");
+        rename_without_replacing(&staged, &tree).expect("the tree moves to its kept name");
+        let copy = copy.published(&kept, &tree).expect("the tree is published");
         fs::create_dir(&saved).expect("the record copy omits the linking files");
         let captured = CapturedFolder {
             name: record_folder.clone(),
             saved,
-            copy: copy.with_copy(&tree).expect("the kept tree is claimed"),
+            copy: Arc::new(copy),
             identity: copy.record,
             links: Some(copy.links),
         };
