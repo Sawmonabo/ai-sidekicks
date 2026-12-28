@@ -95,14 +95,19 @@ pub(crate) async fn apply_codex_routed_frames(
         }
         publish_turn_usage(intake, record, &delta);
         let owner_thread = delta.thread_id.clone();
-        // The stream's reading ran on the account the record carries at its place in the frames.
+        // The provider can release a request before its tool wait and report its usage
+        // after a login. Only a metered model interval can claim that receipt.
+        let account = record
+            .service
+            .stream_account(&delta)
+            .unwrap_or_else(|| record.provider_account_id.clone());
         metered_usage.push(attribute_codex_usage(
             intake,
             record,
             &owner_thread,
             delta,
             None,
-            record.provider_account_id.clone(),
+            account,
         ));
     }
     for dispatch in routed.dispatches {

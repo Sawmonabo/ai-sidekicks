@@ -29,6 +29,7 @@ use crate::session::errors::CodexError;
 use crate::session::history::CodexListedTurn;
 use crate::session::owed_turn_ends::is_codex_turn_in_progress;
 use crate::session::thread_turns::TurnFrame;
+use crate::telemetry::sighting::RequestOutcome;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
 /// The identity Codex sends on both sides of a model request attempt.
@@ -112,6 +113,7 @@ struct Admission {
     owner: Arc<()>,
     waiting: usize,
     active: bool,
+    payer: Option<ProviderAccountId>,
 }
 
 impl Drop for ParkedRequest<'_> {
@@ -505,6 +507,9 @@ impl CodexService {
                 let held = switching.held_login();
                 if held.is_none() && switching.check_sign_in(self).is_ok() {
                     admission.active = true;
+                    if matches!(self.home().kind, CodexHomeKind::Switching) && origin.is_some() {
+                        admission.payer = switching.carried_account();
+                    }
                     if attempt.has_turn_outcome()
                         && turns.model_provider(self, &attempt.thread_id)
                             == Some(OPENAI_PROVIDER_ID)
@@ -574,19 +579,27 @@ impl CodexService {
         &self,
         attempt: &CodexRequestAttempt,
         origin: Option<&CodexProxy>,
-        status: Option<&str>,
+        outcome: RequestOutcome,
     ) {
         let turns = &mut self.lock_routing().running_turns;
         turns.mark_observed(&attempt.thread_id, &attempt.turn_id);
-        if turns
-            .attempts
-            .remove(attempt)
-            .is_some_and(|admission| admission.active)
-            && origin.is_some_and(CodexProxy::is_connected)
+        if let Some(admission) = turns.attempts.remove(attempt)
+            && admission.active
         {
-            self.dependencies
-                .switching
-                .observe_key_request(self, KeyRequest::Finished(attempt, status));
+            if origin.is_some_and(CodexProxy::is_connected) {
+                self.dependencies.switching.observe_key_request(
+                    self,
+                    KeyRequest::Finished(attempt, outcome.status.as_deref()),
+                );
+            }
+            // Codex can wait for tools before sending the token count. Remember its
+            // payer before waking the login, without extending the hold to those tools.
+            if let Some(account) = admission.payer
+                && origin.is_some()
+            {
+                self.request_payers
+                    .record(&attempt.thread_id, &attempt.turn_id, account, outcome);
+            }
         }
         turns.publish();
     }

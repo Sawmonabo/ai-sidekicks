@@ -3,10 +3,12 @@
 use std::sync::{Arc, OnceLock};
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_provider::usage_delta_accountant::MeteredUsageDelta;
 
 use super::CodexService;
 use crate::service::home::CodexHomeKind;
 use crate::service::switching::CodexSwitchingAccount;
+use crate::telemetry::sighting::RequestPayers;
 
 /// The accounts one service runs on through its life.
 #[derive(Clone)]
@@ -23,10 +25,27 @@ pub(crate) enum CodexAccountTimeline {
 #[derive(Clone)]
 pub(crate) struct SwitchingTimeline {
     switching: Arc<CodexSwitchingAccount>,
+    requests: Arc<RequestPayers>,
     joined_login: Option<Arc<OnceLock<u64>>>,
 }
 
 impl CodexAccountTimeline {
+    /// Exact response evidence takes precedence over the time Codex wrote the line.
+    pub(crate) fn response_account(
+        &self,
+        thread: &str,
+        turn: &str,
+        response_id: &str,
+        at_ms: u64,
+    ) -> Option<ProviderAccountId> {
+        if let Self::Switching(timeline) = self
+            && let Some(payer) = timeline.requests.rollout(thread, turn, response_id)
+        {
+            return Some(payer);
+        }
+        self.account_at(at_ms)
+    }
+
     /// The account proven for this event in Unix milliseconds. Zero means no date,
     /// so only a fixed account or a service with one known payer can identify it.
     pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
@@ -57,6 +76,18 @@ impl CodexAccountTimeline {
 }
 
 impl CodexService {
+    /// The payer of an admitted request that produced this token interval, if identified.
+    pub(crate) fn stream_account(&self, delta: &MeteredUsageDelta) -> Option<ProviderAccountId> {
+        if delta.request.web_search_requests.is_some() {
+            return None;
+        }
+        self.request_payers.stream(
+            &delta.thread_id,
+            delta.attributed_turn_id.as_deref()?,
+            &delta.axis_deltas,
+        )
+    }
+
     /// The account the service runs on: its home's, or the one the switching service carries;
     /// `None` on the person's own folder, the daemon's own folders for one read or sign-in, and a
     /// switching service handed no account yet. No switch lands after the end of time.
@@ -83,6 +114,7 @@ impl CodexService {
         match &self.home.kind {
             CodexHomeKind::Switching => CodexAccountTimeline::Switching(SwitchingTimeline {
                 switching: Arc::clone(&self.dependencies.switching),
+                requests: Arc::clone(&self.request_payers),
                 joined_login: None,
             }),
             CodexHomeKind::ApiKeyAccount(account) => CodexAccountTimeline::ApiKey(account.clone()),

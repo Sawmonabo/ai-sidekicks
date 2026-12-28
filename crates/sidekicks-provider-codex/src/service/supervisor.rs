@@ -250,8 +250,7 @@ pub(crate) struct CodexService {
     // The record file of the lasting process the last start brought up, which a former daemon's
     // service joined keeps under its own socket's name; a launch publishes it before writing it.
     owned_record: Mutex<Option<Arc<OwnedServiceRecord>>>,
-    // The log of the lasting process a start named, which the diagnostic-log expiry leaves alone
-    // while the service runs.
+    // Diagnostic expiry leaves the current launch's log alone while the service runs.
     lasting_log_file: Mutex<Option<RunningServiceLog>>,
     // Codex's native command the last start launched or, for a service only joined, resolved.
     native_command: Mutex<Option<CodexNativeCommand>>,
@@ -266,6 +265,7 @@ pub(crate) struct CodexService {
     threads: Arc<Mutex<CodexServiceThreads>>,
     // Shared with the hook a complete rate-limit read's answer runs on the reader.
     routing: Arc<Mutex<CodexServiceRouting>>,
+    request_payers: Arc<crate::telemetry::sighting::RequestPayers>,
     // The executor relay its first account start made; a terminal service never has one.
     exec_relay: OnceLock<Arc<CodexExecRelay>>,
     // What the daemon last saw of the conversations people typed in a terminal on it.
@@ -335,6 +335,7 @@ impl CodexService {
                 }),
             ))),
             routing: Arc::default(),
+            request_payers: Arc::default(),
             exec_relay: OnceLock::new(),
             terminal_conversations: Arc::default(),
         });

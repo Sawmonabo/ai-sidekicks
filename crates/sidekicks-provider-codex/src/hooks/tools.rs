@@ -27,6 +27,7 @@ use crate::run::routes::{CodexHookRun, CodexRunRoutes};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexRequestAttempt;
 use crate::session::errors::CodexError;
+use crate::telemetry::sighting::RequestOutcome;
 use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 
 /// The name Codex's pre-tool hook gives a model's call to one of the hooks entry's tools, less the
@@ -393,7 +394,7 @@ impl HookToolServer for CodexSessionHookTools {
                     });
                 }
                 let origin = answer_turn(&call).map(|_| self.proxy.as_ref());
-                let status = call.arguments.remove("status");
+                let outcome = RequestOutcome::read(&mut call.arguments);
                 let Ok(attempt) =
                     serde_json::from_value::<CodexRequestAttempt>(Value::Object(call.arguments))
                 else {
@@ -411,11 +412,7 @@ impl HookToolServer for CodexSessionHookTools {
                         return HookToolAnswer::Canceled;
                     }
                 } else {
-                    self.service.end_model_request(
-                        &attempt,
-                        origin,
-                        status.as_ref().and_then(Value::as_str),
-                    );
+                    self.service.end_model_request(&attempt, origin, outcome);
                 }
                 return HookToolAnswer::Answered(String::new());
             };

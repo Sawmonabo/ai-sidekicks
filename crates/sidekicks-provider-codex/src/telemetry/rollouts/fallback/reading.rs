@@ -178,7 +178,13 @@ fn read_request(
     if parent_only && retained.is_none() {
         return None;
     }
-    let payer = charge.account_at(request.at_ms);
+    let payer = if let CodexRolloutCharge::Response { response_id, .. } = &request.charge {
+        charge
+            .accounts()
+            .response_account(thread, &request.turn_id, response_id, request.at_ms)
+    } else {
+        charge.account_at(request.at_ms)
+    };
     let mut exported =
         CodexExportedResponse::from_rollout(thread, request, target.placed.clone(), payer)?;
     charge.place(target.session_id, &mut exported);

@@ -30,6 +30,7 @@ use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use super::fallback::open_thread_rollout;
 use crate::DESCRIPTOR;
 use crate::session::helper_roles::DEFAULT_ROLE;
+use crate::telemetry::sighting::RecordUsage;
 
 /// The record kind a completed response's usage is written under.
 const TOKEN_USAGE_RECORD_KIND: &str = "token_usage_record";
@@ -247,36 +248,6 @@ struct UsageRecordPayload {
     turn_id: Option<String>,
     response_id: Option<String>,
     usage: Option<RecordUsage>,
-}
-
-// A response's own usage, as Codex's `TokenUsage` writes it.
-#[derive(Deserialize)]
-struct RecordUsage {
-    #[serde(rename = "input_tokens")]
-    input: u64,
-    #[serde(rename = "cached_input_tokens")]
-    cached_input: u64,
-    #[serde(default, rename = "cache_write_input_tokens")]
-    cache_write_input: u64,
-    #[serde(rename = "output_tokens")]
-    output: u64,
-    #[serde(rename = "reasoning_output_tokens")]
-    reasoning_output: u64,
-    #[serde(rename = "total_tokens")]
-    total: u64,
-}
-
-impl From<RecordUsage> for UsageAxisCounts {
-    fn from(usage: RecordUsage) -> Self {
-        Self {
-            input: Some(usage.input),
-            cached_input: Some(usage.cached_input),
-            cache_write_input: Some(usage.cache_write_input),
-            output: Some(usage.output),
-            reasoning_output: Some(usage.reasoning_output),
-            total: Some(usage.total),
-        }
-    }
 }
 
 #[derive(Deserialize)]
