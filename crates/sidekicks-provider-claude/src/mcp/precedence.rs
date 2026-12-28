@@ -15,8 +15,8 @@ use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::plugin::PluginToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpAccountServers, McpPluginVerdict, McpProbeReading, McpRootReading, McpServerDeclaration,
-    McpServerPolicy, McpServerToolDefaults,
+    McpAccountServers, McpAccountSignIn, McpPluginVerdict, McpProbeReading, McpRootReading,
+    McpServerDeclaration, McpServerPolicy, McpServerToolDefaults,
 };
 
 use crate::DESCRIPTOR;
@@ -233,18 +233,21 @@ pub(crate) fn rank_claude_mcp_servers(
                 .chain(&account.connectors)
                 .map(|server| {
                     let mut declaration = declare(server);
-                    if matches!(server.binding, McpServerBindingRef::Managed { .. })
-                        && !account
+                    if matches!(server.binding, McpServerBindingRef::Managed { .. }) {
+                        let loaded = account
                             .loaded_organization_servers
-                            .contains(server.binding.server_name())
-                    {
-                        if account.restrictions.has_list {
+                            .contains(server.binding.server_name());
+                        declaration.account_sign_in = Some(McpAccountSignIn::Managed {
+                            account: account.provider_account_id.clone(),
+                            loaded,
+                        });
+                        if !loaded && account.restrictions.has_list {
                             declaration.kept_out_by.push(exclusion(
                                 None,
                                 Some(account.provider_account_id.clone()),
                                 &account.restrictions,
                             ));
-                        } else {
+                        } else if !loaded {
                             declaration.unreported_text = Some(SERVER_NOT_REPORTED_TEXT.to_owned());
                         }
                     }

@@ -343,12 +343,12 @@ impl McpInventoryService {
         read: &McpBindingRead,
         driver: &dyn ProviderDriver,
     ) -> Result<Option<McpConfiguredServer>, McpRefusal> {
-        let row = &read.row;
-        let declaration = &row.declaration;
-        let binding = &declaration.binding;
         let account = &scope.account;
         let root = scope.roots.project.as_ref();
         let selected = self.selected_server(read, driver, root, Some(account), false)?;
+        let row = read.row_for(Some(account))?;
+        let declaration = &row.declaration;
+        let binding = &declaration.binding;
         let working = scope
             .roots
             .working

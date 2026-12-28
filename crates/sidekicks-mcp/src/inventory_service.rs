@@ -53,6 +53,7 @@ use crate::status::machine_probe::{
 };
 
 mod entry;
+pub(crate) mod managed;
 mod provider_read;
 mod provider_read_ask;
 mod reconnect;
@@ -158,6 +159,7 @@ struct McpInventoryContext {
 // can target legs on several accounts, independently of the currently selected one.
 struct McpBindingRead {
     row: McpBindingRow,
+    other_accounts: Vec<McpBindingRow>,
     unread: McpUnreadConfig,
     context: McpInventoryContext,
     stamp: u64,
@@ -398,25 +400,27 @@ impl McpInventoryService {
             {
                 continue;
             }
-            let (_, row) = rows
+            let mut matches = rows
                 .into_iter()
-                .find(|(_, row)| row.declaration.binding == *binding)
-                .ok_or_else(|| {
-                    if checks.iter().any(|check| {
-                        unread
-                            .roots
-                            .iter()
-                            .any(|failure| check.root.as_ref() == Some(&failure.root))
-                    }) {
-                        McpRefusal::ServerConfigUnreadable {
-                            binding: Box::new(binding.clone()),
-                        }
-                    } else {
-                        unread.refuse_unlisted(binding)
+                .filter(|(_, row)| row.declaration.binding == *binding)
+                .map(|(_, row)| row);
+            let row = matches.next().ok_or_else(|| {
+                if checks.iter().any(|check| {
+                    unread
+                        .roots
+                        .iter()
+                        .any(|failure| check.root.as_ref() == Some(&failure.root))
+                }) {
+                    McpRefusal::ServerConfigUnreadable {
+                        binding: Box::new(binding.clone()),
                     }
-                })?;
+                } else {
+                    unread.refuse_unlisted(binding)
+                }
+            })?;
             return Ok(McpBindingRead {
                 row,
+                other_accounts: matches.collect(),
                 unread,
                 context,
                 stamp,
@@ -689,12 +693,40 @@ impl McpInventoryService {
         let (rows, unread, policies) = self
             .read_resolved_rows(provider, driver, context, ask)
             .await?;
-        let mut sign_ins = if let Some((targets, custody)) = self.sign_ins.get()
-            && let (Some(targets), Some(custody)) = (targets.upgrade(), custody.upgrade())
-        {
-            let accounts = provider_account_ids(provider, context)?;
+        let sign_in = self
+            .sign_ins
+            .get()
+            .and_then(|(targets, custody)| targets.upgrade().zip(custody.upgrade()));
+        let accounts = readable_accounts(&provider_account_ids(provider, context)?, &unread);
+        let selected = match (&sign_in, &accounts) {
+            (Some((targets, _)), Some(_)) => targets
+                .read_provider_account(provider)
+                .await
+                .map_err(McpInventoryError::SignIns)?,
+            (None, Some(_))
+                if rows
+                    .iter()
+                    .any(|(_, row)| row.declaration.managed_account().is_some()) =>
+            {
+                self.current_account(provider).await?
+            }
+            _ => None,
+        };
+        let rows = managed::inventory_rows(
+            rows,
+            accounts.as_deref().unwrap_or_default(),
+            selected.as_ref(),
+        );
+        let mut sign_ins = if let (Some((targets, custody)), Some(accounts)) = (sign_in, accounts) {
             targets
-                .inventory_sign_ins(&custody, provider, &rows, &accounts, &unread)
+                .inventory_sign_ins(
+                    &custody,
+                    provider,
+                    &rows,
+                    &accounts,
+                    selected.as_ref(),
+                    &unread,
+                )
                 .await
                 .map_err(McpInventoryError::SignIns)?
         } else {

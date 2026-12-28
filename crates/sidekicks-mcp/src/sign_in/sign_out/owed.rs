@@ -156,6 +156,14 @@ struct OwedSignOutStore {
 #[derive(Default)]
 struct LastDeclaredDigests(HashMap<ProviderId, HashMap<McpBindingKey, ServerAddressDigest>>);
 
+// An organization binding can name several servers but keeps only one address
+// for sign-out when its declarations become unreadable.
+struct BindingDigests {
+    binding: McpServerBindingRef,
+    current: Vec<ServerAddressDigest>,
+    unreadable: bool,
+}
+
 // The removals between their record and their own settle: how many are counted at each server,
 // and the latest number each server was stamped with, by a removal's count or release or by a
 // press, which a settle compares with the number it began at.
@@ -258,12 +266,17 @@ impl OwedSignOutStore {
         };
         let mut last_declared = LastDeclaredDigests::default();
         let mut pairs = Vec::new();
-        for (binding, address) in addresses {
-            let Some(address) = address else {
+        for group in binding_digests(key, addresses) {
+            // A moved sign-in supplies its own exact pair. The binding alone can
+            // identify the replacement only when its accounts agree.
+            let Some(new) = group.current.first() else {
                 continue;
             };
-            if let Some(old) = last_declared.of(&self.bindings, &binding).await? {
-                pairs.push((old, key.digest(&address)));
+            if !group.unreadable
+                && group.current.iter().all(|digest| digest == new)
+                && let Some(old) = last_declared.of(&self.bindings, &group.binding).await?
+            {
+                pairs.push((old, new.clone()));
             }
         }
         Ok(pairs)
@@ -738,8 +751,8 @@ impl OwedSignOuts {
         Ok(())
     }
 
-    // The digest of the server each remaining remote binding names: the one its address reads as,
-    // kept as its last declared one, or where it no longer reads, the one it last read as.
+    // Every address still in use protects its server. Keep the recorded address for
+    // sign-out while any account names it or could still be using it.
     async fn read_named_digests(&self) -> Result<HashSet<ServerAddressDigest>, SettleError> {
         let key = self
             .sign_ins
@@ -749,29 +762,33 @@ impl OwedSignOuts {
             .map_err(OwedSignOutError::from)?;
         let mut last_declared = LastDeclaredDigests::default();
         let mut named = HashSet::new();
-        for (binding, address) in self
+        let addresses = self
             .targets
             .read_remote_addresses()
             .await
-            .map_err(SettleError::Addresses)?
+            .map_err(SettleError::Addresses)?;
+        for BindingDigests {
+            binding,
+            current,
+            unreadable,
+        } in binding_digests(&key, addresses)
         {
             let last = last_declared
                 .of(&self.bindings, &binding)
                 .await
                 .map_err(OwedSignOutError::from)?;
-            match address {
-                Some(address) => {
-                    let digest = key.digest(&address);
-                    if let Err(error) = self.keep_declared(&binding, &digest, last.as_ref()).await {
-                        tracing::warn!(
-                            error = &error as &(dyn std::error::Error + 'static),
-                            "an MCP binding's last declared address was not kept"
-                        );
-                    }
-                    named.insert(digest);
-                }
-                None => named.extend(last),
+            if unreadable && last.is_some() {
+                named.extend(last);
+            } else if let Some(digest) = current.first()
+                && last.as_ref().is_none_or(|old| !current.contains(old))
+                && let Err(error) = self.keep_declared(&binding, digest, last.as_ref()).await
+            {
+                tracing::warn!(
+                    error = &error as &(dyn Error + 'static),
+                    "an MCP binding's last declared address was not kept"
+                );
             }
+            named.extend(current);
         }
         Ok(named)
     }
@@ -789,6 +806,27 @@ impl McpRemovalSignOut for OwedSignOuts {
     fn settle_owed_sign_outs(&self) -> BoxFuture<'_, ()> {
         Box::pin(self.settle_after_request())
     }
+}
+
+fn binding_digests(
+    key: &ServerAddressKey,
+    addresses: Vec<(McpServerBindingRef, Option<McpServerAddress>)>,
+) -> impl Iterator<Item = BindingDigests> {
+    let mut bindings = HashMap::new();
+    for (binding, address) in addresses {
+        let group = bindings
+            .entry(McpBindingKey::of(&binding))
+            .or_insert_with(|| BindingDigests {
+                binding,
+                current: Vec::new(),
+                unreadable: false,
+            });
+        match address {
+            Some(address) => group.current.push(key.digest(&address)),
+            None => group.unreadable = true,
+        }
+    }
+    bindings.into_values()
 }
 
 // The statement `sql` run for a moved sign-in's `old` digest and, where it takes one, its `new`.

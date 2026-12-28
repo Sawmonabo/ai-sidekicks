@@ -169,7 +169,7 @@ impl McpInventoryService {
         }
         let selected =
             self.selected_server(&read, driver.as_ref(), root, account.as_ref(), true)?;
-        let row = &read.row;
+        let row = read.row_for(account.as_ref())?;
         let stored = row
             .stored
             .as_ref()
@@ -256,6 +256,11 @@ impl McpInventoryService {
                 target.place,
             ),
         )?;
+        // A managed HTTP declaration exposes only its host. Keep a pending approval
+        // tied to the complete destination even when an account changes the path.
+        if declaration.managed_account().is_some() {
+            serde_json::to_writer(&mut digest, &declaration.sign_in_endpoint())?;
+        }
         digest.update(target.working_folder.as_os_str().as_encoded_bytes());
         let entry_revision = active_plugin.map(|launch| launch.revision).or_else(|| {
             active.and_then(|server| server.declared.as_ref().map(|entry| entry.revision))

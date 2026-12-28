@@ -246,6 +246,14 @@ pub struct McpFailedRoot {
 /// A provider that chooses a sign-in route per account records its selection with the decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpAccountSignIn {
+    /// An organization declaration from one account. A policy or a missing report
+    /// can leave it listed even when this account did not load it.
+    Managed {
+        /// The account that supplied this declaration.
+        account: ProviderAccountId,
+        /// Whether the provider reported loading this server for that account.
+        loaded: bool,
+    },
     /// The selected account did not report this server's route.
     Unread,
     /// A decision from the selected account's own report.
@@ -422,19 +430,31 @@ pub struct McpProbeReading {
 }
 
 impl McpServerDeclaration {
+    /// The source of an account-specific organization declaration and its load result.
+    pub fn managed_account(&self) -> Option<(&ProviderAccountId, bool)> {
+        match self.account_sign_in.as_ref()? {
+            McpAccountSignIn::Managed { account, loaded } => Some((account, *loaded)),
+            McpAccountSignIn::Reported { .. } | McpAccountSignIn::Unread => None,
+        }
+    }
+
     /// The complete target the person can select, before any later expansion.
     pub fn sign_in_endpoint(&self) -> Option<McpSignInEndpoint> {
         match &self.account_sign_in {
             Some(McpAccountSignIn::Reported { endpoint, .. }) => Some(*endpoint),
-            Some(McpAccountSignIn::Unread) => None,
-            None => self.sign_in_settings.as_ref()?.declared_endpoint,
+            Some(McpAccountSignIn::Unread | McpAccountSignIn::Managed { loaded: false, .. }) => {
+                None
+            }
+            Some(McpAccountSignIn::Managed { loaded: true, .. }) | None => {
+                self.sign_in_settings.as_ref()?.declared_endpoint
+            }
         }
     }
 
     /// The provider's observed status on its own route. A shared flow uses daemon custody.
     pub fn native_sign_in(&self) -> Option<McpNativeSignInState> {
         match self.account_sign_in.as_ref()? {
-            McpAccountSignIn::Unread => None,
+            McpAccountSignIn::Unread | McpAccountSignIn::Managed { .. } => None,
             McpAccountSignIn::Reported { native, .. } => *native,
         }
     }

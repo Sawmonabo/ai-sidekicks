@@ -153,8 +153,8 @@ impl McpBindingRow {
     }
 }
 
-/// Folds one provider's reading into its binding rows, the account servers' among them, one row
-/// per binding, with every private declaration already attributed to its project.
+/// Keep every account declaration until the caller selects a representative for the
+/// inventory, checks a particular account or enumerates all addresses for sign-out.
 pub(crate) fn resolve_binding_rows(
     reading: &ProviderMcpServersReading,
     stored: Option<&McpStoredBindings>,

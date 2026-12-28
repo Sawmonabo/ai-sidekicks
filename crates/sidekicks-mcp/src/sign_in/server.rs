@@ -42,7 +42,7 @@ use crate::binding::store::McpBindingKey;
 use crate::binding::{declared_root, root_folder};
 use crate::errors::McpRefusal;
 use crate::inventory_service::unread_config::McpUnreadConfig;
-use crate::inventory_service::{McpInventoryService, readable_accounts};
+use crate::inventory_service::{McpInventoryService, managed, readable_accounts};
 use crate::sign_in::credential_store::{SignInCustody, SignInCustodyError};
 use crate::sign_in::service::{
     AddressedServer, OwnerIssuedClient, ProviderAccounts, SignInServer, SignInTarget,
@@ -63,9 +63,11 @@ pub(super) mod authority;
 use authority::{ObservedTarget, observed_sign_in};
 pub use authority::{OwnerClientSecretReads, SignInSource};
 
-pub(super) enum SignInRead {
+pub(super) enum SignInRead<'a> {
     Command,
-    Review,
+    Review {
+        owner: Option<&'a ProviderAccountId>,
+    },
 }
 
 /// A sign-in's target as read: the target, the scopes its entry asks for and the account each
@@ -374,7 +376,7 @@ impl SignInTargetReads {
     pub(super) async fn find_declaration(
         &self,
         binding: &McpServerBindingRef,
-        purpose: SignInRead,
+        purpose: SignInRead<'_>,
     ) -> Result<
         (
             McpServerDeclaration,
@@ -383,9 +385,9 @@ impl SignInTargetReads {
         ),
         HandlerError,
     > {
-        let check = match purpose {
-            SignInRead::Command => Some(binding),
-            SignInRead::Review => None,
+        let (check, owner) = match purpose {
+            SignInRead::Command => (Some(binding), None),
+            SignInRead::Review { owner } => (None, owner),
         };
         let read = self
             .inventory
@@ -395,15 +397,21 @@ impl SignInTargetReads {
         read.unread
             .check_binding(binding, None)
             .map_err(|reason| HandlerError::Refused(reason.into()))?;
-        if let Some(declaration) = read
-            .declarations
-            .into_iter()
-            .find(|declaration| declaration.binding == *binding)
+        let selected = provider_accounts.get(binding.provider());
+        let accounts = readable_accounts(&read.accounts, &read.unread);
+        let readable = accounts.as_deref().unwrap_or_default();
+        if let Some(declaration) =
+            read.declarations
+                .into_iter()
+                .filter(|declaration| declaration.binding == *binding)
+                .min_by(|left, right| {
+                    managed::preference(left, readable, owner.or(selected))
+                        .cmp(&managed::preference(right, readable, owner.or(selected)))
+                })
         {
-            authority::check_route(&declaration, provider_accounts.get(binding.provider()))?;
+            authority::check_route(&declaration, selected)?;
             // An account without a policy answer cannot authorize a shared sign-in.
-            let accounts = readable_accounts(&read.accounts, &read.unread)
-                .ok_or_else(|| authority::changed(binding))?;
+            let accounts = accounts.ok_or_else(|| authority::changed(binding))?;
             return Ok((declaration, accounts, provider_accounts));
         }
         Err(HandlerError::Refused(
@@ -480,20 +488,28 @@ impl SignInTargetReads {
             let Ok(driver) = self.providers.lookup(&provider) else {
                 continue;
             };
+            let selected = provider_accounts.get(&provider);
+            let accounts = &declarations.accounts;
+            let mut servers = remote_servers(
+                declarations
+                    .declarations
+                    .iter()
+                    .filter(|declaration| declaration.native_sign_in().is_none()),
+                accounts,
+                selected,
+            );
+            // Keep every address for cleanup. If the old one disappeared, the
+            // inventory's preferred declaration supplies the replacement.
+            servers.sort_by(|left, right| {
+                managed::preference(left.declaration, accounts, selected).cmp(&managed::preference(
+                    right.declaration,
+                    accounts,
+                    selected,
+                ))
+            });
             addresses.extend(
-                self.remote_addresses(
-                    driver.as_ref(),
-                    remote_servers(
-                        declarations
-                            .declarations
-                            .iter()
-                            .filter(|declaration| declaration.native_sign_in().is_none()),
-                        &declarations.accounts,
-                        provider_accounts.get(&provider),
-                    ),
-                    &mut rows,
-                )
-                .await?,
+                self.remote_addresses(driver.as_ref(), servers, &mut rows)
+                    .await?,
             );
         }
         Ok(addresses)
@@ -559,23 +575,20 @@ impl SignInTargetReads {
         custody: &Arc<SignInCustody>,
         provider: &ProviderId,
         bindings: &[(McpBindingKey, McpBindingRow)],
-        candidates: &[ProviderAccountId],
+        accounts: &[ProviderAccountId],
+        selected: Option<&ProviderAccountId>,
         unread: &McpUnreadConfig,
     ) -> Result<HashMap<McpBindingKey, InventorySignIn>, HandlerError> {
-        let Some(accounts) = readable_accounts(candidates, unread) else {
-            return Ok(HashMap::new());
-        };
-        let selected = self.read_provider_account(provider).await?;
         let mut servers = remote_servers(
             bindings
                 .iter()
                 .map(|(_, row)| &row.declaration)
                 .filter(|declaration| {
                     unread.check_binding(&declaration.binding, None).is_ok()
-                        && authority::check_route(declaration, selected.as_ref()).is_ok()
+                        && authority::check_route(declaration, selected).is_ok()
                 }),
-            &accounts,
-            selected.as_ref(),
+            accounts,
+            selected,
         );
         let driver = self.providers.lookup(provider)?;
         let mut marks = HashMap::new();
@@ -584,7 +597,7 @@ impl SignInTargetReads {
             let binding = &declaration.binding;
             let native = declaration.native_sign_in();
             let reachable = native.is_none()
-                || authority::native_flow(&driver, binding, &accounts, selected.as_ref()).is_ok();
+                || authority::native_flow(&driver, binding, accounts, selected).is_ok();
             let permitted = reachable && server.account.is_ok();
             marks.insert(
                 McpBindingKey::of(binding),
@@ -695,7 +708,8 @@ impl SignInTargetReads {
             .expect("a driver answers one reading per read"))
     }
 
-    async fn read_provider_account(
+    /// The same account used to choose a managed row and authorize its displayed action.
+    pub(crate) async fn read_provider_account(
         &self,
         provider: &ProviderId,
     ) -> Result<Option<ProviderAccountId>, HandlerError> {

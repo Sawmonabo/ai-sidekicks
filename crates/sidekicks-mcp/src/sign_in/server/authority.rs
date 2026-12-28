@@ -25,6 +25,7 @@ use sidekicks_provider::driver::mcp_server::read::{
 use super::{EnvironmentRowReads, SignInTargetReads};
 use crate::binding::{check_policy, declared_root, root_folder};
 use crate::errors::McpRefusal;
+use crate::inventory_service::managed;
 use crate::sign_in::address_digest::ServerAddressDigest;
 
 /// The source of the original sign-in. Only an owner-issued client needs this saved
@@ -88,17 +89,23 @@ pub(super) fn changed(binding: &McpServerBindingRef) -> HandlerError {
     .into()
 }
 
-/// Shared grants can use another permitted account. A native grant never can.
+/// Bind the launch to the declaration's source. A shared sign-out always names the
+/// exact grant, including when its original account can no longer load the server.
 pub(super) fn observed_sign_in(
     declaration: &McpServerDeclaration,
     target: ObservedTarget<'_>,
 ) -> Sha256Hex {
-    let native = match &declaration.account_sign_in {
+    let account = match &declaration.account_sign_in {
         Some(McpAccountSignIn::Reported {
             selected,
             native: Some(_),
             ..
         }) => selected.as_ref(),
+        Some(McpAccountSignIn::Managed { account, .. })
+            if matches!(target, ObservedTarget::Declaration) =>
+        {
+            Some(account)
+        }
         _ => None,
     };
     let (grant, endpoint) = match target {
@@ -108,7 +115,7 @@ pub(super) fn observed_sign_in(
     digest_canonical_json(&serde_json::json!({
         "binding": declaration.binding,
         "native": declaration.native_sign_in().is_some(),
-        "account": native,
+        "account": account,
         "endpoint": endpoint,
         "grant": grant,
     }))
@@ -133,7 +140,7 @@ pub(super) fn check_route(
     selected: Option<&ProviderAccountId>,
 ) -> Result<(), HandlerError> {
     match &declaration.account_sign_in {
-        None => Ok(()),
+        None | Some(McpAccountSignIn::Managed { .. }) => Ok(()),
         Some(McpAccountSignIn::Reported {
             selected: account, ..
         }) if account.as_ref() == selected => Ok(()),
@@ -182,6 +189,11 @@ pub(super) fn permitted_account(
     selected: Option<&ProviderAccountId>,
 ) -> Result<Option<ProviderAccountId>, HandlerError> {
     check_route(declaration, selected)?;
+    if let Some(source) = managed::permitted_source(declaration, accounts) {
+        return source
+            .map(|id| Some(id.clone()))
+            .map_err(|reason| HandlerError::Refused(reason.into()));
+    }
     let binding = &declaration.binding;
     let root = declared_root(binding);
     let check = |account| check_policy(binding, &declaration.kept_out_by, root.as_ref(), account);
@@ -220,9 +232,17 @@ impl OwnerClientSecretReads for SignInTargetReads {
         Box::pin(async move {
             let binding = &source.binding;
             let refused = || changed(binding);
+            // A persisted owner-issued client still needs its original account after
+            // the user has selected a different one. Pending consent follows selection.
+            let owner = owner_client.and(source.account.as_ref());
             let (declaration, accounts, selected) = self
-                .find_declaration(binding, super::SignInRead::Review)
+                .find_declaration(binding, super::SignInRead::Review { owner })
                 .await?;
+            if let Some((account, loaded)) = declaration.managed_account()
+                && (!loaded || Some(account) != source.account.as_ref())
+            {
+                return Err(refused());
+            }
             let native = declaration.native_sign_in().is_some();
             let settings = declaration.sign_in_settings;
             if source.native != native

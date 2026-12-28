@@ -59,7 +59,14 @@ impl McpBindingRead {
                 binding: Box::new(binding.clone()),
             });
         }
-        crate::binding::check_policy(binding, &self.row.declaration.kept_out_by, root, account)
+        let declaration = &self.row_for(account)?.declaration;
+        crate::binding::check_policy(binding, &declaration.kept_out_by, root, account)?;
+        if matches!(declaration.managed_account(), Some((_, false))) {
+            return Err(McpRefusal::ServerNotRunning {
+                binding: Box::new(binding.clone()),
+            });
+        }
+        Ok(())
     }
 }
 
