@@ -59,7 +59,8 @@ use crate::agent_tree::projection::AgentTreeProjection;
 use crate::checkpoints::store::kept::read_provider_message_id;
 use crate::create::fork::ForkError;
 use crate::create::fork::history::{
-    CopiedRuns, HelperAliases, Requests, inherit_links, rebind_positions, rekey, visit_history,
+    CopiedRuns, HelperAliases, Requests, inherit_links, rebind_positions, rekey,
+    translate_helper_ids, visit_history,
 };
 use crate::queue_store::{QueueItemBody, QueueItemReader, QueueMessageBody};
 use crate::run::conversation_anchors::ConversationRuns;
@@ -218,7 +219,7 @@ fn walk(
     TransferError,
 > {
     let events = SessionEventReads::new(reader, damaged);
-    let aliases = HelperAliases::read(reader, plan.session_id, &plan.provider)?;
+    let mut aliases = HelperAliases::read(reader, plan.session_id)?;
     let mut lead = None;
     visit_history(&events, plan.session_id, head, |row, width| {
         let HydratedSessionEvent {
@@ -239,7 +240,7 @@ fn walk(
         }
         envelope.payload = payload_members(&event)?;
         remove_content_description(&mut envelope.payload);
-        aliases.translate(&mut envelope.payload);
+        aliases.translate(&event, &mut envelope.payload);
         let body = match content {
             HydratedSessionEventContent::Available { body, .. } => Some(body),
             HydratedSessionEventContent::Unavailable { .. } => None,
@@ -399,7 +400,7 @@ pub(super) fn restore(
             ));
             Ok(())
         })?;
-        if lead.agent_id != capture.lead.agent_id {
+        if lead.agent_id != capture.lead.agent_id || lead.ancestry != capture.lead.ancestry {
             return Err(conflict());
         }
     }
@@ -415,15 +416,14 @@ pub(super) fn restore(
     capture.lead.agent_id = AgentId::new(&ids.map(capture.lead.agent_id)).map_err(|_| changed())?;
     capture.lead.binding.provider_account_id =
         (!plan.follow_current).then(|| plan.account_id.clone());
-    let mut agents = HashSet::new();
-    helpers::record_agent(reader, session, &mut agents, &capture.lead, head.is_some())?;
+    helpers::check_agent(reader, session, capture.lead.agent_id, head.is_some())?;
     let stored_runs = RunStateReader::new(reader);
     let mut run_rows = RunsProjection.fold(&session);
     let mut helpers = AgentTreeProjection.fold(&session);
     let mut requests = Requests::new(session, attachments);
     let mut runs = CopiedRuns::default();
     let mut cuts = checkpoints::ReturningCuts::default();
-    let mut helpers_returning = HashSet::new();
+    runs.record_lead(&capture.lead)?;
     let mut carried = HashSet::new();
     let mut appends = Vec::new();
     let mut files = AttachmentSelection::default();
@@ -507,7 +507,15 @@ pub(super) fn restore(
         if copy {
             rekey(session, &mut ids.mapped, &mut envelope.payload);
         }
-        remap(&mut envelope.payload, native);
+        if let Some(native) = native {
+            translate_helper_ids(&mut envelope.payload, |provider, id| {
+                if provider == plan.provider.as_str() {
+                    native.native_reference(id)
+                } else {
+                    None
+                }
+            });
+        }
         let mut event = SessionEvent::from_envelope(envelope).map_err(ForkError::from)?;
         inherit_links(plan.session_id, envelope, &mut event, &mut ids.mapped)?;
         rebind_positions(&mut event, &mut ids, &sequences)?;
@@ -520,29 +528,24 @@ pub(super) fn restore(
             }
             match queued {
                 AgentRunQueuedPayload::ResolvedAgent(start) => {
-                    if start.resolved_agent.agent_id == capture.lead.agent_id {
-                        return Err(changed());
+                    let agent = start.resolved_agent.agent_id;
+                    if !runs.has_agent(agent) {
+                        helpers::check_agent(reader, session, agent, inherited.is_some())?;
                     }
-                    helpers::record_agent(
-                        reader,
-                        session,
-                        &mut agents,
-                        &start.resolved_agent,
-                        inherited.is_some(),
-                    )?;
                 }
                 AgentRunQueuedPayload::SessionAgent(start) => {
-                    if !agents.contains(&start.agent_id) {
-                        return Err(changed());
+                    if let Some(child) = start.provider_child.as_ref()
+                        && !runs.has_child(&child.child_handle)
+                    {
+                        helpers::prepare_child(
+                            reader,
+                            session,
+                            child,
+                            inherited.is_some(),
+                            &mut statements,
+                        )?;
                     }
                 }
-            }
-            if inherited.is_some()
-                && let AgentRunQueuedPayload::SessionAgent(start) = queued
-                && let Some(child) = start.provider_child.as_ref()
-                && helpers_returning.insert(child.child_handle.clone())
-            {
-                helpers::rebind(reader, session, child, &mut statements)?;
             }
             if row.carried && queued.parent_run_id().is_none() {
                 if head.is_some() {
@@ -753,27 +756,6 @@ impl Row {
             hash.update(body.as_bytes());
         }
         Ok(hash.finalize().into())
-    }
-}
-
-fn remap(payload: &mut Map<String, Value>, native: Option<&PreparedHistory>) {
-    for (key, value) in payload {
-        match (key.as_str(), value) {
-            ("subagentId" | "parentSubagentId" | "providerSubagentId", Value::String(id)) => {
-                if let Some(mapped) = native.and_then(|native| native.native_reference(id)) {
-                    *id = mapped.to_owned();
-                }
-            }
-            ("providerChild" | "resolvedAgent", Value::Object(nested)) => remap(nested, native),
-            ("ancestry", Value::Array(entries)) => {
-                for value in entries {
-                    if let Value::Object(nested) = value {
-                        remap(nested, native);
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 }
 

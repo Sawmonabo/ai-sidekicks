@@ -14,16 +14,10 @@ use sidekicks_contracts::cloud::CloudTaskLink;
 use sidekicks_contracts::event::envelope::{
     EventEnvelope, HydratedSessionEvent, HydratedSessionEventContent,
 };
-use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::events::{
-    AgentRunStoppedNewState, AgentRunStoppedPayload, AgentTurnInterruptedPayload, TurnEndOrigin,
-};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
-use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::event_cursor::{
     START_OF_LOG_POSITION, decode_event_cursor, encode_event_cursor,
@@ -63,12 +57,14 @@ use crate::create::transfer::{
 };
 use crate::queue_store::{QueueItemBody, QueueItemReader};
 use crate::run::conversation_anchors::ConversationRuns;
-use crate::run::projection::{
-    RunsProjection, retry_advance_of, state_change_swap_of, swap_run_state_statement,
-};
+use crate::run::projection::RunsProjection;
 
+mod aliases;
 mod requests;
+mod runs;
+pub(in crate::create) use aliases::{HelperAliases, translate_helper_ids};
 pub(in crate::create) use requests::Requests;
+pub(in crate::create) use runs::CopiedRuns;
 
 /// The rows that will be appended with the fork's birth, or none of them.
 pub(super) struct History {
@@ -89,7 +85,6 @@ impl SessionForks {
     ) -> Result<History, ForkError> {
         let attachments = Arc::clone(&self.attachments);
         let pressed = source.pressed.clone();
-        let provider = source.binding.provider_name.clone();
         let through = source.sequence;
         let owners = Arc::clone(&source.owners);
         let late_queue = source.late_queue();
@@ -102,7 +97,6 @@ impl SessionForks {
                     &snapshot,
                     &*damaged,
                     pressed,
-                    &provider,
                     through,
                     fork,
                     owners,
@@ -111,115 +105,6 @@ impl SessionForks {
                 )
             })
             .await
-    }
-}
-
-/// The run states that the copied events can reconstruct without the skipped rows of
-/// a damaged log. Check each projection guard before installing a native conversation.
-#[derive(Default)]
-pub(in crate::create) struct CopiedRuns(BTreeMap<RunId, CopiedRun>);
-
-struct CopiedRun {
-    version: SafeInt<0>,
-    state: RunState,
-    turn: Option<SafeInt<1>>,
-}
-
-impl CopiedRuns {
-    pub(in crate::create) fn contains(&self, run: RunId) -> bool {
-        self.0.contains_key(&run)
-    }
-
-    pub(in crate::create) fn has_live(&self) -> bool {
-        self.0.values().any(|run| !run.state.is_terminal())
-    }
-
-    pub(in crate::create) fn observe(&mut self, event: &SessionEvent) -> Result<(), ForkError> {
-        let gap = || refused("The session has a gap in its run history");
-        if let SessionEvent::AgentRunQueued(queued) = event {
-            let run = CopiedRun {
-                version: queued.run_version(),
-                state: RunState::Queued,
-                turn: None,
-            };
-            if self.0.insert(queued.run_id(), run).is_some() {
-                return Err(gap());
-            }
-        } else if let Some((_, id)) = retry_advance_of(event) {
-            let run = self.0.get_mut(id).ok_or_else(gap)?;
-            if !run.state.is_terminal() {
-                run.version = SafeInt::new(run.version.get() + 1).ok_or_else(gap)?;
-            }
-        } else if let SessionEvent::AgentRunRolledBack(rollback) = event {
-            let run = self.0.get_mut(&rollback.run_id).ok_or_else(gap)?;
-            if run.version.get() + 1 != rollback.run_version.get() {
-                return Err(gap());
-            }
-            run.version = rollback.run_version;
-        } else if let Some(swap) = state_change_swap_of(event) {
-            let run = self.0.get_mut(&swap.run_id).ok_or_else(gap)?;
-            if run.state != swap.previous_state || i64::from(run.version) + 1 != swap.run_version {
-                return Err(gap());
-            }
-            run.version = SafeInt::new(run.version.get() + 1).ok_or_else(gap)?;
-            run.state = swap.new_state.into();
-        }
-        let Some(stamp) = event.run() else {
-            return Ok(());
-        };
-        let Some(run) = self.0.get_mut(&stamp.run_id) else {
-            return Ok(());
-        };
-        if let SessionEvent::AgentTurnStarted(start) = event {
-            run.turn = Some(start.turn_number);
-        } else if matches!(
-            event.event_type(),
-            SessionEventType::AgentTurnCompleted
-                | SessionEventType::AgentTurnFailed
-                | SessionEventType::AgentTurnInterrupted
-        ) {
-            run.turn = None;
-        }
-        Ok(())
-    }
-}
-
-/// A returned session keeps its old events. Resolve their helper ids before copying them
-/// so later references and the original queue entry name the same provider child.
-pub(in crate::create) struct HelperAliases(HashMap<String, String>);
-
-impl HelperAliases {
-    pub(in crate::create) fn read(
-        reader: &Connection,
-        session: SessionId,
-        provider: &ProviderId,
-    ) -> rusqlite::Result<Self> {
-        reader
-            .prepare(
-                "SELECT original,current_id FROM agent_tree_aliases
-                 WHERE session_id=? AND provider_name=?",
-            )?
-            .query_map([session.text().as_str(), provider.as_str()], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?
-            .collect::<rusqlite::Result<_>>()
-            .map(Self)
-    }
-
-    pub(in crate::create) fn translate(&self, payload: &mut Map<String, Value>) {
-        if self.0.is_empty() {
-            return;
-        }
-        for field in ["subagentId", "parentSubagentId", "providerSubagentId"] {
-            if let Some(Value::String(id)) = payload.get_mut(field)
-                && let Some(current) = self.0.get(id)
-            {
-                id.clone_from(current);
-            }
-        }
-        if let Some(Value::Object(child)) = payload.get_mut("providerChild") {
-            self.translate(child);
-        }
     }
 }
 
@@ -247,7 +132,6 @@ fn read_history(
     reader: &Connection,
     damaged: &DamagedFromSequenceReader,
     pressed: Checkpoint,
-    provider: &ProviderId,
     through: i64,
     fork: SessionId,
     owners: Arc<ConversationRuns>,
@@ -257,7 +141,7 @@ fn read_history(
     let selected = pressed.run_id;
     let parent = pressed.session_id;
     let mut prefix = Prefix {
-        aliases: HelperAliases::read(reader, parent, provider)?,
+        aliases: HelperAliases::read(reader, parent)?,
         session_id: fork,
         agent: None,
         selected,
@@ -413,6 +297,7 @@ impl Prefix {
                 .mapped
                 .insert(agent.agent_id.to_string(), id.to_string());
             agent.agent_id = id;
+            self.runs.record_lead(&agent)?;
             self.agent = Some(agent);
             return Ok(());
         }
@@ -435,7 +320,7 @@ impl Prefix {
             None
         };
         self.files.include(&original);
-        self.aliases.translate(&mut envelope.payload);
+        self.aliases.translate(&original, &mut envelope.payload);
         rekey(self.session_id, &mut self.ids.mapped, &mut envelope.payload);
         remove_content_description(&mut envelope.payload);
         let parent = envelope.session_id;
@@ -587,50 +472,6 @@ impl Prefix {
             ChildHandle::new(self.copied_id(handle.as_str())?.to_owned())
                 .expect("a copied child handle"),
         )
-    }
-
-    fn settle(&mut self) -> Result<(), ForkError> {
-        let session_id = self.session_id;
-        for (&run_id, run) in &self.runs.0 {
-            if let Some(turn_number) = run.turn {
-                let event = SessionEvent::AgentTurnInterrupted(AgentTurnInterruptedPayload {
-                    session_id,
-                    run_id,
-                    turn_number,
-                    run_version: run.version,
-                    origin: TurnEndOrigin::Daemon,
-                    cause: None,
-                });
-                self.appends.push((
-                    SessionEventDraft::copied(session_id, None, &event)?,
-                    SessionEventLinkage::default(),
-                ));
-            }
-            if run.state.is_terminal() {
-                continue;
-            }
-            let run_version = SafeInt::new(run.version.get() + 1)
-                .ok_or_else(|| refused("The run has no next version"))?;
-            let event = SessionEvent::AgentRunStopped(AgentRunStoppedPayload {
-                session_id,
-                run_id,
-                run_version,
-                previous_state: run.state,
-                new_state: AgentRunStoppedNewState::Value,
-                failure_category: None,
-                recovery_condition: None,
-                intended_close: None,
-                trigger: None,
-            });
-            self.statements.push(swap_run_state_statement(
-                &state_change_swap_of(&event).expect("a stopped run has a transition"),
-            ));
-            self.appends.push((
-                SessionEventDraft::copied(session_id, None, &event)?,
-                SessionEventLinkage::default(),
-            ));
-        }
-        Ok(())
     }
 }
 

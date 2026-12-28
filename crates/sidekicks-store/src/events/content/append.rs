@@ -255,16 +255,14 @@ pub fn append_width(
 ) -> Option<usize> {
     assert_no_seeded_content_description(payload, "history").ok()?;
     let mut width = 1;
-    if let Some(body) = body {
-        if !event_type.carries_content() {
-            return None;
-        }
-        if is_patch_bearing(event_type, payload) {
-            read_patch_body(payload, body)
-                .ok()?
-                .visit_parts(|_, _| width += 1)
-                .ok()?;
-        }
+    if body.is_some() && !event_type.carries_content() {
+        return None;
+    }
+    if is_patch_bearing(event_type, payload) {
+        read_patch_body(payload, body?)
+            .ok()?
+            .visit_parts(|_, _| width += 1)
+            .ok()?;
     }
     Some(width)
 }
