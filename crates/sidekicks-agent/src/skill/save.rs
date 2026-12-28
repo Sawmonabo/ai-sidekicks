@@ -1,6 +1,7 @@
 //! Whole-folder saves. Every path, name and revision is decided before the journal is opened.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -14,19 +15,20 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::yaml::{FrontMatterEdit, edit_front_matter};
+use tokio::sync::OwnedMutexGuard;
 
 use super::folder::{ENTRY, body_start, checked_file, inventory, read_entry_prefix};
 use super::name::{destination, folder_name};
 use super::record::{Record, read_creation};
 use super::refusal::{internal, missing, path_refused, unreadable, write_refused};
-use super::{Refresh, SkillLibrary};
+use super::{Refresh, Root, SkillLibrary};
 use crate::wsl::{self, Descriptors, Work};
 
 mod apply;
 mod paths;
 
-pub(super) use apply::is_temporary;
-pub(crate) use apply::{Apply, Finish};
+pub(crate) use apply::{Apply, Finish, Publish, Reserve};
+pub(super) use apply::{Pending, is_temporary};
 
 #[derive(Serialize, Deserialize)]
 struct Original {
@@ -45,11 +47,11 @@ struct Change {
 impl SkillLibrary {
     /// Creates a folder of ours, reusing the first answer for the same creation key.
     pub async fn create(
-        &self,
+        self: &Arc<Self>,
         request: SkillCreateRequest,
     ) -> Result<SkillEntryResponse, HandlerError> {
         let place = self.project_place(request.project_id).await?;
-        let mut roots = self.roots.lock().await;
+        let roots = Arc::clone(&self.roots).lock_owned().await;
         let key = request.client_idempotency_key.as_str().to_owned();
         let hash = request_hash(&request)?;
         if let Some((id, previous)) = read_creation(&self.reads, key.clone()).await? {
@@ -97,28 +99,23 @@ impl SkillLibrary {
             serde_json::to_string(request.description.as_str()).map_err(internal)?,
             request.body
         );
-        let id = record.id;
         let prepare = Prepare {
             record,
+            pending: Vec::new(),
             edit: Edit::Create {
                 files: request.files.unwrap_or_default(),
                 source,
             },
         };
-        self.save(prepare).await?;
-        self.reload(&mut roots, place.as_ref(), Refresh::Files(vec![folder]))
-            .await?;
-        Ok(SkillEntryResponse {
-            skill: self.entry(id)?,
-        })
+        self.save(roots, prepare, vec![folder]).await
     }
 
     /// Saves an edit only against the revision that the editor read.
     pub async fn update(
-        &self,
+        self: &Arc<Self>,
         request: SkillUpdateRequest,
     ) -> Result<SkillEntryResponse, HandlerError> {
-        let mut roots = self.roots.lock().await;
+        let roots = Arc::clone(&self.roots).lock_owned().await;
         let (entry, mut record) = self.editable(request.skill_id).await?;
         let place = record.place.clone();
         if record.orphaned {
@@ -168,36 +165,47 @@ impl SkillLibrary {
         } else {
             old.clone()
         };
-        let id = record.id;
         let prepare = Prepare {
             record,
+            pending: self.pending_folders(place.as_ref()).await?,
             edit: Edit::Update(Box::new((entry, request, target.clone()))),
         };
-        self.save(prepare).await?;
-        self.reload(
-            &mut roots,
-            place.as_ref(),
-            Refresh::Files(vec![old, target]),
-        )
-        .await?;
-        Ok(SkillEntryResponse {
-            skill: self.entry(id)?,
-        })
+        self.save(roots, prepare, vec![old, target]).await
     }
 
-    async fn save(&self, request: Prepare) -> Result<(), HandlerError> {
+    async fn save(
+        self: &Arc<Self>,
+        mut roots: OwnedMutexGuard<Vec<Root>>,
+        request: Prepare,
+        paths: Vec<PathBuf>,
+    ) -> Result<SkillEntryResponse, HandlerError> {
+        let id = request.record.id;
         let place = request.record.place.clone();
-        match wsl::execute(&self.spawner, place.as_ref(), vec![], request).await? {
-            Prepared::Unchanged => {}
-            Prepared::Record(record) => {
-                self.writer
-                    .write(vec![record.save()])
-                    .await
-                    .map_err(internal)?;
+        let prepared = wsl::execute(&self.spawner, place.as_ref(), vec![], request).await?;
+        // Once a write starts, keep admission through settlement and refresh even
+        // if the requesting connection disappears during a blocking file call.
+        let library = Arc::clone(self);
+        tokio::spawn(async move {
+            match prepared {
+                Prepared::Unchanged => {}
+                Prepared::Record(record) => {
+                    library
+                        .writer
+                        .write(vec![record.save()])
+                        .await
+                        .map_err(internal)?;
+                }
+                Prepared::Files(plan) => library.apply(*plan).await?,
             }
-            Prepared::Files(plan) => self.apply(*plan).await?,
-        }
-        Ok(())
+            library
+                .reload(&mut roots, place.as_ref(), Refresh::Files(paths))
+                .await?;
+            Ok(SkillEntryResponse {
+                skill: library.entry(id)?,
+            })
+        })
+        .await
+        .map_err(internal)?
     }
 }
 
@@ -205,6 +213,7 @@ impl SkillLibrary {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Prepare {
     record: Record,
+    pending: Vec<Pending>,
     edit: Edit,
 }
 
@@ -233,7 +242,11 @@ impl Work for Prepare {
     type Output = Prepared;
     async fn run(self, _: Descriptors) -> Result<Self::Output, HandlerError> {
         tokio::task::spawn_blocking(move || {
-            let Self { mut record, edit } = self;
+            let Self {
+                mut record,
+                pending,
+                edit,
+            } = self;
             let (before, changes) = match edit {
                 Edit::Create { files, source } => {
                     let checked = &record.folder;
@@ -254,7 +267,9 @@ impl Work for Prepare {
                 Edit::Update(input) => {
                     let (entry, request, destination) = *input;
                     let edit_hash = request_hash(&request)?;
-                    if paths::ensure_contained(&record.folder).is_err() {
+                    if pending.iter().any(|folder| folder.disputed(&record.folder))
+                        || paths::ensure_contained(&record.folder).is_err()
+                    {
                         return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
                     }
                     let listed = inventory(&record)?;

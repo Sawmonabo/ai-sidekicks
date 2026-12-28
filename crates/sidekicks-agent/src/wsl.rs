@@ -40,7 +40,9 @@ pub(crate) enum Kind {
     File,
     Scan,
     Prepare,
+    Reserve,
     Apply,
+    Publish,
     Finish,
     Exists,
     Definitions,
@@ -95,15 +97,50 @@ pub(crate) async fn execute<T: Work>(
             .await
             .map_err(internal)?
             .ok_or_else(|| internal(not_running(place)))?;
-    answer.map_err(|failure| {
+    answer.map_err(Refusal::into_error)
+}
+
+impl Refusal {
+    fn into_error(self) -> HandlerError {
         DomainError {
-            message: failure.message,
-            code: failure.code,
-            detail: failure.detail,
+            message: self.message,
+            code: self.code,
+            detail: self.detail,
             source: None,
         }
         .into()
-    })
+    }
+}
+
+/// Keep all phases of one skill journal under the same receipt owner. Retire uses
+/// only a live guest and waits for its final file call even past a caller deadline.
+pub(crate) async fn write_skill<T: Work>(
+    spawner: &Spawner,
+    place: Option<&WslPlace>,
+    id: &str,
+    task: T,
+) -> Result<T::Output, HandlerError>
+where
+    T::Output: 'static,
+{
+    let Some(place) = place else {
+        return task.run(vec![]).await;
+    };
+    let owner = std::path::Path::new("skills").join(id);
+    wsl::confirm_writes(spawner, Some(&owner))
+        .await
+        .map_err(internal)?;
+    let answer: Result<T::Output, Refusal> = wsl::write_request(
+        spawner,
+        place,
+        &owner,
+        &Request(T::KIND, ()),
+        Some(&task),
+        wsl::WritePolicy::Retire(wsl::CALL_DEADLINE),
+    )
+    .await
+    .map_err(internal)?;
+    answer.map_err(Refusal::into_error)
 }
 
 fn not_running(place: &WslPlace) -> io::Error {
@@ -297,8 +334,10 @@ pub async fn serve(
         Kind::File => reply::<skill::folder::ReadFile>(args, stream, providers).await,
         Kind::Scan => reply::<skill::scan::Scan>(args, stream, providers).await,
         Kind::Prepare => reply::<skill::save::Prepare>(args, stream, providers).await,
-        Kind::Apply => reply::<skill::save::Apply>(args, stream, providers).await,
-        Kind::Finish => reply::<skill::save::Finish>(args, stream, providers).await,
+        Kind::Reserve => reply_write::<skill::save::Reserve>(stream).await,
+        Kind::Apply => reply_write::<skill::save::Apply>(stream).await,
+        Kind::Publish => reply_write::<skill::save::Publish>(stream).await,
+        Kind::Finish => reply_write::<skill::save::Finish>(stream).await,
         Kind::Exists => reply::<Exists>(args, stream, providers).await,
         Kind::Definitions => reply::<registry::scan::Collect>(args, stream, providers).await,
         Kind::ReadDefinition => serve_read(serde_json::from_value(args)?, stream).await,
@@ -309,12 +348,28 @@ pub async fn serve(
 
 async fn reply<T: Work>(
     args: Value,
-    mut stream: WslStream,
+    stream: WslStream,
     providers: &[&'static ProviderDescriptor],
 ) -> io::Result<()> {
-    let result = serde_json::from_value::<T>(args)?
-        .run(providers.to_vec())
-        .await;
+    respond(
+        serde_json::from_value::<T>(args)?,
+        stream,
+        providers.to_vec(),
+    )
+    .await
+}
+
+async fn reply_write<T: Work>(mut stream: WslStream) -> io::Result<()> {
+    let task = tokio::time::timeout(wsl::CALL_DEADLINE, stream.read_reply::<T>()).await??;
+    respond(task, stream, vec![]).await
+}
+
+async fn respond<T: Work>(
+    task: T,
+    mut stream: WslStream,
+    providers: Descriptors,
+) -> io::Result<()> {
+    let result = task.run(providers).await;
     let answer = match result {
         Ok(value) => Ok(value),
         Err(HandlerError::Refused(error)) => Err(Refusal {

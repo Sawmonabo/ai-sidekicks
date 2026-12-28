@@ -49,7 +49,7 @@ use crate::table::output::drain_output;
 use crate::table::{ShellTable, TableShared, log_failure};
 
 /// The daemon keeps admission through release, writer reservation and startup.
-pub type ContinueInTerminal = Arc<
+pub(super) type ContinueInTerminal = Arc<
     dyn Fn(
             SessionId,
             RuntimeBindingId,
@@ -309,7 +309,7 @@ impl TableShared {
     }
 
     fn publish_shell(
-        &self,
+        self: &Arc<Self>,
         record: &Arc<ShellRecord>,
     ) -> Result<TerminalOpenResponse, HandlerError> {
         let session_id = &record.session_id;

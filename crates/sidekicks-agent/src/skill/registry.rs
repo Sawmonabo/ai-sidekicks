@@ -25,6 +25,7 @@ use super::folder::{ENTRY, read_row};
 use super::record::{Record, read_records};
 use super::refusal::internal;
 use super::roots::{AccountHomes, Locations, Root, folders};
+use super::save::Pending;
 use super::visibility::{Changes, skill_disabled};
 use super::{Refresh, SkillLibrary};
 use crate::definition::file::load_failure;
@@ -45,6 +46,7 @@ struct Inventory {
     projects: Vec<AttachedProjectRoot>,
     previous: Vec<Root>,
     records: HashMap<PathBuf, Record>,
+    pending: Vec<Pending>,
     listed: SkillListResponse,
     plugins: Vec<PluginRoot>,
     refresh: Refresh,
@@ -70,6 +72,7 @@ impl Work for Read {
             projects,
             previous,
             records,
+            pending,
             listed,
             plugins,
             refresh,
@@ -93,6 +96,7 @@ impl Work for Read {
             }
             let mut discovery = Discovery {
                 records,
+                pending,
                 entries: Vec::new(),
                 writes: Vec::new(),
             };
@@ -171,6 +175,7 @@ impl SkillLibrary {
                     .cloned()
                     .collect(),
                 records: read_records(&self.reads, place).await?,
+                pending: self.pending_folders(place).await?,
                 listed: SkillListResponse {
                     skills: if full { Vec::new() } else { current() },
                 },
@@ -417,6 +422,7 @@ fn record_switch(
 
 struct Discovery {
     records: HashMap<PathBuf, Record>,
+    pending: Vec<Pending>,
     entries: Vec<SkillListEntry>,
     writes: Vec<Record>,
 }
@@ -465,7 +471,10 @@ impl Discovery {
         for plugin in plugins {
             for folder in &plugin.skills {
                 let Some(id) = plugin_skill_id(plugin, folder, place) else {
-                    tracing::warn!(path=%folder.display(), "A plugin skill is outside its installation");
+                    tracing::warn!(
+                        path=%folder.display(),
+                        "A plugin skill is outside its installation"
+                    );
                     continue;
                 };
                 if !seen.insert(id) {
@@ -497,7 +506,11 @@ impl Discovery {
                 match read_row(&record, providers, Some(name)) {
                     Ok(row) => self.entries.push(row),
                     Err(error) => {
-                        tracing::warn!(%error, path=%folder.display(), "Cannot read the plugin skill");
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            path=%folder.display(),
+                            "Cannot read the plugin skill"
+                        );
                     }
                 }
             }
@@ -533,7 +546,11 @@ impl Discovery {
                 match folders(root) {
                     Ok(children) => children,
                     Err(error) => {
-                        tracing::warn!(%error, path=%root.path.display(), "Cannot read the skill root");
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            path=%root.path.display(),
+                            "Cannot read the skill root"
+                        );
                         self.records.retain(|path, _| !path.starts_with(&root.path));
                         continue;
                     }
@@ -551,7 +568,9 @@ impl Discovery {
                     .collect()
             };
             for folder in children {
-                if !seen.insert(folder.clone()) {
+                if !seen.insert(folder.clone())
+                    || self.pending.iter().any(|save| save.disputed(&folder))
+                {
                     continue;
                 }
                 let mut record = match self.records.remove(&folder) {
@@ -594,7 +613,11 @@ impl Discovery {
                     match read_row(&record, providers, None) {
                         Ok(entry) => entry,
                         Err(error) => {
-                            tracing::warn!(%error, path=%record.folder.display(), "Cannot read this skill folder");
+                            tracing::warn!(
+                                error = &error as &(dyn std::error::Error + 'static),
+                                path=%record.folder.display(),
+                                "Cannot read this skill folder"
+                            );
                             continue;
                         }
                     }
@@ -605,6 +628,13 @@ impl Discovery {
         let mut missing = self.records.values_mut().collect::<Vec<_>>();
         missing.sort_by(|left, right| left.folder.cmp(&right.folder));
         for record in missing {
+            if self
+                .pending
+                .iter()
+                .any(|save| save.disputed(&record.folder))
+            {
+                continue;
+            }
             // A detached project, a missing volume or an unavailable root has no authority
             // to mark its entire collection gone.
             if !roots
@@ -613,7 +643,11 @@ impl Discovery {
                 || match record.folder.join(ENTRY).try_exists() {
                     Ok(exists) => exists,
                     Err(error) => {
-                        tracing::warn!(%error, path=%record.folder.display(), "Cannot confirm a missing skill");
+                        tracing::warn!(
+                            error = &error as &(dyn std::error::Error + 'static),
+                            path=%record.folder.display(),
+                            "Cannot confirm a missing skill"
+                        );
                         true
                     }
                 }
