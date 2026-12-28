@@ -130,6 +130,13 @@ export type CurrentLink =
   | (ClientHelperHandshake & { readonly isReconnecting?: false })
   | { readonly verifiedProcess: ProcessIdentity | undefined; readonly isReconnecting: true };
 
+/** A lifecycle-only link must not reset the supervisor's failed-start budget. */
+export function isReleaseMismatch(link: CurrentLink | undefined): boolean {
+  return (
+    !!link && !link.isReconnecting && (link.restartOnly || !link.initializeResponse.compatible)
+  );
+}
+
 /** The latest socket while startup observes the login setting. Native admission
  * has already checked its responder. A loss invalidates the earlier answer. */
 export class OpeningLink {
@@ -161,8 +168,7 @@ export class OpeningLink {
   ): Promise<LinkAdmission> {
     if (this.#current === "lost") throw new Error(NOT_CONNECTED_MESSAGE);
     const handshake = this.#current ?? initial;
-    if (handshake.restartOnly || !handshake.initializeResponse.compatible)
-      return { handshake, action: "mismatch" };
+    if (isReleaseMismatch(handshake)) return { handshake, action: "mismatch" };
     let ready = false;
     let takeover: boolean;
     do {

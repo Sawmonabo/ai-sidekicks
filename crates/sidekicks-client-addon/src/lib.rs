@@ -94,8 +94,6 @@ pub struct ConnectOutcome {
     pub verified_process: Option<Value>,
     /// A desktop observing another release cannot use ordinary calls on this link.
     pub restart_only: bool,
-    /// The scheduler and answering process agreed on an app launch.
-    pub verified_launch: bool,
     /// The error, when it failed.
     pub error: Option<Value>,
     /// Only the local client's socket lookup can establish that no listener exists.
@@ -662,7 +660,6 @@ fn connected(
                         "initializeResponse": last.as_ref(),
                         "verifiedProcess": status.verified_process,
                         "restartOnly":status.restart_only,
-                        "verifiedLaunch":status.verified_launch,
                     } })
                 }
                 ConnectionState::Open => Value::from("open"),
@@ -687,7 +684,6 @@ fn connected(
         initialize_response: Some(initialize_response),
         verified_process,
         restart_only: initial.restart_only,
-        verified_launch: initial.verified_launch,
         error: None,
         is_not_listening: false,
         cannot_start: None,
@@ -701,7 +697,6 @@ fn connect_refused(error: Value) -> ConnectOutcome {
         initialize_response: None,
         verified_process: None,
         restart_only: false,
-        verified_launch: false,
         error: Some(error),
         is_not_listening: false,
         cannot_start: None,

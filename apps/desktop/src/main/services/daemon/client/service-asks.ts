@@ -41,6 +41,9 @@ export async function answerServiceAsk(
           askId: ask.askId,
           didStart: await addon.instance.startScheduledService(ask.program, ask.lastStop),
         };
+      case "daemon.setUpdateHold":
+        await addon.instance.setUpdateHold(ask.acquire);
+        return { kind: "daemon.updateHoldSet", askId: ask.askId };
       case "daemon.loginAgent":
         return {
           kind: "daemon.agentState",

@@ -41,7 +41,6 @@ export type AttentionUpdate =
 export interface ClientHelperHandshake {
   readonly initializeResponse: ConnectionInitializeResponse;
   readonly restartOnly: boolean;
-  readonly verifiedLaunch?: boolean;
   readonly verifiedProcess: ProcessIdentity;
 }
 
@@ -86,6 +85,7 @@ export type ClientHelperServiceAsk =
       readonly lastStop: string | undefined;
     }
   | { readonly kind: "daemon.readStatusFile"; readonly askId: number }
+  | { readonly kind: "daemon.setUpdateHold"; readonly askId: number; readonly acquire: boolean }
   | {
       readonly kind: "daemon.readManualStop";
       readonly askId: number;
@@ -148,6 +148,7 @@ export type ClientHelperServiceAnswer =
       readonly status: WhileSignedOut | undefined;
     }
   | { readonly kind: "banner.withdrawn"; readonly askId: number }
+  | { readonly kind: "daemon.updateHoldSet"; readonly askId: number }
   | { readonly kind: "daemon.ended"; readonly askId: number; readonly outcome: DaemonEndingOutcome }
   /** Answering the ask threw, with the failure's words. */
   | { readonly kind: "service.askFailed"; readonly askId: number; readonly error: string }

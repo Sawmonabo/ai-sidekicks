@@ -21,6 +21,7 @@ use sidekicks_client::service_status::{
     hold_stopped_data_folder, is_data_folder_held, observe_manual_stop, read_service_status,
     record_login_consent,
 };
+use sidekicks_client::service_update::{StoppedService, hold_stopped};
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
@@ -68,6 +69,7 @@ pub struct DaemonInstance {
     instance: Result<Instance, String>,
     scheduled_start: Mutex<ScheduledStart>,
     registration: Arc<Mutex<Option<LoginAgentHold>>>,
+    stopped: Mutex<Option<StoppedService>>,
 }
 
 #[napi]
@@ -91,6 +93,7 @@ impl DaemonInstance {
             instance,
             scheduled_start: Mutex::new(start),
             registration: Arc::default(),
+            stopped: Mutex::default(),
         }
     }
 
@@ -280,6 +283,24 @@ impl DaemonInstance {
                 .map_err(|error| napi::Error::from_reason(error.to_string()))
         })
         .build(&env)
+    }
+
+    /// Keep the account stopped through a verified desktop restore. An exiting
+    /// helper drops both holds even if main never gets to send the release.
+    #[napi]
+    pub async fn set_update_hold(&self, acquire: bool) -> napi::Result<()> {
+        if !self.is_account()? {
+            return Err(napi::Error::from_reason(
+                "A private service cannot replace the installed app.",
+            ));
+        }
+        let hold = if acquire {
+            Some(blocking(hold_stopped).await?)
+        } else {
+            None
+        };
+        *lock(&self.stopped) = hold;
+        Ok(())
     }
 
     /// Read the account registration and coordinate a change with the command

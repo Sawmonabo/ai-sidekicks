@@ -40,7 +40,7 @@ use crate::error::ClientError;
 
 mod installation;
 
-pub use installation::{InstalledUpdate, runtime_archive};
+pub use installation::{InstalledUpdate, StoppedService, hold_stopped, runtime_archive};
 
 const ARCH: &str = match RUNNING_ARCH {
     Arch::X64 => "x64",

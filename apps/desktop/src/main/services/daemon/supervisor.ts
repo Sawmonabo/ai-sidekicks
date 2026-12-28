@@ -35,6 +35,7 @@ import {
   mayHaveLostReply,
   type CurrentLink,
   isLinkedProcessRunning,
+  isReleaseMismatch,
   OpeningLink,
   PendingRelease,
   connectOrStart,
@@ -50,6 +51,7 @@ import { prepareRestart, waitForRelease, type IdleRestart } from "./service/idle
 import { describeExit, type StartedService } from "./service/start.js";
 
 const LOG_SOURCE = "main/services/daemon";
+const WRONG_RELEASE = "The installed service answered with a different version.";
 
 /** Main's supervisor of the background service. */
 export class DaemonSupervisor implements ClientHelperListener {
@@ -308,8 +310,10 @@ export class DaemonSupervisor implements ClientHelperListener {
       await pending.requireExited(this.#helper);
       const restore = await prepare();
       await pending.requireStopped(this.#helper);
-      if (this.#isLettingGo()) throw new Error("The app is quitting.");
-      await restore();
+      await this.#helper.withStoppedService(() => {
+        if (this.#isLettingGo()) throw new Error("The app is quitting.");
+        return restore();
+      });
     } finally {
       this.#maintenance = undefined;
     }
@@ -553,15 +557,13 @@ export class DaemonSupervisor implements ClientHelperListener {
     this.#cannotStart = undefined;
     const startedByApp = identity.processId === this.#liveStartedService()?.processId;
     if (action !== "attach") {
-      if (action === "mismatch" && (startedByApp || handshake.verifiedLaunch)) {
+      if (action === "mismatch" && startedByApp) {
         this.#helper.closeLink();
         this.#current = undefined;
         this.#phase = "starting";
         this.#link.detach(this.#stateOf({ kind: "starting" }));
         this.#endProcess(identity);
-        void this.#ending?.then(() =>
-          this.#startFailed(new Error("The installed service answered with a different version.")),
-        );
+        void this.#ending?.then(() => this.#startFailed(new Error(WRONG_RELEASE)));
         return;
       }
       this.#releaseWait = waitForRelease(this.#options, handshake, this.#logWarning, () =>
@@ -717,6 +719,7 @@ export class DaemonSupervisor implements ClientHelperListener {
   }
 
   #linkLost(cause?: string): void {
+    const mismatch = isReleaseMismatch(this.#current);
     this.#releaseWait?.abort();
     this.#releaseWait = undefined;
     this.#startingLink?.update("down");
@@ -726,15 +729,14 @@ export class DaemonSupervisor implements ClientHelperListener {
     if (cause !== undefined) {
       this.#logWarning(`The link to the background service was lost: ${cause}.`);
     }
-    if (this.#isLettingGo()) {
-      return;
-    }
+    if (this.#isLettingGo()) return;
     if (this.#isStopRequested || this.#maintenance) {
       this.#phase = "stopped";
       this.#link.detach(this.#stateOf({ kind: "stopped" }));
       return;
     }
     this.#isBringingBack = true;
+    if (mismatch) return this.#startFailed(new Error(WRONG_RELEASE));
     this.#consecutiveFailedStarts = 0;
     this.#startWaitsInARow = 0;
     this.#link.detach(this.#stateOf(this.#returningConnection()));

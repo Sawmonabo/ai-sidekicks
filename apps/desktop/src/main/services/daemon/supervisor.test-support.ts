@@ -133,6 +133,9 @@ export class ScriptedService {
     subscribe: () => () => undefined,
     whileSignedOut: () => Promise.resolve(undefined),
     wasStopped: () => Promise.resolve(false),
+    withStoppedService: async (restore) => {
+      await restore();
+    },
     readServiceStatus: () => Promise.resolve(this.statusFile),
 
     endDaemon: (request: DaemonEndingRequest) => this.#ending(request),

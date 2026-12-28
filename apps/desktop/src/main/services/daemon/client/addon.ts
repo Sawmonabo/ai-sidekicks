@@ -64,6 +64,7 @@ export interface ClientHelperAddon {
       selectedJson?: string,
     ): Promise<DaemonEndingOutcome>;
     startScheduledService(program: string, lastStop?: string): Promise<boolean>;
+    setUpdateHold(acquire: boolean): Promise<void>;
     readManualStop(previous?: string): Promise<string | null>;
     loginAgent(action: LoginAgentAction, previous?: string): Promise<LoginAgentState | null>;
     whileSignedOut(): Promise<unknown>;
@@ -93,6 +94,5 @@ export function desktopHandshake(answer: ClientHelperConnectAnswer): ClientHelpe
     initializeResponse,
     verifiedProcess,
     restartOnly,
-    verifiedLaunch: answer.verifiedLaunch === true,
   };
 }

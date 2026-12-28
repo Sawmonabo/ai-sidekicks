@@ -23,6 +23,7 @@ export interface DaemonSupervisorOptions {
     | "subscribe"
     | "readServiceStatus"
     | "wasStopped"
+    | "withStoppedService"
     | "whileSignedOut"
     | "endDaemon"
     | "endDaemonProcess"

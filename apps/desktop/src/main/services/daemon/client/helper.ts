@@ -118,6 +118,7 @@ class ClientHelper {
       case "daemon.readStatusFile":
       case "daemon.readManualStop":
       case "daemon.startScheduled":
+      case "daemon.setUpdateHold":
       case "daemon.loginAgent":
       case "daemon.whileSignedOut":
       case "banner.withdraw":

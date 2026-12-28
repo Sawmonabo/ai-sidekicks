@@ -176,8 +176,6 @@ pub struct ConnectionStatus {
     pub verified_process: Option<ProcessIdentity>,
     /// The desktop can use only lifecycle requests until this process restarts.
     pub restart_only: bool,
-    /// This handshake consumed a pending scheduled launch after checking its process.
-    pub verified_launch: bool,
 }
 
 enum OpenedLink {
@@ -760,19 +758,18 @@ async fn open_link_with_token<C: DaemonConnector>(
         let link = opening.accept(&answer, restart_only)?;
         match answer {
             HandshakeAnswer::Initialized(response) => {
-                let verified_launch = if let Some((mut pending, mut current)) = launch {
+                if let Some((mut pending, mut current)) = launch {
                     current.active = client.downgrade();
-                    pending.take().is_some()
-                } else {
-                    false
-                };
+                    // A scheduled start can find a running service. Consume the
+                    // verified selection without granting ownership of its process.
+                    *pending = None;
+                }
                 let status = ConnectionStatus {
                     state: ConnectionState::Open,
                     initialize_response: Arc::new(response),
                     listener,
                     verified_process,
                     restart_only,
-                    verified_launch,
                 };
                 Ok(OpenedLink::Open(status, link))
             }

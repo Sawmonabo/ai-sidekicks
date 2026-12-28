@@ -15,6 +15,7 @@ export function scriptedAddon(
       cancelLink: () => undefined,
       endDaemon: () => Promise.reject(new Error(NO_ENDING)),
       startScheduledService: () => Promise.resolve(false),
+      setUpdateHold: () => Promise.reject(new Error(NO_ENDING)),
       loginAgent: () => Promise.resolve(null),
       whileSignedOut: () => Promise.resolve(null),
       withdrawBanner: () => Promise.resolve(),

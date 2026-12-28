@@ -66,11 +66,28 @@ pub struct InstalledUpdate {
     digest: Sha256Hex,
 }
 
+/// Exclude an account service that has started but has not opened its socket yet.
+#[must_use]
+pub struct StoppedService {
+    _data: PrivateFileLock,
+    _service: ServiceHold,
+}
+
 struct ArchiveFile {
     name: PathBuf,
     file: File,
     facts: FileFacts,
     created: bool,
+}
+
+/// Hold both the account and its data folder through installation or rollback.
+pub fn hold_stopped() -> io::Result<StoppedService> {
+    let service = ServiceHold::take(&DaemonInstance::Account)?.ok_or_else(changed)?;
+    let lock = hold_stopped_data_folder(&service_data()?)?;
+    Ok(StoppedService {
+        _data: lock,
+        _service: service,
+    })
 }
 
 impl Release {
@@ -492,12 +509,6 @@ fn open(parent: &HeldFolder, path: &Path) -> io::Result<(File, FileFacts)> {
         .open_isolated_file(folder, name)?
         .filter(|(_, facts)| (1..=MAX_PROGRAM_BYTES).contains(&facts.size))
         .ok_or_else(changed)
-}
-
-fn hold_stopped() -> io::Result<(ServiceHold, PrivateFileLock)> {
-    let service = ServiceHold::take(&DaemonInstance::Account)?.ok_or_else(changed)?;
-    let lock = hold_stopped_data_folder(&service_data()?)?;
-    Ok((service, lock))
 }
 
 fn service_data() -> io::Result<PathBuf> {

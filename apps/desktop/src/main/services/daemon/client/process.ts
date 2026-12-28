@@ -23,6 +23,7 @@ import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import type { FilePathRefOwner } from "#main/bridge/file-path/refs.js";
+import type { PreparedRestore } from "#main/operating-system/contract.js";
 import { DiagnosticRateLimit } from "#shared/app-diagnostic/rate-limit.js";
 import {
   REQUEST_UNSENDABLE_MESSAGE,
@@ -217,7 +218,7 @@ export class ClientHelperProcess implements MainDaemonClient {
   #lastStop: string | undefined;
   readonly #statusReads = new Map<number, PromiseWithResolvers<ServiceStatusFile | undefined>>();
   readonly #signedOutReads = new Map<number, PromiseWithResolvers<WhileSignedOut | undefined>>();
-  readonly #withdrawals = new Map<number, PromiseWithResolvers<void>>();
+  readonly #completions = new Map<number, PromiseWithResolvers<void>>();
   /** The endings main asked for and the helper has yet to answer, by ask id. */
   readonly #endings = new Map<number, PromiseWithResolvers<DaemonEndingOutcome>>();
   /** The process identity reads main asked for and the helper has yet to answer, by ask id. */
@@ -293,6 +294,35 @@ export class ClientHelperProcess implements MainDaemonClient {
     }
   }
 
+  /** Only the helper that observed the absent listener can hold the service
+   * through the exchange. Never tell a replacement helper to release its lock. */
+  public async withStoppedService(restore: PreparedRestore): Promise<void> {
+    const owner = this.#helper;
+    if (!owner || this.#isDisposed) throw new Error(HELPER_ENDED_MESSAGE);
+    const hold = (acquire: boolean) =>
+      this.#askService(this.#completions, (askId) => ({
+        kind: "daemon.setUpdateHold",
+        askId,
+        acquire,
+      }));
+    await hold(true);
+    try {
+      if (this.#helper !== owner || this.#isDisposed) throw new Error(HELPER_ENDED_MESSAGE);
+      await restore();
+    } finally {
+      if (this.#helper === owner && !this.#isDisposed) {
+        try {
+          await hold(false);
+        } catch (error) {
+          // If the release failed, the holding process must let go. Preserve
+          // the actual result of an exchange already attempted.
+          if (this.#helper === owner) owner.kill();
+          this.#options.logWarning(describeFailure(error));
+        }
+      }
+    }
+  }
+
   /** Resolve the instance again before each read, including after a failed start or stop. */
   public readServiceStatus(): Promise<ServiceStatusFile | undefined> {
     return this.#askService(this.#statusReads, (askId) => ({
@@ -311,7 +341,7 @@ export class ClientHelperProcess implements MainDaemonClient {
 
   /** Removes a banner left in the account's notification history by an earlier process. */
   public withdrawBanner(momentId: string, groupId: string): Promise<void> {
-    return this.#askService(this.#withdrawals, (askId) => ({
+    return this.#askService(this.#completions, (askId) => ({
       kind: "banner.withdraw",
       askId,
       momentId,
@@ -675,7 +705,8 @@ export class ClientHelperProcess implements MainDaemonClient {
         takeAsk(this.#signedOutReads, message.askId)?.resolve(message.status);
         return;
       case "banner.withdrawn":
-        takeAsk(this.#withdrawals, message.askId)?.resolve();
+      case "daemon.updateHoldSet":
+        takeAsk(this.#completions, message.askId)?.resolve();
         return;
       case "daemon.ended":
         takeAsk(this.#endings, message.askId)?.resolve(message.outcome);
@@ -693,7 +724,7 @@ export class ClientHelperProcess implements MainDaemonClient {
           takeAsk(this.#stopReads, message.askId) ??
           takeAsk(this.#statusReads, message.askId) ??
           takeAsk(this.#signedOutReads, message.askId) ??
-          takeAsk(this.#withdrawals, message.askId) ??
+          takeAsk(this.#completions, message.askId) ??
           takeAsk(this.#endings, message.askId) ??
           takeAsk(this.#identityReads, message.askId)
         )?.reject(new ServiceAskFailed(message.error));
@@ -772,7 +803,7 @@ export class ClientHelperProcess implements MainDaemonClient {
       ...this.#stopReads.values(),
       ...this.#statusReads.values(),
       ...this.#signedOutReads.values(),
-      ...this.#withdrawals.values(),
+      ...this.#completions.values(),
       ...this.#endings.values(),
       ...this.#identityReads.values(),
     ];
@@ -781,7 +812,7 @@ export class ClientHelperProcess implements MainDaemonClient {
     this.#stopReads.clear();
     this.#statusReads.clear();
     this.#signedOutReads.clear();
-    this.#withdrawals.clear();
+    this.#completions.clear();
     this.#endings.clear();
     this.#identityReads.clear();
     for (const ask of asks) {
