@@ -447,7 +447,7 @@ fn add_transformed(samples: &mut SerializerSamples<'_>) {
         "projectId": project_id,
         "folderPath": "/tmp/project/skills/review",
         "files": [{ "path": "SKILL.md", "size": 120, "readable": true }],
-        "availability": [{ "provider": "claude", "available": true }],
+        "availability": [{ "provider": "claude", "available": true, "explicit": false }],
         "callForms": [{ "provider": "claude", "callForm": "/review" }],
         "orphaned": false,
         "disabledInProvider": [],

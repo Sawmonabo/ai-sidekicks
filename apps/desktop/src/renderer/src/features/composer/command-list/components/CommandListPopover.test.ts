@@ -103,8 +103,8 @@ const CODEMOD_SKILL = {
   folderPath: "/repo/.ai-sidekicks/skills/codemod",
   files: [{ path: "SKILL.md", size: 512, readable: true }],
   availability: [
-    { provider: "claude", available: true },
-    { provider: "codex", available: true },
+    { provider: "claude", available: true, explicit: false },
+    { provider: "codex", available: true, explicit: false },
   ],
   callForms: [
     { provider: "claude", callForm: "/codemod" },

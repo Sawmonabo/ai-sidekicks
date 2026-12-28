@@ -1,7 +1,4 @@
-import type {
-  SkillProviderAvailability,
-  SkillProviderCallForm,
-} from "@ai-sidekicks/contracts/skill";
+import type { SkillProviderCallForm, SkillProviderStatus } from "@ai-sidekicks/contracts/skill";
 
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
@@ -12,7 +9,7 @@ export function CallForms({
   availability,
 }: {
   readonly forms: readonly SkillProviderCallForm[];
-  readonly availability?: readonly SkillProviderAvailability[];
+  readonly availability?: readonly SkillProviderStatus[];
 }): React.JSX.Element | null {
   const sections = useProviderSections();
   const visible = forms.filter(
