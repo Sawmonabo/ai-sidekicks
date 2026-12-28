@@ -13,11 +13,11 @@ use sidekicks_contracts::run::intervention::{
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::messaging::SessionWebhookId;
 use sidekicks_contracts::session::messaging::{SessionExchangeEndedPayload, SessionMessageState};
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::session_messages::EventGrant;
 use sidekicks_session::interventions::mint_client_key;
 use sidekicks_session::interventions::service::{
     InterruptAdmission, InterventionError, InterventionReceipt, InterventionService,
@@ -557,25 +557,33 @@ impl SessionMessageService {
 
     /// Cancel only work still in the daemon queue. A previously dispatched message
     /// might already have arrived. Its existing provider receipt remains authoritative.
-    pub(super) async fn withdraw_webhook(
+    pub(super) async fn withdraw_events(
         &self,
         session: SessionId,
-        id: SessionWebhookId,
+        grant: EventGrant,
     ) -> Result<(), SessionSendError> {
-        let pending = self
-            .held_messages(session, Some(MessageSource::Webhook(id)))
-            .await?;
+        let mut withdrawal = match grant {
+            EventGrant::Webhook(id) => vec![Subscription::revoke(session, id)],
+            EventGrant::RequestWatch(_) => Vec::new(),
+        };
+        let source = MessageSource::Event(grant);
+        let pending = self.held_messages(session, Some(source)).await?;
         let mut events = Vec::new();
-        let mut withdrawal = vec![Subscription::revoke(session, id)];
         for held in pending.into_iter().filter(|held| {
-            held.source == MessageSource::Webhook(id)
+            held.source == source
                 && held.send.target_session_id == session
                 && !held.handed_over
                 && held.attempts == 0
         }) {
             let mut send = held.send.clone();
             send.state = SessionMessageState::NotDelivered;
-            send.reason = Some("This webhook was removed.".into());
+            send.reason = Some(
+                match grant {
+                    EventGrant::Webhook(_) => "This webhook was removed.",
+                    EventGrant::RequestWatch(_) => "Follow-up stopped",
+                }
+                .into(),
+            );
             let mut changes = self.delivery_events(&send, false, true, false, None, true)?;
             withdrawal.push(delivered_statement(&held));
             events.append(&mut changes);
@@ -587,7 +595,7 @@ impl SessionMessageService {
                 .await
                 .map_err(SessionEventAppendError::from)?;
             self.list_feed.refresh([session]);
-        } else {
+        } else if !withdrawal.is_empty() {
             self.writer
                 .write(withdrawal)
                 .await

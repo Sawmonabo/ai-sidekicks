@@ -16,8 +16,8 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::text_column;
 
-/// The original subscription, its session's grants, a prior key, the receipt and queued count.
-pub const SESSION_WEBHOOK_STATEMENT_CAPACITY: usize = 5;
+/// The original subscription, its session's grants, a prior key, and the receipt.
+pub const SESSION_WEBHOOK_STATEMENT_CAPACITY: usize = 4;
 
 /// The receipt keys belong only to this grant and cascade with it on purge.
 pub const DELETE_SESSION_WEBHOOKS_SQL: &str =
@@ -25,8 +25,6 @@ pub const DELETE_SESSION_WEBHOOKS_SQL: &str =
 
 /// Bound separately from a sender's outstanding deliveries.
 pub const MAX_SUBSCRIPTIONS: usize = 16;
-/// An unavailable session cannot give one sender an unbounded queue.
-const MAX_PENDING: i64 = 64;
 
 /// The provider and login selected when the person opted in. The conversation reference
 /// includes the original provider home and execution place, without keeping its native handle.
@@ -169,23 +167,6 @@ impl Subscription {
                 message.text().as_str(),
                 payload_hash,
             ])
-    }
-
-    /// Whether a new delivery would fit. Fails on a database error.
-    pub fn full(&self, reader: &Connection) -> rusqlite::Result<bool> {
-        reader
-            .prepare_cached(
-                "SELECT COUNT(*) >= ?3 FROM session_paused_message_queue
-            WHERE target_session_id = ?1 AND source_session_id = ?2",
-            )?
-            .query_row(
-                rusqlite::params![
-                    self.session.text().as_str(),
-                    super::paused_queue::MessageSource::Webhook(self.id).address(),
-                    MAX_PENDING
-                ],
-                |row| row.get(0),
-            )
     }
 
     /// Commit the key in the same write as the original queued event and queue position.

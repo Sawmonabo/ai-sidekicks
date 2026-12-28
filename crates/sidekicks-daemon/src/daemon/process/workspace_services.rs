@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::FutureExt as _;
+use sidekicks_contracts::git::hosting::ChangeRequestDetail;
 use sidekicks_contracts::repo::mount::WorkspaceId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::changes::SessionChanges;
 use sidekicks_session::checkpoints::store::relocation::CHECKPOINT_RELOCATION;
@@ -38,6 +40,7 @@ use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::execution_root::{ExecutionRootService, ExecutionRootServiceDeps};
 use sidekicks_workspace::folder::usage::RepoFolderUsage;
+use sidekicks_workspace::git::links::PortableLink;
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::copy_progress::WorktreeCopiesUnderWay;
 use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
@@ -49,8 +52,8 @@ use sidekicks_workspace::git::worktree::removal::{
 use sidekicks_workspace::git::worktree::removed_store::{
     RemovedWorktreeStore, RemovedWorktreeStoreDeps,
 };
-use sidekicks_workspace::git::worktree::service::WorktreeService;
 use sidekicks_workspace::git::worktree::service::cleanup::WorktreeCleanupReport;
+use sidekicks_workspace::git::worktree::service::{WorktreeService, WorktreeServiceError};
 use sidekicks_workspace::git::worktree::setup::WorktreeSetupRunner;
 use sidekicks_workspace::git::worktree::status::{WorktreeStatusReader, WorktreeStatusReaderDeps};
 use sidekicks_workspace::git::worktree::watch::MovedTree;
@@ -531,6 +534,33 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
 }
 
 impl WorktreeCleanupRequests {
+    /// A confirmed merge may retire one tree. Only the usual recovery job removes its files.
+    pub(crate) async fn cleanup_merged(
+        &self,
+        session: SessionId,
+        record: &PortableLink,
+        detail: &ChangeRequestDetail,
+        checkout_lock: &KeyedLock<PathBuf>,
+    ) -> Result<(), WorktreeServiceError> {
+        if !self.shared.is_stopping.load(Ordering::Acquire)
+            && self
+                .shared
+                .worktrees
+                .cleanup_merged(
+                    session,
+                    record,
+                    detail,
+                    checkout_lock,
+                    &self.shared.removal,
+                    &self.shared.owners,
+                )
+                .await?
+        {
+            self.request();
+        }
+        Ok(())
+    }
+
     /// Schedules a cleanup pass unless one waits to begin or the stop has begun; a scheduler that
     /// refuses it is logged, and the next request schedules again.
     pub(crate) fn request(&self) {

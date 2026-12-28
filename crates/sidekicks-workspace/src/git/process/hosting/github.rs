@@ -30,7 +30,7 @@ pub(super) use merge::apply;
 pub(super) use review::{reconcile, reply, resolve, submit};
 
 const SUMMARY: &str = "id number url state isCrossRepository isDraft mergeable reviewDecision";
-const COMMENTS: &str = "id author { login } body createdAt";
+const COMMENTS: &str = "id author { login __typename } viewerDidAuthor body createdAt";
 const THREADS: &str = "id path line diffSide isResolved isOutdated";
 const REVIEWS: &str = "author { login } state";
 const REQUESTS: &str = "requestedReviewer {
@@ -110,6 +110,8 @@ struct Id {
 #[derive(Deserialize)]
 struct Author {
     login: NonEmptyText,
+    #[serde(rename = "__typename")]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -146,6 +148,7 @@ struct Thread {
 #[serde(rename_all = "camelCase")]
 struct Comment {
     id: HostHandle,
+    viewer_did_author: bool,
     author: Option<Author>,
     body: String,
     created_at: WireInstant,
@@ -247,7 +250,7 @@ pub(super) async fn summaries(
     list(host, branch)
         .await?
         .into_iter()
-        .map(PullRequest::summary)
+        .map(|request| request.summary(host))
         .collect()
 }
 
@@ -312,10 +315,10 @@ async fn list(host: &GitHosting<'_>, branch: &str) -> Result<Vec<PullRequest>, H
 }
 
 impl PullRequest {
-    fn summary(self) -> Result<ChangeRequestSummary, HostingError> {
+    fn summary(&self, host: &GitHosting<'_>) -> Result<ChangeRequestSummary, HostingError> {
         Ok(ChangeRequestSummary {
             number: self.number,
-            url: Some(self.url),
+            url: Some(host.canonical_url(self.number, &self.url)?),
             state: match self.state.as_str() {
                 "OPEN" => ChangeRequestState::Open,
                 "MERGED" => ChangeRequestState::Merged,
@@ -381,10 +384,10 @@ pub(super) async fn detail(
     .await?;
     let viewer = data.viewer;
     let node = data.repository.pull;
-    host.verify_url(number, &node.request.url)?;
     if node.request.number != number {
         return Err(HostingError::Refused);
     }
+    let summary = node.request.summary(host)?;
     let request_id = &node.request.id;
     let mut comments: Vec<_> = node
         .comments
@@ -445,7 +448,6 @@ pub(super) async fn detail(
         base_commit_id: Some(node.base_ref_oid),
     };
     let merge = node.merge.options(&node.request);
-    let summary = node.request.summary()?;
     Ok(ChangeRequestDetail {
         number: summary.number,
         url: summary.url.ok_or(HostingError::Refused)?,
@@ -477,6 +479,11 @@ impl Comment {
     fn into_wire(self) -> ReviewThreadComment {
         ReviewThreadComment {
             comment_id: self.id,
+            can_wake: !self.viewer_did_author
+                && self.author.as_ref().is_some_and(|author| {
+                    author.kind.as_deref() == Some("User")
+                        && !author.login.as_str().eq_ignore_ascii_case("ghost")
+                }),
             author: author_name(self.author),
             body: self.body,
             created_at: self.created_at,

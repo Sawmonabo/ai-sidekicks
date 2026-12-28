@@ -18,8 +18,9 @@ use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 use sidekicks_platforms::{LocalSocketStream, ProcessRecord, connect_socket, read_peer_process};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_messages::{
-    PERSON_CLOCK_TIME_FORMAT, SessionMessageDelivery, SessionMessageKind, SessionMessageSender,
-    SessionMessageSent, SessionMessageTarget, message_with_files, no_session_named,
+    EventGrant, PERSON_CLOCK_TIME_FORMAT, SessionMessageDelivery, SessionMessageKind,
+    SessionMessageSender, SessionMessageSent, SessionMessageTarget, message_with_files,
+    no_session_named, request_update_text,
 };
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::mutex_lock::lock;
@@ -163,6 +164,11 @@ pub(crate) async fn deliver_claude_session_message(
             PermissionLevel::Ask,
             &[][..],
         ),
+        SessionMessageKind::RequestUpdate { request, body, .. } => (
+            Cow::Owned(request_update_text(request, body)),
+            PermissionLevel::Ask,
+            &[][..],
+        ),
         SessionMessageKind::WakeUp(end) => (
             Cow::Owned(compose_claude_wait_end_text(&delivery.sender_name, end)),
             PermissionLevel::Ask,
@@ -219,8 +225,8 @@ pub(crate) async fn deliver_claude_session_message(
                 .routes
                 .lead_run_on(*session_id)
                 .map(|lead| lead.run_id);
-            let webhook = match &delivery.sender {
-                SessionMessageSender::Webhook(id) => {
+            let event = match &delivery.sender {
+                SessionMessageSender::Event(id) => {
                     if run_id.is_some() {
                         return Ok(SessionMessageSent::Queued);
                     }
@@ -229,18 +235,18 @@ pub(crate) async fn deliver_claude_session_message(
                 _ => None,
             };
             inboxes.hosted.sending(*session_id, delivery);
-            // Webhooks require an idle admission even on a live process. The daemon
+            // External events require an idle admission even on a live process. The daemon
             // owns the only copy waiting behind an active turn.
             let Some(live) = start
                 .slots
                 .live_session(*session_id)
-                .filter(|_| webhook.is_none())
+                .filter(|_| event.is_none())
             else {
                 let from = format!("{SOCKET_ADDRESS_PREFIX}{}", daemon_inbox.as_str());
                 let opening = ClaudeDaemonTurnOpening::Peer {
                     inbox: PathBuf::from(inbox.as_str()),
                     frame: compose_message_frame(&from, &message),
-                    webhook,
+                    event,
                 };
                 start
                     .start_daemon_turn(*session_id, opening)
@@ -425,7 +431,10 @@ fn compose_message_element(from: &str, message: &ClaudePeerMessage<'_>) -> Strin
         SessionMessageSender::Session(id) | SessionMessageSender::Person(id) => {
             (from, format!(" from-session=\"{id}\""))
         }
-        SessionMessageSender::Webhook(_) => ("webhook", String::new()),
+        SessionMessageSender::Event(EventGrant::Webhook(_)) => ("webhook", String::new()),
+        SessionMessageSender::Event(EventGrant::RequestWatch(_)) => {
+            ("request-watch", String::new())
+        }
         SessionMessageSender::External { address, .. } => (address.as_str(), String::new()),
     };
     let hop_chain = if message.hop_chain.is_empty() {

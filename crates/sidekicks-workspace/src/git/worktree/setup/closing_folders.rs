@@ -15,7 +15,7 @@ use super::{
 use crate::folder::canonical_path::folder_key;
 use crate::git::process::GitRunner;
 use crate::git::worktree::path_holds::PathHold;
-use crate::git::worktree::removal::{FolderProcessHold, FolderProcessOwner};
+use crate::git::worktree::removal::{FolderAction, FolderProcessHold, FolderProcessOwner};
 use crate::trust_envelope::is_contained_within;
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::DistributionPath;
@@ -25,9 +25,10 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
     /// stop and ended after a grace, its step failing as removed; answers once each has exited and
     /// every other step in flight there has ended, with a hold under which no step starts in the
     /// folder and a retry there is refused. The caller supplies the canonical key.
-    async fn end_processes_in_folder(
+    async fn hold_processes_in_folder(
         &self,
         folder_key: &Path,
+        action: FolderAction,
     ) -> Result<PathHold, WorktreeSetupError> {
         let folder_key = if sidekicks_platforms::distribution_of(folder_key).is_some() {
             folder_key.to_owned()
@@ -64,6 +65,11 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
                 in_folder.push(step);
             }
         }
+        if action == FolderAction::RequireIdle && !in_folder.is_empty() {
+            return Err(WorktreeSetupError::Folder(
+                std::io::ErrorKind::ResourceBusy.into(),
+            ));
+        }
         let commands: Vec<Arc<RunningCommand>> = in_folder
             .iter()
             .filter_map(|step| step.command.clone())
@@ -83,13 +89,14 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
 }
 
 impl<W: Watcher + Send + 'static> FolderProcessOwner for WorktreeSetupRunner<W> {
-    fn end_processes_in_folder<'a>(
+    fn hold_processes_in_folder<'a>(
         &'a self,
         folder: &'a Path,
+        action: FolderAction,
     ) -> BoxFuture<'a, Result<FolderProcessHold, Box<dyn Error + Send + Sync>>> {
         // The removal keeps the hold until its move or deletion lands, so no step starts there.
         Box::pin(async move {
-            let hold = WorktreeSetupRunner::end_processes_in_folder(self, folder).await?;
+            let hold = WorktreeSetupRunner::hold_processes_in_folder(self, folder, action).await?;
             Ok(Box::new(hold) as FolderProcessHold)
         })
     }

@@ -484,7 +484,7 @@ async fn a_keeping_aside_whose_caller_stops_waiting_holds_the_tree_s_turn_until_
     let process_holds = vec![
         fixture
             .owner
-            .end_processes_in_folder(&folder)
+            .hold_processes_in_folder(&folder, super::FolderAction::Close)
             .await
             .expect("the owner ends its processes"),
     ];

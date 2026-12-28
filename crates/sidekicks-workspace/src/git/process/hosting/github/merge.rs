@@ -185,7 +185,7 @@ pub(in super::super) async fn apply(
     )
     .await?;
     let current = data.repository.pull;
-    host.verify_url(number, &current.request.url)?;
+    host.canonical_url(number, &current.request.url)?;
     let options = current.permissions.options(&current.request);
     let context = ReviewContext {
         request_id: current.request.id,

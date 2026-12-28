@@ -60,7 +60,16 @@ pub fn conversation_reference(
 /// `jiff` `strftime` format.
 pub const PERSON_CLOCK_TIME_FORMAT: &str = "%-I:%M %p";
 
-/// A known session or a peer whose socket and message id are untrusted display metadata.
+/// The exact opt-in a driver must recheck after opening its receiving process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventGrant {
+    /// A session webhook subscription.
+    Webhook(sidekicks_contracts::session::messaging::SessionWebhookId),
+    /// One period of explicit follow-up consent for a linked request.
+    RequestWatch(QueueItemId),
+}
+
+/// A known session, an opted-in event or an unauthenticated peer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SessionMessageSender {
     /// A session resolved by the daemon.
@@ -68,7 +77,7 @@ pub enum SessionMessageSender {
     /// The person addressed a session from this composer's conversation.
     Person(SessionId),
     /// An opted-in external sender with no session identity or reply address.
-    Webhook(sidekicks_contracts::session::messaging::SessionWebhookId),
+    Event(EventGrant),
     /// An external peer has no authenticated session identity or automatic reply route.
     External {
         /// The socket the peer named.
@@ -83,7 +92,7 @@ impl SessionMessageSender {
     pub fn session_id(&self) -> Option<SessionId> {
         match self {
             Self::Session(id) | Self::Person(id) => Some(*id),
-            Self::Webhook(_) | Self::External { .. } => None,
+            Self::Event(_) | Self::External { .. } => None,
         }
     }
 }
@@ -102,6 +111,17 @@ pub fn webhook_text(
             "body": event.body,
             "link": event.link,
         }),
+    )
+}
+
+/// Only the summary and canonical URL go to the provider. No watch or queue grants are input.
+pub fn request_update_text(
+    request: &sidekicks_contracts::git::hosting::ChangeRequestIdentity,
+    body: &FreeFormText<2048>,
+) -> String {
+    untrusted_message(
+        "Watched request update",
+        serde_json::json!({ "body": body, "link": request.url }),
     )
 }
 

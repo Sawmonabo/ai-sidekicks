@@ -14,7 +14,7 @@ use crate::daemon::process::repo_services::RepoServices;
 use crate::daemon::process::session_services::SessionServices;
 use crate::daemon::process::stop::DaemonStopReason;
 use crate::daemon::process::supervision::ProcessStateTracker;
-use crate::daemon::process::workspace_services::WorkspaceWork;
+use crate::daemon::process::workspace_services::{WorkspaceWork, WorktreeCleanupRequests};
 use crate::data_acts::erase::EraseStep;
 use crate::orchestration::session_directory::SessionDirectory;
 use crate::orchestration::workflow::WorkflowRuntime;
@@ -160,6 +160,10 @@ pub(crate) struct MethodInputs {
     pub(crate) folders: Arc<sidekicks_session::working_folder::SessionWorkingFolders>,
     /// Shared with run controls and recovery.
     pub(crate) session_messages: Arc<crate::orchestration::session_messages::SessionMessageService>,
+    /// The same hosted readers that serve Review and verify restored message grants.
+    pub(crate) request_actions: Arc<crate::ipc::handlers::repo::actions::Actions>,
+    /// The worktree retirement service shared with manual cleanup.
+    pub(crate) request_cleanup: WorktreeCleanupRequests,
     /// The project groups shared with the tool host.
     pub(crate) groups: Arc<sidekicks_session::groups::service::SessionGroupService>,
     /// The session creator and copy service shared with the tool host.

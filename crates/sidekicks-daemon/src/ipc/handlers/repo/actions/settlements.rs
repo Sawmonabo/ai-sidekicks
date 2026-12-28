@@ -11,12 +11,13 @@ use rusqlite::Connection;
 use sidekicks_contracts::event::envelope::{EventEnvelope, HydratedSessionEventContent};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::git::hosting::{ChangeRequestSummary, GitHostKind};
+use sidekicks_contracts::git::hosting::{ChangeRequestIdentity, ChangeRequestSummary, GitHostKind};
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostingAddress};
 use sidekicks_contracts::provider::tool_call::{ToolCallActionKind, ToolCallId};
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
@@ -185,6 +186,8 @@ impl Finished {
         else {
             return Ok(());
         };
+        let _held = actions.transition_lock.acquire(session).await;
+        actions.require_owner(session).await?;
         source.verify_bound(&git, place).await?;
         Settlement::opened(session, mount, kind, number, url, Some(run))
             .publish(&actions.appender, Vec::new())
@@ -274,10 +277,12 @@ impl<'a> Report<'a> {
         let line = self.line.trim();
         if !self.overflow
             && line.starts_with("http")
+            && let Some(address) = WebAddress::new(line)
+            && let Some(request) = ChangeRequestIdentity::from_url(&HostingAddress(address))
             && let Some(row) = self
                 .rows
                 .iter()
-                .find(|row| row.url.as_ref().is_some_and(|url| url.0.as_str() == line))
+                .find(|row| row.number == request.number && row.url.as_ref() == Some(&request.url))
         {
             self.ambiguous |= self.found.is_some_and(|old| old.number != row.number);
             self.found = Some(row);

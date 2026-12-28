@@ -32,7 +32,7 @@ use crate::git::process::test_git_runner;
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
-use crate::git::worktree::removal::FolderProcessOwner;
+use crate::git::worktree::removal::{FolderAction, FolderProcessOwner};
 use crate::git::worktree::schema::schema_parts;
 use crate::git::worktree::tree_records::ownership::{RegistrationRead, read_registration};
 
@@ -232,9 +232,13 @@ async fn a_retry_pressed_during_a_removal_is_refused() {
     assert_eq!(failed.state, WorktreeSetupState::Failed);
     fs::write(fixture.tree().join("fixed"), "").expect("written");
 
-    let hold = FolderProcessOwner::end_processes_in_folder(&fixture.runner, &fixture.tree())
-        .await
-        .expect("the tree's setup commands end");
+    let hold = FolderProcessOwner::hold_processes_in_folder(
+        &fixture.runner,
+        &fixture.tree(),
+        FolderAction::Close,
+    )
+    .await
+    .expect("the tree's setup commands end");
     let during = fixture
         .runner
         .retry(worktree_id, failed.attempt_id.expect("a failed attempt"))

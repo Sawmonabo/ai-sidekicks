@@ -161,6 +161,7 @@ export type SystemMessageKind =
   | "voice-started"
   | "voice-ended"
   | "git"
+  | "request-updated"
   | "side-question"
   | "goal-updated"
   | "goal-cleared"
@@ -366,6 +367,13 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
   },
   "voice-ended": { noticeKind: "voiceEnded", read: () => ({ label: VOICE_ENDED_LABEL }) },
   git: { wireType: "git.settled", read: gitSystemMessage },
+  "request-updated": {
+    noticeKind: "requestUpdated",
+    read: (row) => {
+      const { summary, request } = row.payload as unknown as Notice<"requestUpdated">;
+      return { label: summary, request };
+    },
+  },
   "side-question": {
     wireType: "session.sideQuestion.answered",
     tone: "quiet",

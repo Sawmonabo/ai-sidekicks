@@ -1,21 +1,25 @@
 //! The durable head owns ordering until the provider takes it or the service settles it.
 
-use super::super::peers::Admission;
-use super::{Progress, SessionMessageService, SessionSendError, initial_state};
+use std::error::Error;
+
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{SessionMessageState, SessionMessageUpdatedPayload};
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::contract::error::is_session_turn_in_flight;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt, SessionMessageSender,
-    SessionMessageSent, SessionMessageTarget,
+    EventGrant, SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt,
+    SessionMessageSender, SessionMessageSent, SessionMessageTarget,
 };
 use sidekicks_session::messaging::paused_queue::{
     HeldMessage, MessageSource, attempt_statement, receiver_record,
 };
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::ownership::admit;
 use sidekicks_store::events::session::read::session_read_bound;
+
+use super::super::peers::Admission;
+use super::{Progress, SessionMessageService, SessionSendError, initial_state};
 
 impl SessionMessageService {
     pub(super) async fn drain(&self, target: SessionId) -> Result<(), SessionSendError> {
@@ -75,7 +79,7 @@ impl SessionMessageService {
                 message_id: QueueItemId::new(&held.send.message_id)
                     .map_err(|error| SessionSendError::Internal(Box::new(error)))?,
                 sender: match held.source {
-                    MessageSource::Webhook(id) => SessionMessageSender::Webhook(id),
+                    MessageSource::Event(id) => SessionMessageSender::Event(id),
                     _ => context.peer_sender().ok_or(SessionSendError::Denied)?,
                 },
                 sender_name: held.send.source_name.clone(),
@@ -85,7 +89,7 @@ impl SessionMessageService {
                 })?,
             };
             let mut send = held.send.clone();
-            let webhook = matches!(held.source, MessageSource::Webhook(_));
+            let external = matches!(held.source, MessageSource::Event(_));
             let remote = matches!(held.source, MessageSource::Remote(_));
             // A reserved message might have arrived before a crash or a lost answer.
             // A grant controls dispatch, never observation of a previous handoff.
@@ -95,7 +99,7 @@ impl SessionMessageService {
                 let receipt = self.queued_receipt(&held, &context, &delivery).await;
                 match receipt {
                     Ok(SessionMessageReceipt::Absent)
-                        if held.attempts == 1 && !webhook && !remote => {}
+                        if held.attempts == 1 && !external && !remote => {}
                     // After repeated interrupted reservations, a reminder goes to
                     // the open-send observer for fresh proof before another handoff.
                     Ok(SessionMessageReceipt::Absent) if !reminder => {
@@ -117,7 +121,7 @@ impl SessionMessageService {
                             }
                             other => {
                                 if let Err(error) = other
-                                    && !webhook
+                                    && !external
                                 {
                                     tracing::warn!(
                                         error = &RedactedError::new(&error)
@@ -178,31 +182,57 @@ impl SessionMessageService {
                     }
                 }
             }
-            if !self
+            let request = matches!(
+                held.source,
+                MessageSource::Event(EventGrant::RequestWatch(_))
+            );
+            let _owner = if request {
+                let Some(owner) = admit::<SessionSendError>(&self.directory.pool, target).await?
+                else {
+                    break;
+                };
+                if !self.can_drain(target, held.source).await? {
+                    break;
+                }
+                Some(owner)
+            } else {
+                None
+            };
+            let allowed = match self
                 .sender_allowed(&context, &send, delivery.message_id)
-                .await?
+                .await
             {
+                Err(SessionSendError::RequestRefresh(_)) => break,
+                result => result?,
+            };
+            if !allowed {
                 send.state = SessionMessageState::NotDelivered;
-                send.reason = Some("The original webhook grant no longer applies.".into());
+                send.reason = Some("The original external grant no longer applies.".into());
                 self.write_move(send, &context, None, Progress::Continued(&held))
                     .await?;
                 continue;
             }
-            if !self.can_drain(target, held.source).await? {
+            if !request && !self.can_drain(target, held.source).await? {
                 break;
             }
             self.writer
                 .write(vec![attempt_statement(&held, true)])
                 .await
                 .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
-            let changes = webhook.then(|| self.log.change_count(&target));
+            let mut changes = external.then(|| self.log.change_count(&target));
             if !self.states.resume(&delivery, context.clone()) {
                 return Err(SessionSendError::Denied);
             }
             let result = self.hand_over(delivery, &context, None, false).await;
             let result = match result {
+                // A failed pre-dispatch host read sent no input. Wait for the shared reader,
+                // never for the run's own failure event, which would immediately retry.
+                Err(SessionSendError::Driver(error)) if request && refresh_failed(&error) => {
+                    changes = None;
+                    Ok(SessionMessageSent::Queued)
+                }
                 Err(SessionSendError::Driver(error))
-                    if webhook && is_session_turn_in_flight(&error) =>
+                    if external && is_session_turn_in_flight(&error) =>
                 {
                     Ok(SessionMessageSent::Queued)
                 }
@@ -223,7 +253,7 @@ impl SessionMessageService {
                 Ok(result) => (send.state, send.reason) = initial_state(&result),
                 Err(error) => {
                     send.state = SessionMessageState::NotDelivered;
-                    send.reason = Some(if webhook {
+                    send.reason = Some(if external {
                         "Delivery failed.".into()
                     } else {
                         error.to_string()
@@ -266,4 +296,13 @@ impl SessionMessageService {
         )
         .await
     }
+}
+
+fn refresh_failed(error: &(dyn Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |&cause| cause.source()).any(|cause| {
+        matches!(
+            cause.downcast_ref::<SessionSendError>(),
+            Some(SessionSendError::RequestRefresh(_))
+        )
+    })
 }

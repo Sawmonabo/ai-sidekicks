@@ -144,7 +144,10 @@ impl GitHosting<'_> {
                 let requests = rows
                     .into_iter()
                     .filter(|row| row.source_project_id == Some(row.target_project_id))
-                    .map(|row| row.status.summary(row.iid, row.web_url, &row.state))
+                    .map(|row| {
+                        let url = self.canonical_url(row.iid, &row.web_url)?;
+                        row.status.summary(row.iid, url, &row.state)
+                    })
                     .collect::<Result<_, _>>()?;
                 (requests, tag)
             }
@@ -337,8 +340,8 @@ impl GitHosting<'_> {
                 .await?
             }
         };
-        let created: Created = serde_json::from_slice(&bytes)?;
-        self.verify_url(created.number, &created.url)?;
+        let mut created: Created = serde_json::from_slice(&bytes)?;
+        created.url = self.canonical_url(created.number, &created.url)?;
         Ok(created)
     }
 }

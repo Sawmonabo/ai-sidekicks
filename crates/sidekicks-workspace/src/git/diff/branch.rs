@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::git::hosting::ChangeRequestIdentity;
 use sidekicks_contracts::git::local::DiffCommit;
 use sidekicks_contracts::git::shared::{GitShortObjectId, HostingAddress};
 use sidekicks_contracts::place::Place;
@@ -363,8 +364,15 @@ pub async fn read_branch(
     selected: Option<&GitObjectId>,
     saved: Option<&GitDiffRange>,
 ) -> Result<BranchChanges, DiffError> {
-    if saved.is_some_and(|range| selected.is_some() || range.request_url != pair.request_url) {
-        return Err(DiffError::OutsideBranch);
+    if let Some(range) = saved {
+        let same_request = match &range.request_url {
+            Some(url) => ChangeRequestIdentity::from_url(url)
+                .is_some_and(|request| pair.request_url.as_ref() == Some(&request.url)),
+            None => pair.request_url.is_none(),
+        };
+        if selected.is_some() || !same_request {
+            return Err(DiffError::OutsideBranch);
+        }
     }
     let base = pair.base.commit.as_str();
     let head = pair.head.commit.as_str();

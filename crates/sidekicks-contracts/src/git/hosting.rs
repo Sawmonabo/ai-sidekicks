@@ -320,6 +320,8 @@ pub struct ReviewThreadComment {
     pub comment_id: HostHandle,
     /// Its author.
     pub author: NonEmptyText,
+    /// The host identifies a human author other than the signed-in account.
+    pub can_wake: bool,
     /// Its text.
     pub body: String,
     /// When it was written.

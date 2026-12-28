@@ -49,8 +49,9 @@ use sidekicks_workspace::git::diff::catalog::FileStream;
 use sidekicks_workspace::git::diff::document::workflow::WorkflowFolder;
 use sidekicks_workspace::git::diff::document::{registration, resolve_paths};
 use sidekicks_workspace::git::diff::working::{PlainCapture, read_summary, stream_changes};
+use sidekicks_workspace::git::links;
 use sidekicks_workspace::git::process::GitRunner;
-use sidekicks_workspace::git::process::hosting::{GitHosting, HostingError};
+use sidekicks_workspace::git::process::hosting::HostingError;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::turn_snapshot::service::run_refs::RunDiffError;
@@ -516,11 +517,21 @@ impl Review {
             }
             GitDiffReadRequest::ChangeRequest {
                 change_request_number,
+                request_url,
                 commit_id,
                 range,
                 ..
             } if project.capture.is_none() => {
-                let host = GitHosting::open(&self.git, place, root, &self.reads).await?;
+                let request = links::identify(request_url, *change_request_number)?;
+                let host = links::selected_host(
+                    &self.git,
+                    (place, root),
+                    &self.reads,
+                    session_id,
+                    &request,
+                    false,
+                )
+                .await?;
                 let pair = host.comparison(*change_request_number).await?;
                 self.branch(root, place, pair, commit_id.as_ref(), range.as_ref())
                     .await?

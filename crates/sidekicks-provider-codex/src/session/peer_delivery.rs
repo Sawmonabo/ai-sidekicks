@@ -27,8 +27,9 @@ use sidekicks_provider::driver::run_control::{
     SteerTurnEndedError,
 };
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageKind, SessionMessageSender, SessionMessageSent,
-    SessionMessageTarget, message_with_files, webhook_text,
+    EventGrant, SessionMessageDelivery, SessionMessageKind, SessionMessageSender,
+    SessionMessageSent, SessionMessageTarget, message_with_files, request_update_text,
+    webhook_text,
 };
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::port::run_host::RunHost;
@@ -61,12 +62,12 @@ use crate::session::slots::CodexSessionSlots;
 pub(crate) enum CodexPeerGuard {
     /// A daemon task can answer only its original caller.
     Caller(SessionId),
-    /// A webhook requires the original grant.
-    Webhook {
+    /// An external event requires its original grant.
+    Event {
         /// The grant owner.
         readings: Arc<dyn SessionMessageReadingPublisher>,
-        /// The original subscription.
-        subscription_id: sidekicks_contracts::session::messaging::SessionWebhookId,
+        /// The original opt-in.
+        grant: EventGrant,
         /// The particular event.
         message_id: QueueItemId,
     },
@@ -103,20 +104,20 @@ impl CodexPeerGuard {
         record: &crate::session::state::CodexSessionRecord,
         run_id: RunId,
     ) -> futures::future::BoxFuture<'_, Result<(), CodexError>> {
-        let (readings, subscription_id, message_id) = match self {
+        let (readings, grant, message_id) = match self {
             Self::Caller(expected) => {
                 let checked = CallerChanged::check(*expected, &record.service, &record.thread_id);
                 return futures::future::ready(checked.map_err(CodexError::Driver)).boxed();
             }
-            Self::Webhook {
+            Self::Event {
                 readings,
-                subscription_id,
+                grant,
                 message_id,
-            } => (readings, *subscription_id, *message_id),
+            } => (readings, *grant, *message_id),
         };
-        let allowed = readings.verify_webhook(
-            sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff {
-                subscription_id,
+        let allowed = readings.verify_event(
+            sidekicks_provider::port::session_message_reading_publisher::EventHandoff {
+                grant,
                 message_id,
                 session_id: record.session_id,
                 account_id: record.provider_account_id.clone(),
@@ -232,18 +233,18 @@ impl CodexPeerDelivery {
         delivery: SessionMessageDelivery,
     ) -> Result<SessionMessageSent, DriverError> {
         let message = Arc::new(delivery);
-        let webhook = matches!(message.sender, SessionMessageSender::Webhook(_));
+        let external = matches!(message.sender, SessionMessageSender::Event(_));
         let is_behind_held = {
             let mut held = lock(&self.held);
             // A delivery comes only once the session's pause is over.
-            if !webhook && let Some(session) = held.get_mut(&session_id) {
+            if !external && let Some(session) = held.get_mut(&session_id) {
                 session.is_paused = false;
             }
             held.get(&session_id)
                 .is_some_and(|session| !session.messages.is_empty() || session.is_awaiting_idle)
         };
         // Kept in send order: a message never overtakes one held before it.
-        if is_behind_held && webhook {
+        if is_behind_held && external {
             return Ok(SessionMessageSent::Queued);
         }
         if is_behind_held {
@@ -260,7 +261,7 @@ impl CodexPeerDelivery {
         {
             Ok(_run_id) => Ok(SessionMessageSent::Sent),
             Err(error) if CallerChanged::caused(&error) => Ok(SessionMessageSent::Queued),
-            Err(CodexError::SessionTurnInFlight { .. }) if webhook => {
+            Err(CodexError::SessionTurnInFlight { .. }) if external => {
                 Ok(SessionMessageSent::Queued)
             }
             Err(CodexError::SessionTurnInFlight { .. }) => {
@@ -675,12 +676,11 @@ impl CodexPeerDelivery {
                                 .map_err(DriverError::from)?;
                         }
                         IdleTurn::Message(message) => {
-                            let guard = if let SessionMessageSender::Webhook(subscription_id) =
-                                &message.sender
+                            let guard = if let SessionMessageSender::Event(grant) = &message.sender
                             {
-                                Some(CodexPeerGuard::Webhook {
+                                Some(CodexPeerGuard::Event {
                                     readings: Arc::clone(readings.require_port()?),
-                                    subscription_id: *subscription_id,
+                                    grant: *grant,
                                     message_id: message.message_id,
                                 })
                             } else if let SessionMessageTarget::Caller { conversation, .. } =
@@ -712,7 +712,7 @@ impl CodexPeerDelivery {
                                         },
                                         origin: if matches!(
                                             &guard,
-                                            Some(CodexPeerGuard::Webhook { .. })
+                                            Some(CodexPeerGuard::Event { .. })
                                         ) {
                                             OutboundTextOrigin::SystemNarration
                                         } else {
@@ -819,6 +819,9 @@ pub(crate) fn compose_codex_message(
         }
         SessionMessageKind::TaskResult { body } => body.clone(),
         SessionMessageKind::Webhook(event) => webhook_text(name, event),
+        SessionMessageKind::RequestUpdate { request, body, .. } => {
+            request_update_text(request, body)
+        }
         SessionMessageKind::WakeUp(end) => {
             compose_codex_wake_up_text(name, sender.expect("a wait names its session"), end)
         }

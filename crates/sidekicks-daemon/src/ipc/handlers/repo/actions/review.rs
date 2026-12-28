@@ -22,6 +22,7 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_session::review_note::store::{HeldReview, ReviewAttempt, SessionReviewNoteStore};
 use sidekicks_std::retry::read::read_with_one_retry;
+use sidekicks_workspace::git::links;
 use sidekicks_workspace::git::process::hosting::HostingError;
 
 use super::{Actions, read_failure};
@@ -39,9 +40,17 @@ pub(super) fn register(
             async move {
                 let checkout = service.checkout(request.session_id).await?;
                 let read = || async {
-                    let host = checkout.hosting().await?;
-                    host.require_request(request.change_request_number, &request.request_url)
-                        .await?;
+                    let selected =
+                        links::identify(&request.request_url, request.change_request_number)?;
+                    let host = links::selected_host(
+                        &service.git,
+                        checkout.folder(),
+                        &service.reads,
+                        request.session_id,
+                        &selected,
+                        false,
+                    )
+                    .await?;
                     host.check_log(&request).await
                 };
                 tokio::select! {
@@ -60,14 +69,33 @@ pub(super) fn register(
         move |request: GitReviewThreadReplyRequest, _: HandlerContext| {
             let service = Arc::clone(&service);
             async move {
-                let checkout = service.checkout(request.session_id).await?;
-                let host = checkout.hosting().await.map_err(read_failure)?;
-                host.require_request(request.change_request_number, &request.request_url)
-                    .await
-                    .map_err(refusal)?;
-                let response = host.reply(&request).await.map_err(refusal)?;
-                service.requests.refresh(checkout.folder());
-                Ok(response)
+                tokio::spawn(async move {
+                    service
+                        .change(request.session_id, async {
+                            let checkout = service.checkout(request.session_id).await?;
+                            let selected = links::identify(
+                                &request.request_url,
+                                request.change_request_number,
+                            )
+                            .map_err(refusal)?;
+                            let host = links::selected_host(
+                                &service.git,
+                                checkout.folder(),
+                                &service.reads,
+                                request.session_id,
+                                &selected,
+                                true,
+                            )
+                            .await
+                            .map_err(refusal)?;
+                            let response = host.reply(&request).await.map_err(refusal)?;
+                            service.requests.refresh(checkout.folder());
+                            Ok(response)
+                        })
+                        .await
+                })
+                .await
+                .map_err(|error| HandlerError::Internal(error.into()))?
             }
             .boxed()
         },
@@ -77,14 +105,33 @@ pub(super) fn register(
         move |request: GitReviewThreadResolveRequest, _: HandlerContext| {
             let service = Arc::clone(&service);
             async move {
-                let checkout = service.checkout(request.session_id).await?;
-                let host = checkout.hosting().await.map_err(read_failure)?;
-                host.require_request(request.change_request_number, &request.request_url)
-                    .await
-                    .map_err(refusal)?;
-                let response = host.resolve(&request).await.map_err(refusal)?;
-                service.requests.refresh(checkout.folder());
-                Ok(response)
+                tokio::spawn(async move {
+                    service
+                        .change(request.session_id, async {
+                            let checkout = service.checkout(request.session_id).await?;
+                            let selected = links::identify(
+                                &request.request_url,
+                                request.change_request_number,
+                            )
+                            .map_err(refusal)?;
+                            let host = links::selected_host(
+                                &service.git,
+                                checkout.folder(),
+                                &service.reads,
+                                request.session_id,
+                                &selected,
+                                true,
+                            )
+                            .await
+                            .map_err(refusal)?;
+                            let response = host.resolve(&request).await.map_err(refusal)?;
+                            service.requests.refresh(checkout.folder());
+                            Ok(response)
+                        })
+                        .await
+                })
+                .await
+                .map_err(|error| HandlerError::Internal(error.into()))?
             }
             .boxed()
         },
@@ -96,9 +143,13 @@ pub(super) fn register(
             let service = Arc::clone(&service);
             let notes = Arc::clone(&recovering);
             async move {
-                tokio::spawn(async move { recover(&service, &notes, request).await })
-                    .await
-                    .map_err(|error| HandlerError::Internal(error.into()))?
+                tokio::spawn(async move {
+                    service
+                        .change(request.session_id, recover(&service, &notes, request))
+                        .await
+                })
+                .await
+                .map_err(|error| HandlerError::Internal(error.into()))?
             }
             .boxed()
         },
@@ -109,9 +160,13 @@ pub(super) fn register(
             let service = Arc::clone(&service);
             let notes = Arc::clone(&notes);
             async move {
-                tokio::spawn(async move { submit(&service, &notes, &request).await })
-                    .await
-                    .map_err(|error| HandlerError::Internal(error.into()))?
+                tokio::spawn(async move {
+                    service
+                        .change(request.session_id, submit(&service, &notes, &request))
+                        .await
+                })
+                .await
+                .map_err(|error| HandlerError::Internal(error.into()))?
             }
             .boxed()
         },
@@ -133,10 +188,18 @@ async fn submit(
         ReviewAttempt::Completed(result) => return Ok(result),
     };
     let checkout = actions.checkout(session_id).await?;
-    let host = checkout.hosting().await.map_err(read_failure)?;
-    host.require_request(number, &request.request_url)
-        .await
-        .map_err(refusal)?;
+    let selected = links::identify(&request.request_url, number).map_err(refusal)?;
+    let host = links::selected_host(
+        &actions.git,
+        checkout.folder(),
+        &actions.reads,
+        session_id,
+        &selected,
+        true,
+    )
+    .await
+    .map_err(refusal)?;
+    held.select_branch_notes(&checkout).await.map_err(refusal)?;
     let failures = if held
         .notes()
         .iter()
@@ -197,7 +260,12 @@ async fn recover(
             .map_err(refusal)?
     } else {
         let checkout = actions.checkout(request.session_id).await?;
-        let host = checkout.hosting().await.map_err(read_failure)?;
+        let selected = links::identify(
+            &held.request().request_url,
+            held.request().change_request_number,
+        )
+        .map_err(refusal)?;
+        let host = checkout.request_host(&selected).await.map_err(refusal)?;
         let recovered = host
             .recover(held.request(), held.notes(), receipt)
             .await
@@ -255,7 +323,7 @@ fn failure(request: &GitReviewSubmitRequest, detail: String) -> GitSettledPayloa
     }
 }
 
-fn refusal(error: HostingError) -> HandlerError {
+pub(super) fn refusal(error: HostingError) -> HandlerError {
     DomainError::new(error.to_string(), RefusalCode::GitActionUnavailable)
         .with_source(error)
         .into()

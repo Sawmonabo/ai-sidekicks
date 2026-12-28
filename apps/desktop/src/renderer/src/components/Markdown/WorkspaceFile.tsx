@@ -1,5 +1,6 @@
 import { createContext, useContext, useLayoutEffect, useMemo, useRef } from "react";
 import { FILE_PATH_MAX_LEN } from "@ai-sidekicks/contracts/free-form-string";
+import type { ChangeRequestIdentity } from "@ai-sidekicks/contracts/git/hosting";
 import type { ReviewCheckout } from "@ai-sidekicks/contracts/repo/git-reads";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { TranscriptFile } from "@ai-sidekicks/contracts/transcript/path";
@@ -50,7 +51,9 @@ export interface WorkspaceFileLinks {
   /** Show a diagram in the conversation's picture reader when this view owns one. */
   readonly openDiagram?: ((source: string, name: string) => void) | undefined;
   /** Review is available only in project conversations. */
-  readonly openChanges: ((signal: AbortSignal) => Promise<Refusal | undefined>) | undefined;
+  readonly openChanges:
+    | ((signal: AbortSignal, request?: ChangeRequestIdentity) => Promise<Refusal | undefined>)
+    | undefined;
 }
 
 /** Only conversation panes supply a workspace. */

@@ -35,6 +35,7 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon::artifact_methods::ArtifactMethods;
 use crate::daemon::process::database::DatabaseFile;
 use crate::daemon::process::session_services::SessionServices;
+use crate::ipc::handlers::repo::actions::Actions;
 use crate::orchestration::session_directory::SessionDirectory;
 use crate::orchestration::session_messages::send::SessionSendError;
 use crate::orchestration::session_messages::states::{SendMove, SendStates};
@@ -73,7 +74,10 @@ pub(crate) struct SessionMessageService {
     /// Serialize sends and their receipt checks through admission, never through a local wait.
     pub(crate) submissions: KeyedLock<QueueItemId>,
     /// Orders handoffs, pause changes and queue drains for the same sessions.
-    pub(crate) deliveries: KeyedLock<SessionId>,
+    pub(crate) deliveries: Arc<KeyedLock<SessionId>>,
+    /// Bound before queue recovery. A pending watch must use the same live hosting reader.
+    pub(crate) request_actions: std::sync::OnceLock<Weak<Actions>>,
+    transitions: Arc<KeyedLock<SessionId>>,
     open_sessions: Arc<OpenSessions>,
     sessions: Weak<ProviderSessions>,
     queue: Weak<sidekicks_queue::service::RunQueue>,
@@ -134,7 +138,9 @@ impl SessionMessageService {
             list_feed: Arc::clone(&session.list_feed),
             interventions: Arc::downgrade(&session.interventions),
             run_states: session.run_safety_holds.clone(),
-            deliveries: KeyedLock::new(),
+            deliveries: Arc::new(KeyedLock::new()),
+            request_actions: std::sync::OnceLock::new(),
+            transitions: Arc::clone(session.changes.transition_lock()),
             submissions: KeyedLock::new(),
             open_sessions: Arc::clone(&session.open_sessions),
             sessions: Arc::downgrade(&session.provider_sessions),
@@ -257,9 +263,9 @@ impl SessionMessageReadingPublisher for SessionMessageService {
         })
     }
 
-    fn verify_webhook(
+    fn verify_event(
         &self,
-        handoff: sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff,
+        handoff: sidekicks_provider::port::session_message_reading_publisher::EventHandoff,
     ) -> futures::future::BoxFuture<'_, Result<bool, DriverError>> {
         Box::pin(async move {
             let session_id = handoff.session_id;

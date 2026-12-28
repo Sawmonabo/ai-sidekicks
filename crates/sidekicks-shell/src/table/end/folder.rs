@@ -33,7 +33,9 @@ use sidekicks_terminal::{TerminalHandle, Terminals};
 use sidekicks_workspace::folder::canonical_path::{
     canonical_folder_path, folder_key_with_spawner, live_folder_key_with_spawner,
 };
-use sidekicks_workspace::git::worktree::removal::{FolderProcessHold, FolderProcessOwner};
+use sidekicks_workspace::git::worktree::removal::{
+    FolderAction, FolderProcessHold, FolderProcessOwner,
+};
 use sidekicks_workspace::trust_envelope::is_contained_within;
 use tokio::sync::watch;
 use tokio::task::JoinError;
@@ -106,6 +108,7 @@ impl ShellTable {
     async fn close_shells_in_folder(
         &self,
         folder: &Path,
+        action: FolderAction,
     ) -> Result<FolderShellsClosed, FolderShellsCloseError> {
         let distribution = sidekicks_platforms::distribution_of(folder);
         let folder_key = if distribution.is_some() {
@@ -152,11 +155,12 @@ impl ShellTable {
         }
         let shells = self.shared.every_shell();
         let inside = if let Some(distribution) = distribution {
-            crate::wsl::close_folder(self.shared.deps.terminals.spawner(), distribution)
+            crate::wsl::close_folder(self.shared.deps.terminals.spawner(), distribution, action)
                 .await
                 .map_err(FolderShellsCloseError::ProcessesNotEnded)?
         } else {
-            self.end_native_processes(&shells, &folder_key).await?
+            self.end_native_processes(&shells, &folder_key, action)
+                .await?
         };
         let mut picked = Vec::new();
         for shell in shells {
@@ -173,6 +177,15 @@ impl ShellTable {
                 picked.push(shell);
             }
         }
+        if action == FolderAction::RequireIdle {
+            return if picked.is_empty() {
+                Ok(hold)
+            } else {
+                Err(FolderShellsCloseError::ProcessesNotEnded(
+                    io::ErrorKind::ResourceBusy.into(),
+                ))
+            };
+        }
         self.shared
             .end_shells(
                 &picked,
@@ -187,6 +200,7 @@ impl ShellTable {
         &self,
         shells: &[Arc<ShellRecord>],
         folder_key: &Path,
+        action: FolderAction,
     ) -> Result<HashSet<TerminalId>, FolderShellsCloseError> {
         // A process can exit before its terminal reports the end. Keep its nonce in the search.
         let mut nonces = HashSet::new();
@@ -223,7 +237,7 @@ impl ShellTable {
         let FolderKillOutcome {
             roots_inside,
             carried_nonces,
-        } = end_processes_inside(roots, nonces, folder_key).await?;
+        } = end_processes_inside(roots, nonces, folder_key, action).await?;
         // An ended shell's nonce no process carries any more has nothing left to find.
         self.shared
             .lock_ended_nonces()
@@ -326,13 +340,14 @@ impl Drop for FolderShellsClosed {
 }
 
 impl FolderProcessOwner for ShellTable {
-    fn end_processes_in_folder<'a>(
+    fn hold_processes_in_folder<'a>(
         &'a self,
         folder: &'a Path,
+        action: FolderAction,
     ) -> BoxFuture<'a, Result<FolderProcessHold, Box<dyn Error + Send + Sync>>> {
         // The removal keeps the hold until its move or deletion lands.
         Box::pin(async move {
-            Ok(Box::new(self.close_shells_in_folder(folder).await?) as FolderProcessHold)
+            Ok(Box::new(self.close_shells_in_folder(folder, action).await?) as FolderProcessHold)
         })
     }
 }
@@ -343,6 +358,7 @@ pub(super) async fn end_processes_inside(
     roots: Vec<ShellRoot>,
     nonces: HashSet<String>,
     folder_key: &Path,
+    action: FolderAction,
 ) -> Result<FolderKillOutcome, FolderShellsCloseError> {
     let (trees, carried_nonces) = tokio::task::spawn_blocking(move || {
         let mut pinned = Vec::new();
@@ -361,7 +377,7 @@ pub(super) async fn end_processes_inside(
     .await
     .map_err(FolderShellsCloseError::Interrupted)?
     .map_err(FolderShellsCloseError::ProcessesNotEnded)?;
-    let roots_inside = end_matching_processes(trees, folder_key)
+    let roots_inside = end_matching_processes(trees, folder_key, action)
         .await
         .map_err(FolderShellsCloseError::ProcessesNotEnded)?;
     Ok(FolderKillOutcome {
@@ -373,6 +389,7 @@ pub(super) async fn end_processes_inside(
 async fn end_matching_processes(
     trees: Vec<ProcessTree>,
     folder_key: &Path,
+    action: FolderAction,
 ) -> io::Result<HashSet<TerminalId>> {
     let mut folders_inside = HashMap::new();
     let mut roots_inside = HashSet::new();
@@ -383,9 +400,12 @@ async fn end_matching_processes(
         for entry in tree.processes {
             let is_parent_ending = entry.parent.is_some_and(|parent| ending.contains(&parent));
             if !is_parent_ending
-                && !is_working_inside(&entry, folder_key, &mut folders_inside).await
+                && !is_working_inside(&entry, folder_key, &mut folders_inside, action).await
             {
                 continue;
+            }
+            if action == FolderAction::RequireIdle {
+                return Err(io::ErrorKind::ResourceBusy.into());
             }
             ending.insert(entry.process.id());
             if entry.parent.is_none()
@@ -397,7 +417,9 @@ async fn end_matching_processes(
             }
         }
     }
-    end_processes(selected, |process| Ok(Some(process))).await?;
+    if !selected.is_empty() {
+        end_processes(selected, |process| Ok(Some(process))).await?;
+    }
     Ok(roots_inside)
 }
 
@@ -407,9 +429,10 @@ async fn is_working_inside(
     entry: &TreeProcess,
     folder_key: &Path,
     folders_inside: &mut HashMap<PathBuf, bool>,
+    action: FolderAction,
 ) -> bool {
     let Some(working_folder) = &entry.working_folder else {
-        return false;
+        return action == FolderAction::RequireIdle;
     };
     if is_contained_within(working_folder, folder_key) {
         return true;
@@ -419,6 +442,7 @@ async fn is_working_inside(
     }
     let is_inside = match canonical_folder_path(working_folder).await {
         Ok(key) => is_contained_within(&key, folder_key),
+        Err(_) if action == FolderAction::RequireIdle => true,
         Err(error) => {
             tracing::debug!(
                 process_id = entry.process.id(),

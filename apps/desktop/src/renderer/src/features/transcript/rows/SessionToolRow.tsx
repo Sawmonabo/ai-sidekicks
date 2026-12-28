@@ -9,6 +9,8 @@ import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { FullBodyReadsContext } from "./full-body-reads.js";
+import { isExternalEvent } from "../window/session-tools.js";
+import { RequestLink } from "./RequestLink.js";
 import { ToolOutput } from "./bodies/ToolOutput.js";
 import { OutputHeightCut } from "./bodies/OutputHeightCut.js";
 import type { ToolRowProps } from "./card-props.js";
@@ -30,18 +32,18 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
   const { message, waiting } = row.sessionTool!;
   const { originalName, elapsed, startedAt, outcome } = toolRowHeadingOf(row, props.isChanging);
   const clockLocale = useClockLocale();
+  const external = message !== undefined && isExternalEvent(message);
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(usePlatformBridge()),
     waiting !== undefined ||
-      (message !== undefined &&
-        message.senderOrigin !== "webhook" &&
-        message.content?.kind !== "reminder"),
+      (message !== undefined && !external && message.content?.kind !== "reminder"),
   );
   const reading = sessionToolReading(row, directory, clockLocale);
   const { word, subject, result, body = "", failed, files, reply } = reading;
   const webhook = message?.content?.kind === "webhook" ? message.content : undefined;
+  const update = message?.content?.kind === "requestUpdate" ? message.content : undefined;
   const inlineMessage =
-    !webhook &&
+    !external &&
     message !== undefined &&
     message.content?.kind !== "wakeUp" &&
     !(word === "SessionStart" && failed);
@@ -85,7 +87,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
         return { text: outcome === undefined ? text : [outcome, text].join("\n") };
       });
     }
-    if (webhook) return { text: [word, subject, result, body].filter(Boolean).join("\n") };
+    if (external) return { text: [word, subject, result, body].filter(Boolean).join("\n") };
     if (reply)
       return { text: [reply.firstLine, ...(reading.body === undefined ? [] : [body])].join("\n") };
     if (answer || word === "SessionRead")
@@ -100,7 +102,7 @@ export function SessionToolRow(props: ToolRowProps): React.JSX.Element {
       family="session"
       server={undefined}
       originalName={originalName}
-      subject={subject}
+      subject={update ? <RequestLink request={update.request} label={subject} /> : subject}
       subjectRef={subjectLine}
       subjectTitle={subject}
       isSession

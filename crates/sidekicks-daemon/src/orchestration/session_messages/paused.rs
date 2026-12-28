@@ -476,7 +476,7 @@ impl SessionMessageService {
         receiver_run_id: Option<RunId>,
         progress: Progress<'_>,
     ) -> Result<WireInstant, SessionSendError> {
-        if matches!(context.source, MessageSource::Webhook(_)) && send.reason.is_some() {
+        if matches!(context.source, MessageSource::Event(_)) && send.reason.is_some() {
             // Provider diagnostics can contain an echo of the external payload.
             send.reason = Some("The original conversation could not accept this event.".into());
         }
@@ -527,7 +527,7 @@ impl SessionMessageService {
             already_recorded,
         )?;
         let Some((envelope, options)) = events.first_mut() else {
-            if matches!(context.source, MessageSource::Webhook(_))
+            if matches!(context.source, MessageSource::Event(_))
                 || matches!(context.source, MessageSource::Remote(_))
                     && matches!(send.content, Some(SessionMessageKind::Message { .. }))
             {

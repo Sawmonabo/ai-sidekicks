@@ -40,7 +40,7 @@ use sidekicks_contracts::worktree::lifecycle::{
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::keyed_lock::{HeldWorkEnd, KeyedLock};
+use sidekicks_std::keyed_lock::{HeldWorkEnd, KeyHold, KeyedLock};
 use sidekicks_std::settle_all::SettleFailures;
 
 use crate::folder::canonical_path::folder_key;
@@ -80,15 +80,24 @@ pub use self::repair::{InterruptedKeptCopyFailure, InterruptedKeptCopyRepair};
 /// again until it drops; its caller drops it once the folder's move or deletion has landed.
 pub type FolderProcessHold = Box<dyn Send + Sync>;
 
+/// Only explicit removal may stop occupants. Automatic cleanup leaves them running.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum FolderAction {
+    /// Keep the folder if any process is using it.
+    RequireIdle,
+    /// End processes before the folder is moved or removed.
+    Close,
+}
+
 /// An owner of processes the daemon started, which ends those working in a folder about to be
 /// moved or deleted: the setup card's commands, the Terminal pane's shells.
 pub trait FolderProcessOwner: Send + Sync {
-    /// Ends every process this owner started whose working folder is `folder` or inside it,
-    /// answering once each has exited, with the hold that keeps new ones out of the folder. Fails
-    /// with the owner's failure, naming what was not ended.
-    fn end_processes_in_folder<'a>(
+    /// Holds new starts outside the folder. With `RequireIdle`, fail if any process is inside.
+    /// With `Close`, wait for every matching process to exit.
+    fn hold_processes_in_folder<'a>(
         &'a self,
         folder: &'a Path,
+        action: FolderAction,
     ) -> BoxFuture<'a, Result<FolderProcessHold, Box<dyn Error + Send + Sync>>>;
 }
 
@@ -111,20 +120,20 @@ impl fmt::Display for FolderProcessesEndError {
 
 impl Error for FolderProcessesEndError {}
 
-/// Ends the processes every one of `owners` started in `folder` or inside it, the owners running
-/// together and all settling before this answers, so nothing still runs there once it fails.
+/// Obtain every owner's hold in parallel, observing the same policy for each.
 /// Answers every owner's hold, which the caller keeps until the folder's move or deletion lands.
 /// Fails with every owner's failure.
-pub(crate) async fn end_processes_in_folder(
+pub(crate) async fn hold_processes_in_folder(
     owners: &[Arc<dyn FolderProcessOwner>],
     folder: &Path,
+    action: FolderAction,
 ) -> Result<Vec<FolderProcessHold>, FolderProcessesEndError> {
     let mut holds = Vec::new();
     let mut failures = Vec::new();
     for ended in join_all(
         owners
             .iter()
-            .map(|owner| owner.end_processes_in_folder(folder)),
+            .map(|owner| owner.hold_processes_in_folder(folder, action)),
     )
     .await
     {
@@ -300,6 +309,11 @@ impl WorktreeRemoval {
         }
     }
 
+    /// Let an explicit removal or recovery already in progress finish without interference.
+    pub(crate) fn try_hold_retirement(&self, tree: WorktreeId) -> Option<KeyHold<'_, WorktreeId>> {
+        self.shared.retirements.try_acquire(tree).ok()
+    }
+
     /// Removes the tree. A discard of this tree a crash cut short is put right first, and its
     /// failure answered. Refuses `worktree.retireConflict` while an agent runs in the tree, or, for
     /// a plain removal, while it holds anything to lose; a discard refuses
@@ -432,7 +446,9 @@ impl RemovalShared {
                 .removed_worktrees
                 .capture_source(&row, place.as_ref())
                 .await?;
-            let holds = end_processes_in_folder(&self.deps.process_owners, &key).await?;
+            let holds =
+                hold_processes_in_folder(&self.deps.process_owners, &key, FolderAction::Close)
+                    .await?;
             (request.discard.then_some(source), holds)
         } else {
             (None, Vec::new())

@@ -23,6 +23,7 @@ import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import type { SystemMessageReading } from "../../system-messages/classifier.js";
+import { isExternalEvent } from "../../window/session-tools.js";
 import { FindMatchList, stepFindMatch, type FindMatch } from "../matcher.js";
 import { selectedIndex, walkToMatch, type FindWalk } from "../walk.js";
 
@@ -116,7 +117,7 @@ export function useTranscriptFind(inputs: {
   const selected = walk.selected;
 
   // The index owns visible deliveries even while loaded. A temporary queue,
-  // webhook or unpaired update remains part of this window's own reading.
+  // external event or unpaired update remains part of this window's own reading.
   const held = useMemo(
     () =>
       search.trim() === ""
@@ -130,7 +131,7 @@ export function useTranscriptFind(inputs: {
                 waiting ||
                 (message &&
                   message.sourceSessionId !== row.sessionId &&
-                  (message.senderOrigin === "webhook" ||
+                  (isExternalEvent(message) ||
                     message.toolCallId !== undefined ||
                     message.targetSessionId !== row.sessionId)),
               );

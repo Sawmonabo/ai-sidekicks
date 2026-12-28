@@ -240,7 +240,8 @@ function conversationFiles({
       : undefined,
     openChanges:
       canOpenPanes && isProject
-        ? (owner) => openReview(bridge, session, frameStore, owner, "changes")
+        ? (owner, request) =>
+            openReview(bridge, session, frameStore, owner, request ? { request } : "changes")
         : undefined,
     subscribe: (paths, listener) => files.subscribe(ownerWindow, paths, listener),
     file: (path) => files.file(path),

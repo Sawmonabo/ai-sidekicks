@@ -492,7 +492,8 @@ impl<'repo> GitHosting<'repo> {
         self.identity(number)
     }
 
-    async fn comparison_remote(&self) -> Result<String, HostingError> {
+    /// Finds a configured remote for this exact project before accessing its Git objects.
+    pub(crate) async fn comparison_remote(&self) -> Result<String, HostingError> {
         for name in remote_names(self.git, self.place, self.root).await?.lines() {
             let repository = remote_repository(self.git, self.place, self.root, name).await?;
             if repository.eq_ignore_ascii_case(&self.repository) {
@@ -512,17 +513,18 @@ impl<'repo> GitHosting<'repo> {
         }
     }
 
-    fn verify_url(
+    fn canonical_url(
         &self,
         number: ChangeRequestNumber,
         url: &HostingAddress,
-    ) -> Result<(), HostingError> {
-        if ChangeRequestIdentity::from_url(url) != Some(self.identity(number)?) {
+    ) -> Result<HostingAddress, HostingError> {
+        let expected = self.identity(number)?;
+        if ChangeRequestIdentity::from_url(url).as_ref() != Some(&expected) {
             return Err(HostingError::Host(
                 "The request's repository changed · Check its URL".into(),
             ));
         }
-        Ok(())
+        Ok(expected.url)
     }
 
     fn head_repository(&self, project: &str) -> Option<NonEmptyText> {
@@ -565,24 +567,54 @@ impl<'repo> GitHosting<'repo> {
         number: ChangeRequestNumber,
         url: &HostingAddress,
     ) -> Result<(), HostingError> {
-        self.verify_url(number, url)?;
-        let expected = self.identity(number)?;
-        let branch = self.branch().await?.ok_or(HostingError::NotAvailable)?;
-        if self.summaries(&branch).await?.iter().any(|row| {
-            row.number == number
-                && row
-                    .url
-                    .as_ref()
-                    .and_then(ChangeRequestIdentity::from_url)
-                    .as_ref()
-                    == Some(&expected)
-        }) {
+        let expected = self.canonical_url(number, url)?;
+        if self.branch_contains(number, &expected).await? {
             Ok(())
         } else {
             Err(HostingError::Host(
                 "The request no longer belongs to this branch.".into(),
             ))
         }
+    }
+
+    async fn branch_contains(
+        &self,
+        number: ChangeRequestNumber,
+        url: &HostingAddress,
+    ) -> Result<bool, HostingError> {
+        let Some(branch) = self.branch().await? else {
+            return Ok(false);
+        };
+        let found = self
+            .summaries(&branch)
+            .await?
+            .iter()
+            .any(|row| row.number == number && row.url.as_ref() == Some(url));
+        Ok(found && self.branch().await?.as_ref() == Some(&branch))
+    }
+
+    /// Branch notes have no request identity. Only a checkout-selected host can bind
+    /// them to a request on its active branch at the reviewed commit.
+    pub async fn accepts_branch_notes(
+        &self,
+        request: &GitReviewSubmitRequest,
+    ) -> Result<bool, HostingError> {
+        let number = request.change_request_number;
+        let target = self.identity(number)?;
+        if self.remote.is_none() || !request.targets(&target.url) {
+            return Ok(false);
+        }
+        if !self.branch_contains(number, &target.url).await? {
+            return Ok(false);
+        }
+        crate::git::diff::branch::is_current(
+            self.git,
+            self.place,
+            self.root,
+            &request.head_commit_id,
+        )
+        .await
+        .map_err(|error| HostingError::Host(error.to_string()))
     }
 
     /// The current branch for this remote. Detached checkouts have no request list.
@@ -689,7 +721,7 @@ impl<'repo> GitHosting<'repo> {
     ) -> Result<BranchPair, HostingError> {
         let pair = match self.kind {
             GitHostKind::Github => {
-                let number = number.get().to_string();
+                let digits = number.get().to_string();
                 let output = run(
                     self.git,
                     self.kind,
@@ -698,7 +730,7 @@ impl<'repo> GitHosting<'repo> {
                     &[
                         "pr",
                         "view",
-                        &number,
+                        &digits,
                         "--repo",
                         &self.repository,
                         "--json",
@@ -708,7 +740,7 @@ impl<'repo> GitHosting<'repo> {
                 .await?;
                 let request: PullRequest = serde_json::from_slice(&output)?;
                 BranchPair {
-                    request_url: Some(request.url),
+                    request_url: Some(self.canonical_url(number, &request.url)?),
                     head: ComparisonEnd {
                         name: request.head_ref_name,
                         commit: request.head_ref_oid,
@@ -735,10 +767,6 @@ impl<'repo> GitHosting<'repo> {
                 }
             }
         };
-        self.verify_url(
-            number,
-            pair.request_url.as_ref().ok_or(HostingError::Refused)?,
-        )?;
         let mut missing = Vec::new();
         for commit in [&pair.base.commit, &pair.head.commit] {
             let probe = GitCall::read(background_read(

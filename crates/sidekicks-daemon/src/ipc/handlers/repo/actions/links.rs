@@ -1,0 +1,416 @@
+//! Resolve explicit choices at the hosting boundary. Local removals never need host access.
+
+use std::sync::Arc;
+
+use futures::FutureExt as _;
+use sidekicks_contracts::git::hosting::{
+    ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitSessionRequest,
+};
+use sidekicks_contracts::git::links::{
+    ChangeRequestLink, ChangeRequestPreference, ChangeRequestTarget,
+    GitChangeRequestConfigureRequest, GitChangeRequestLinkRequest, GitChangeRequestLinksResponse,
+    GitChangeRequestMergeRequest, GitChangeRequestSessionsRequest,
+    GitChangeRequestSessionsResponse, GitChangeRequestUnlinkRequest, RequestCleanup, RequestWatch,
+};
+use sidekicks_contracts::git::methods::{
+    GitChangeRequestConfigure, GitChangeRequestLink, GitChangeRequestLinks, GitChangeRequestMerge,
+    GitChangeRequestSessions, GitChangeRequestUnlink,
+};
+use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_ipc::registry::{
+    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
+};
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::schema::session_directory::{
+    read_session_state, session_exists_statement,
+};
+use sidekicks_store::database::writer::WriteError;
+use sidekicks_store::events::session::ownership::{writable, writable_statement};
+use sidekicks_workspace::git::links::{self, LinkError, PortableLink};
+use sidekicks_workspace::git::process::hosting::HostingError;
+
+use sidekicks_workspace::git::worktree::service::cleanup::merged::cleanup_tree;
+
+use super::{Actions, read_failure, review::refusal, unavailable};
+
+/// Install the local relationship queries and the person's choices.
+pub(super) fn register(
+    builder: &mut MethodRegistryBuilder,
+    service: &Arc<Actions>,
+) -> Result<(), RegistrationError> {
+    let actions = Arc::clone(service);
+    builder.register::<GitChangeRequestLinks, _>(
+        move |request: GitSessionRequest, _: HandlerContext| {
+            let actions = Arc::clone(&actions);
+            async move {
+                let links = actions
+                    .records(request.session_id)
+                    .await?
+                    .into_iter()
+                    .filter(|record| record.linked)
+                    .map(|record| record.link)
+                    .collect();
+                Ok(GitChangeRequestLinksResponse { links })
+            }
+            .boxed()
+        },
+    )?;
+    let actions = Arc::clone(service);
+    builder.register::<GitChangeRequestSessions, _>(
+        move |request: GitChangeRequestSessionsRequest, _: HandlerContext| {
+            let actions = Arc::clone(&actions);
+            async move {
+                let selection = canonical(request.request).map_err(read_failure)?;
+                let session_ids = actions
+                    .reads
+                    .read(ReadLength::Short, move |reader| {
+                        let mut available = Vec::new();
+                        for session in links::sessions(reader, &selection)? {
+                            if matches!(
+                                read_session_state(reader, &session)?,
+                                Some(SessionState::Active | SessionState::Archived)
+                            ) && writable(reader, session)?
+                            {
+                                available.push(session);
+                            }
+                        }
+                        Ok::<_, LinkError>(available)
+                    })
+                    .await
+                    .map_err(read_failure)?;
+                Ok(GitChangeRequestSessionsResponse { session_ids })
+            }
+            .boxed()
+        },
+    )?;
+    // Once admitted, keep the operation and watch wake alive across a client disconnect.
+    macro_rules! mutation {
+        ($method:ty, $input:ty, $operation:ident) => {{
+            let actions = Arc::clone(service);
+            builder.register::<$method, _>(move |request: $input, _: HandlerContext| {
+                let actions = Arc::clone(&actions);
+                async move {
+                    let session = request.session_id;
+                    let lock = Arc::clone(&actions.deliveries);
+                    lock.run_held(
+                        session,
+                        async move {
+                            let _transition = actions.transition_lock.acquire(session).await;
+                            actions.require_owner(session).await?;
+                            actions.$operation(request).await
+                        },
+                        |_| {},
+                    )
+                    .await
+                    .map_err(|error| HandlerError::Internal(error.into()))?
+                }
+                .boxed()
+            })
+        }};
+    }
+    mutation!(GitChangeRequestLink, GitChangeRequestLinkRequest, link)?;
+    mutation!(
+        GitChangeRequestUnlink,
+        GitChangeRequestUnlinkRequest,
+        unlink
+    )?;
+    mutation!(
+        GitChangeRequestConfigure,
+        GitChangeRequestConfigureRequest,
+        configure
+    )?;
+    mutation!(GitChangeRequestMerge, GitChangeRequestMergeRequest, merge)
+}
+
+impl Actions {
+    /// Only an active session on its current computer may change a link or the host.
+    pub(super) async fn require_owner(&self, session: SessionId) -> Result<(), HandlerError> {
+        let active = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, LinkError>(
+                    writable(reader, session)?
+                        && read_session_state(reader, &session)? == Some(SessionState::Active),
+                )
+            })
+            .await
+            .map_err(read_failure)?;
+        if !active {
+            return Err(unavailable("Open the active session to make changes"));
+        }
+        Ok(())
+    }
+
+    /// Protect a hosting action from a concurrent session transition.
+    pub(super) async fn change<T>(
+        &self,
+        session: SessionId,
+        operation: impl Future<Output = Result<T, HandlerError>>,
+    ) -> Result<T, HandlerError> {
+        let _held = self.transition_lock.acquire(session).await;
+        self.require_owner(session).await?;
+        operation.await
+    }
+
+    async fn records(&self, session: SessionId) -> Result<Vec<PortableLink>, HandlerError> {
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                if read_session_state(reader, &session)?.is_none() {
+                    return Ok::<_, LinkError>(None);
+                }
+                links::portable(reader, session).map(Some)
+            })
+            .await
+            .map_err(read_failure)?
+            .ok_or_else(|| session_not_found(&session).into())
+    }
+
+    async fn record(
+        &self,
+        session: SessionId,
+        request: &ChangeRequestIdentity,
+    ) -> Result<Option<PortableLink>, HandlerError> {
+        Ok(self
+            .records(session)
+            .await?
+            .into_iter()
+            .find(|row| row.link.request == *request))
+    }
+
+    /// The caller holds delivery and transition. The writer also checks ownership and the
+    /// exact previous relationship, including its cursor.
+    pub(super) async fn save(
+        &self,
+        session: SessionId,
+        previous: &PortableLink,
+        updated: &PortableLink,
+    ) -> Result<(), HandlerError> {
+        self.require_owner(session).await?;
+        let result = self
+            .writer
+            .write(vec![
+                session_exists_statement(&session),
+                writable_statement(session),
+                links::ensure(session, previous),
+                links::replace(session, previous, updated),
+            ])
+            .await;
+        match result {
+            Ok(_) => {
+                self.watch_wake.notify_one();
+                self.requests.link_changed(session, &updated.link.request);
+                Ok(())
+            }
+            Err(WriteError::Refused { .. }) => Err(unavailable("Request link changed · Try again")),
+            Err(error) => Err(read_failure(error)),
+        }
+    }
+
+    async fn link(
+        &self,
+        input: GitChangeRequestLinkRequest,
+    ) -> Result<ChangeRequestLink, HandlerError> {
+        let session = input.session_id;
+        let checkout = self.checkout(session).await?;
+        let request = match input.target {
+            ChangeRequestTarget::Url { url } => ChangeRequestIdentity::from_url(&url)
+                .ok_or_else(|| unavailable("Paste a pull request or merge request URL"))?,
+            ChangeRequestTarget::Number { number } => {
+                checkout.request_number(number).await.map_err(refusal)?
+            }
+        };
+        let previous = self
+            .record(session, &request)
+            .await?
+            .unwrap_or_else(|| PortableLink::new(request.clone()));
+        let observed = self
+            .requests
+            .observe(&checkout, &request, false)
+            .await
+            .detail
+            .map_err(refusal)?;
+        let mut updated = previous.clone();
+        updated.linked = true;
+        updated.settle(&observed);
+        self.save(session, &previous, &updated).await?;
+        Ok(updated.link)
+    }
+
+    async fn unlink(
+        &self,
+        input: GitChangeRequestUnlinkRequest,
+    ) -> Result<EmptyPayload, HandlerError> {
+        let session = input.session_id;
+        let request = canonical(input.request).map_err(refusal)?;
+        if let Some(previous) = self
+            .record(session, &request)
+            .await?
+            .filter(|row| row.linked)
+        {
+            let mut updated = previous.clone();
+            updated.unlink();
+            self.save(session, &previous, &updated).await?;
+        }
+        Ok(EmptyPayload {})
+    }
+
+    async fn configure(
+        &self,
+        input: GitChangeRequestConfigureRequest,
+    ) -> Result<ChangeRequestLink, HandlerError> {
+        let session = input.session_id;
+        let request = canonical(input.request).map_err(refusal)?;
+        let previous = self
+            .record(session, &request)
+            .await?
+            .filter(|row| row.linked)
+            .ok_or_else(|| unavailable("Request no longer linked"))?;
+        let mut updated = previous.clone();
+        match input.change {
+            ChangeRequestPreference::Watch { value } => {
+                if previous.link.watch == value && !previous.link.paused {
+                    return Ok(previous.link);
+                }
+                if value == RequestWatch::Off {
+                    updated.position = links::watch::Position::default();
+                } else {
+                    let checkout = self.checkout(session).await?;
+                    let detail = self
+                        .requests
+                        .observe(&checkout, &request, true)
+                        .await
+                        .detail
+                        .map_err(refusal)?;
+                    if previous.link.merged || detail.state != ChangeRequestState::Open {
+                        return Err(unavailable("Request no longer open"));
+                    }
+                    if previous.link.cleanup == RequestCleanup::Remove
+                        && previous.link.cleanup_result.is_none()
+                        && previous.viewer.as_ref() != Some(&detail.review_context.viewer_id)
+                    {
+                        return Err(unavailable(
+                            "Account changed · Review the cleanup preference first",
+                        ));
+                    }
+                    updated.position = links::watch::Position::start(&detail, value);
+                    updated.viewer = Some(detail.review_context.viewer_id);
+                }
+                updated.link.watch = value;
+                updated.link.paused = false;
+            }
+            ChangeRequestPreference::Cleanup { value } => {
+                if previous.link.cleanup == value && previous.link.cleanup_result.is_none() {
+                    return Ok(previous.link);
+                }
+                updated.cleanup_tree = None;
+                if value == RequestCleanup::Remove {
+                    let checkout = self.checkout(session).await?;
+                    let detail = self
+                        .requests
+                        .observe(&checkout, &request, true)
+                        .await
+                        .detail
+                        .map_err(refusal)?;
+                    if detail.state == ChangeRequestState::Closed {
+                        return Err(unavailable("Request closed without merging"));
+                    }
+                    if previous.link.watch != RequestWatch::Off
+                        && !previous.link.paused
+                        && previous.viewer.as_ref() != Some(&detail.review_context.viewer_id)
+                    {
+                        return Err(unavailable("Account changed · Check the watch first"));
+                    }
+                    if checkout
+                        .request_number(request.number)
+                        .await
+                        .map_err(refusal)?
+                        != request
+                    {
+                        return Err(unavailable("No matching managed worktree"));
+                    }
+                    let tree = cleanup_tree(&self.reads, session, checkout.folder().0, &detail)
+                        .await
+                        .map_err(read_failure)?
+                        .ok_or_else(|| unavailable("No matching managed worktree"))?;
+                    updated.cleanup_tree = Some(tree);
+                    updated.settle(&detail);
+                    updated.viewer = Some(detail.review_context.viewer_id);
+                }
+                updated.link.cleanup_result = None;
+                updated.link.cleanup = value;
+            }
+        }
+        self.save(session, &previous, &updated).await?;
+        Ok(updated.link)
+    }
+
+    async fn merge(
+        &self,
+        input: GitChangeRequestMergeRequest,
+    ) -> Result<ChangeRequestDetail, HandlerError> {
+        let session = input.session_id;
+        let request = canonical(input.request).map_err(refusal)?;
+        let checkout = self.checkout(session).await?;
+        let host = links::selected_host(
+            &self.git,
+            checkout.folder(),
+            &self.reads,
+            session,
+            &request,
+            true,
+        )
+        .await
+        .map_err(refusal)?;
+        self.require_owner(session).await?;
+        let result = host
+            .merge(
+                &request,
+                &input.head_commit_id,
+                &input.review_context,
+                input.action,
+            )
+            .await;
+        self.requests.refresh(checkout.folder());
+        let detail = result.map_err(refusal)?;
+        self.record_settlement(session, &request, &detail).await?;
+        Ok(detail)
+    }
+
+    /// Retain a confirmed merge or stop watching a closed request.
+    pub(super) async fn record_settlement(
+        &self,
+        session: SessionId,
+        request: &ChangeRequestIdentity,
+        detail: &ChangeRequestDetail,
+    ) -> Result<(), HandlerError> {
+        if detail.state != ChangeRequestState::Open
+            && let Some(previous) = self
+                .record(session, request)
+                .await?
+                .filter(|row| row.linked)
+        {
+            let mut updated = previous.clone();
+            updated.settle(detail);
+            if updated != previous {
+                self.save(session, &previous, &updated).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Check the host, request number and URL together at the IPC boundary.
+pub(super) fn canonical(
+    request: ChangeRequestIdentity,
+) -> Result<ChangeRequestIdentity, HostingError> {
+    links::identify(&request.url, request.number).and_then(|id| {
+        if id.host_kind == request.host_kind {
+            Ok(id)
+        } else {
+            Err(HostingError::Refused)
+        }
+    })
+}

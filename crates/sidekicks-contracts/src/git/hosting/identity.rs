@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use super::GitHostKind;
+use super::{GitHostKind, GitReviewSubmitRequest};
 use crate::git::shared::{ChangeRequestNumber, HostingAddress};
 use crate::web_address::WebAddress;
 
@@ -21,6 +21,16 @@ pub struct ChangeRequestIdentity {
     pub url: HostingAddress,
     /// The number in this repository.
     pub number: ChangeRequestNumber,
+}
+
+impl GitReviewSubmitRequest {
+    /// Compares the selected request with a host response or a saved review destination.
+    pub fn targets(&self, url: &HostingAddress) -> bool {
+        ChangeRequestIdentity::from_url(&self.request_url).is_some_and(|selected| {
+            selected.number == self.change_request_number
+                && ChangeRequestIdentity::from_url(url) == Some(selected)
+        })
+    }
 }
 
 impl ChangeRequestIdentity {

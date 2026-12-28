@@ -267,7 +267,7 @@ async fn current(
         return Err(account_changed());
     }
     if merge.state != "opened"
-        || merge.web_url != request.request_url
+        || !request.targets(&merge.web_url)
         || merge.sha != request.head_commit_id
         || merge.context(viewer.id) != request.review_context
         || merge

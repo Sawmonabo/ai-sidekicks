@@ -20,6 +20,7 @@ use sidekicks_provider::spawn_environment::{
 };
 use sidekicks_terminal::Terminals;
 use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
+use sidekicks_workspace::git::worktree::removal::FolderAction;
 use tokio::sync::OnceCell;
 
 use crate::integration::injection::{
@@ -43,7 +44,7 @@ pub enum Request {
     /// Read only the folder of this distribution's still-registered PTY.
     WorkingFolder(TerminalId),
     /// End processes in this distribution's folder before it moves.
-    CloseFolder(PathBuf),
+    CloseFolder(PathBuf, FolderAction),
     /// Start the user's login shell with the session's environment overrides.
     Open {
         /// Launch dimensions for this tab.
@@ -84,9 +85,10 @@ pub(crate) async fn inspect(
 pub(crate) async fn close_folder(
     spawner: &Spawner,
     path: sidekicks_platforms::DistributionPath,
+    action: FolderAction,
 ) -> io::Result<HashSet<TerminalId>> {
     let distro = DistroName::new(path.distro).ok_or(io::ErrorKind::InvalidInput)?;
-    let request = Request::CloseFolder(path.linux_path.into());
+    let request = Request::CloseFolder(path.linux_path.into(), action);
     Ok(
         wsl::request_if_running(spawner, &WslPlace { distro }, &request)
             .await?
@@ -188,9 +190,9 @@ pub async fn serve(
                 .await?;
                 return stream.reply(&folder).await;
             }
-            Request::CloseFolder(folder) => {
+            Request::CloseFolder(folder, action) => {
                 return stream
-                    .reply(&distribution::close_folder(&folder).await?)
+                    .reply(&distribution::close_folder(&folder, action).await?)
                     .await;
             }
             Request::Open {

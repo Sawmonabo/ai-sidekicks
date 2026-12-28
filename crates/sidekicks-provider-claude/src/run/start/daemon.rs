@@ -11,7 +11,7 @@ use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::PreparedMessage;
 use sidekicks_provider::driver::run_control::{DaemonTurnBindingError, DaemonTurnProcess};
-use sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff;
+use sidekicks_provider::port::session_message_reading_publisher::EventHandoff;
 
 use super::{
     ClaudeDaemonTurnOpening, ClaudeRunStart, ClaudeTurnAuthority, OpeningSource,
@@ -157,12 +157,12 @@ impl ClaudeRunStart {
                 if let ClaudeDaemonTurnOpening::Peer {
                     inbox,
                     frame,
-                    webhook,
+                    event,
                 } = opening
                 {
-                    if let Some((subscription_id, message_id)) = webhook {
-                        let handoff = WebhookHandoff {
-                            subscription_id,
+                    if let Some((grant, message_id)) = event {
+                        let handoff = EventHandoff {
+                            grant,
                             message_id,
                             session_id,
                             account_id: live.admitted_provider_account_id(),
@@ -174,14 +174,12 @@ impl ClaudeRunStart {
                             .session_message_readings
                             .require_port()
                             .inspect_err(|_| self.routes.unbind_run(run_id))?
-                            .verify_webhook(handoff)
+                            .verify_event(handoff)
                             .await
                             .inspect_err(|_| self.routes.unbind_run(run_id))?;
                         if !allowed {
                             self.routes.unbind_run(run_id);
-                            return Err(
-                                "The webhook no longer belongs to this conversation.".into()
-                            );
+                            return Err("The event no longer belongs to this conversation.".into());
                         }
                     }
                     crate::inbox::deliver::write_frame(

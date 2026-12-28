@@ -63,13 +63,18 @@ impl Position {
                 .iter()
                 .flat_map(|thread| thread.comments.as_slice()),
         ) {
-            if self.comments.insert(comment.comment_id.clone())
-                && comment.can_wake
-                && !comment
-                    .author
-                    .as_str()
-                    .eq_ignore_ascii_case(detail.viewer_login.as_str())
+            // Establish the baseline even when an author is unavailable. Afterward,
+            // leave unverified comments eligible for a later successful author lookup.
+            if self.head.is_some()
+                && (!comment.can_wake
+                    || comment
+                        .author
+                        .as_str()
+                        .eq_ignore_ascii_case(detail.viewer_login.as_str()))
             {
+                continue;
+            }
+            if self.comments.insert(comment.comment_id.clone()) && self.head.is_some() {
                 updates.comments += 1;
             }
         }

@@ -224,7 +224,7 @@ async fn a_folder_close_keeps_outside_shells_and_ends_inside_children_and_escape
         &HashSet::from([nonce.to_owned()]),
     )
     .expect("the owned processes are pinned");
-    let inside_shells = end_matching_processes(trees, &tree_key)
+    let inside_shells = end_matching_processes(trees, &tree_key, super::FolderAction::Close)
         .await
         .expect("the processes inside are ended");
 
@@ -264,7 +264,7 @@ async fn a_session_deleted_while_its_open_waits_on_a_folder_hold_refuses_the_ope
 
     let hold = fixture
         .table
-        .close_shells_in_folder(&fixture.working_folder)
+        .close_shells_in_folder(&fixture.working_folder, super::FolderAction::Close)
         .await
         .expect("the folder's shells close");
     let mut opening = tokio::spawn({
@@ -369,7 +369,7 @@ async fn an_ended_shell_s_nonce_is_kept_only_while_a_process_carries_it() {
     let after_end = shared.lock_ended_nonces().clone();
     let live_close = fixture
         .table
-        .close_shells_in_folder(&fixture.working_folder)
+        .close_shells_in_folder(&fixture.working_folder, super::FolderAction::Close)
         .await
         .expect("the close ends nothing");
     drop(live_close);
@@ -377,7 +377,7 @@ async fn an_ended_shell_s_nonce_is_kept_only_while_a_process_carries_it() {
     drop(carrier);
     let ended_close = fixture
         .table
-        .close_shells_in_folder(&fixture.working_folder)
+        .close_shells_in_folder(&fixture.working_folder, super::FolderAction::Close)
         .await
         .expect("the close ends nothing");
     drop(ended_close);

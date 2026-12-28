@@ -229,11 +229,11 @@ pub enum SessionInboxRoute {
 }
 
 /// The destination actually opened by the driver. Its native handle stays process-local.
-pub struct WebhookHandoff {
+pub struct EventHandoff {
     /// The original hosted conversation.
     pub session_id: SessionId,
     /// The sender authorized for this session.
-    pub subscription_id: sidekicks_contracts::session::messaging::SessionWebhookId,
+    pub grant: crate::driver::session_messages::EventGrant,
     /// The specific admitted delivery.
     pub message_id: sidekicks_contracts::run::queue::QueueItemId,
     /// The actual recipient account.
@@ -253,8 +253,8 @@ pub trait SessionMessageReadingPublisher: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<SessionMessageDelivery>, DriverError>>;
 
     /// Check the actual account and conversation immediately before handing over external data.
-    /// Fails when the current subscription or its destination cannot be read.
-    fn verify_webhook(&self, handoff: WebhookHandoff) -> BoxFuture<'_, Result<bool, DriverError>>;
+    /// Fails when the current grant or its destination cannot be read.
+    fn verify_event(&self, handoff: EventHandoff) -> BoxFuture<'_, Result<bool, DriverError>>;
 
     /// Route a frame to a hosted session. Only a native receiver can take a non-message frame.
     /// Fails if the receiver cannot be resolved or the provider cannot accept the message.

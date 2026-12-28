@@ -100,7 +100,7 @@ pub(crate) enum CodexTurnKind {
 pub(crate) struct CodexTurnBegin {
     /// A guardian approval can only continue its original conversation.
     pub(crate) approval: Option<Arc<IdleApproval>>,
-    /// A webhook grant or task destination to verify after rebinding.
+    /// An external grant or task destination to verify after rebinding.
     pub(crate) peer_guard: Option<crate::session::peer_delivery::CodexPeerGuard>,
     /// The independent opening recorded before any last-minute repair.
     pub(crate) agent_opening: Option<Arc<ProviderSessionHandle>>,

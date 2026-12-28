@@ -27,7 +27,7 @@ pub(crate) static DELIVERY_SQL: LazyLock<String> = LazyLock::new(|| {
           AND json_type(event.payload, '$.sourceName') = 'text'
           AND json_type(event.payload, '$.sourceSessionId') = 'text'
           AND json_type(event.payload, '$.toolCallId') IS NULL
-          AND json_extract(event.payload, '$.senderOrigin') != 'webhook'
+          AND json_extract(event.payload, '$.senderOrigin') NOT IN ('webhook','requestWatch')
           AND json_extract(event.payload, '$.state') IN ('delivered','replied')
           AND json_extract(event.payload, '$.messageId') = event.correlation_id
           AND NOT EXISTS (
@@ -252,7 +252,8 @@ pub(crate) fn find_text(
         }
         SessionMessageKind::TaskResult { .. }
         | SessionMessageKind::Reminder { .. }
-        | SessionMessageKind::Webhook(_) => return Ok(String::new()),
+        | SessionMessageKind::Webhook(_)
+        | SessionMessageKind::RequestUpdate { .. } => return Ok(String::new()),
     };
     for file in files.iter().filter_map(Value::as_str) {
         text.push('\n');

@@ -1,5 +1,7 @@
 //! Merge request discussions. Standalone activity and system messages are not review threads.
 
+use std::collections::HashSet;
+
 use serde::Deserialize;
 use serde_json::json;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -17,6 +19,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
+use super::super::api::graph;
 use super::{DiffRefs, GitHosting, HostingError, User, handle, read, request_path};
 
 #[derive(Deserialize)]
@@ -58,20 +61,84 @@ pub(super) async fn read_all(
     host: &GitHosting<'_>,
     path: &str,
     refs: Option<&DiffRefs>,
+    viewer: u64,
 ) -> Result<(Vec<ReviewThread>, Vec<ReviewThreadComment>), HostingError> {
     let discussions: Vec<Discussion> = host.api_pages(&format!("{path}/discussions")).await?;
+    let humans = human_authors(host, &discussions, viewer).await?;
     let mut threads = Vec::new();
     let mut comments = Vec::new();
     for discussion in discussions {
         if discussion.individual_note {
             for note in discussion.notes.into_iter().filter(|note| !note.system) {
-                comments.push(note.into_comment()?);
+                comments.push(note.into_comment(&humans)?);
             }
-        } else if let Some(thread) = discussion.into_thread(refs)? {
+        } else if let Some(thread) = discussion.into_thread(refs, &humans)? {
             threads.push(thread);
         }
     }
     Ok((threads, comments))
+}
+
+// The REST author embedded in a discussion has no reliable account type. Resolve
+// distinct authors by ID so a renamed bot or a placeholder never counts as a person.
+async fn human_authors(
+    host: &GitHosting<'_>,
+    discussions: &[Discussion],
+    viewer: u64,
+) -> Result<HashSet<u64>, HostingError> {
+    #[derive(Deserialize)]
+    struct Data {
+        users: Users,
+    }
+    #[derive(Deserialize)]
+    struct Users {
+        nodes: Vec<Option<Account>>,
+    }
+    #[derive(Deserialize)]
+    struct Account {
+        id: String,
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    const USER: &str = "gid://gitlab/User/";
+    let mut ids: Vec<_> = discussions
+        .iter()
+        .flat_map(|discussion| &discussion.notes)
+        .filter(|note| !note.system && note.author.id != viewer)
+        .map(|note| note.author.id)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut humans = HashSet::new();
+    for batch in ids.chunks(100) {
+        let query = "query($ids:[ID!]) { users(ids:$ids, first:100) { nodes { id type } } }";
+        let variables: Vec<_> = batch.iter().map(|id| format!("{USER}{id}")).collect();
+        let result: Data = match graph(host, query, json!({"ids":variables})).await {
+            Ok(result) => result,
+            Err(error @ HostingError::Limited { .. }) => return Err(error),
+            Err(error) => {
+                // Keep confirmed batches and the discussion itself. Unverified authors
+                // remain ineligible until a later read can identify them.
+                tracing::debug!(
+                    retryable = error.is_retryable(),
+                    "GitLab could not identify all discussion authors"
+                );
+                break;
+            }
+        };
+        for account in result.users.nodes.into_iter().flatten() {
+            if account.kind == "HUMAN"
+                && let Some(id) = account
+                    .id
+                    .strip_prefix(USER)
+                    .and_then(|id| id.parse::<u64>().ok())
+                && batch.contains(&id)
+            {
+                humans.insert(id);
+            }
+        }
+    }
+    Ok(humans)
 }
 
 /// The host does not return a summary id. An older or ambiguous match cannot confirm the send.
@@ -196,6 +263,7 @@ impl Discussion {
     fn into_thread(
         mut self,
         refs: Option<&DiffRefs>,
+        humans: &HashSet<u64>,
     ) -> Result<Option<ReviewThread>, HostingError> {
         self.notes.retain(|note| !note.system);
         let resolved = self.is_resolved();
@@ -227,7 +295,7 @@ impl Discussion {
         let comments = self
             .notes
             .into_iter()
-            .map(Note::into_comment)
+            .map(|note| note.into_comment(humans))
             .collect::<Result<_, _>>()?;
         Ok(Some(ReviewThread {
             thread_id: self.id,
@@ -261,9 +329,10 @@ impl Note {
                 .is_none_or(|old_path| position.old_path.as_ref() == Some(old_path))
     }
 
-    fn into_comment(self) -> Result<ReviewThreadComment, HostingError> {
+    fn into_comment(self, humans: &HashSet<u64>) -> Result<ReviewThreadComment, HostingError> {
         Ok(ReviewThreadComment {
             comment_id: handle(self.id),
+            can_wake: humans.contains(&self.author.id),
             author: self.author.username,
             body: self.body,
             created_at: WireInstant::try_from(self.created_at)

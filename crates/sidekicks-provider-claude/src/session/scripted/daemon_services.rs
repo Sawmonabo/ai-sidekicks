@@ -364,9 +364,9 @@ impl SessionMessageReadingPublisher for RecordingPorts {
         Box::pin(async { Ok(None) })
     }
 
-    fn verify_webhook(
+    fn verify_event(
         &self,
-        _: sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff,
+        _: sidekicks_provider::port::session_message_reading_publisher::EventHandoff,
     ) -> BoxFuture<'_, Result<bool, DriverError>> {
         Box::pin(async { Ok(false) })
     }

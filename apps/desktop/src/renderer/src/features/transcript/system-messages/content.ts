@@ -1,3 +1,4 @@
+import type { ChangeRequestIdentity } from "@ai-sidekicks/contracts/git/hosting";
 import type { SessionConvertedPayload } from "@ai-sidekicks/contracts/session/convert";
 import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
 import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
@@ -42,6 +43,7 @@ export interface SystemMessageContent {
   readonly conversion?: SessionConvertedPayload;
   readonly sweptFrom?: WorktreeId;
   readonly label: string;
+  readonly request?: ChangeRequestIdentity;
   readonly block?: ReviewerBlock;
   readonly command?: ProviderPlaceRequest;
   readonly signInAccount?: ProviderAccountId;

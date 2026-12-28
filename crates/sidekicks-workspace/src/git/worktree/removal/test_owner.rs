@@ -62,9 +62,10 @@ impl Drop for RecordingHold {
 }
 
 impl FolderProcessOwner for RecordingOwner {
-    fn end_processes_in_folder<'a>(
+    fn hold_processes_in_folder<'a>(
         &'a self,
         folder: &'a Path,
+        _action: super::FolderAction,
     ) -> BoxFuture<'a, Result<FolderProcessHold, Box<dyn Error + Send + Sync>>> {
         Box::pin(async move {
             self.asked

@@ -12,10 +12,10 @@ use sidekicks_contracts::session::messaging::{
 };
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::driver::session_messages::{
-    SessionMessageDelivery, SessionMessageSender, SessionMessageTarget,
+    EventGrant, SessionMessageDelivery, SessionMessageSender, SessionMessageTarget,
 };
-use sidekicks_provider::port::session_message_reading_publisher::WebhookHandoff;
-use sidekicks_session::messaging::paused_queue::MessageSource;
+use sidekicks_provider::port::session_message_reading_publisher::EventHandoff;
+use sidekicks_session::messaging::paused_queue::{MessageSource, event_queue_full};
 use sidekicks_session::messaging::webhooks::Subscription;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workflow::engine::ports::PortError;
@@ -106,7 +106,9 @@ impl SessionMessageService {
                         Outcome::Conflict
                     }));
                 }
-                if !grant.events.as_slice().contains(&event.event) || grant.full(&snapshot)? {
+                if !grant.events.as_slice().contains(&event.event)
+                    || event_queue_full(&snapshot, session, EventGrant::Webhook(grant.id))?
+                {
                     return Ok(Err(Outcome::Refused));
                 }
                 let Some(mut destination) = Destination::read(&snapshot, &directory, session)?
@@ -118,27 +120,52 @@ impl SessionMessageService {
                 destination
                     .guards
                     .push(grant.receipt(&key_hash, &body_hash, message));
-                Ok(Ok((grant, event, message, destination.guards)))
+                Ok(Ok((grant, event, message, destination)))
             })
             .await?;
-        let (grant, event, message_id, guards) = match admitted {
+        let (grant, event, message_id, destination) = match admitted {
             Ok(admission) => admission,
             Err(answer) => return Ok(answer),
         };
+        if self.stop.is_cancelled() {
+            return Ok(Outcome::Refused);
+        }
+        self.enqueue_event(
+            session,
+            destination,
+            message_id,
+            EventGrant::Webhook(grant.id),
+            grant.source.into_string(),
+            SessionMessageKind::Webhook(event),
+        )
+        .await?;
+        Ok(Outcome::Queued)
+    }
+
+    // The caller holds the delivery gate. Both grants commit their evidence with the queue row.
+    pub(super) async fn enqueue_event(
+        &self,
+        session: SessionId,
+        destination: Destination,
+        message_id: QueueItemId,
+        grant: EventGrant,
+        sender_name: String,
+        kind: SessionMessageKind,
+    ) -> Result<(), SessionSendError> {
         let delivery = SessionMessageDelivery {
             target: SessionMessageTarget::Hosted(session),
             message_id,
-            sender: SessionMessageSender::Webhook(grant.id),
-            sender_name: grant.source.into_string(),
+            sender: SessionMessageSender::Event(grant),
+            sender_name,
             attachments: Vec::new(),
-            kind: SessionMessageKind::Webhook(event),
+            kind,
         };
         let context = SendContext {
-            source: MessageSource::Webhook(grant.id),
+            source: MessageSource::Event(grant),
             target_session_id: session,
             sender_name: delivery.sender_name.clone(),
             target_name: session.to_string(),
-            selected_conversation: Some(grant.target.conversation),
+            selected_conversation: Some(destination.target.conversation),
             is_terminal_target: false,
             terminal_receiver: None,
             run_id: None,
@@ -148,13 +175,10 @@ impl SessionMessageService {
             composer_attachments: Vec::new(),
         };
         let send = payload_of(delivery, &context, SessionMessageState::Queued, None);
-        if self.stop.is_cancelled() {
-            return Ok(Outcome::Refused);
-        }
-        self.write_move(send, &context, None, Progress::Initial(&guards))
+        self.write_move(send, &context, None, Progress::Initial(&destination.guards))
             .await?;
         self.schedule_delivery(session);
-        Ok(Outcome::Queued)
+        Ok(())
     }
 
     /// Only the exact opted-in event may move through the external sender route.
@@ -164,18 +188,26 @@ impl SessionMessageService {
         send: &sidekicks_contracts::session::messaging::SessionMessageUpdatedPayload,
         message: QueueItemId,
     ) -> Result<bool, SessionSendError> {
-        match (context.source, &send.content) {
-            (MessageSource::Webhook(id), Some(SessionMessageKind::Webhook(event)))
-                if !send.is_terminal_target
-                    && !send.by_person
-                    && !send.waiting
-                    && send.attachments.is_empty()
-                    && send.run_id.is_none()
-                    && send.tool_call_id.is_none()
-                    && context.target_session_id == send.target_session_id
-                    && context.source.address() == send.source_session_id
-                    && context.source.origin() == send.sender_origin =>
-            {
+        let MessageSource::Event(grant) = context.source else {
+            return Ok(!matches!(
+                &send.content,
+                Some(SessionMessageKind::Webhook(_) | SessionMessageKind::RequestUpdate { .. })
+            ));
+        };
+        if send.is_terminal_target
+            || send.by_person
+            || send.waiting
+            || !send.attachments.is_empty()
+            || send.run_id.is_some()
+            || send.tool_call_id.is_some()
+            || context.target_session_id != send.target_session_id
+            || context.source.address() != send.source_session_id
+            || context.source.origin() != send.sender_origin
+        {
+            return Ok(false);
+        }
+        match (grant, &send.content) {
+            (EventGrant::Webhook(id), Some(SessionMessageKind::Webhook(event))) => {
                 self.webhook_allowed(
                     id,
                     send.target_session_id,
@@ -186,8 +218,10 @@ impl SessionMessageService {
                 )
                 .await
             }
-            (MessageSource::Webhook(_), _) | (_, Some(SessionMessageKind::Webhook(_))) => Ok(false),
-            _ => Ok(true),
+            (EventGrant::RequestWatch(id), Some(SessionMessageKind::RequestUpdate { .. })) => {
+                self.request_allowed(context, id, message, None).await
+            }
+            _ => Ok(false),
         }
     }
 
@@ -229,24 +263,32 @@ impl SessionMessageService {
     // The provider opened or resumed its actual process while admission was in progress.
     pub(in crate::orchestration::session_messages) async fn verify_destination(
         &self,
-        handoff: WebhookHandoff,
+        handoff: EventHandoff,
     ) -> Result<bool, SessionSendError> {
         let session = handoff.session_id;
         let Some(context) = self.states.context(&handoff.message_id.to_string()) else {
             return Ok(false);
         };
-        if context.source != MessageSource::Webhook(handoff.subscription_id)
+        if context.source != MessageSource::Event(handoff.grant)
             || context.target_session_id != session
             || self.stop.is_cancelled()
         {
             return Ok(false);
         }
+        let id = match handoff.grant {
+            EventGrant::RequestWatch(id) => {
+                return self
+                    .request_allowed(&context, id, handoff.message_id, Some(handoff))
+                    .await;
+            }
+            EventGrant::Webhook(id) => id,
+        };
         let directory = Arc::clone(&self.directory);
         self.directory
             .pool
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
-                let Some(grant) = Subscription::read(&snapshot, handoff.subscription_id)? else {
+                let Some(grant) = Subscription::read(&snapshot, id)? else {
                     return Ok(false);
                 };
                 Ok(grant.session == session

@@ -5,8 +5,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::free_form_string::FilesystemPath;
+use crate::git::hosting::ChangeRequestIdentity;
 use crate::internal::branded::branded_uuid_id;
 use crate::provider::tool_call::ToolCallId;
+use crate::release_manifest::Sha256Hex;
 use crate::run::id::RunId;
 use crate::session::controls::methods::PermissionLevel;
 use crate::session::id::SessionId;
@@ -32,6 +34,8 @@ pub enum SessionMessageOrigin {
     Remote,
     /// A session-specific subscription without a reply route.
     Webhook,
+    /// Automatic follow-up for an explicitly watched pull or merge request.
+    RequestWatch,
 }
 
 /// A relay's external data. The receiving subscription supplies the source, never the relay.
@@ -72,6 +76,16 @@ pub enum SessionMessageKind {
     },
     /// A bounded event from a verified subscription, never a request from the person.
     Webhook(SessionWebhookEvent),
+    /// Grouped updates from a watched request, without any approval or reply route.
+    RequestUpdate {
+        /// The exact linked request even after the session changes branches.
+        request: ChangeRequestIdentity,
+        /// The watcher's bounded summary of changes.
+        body: FreeFormText<2048>,
+        /// Binds this event to its original viewer and receiving conversation without exposing
+        /// account identifiers on the transcript.
+        binding: Sha256Hex,
+    },
     /// A turn's answer, which starts no further exchange.
     Answer {
         /// The turn's final reply or failure.

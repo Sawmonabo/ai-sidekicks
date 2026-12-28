@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::{
     SessionMessageKind, SessionMessageOrigin, SessionMessageState, SessionMessageUpdatedPayload,
@@ -17,6 +18,7 @@ use sidekicks_contracts::session::messaging::{
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::session_messages::EventGrant;
 use sidekicks_provider::port::run_pause::ContinuedMessagesError;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::statement::{
@@ -29,7 +31,10 @@ use sidekicks_store::events::session::read::readable_event_sql;
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 /// Reads for admission, a send, queue recovery and the receiver's original words.
-pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 15;
+pub const PAUSED_QUEUE_STORE_STATEMENT_CAPACITY: usize = 17;
+
+const WATCH_PREFIX: &str = "requestWatch:";
+const MAX_PENDING_PER_GRANT: i64 = 64;
 
 /// Purges both ends of a session's queue after its outstanding sends have been settled.
 pub const DELETE_SESSION_PAUSED_MESSAGES_SQL: &str = "DELETE FROM session_paused_message_queue
@@ -48,7 +53,7 @@ pub trait PausedMessages: Send + Sync {
     fn resume(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), ContinuedMessagesError>>;
 }
 
-/// A queue address identifies either a session peer or a single incoming webhook grant.
+/// A queue address identifies either a session peer or a single external grant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MessageSource {
     /// A local session whose log receives progress.
@@ -58,7 +63,7 @@ pub enum MessageSource {
     /// An authenticated session on another registered machine.
     Remote(SessionId),
     /// An incoming route with no session, tool or answer address.
-    Webhook(SessionWebhookId),
+    Event(EventGrant),
 }
 
 impl MessageSource {
@@ -80,9 +85,12 @@ impl MessageSource {
             SessionMessageOrigin::Hosted => Self::Hosted(SessionId::new(address)?),
             SessionMessageOrigin::Terminal => Self::Terminal(SessionId::new(address)?),
             SessionMessageOrigin::Remote => Self::Remote(SessionId::new(address)?),
-            SessionMessageOrigin::Webhook => Self::Webhook(SessionWebhookId::new(
-                address.strip_prefix("webhook:").unwrap_or_default(),
-            )?),
+            SessionMessageOrigin::Webhook => Self::Event(EventGrant::Webhook(
+                SessionWebhookId::new(address.strip_prefix("webhook:").unwrap_or_default())?,
+            )),
+            SessionMessageOrigin::RequestWatch => Self::Event(EventGrant::RequestWatch(
+                QueueItemId::new(address.strip_prefix(WATCH_PREFIX).unwrap_or_default())?,
+            )),
         })
     }
 
@@ -92,7 +100,8 @@ impl MessageSource {
             Self::Hosted(_) => SessionMessageOrigin::Hosted,
             Self::Terminal(_) => SessionMessageOrigin::Terminal,
             Self::Remote(_) => SessionMessageOrigin::Remote,
-            Self::Webhook(_) => SessionMessageOrigin::Webhook,
+            Self::Event(EventGrant::Webhook(_)) => SessionMessageOrigin::Webhook,
+            Self::Event(EventGrant::RequestWatch(_)) => SessionMessageOrigin::RequestWatch,
         }
     }
 
@@ -100,7 +109,8 @@ impl MessageSource {
     pub fn address(self) -> String {
         match self {
             Self::Hosted(id) | Self::Terminal(id) | Self::Remote(id) => id.to_string(),
-            Self::Webhook(id) => format!("webhook:{id}"),
+            Self::Event(EventGrant::Webhook(id)) => format!("webhook:{id}"),
+            Self::Event(EventGrant::RequestWatch(id)) => format!("{WATCH_PREFIX}{id}"),
         }
     }
 
@@ -108,7 +118,7 @@ impl MessageSource {
     pub fn peer_id(self) -> Option<SessionId> {
         match self {
             Self::Hosted(id) | Self::Terminal(id) | Self::Remote(id) => Some(id),
-            Self::Webhook(_) => None,
+            Self::Event(_) => None,
         }
     }
 }
@@ -309,7 +319,7 @@ pub(crate) fn dispatch_attempts(
         })?;
         let owner = match source {
             MessageSource::Hosted(sender) => sender,
-            MessageSource::Terminal(_) | MessageSource::Remote(_) | MessageSource::Webhook(_) => {
+            MessageSource::Terminal(_) | MessageSource::Remote(_) | MessageSource::Event(_) => {
                 target
             }
         };
@@ -655,6 +665,50 @@ pub fn held_for(
     reader
         .prepare_cached(&BOTH)?
         .query_map(params![session_id.text().as_str(), peer], held_message)?
+        .collect()
+}
+
+/// One paused conversation cannot accumulate unlimited messages from an external sender.
+/// Fails if the pending count cannot be read.
+pub fn event_queue_full(
+    reader: &Connection,
+    session: SessionId,
+    grant: EventGrant,
+) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(
+            "SELECT COUNT(*) >= ?3 FROM session_paused_message_queue
+             WHERE target_session_id = ?1 AND source_session_id = ?2",
+        )?
+        .query_row(
+            params![
+                session.text().as_str(),
+                MessageSource::Event(grant).address(),
+                MAX_PENDING_PER_GRANT
+            ],
+            |row| row.get(0),
+        )
+}
+
+/// Pending automatic follow-ups, including paused sessions whose last link has been removed.
+/// Fails on an unreadable address or queue.
+pub fn pending_requests(reader: &Connection) -> rusqlite::Result<Vec<(SessionId, MessageSource)>> {
+    static REQUESTS: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT DISTINCT q.target_session_id, q.source_session_id {}
+         AND q.source_session_id GLOB '{WATCH_PREFIX}*' AND q.attempts = 0",
+            *HELD
+        )
+    });
+    reader
+        .prepare_cached(&REQUESTS)?
+        .query_map([], |row| {
+            let target = text_column(row, 0, |text| SessionId::new(&text))?;
+            let source = text_column(row, 1, |text| {
+                MessageSource::restore(&text, SessionMessageOrigin::RequestWatch)
+            })?;
+            Ok((target, source))
+        })?
         .collect()
 }
 

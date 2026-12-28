@@ -10,6 +10,7 @@ import {
 import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
 import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
 import { toolResultLine, toolRowHeadingOf } from "./tool-heading.js";
+import { isExternalEvent } from "../window/session-tools.js";
 import type {
   ProjectedTranscriptRow,
   SessionToolActivity,
@@ -148,11 +149,16 @@ function deliveryOf(
       files: message?.attachments ?? [],
     };
   }
-  if (message.senderOrigin === "webhook") {
-    const event = message.content?.kind === "webhook" ? message.content : undefined;
+  if (isExternalEvent(message)) {
+    const event = message.content;
+    const webhook = message.senderOrigin === "webhook";
     return {
-      word: "Webhook",
-      subject: [message.sourceName, event?.event].filter(Boolean).join(" · "),
+      word: webhook ? "Webhook" : message.sourceName,
+      subject: webhook
+        ? [message.sourceName, event?.kind === "webhook" && event.event].filter(Boolean).join(" · ")
+        : event?.kind === "requestUpdate"
+          ? event.body
+          : "",
       result: message.state === "queued" ? "Queued" : stateWords(message, message.sourceName),
       body: event ? wordsOf(event, message.sourceName) : "",
       failed: message.state === "refused" || message.state === "notDelivered",
@@ -301,6 +307,8 @@ function wordsOf(content: SessionMessageKind | undefined, peer: string): string 
       return "";
     case "webhook":
       return [content.body, content.link].filter(Boolean).join("\n");
+    case "requestUpdate":
+      return content.request.url;
     case "message":
     case "answer":
       return content.body;

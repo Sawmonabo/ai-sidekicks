@@ -9,9 +9,7 @@ use sidekicks_mcp::client::{McpClient, dispatch::McpToolDispatch};
 use sidekicks_queue::provider_session::auto_memory::SessionInspector;
 use sidekicks_queue::run_token_limit::RunTokenLimitReader;
 use sidekicks_queue::service::answer_continue::HaltedRunRecord;
-use sidekicks_session::agent_tree::lookup::StoredAgentTreeLookup;
 use sidekicks_session::groups::service::SessionGroupService;
-use sidekicks_session::run::held_tool_calls::StoredHeldToolCalls;
 use sidekicks_session::{changes::UnarchivedCreateListener, create::fork::SessionForks};
 use sidekicks_std::{keyed_lock::KeyedLock, port_registration::PortRegistration};
 use sidekicks_store::credential_store::service::KeychainService;
@@ -23,7 +21,6 @@ use sidekicks_workspace::managed::watermark::{
 };
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
-use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
 
 use self::mcp::{McpGovernanceStart, McpSignInStart, build_sign_ins, open_mcp_status};
 use self::recovery::{RecoveryServiceStart, RecoveryServices, build_recovery_services};
@@ -44,9 +41,7 @@ use crate::daemon::process::method_inputs::wire_forms::filesystem_path;
 use crate::daemon::process::method_tables::{MethodTableServices, register_method_tables};
 use crate::daemon::process::provider_port::{ProviderPortStart, build_provider_port};
 use crate::daemon::process::providers::stored_rows::apply_stored_rows;
-use crate::daemon::process::providers::{
-    DriverPortOwners, compose_session_inbox_addresses, native_session_places, register_driver_ports,
-};
+use crate::daemon::process::providers::{compose_session_inbox_addresses, native_session_places};
 use crate::daemon::process::session_services::{SessionServiceStart, build_session_services};
 use crate::daemon::process::shell_table::{ShellTableStart, build_shell_table};
 use crate::daemon::process::workspace_services::{
@@ -65,9 +60,8 @@ use crate::ipc::handlers::session::mcp_servers::McpServerMethods;
 use crate::ipc::handlers::session::restore::RestoreMethods;
 use crate::ipc::handlers::session::search::SessionSearchMethods;
 use crate::ipc::handlers::session::snapshots::SessionSnapshotSources;
-use crate::observability::diagnostic_buckets::recorders::{
-    provider_messages_folder, raw_message_recorder, tool_trace_recorder,
-};
+use crate::ipc::handlers::session::transfer::{self, TransferStart};
+use crate::observability::diagnostic_buckets::recorders::provider_messages_folder;
 use crate::orchestration::goal_service::SessionGoals;
 use crate::orchestration::workflow::prepare_workflows;
 use crate::remote::lifecycle::{RemoteControl, RemoteStart};
@@ -78,6 +72,7 @@ pub(crate) mod budget;
 mod clones;
 mod cloud;
 mod data;
+mod drivers;
 pub(crate) mod error;
 pub(crate) mod mcp;
 mod plan_hand_off;
@@ -329,15 +324,24 @@ pub(crate) async fn register_method_inputs(
     let mcp_dispatch = Arc::new(McpToolDispatch::new(Arc::clone(&writer)));
     let tool_caller = McpStepToolCaller::new(Arc::clone(&mcp_client), Arc::clone(&mcp_dispatch));
     browser.attach_log(Arc::clone(&session.appender));
-    crate::ipc::handlers::repo::actions::register(
+    let actions = crate::ipc::handlers::repo::actions::register(
         builder,
         git.clone(),
         (&reads, &writer),
-        (live_run_folders, &repo.checkout_lock),
+        (
+            live_run_folders,
+            &repo.checkout_lock,
+            Arc::clone(session.changes.transition_lock()),
+            Arc::clone(&session_messages.deliveries),
+        ),
         Arc::clone(&session.appender),
         Arc::clone(&repo.review_notes),
         (&database.followers, &read_damaged_from_sequence),
     )?;
+    session_messages
+        .request_actions
+        .set(Arc::downgrade(&actions))
+        .expect("request actions are registered once before message recovery");
     let mcp_sign_ins = build_sign_ins(&McpSignInStart {
         removal_rows: Some(Arc::clone(&session.approvals.asks) as _),
         providers: &registry,
@@ -416,62 +420,23 @@ pub(crate) async fn register_method_inputs(
         .register(Arc::new(switches.agent_changes.clone()))?;
     // Hold open sessions before driver publication, the socket or recovery can race this read.
     session.open_sessions.take_in_stored(&reads).await?;
-    registry
-        .agent_hooks
-        .register(Arc::new(crate::provider_hook::handlers::HookServices {
-            providers: Arc::downgrade(&registry),
-            accounts: Arc::clone(&accounts.starts),
-            pool: Arc::clone(&reads),
-            tools: tool_caller,
-            http: sidekicks_std::outbound_http::KeptOutboundClient::new(1)
-                .single_attempt(crate::provider_hook::handlers::DEFAULT_TIMEOUT),
-            spawner: resource_copy_spawner.clone(),
-            records: Arc::clone(&orphan_guard) as _,
-            stop: work_stop.clone(),
-        }))?;
     let session_places = native_session_places(&base_environment);
-    register_driver_ports(
-        &providers.ports,
-        DriverPortOwners {
-            provider_accounts: Arc::clone(&accounts.reader),
-            provider_account_registry: Arc::clone(&accounts.registry),
-            session_account_moves: accounts.account_move_record.clone(),
-            account_home_lock: Arc::clone(&accounts.home_lock),
-            run_engine: Arc::clone(&session.engine),
-            inbound_dispatch: Arc::clone(&session.inbound_dispatch),
-            queue_admission: session.queue.admission(),
-            queue_delivery: session.queue.delivery(),
-            session_titles: Arc::clone(&session.changes) as _,
-            process_gone: session.queue.process_gone_listener(),
-            continue_given_back: session.queue.continue_given_back_listener(),
-            lead_free_runner: session.queue.lead_free_runner(),
-            permission_asks: Arc::clone(&session.approvals.asks),
-            questions: Arc::clone(&session.questions),
-            server_prompts: Arc::clone(&mcp_client) as _,
-            plans: Arc::clone(&session.plans),
-            reviewer_denials: Arc::clone(&session.approvals.denials),
-            writer: Arc::clone(&writer),
-            approval_rules: Arc::clone(&session.approvals.rules),
-            session_places: Arc::clone(&session_places),
-            repository_resolver: RepoRootResolver::new(git.clone()),
-            run_pauses: Arc::clone(&session.pauses),
-            usage: Arc::clone(&session.usage),
-            running_commands: Arc::clone(&session.running_commands),
-            edit_checkpoints: Arc::clone(&session.edit_checkpoints),
-            command_windows: Arc::clone(&session.command_windows),
-            turn_readings: Arc::clone(&session.turn_readings),
-            context_readings: Arc::clone(&session.context_readings),
-            tool_call_statuses: Arc::clone(&session.tool_call_statuses),
-            held_tool_calls: Arc::new(StoredHeldToolCalls::new(Arc::clone(&reads))),
-            agent_tree_lookup: Arc::new(StoredAgentTreeLookup::new(Arc::clone(&reads))),
-            idle_sleep: Arc::clone(&session.idle_sleep),
-            provider_sessions: Arc::clone(&session.provider_sessions),
-            bun_program: bun,
-            raw_provider_messages: Arc::new(raw_message_recorder(storage, &configuration)),
-            tool_traces: Arc::new(tool_trace_recorder(storage, &configuration)),
-            chat_versions: Arc::clone(&session.chat_versions),
-        },
-    )?;
+    drivers::register(drivers::DriverStart {
+        tools: tool_caller,
+        spawner: resource_copy_spawner.clone(),
+        orphan_guard: Arc::clone(&orphan_guard),
+        stop: work_stop.clone(),
+        providers,
+        accounts: &accounts,
+        session: &session,
+        database,
+        mcp_client: &mcp_client,
+        session_places: Arc::clone(&session_places),
+        git: git.clone(),
+        bun,
+        storage,
+        configuration: &configuration,
+    })?;
     apply_stored_rows(&providers.registry, &settings, &reads, &work_stop).await;
     if work_stop.is_cancelled() {
         return Ok(None);
@@ -488,8 +453,14 @@ pub(crate) async fn register_method_inputs(
         work_stop.clone(),
     )
     .await?;
-    let definitions =
-        skills::definitions(&skills, database, &workflows.engine, data_folder, work_stop).await?;
+    let definitions = skills::definitions(
+        &skills,
+        database,
+        &workflows.engine,
+        data_folder,
+        work_stop.clone(),
+    )
+    .await?;
     mcp_sign_ins.service.start_signed_in_seed();
     let shells = Arc::new(
         build_shell_table(ShellTableStart {
@@ -698,6 +669,28 @@ pub(crate) async fn register_method_inputs(
         git: git.clone(),
         files,
     });
+    transfer::register(
+        builder,
+        TransferStart {
+            forks: Arc::clone(&forks),
+            reads: Arc::clone(&reads),
+            writer: Arc::clone(&database.writer),
+            payloads: Arc::clone(&artifacts.payloads),
+            control: Arc::clone(&control),
+            hosted: Arc::clone(&hosted),
+            data_folder: storage.clone(),
+            stop: work_stop,
+            transition_lock: Arc::clone(session.changes.transition_lock()),
+            followers: Arc::clone(&database.followers),
+            list_feed: Arc::clone(&session.list_feed),
+            provider_sessions: Arc::clone(&session.provider_sessions),
+            accounts: accounts.registry,
+            shells: Arc::clone(&shells),
+            idle_sleep: Arc::clone(&session.idle_sleep),
+            watch_wake: Arc::clone(&actions.watch_wake),
+        },
+    )?;
+    let request_cleanup = workspace.worktree_methods.cleanup.clone();
     register_method_tables(
         builder,
         MethodTableServices {
@@ -866,6 +859,8 @@ pub(crate) async fn register_method_inputs(
         remote_control: control,
         folders: roots.session_working_folders,
         session_messages,
+        request_actions: actions,
+        request_cleanup,
         groups,
         forks,
         browser: Arc::new(crate::agent_tools::browser::SessionBrowser(browser)),

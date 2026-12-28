@@ -261,6 +261,7 @@ impl ClaudeHostedMessages {
                     SessionMessageKind::Answer { body }
                     | SessionMessageKind::TaskResult { body } => item.body = Some(body),
                     SessionMessageKind::Webhook(_)
+                    | SessionMessageKind::RequestUpdate { .. }
                     | SessionMessageKind::WakeUp(_)
                     | SessionMessageKind::Reminder { .. } => {}
                 }

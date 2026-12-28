@@ -11,6 +11,7 @@ import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboard
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
 import { ReviewerDecision } from "../../rows/ReviewerDecision.js";
+import { RequestLink } from "../../rows/RequestLink.js";
 import { LowerCreditActions } from "./LowerCreditActions.js";
 import { UsageActions } from "./UsageActions.js";
 import { LimitAction } from "./LimitAction.js";
@@ -81,6 +82,8 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
             <ReviewerDecision block={systemMessage.block} />
           ) : systemMessage.parent !== undefined ? (
             <ForkedFrom parent={systemMessage.parent} label={systemMessage.label} />
+          ) : systemMessage.request !== undefined ? (
+            <RequestLink request={systemMessage.request} label={systemMessage.label} />
           ) : !expandable ? (
             <span className="meridian-system-message__label">{systemMessage.label}</span>
           ) : (

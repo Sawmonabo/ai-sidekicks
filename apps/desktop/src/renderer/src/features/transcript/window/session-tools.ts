@@ -201,8 +201,7 @@ export class SessionToolRows {
     )
       return row;
     // External events keep their own status and original contents on one row.
-    // A webhook can be queued for reasons other than a pause.
-    if (message.senderOrigin !== "webhook" && message.sourceSessionId !== row.sessionId) {
+    if (!isExternalEvent(message) && message.sourceSessionId !== row.sessionId) {
       if (message.state === "queued") {
         this.#waiting.set(key, message);
         this.#queue ??= this.#rows.length;
@@ -220,7 +219,7 @@ export class SessionToolRows {
       if (message.state !== "delivered" && message.state !== "replied") return row;
     }
     const known = this.#messages.get(key);
-    if (known === undefined && message.content === undefined && message.senderOrigin !== "webhook")
+    if (known === undefined && message.content === undefined && !isExternalEvent(message))
       return row;
     const position = known ?? this.#callPosition(row, message);
     const previous = this.#rows.at(position)?.sessionTool?.message;
@@ -236,6 +235,11 @@ export class SessionToolRows {
           };
     return this.#merge(row, { message: updated }, position);
   }
+}
+
+/** An external event has its own receipt and never names a session to reply to. */
+export function isExternalEvent(message: SessionMessageUpdatedPayload): boolean {
+  return message.senderOrigin === "webhook" || message.senderOrigin === "requestWatch";
 }
 
 /** A call id may repeat in a later turn or a rerun of the same turn. */

@@ -9,6 +9,7 @@ use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_provider::driver::child_records::nonce_search::is_carried;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_terminal::{TerminalHandle, Terminals};
+use sidekicks_workspace::git::worktree::removal::FolderAction;
 
 use super::folder::{ShellRoot, end_processes_inside};
 
@@ -65,7 +66,10 @@ pub fn shell_process_ids(ids: &[TerminalId]) -> Vec<u32> {
 }
 
 /// Ends the distribution's descendants working in the folder and identifies live shells inside it.
-pub(crate) async fn close_folder(folder: &Path) -> io::Result<HashSet<TerminalId>> {
+pub(crate) async fn close_folder(
+    folder: &Path,
+    action: FolderAction,
+) -> io::Result<HashSet<TerminalId>> {
     let mut roots = Vec::new();
     let mut ended = HashSet::new();
     let mut nonces = HashSet::new();
@@ -87,7 +91,7 @@ pub(crate) async fn close_folder(folder: &Path) -> io::Result<HashSet<TerminalId
     if nonces.is_empty() {
         return Ok(HashSet::new());
     }
-    let result = end_processes_inside(roots, nonces, folder)
+    let result = end_processes_inside(roots, nonces, folder, action)
         .await
         .map_err(io::Error::other)?;
     lock(&SHELLS)

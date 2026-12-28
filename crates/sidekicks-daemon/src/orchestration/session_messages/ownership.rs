@@ -15,8 +15,22 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio::sync::watch;
 
-use super::SessionMessageService;
 use super::send::SessionSendError;
+use super::{SessionDirectory, SessionMessageService};
+
+impl SessionDirectory {
+    pub(super) fn delivery_head(
+        &self,
+        reader: &rusqlite::Connection,
+        target: SessionId,
+    ) -> Result<QueueHead, SessionSendError> {
+        next_held(reader, target, || {
+            Ok(self
+                .addressed_lead(reader, target)?
+                .map(|(_, reference)| reference))
+        })
+    }
+}
 
 impl SessionMessageService {
     pub(super) async fn delivery_head(
@@ -27,11 +41,7 @@ impl SessionMessageService {
         self.directory
             .pool
             .read(ReadLength::Short, move |reader| {
-                next_held(reader, target, || {
-                    Ok(directory
-                        .addressed_lead(reader, target)?
-                        .map(|(_, reference)| reference))
-                })
+                directory.delivery_head(reader, target)
             })
             .await
     }
@@ -88,7 +98,7 @@ impl SessionMessageService {
         target: SessionId,
         source: MessageSource,
     ) -> Result<bool, SessionSendError> {
-        let idle = matches!(source, MessageSource::Webhook(_));
+        let idle = matches!(source, MessageSource::Event(_));
         if self
             .writer_for_delivery(target, WriterRead::Current)
             .await?
@@ -185,7 +195,7 @@ impl SessionMessageService {
                 // another writer. Release the waiter without needing that writer to exit.
                 if !head
                     .next
-                    .is_some_and(|held| matches!(held.source, MessageSource::Webhook(_)))
+                    .is_some_and(|held| matches!(held.source, MessageSource::Event(_)))
                 {
                     return Ok(true);
                 }

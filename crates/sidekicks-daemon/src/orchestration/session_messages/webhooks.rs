@@ -1,7 +1,8 @@
-//! The sender is a subscription, never a peer session. The delivery gate orders grant
+//! Webhook subscriptions and watched requests share an external event route. Order grant
 //! changes with receipt insertion, pause, recovery, withdrawal and handoff.
 
 mod admission;
+mod requests;
 
 use std::error::Error;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::{active_credential_guard, check_sign_in};
+use sidekicks_provider::driver::session_messages::EventGrant;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::messaging::SessionMessagingError;
 use sidekicks_session::messaging::paused_queue::PausedMessages;
@@ -238,7 +240,8 @@ impl SessionMessageService {
             if self.stop.is_cancelled() || cancel.is_cancelled() {
                 return Err(SessionSendError::Denied);
             }
-            self.withdraw_webhook(session_id, subscription_id).await?;
+            self.withdraw_events(session_id, EventGrant::Webhook(subscription_id))
+                .await?;
             self.list_feed.webhooks_changed(session_id);
             self.schedule_delivery(session_id);
         }

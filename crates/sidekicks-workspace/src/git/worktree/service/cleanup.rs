@@ -49,7 +49,8 @@ use crate::git::worktree::naming::is_named_worktree_folder;
 use crate::git::worktree::occupancy::{FolderKeys, OccupancyReadError};
 use crate::git::worktree::put_back::placement::{CleanupSource, Payload};
 use crate::git::worktree::removal::{
-    FolderProcessHold, FolderProcessOwner, FolderProcessesEndError, end_processes_in_folder,
+    FolderAction, FolderProcessHold, FolderProcessOwner, FolderProcessesEndError,
+    hold_processes_in_folder,
 };
 use crate::git::worktree::risks::{
     RemovalRiskReadError, has_new_work, selected_digest, setup_digest,
@@ -59,6 +60,8 @@ use crate::git::worktree::tree_records::ownership::RegisteredWorktree;
 use crate::git::worktree::tree_records::{hold_records, read_index_entry_count};
 use crate::row_guards::COMMON_DIR_METADATA_PATH;
 use crate::wsl::{distribution_place, entry_kind};
+
+pub mod merged;
 
 // The stop's own bound, just past the 30 s git's stop waits for the daemon to exit, so a wedged
 // daemon holds its caller no longer than that.
@@ -383,7 +386,12 @@ impl WorktreeService {
                 .map_err(WorktreeServiceError::Folder)?
                 .is_none()
             {
-                let holds = vec![Box::new(deletion) as FolderProcessHold];
+                let mut holds = if matches!(retired.retired_setup, Some(RetiredSetup::Merged(_))) {
+                    hold_processes_in_folder(owners, &folder_key, FolderAction::RequireIdle).await?
+                } else {
+                    Vec::new()
+                };
+                holds.push(Box::new(deletion) as FolderProcessHold);
                 if let Some(distribution) = distribution_place(place) {
                     let git = self.deps.git.clone();
                     let distribution = distribution.clone();
@@ -414,19 +422,33 @@ impl WorktreeService {
         {
             return Err(changed());
         }
+        let automatic = matches!(retired.retired_setup, Some(RetiredSetup::Merged(_)));
         let (keep, digest) = match &retired.retired_setup {
             Some(RetiredSetup::Unverified) => (true, None),
-            Some(RetiredSetup::Digest(expected)) => (
+            Some(RetiredSetup::Digest(expected) | RetiredSetup::Merged(expected)) => (
                 setup_digest(&self.deps.git, place, folder).await?.as_ref() != Some(expected),
                 Some(expected.clone()),
             ),
             None => (has_new_work(&self.deps.git, place, folder).await?, None),
         };
+        if automatic
+            && (keep
+                || !retired.is_mount_attached
+                || !merged::still_clean(&self.deps.git, row, &source).await?)
+        {
+            self.stamp_cleaned(&row.id).await?;
+            return Ok(RetiredFolderOutcome::Kept);
+        }
         if keep && !retired.is_mount_attached {
             self.stamp_cleaned(&row.id).await?;
             return Ok(RetiredFolderOutcome::Kept);
         }
-        let mut holds = end_processes_in_folder(owners, &folder_key).await?;
+        let action = if automatic {
+            FolderAction::RequireIdle
+        } else {
+            FolderAction::Close
+        };
+        let mut holds = hold_processes_in_folder(owners, &folder_key, action).await?;
         holds.push(Box::new(deletion));
         if keep {
             keeper

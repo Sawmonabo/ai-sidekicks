@@ -146,6 +146,8 @@ pub const WORKTREE_SERVICE_STATEMENT_CAPACITY: usize = 7 + UNRELEASED_RUNS_STATE
 pub(crate) enum RetiredSetup {
     /// Every selected checkout entry and Git's staged and committed state.
     Digest(String),
+    /// Consent after merge covers only this exact clean checkout on its original branch.
+    Merged(String),
     /// The original contents could not be covered by a checkout digest at retirement.
     Unverified,
 }

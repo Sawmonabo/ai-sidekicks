@@ -239,7 +239,7 @@ struct ReviewedPull {
 impl ReviewedPull {
     fn matches(&self, request: &GitReviewSubmitRequest) -> bool {
         self.id == request.review_context.request_id
-            && self.url == request.request_url
+            && request.targets(&self.url)
             && self.head == request.head_commit_id
             && self.target == request.review_context.base_branch
             && Some(&self.base) == request.review_context.base_commit_id.as_ref()
@@ -258,7 +258,7 @@ impl Review {
         }
         if &self.id != id
             || self.pull.id != request.review_context.request_id
-            || self.pull.url != request.request_url
+            || !request.targets(&self.pull.url)
             || self.commit.as_ref().map(|commit| &commit.oid) != Some(&request.head_commit_id)
         {
             return Err(HostingError::Host(

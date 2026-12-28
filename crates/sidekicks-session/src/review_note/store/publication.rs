@@ -30,6 +30,7 @@ use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
+use sidekicks_workspace::git::actions::Checkout;
 use sidekicks_workspace::git::process::hosting::{HostReview, HostingError, ReviewJournal};
 
 use super::{
@@ -119,7 +120,7 @@ impl SessionReviewNoteStore {
         let stored = self.stored_notes(session).await?;
         let (request, pending, notes) = if let Some(request) = new {
             if publications.iter().any(|(prior, _)| {
-                prior.request_url == request.request_url || &prior.client_idempotency_key == key
+                request.targets(&prior.request_url) || &prior.client_idempotency_key == key
             }) {
                 return Err(unavailable(
                     "Check the previous review before posting again.",
@@ -141,10 +142,15 @@ impl SessionReviewNoteStore {
                     match comparison.scope {
                         ReviewNoteScope::Changes => false,
                         ReviewNoteScope::Branch => {
-                            comparison.request_number.is_none() && comparison.request_url.is_none()
+                            comparison.request_number.is_none()
+                                && comparison.request_url.is_none()
+                                && comparison.head_commit_id == request.head_commit_id
                         }
                         ReviewNoteScope::ChangeRequest => {
-                            comparison.request_url.as_ref() == Some(&request.request_url)
+                            comparison
+                                .request_url
+                                .as_ref()
+                                .is_some_and(|url| request.targets(url))
                                 && comparison.request_number.is_some_and(|id| {
                                     id.get() == request.change_request_number.get()
                                 })
@@ -256,6 +262,29 @@ impl HeldReview<'_> {
     /// The host identities to check, absent on a new submission.
     pub fn pending(&self) -> Option<&HostReview> {
         self.pending.as_ref()
+    }
+
+    /// An explicit link can address another project or branch. Bind branch drafts
+    /// through the checkout itself. A recovery always keeps exactly the journaled IDs.
+    pub async fn select_branch_notes(&mut self, checkout: &Checkout) -> Result<(), HostingError> {
+        let branch = |note: &ReviewNote| {
+            matches!(
+                &note.comparison,
+                ReviewNoteComparison::Committed(pair) if pair.scope == ReviewNoteScope::Branch
+            )
+        };
+        if self.pending.is_some() || !self.notes.iter().any(branch) {
+            return Ok(());
+        }
+        let include = match checkout.hosting().await {
+            Ok(host) => host.accepts_branch_notes(&self.request).await?,
+            Err(HostingError::NotAvailable) => false,
+            Err(error) => return Err(error),
+        };
+        if !include {
+            self.notes.retain(|note| !branch(note));
+        }
+        Ok(())
     }
 
     /// The previous submission to check, or the eligible notes to post, oldest first.

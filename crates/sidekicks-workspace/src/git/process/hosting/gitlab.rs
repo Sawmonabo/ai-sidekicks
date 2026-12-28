@@ -101,11 +101,11 @@ pub(super) async fn read(
     host: &GitHosting<'_>,
     number: ChangeRequestNumber,
 ) -> Result<MergeRequest, HostingError> {
-    let request: MergeRequest = host.api("GET", &request_path(host, number), None).await?;
+    let mut request: MergeRequest = host.api("GET", &request_path(host, number), None).await?;
     if request.iid != number {
         return Err(HostingError::Refused);
     }
-    host.verify_url(number, &request.web_url)?;
+    request.web_url = host.canonical_url(number, &request.web_url)?;
     Ok(request)
 }
 
@@ -169,7 +169,7 @@ async fn read_detail(
     let (reviewers, approvals, (threads, comments), jobs, source) = tokio::try_join!(
         reviewers(host, &path),
         host.api::<Approvals>("GET", &approvals_path, None),
-        discussions::read_all(host, &path, request.diff_refs.as_ref()),
+        discussions::read_all(host, &path, request.diff_refs.as_ref(), viewer.id),
         jobs(host, request.head_pipeline.as_ref()),
         merge::options(host, &request, viewer),
     )?;

@@ -46,22 +46,28 @@ use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::process::hosting::HostingError;
 use sidekicks_workspace::git::worktree::creation::LiveRunFolderReader as _;
 use sidekicks_workspace::working_folder::WorkingFolderReadError;
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{Mutex, Notify, oneshot, watch as progress};
 
+mod links;
 mod receipts;
-
 mod requests;
 mod review;
 mod settlements;
+pub(crate) mod watch;
 
-struct Actions {
+/// The daemon's shared checkout actions, hosted readers and watch wake.
+pub(crate) struct Actions {
+    /// Signal demand changes, including a transfer restoring watches.
+    pub(crate) watch_wake: Arc<Notify>,
+    transition_lock: Arc<KeyedLock<SessionId>>,
+    deliveries: Arc<KeyedLock<SessionId>>,
     git: GitRunner,
     reads: Arc<DatabaseReadPool>,
     appender: Arc<SessionEventAppender>,
     writer: Arc<DatabaseWriter>,
     live_folders: Arc<SessionLiveRunFolders>,
     checkout_lock: Arc<KeyedLock<PathBuf>>,
-    active: Mutex<HashMap<(SessionId, GitActId), watch::Receiver<GitActFrame>>>,
+    active: Mutex<HashMap<(SessionId, GitActId), progress::Receiver<GitActFrame>>>,
     requests: requests::Readers,
     _hosting: FollowerAttachment,
 }
@@ -71,12 +77,20 @@ pub(crate) fn register(
     builder: &mut MethodRegistryBuilder,
     git: GitRunner,
     (reads, writer): (&Arc<DatabaseReadPool>, &Arc<DatabaseWriter>),
-    (live_folders, checkout_lock): (Arc<SessionLiveRunFolders>, &Arc<KeyedLock<PathBuf>>),
+    (live_folders, checkout_lock, transition_lock, deliveries): (
+        Arc<SessionLiveRunFolders>,
+        &Arc<KeyedLock<PathBuf>>,
+        Arc<KeyedLock<SessionId>>,
+        Arc<KeyedLock<SessionId>>,
+    ),
     appender: Arc<SessionEventAppender>,
     notes: Arc<SessionReviewNoteStore>,
     (followers, damage): (&Arc<SessionEventFollowers>, &Arc<DamagedFromSequenceReader>),
-) -> Result<(), RegistrationError> {
+) -> Result<Arc<Actions>, RegistrationError> {
     let service = Arc::new_cyclic(|weak| Actions {
+        watch_wake: Arc::new(Notify::new()),
+        transition_lock,
+        deliveries,
         _hosting: settlements::follow(followers, weak.clone(), Arc::clone(damage)),
         git,
         reads: Arc::clone(reads),
@@ -87,6 +101,7 @@ pub(crate) fn register(
         active: Mutex::default(),
         requests: requests::Readers::default(),
     });
+    links::register(builder, &service)?;
     requests::register(builder, &service, Arc::clone(followers))?;
     review::register(builder, &service, notes)?;
     let actions = Arc::clone(&service);
@@ -152,11 +167,12 @@ pub(crate) fn register(
             async move { actions.execute(request).await }.boxed()
         },
     )?;
+    let actions = Arc::clone(&service);
     builder.register_subscription::<GitActionSubscribe, _>(
         move |request: GitActionSubscribeRequest,
               _: HandlerContext,
               subscription_id: SubscriptionId| {
-            let service = Arc::clone(&service);
+            let service = Arc::clone(&actions);
             async move {
                 let latest = service.progress(request.session_id, request.act_id).await?;
                 let feed = watch_values(latest);
@@ -164,7 +180,8 @@ pub(crate) fn register(
             }
             .boxed()
         },
-    )
+    )?;
+    Ok(service)
 }
 
 impl Actions {
@@ -323,6 +340,11 @@ impl Actions {
         // This task owns the checkout across reservation and all commands, even after
         // the caller disconnects. No reservation, no side effect.
         tokio::spawn(async move {
+            let _transition = self.transition_lock.acquire(session).await;
+            if let Err(error) = self.require_owner(session).await {
+                let _ = answer.send(Err(error));
+                return;
+            }
             let Ok(held) = self.checkout_lock.try_acquire(checkout) else {
                 let _ = answer.send(Err(unavailable("The working folder is busy")));
                 return;
@@ -337,7 +359,7 @@ impl Actions {
                     let _ = answer.send(Err(error));
                     return;
                 }
-                let (sender, latest) = watch::channel(initial);
+                let (sender, latest) = progress::channel(initial);
                 active.insert((session, act_id), latest);
                 sender
             };
@@ -356,7 +378,7 @@ impl Actions {
         checkout: &std::path::Path,
         start: usize,
         mut steps: Vec<GitActCommand>,
-        sender: watch::Sender<GitActFrame>,
+        sender: progress::Sender<GitActFrame>,
     ) {
         let act_id = sender.borrow().act_id;
         let mut expected = plan.preview().preview_key.clone();

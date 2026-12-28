@@ -15,8 +15,6 @@ use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_ipc::stream::subscriptions::Subscriptions;
 use sidekicks_platforms::{KeepAwakeHold, PowerSourceWatch, WakeWatch, WallClock, WallClockTimer};
 use sidekicks_policy::authorizer::Authorizer;
-use sidekicks_provider::command::channel::remove_channel_folders;
-use sidekicks_provider::tool_call_arguments::remove_left_tool_call_arguments;
 use sidekicks_recovery::database_file::copy::DatabaseFileCopier;
 use sidekicks_recovery::database_file::sqlite_shell::SqliteShell;
 use sidekicks_session::directory::list_feed::SessionListFeed;
@@ -56,7 +54,6 @@ use crate::daemon::process::providers::pricing::{
 };
 use crate::daemon::process::providers::{
     ProviderStart, build_providers, hydrate_capabilities, register_providers,
-    sweep_left_settings_files, sweep_left_sign_in_folders, sweep_left_staged_worktrees,
 };
 use crate::daemon::process::repo_services::{
     RepoServiceStart, build_repo_services, make_worktrees_folder, start_repo_attachments,
@@ -394,27 +391,7 @@ impl DaemonProcess {
             manifest_facts: backup_manifest_facts(version.clone()),
         });
         hydrate_capabilities(&providers).await;
-        sweep_left_staged_worktrees(&providers).await;
-        sweep_left_sign_in_folders(&providers).await;
-        sweep_left_settings_files(&providers).await;
-        // The former run's children are ended by now and no session has started, so no command
-        // runs in a git folder a record is kept for.
-        providers.git_folder_sweep.sweep_unseen_ends().await;
-        // A channel a previous run left served processes that ended with it; a new one takes new
-        // keys, so a folder left behind is only logged.
-        if let Err(error) = remove_channel_folders(&data_folder).await {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "a command channel folder a previous run left was not removed"
-            );
-        }
-        // Leftover arguments belong to processes that ended with the previous run.
-        if let Err(error) = remove_left_tool_call_arguments(&data_folder).await {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "the tool call arguments a previous run left on disk were not removed"
-            );
-        }
+        environment::sweep_provider_files(&providers, &data_folder).await;
         let drivers = Arc::clone(&providers.registry);
         // The one directory the driver methods, the session tools and the drivers' hooks read.
         let session_directory = Arc::new(SessionDirectory {
@@ -874,6 +851,13 @@ impl DaemonProcess {
                 .recover(|session_id| status.read_session_write_refusal(session_id).is_none())
                 .await
                 .map_err(DaemonStartError::WorkflowRecovery)?;
+            crate::ipc::handlers::repo::actions::watch::start(
+                inputs.request_actions,
+                inputs.request_cleanup,
+                session_messages,
+                self.work_stop.clone(),
+                &followers,
+            );
         }
         self.workflows
             .as_ref()

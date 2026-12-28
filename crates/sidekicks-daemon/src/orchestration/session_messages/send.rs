@@ -150,6 +150,9 @@ pub(crate) enum SessionSendError {
     /// A service needed for the handoff failed.
     #[error(transparent)]
     Internal(#[from] Box<dyn std::error::Error + Send + Sync>),
+    /// The host could not confirm a request watch before dispatch. The worker owns retry.
+    #[error("the watched request could not be refreshed")]
+    RequestRefresh(#[source] HandlerError),
     /// The original callback was no longer authorized when the action was ready.
     #[error("{}", CallbackToolStanding::REFUSAL)]
     Denied,

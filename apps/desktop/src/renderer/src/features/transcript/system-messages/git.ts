@@ -22,6 +22,11 @@ export function gitSystemMessage(row: ProjectedTranscriptRow): SystemMessageCont
       return { label: "Pulled" };
     case "pullRequestOpened":
       return {
+        request: {
+          hostKind: payload.hostKind,
+          url: payload.requestUrl,
+          number: payload.requestNumber,
+        },
         label: `${payload.hostKind === "gitlab" ? "MR !" : "PR #"}${payload.requestNumber} opened`,
       };
     case "failed":

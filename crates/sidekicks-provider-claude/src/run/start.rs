@@ -12,7 +12,6 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::messaging::SessionWebhookId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -23,6 +22,7 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnBindingError, DaemonTurnBindingResolver, DaemonTurnProcess, DriverRunRefusal,
 };
 use sidekicks_provider::driver::session_control::permission_level_not_offered;
+use sidekicks_provider::driver::session_messages::EventGrant;
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::{DaemonTurnHeld, RunHost};
@@ -112,8 +112,8 @@ pub(crate) enum ClaudeDaemonTurnOpening {
         inbox: std::path::PathBuf,
         /// The complete user frame under the sender's own id.
         frame: serde_json::Value,
-        /// The subscription and delivery to check against the opened process.
-        webhook: Option<(SessionWebhookId, QueueItemId)>,
+        /// The external grant and delivery to check against the opened process.
+        event: Option<(EventGrant, QueueItemId)>,
     },
     /// Only the live, awake initiating process can receive this narration.
     /// An absent process fails before any wake or write.
