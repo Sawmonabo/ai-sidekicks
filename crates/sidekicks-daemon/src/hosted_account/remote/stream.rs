@@ -2,6 +2,7 @@
 //! its replacement has supplied a checked list. A quiet byte stream expires even
 //! if a partial event is still buffered.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,12 +46,39 @@ struct Live {
 }
 
 impl super::Session {
-    fn replacements_at(
+    // A forgotten card can be absent. Every active link and its warning must
+    // still match the history this installation verified at the same head.
+    fn checked_replacements(
         &self,
-        head: &TrustStatementHash,
+        list: &DeviceListSnapshot,
     ) -> Option<Arc<Vec<MachineKeyReplacement>>> {
         let remote = self.remote.as_ref()?;
-        (remote.head.as_ref() == Some(head)).then(|| Arc::clone(&remote.key_replacements))
+        if remote.head.as_ref()? != list.statement_head.as_ref()? {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        let mut active = 0;
+        for row in &list.devices {
+            if !seen.insert(&row.device_id) {
+                return None;
+            }
+            let link = remote.active_devices.get(&row.device_id);
+            if row.revoked_at.is_some() {
+                if link.is_some() {
+                    return None;
+                }
+                continue;
+            }
+            let link = link?;
+            if row.name != link.name
+                || row.linked_by != link.signer
+                || row.revoked_linker != link.revoked_linker
+            {
+                return None;
+            }
+            active += 1;
+        }
+        (active == remote.active_devices.len()).then(|| Arc::clone(&remote.key_replacements))
     }
 }
 
@@ -181,12 +209,13 @@ impl HostedSignIn {
                 let (calls, _) = self.verified_calls(grant, false).await.ok()?;
                 let (_, list) = Self::first_list(calls).await.ok()?;
                 let head = list.statement_head.clone()?;
-                if !self.confirm_head(grant, head.clone()).await {
+                if !self.confirm_head(grant, head).await {
                     return None;
                 }
                 let session = self.session.lock().await;
                 grant.check(&session).ok()?;
-                Some((list, session.replacements_at(&head)?))
+                let replacements = session.checked_replacements(&list)?;
+                Some((list, replacements))
             })
             .await
             .flatten()
@@ -265,7 +294,7 @@ impl HostedSignIn {
         // Never publish the previous list over the newly committed head.
         let session = self.session.lock().await;
         grant.check(&session)?;
-        let Some(replacements) = session.replacements_at(head) else {
+        let Some(replacements) = session.checked_replacements(&list) else {
             return Ok(false);
         };
         devices.replace(list, replacements);

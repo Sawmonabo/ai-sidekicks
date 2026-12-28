@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use sidekicks_contracts::account::methods::{ExportedDevice, ExportedMachine};
 use sidekicks_contracts::channel::PeerId;
+use sidekicks_contracts::device::history::{DeviceLink, DeviceLinks, device_links, signer};
 use sidekicks_contracts::device::{DeviceEntry, DeviceListSnapshot, MachineEntry, PasskeyEntry};
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::trust_statement::{
-    DeviceId, IdentityPublicKey, MachineIdentityKey, TrustSigner, TrustStatement,
-    TrustStatementHash, TrustStatementSignature,
+    DeviceId, MachineIdentityKey, TrustStatement, TrustStatementHash,
 };
 use sidekicks_contracts::wire::instant::WireInstant;
 
@@ -31,12 +31,6 @@ pub(super) struct Presence {
     pub(super) last_seen: BTreeMap<DeviceId, Timestamp>,
 }
 
-struct Link {
-    key: IdentityPublicKey,
-    signer: TrustSigner,
-    revoked: Option<usize>,
-}
-
 struct Progress {
     machine_id: MachineId,
     enrolled: usize,
@@ -48,7 +42,7 @@ struct List {
     head: Option<TrustStatementHash>,
     positions: BTreeMap<TrustStatementHash, usize>,
     enrollments: BTreeMap<MachineId, (MachineIdentityKey, usize)>,
-    links: BTreeMap<DeviceId, Link>,
+    links: DeviceLinks,
     passkeys: Vec<PasskeyEntry>,
 }
 
@@ -151,7 +145,7 @@ impl List {
         Ok(active)
     }
 
-    fn link(&self, row: &ExportedDevice) -> Result<&Link, AccountStoreError> {
+    fn link(&self, row: &ExportedDevice) -> Result<&DeviceLink, AccountStoreError> {
         self.links
             .get(&row.device_id)
             .filter(|link| {
@@ -165,8 +159,11 @@ impl List {
     }
 
     fn read(store: &impl AccountStore, user: &str) -> Result<Self, AccountStoreError> {
-        let mut list = Self::default();
         let rows = map_chain(store, user, |hash, statement| (hash, statement))?;
+        let mut list = Self {
+            links: device_links(rows.iter().map(|(_, statement)| statement)),
+            ..Self::default()
+        };
         for (position, (hash, statement)) in rows.into_iter().enumerate() {
             list.head = Some(hash.clone());
             list.positions.insert(hash, position);
@@ -182,26 +179,6 @@ impl List {
                 TrustStatement::MachineRemoved { machine_id, .. } => {
                     list.enrollments.remove(&machine_id);
                 }
-                TrustStatement::DeviceLinked {
-                    device_id,
-                    identity_key,
-                    signatures,
-                    ..
-                } => {
-                    list.links.insert(
-                        device_id,
-                        Link {
-                            key: identity_key,
-                            signer: signer(signatures.as_slice()),
-                            revoked: None,
-                        },
-                    );
-                }
-                TrustStatement::DeviceRevoked { device_id, .. } => {
-                    if let Some(link) = list.links.get_mut(&device_id) {
-                        link.revoked = Some(position);
-                    }
-                }
                 TrustStatement::AccountPasskeyAdded {
                     passkey_id,
                     platform,
@@ -213,14 +190,16 @@ impl List {
                         passkey_id,
                         platform,
                         added_at: issued_at,
-                        added_by: signer(signatures.as_slice()),
+                        added_by: signer(&signatures),
                     });
                 }
                 TrustStatement::AccountPasskeyRemoved { passkey_id, .. } => {
                     list.passkeys.retain(|entry| entry.passkey_id != passkey_id);
                 }
-                // The registration rows carry the current names.
-                TrustStatement::MachineRenamed { .. } | TrustStatement::DeviceRenamed { .. } => {}
+                TrustStatement::MachineRenamed { .. }
+                | TrustStatement::DeviceLinked { .. }
+                | TrustStatement::DeviceRenamed { .. }
+                | TrustStatement::DeviceRevoked { .. } => {}
             }
         }
         Ok(list)
@@ -342,12 +321,13 @@ pub(super) fn read_snapshot(
             connected: presence.devices.contains(&row.device_id),
             seen_in_two_places: presence.displaced.contains(&row.device_id),
             device_id: row.device_id,
-            name: row.name,
+            name: link.name.clone(),
             platform: row.platform,
             app_version: row.app_version,
             last_seen_at,
             linked_at: row.linked_at,
             linked_by: link.signer.clone(),
+            revoked_linker: link.revoked_linker.clone(),
             revoked_at: row.revoked_at,
             revoke_pending_on_machine_ids: pending,
         });
@@ -363,21 +343,4 @@ pub(super) fn read_snapshot(
         devices,
         passkeys: list.passkeys,
     })
-}
-
-fn signer(signatures: &[TrustStatementSignature]) -> TrustSigner {
-    match signatures
-        .first()
-        .expect("signed statements require at least one signature")
-    {
-        TrustStatementSignature::Device { device_id, .. } => TrustSigner::Device {
-            device_id: device_id.clone(),
-        },
-        TrustStatementSignature::Machine { machine_id, .. } => TrustSigner::Machine {
-            machine_id: machine_id.clone(),
-        },
-        TrustStatementSignature::Passkey { passkey_id, .. } => TrustSigner::Passkey {
-            passkey_id: passkey_id.clone(),
-        },
-    }
 }

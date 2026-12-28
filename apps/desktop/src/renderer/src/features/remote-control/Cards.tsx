@@ -70,16 +70,13 @@ export function DeviceCard({
   now,
   historical,
   changed,
-  revoked,
   names,
 }: CardProps & {
   readonly device: DeviceEntry;
-  readonly revoked: ReadonlyMap<DeviceEntry["deviceId"], string>;
   readonly names: ReadonlyMap<MachineEntry["machineId"], string>;
 }): ReactNode {
-  const { deviceId, name, linkedAt, linkedBy } = device;
+  const { deviceId, name, linkedAt, revokedLinker: source } = device;
   const active = device.revokedAt === null;
-  const source = linkedBy.signer === "device" ? revoked.get(linkedBy.deviceId) : undefined;
   return (
     <article className="meridian-settings-page__block" {...page.anchor(deviceId)}>
       <strong>
@@ -114,13 +111,15 @@ export function DeviceCard({
           politeness="polite"
         />
       )}
-      {active && source !== undefined && (
+      {active && source !== null && (
         <AnnouncedLine
           element="p"
           className="meridian-settings-page__state"
           words={`Linked from ${source}, which you revoked. Revoke it if that device was lost.`}
           politeness="polite"
-        />
+        >
+          Linked from <bdi>{source}</bdi>, which you revoked. Revoke it if that device was lost.
+        </AnnouncedLine>
       )}
       {!active &&
         device.revokePendingOnMachineIds.map((id) => {

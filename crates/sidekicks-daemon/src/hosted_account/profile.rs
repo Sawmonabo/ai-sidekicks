@@ -299,7 +299,7 @@ impl HostedSignIn {
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         if let Some(grant) = &mut session.remote {
-            grant.publish(trust.head, trust.peers, trust.key_replacements);
+            grant.publish(trust.head, trust.peers, trust.links, trust.key_replacements);
         }
         Ok(Some(trust.view))
     }

@@ -16,6 +16,7 @@ import type {
   MachineAddedStatement,
   PasskeyPublicKey,
   AccountPasskeyAddedStatement,
+  TrustSigner,
   TrustStatement,
   TrustStatementSignature,
 } from "@ai-sidekicks/contracts/trust-statement";
@@ -84,6 +85,7 @@ export class Trust {
     { statement: AccountPasskeyAddedStatement; addition: string; deviceKeys: string[] }
   >;
   readonly #revoked: Map<string, string>;
+  readonly #linkers: Map<DeviceId, string[]>;
   readonly replacements: Map<MachineId, string>;
   readonly #seen: Set<string>;
   readonly #positions: Map<string, number>;
@@ -97,6 +99,7 @@ export class Trust {
     this.devices = new Map(prior?.devices);
     this.passkeys = new Map(prior?.passkeys);
     this.#revoked = new Map(prior ? prior.#revoked : []);
+    this.#linkers = new Map(prior ? prior.#linkers : []);
     this.#seen = new Set(prior ? prior.#seen : []);
     this.#positions = new Map(prior ? prior.#positions : []);
     this.#statements = prior ? [...prior.#statements] : [];
@@ -181,9 +184,7 @@ export class Trust {
     return {
       head: this.head,
       passkeys: Array.from(this.passkeys.values(), ({ statement, addition, deviceKeys }) => {
-        const revokedDevice = deviceKeys
-          .map((key) => this.#revoked.get(key))
-          .find((name) => name !== undefined);
+        const revokedDevice = this.#revokedSigner(deviceKeys);
         return {
           addition,
           platform: statement.platform,
@@ -220,13 +221,28 @@ export class Trust {
     for (const row of list.passkeys) requireMatch(credentials.delete(row.passkeyId));
     const devices = new Set(this.devices.keys());
     for (const row of list.devices) {
-      if (row.revokedAt === null)
+      if (row.revokedAt === null) {
+        const link = this.devices.get(row.deviceId);
+        const linkers = this.#linkers.get(row.deviceId);
         requireMatch(
-          devices.delete(row.deviceId) && row.name === this.devices.get(row.deviceId)?.name,
+          devices.delete(row.deviceId) &&
+            link !== undefined &&
+            row.name === link.name &&
+            sameSigner(row.linkedBy, link.signatures[0]) &&
+            linkers !== undefined &&
+            row.revokedLinker === (this.#revokedSigner(linkers) ?? null),
         );
-      else requireMatch(!this.devices.has(row.deviceId));
+      } else requireMatch(!this.devices.has(row.deviceId));
     }
     requireMatch(devices.size === 0);
+  }
+
+  #revokedSigner(keys: readonly string[]): string | undefined {
+    for (const key of keys) {
+      const name = this.#revoked.get(key);
+      if (name !== undefined) return name;
+    }
+    return undefined;
   }
 
   #matches(index: number, statement: TrustStatement): boolean {
@@ -245,6 +261,7 @@ export class Trust {
     const hash = await digest(bytes);
     const head = hex(hash);
     const signers: IdentityPublicKey[] = [];
+    const deviceKeys: string[] = [];
     for (const signature of signatures) {
       if (this.head === null) {
         if (
@@ -268,6 +285,7 @@ export class Trust {
         if (!key) throw new Unverified();
         await verifyKey(key, signature.signature, bytes);
         signers.push(key);
+        if (signature.signer === "device") deviceKeys.push(key.publicKey);
       }
     }
     switch (statement.kind) {
@@ -309,6 +327,7 @@ export class Trust {
           this.#linked = statement;
         }
         this.devices.set(statement.deviceId, statement);
+        this.#linkers.set(statement.deviceId, deviceKeys);
         break;
       case "device.renamed": {
         const device = this.devices.get(statement.deviceId);
@@ -328,11 +347,7 @@ export class Trust {
         this.passkeys.set(statement.passkeyId, {
           statement,
           addition: head,
-          deviceKeys: signatures.flatMap((signature) => {
-            if (signature.signer !== "device") return [];
-            const signer = this.devices.get(signature.deviceId);
-            return signer ? [signer.identityKey.publicKey] : [];
-          }),
+          deviceKeys,
         });
         break;
       case "device.revoked": {
@@ -340,6 +355,7 @@ export class Trust {
         if (!device) throw new Unverified();
         this.#revoked.set(device.identityKey.publicKey, device.name);
         this.devices.delete(statement.deviceId);
+        this.#linkers.delete(statement.deviceId);
         break;
       }
       case "machine.removed":
@@ -358,6 +374,17 @@ export class Trust {
     decoded(key);
     requireMatch(!this.#seen.has(key));
     this.#seen.add(key);
+  }
+}
+
+function sameSigner(source: TrustSigner, signature: TrustStatementSignature): boolean {
+  switch (source.signer) {
+    case "device":
+      return signature.signer === "device" && source.deviceId === signature.deviceId;
+    case "machine":
+      return signature.signer === "machine" && source.machineId === signature.machineId;
+    case "passkey":
+      return signature.signer === "passkey" && source.passkeyId === signature.passkeyId;
   }
 }
 

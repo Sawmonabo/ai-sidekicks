@@ -31,6 +31,7 @@ use crate::wire::list::BoundedVec;
 use crate::wire::text::FreeFormText;
 use crate::wire::{AnyValue, NullableSchema, named_scalar, nullable};
 
+pub mod history;
 pub mod link;
 mod selection;
 pub use link::{
@@ -121,8 +122,12 @@ pub struct DeviceEntry {
     /// When it was linked.
     #[garde(dive)]
     pub linked_at: WireInstant,
-    /// Whose key linked it, so a device a since-revoked device linked is flagged.
+    /// Whose key linked it.
     pub linked_by: TrustSigner,
+    /// The linking device's signed name at revocation, even after its card was forgotten.
+    #[serde(deserialize_with = "nullable")]
+    #[schemars(with = "NullableSchema<TrustName>")]
+    pub revoked_linker: Option<TrustName>,
     /// When it was revoked; `null` while it is trusted. A revoked card sits in `Revoked`.
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<WireInstant>")]

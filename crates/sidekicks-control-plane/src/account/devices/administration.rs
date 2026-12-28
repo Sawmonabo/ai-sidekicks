@@ -110,9 +110,13 @@ pub(in crate::account) async fn forget<S: SharedAccountStore, V, L>(
                 return Ok(Err(ControlPlaneRefusal::refuse_statement()));
             }
             store.execute(
-            "DELETE FROM devices WHERE user_id = ?1 AND device_id = ?2 AND revoked_at IS NOT NULL",
-            &[SqlValue::Text(user.clone()), SqlValue::Text(id.as_str().to_owned())],
-        )?;
+                "DELETE FROM devices WHERE user_id = ?1 AND device_id = ?2 \
+                 AND revoked_at IS NOT NULL",
+                &[
+                    SqlValue::Text(user.clone()),
+                    SqlValue::Text(id.as_str().to_owned()),
+                ],
+            )?;
             changes.record(user, Change::Forgotten(id));
             Ok(Ok(EmptyPayload {}))
         })

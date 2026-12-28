@@ -16,6 +16,7 @@ use sidekicks_contracts::account::sign_in::{
 };
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::channel::PeerId;
+use sidekicks_contracts::device::history::{DeviceLinks, device_links};
 use sidekicks_contracts::device::link::proof::{first_peer, machine_link};
 use sidekicks_contracts::device::{
     DeviceLinkRedeemRequest, DeviceLinkRedeemResponse, DeviceStatementList,
@@ -278,6 +279,8 @@ pub(super) struct VerifiedTrust<T> {
     pub(super) head: TrustStatementHash,
     /// Active machine and device keys at this head, for the current relay connection.
     pub(super) peers: HashMap<PeerId, Peer>,
+    /// Active device links and any warnings at this head.
+    pub(super) links: DeviceLinks,
     /// Only active replacements of keys already trusted when this computer was linked.
     pub(super) key_replacements: Vec<MachineKeyReplacement>,
     /// The caller's selection at this same head.
@@ -538,6 +541,8 @@ pub(super) async fn verify_trust<T>(
         })
         .collect();
     let peers = Peer::trusted(&trusted);
+    let mut links = device_links(&statements);
+    links.retain(|_, link| link.revoked.is_none());
     let head = trusted.head_hash.clone();
     let view = project(trusted, &statements, keys.identity_key);
     Ok(VerifiedTrust {
@@ -548,6 +553,7 @@ pub(super) async fn verify_trust<T>(
         ended,
         head,
         peers,
+        links,
         key_replacements,
         view,
     })

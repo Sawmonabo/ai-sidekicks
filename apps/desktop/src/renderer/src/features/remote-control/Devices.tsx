@@ -183,11 +183,7 @@ function List({
     if (reading.type === "held" && page.browserConnection !== "displaced") refresh();
   };
   const common = { page, statementHead, now, historical, changed };
-  const revoked = new Map(
-    devices
-      .filter((device) => device.revokedAt !== null)
-      .map((device) => [device.deviceId, device.name]),
-  );
+  const revoked = devices.filter((device) => device.revokedAt !== null);
   const names = new Map(machines.map((machine) => [machine.machineId, machine.name]));
   const replacements = new Map(
     reading.keyReplacements.map((event) => [event.machineId, event.statement]),
@@ -232,28 +228,14 @@ function List({
         {devices
           .filter((device) => device.revokedAt === null)
           .map((device) => (
-            <DeviceCard
-              key={device.deviceId}
-              {...common}
-              device={device}
-              revoked={revoked}
-              names={names}
-            />
+            <DeviceCard key={device.deviceId} {...common} device={device} names={names} />
           ))}
-        {revoked.size > 0 && (
+        {revoked.length > 0 && (
           <>
             <h4 className="meridian-settings-page__section-head">Revoked</h4>
-            {devices
-              .filter((device) => device.revokedAt !== null)
-              .map((device) => (
-                <DeviceCard
-                  key={device.deviceId}
-                  {...common}
-                  device={device}
-                  revoked={revoked}
-                  names={names}
-                />
-              ))}
+            {revoked.map((device) => (
+              <DeviceCard key={device.deviceId} {...common} device={device} names={names} />
+            ))}
           </>
         )}
       </section>

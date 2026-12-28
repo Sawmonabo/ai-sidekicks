@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use sidekicks_contracts::account::sign_in::{AccountSelection, AccountSignOutCause};
 use sidekicks_contracts::browser::SiteOrigin;
 use sidekicks_contracts::channel::PeerId;
+use sidekicks_contracts::device::history::DeviceLinks;
 use sidekicks_contracts::device::{AppVersion, MachineKeyReplacement};
 use sidekicks_contracts::jsonrpc::message::MAX_CALLS_IN_FLIGHT;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
@@ -67,6 +68,7 @@ pub(crate) struct RemoteGrant {
     resources: TaskTracker,
     // Only the session's copy is authoritative. A caller's grant is a selection.
     head: Option<TrustStatementHash>,
+    active_devices: Arc<DeviceLinks>,
     key_replacements: Arc<Vec<MachineKeyReplacement>>,
     list: feed::DeviceList,
     links: link::Links,
@@ -96,6 +98,7 @@ impl RemoteGrant {
             peers: watch::Sender::new(Arc::default()),
             resources: TaskTracker::new(),
             head: None,
+            active_devices: Arc::default(),
             key_replacements: Arc::default(),
             list: feed::DeviceList::default(),
             links: link::Links::default(),
@@ -119,9 +122,11 @@ impl RemoteGrant {
         &mut self,
         head: TrustStatementHash,
         peers: HashMap<PeerId, Peer>,
+        active_devices: DeviceLinks,
         key_replacements: Vec<MachineKeyReplacement>,
     ) {
         self.head = Some(head);
+        self.active_devices = Arc::new(active_devices);
         self.key_replacements = Arc::new(key_replacements);
         self.peers.send_if_modified(|current| {
             if **current == peers {

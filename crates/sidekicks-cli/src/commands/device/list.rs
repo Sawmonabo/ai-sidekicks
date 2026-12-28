@@ -7,7 +7,6 @@ use sidekicks_contracts::device::{
     DeviceListUnreadReason,
 };
 use sidekicks_contracts::method_descriptor::EmptyPayload;
-use sidekicks_contracts::trust_statement::TrustSigner;
 use sidekicks_contracts::wire::instant::WireInstant;
 
 use super::{CommandClient, CommandFailure, on_off, one_line};
@@ -135,14 +134,13 @@ pub(super) fn describe(reading: &DeviceListReading, here: &str) -> anyhow::Resul
         .devices
         .iter()
         .filter(|row| row.revoked_at.is_some())
-        .map(|row| (row.device_id.as_str(), one_line(row.name.as_str())))
-        .collect::<HashMap<_, _>>();
+        .count();
     lines.push("\nDevices".to_owned());
-    if list.devices.len() == revoked.len() {
+    if list.devices.len() == revoked {
         lines.push("No linked devices".to_owned());
     }
     for removed in [false, true] {
-        if removed && !revoked.is_empty() {
+        if removed && revoked > 0 {
             lines.push("\nRevoked".to_owned());
         }
         for row in list
@@ -184,9 +182,8 @@ pub(super) fn describe(reading: &DeviceListReading, here: &str) -> anyhow::Resul
                             .to_owned(),
                     );
                 }
-                if let TrustSigner::Device { device_id } = &row.linked_by
-                    && let Some(name) = revoked.get(device_id.as_str())
-                {
+                if let Some(source) = &row.revoked_linker {
+                    let name = one_line(source.as_str());
                     lines.push(format!(
                         "  Linked from {name}, which you revoked. \
                          Revoke it if that device was lost."
