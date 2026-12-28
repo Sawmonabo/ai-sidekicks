@@ -697,6 +697,8 @@ type RunRecoveryQuestion =
 // recovery.preview takes runId and questionId and returns target, preview and previewDigest.
 // recovery.resolve requires undo only for undoToAgreed. The digest covers the question id,
 // target and complete preview. A changed preview returns previewChanged before any stop.
+// If another undo still owns this session's files, a new undoToAgreed is refused
+// with session.restore.failed before any stop. The question stays open for retry.
 interface RunRecoveryUndo {
   previewDigest: string;
   includeAlsoChanged: boolean;

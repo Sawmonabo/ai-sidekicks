@@ -38,7 +38,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::writer::test_file::test_session_id;
 
-use super::{UndoFiles, UndoPoint, UndoSource, UndoSteps, run_undo};
+use super::{UndoError, UndoFiles, UndoPoint, UndoSource, UndoSteps, run_undo};
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::service::undo::reach::UndoReach;
@@ -389,7 +389,7 @@ impl UndoSteps for RecordingSteps {
     fn read_outcome(
         &self,
         identity: RestoreIdentity,
-    ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, QueueError>> {
+    ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, UndoError>> {
         async move { Ok(lock(&self.saved).get(&identity).cloned()) }.boxed()
     }
 

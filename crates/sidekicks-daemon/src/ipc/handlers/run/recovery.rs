@@ -515,14 +515,19 @@ fn refusal(error: RecoveryDecisionError) -> DomainError {
 }
 
 fn undo_failure(error: UndoError) -> DomainError {
-    if matches!(
+    // An earlier undo refused this request before admission. The caller can
+    // show the cause immediately without following an uncertain recovery.
+    let code = if matches!(error, UndoError::EarlierUndo) {
+        error.refusal_code()
+    } else if matches!(
         error,
         UndoError::Unfinished(_) | UndoError::HelperUnavailable(_)
     ) {
-        DomainError::new(error.to_string(), RefusalCode::AgentRunRecoveryFailed).with_source(error)
+        RefusalCode::AgentRunRecoveryFailed
     } else {
-        failed(error)
-    }
+        return failed(error);
+    };
+    DomainError::new(error.to_string(), code).with_source(error)
 }
 
 fn failed(error: impl Into<Box<dyn Error + Send + Sync>>) -> DomainError {

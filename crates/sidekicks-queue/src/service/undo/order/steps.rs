@@ -47,7 +47,7 @@ pub(super) trait UndoSteps: Sync {
     fn read_outcome(
         &self,
         identity: RestoreIdentity,
-    ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, QueueError>>;
+    ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, UndoError>>;
 
     fn finish<'a>(
         &'a self,
@@ -184,37 +184,34 @@ impl UndoSteps for UndoService {
     fn read_outcome(
         &self,
         identity: RestoreIdentity,
-    ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, QueueError>> {
+    ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, UndoError>> {
         async move {
             let session_id = identity.session_id;
-            let saved = self
+            let (saved, waits_for_files) = self
                 .queue
                 .pool
                 .read(ReadLength::Short, move |reader| {
                     let receipt = identity.read(reader)?;
-                    if matches!(receipt, RestoreReceipt::Proceed | RestoreReceipt::Reserved)
-                        && identity.waits_for_files(reader)?
-                    {
-                        return Err(QueueError::from(DomainError::new(
-                            "An earlier undo in this session hasn’t finished",
-                            RefusalCode::SessionRestoreFailed,
-                        )));
-                    }
-                    Ok(receipt)
+                    let waits_for_files =
+                        matches!(receipt, RestoreReceipt::Proceed | RestoreReceipt::Reserved)
+                            && identity.waits_for_files(reader)?;
+                    Ok::<_, QueueError>((receipt, waits_for_files))
                 })
                 .await?;
+            if waits_for_files {
+                return Err(UndoError::EarlierUndo);
+            }
+            let refused = |words| {
+                UndoError::Record(DomainError::new(words, RefusalCode::SessionRestoreFailed).into())
+            };
             match saved {
                 RestoreReceipt::Finished(outcome) => Ok(Some(*outcome)),
-                RestoreReceipt::Conflict => Err(DomainError::new(
-                    "This request doesn’t match the original undo",
-                    RefusalCode::SessionRestoreFailed,
-                )
-                .into()),
-                RestoreReceipt::AwaitingHelper => Err(DomainError::new(
-                    "The Sidekick’s undo is still unconfirmed",
-                    RefusalCode::SessionRestoreFailed,
-                )
-                .into()),
+                RestoreReceipt::Conflict => {
+                    Err(refused("This request doesn’t match the original undo"))
+                }
+                RestoreReceipt::AwaitingHelper => {
+                    Err(refused("The Sidekick’s undo is still unconfirmed"))
+                }
                 RestoreReceipt::Pending => Ok(None),
                 RestoreReceipt::Proceed | RestoreReceipt::Reserved => {
                     self.queue.refuse_unchangeable(session_id).await?;

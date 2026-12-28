@@ -775,7 +775,12 @@ methods! {
             mutating: true,
             params: AgentRunRecoveryResolveRequest,
             result: AgentRunRecoveryResolveResponse,
-            refusals: [AgentRunNotFound, AgentRunInvalidTransition, AgentRunRecoveryFailed],
+            refusals: [
+                AgentRunNotFound,
+                AgentRunInvalidTransition,
+                AgentRunRecoveryFailed,
+                SessionRestoreFailed,
+            ],
         },
         /// Answers the choice a refused turn waits on.
         AgentRunRefusalChoiceResolve = mutation "agent.run.refusalChoice.resolve" {

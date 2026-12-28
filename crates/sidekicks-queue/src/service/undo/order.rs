@@ -106,6 +106,9 @@ pub enum UndoError {
     /// A files-only undo cannot take over a conversation cut awaiting completion.
     #[error("This request belongs to an unfinished conversation restore")]
     PendingCut,
+    /// A different undo still owns this session's checkpoint files.
+    #[error("An earlier undo in this session hasn’t finished")]
+    EarlierUndo,
     /// The accepted plan remains authoritative until its completion can be saved.
     #[error("Undo was interrupted before its result could be confirmed")]
     Unfinished(#[source] Box<QueueError>),
@@ -159,6 +162,7 @@ impl UndoError {
             Self::HelperUnavailable(_)
             | Self::BringBackScope
             | Self::PendingCut
+            | Self::EarlierUndo
             | Self::Unfinished(_)
             | Self::Files(_)
             | Self::Interrupted(_)
