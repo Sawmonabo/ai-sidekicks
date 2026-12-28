@@ -139,25 +139,24 @@ impl McpInventoryService {
             })
             .transpose()?;
         let root = project.as_ref();
-        let is_plugin = matches!(binding, McpServerBindingRef::Plugin { .. });
-        let execution = (!matches!(binding, McpServerBindingRef::Connector { .. })
-            && (!is_plugin || driver.session_mcp_servers().is_some()))
-        .then(|| placed_root_path(target.working_folder, target.place))
-        .transpose()?;
+        let execution = (!matches!(binding, McpServerBindingRef::Connector { .. }))
+            .then(|| placed_root_path(target.working_folder, target.place))
+            .transpose()?;
         if let Some(working) = &execution {
             if root.is_some_and(|root| root.place != working.place) {
                 return Err("The selected server belongs to another environment.".into());
             }
             context.include(working);
         }
+        let is_plugin = matches!(binding, McpServerBindingRef::Plugin { .. });
         let mut checks = Vec::new();
-        if let Some(working) = execution.as_ref().filter(|_| is_plugin) {
+        if is_plugin && driver.session_mcp_servers().is_some() {
             collect_plugin_checks(
                 &mut checks,
                 binding,
                 account.as_ref(),
                 root,
-                Some(working),
+                execution.as_ref(),
                 true,
             );
         }
