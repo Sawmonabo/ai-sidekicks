@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sidekicks_contracts::git::hosting::{
     GitReviewSubmitRequest, GitReviewSubmitResponse, GitReviewThreadReplyRequest,
-    GitReviewThreadReplyResponse, GitReviewThreadResolveRequest, ReviewNoteFailure,
+    GitReviewThreadReplyResponse, GitReviewThreadResolveRequest, ReviewContext, ReviewNoteFailure,
     ReviewSubmitVerdict,
 };
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
@@ -41,13 +41,10 @@ struct Link {
     url: HostingAddress,
 }
 
-/// Stages a review pinned to the head the person saw, then submits its accepted threads.
-pub(in super::super) async fn submit(
+async fn read_pull(
     host: &GitHosting<'_>,
-    request: &GitReviewSubmitRequest,
-    notes: &[ReviewNote],
-    journal: &impl ReviewJournal,
-) -> Result<GitReviewSubmitResponse, HostingError> {
+    number: ChangeRequestNumber,
+) -> Result<(HostHandle, ReviewedPull), HostingError> {
     #[derive(Deserialize)]
     struct Data {
         repository: Repository,
@@ -70,12 +67,40 @@ pub(in super::super) async fn submit(
         host,
         query,
         json!({
-            "owner":owner, "name":name, "number":request.change_request_number
+            "owner":owner, "name":name, "number":number
         }),
     )
     .await?;
-    let pull = data.repository.pull;
-    if data.viewer.id != request.review_context.viewer_id {
+    Ok((data.viewer.id, data.repository.pull))
+}
+
+/// Read the same request and viewer as review publication, without loading discussions.
+pub(in super::super) async fn reviewed_head(
+    host: &GitHosting<'_>,
+    number: ChangeRequestNumber,
+) -> Result<(GitObjectId, ReviewContext), HostingError> {
+    let (viewer_id, pull) = read_pull(host, number).await?;
+    host.canonical_url(number, &pull.url)?;
+    Ok((
+        pull.head,
+        ReviewContext {
+            request_id: pull.id,
+            viewer_id,
+            base_branch: pull.target,
+            base_commit_id: Some(pull.base),
+        },
+    ))
+}
+
+/// Stages a review pinned to the head the person saw, then submits its accepted threads.
+pub(in super::super) async fn submit(
+    host: &GitHosting<'_>,
+    request: &GitReviewSubmitRequest,
+    notes: &[ReviewNote],
+    journal: &impl ReviewJournal,
+) -> Result<GitReviewSubmitResponse, HostingError> {
+    let (viewer, pull) = read_pull(host, request.change_request_number).await?;
+    if viewer != request.review_context.viewer_id {
         return Err(account_changed());
     }
     if !pull.matches(request) {
@@ -176,7 +201,9 @@ async fn stage(
     let mut drafts = Vec::new();
     let mut failures = Vec::new();
     let add = "mutation($input:AddPullRequestReviewThreadInput!) {
-        result:addPullRequestReviewThread(input:$input) { thread { comments(first:1) { nodes { id } } } }
+        result:addPullRequestReviewThread(input:$input) {
+            thread { comments(first:1) { nodes { id } } }
+        }
     }";
     for note in notes {
         if !matches!(&note.comparison, ReviewNoteComparison::Committed(comparison)

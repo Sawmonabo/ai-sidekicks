@@ -16,6 +16,7 @@ use super::worktree::creation::WorktreeCreationError;
 use super::worktree::creation::fork::ForkWorktree;
 use super::worktree::kept_copy::saved_state::read_tree_head_commit;
 use super::worktree::service::WorktreeServiceError;
+use super::worktree::tree_records::ownership::RegisteredWorktree;
 use crate::wsl::distribution_place;
 
 mod capture;
@@ -114,7 +115,7 @@ pub(crate) enum Installation {
     /// Verify and retain Git objects before reserving a tree.
     Objects,
     /// Materialize a reserved Git worktree.
-    Checkout,
+    Checkout(Box<RegisteredWorktree>),
     /// Create a fresh folder in a plain project.
     Folder,
     /// Add files to a managed chat without replacing its own files.

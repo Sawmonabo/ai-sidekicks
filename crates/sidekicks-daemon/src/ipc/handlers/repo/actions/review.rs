@@ -64,77 +64,49 @@ pub(super) fn register(
             .boxed()
         },
     )?;
-    let service = Arc::clone(actions);
-    builder.register::<GitReviewThreadReply, _>(
-        move |request: GitReviewThreadReplyRequest, _: HandlerContext| {
-            let service = Arc::clone(&service);
-            async move {
-                tokio::spawn(async move {
-                    service
-                        .change(request.session_id, async {
-                            let checkout = service.checkout(request.session_id).await?;
-                            let selected = links::identify(
-                                &request.request_url,
-                                request.change_request_number,
-                            )
-                            .map_err(refusal)?;
-                            let host = links::selected_host(
-                                &service.git,
-                                checkout.folder(),
-                                &service.reads,
-                                request.session_id,
-                                &selected,
-                                true,
-                            )
+    macro_rules! thread_change {
+        ($method:ty, $input:ty, $operation:ident) => {{
+            let service = Arc::clone(actions);
+            builder.register::<$method, _>(move |request: $input, _: HandlerContext| {
+                let service = Arc::clone(&service);
+                async move {
+                    tokio::spawn(async move {
+                        service
+                            .change(request.session_id, async {
+                                let checkout = service.checkout(request.session_id).await?;
+                                let selected = links::identify(
+                                    &request.request_url,
+                                    request.change_request_number,
+                                )
+                                .map_err(refusal)?;
+                                let host = links::selected_host(
+                                    &service.git,
+                                    checkout.folder(),
+                                    &service.reads,
+                                    request.session_id,
+                                    &selected,
+                                    true,
+                                )
+                                .await
+                                .map_err(refusal)?;
+                                let response = host.$operation(&request).await;
+                                service.requests.refresh(checkout.folder(), Some(&selected));
+                                response.map_err(refusal)
+                            })
                             .await
-                            .map_err(refusal)?;
-                            let response = host.reply(&request).await.map_err(refusal)?;
-                            service.requests.refresh(checkout.folder());
-                            Ok(response)
-                        })
-                        .await
-                })
-                .await
-                .map_err(|error| HandlerError::Internal(error.into()))?
-            }
-            .boxed()
-        },
-    )?;
-    let service = Arc::clone(actions);
-    builder.register::<GitReviewThreadResolve, _>(
-        move |request: GitReviewThreadResolveRequest, _: HandlerContext| {
-            let service = Arc::clone(&service);
-            async move {
-                tokio::spawn(async move {
-                    service
-                        .change(request.session_id, async {
-                            let checkout = service.checkout(request.session_id).await?;
-                            let selected = links::identify(
-                                &request.request_url,
-                                request.change_request_number,
-                            )
-                            .map_err(refusal)?;
-                            let host = links::selected_host(
-                                &service.git,
-                                checkout.folder(),
-                                &service.reads,
-                                request.session_id,
-                                &selected,
-                                true,
-                            )
-                            .await
-                            .map_err(refusal)?;
-                            let response = host.resolve(&request).await.map_err(refusal)?;
-                            service.requests.refresh(checkout.folder());
-                            Ok(response)
-                        })
-                        .await
-                })
-                .await
-                .map_err(|error| HandlerError::Internal(error.into()))?
-            }
-            .boxed()
-        },
+                    })
+                    .await
+                    .map_err(|error| HandlerError::Internal(error.into()))?
+                }
+                .boxed()
+            })
+        }};
+    }
+    thread_change!(GitReviewThreadReply, GitReviewThreadReplyRequest, reply)?;
+    thread_change!(
+        GitReviewThreadResolve,
+        GitReviewThreadResolveRequest,
+        resolve
     )?;
     let service = Arc::clone(actions);
     let recovering = Arc::clone(&notes);
@@ -229,7 +201,7 @@ async fn submit(
                 result
             })
     };
-    actions.requests.refresh(checkout.folder());
+    actions.requests.refresh(checkout.folder(), Some(&selected));
     match response {
         Ok(response) => settle(actions, *held, selected, response).await,
         Err(error) => {
@@ -272,7 +244,7 @@ async fn recover(
             .recover(held.request(), held.notes(), receipt)
             .await
             .map_err(refusal)?;
-        actions.requests.refresh(checkout.folder());
+        actions.requests.refresh(checkout.folder(), Some(&selected));
         recovered
     };
     settle(actions, *held, selected, response).await

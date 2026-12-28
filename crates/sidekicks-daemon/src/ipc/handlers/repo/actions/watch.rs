@@ -12,19 +12,16 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitHostKind,
 };
-use sidekicks_contracts::git::links::{RequestCleanup, RequestWatch};
+use sidekicks_contracts::git::links::RequestWatch;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::schema::session_directory::{
-    read_session_state, session_exists_statement,
-};
+use sidekicks_store::database::schema::session_directory::session_exists_statement;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_store::events::session::followers::SessionEventFollowers;
-use sidekicks_store::events::session::ownership::{writable, writable_statement};
+use sidekicks_store::events::session::ownership::writable_statement;
 use sidekicks_workspace::git::actions::{ActionError, Checkout};
 use sidekicks_workspace::git::links::watch::Updates;
 use sidekicks_workspace::git::links::{self, LinkError, PortableLink};
@@ -133,7 +130,7 @@ fn pause(record: &mut PortableLink) {
         record.link.paused = true;
         record.position.grant = None;
     }
-    if record.link.cleanup == RequestCleanup::Remove && record.link.cleanup_result.is_none() {
+    if record.cleanup_pending() {
         record.link.cleanup_result =
             NonEmptyText::new("Worktree kept · Check repository access".into());
     }
@@ -209,24 +206,14 @@ impl Worker {
         let demand = self
             .actions
             .reads
-            .read(ReadLength::Short, |reader| {
-                let mut active = Vec::new();
-                for (session, record) in links::demand(reader)? {
-                    let cleanup = record.link.cleanup == RequestCleanup::Remove
-                        && record.link.cleanup_result.is_none();
-                    if (!record.link.paused || cleanup)
-                        && writable(reader, session)?
-                        && read_session_state(reader, &session)? == Some(SessionState::Active)
-                    {
-                        active.push((session, record));
-                    }
-                }
-                Ok::<_, LinkError>(active)
-            })
+            .read(ReadLength::Short, links::demand)
             .await?;
         let mut next = Watches::with_capacity(demand.len());
         let mut due = Vec::new();
         for (session, record) in demand {
+            if record.link.paused && !record.cleanup_pending() {
+                continue;
+            }
             let key = (session, record.link.request.clone());
             if let Some(prior) = leases.get(&key)
                 && prior.record == record
@@ -304,10 +291,7 @@ impl Worker {
                     if updated != previous {
                         self.persist(session, &previous, &updated, None).await?;
                     }
-                    if detail.state == ChangeRequestState::Merged
-                        && updated.link.cleanup == RequestCleanup::Remove
-                        && updated.link.cleanup_result.is_none()
-                    {
+                    if detail.state == ChangeRequestState::Merged && updated.cleanup_pending() {
                         let _delivery = self.actions.deliveries.acquire(session).await;
                         let _held = self.actions.transition_lock.acquire(session).await;
                         self.actions.require_owner(session).await?;
@@ -370,8 +354,7 @@ impl Worker {
         let request = &updated.link.request;
         let summary = summary(request, &changes);
         if let Some(label) = summary.as_ref()
-            && updated.link.watch == RequestWatch::FollowUp
-            && updated.position.grant.is_some()
+            && updated.active_grant().is_some()
             && !changes.notify_only
             && label.as_str().len() + request.url.0.as_str().len() <= 2048
         {

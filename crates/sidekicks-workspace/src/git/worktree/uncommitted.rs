@@ -19,6 +19,31 @@ pub(crate) enum IgnoredFiles {
     Listed,
 }
 
+/// A single porcelain entry. A rename's source and destination share the same change.
+#[derive(Clone, Copy)]
+pub(in crate::git) enum Change {
+    Tracked { index: u8, working: u8 },
+    Unmerged,
+    Untracked,
+    Ignored,
+}
+
+impl IgnoredFiles {
+    /// Read each name separately, including both ends of a rename.
+    pub(super) const fn status(self) -> [&'static str; 5] {
+        [
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=all",
+            match self {
+                Self::LeftOut => "--ignored=no",
+                Self::Listed => "--ignored=matching",
+            },
+        ]
+    }
+}
+
 /// Lists the paths `git status` reports in `folder`, relative to it: changed, staged, unmerged and
 /// untracked files, each untracked file named on its own, a rename or a copy by both its paths, and
 /// the ignored ones as `ignored` says. Fails as [`GitRunner::run`] does, with `PathText` for a path
@@ -61,55 +86,57 @@ pub(crate) async fn count_changes(
     Ok(count)
 }
 
-/// Visit status paths and their original porcelain fields without decoding file names.
-/// Fails for an incomplete status read or if the visitor refuses an entry.
-pub(crate) async fn visit_changes(
+/// Visit the live index without refreshing it. Fail if a path could have been skipped.
+pub(in crate::git) async fn visit_changes(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
     ignored: IgnoredFiles,
-    mut visit: impl FnMut(&[u8], bool, &[u8]) -> Result<(), GitError>,
+    visit: impl FnMut(&[u8], bool, Change) -> Result<(), GitError>,
 ) -> Result<(), GitError> {
-    let ignored = match ignored {
-        IgnoredFiles::LeftOut => "--ignored=no",
-        IgnoredFiles::Listed => "--ignored=matching",
-    };
     let output = git
-        .run(
-            place,
-            GitCall::live_index_read(
-                folder,
-                &[
-                    "status",
-                    "--porcelain=v2",
-                    "-z",
-                    "--untracked-files=all",
-                    ignored,
-                ],
-            ),
-        )
+        .run(place, GitCall::live_index_read(folder, &ignored.status()))
         .await?;
-    let mut fields = output.stdout.split(|byte| *byte == 0);
+    changes(&output.stdout, visit)
+}
+
+/// Parse a complete status listing. The last field may contain spaces or newlines.
+pub(super) fn changes<'a>(
+    listing: &'a [u8],
+    mut visit: impl FnMut(&'a [u8], bool, Change) -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    if !listing.is_empty() && !listing.ends_with(&[0]) {
+        return Err(malformed("git printed a partial status listing"));
+    }
+    let mut fields =
+        crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes(listing);
     while let Some(field) = fields.next() {
-        // `1` ordinary, `2` renamed or copied (its original path follows in the next field),
-        // `u` unmerged, `?` untracked, `!` ignored; the path is the last of a fixed count of
-        // space-separated parts, so a path holding a space stays whole.
-        let path = match field.first() {
-            Some(b'1') => last_part(field, 9)?,
-            Some(b'2') => {
-                let original = fields
-                    .next()
-                    .ok_or_else(|| malformed("git listed a rename without its original path"))?;
-                visit(original, true, field)?;
-                last_part(field, 10)?
+        let (path, change) = match field {
+            [kind @ (b'1' | b'2'), b' ', index, working, b' ', ..] => {
+                let change = Change::Tracked {
+                    index: *index,
+                    working: *working,
+                };
+                if *kind == b'2' {
+                    let original = fields.next().ok_or_else(|| {
+                        malformed("git listed a rename without its original path")
+                    })?;
+                    visit(original, true, change)?;
+                    (last_part(field, 10)?, change)
+                } else {
+                    (last_part(field, 9)?, change)
+                }
             }
-            Some(b'u') => last_part(field, 11)?,
-            Some(b'?' | b'!') => field.get(2..).ok_or_else(|| {
-                malformed("git listed an untracked or ignored file without its path")
-            })?,
-            Some(_) | None => continue,
+            [b'u', b' ', ..] => (last_part(field, 11)?, Change::Unmerged),
+            [b'?', b' ', path @ ..] => (path, Change::Untracked),
+            [b'!', b' ', path @ ..] => (path, Change::Ignored),
+            [b'#', b' ', ..] => continue,
+            _ => return Err(malformed("git printed an incomplete status entry")),
         };
-        visit(path, false, field)?;
+        if path.is_empty() {
+            return Err(malformed("git omitted a status path"));
+        }
+        visit(path, false, change)?;
     }
     Ok(())
 }

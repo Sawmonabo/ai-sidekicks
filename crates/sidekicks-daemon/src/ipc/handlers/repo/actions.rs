@@ -485,7 +485,7 @@ impl Actions {
                 break;
             }
         }
-        self.requests.refresh(plan.folder());
+        self.requests.refresh(plan.folder(), None);
     }
 }
 

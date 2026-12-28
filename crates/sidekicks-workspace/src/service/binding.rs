@@ -3,7 +3,6 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use sidekicks_contracts::git::hosting::ChangeRequestIdentity;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
@@ -88,12 +87,13 @@ pub(crate) async fn verify_reviewed_checkout(
 }
 
 impl WorkspaceService {
-    /// Require a remote for the exact target repository even if Git already has both objects.
+    /// Recheck the target repository, permanent request, viewer and head both at creation
+    /// and before first use, even when the commit is already in the local checkout.
     async fn request_host<'a>(
         &'a self,
         mount: &'a AttachedMount,
         folder: &'a Path,
-        request: &ChangeRequestIdentity,
+        expected: &SessionRequestHead,
     ) -> Result<GitHosting<'a>, DomainError> {
         let mismatch = || request_refusal("Open the request’s repository");
         if mount.vcs_type != VcsType::Git || mount.managed_session_id.is_some() {
@@ -104,13 +104,25 @@ impl WorkspaceService {
             mount.place.as_ref(),
             folder,
             &self.reads,
-            request,
+            &expected.request,
         )
         .await
         .map_err(host_failure)?;
         host.comparison_remote()
             .await
             .map_err(|error| mismatch().with_source(error))?;
+        let (head, context) = host
+            .reviewed_head(expected.request.number)
+            .await
+            .map_err(host_failure)?;
+        if head != expected.head_commit_id
+            || context.request_id != expected.review_context.request_id
+            || context.viewer_id != expected.review_context.viewer_id
+        {
+            return Err(request_refusal(
+                "Request or account changed · Open the latest review",
+            ));
+        }
         Ok(host)
     }
 
@@ -124,22 +136,7 @@ impl WorkspaceService {
     ) -> Result<(), WorkspaceServiceError> {
         let mount = self.require_attached_mount(repo_mount_id).await?;
         let (_, folder) = self.resolve_binding(&mount, None).await?;
-        let host = self
-            .request_host(&mount, &folder, &expected.request)
-            .await?;
-        let detail = host
-            .detail(expected.request.number)
-            .await
-            .map_err(host_failure)?;
-        if detail.url != expected.request.url
-            || detail.head_commit_id != expected.head_commit_id
-            || detail.review_context.request_id != expected.review_context.request_id
-            || detail.review_context.viewer_id != expected.review_context.viewer_id
-        {
-            return Err(
-                request_refusal("Request or account changed · Open the latest review").into(),
-            );
-        }
+        self.request_host(&mount, &folder, expected).await?;
         if mode == ExecutionMode::BoundRoot {
             verify_reviewed_checkout(
                 &self.resolver.git,
@@ -154,7 +151,7 @@ impl WorkspaceService {
     }
 
     /// Resolve the live head again when the first run actually prepares its workspace.
-    /// Only the host's comparison can supply fetch targets, including commits from forks.
+    /// Fetch only the reverified head, including commits from forks.
     pub(crate) async fn load_request_head(
         &self,
         repo_mount_id: RepoMountId,
@@ -162,21 +159,11 @@ impl WorkspaceService {
     ) -> Result<(), WorkspaceServiceError> {
         let mount = self.require_attached_mount(repo_mount_id).await?;
         let (_, folder) = self.resolve_binding(&mount, None).await?;
-        let host = self
-            .request_host(&mount, &folder, &expected.request)
-            .await?;
-        if host.viewer().await.map_err(host_failure)? != expected.review_context.viewer_id {
-            return Err(request_refusal("Account changed · Open the latest review").into());
-        }
-        let pair = host
-            .comparison(expected.request.number)
+        self.request_host(&mount, &folder, expected)
+            .await?
+            .ensure_objects(&[&expected.head_commit_id])
             .await
             .map_err(host_failure)?;
-        if pair.head.commit != expected.head_commit_id
-            || pair.request_url.as_ref() != Some(&expected.request.url)
-        {
-            return Err(request_refusal("Request changed · Open the latest review").into());
-        }
         Ok(())
     }
 

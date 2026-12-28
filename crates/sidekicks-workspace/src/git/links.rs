@@ -19,7 +19,9 @@ use sidekicks_contracts::git::local::GitSettledPayload;
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -29,19 +31,51 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, json_list_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
+use sidekicks_store::events::session::ownership::writable_sql;
 
 use super::process::GitRunner;
 use super::process::hosting::{GitHosting, HostingError};
 
 pub mod watch;
 
-/// Forward relationships, both reverse lookups and the active watch set.
-pub const GIT_LINKS_STATEMENT_CAPACITY: usize = 5;
+/// Forward and reverse relationships, historical receipts, active demand and grant lookup.
+pub const GIT_LINKS_STATEMENT_CAPACITY: usize = 6;
+
+static ACTIVE_LINKS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT link.session_id, link.record FROM session_request_links AS link
+         JOIN sessions AS owner ON owner.id=link.session_id
+         WHERE link.demanded=1 AND owner.state='{}' AND {}",
+        <&'static str>::from(SessionState::Active),
+        writable_sql("link.session_id")
+    )
+});
+
+static BY_GRANT: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} AND link.session_id=?1 AND json_extract(link.record,'$.position.grant')=?2",
+        *ACTIVE_LINKS
+    )
+});
 
 static BY_SESSION: LazyLock<String> =
     LazyLock::new(|| projection("session_id = ?1", "session_id = ?1"));
 const OPENED_NUMBER: &str = "json_extract(payload, '$.requestNumber') = ?1";
 static BY_REQUEST: LazyLock<String> = LazyLock::new(|| projection(OPENED_NUMBER, "url = ?2"));
+// Opening receipts contain the host's verified canonical page. A later explicit choice
+// takes precedence, including when a session removed the link before retirement.
+static OTHER_SESSION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "WITH candidates AS ({})
+         SELECT 1 FROM candidates WHERE session_id<>?3
+         GROUP BY session_id
+         HAVING COALESCE(
+             MAX(CASE WHEN explicit THEN json_extract(payload,'$.linked') END),
+             MAX(json_extract(payload,'$.requestUrl')=?2 COLLATE NOCASE))
+         LIMIT 1",
+        *BY_REQUEST
+    )
+});
 static BY_NUMBER: LazyLock<String> = LazyLock::new(|| {
     projection(
         OPENED_NUMBER,
@@ -124,6 +158,25 @@ impl PortableLink {
             merged_head: None,
             cleanup_tree: None,
         }
+    }
+
+    /// Only a currently consented link can authorize an automatic follow-up.
+    pub fn active_grant(&self) -> Option<QueueItemId> {
+        if self.linked
+            && self.link.watch == RequestWatch::FollowUp
+            && !self.link.paused
+            && !self.link.merged
+            && self.viewer.is_some()
+        {
+            self.position.grant
+        } else {
+            None
+        }
+    }
+
+    /// A paused watch can still have independently authorized cleanup.
+    pub fn cleanup_pending(&self) -> bool {
+        self.link.cleanup == RequestCleanup::Remove && self.link.cleanup_result.is_none()
     }
 
     /// A settled request stops delivery. Only a confirmed merge can justify cleanup.
@@ -247,6 +300,21 @@ pub fn sessions(
         .map_or_else(Vec::new, |group| group.session_ids))
 }
 
+/// Refuse retirement if another session linked the same request after the idle check.
+pub fn require_only_session(session: SessionId, request: &ChangeRequestIdentity) -> WriteStatement {
+    WriteStatement {
+        sql: OTHER_SESSION.as_str().into(),
+        bindings: StatementBindings::Positional(vec![
+            i64::try_from(request.number.get())
+                .expect("safe request number")
+                .into(),
+            request.url.0.as_str().to_owned().into(),
+            session.to_string().into(),
+        ]),
+        expected_row_count: Some(0),
+    }
+}
+
 /// Group results by canonical page before folding explicit choices, so unlinking one number
 /// never masks a request in another repository. Fails if SQLite cannot read the projection.
 pub fn matching_sessions(
@@ -294,14 +362,28 @@ pub fn matching_sessions(
 
 /// Read only explicit background demand. Plain links and opening events never start a reader.
 pub fn demand(reader: &Connection) -> Result<Vec<(SessionId, PortableLink)>, LinkError> {
-    let mut statement = reader.prepare_cached(
-        "SELECT session_id, record FROM session_request_links WHERE demanded = 1",
-    )?;
+    let mut statement = reader.prepare_cached(&ACTIVE_LINKS)?;
     let rows = statement.query_map([], |row| {
         let session = text_column(row, 0, |text| SessionId::new(&text))?;
         Ok((session, stored(row, 1)?))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// A grant belongs to one explicit watch. Never reconstruct authority from opening
+/// events, an inactive session, a former owner or an ambiguous grant.
+pub fn current_watch(
+    reader: &Connection,
+    session: SessionId,
+    grant: QueueItemId,
+) -> rusqlite::Result<Option<PortableLink>> {
+    let mut statement = reader.prepare_cached(&BY_GRANT)?;
+    let mut rows = statement.query([session.to_string(), grant.to_string()])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let record: PortableLink = stored(row, 1)?;
+    Ok((rows.next()?.is_none() && record.active_grant() == Some(grant)).then_some(record))
 }
 
 /// Insert the implicit starting state when a person first changes a link.

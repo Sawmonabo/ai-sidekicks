@@ -147,11 +147,21 @@ impl Readers {
         let _ = self.links.send((session, request.clone()));
     }
 
-    /// Invalidate both depths for everyone working in the folder where a write just finished.
-    pub(super) fn refresh(&self, (place, root): (Option<&Place>, &Path)) {
+    /// Refresh the checkout and its affected direct readers. A hosted review has an exact
+    /// target. A local or provider action may have changed any request in this environment.
+    pub(super) fn refresh(
+        &self,
+        (place, root): (Option<&Place>, &Path),
+        target: Option<&ChangeRequestIdentity>,
+    ) {
         for (key, reader) in lock(&self.readers).iter() {
             if key.place.as_ref() == place
                 && key.root.as_deref().is_none_or(|checkout| checkout == root)
+                && key
+                    .request
+                    .as_ref()
+                    .zip(target)
+                    .is_none_or(|(request, selected)| request == selected)
                 && let Some(reader) = reader.upgrade()
             {
                 reader.changed.send_modify(|version| *version += 1);
@@ -315,6 +325,21 @@ impl Subscription {
         self.reader = Some(reader);
     }
 
+    // A lagged subscriber rereads all local choices. Otherwise only the current session or
+    // another session linked to this exact request can change what the pane shows.
+    fn link_update(
+        &mut self,
+        update: Result<(SessionId, ChangeRequestIdentity), broadcast::error::RecvError>,
+    ) {
+        if let Ok((session, request)) = update
+            && session != self.request.session_id
+            && self.request.request.as_ref() != Some(&request)
+        {
+            return;
+        }
+        self.seen = 0;
+    }
+
     async fn emission(&self, frame: ChangeRequestFrame) -> ChangeRequestFrame {
         let ChangeRequestFrame::Full {
             requests,
@@ -404,12 +429,7 @@ impl Feed for Subscription {
                             () = self.wake.notified(), if !limited => true,
                             _ = changed.changed() => continue,
                             update = self.links.recv() => {
-                                if let Ok((session,request)) = update
-                                    && session != self.request.session_id
-                                    && self.request.request.as_ref() != Some(&request) {
-                                    continue;
-                                }
-                                self.seen = 0;
+                                self.link_update(update);
                                 continue;
                             }
                         }
@@ -422,9 +442,7 @@ impl Feed for Subscription {
                     tokio::select! {
                         () = self.wake.notified() => true,
                         update = self.links.recv() => {
-                            if update.is_err() || update.is_ok_and(|(session,_)|session == self.request.session_id) {
-                                self.seen = 0;
-                            }
+                            self.link_update(update);
                             continue;
                         }
                     }
@@ -452,8 +470,20 @@ impl Latest {
         let version = *reader.changed.borrow();
         let invalidated = version != self.applied;
         let now = Instant::now();
+        // A failed handoff wakes the other readers. A fresh check may bypass a successful
+        // frame's lifetime, but must wait for the same retry as every other subscriber.
+        let failed = match &self.frame {
+            ChangeRequestFrame::Full {
+                last_read_failed_at,
+                ..
+            }
+            | ChangeRequestFrame::Summary {
+                last_read_failed_at,
+                ..
+            } => last_read_failed_at.is_some(),
+        };
         if self.limited_until.is_some_and(|until| until > now)
-            || (!refresh && !invalidated && now < self.refresh_at)
+            || ((!refresh || failed) && !invalidated && now < self.refresh_at)
         {
             return None;
         }
@@ -532,7 +562,7 @@ impl Latest {
                 last_read_failed_at,
             } => {
                 let branch = host.branch().await?.ok_or(HostingError::NotAvailable)?;
-                if let Some(rows) = host.refresh(&branch, &mut self.cache).await? {
+                if let Some(rows) = host.refresh(&branch, viewer, &mut self.cache).await? {
                     *requests = rows;
                 }
                 *host_kind = Some(host.kind());

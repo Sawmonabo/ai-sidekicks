@@ -20,9 +20,10 @@ use crate::git::cat_file::{
     CatFileAnswerError, ObjectAnswer, object_lines, read_batch_check_answers,
 };
 use crate::git::process::version::GitFeature;
-use crate::git::process::{GitCall, GitError, GitRunner};
-use crate::git::turn_snapshot::capture::ObjectFormat;
+use crate::git::process::{GitCall, GitError, GitRunner, background_read};
+use crate::git::turn_snapshot::capture::{INDEX_COPY_GUARDS, ObjectFormat};
 use crate::git::turn_snapshot::capture_folder::{git_folder_argument, in_git_folder};
+use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
 /// Why the objects an index names, or the ones an objects folder lacks, could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -46,6 +47,58 @@ pub enum IndexObjectsError {
     /// The objects asked are of two widths, so no one repository holds them all.
     #[error("the objects asked are of two object formats")]
     TwoObjectFormats,
+}
+
+/// A replace ref must not substitute another object for the one the index names.
+pub(in crate::git) fn frozen_object_read(folder: &Path, arguments: &[&str]) -> Vec<OsString> {
+    let mut call = background_read(folder, &USE_REPLACE_REFS_PIN);
+    call.extend(arguments.iter().map(OsString::from));
+    call
+}
+
+/// Commands rebuilding a private index must not inherit a stat cache or sparse rules
+/// from the live checkout. Both comparisons and restoration use exact stage entries.
+pub(in crate::git) fn scratch_index_call(root: &Path, args: &[&str]) -> GitCall {
+    let mut options = INDEX_COPY_GUARDS.to_vec();
+    options.extend([
+        "-c",
+        "core.ignoreStat=false",
+        "-c",
+        "core.sparseCheckout=false",
+    ]);
+    options.extend_from_slice(args);
+    GitCall::read(frozen_object_read(root, &options)).with_environment("GIT_ALLOW_PROTOCOL", "")
+}
+
+/// Read exact index entries including skip-worktree and assume-unchanged. No optional
+/// index write or network fetch is permitted even when Git expands a sparse index.
+pub(in crate::git) fn flagged_entries(root: &Path) -> GitCall {
+    GitCall::read(background_read(root, &["ls-files", "--stage", "-v", "-z"]))
+        .with_environment("GIT_ALLOW_PROTOCOL", "")
+}
+
+/// The flags and plain stage entry from a flagged listing.
+pub(in crate::git) struct FlaggedEntry<'a> {
+    pub(in crate::git) skipped: bool,
+    pub(in crate::git) assumed: bool,
+    pub(in crate::git) entry: &'a [u8],
+}
+
+/// A lowercase tag marks assume-unchanged. A missing path tagged S can be sparse.
+pub(in crate::git) fn flagged_entry(field: &[u8]) -> Option<FlaggedEntry<'_>> {
+    let [
+        flag @ (b'H' | b'M' | b'm' | b'h' | b'S' | b's'),
+        b' ',
+        entry @ ..,
+    ] = field
+    else {
+        return None;
+    };
+    Some(FlaggedEntry {
+        skipped: flag.eq_ignore_ascii_case(&b'S'),
+        assumed: flag.is_ascii_lowercase(),
+        entry,
+    })
 }
 
 /// One entry of an `ls-files --stage` listing, `<mode> <object> <stage>\t<path>`, borrowed from it.

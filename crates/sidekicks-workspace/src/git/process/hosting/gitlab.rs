@@ -115,6 +115,17 @@ pub(super) async fn viewer(host: &GitHosting<'_>) -> Result<HostHandle, HostingE
     Ok(handle(user.id))
 }
 
+/// Use the live branch SHA, even when GitLab has not rebuilt the diff yet.
+pub(super) async fn reviewed_head(
+    host: &GitHosting<'_>,
+    number: ChangeRequestNumber,
+) -> Result<(GitObjectId, ReviewContext), HostingError> {
+    let viewer: User = host.api("GET", "user", None).await?;
+    let request = read(host, number).await?;
+    let context = request.context(viewer.id);
+    Ok((request.sha, context))
+}
+
 async fn version(host: &GitHosting<'_>) -> Result<Version, HostingError> {
     #[derive(Deserialize)]
     struct Server {

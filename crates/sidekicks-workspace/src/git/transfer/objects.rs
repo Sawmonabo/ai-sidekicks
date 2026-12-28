@@ -13,11 +13,13 @@ use sidekicks_std::file::clone_or_copy::{CopyPolicy, CopyRoot};
 
 use super::{PACK, TransferError, files};
 use crate::git::cat_file::object_lines;
-use crate::git::index_objects::read_stage_entry;
+use crate::git::index_objects::{
+    flagged_entries, flagged_entry, frozen_object_read, read_stage_entry, scratch_index_call,
+};
 use crate::git::process::{GitCall, GitRunner, read_git_common_folder};
 use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::command_capture::before_images::{BeforeImage, BeforeImages};
-use crate::git::worktree::kept_copy::saved_state::{frozen_object_read, pointed_lfs_object};
+use crate::git::worktree::kept_copy::saved_state::pointed_lfs_object;
 
 pub(super) type Index = BTreeMap<FilesystemPath, Option<(GitObjectId, bool)>>;
 
@@ -34,12 +36,7 @@ pub(super) fn command(root: &Path, args: &[&str]) -> GitCall {
 }
 
 pub(super) async fn index(git: &GitRunner, root: &Path) -> Result<Vec<u8>, TransferError> {
-    let answer = git
-        .run(
-            None,
-            command(root, &["ls-files", "--stage", "-z", "--full-name"]),
-        )
-        .await?;
+    let answer = git.run(None, flagged_entries(root)).await?;
     if !answer.stderr.is_empty() {
         return Err(TransferError::Invalid);
     }
@@ -52,7 +49,8 @@ pub(super) fn parse_index(listing: &[u8]) -> Result<Index, TransferError> {
         return Err(TransferError::Invalid);
     }
     for row in split_nul_terminated_listing_bytes(listing) {
-        let entry = read_stage_entry(row).ok_or(TransferError::Invalid)?;
+        let row = flagged_entry(row).ok_or(TransferError::Invalid)?;
+        let entry = read_stage_entry(row.entry).ok_or(TransferError::Invalid)?;
         if entry.stage != 0 || !matches!(entry.mode, "100644" | "100755") {
             return Err(TransferError::Unsupported);
         }
@@ -71,6 +69,56 @@ pub(super) fn parse_index(listing: &[u8]) -> Result<Index, TransferError> {
         }
     }
     Ok(paths)
+}
+
+// Rebuild only a private index. Feed Git the validated stage records, then put back
+// the flags that keep sparse absences and assume-unchanged entries out of status.
+pub(super) async fn write_index(
+    git: &GitRunner,
+    root: &Path,
+    index: &Path,
+    listing: &[u8],
+) -> Result<(), TransferError> {
+    let mut entries = Vec::with_capacity(listing.len());
+    let mut skipped = Vec::new();
+    let mut assumed = Vec::new();
+    for row in split_nul_terminated_listing_bytes(listing) {
+        let row = flagged_entry(row).ok_or(TransferError::Invalid)?;
+        entries.extend_from_slice(row.entry);
+        entries.push(0);
+        if row.skipped || row.assumed {
+            let entry = read_stage_entry(row.entry).ok_or(TransferError::Invalid)?;
+            if row.skipped {
+                skipped.extend_from_slice(entry.path);
+                skipped.push(0);
+            }
+            if row.assumed {
+                assumed.extend_from_slice(entry.path);
+                assumed.push(0);
+            }
+        }
+    }
+    let call =
+        |args: &[&str]| scratch_index_call(root, args).with_environment("GIT_INDEX_FILE", index);
+    let create = if entries.is_empty() {
+        call(&["read-tree", "--empty"])
+    } else {
+        call(&["update-index", "-z", "--index-info"]).with_input(entries)
+    };
+    git.run(None, create).await?;
+    for (flag, names) in [
+        ("--skip-worktree", skipped),
+        ("--assume-unchanged", assumed),
+    ] {
+        if !names.is_empty() {
+            git.run(
+                None,
+                call(&["update-index", flag, "-z", "--stdin"]).with_input(names),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn blobs(

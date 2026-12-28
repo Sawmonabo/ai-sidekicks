@@ -26,7 +26,7 @@ use super::{NO_PENDING_DISCARD, WorktreeCleanupError};
 use crate::folder::canonical_path::live_folder_key;
 use crate::git::diff::checkout_head;
 use crate::git::links::{self, LinkError, PortableLink};
-use crate::git::operations::{MERGE_HEAD, REBASE_FOLDER_NAMES};
+use crate::git::operations::record_busy;
 use crate::git::process::GitRunner;
 use crate::git::process::hosting::GitHosting;
 use crate::git::worktree::creation::disk;
@@ -40,7 +40,7 @@ use crate::git::worktree::removal::{
 use crate::git::worktree::risks::{has_new_work, setup_digest};
 use crate::git::worktree::rows::{WorktreeRow, is_standing, standing_worktree_state_predicate};
 use crate::git::worktree::tree_records::ownership::RegisteredWorktree;
-use crate::wsl::{join, live_entry_kind};
+use crate::wsl::{Request, Work, distribution_place};
 
 // A queued move still needs its exact tree even before a session starts using that folder.
 // Check once before the disk reads, then again in the retirement's transaction.
@@ -287,6 +287,7 @@ impl WorktreeService {
             ));
         }
         let mut transactional_prelude = outcome(session, record, "Worktree retired · Branch kept");
+        transactional_prelude.push(links::require_only_session(session, &record.link.request));
         transactional_prelude.push(WriteStatement {
             sql: PENDING_USE.into(),
             bindings: StatementBindings::Positional(vec![
@@ -325,27 +326,12 @@ pub(super) async fn still_clean(
     {
         return Ok(false);
     }
-    for marker in [
-        MERGE_HEAD,
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "sequencer",
-        "BISECT_LOG",
-        "BISECT_START",
-        "index.lock",
-        "HEAD.lock",
-        "locked",
-    ]
-    .into_iter()
-    .chain(REBASE_FOLDER_NAMES)
-    {
-        if live_entry_kind(git, place, &join(place, &source.record, marker))
+    let busy = if let Some(guest) = distribution_place(place) {
+        git.guest_read::<bool>(guest, &Request(Work::RecordBusy(source.record.clone())))
             .await
-            .map_err(WorktreeCleanupError::Record)?
-            .is_some()
-        {
-            return Ok(false);
-        }
+    } else {
+        record_busy(&source.record).await
     }
-    Ok(true)
+    .map_err(WorktreeCleanupError::Record)?;
+    Ok(!busy)
 }

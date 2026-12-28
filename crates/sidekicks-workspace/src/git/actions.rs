@@ -16,8 +16,9 @@ use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::{NonEmptyText, TextError};
 use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 
+use crate::git::index_objects::flagged_entries;
 use crate::git::process::hosting::HostingError;
-use crate::git::process::{GitCall, GitError, background_read, in_folder};
+use crate::git::process::{GitCall, GitError, in_folder};
 use crate::working_folder::WorkingFolderReadError;
 
 mod branch;
@@ -218,10 +219,7 @@ impl Checkout {
         self.git
             .run_by_entry(
                 self.place.as_ref(),
-                GitCall::read(background_read(
-                    &self.root,
-                    &["ls-files", "--stage", "-v", "-z"],
-                )),
+                flagged_entries(&self.root),
                 0,
                 |entry| {
                     digest.update([0]);

@@ -146,8 +146,16 @@ impl ShellTable {
             _released: released,
         };
         for (session_id, waiting) in opening {
-            if self.is_session_outside(session_id, &folder_key).await {
+            if self
+                .is_session_outside(session_id, &folder_key, action)
+                .await
+            {
                 continue;
+            }
+            if action == FolderAction::RequireIdle {
+                return Err(FolderShellsCloseError::ProcessesNotEnded(
+                    io::ErrorKind::ResourceBusy.into(),
+                ));
             }
             for mut waiting in waiting {
                 while waiting.changed().await.is_ok() {}
@@ -171,7 +179,10 @@ impl ShellTable {
             } else {
                 let is_closing = lock(&shell.closing).is_some();
                 inside.contains(&shell.terminal_id)
-                    || (is_closing && !self.is_session_outside(shell.session_id, &folder_key).await)
+                    || (is_closing
+                        && !self
+                            .is_session_outside(shell.session_id, &folder_key, action)
+                            .await)
             };
             if is_inside {
                 picked.push(shell);
@@ -247,23 +258,32 @@ impl ShellTable {
 
     // Whether the session works outside the folder whose key is `folder_key`: `false` for a
     // session whose folder cannot be read, so its open is waited for.
-    async fn is_session_outside(&self, session_id: SessionId, folder_key: &Path) -> bool {
+    async fn is_session_outside(
+        &self,
+        session_id: SessionId,
+        folder_key: &Path,
+        action: FolderAction,
+    ) -> bool {
         let Ok(session) = (self.shared.deps.read_working_folder)(session_id).await else {
             return false;
         };
         let Some(working_folder) = session.working_folder else {
             return true;
         };
-        match folder_key_with_spawner(
-            self.shared.deps.terminals.spawner(),
-            session.place.as_ref(),
-            &working_folder,
-        )
-        .await
-        {
-            Ok(key) => !is_contained_within(&key, folder_key),
-            Err(_) => false,
-        }
+        let spawner = self.shared.deps.terminals.spawner();
+        let place = session.place.as_ref();
+        let key = match action {
+            FolderAction::Close => folder_key_with_spawner(spawner, place, &working_folder)
+                .await
+                .ok(),
+            FolderAction::RequireIdle => {
+                live_folder_key_with_spawner(spawner, place, &working_folder)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+        };
+        key.is_some_and(|key| !is_contained_within(&key, folder_key))
     }
 }
 

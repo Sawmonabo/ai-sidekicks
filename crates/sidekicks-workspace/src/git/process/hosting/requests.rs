@@ -85,7 +85,8 @@ impl GitHosting<'_> {
             rows.sort_by_key(|row| request_order(row.state, row.number));
             return Ok(rows);
         }
-        self.refresh(branch, &mut SummaryCache::default())
+        let viewer = self.viewer().await?;
+        self.refresh(branch, &viewer, &mut SummaryCache::default())
             .await?
             .ok_or(HostingError::Refused)
     }
@@ -94,6 +95,7 @@ impl GitHosting<'_> {
     pub async fn refresh(
         &self,
         branch: &str,
+        viewer: &HostHandle,
         cache: &mut SummaryCache,
     ) -> Result<Option<Vec<ChangeRequestSummary>>, HostingError> {
         let (host, project) = self.address();
@@ -116,8 +118,7 @@ impl GitHosting<'_> {
             self.project_path(&format!("{suffix}?{}", query.finish()))
         };
         let endpoint = format!("{host}/{path}");
-        let viewer = self.viewer().await?;
-        let tag = if cache.endpoint == endpoint && cache.viewer.as_ref() == Some(&viewer) {
+        let tag = if cache.endpoint == endpoint && cache.viewer.as_ref() == Some(viewer) {
             cache.tag.as_deref()
         } else {
             self.require_account().await?;
@@ -154,7 +155,7 @@ impl GitHosting<'_> {
         };
         summaries.sort_by_key(|row| request_order(row.state, row.number));
         cache.endpoint = endpoint;
-        cache.viewer = Some(viewer);
+        cache.viewer = Some(viewer.clone());
         // Mergeability settles asynchronously and need not change a list validator.
         cache.tag = if summaries
             .iter()

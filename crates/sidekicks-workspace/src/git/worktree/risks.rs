@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::artifacts::ingest::ARTIFACT_CHUNK_MAX_BYTES;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::worktree::lifecycle::WorktreeRemovalRisks;
@@ -20,7 +21,9 @@ use sidekicks_std::file::bounded_read::read_within_ceiling;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader, duplex};
 
 use crate::git::diff::compare_index_entries;
-use crate::git::index_objects::read_stage_entry;
+use crate::git::index_objects::{
+    flagged_entries, flagged_entry, frozen_object_read, read_stage_entry,
+};
 use crate::git::process::{
     GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRead, GitRunner, background_read,
 };
@@ -28,17 +31,14 @@ use crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes;
 use crate::git::turn_snapshot::capture_steps::UNRESOLVED_NAME_EXIT_CODE;
 use crate::git::worktree::copies::{self, Task};
 use crate::git::worktree::put_back::placement::Payload;
-use crate::git::worktree::reads::{commit_count, malformed, read_linked_tree_record};
+use crate::git::worktree::reads::{
+    commit_count, malformed, read_current_branch, read_linked_tree_record,
+};
+use crate::git::worktree::uncommitted::{Change, IgnoredFiles, changes};
 use crate::git::{GITLINK_MODE, is_checkout_path};
 use crate::wsl::distribution_place;
 
-const STATUS: &[&str] = &[
-    "status",
-    "--porcelain=v1",
-    "-z",
-    "--ignored=matching",
-    "--untracked-files=all",
-];
+const STATUS: &[&str] = &IgnoredFiles::Listed.status();
 // Bound both the scratch index input and its separate set of skipped names.
 const INDEX_BATCH_BYTES: usize = 8 * ARTIFACT_CHUNK_MAX_BYTES;
 
@@ -101,7 +101,7 @@ pub(crate) async fn read_removal_risks(
         uncommitted_file_count: SafeInt::from_usize(files.uncommitted),
         ignored_file_count: SafeInt::from_usize(files.ignored),
         has_submodule_data: files.has_submodule_data,
-        unpushed_commit_count: read_unpushed_commit_count(git, place, folder).await?,
+        unpushed_commit_count: read_unpushed_commit_count(git, place, folder, None).await?,
         occupying_session_ids,
     })
 }
@@ -126,7 +126,7 @@ pub(super) async fn setup_digest(
     selected_digest(git, place, folder, checkout).await
 }
 
-/// Bind the checkout bytes to Git's raw staged names, modes, stages and
+/// Bind the checkout bytes to Git's raw staged names, flags, modes, stages and
 /// object IDs, including split indexes and conflict resolution history.
 /// Stream large indexes. A failed Git read never authorizes deletion. Return
 /// no digest when the linked record has its own submodule stores.
@@ -139,7 +139,7 @@ pub(super) async fn selected_digest(
     if linked_modules(git, folder, RiskRead::Retired).await? {
         return Ok(None);
     }
-    let unpushed = read_unpushed_commit_count(git, place, folder).await?;
+    let unpushed = read_unpushed_commit_count(git, place, folder, None).await?;
     let head = git
         .run(
             place,
@@ -150,7 +150,14 @@ pub(super) async fn selected_digest(
     digest.update(checkout);
     digest.update(unpushed.get().to_le_bytes());
     digest.update(head.stdout);
-    for args in [STATUS, &["ls-files", "--stage", "--resolve-undo", "-z"]] {
+    if let Some(branch) = read_current_branch(git, place, folder).await? {
+        digest.update(branch);
+    }
+    digest.update([0]);
+    for args in [
+        STATUS,
+        &["ls-files", "--stage", "--resolve-undo", "-v", "-z"],
+    ] {
         let mut entries = Sha256::new();
         git.run_by_entry(
             place,
@@ -178,7 +185,10 @@ pub(super) async fn has_new_work(
     Ok(files.uncommitted > 0
         || files.ignored > 0
         || files.has_submodule_data
-        || read_unpushed_commit_count(git, place, folder).await?.get() > 0)
+        || read_unpushed_commit_count(git, place, folder, None)
+            .await?
+            .get()
+            > 0)
 }
 
 /// Whether a plain removal would discard work or move a session.
@@ -218,33 +228,24 @@ pub(super) async fn local_file_risks(
     let status = git.run(None, call).await?;
     let mut files = FileRisks::default();
     let mut counted = HashSet::new();
-    let mut fields = split_nul_terminated_listing_bytes(&status.stdout);
-    while let Some(field) = fields.next() {
-        let [x, y, b' ', path @ ..] = field else {
-            return Err(malformed("git printed an incomplete status entry"));
-        };
-        if (*x, *y) == (b'!', b'!') {
-            files.ignored += 1;
-        } else {
-            files.uncommitted += 1;
-            if *x != b'?' {
-                counted.insert(path);
-            }
-            // A rename or copy has one changed destination and a second field for its source.
-            if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C')) && fields.next().is_none() {
-                return Err(malformed("git listed a rename or copy without its source"));
+    changes(&status.stdout, |path, original, change| {
+        if !original {
+            match change {
+                Change::Ignored => files.ignored += 1,
+                Change::Untracked => files.uncommitted += 1,
+                Change::Tracked { .. } | Change::Unmerged => {
+                    files.uncommitted += 1;
+                    counted.insert(path);
+                }
             }
         }
-    }
-    if matches!(read, RiskRead::Retired) && !status.stdout.is_empty() {
+        Ok(())
+    })?;
+    if matches!(read, RiskRead::Retired) && (files.uncommitted > 0 || files.ignored > 0) {
         return Ok(files);
     }
     files.has_submodule_data = linked_modules(git, folder, read).await?;
-    let call = GitCall::read(background_read(
-        folder,
-        &["ls-files", "--stage", "-v", "-z"],
-    ))
-    .with_environment("GIT_ALLOW_PROTOCOL", "");
+    let call = flagged_entries(folder);
     // Pause the listing while comparing each batch. A sparse checkout can have more
     // skipped names than fit in a single Git input, but ordinary entries need no storage.
     let (stream, sink) = duplex(ARTIFACT_CHUNK_MAX_BYTES);
@@ -337,13 +338,11 @@ impl IndexChecks {
         counted: &HashSet<&[u8]>,
         has_submodule_data: bool,
     ) -> Result<(), GitError> {
-        let [flag, b' ', entry @ ..] = field else {
-            return Err(malformed("git omitted an index flag"));
-        };
-        match flag {
-            b'H' | b'M' | b'm' if !entry.starts_with(GITLINK_MODE.as_bytes()) => return Ok(()),
-            b'H' | b'M' | b'm' | b'h' | b'S' | b's' => {}
-            _ => return Err(malformed("git printed an unknown index flag")),
+        let flagged =
+            flagged_entry(field).ok_or_else(|| malformed("git printed an unknown index flag"))?;
+        let entry = flagged.entry;
+        if !flagged.assumed && !flagged.skipped && !entry.starts_with(GITLINK_MODE.as_bytes()) {
+            return Ok(());
         }
         let staged = read_stage_entry(entry).ok_or_else(|| malformed("invalid git index entry"))?;
         // A clean parent index says nothing about ignored files or local objects
@@ -363,7 +362,7 @@ impl IndexChecks {
         if counted.contains(staged.path) {
             return Ok(());
         }
-        if matches!(flag, b'S' | b's') {
+        if flagged.skipped {
             self.skipped.insert(staged.path.to_vec());
         }
         self.entries.extend_from_slice(entry);
@@ -373,14 +372,15 @@ impl IndexChecks {
     }
 
     async fn apply(
-        self,
+        mut self,
         git: &GitRunner,
         folder: &Path,
         files: &mut FileRisks,
     ) -> Result<(), GitError> {
         if !self.gitlinks.is_empty() {
+            let links = std::mem::take(&mut self.gitlinks);
             files.has_submodule_data = read_within_ceiling(folder, move |root| {
-                for path in self.gitlinks {
+                for path in links {
                     if populated(root, &path)? {
                         return Ok(true);
                     }
@@ -390,6 +390,19 @@ impl IndexChecks {
             .await
             .map_err(GitError::Read)?;
         }
+        self.changes(git, folder, |_, _| {
+            files.uncommitted += 1;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn changes(
+        self,
+        git: &GitRunner,
+        folder: &Path,
+        mut visit: impl FnMut(&[u8], bool) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
         if self.entries.is_empty() {
             return Ok(());
         }
@@ -399,28 +412,58 @@ impl IndexChecks {
             let path = fields
                 .next()
                 .ok_or_else(|| malformed("git omitted a changed path"))?;
-            // Missing skip-worktree paths are normal in a sparse checkout.
             if change != b"D" || !self.skipped.contains(path) {
-                files.uncommitted += 1;
+                visit(path, change == b"D")?;
             }
         }
         Ok(())
     }
 }
 
-// The commits `HEAD` reaches that no remote-tracking branch does, none on an unborn branch, which
-// holds no commit.
-async fn read_unpushed_commit_count(
+/// Compare entries suppressed by index flags against working bytes, skipping expected
+/// sparse absences. A failed comparison cannot authorize a transfer.
+pub(in crate::git) async fn hidden_changes(
+    git: &GitRunner,
+    folder: &Path,
+    listing: &[u8],
+    mut visit: impl FnMut(&[u8], bool) -> Result<(), GitError>,
+) -> Result<(), GitError> {
+    let mut checks = IndexChecks::default();
+    let counted = HashSet::new();
+    for field in split_nul_terminated_listing_bytes(listing) {
+        if checks.bytes + field.len() + 1 > INDEX_BATCH_BYTES {
+            std::mem::take(&mut checks)
+                .changes(git, folder, &mut visit)
+                .await?;
+        }
+        checks.include(field, &counted, true)?;
+    }
+    checks.changes(git, folder, visit).await
+}
+
+/// The commits the selected tip reaches that no remote-tracking branch does.
+/// An unborn HEAD holds no commits. A pinned commit must still be available.
+pub(in crate::git) async fn read_unpushed_commit_count(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
+    tip: Option<&GitObjectId>,
 ) -> Result<SafeInt<0>, RemovalRiskReadError> {
-    let count_call = GitCall::read(background_read(
-        folder,
-        &["rev-list", "--count", "HEAD", "--not", "--remotes"],
-    ));
+    let args = [
+        "rev-list",
+        "--count",
+        tip.map_or("HEAD", GitObjectId::as_str),
+        "--not",
+        "--remotes",
+    ];
+    let count_call = if tip.is_some() {
+        GitCall::read(frozen_object_read(folder, &args)).with_environment("GIT_ALLOW_PROTOCOL", "")
+    } else {
+        GitCall::read(background_read(folder, &args))
+    };
     let unpushed = match git.run(place, count_call).await {
         Ok(unpushed) => unpushed,
+        Err(failure) if tip.is_some() => return Err(failure.into()),
         Err(failure) => {
             // Asked only after the count failed, so a tree with commits pays no second call.
             let head_call = GitCall::read(background_read(

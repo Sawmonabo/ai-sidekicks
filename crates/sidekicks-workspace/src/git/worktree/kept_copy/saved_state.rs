@@ -27,13 +27,12 @@ use crate::git::cat_file::{
     BlobRequest, CatFileAnswerError, LONGEST_BLOB_FRAME_BYTES, ObjectAnswer, ObjectType,
     object_lines, read_batch_check_answers, read_blob_batch, read_commit_refs,
 };
-use crate::git::index_objects::read_stage_entry;
+use crate::git::index_objects::{frozen_object_read, read_stage_entry};
 use crate::git::operations::MERGE_HEAD;
-use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner, background_read};
+use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitRunner};
 use crate::git::turn_snapshot::capture::INDEX_COPY_GUARDS;
 use crate::git::turn_snapshot::capture_steps::DiffTreeReadError;
 use crate::git::turn_snapshot::command_capture::{RawChange, TreeChange, read_raw_change};
-use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 use crate::git::worktree::flush::FolderWrites;
 use crate::git::worktree::kept_copy::identity::ChildFolderIdentity;
 use crate::git::worktree::kept_copy::pins::{KeptPin, KeptWorktreePins};
@@ -122,13 +121,6 @@ pub(crate) enum SavedStateError {
 fn at(path: &Path) -> impl FnOnce(io::Error) -> SavedStateError {
     let path = path.to_path_buf();
     move |source| SavedStateError::File { path, source }
-}
-
-/// A replace ref must not substitute another object for the one the kept index needs.
-pub(crate) fn frozen_object_read(folder: &Path, arguments: &[&str]) -> Vec<OsString> {
-    let mut call = background_read(folder, &USE_REPLACE_REFS_PIN);
-    call.extend(arguments.iter().map(OsString::from));
-    call
 }
 
 /// HEAD's commit and branch, and `ORIG_HEAD`, as git reads them in the tree.

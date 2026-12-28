@@ -142,7 +142,7 @@ impl Finished {
         let place = target.place.as_ref();
         let git = actions.git.clone().running_guests_only();
         source.verify_bound(&git, place).await?;
-        actions.requests.refresh((place, &target.folder));
+        actions.requests.refresh((place, &target.folder), None);
         let Some(kind) = self.create else {
             return Ok(());
         };

@@ -21,9 +21,9 @@ use super::disk::{self, Task};
 use super::ownership::MadeTree;
 use super::rebuild::{find_listed_tree, is_rebuild_leftover};
 use crate::git::GIT_ENTRY_NAME;
-use crate::git::process::{GitCall, GitRunner, background_read, in_folder, read_git_common_folder};
+use crate::git::index_objects::frozen_object_read;
+use crate::git::process::{GitCall, GitRunner, in_folder, read_git_common_folder};
 use crate::git::turn_snapshot::capture_steps::INDEX_LOCK_SUFFIX;
-use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 use crate::git::worktree::reads::{
     BRANCH_REF_PREFIX, LinkedTreeRecordError, RECORD_LOCK_FILE_NAME, UpstreamDistanceRead,
     read_record_git_file, read_record_named_by, read_ref_heads,
@@ -340,9 +340,7 @@ async fn check_index(
             ][..],
             &["ls-files", "--unmerged", "--resolve-undo", "-z"][..],
         ] {
-            let mut command = background_read(repository, &USE_REPLACE_REFS_PIN);
-            command.extend(args.iter().map(std::ffi::OsString::from));
-            let call = GitCall::read(command)
+            let call = GitCall::read(frozen_object_read(repository, args))
                 .with_environment("GIT_DIR", record)
                 .with_environment("GIT_COMMON_DIR", common)
                 .with_environment("GIT_WORK_TREE", repository);

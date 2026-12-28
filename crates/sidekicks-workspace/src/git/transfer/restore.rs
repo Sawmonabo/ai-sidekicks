@@ -29,6 +29,7 @@ use crate::git::worktree::flush::FolderWrites;
 use crate::git::worktree::kept_copy::saved_state::{lfs_object_path, lfs_store};
 use crate::git::worktree::reads::read_tree_git_folder;
 use crate::git::worktree::tree_records::INDEX_FILE_NAME;
+use crate::git::worktree::tree_records::ownership::{RegisteredWorktree, link_facts};
 
 pub(super) const RECEIPT: &str = "workspace-receipt";
 
@@ -67,10 +68,12 @@ pub(super) async fn apply(
         }
         return verify_objects(git, target, payload, &inventory).await;
     }
-    let checkout = matches!(action, Installation::Checkout);
-    if inventory.head.is_some() != checkout {
-        return Err(TransferError::Invalid);
-    }
+    let registered = match (&action, &inventory.head) {
+        (Installation::Checkout(registered), Some(head)) => Some((registered.as_ref(), head)),
+        (Installation::Folder | Installation::Chat, None) => None,
+        _ => return Err(TransferError::Invalid),
+    };
+    let checkout = registered.is_some();
     let own_folder = matches!(action, Installation::Folder);
     let chat = matches!(action, Installation::Chat);
     let payload = payload.to_owned();
@@ -82,11 +85,12 @@ pub(super) async fn apply(
     let Some(mut installation) = setup else {
         return Ok(());
     };
-    let mut index = objects::Index::new();
-    if checkout {
-        let listing = files::read(&installation.payload, INDEX).await?;
-        index = objects::parse_index(&listing)?;
-    }
+    let listing = if checkout {
+        files::read(&installation.payload, INDEX).await?
+    } else {
+        Vec::new()
+    };
+    let mut index = objects::parse_index(&listing)?;
     let mut by_object: BTreeMap<GitObjectId, Vec<WorkingFile>> = BTreeMap::new();
     let mut literal = Vec::new();
     let mut seen = BTreeSet::new();
@@ -120,9 +124,8 @@ pub(super) async fn apply(
             Ok::<_, TransferError>(installation)
         })
         .await??;
-        if let Some(head) = &inventory.head {
-            let listing = files::read(&installation.payload, INDEX).await?;
-            installation.index(git, head, listing, true).await?;
+        if let Some((owner, head)) = registered {
+            installation.index(git, owner, head, &listing, true).await?;
         }
         return tokio::task::spawn_blocking(move || installation.undo(own_folder)).await?;
     }
@@ -173,9 +176,10 @@ pub(super) async fn apply(
         })
     })
     .await??;
-    if let Some(head) = &inventory.head {
-        let listing = files::read(&installation.payload, INDEX).await?;
-        installation.index(git, head, listing, false).await?;
+    if let Some((owner, head)) = registered {
+        installation
+            .index(git, owner, head, &listing, false)
+            .await?;
     }
     Ok(())
 }
@@ -305,17 +309,19 @@ impl InstallationFiles {
     async fn index(
         &mut self,
         git: &GitRunner,
+        owner: &RegisteredWorktree,
         head: &GitObjectId,
-        listing: Vec<u8>,
+        listing: &[u8],
         abort: bool,
     ) -> Result<(), TransferError> {
         if destination_head(git, None, &self.target).await? != *head {
             return Err(TransferError::Conflict);
         }
         let record = read_tree_git_folder(git, None, &self.target).await?;
+        owner.require_record(&record).await?;
+        owner.registration.require_checkout(&self.target)?;
         let path = record.join(INDEX_FILE_NAME);
-        let current =
-            crate::git::worktree::tree_records::ownership::link_facts(&record, INDEX_FILE_NAME)?;
+        let current = link_facts(&record, INDEX_FILE_NAME)?;
         if current != self.receipt.index {
             return Err(TransferError::Conflict);
         }
@@ -325,16 +331,12 @@ impl InstallationFiles {
             }
             let scratch = tempfile::tempdir_in(&record)?;
             let index = scratch.path().join(INDEX_FILE_NAME);
-            let call = if listing.is_empty() {
-                objects::command(&self.target, &["read-tree", "--empty"])
-            } else {
-                objects::command(&self.target, &["update-index", "-z", "--index-info"])
-                    .with_input(listing.clone())
-            }
-            .with_environment("GIT_INDEX_FILE", &index);
-            git.run(None, call).await?;
+            objects::write_index(git, &self.target, &index, listing).await?;
+            owner.require_record(&record).await?;
+            owner.registration.require_checkout(&self.target)?;
             rename_without_replacing(&index, &path)?;
-            self.receipt.index = Some(sidekicks_platforms::file_facts(&path)?);
+            self.receipt.index =
+                Some(link_facts(&record, INDEX_FILE_NAME)?.ok_or(TransferError::Conflict)?);
             self.receipt.write(&self.receipt_path)?;
             scratch.close()?;
         }
@@ -342,6 +344,8 @@ impl InstallationFiles {
             return Err(TransferError::Conflict);
         }
         if abort && let Some(facts) = current {
+            owner.require_record(&record).await?;
+            owner.registration.require_checkout(&self.target)?;
             CopyRoot::open(&record)?.remove_copy(&path, facts)?;
             self.receipt.index = None;
             self.receipt.write(&self.receipt_path)?;

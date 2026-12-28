@@ -87,6 +87,7 @@ pub(crate) enum Work {
     Check(PathBuf),
     Key(PathBuf),
     Kind(PathBuf),
+    RecordBusy(PathBuf),
     Admit {
         anchor: PathBuf,
         vcs_type: VcsType,
@@ -220,6 +221,12 @@ pub async fn serve(
             require_absolute(&path)?;
             stream
                 .reply(&crate::folder::canonical_path::canonical_folder_path(&path).await?)
+                .await
+        }
+        Work::RecordBusy(path) => {
+            require_absolute(&path)?;
+            stream
+                .reply(&crate::git::operations::record_busy(&path).await?)
                 .await
         }
         Work::Kind(path) => {

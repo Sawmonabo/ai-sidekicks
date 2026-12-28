@@ -371,8 +371,7 @@ impl Actions {
                     if previous.link.merged || detail.state != ChangeRequestState::Open {
                         return Err(unavailable("Request no longer open"));
                     }
-                    if previous.link.cleanup == RequestCleanup::Remove
-                        && previous.link.cleanup_result.is_none()
+                    if previous.cleanup_pending()
                         && previous.viewer.as_ref() != Some(&detail.review_context.viewer_id)
                     {
                         return Err(unavailable(
@@ -457,7 +456,7 @@ impl Actions {
                 input.action,
             )
             .await;
-        self.requests.refresh(checkout.folder());
+        self.requests.refresh(checkout.folder(), Some(&request));
         let detail = result.map_err(refusal)?;
         self.record_settlement(session, &request, &detail).await?;
         Ok(detail)

@@ -6,7 +6,6 @@ use std::sync::{Arc, Weak};
 
 use sidekicks_contracts::canonical_json::digest_canonical_json;
 use sidekicks_contracts::git::hosting::GitHostKind;
-use sidekicks_contracts::git::links::RequestWatch;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
@@ -42,10 +41,10 @@ impl SessionMessageService {
         updated: &PortableLink,
         text: String,
     ) -> Result<(), HandlerError> {
-        let Some(id) = active_grant(previous) else {
+        let Some(id) = previous.active_grant() else {
             return Err(HandlerError::Canceled);
         };
-        if active_grant(updated) != Some(id)
+        if updated.active_grant() != Some(id)
             || previous.viewer != updated.viewer
             || previous.link.request != updated.link.request
             || previous.position == updated.position
@@ -183,17 +182,7 @@ impl SessionMessageService {
         self.directory
             .pool
             .read(ReadLength::Short, move |reader| {
-                let snapshot = reader.unchecked_transaction()?;
-                if !writable(&snapshot, session)?
-                    || read_session_state(&snapshot, &session)? != Some(SessionState::Active)
-                {
-                    return Ok(None);
-                }
-                let records = links::portable(&snapshot, session)
-                    .map_err(|error| SessionSendError::Internal(Box::new(error)))?;
-                Ok(records
-                    .into_iter()
-                    .find(|record| active_grant(record) == Some(grant)))
+                links::current_watch(reader, session, grant).map_err(SessionSendError::from)
             })
             .await
     }
@@ -258,19 +247,6 @@ impl SessionMessageService {
             }
         }
         Ok(())
-    }
-}
-
-fn active_grant(record: &PortableLink) -> Option<QueueItemId> {
-    if record.linked
-        && record.link.watch == RequestWatch::FollowUp
-        && !record.link.paused
-        && !record.link.merged
-        && record.viewer.is_some()
-    {
-        record.position.grant
-    } else {
-        None
     }
 }
 

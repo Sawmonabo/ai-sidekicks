@@ -341,7 +341,9 @@ pub fn first_send_guard(
               WHERE lead.sequence = @sequence AND session.state = @active
                 AND (@agent IS NULL OR lead.agent_id = @agent)
                 AND (@enqueue OR NOT EXISTS (SELECT 1 FROM runs WHERE session_id = @session_id))
-                AND NOT EXISTS (SELECT 1 FROM session_convert_requests WHERE session_id = @session_id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM session_convert_requests WHERE session_id = @session_id
+                )
                 AND json_extract(agent.pending_switch, '$.switchId') IS @switch
                 AND CASE WHEN @enqueue AND @level IS NOT NULL
                                AND session.scratch_for_definition_id IS NOT NULL
@@ -349,7 +351,8 @@ pub fn first_send_guard(
                          ELSE COALESCE(session.requested_permission_level, session.permission_level)
                     END = COALESCE(@level, draft.permission_level)
                 AND controls.session_mode = COALESCE(@mode, draft.session_mode)
-                AND (NOT @enqueue OR (NOT draft.directory_required AND draft.request_head IS NULL) OR (
+                AND (NOT @enqueue
+                  OR (NOT draft.directory_required AND draft.request_head IS NULL) OR (
                     session.pending_working_folder IS NULL AND EXISTS (
                         SELECT 1 FROM ({}) AS folder
                         JOIN workspaces AS workspace ON workspace.id = folder.workspace_id

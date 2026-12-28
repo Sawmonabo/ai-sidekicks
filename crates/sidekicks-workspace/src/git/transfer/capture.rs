@@ -23,14 +23,22 @@ use super::{
     objects,
 };
 use crate::git::GIT_ENTRY_NAME;
-use crate::git::process::GitRunner;
-use crate::git::worktree::reads::{commit_count, malformed, parse_number};
-use crate::git::worktree::uncommitted::{IgnoredFiles, visit_changes};
+use crate::git::process::{GitError, GitRunner};
+use crate::git::worktree::risks::{hidden_changes, read_unpushed_commit_count};
+use crate::git::worktree::uncommitted::{Change, IgnoredFiles, visit_changes};
 
 pub(super) struct Scan {
     pub(super) preview: WorkspaceTransferPreview,
     head: Option<GitObjectId>,
     index: Vec<u8>,
+    can_capture: bool,
+}
+
+fn path_of(name: &[u8]) -> Result<FilesystemPath, GitError> {
+    let path =
+        std::str::from_utf8(name).map_err(|error| GitError::PathText(io::Error::other(error)))?;
+    FilesystemPath::new(path.to_owned())
+        .map_err(|error| GitError::PathText(io::Error::other(error)))
 }
 
 pub(super) async fn scan(
@@ -38,19 +46,13 @@ pub(super) async fn scan(
     root: &Path,
     is_git: bool,
 ) -> Result<Scan, TransferError> {
+    let mut can_capture = true;
     let (head, index, local_commits, mut entries) = if is_git {
         let head = destination_head(git, None, root).await?;
         let index = objects::index(git, root).await?;
-        let counts = git
-            .run(
-                None,
-                objects::command(
-                    root,
-                    &["rev-list", "--count", head.as_str(), "--not", "--remotes"],
-                ),
-            )
-            .await?;
-        let count = parse_number(counts.stdout.trim_ascii())?;
+        let count = read_unpushed_commit_count(git, None, root, Some(&head))
+            .await
+            .map_err(io::Error::other)?;
         let mut names = BTreeMap::new();
         visit_changes(
             git,
@@ -58,43 +60,54 @@ pub(super) async fn scan(
             root,
             IgnoredFiles::Listed,
             |name, original, row| {
-                let path = std::str::from_utf8(name).map_err(|error| {
-                    crate::git::process::GitError::PathText(io::Error::other(error))
-                })?;
-                let key = FilesystemPath::new(path.to_owned()).map_err(|error| {
-                    crate::git::process::GitError::PathText(io::Error::other(error))
-                })?;
-                if original && row.get(2..4).is_some_and(|xy| xy.contains(&b'C')) {
+                let key = path_of(name)?;
+                if original
+                    && matches!(
+                        row,
+                        Change::Tracked { index: b'C', .. } | Change::Tracked { working: b'C', .. }
+                    )
+                {
                     return Ok(());
                 }
                 let entry = names.entry(key.clone()).or_insert_with(|| new_entry(key));
-                match row.first() {
-                    Some(b'?' | b'!') => {
-                        entry.ignored = row[0] == b'!' || path.ends_with('/');
+                match row {
+                    Change::Ignored | Change::Untracked => {
+                        entry.ignored =
+                            matches!(row, Change::Ignored) || entry.path.as_str().ends_with('/');
                         entry.untracked = !entry.ignored;
                     }
-                    Some(b'1' | b'2') => {
-                        let xy = row
-                            .get(2..4)
-                            .ok_or_else(|| malformed("incomplete change"))?;
-                        entry.staged |= xy[0] != b'.';
-                        entry.unstaged |= xy[1] != b'.';
-                        entry.deleted |= original || xy.contains(&b'D');
+                    Change::Tracked { index, working } => {
+                        // Intent-to-add has no staged blob to restore. Never turn it into
+                        // a staged empty file on the receiving computer.
+                        can_capture &= !(index == b'.' && working == b'A');
+                        entry.staged |= index != b'.';
+                        entry.unstaged |= working != b'.';
+                        entry.deleted |= original || index == b'D' || working == b'D';
                     }
-                    _ => {
-                        return Err(malformed(
-                            "resolve conflicts before transferring this checkout",
-                        ));
+                    Change::Unmerged => {
+                        can_capture = false;
+                        entry.staged = true;
+                        entry.unstaged = true;
                     }
                 }
                 Ok(())
             },
         )
         .await?;
+        if can_capture {
+            hidden_changes(git, root, &index, |name, deleted| {
+                let key = path_of(name)?;
+                let entry = names.entry(key.clone()).or_insert_with(|| new_entry(key));
+                entry.unstaged = true;
+                entry.deleted |= deleted;
+                Ok(())
+            })
+            .await?;
+        }
         (
             Some(head),
             index,
-            commit_count(count),
+            count,
             names.into_values().collect::<Vec<_>>(),
         )
     } else {
@@ -166,6 +179,7 @@ pub(super) async fn scan(
         preview,
         index,
         head,
+        can_capture,
     })
 }
 
@@ -241,7 +255,11 @@ pub(super) async fn freeze(
         preview,
         head,
         index,
+        can_capture,
     } = scan(git, root, is_git).await?;
+    if !can_capture {
+        return Err(TransferError::Unsupported);
+    }
     if preview.revision != selection.revision {
         return Err(TransferError::Changed);
     }

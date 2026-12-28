@@ -18,6 +18,7 @@ use super::{
     CreateWorktreeInput, ForkWorktree, MadeTree, NameCollision, WorktreeCreator,
     WorktreeNameRequest,
 };
+use crate::git::process::GitRunner;
 use crate::git::transfer::{self, Installation, PreparedWorkspace, TransferError};
 use crate::git::worktree::creation::disk::ClaimedCheckout;
 use crate::git::worktree::creation::ownership::require_repository;
@@ -25,9 +26,34 @@ use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::naming::WorktreeName;
 use crate::git::worktree::rows::{AttachedMountRow, CreationBase, CreationWrite};
 use crate::git::worktree::service::WorktreeServiceError;
+use crate::git::worktree::tree_records::ownership::RegisteredWorktree;
 use crate::service::checkout::CheckoutOwner;
 
 impl ForkWorktree {
+    async fn transfer_files(
+        &self,
+        git: &GitRunner,
+        payload: &Path,
+        abort: bool,
+    ) -> Result<(), TransferError> {
+        self.require_current(git).await?;
+        let registered = RegisteredWorktree {
+            common: self.mount.common.clone().ok_or(TransferError::Conflict)?,
+            registration: self.tree.claim.registration.clone(),
+        };
+        transfer::install(
+            git,
+            self.mount.place.as_ref(),
+            payload,
+            self.folder(),
+            Installation::Checkout(Box::new(registered)),
+            abort,
+        )
+        .await?;
+        self.require_current(git).await?;
+        Ok(())
+    }
+
     /// Return the exact registration admitted by this transfer, never an ordinary fork's.
     pub(crate) fn transfer_owner(
         &self,
@@ -102,18 +128,8 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             .transfer_tree(mount, session_id, transfer_id, head, false)
             .await?
             .ok_or(TransferError::Conflict)?;
-        pending.require_current(git).await?;
+        pending.transfer_files(git, payload, false).await?;
         let folder = pending.folder().to_owned();
-        transfer::install(
-            git,
-            place.as_ref(),
-            payload,
-            &folder,
-            Installation::Checkout,
-            false,
-        )
-        .await?;
-        pending.require_current(git).await?;
         Ok(PreparedWorkspace {
             folder,
             place,
@@ -156,16 +172,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         else {
             return Ok(());
         };
-        pending.require_current(git).await?;
-        transfer::install(
-            git,
-            place.as_ref(),
-            payload,
-            pending.folder(),
-            Installation::Checkout,
-            true,
-        )
-        .await?;
+        pending.transfer_files(git, payload, true).await?;
         if let Some(error) = self.discard_fork(pending).await.into_iter().next() {
             return Err(io::Error::other(error).into());
         }

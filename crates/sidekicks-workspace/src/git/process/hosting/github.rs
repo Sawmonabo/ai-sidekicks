@@ -27,7 +27,7 @@ mod review;
 
 pub(super) use checks::check_log;
 pub(super) use merge::apply;
-pub(super) use review::{reconcile, reply, resolve, submit};
+pub(super) use review::{reconcile, reply, resolve, reviewed_head, submit};
 
 const SUMMARY: &str = "id number url state isCrossRepository isDraft mergeable reviewDecision";
 const COMMENTS: &str = "id author { login __typename } viewerDidAuthor body createdAt";

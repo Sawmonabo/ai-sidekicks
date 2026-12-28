@@ -7,18 +7,17 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use notify::Watcher;
+use sidekicks_contracts::place::Place;
 
 use super::{
     REMOVAL_END_GRACE, REMOVED_END_REASON, RunningCommand, WorktreeSetupError, WorktreeSetupRunner,
     end_all,
 };
-use crate::folder::canonical_path::folder_key;
+use crate::folder::canonical_path::{folder_key, live_folder_key, stored_folder_key};
 use crate::git::process::GitRunner;
 use crate::git::worktree::path_holds::PathHold;
 use crate::git::worktree::removal::{FolderAction, FolderProcessHold, FolderProcessOwner};
 use crate::trust_envelope::is_contained_within;
-use sidekicks_contracts::place::Place;
-use sidekicks_platforms::DistributionPath;
 
 impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
     /// Ends every running setup command whose tree is `folder` or inside it: each is asked to
@@ -58,17 +57,25 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
         };
         let mut in_folder = Vec::new();
         for step in running {
-            if is_contained_within(
-                &tree_key_of(&self.shared.deps.git, step.place.as_ref(), &step.tree_path).await,
-                &folder_key,
-            ) {
+            let git = &self.shared.deps.git;
+            let place = step.place.as_ref();
+            let key = match action {
+                FolderAction::Close => tree_key_of(git, place, &step.tree_path).await,
+                FolderAction::RequireIdle => live_folder_key(git, place, &step.tree_path)
+                    .await
+                    .map_err(WorktreeSetupError::Folder)?
+                    .ok_or_else(|| {
+                        WorktreeSetupError::Folder(std::io::ErrorKind::NotConnected.into())
+                    })?,
+            };
+            if is_contained_within(&key, &folder_key) {
+                if action == FolderAction::RequireIdle {
+                    return Err(WorktreeSetupError::Folder(
+                        std::io::ErrorKind::ResourceBusy.into(),
+                    ));
+                }
                 in_folder.push(step);
             }
-        }
-        if action == FolderAction::RequireIdle && !in_folder.is_empty() {
-            return Err(WorktreeSetupError::Folder(
-                std::io::ErrorKind::ResourceBusy.into(),
-            ));
         }
         let commands: Vec<Arc<RunningCommand>> = in_folder
             .iter()
@@ -125,14 +132,7 @@ pub(super) async fn tree_key_of(
                 error = &error as &(dyn std::error::Error + 'static),
                 "a setup tree's folder could not be resolved, so it is compared as written"
             );
-            match crate::wsl::distribution_place(place) {
-                Some(distribution) => DistributionPath {
-                    distro: distribution.distro.as_str().to_owned(),
-                    linux_path: tree_path.to_string_lossy().into_owned(),
-                }
-                .windows_path(),
-                None => tree_path.to_path_buf(),
-            }
+            stored_folder_key(place, tree_path)
         }
     }
 }

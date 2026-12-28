@@ -10,7 +10,7 @@ use sidekicks_contracts::git::hosting::{
     ChangeRequestDetail, ChangeRequestIdentity, ChangeRequestState, GitCheckLogReadRequest,
     GitCheckLogReadResponse, GitHostKind, GitReviewSubmitRequest, GitReviewSubmitResponse,
     GitReviewThreadReplyRequest, GitReviewThreadReplyResponse, GitReviewThreadResolveRequest,
-    GitReviewThreadResolveResponse, ResolvedThreadState,
+    GitReviewThreadResolveResponse, ResolvedThreadState, ReviewContext,
 };
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostHandle, HostingAddress};
 use sidekicks_contracts::place::Place;
@@ -545,6 +545,17 @@ impl<'repo> GitHosting<'repo> {
         }
     }
 
+    /// Read only the live commit and permanent identities needed to start a reviewed session.
+    pub(crate) async fn reviewed_head(
+        &self,
+        number: ChangeRequestNumber,
+    ) -> Result<(GitObjectId, ReviewContext), HostingError> {
+        match self.kind {
+            GitHostKind::Github => github::reviewed_head(self, number).await,
+            GitHostKind::Gitlab => gitlab::reviewed_head(self, number).await,
+        }
+    }
+
     /// The host and project path used to scope account-specific reads.
     pub fn repository(&self) -> &str {
         &self.repository
@@ -767,8 +778,18 @@ impl<'repo> GitHosting<'repo> {
                 }
             }
         };
+        self.ensure_objects(&[&pair.base.commit, &pair.head.commit])
+            .await?;
+        Ok(pair)
+    }
+
+    /// Fetch only verified, missing commits, leaving refs and FETCH_HEAD untouched.
+    pub(crate) async fn ensure_objects(
+        &self,
+        commits: &[&GitObjectId],
+    ) -> Result<(), HostingError> {
         let mut missing = Vec::new();
-        for commit in [&pair.base.commit, &pair.head.commit] {
+        for commit in commits {
             let probe = GitCall::read(background_read(
                 self.root,
                 &["cat-file", "-e", commit.as_str()],
@@ -799,7 +820,7 @@ impl<'repo> GitHosting<'repo> {
                 )
                 .await?;
         }
-        Ok(pair)
+        Ok(())
     }
 }
 

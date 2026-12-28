@@ -14,9 +14,8 @@ use sidekicks_contracts::repo::git_reads::{GitObjectId, ProjectFileGap, ProjectF
 use sidekicks_contracts::wire::integer::{SafeInt, canonical_index};
 use sidekicks_contracts::wire::text::TextError;
 
-use super::index_objects::is_zero_object;
-use super::process::{GitCall, GitError, GitRead, GitRunner, background_read, strip_line_end};
-use super::turn_snapshot::capture::INDEX_COPY_GUARDS;
+use super::index_objects::{frozen_object_read, is_zero_object, scratch_index_call};
+use super::process::{GitCall, GitError, GitRead, GitRunner, strip_line_end};
 use super::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
 pub mod branch;
@@ -247,9 +246,7 @@ impl FilePatch {
 
 // Resolve history and read blobs under the same replacement policy as the patches.
 fn pinned_read(root: &Path, arguments: &[&str]) -> GitCall {
-    let mut call = background_read(root, &USE_REPLACE_REFS_PIN);
-    call.extend(arguments.iter().map(std::ffi::OsString::from));
-    GitCall::read(call)
+    GitCall::read(frozen_object_read(root, arguments))
 }
 
 /// Compare selected NUL-delimited stage entries on this disk without their flags or cached
@@ -260,17 +257,7 @@ pub(in crate::git) async fn compare_index_entries(
     entries: Vec<u8>,
 ) -> Result<Vec<u8>, GitError> {
     let scratch = working::Scratch::create().await.map_err(GitError::Read)?;
-    let command = |args: &[&str]| {
-        let mut options = INDEX_COPY_GUARDS.to_vec();
-        options.extend([
-            "-c",
-            "core.ignoreStat=false",
-            "-c",
-            "core.sparseCheckout=false",
-        ]);
-        options.extend_from_slice(args);
-        pinned_read(root, &options).with_environment("GIT_ALLOW_PROTOCOL", "")
-    };
+    let command = |args: &[&str]| scratch_index_call(root, args);
     let run = async |call| {
         let (output, ()) =
             working::run_comparison(git, None, Some(&scratch), call, ((), GitRead::Buffered))
