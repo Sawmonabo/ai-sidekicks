@@ -6,14 +6,16 @@ use std::error::Error;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension as _, named_params, params};
+use garde::Validate as _;
+use rusqlite::{Connection, OptionalExtension as _, named_params};
+use sidekicks_contracts::event::declared_variants::ToolActivityPayload;
 use sidekicks_contracts::event::envelope::HydratedSessionEventContent;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::git::hosting::ChangeRequestIdentity;
 use sidekicks_contracts::git::shared::HostingAddress;
-use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKind};
+use sidekicks_contracts::provider::tool_call::{ToolCallAction, ToolCallActionKind, ToolCallId};
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -22,12 +24,12 @@ use sidekicks_contracts::web_address::WebAddress;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::session_directory::read_session_state;
 use sidekicks_store::database::schema::{COMMAND_ACTION_SQL, SESSION_EVENTS_TABLE};
-use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::followers::SessionEventFollowers;
 use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
 use sidekicks_store::events::session::ownership::{forwarded, writable, writable_statement};
 use sidekicks_store::events::session::read::{
-    DamagedFromSequenceReader, SELECTED_COLUMNS, SessionEventReads, readable_event_sql,
+    DamagedFromSequenceReader, SELECTED_COLUMNS, SessionEventReads, SessionLogReadError,
+    readable_event_sql, session_read_bound,
 };
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 use sidekicks_workspace::git::actions::{Checkout, Settlement};
@@ -64,9 +66,7 @@ struct Command {
 // Only the hosting classifier decides whether a command could open a request.
 static COMMANDS: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT rowid, session_id, run_id, sequence,
-                json_extract(payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}'),
-                json_extract(payload,'$.action.subject')
+        "SELECT rowid, session_id, sequence, run_id, payload
            FROM {SESSION_EVENTS_TABLE} AS event WHERE {predicate}
             AND rowid>?1 AND {readable}
           ORDER BY rowid LIMIT {BATCH}",
@@ -80,54 +80,108 @@ static COMMANDS: LazyLock<String> = LazyLock::new(|| {
 static OUTCOME: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT event.sequence FROM {SESSION_EVENTS_TABLE} AS event
-          WHERE event.session_id=?1 AND event.run_id=?2 AND event.sequence>=?4
+          WHERE event.session_id=@session AND event.run_id=@run AND event.sequence>=@start
             AND event.type IN ('{completed}', '{failed}')
             AND event.historical=0 AND event.joins_sequence IS NULL
-            AND json_valid(event.payload)
-            AND json_extract(event.payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')=?3
             AND {readable}
+            AND json_valid(event.payload)
+            AND json_type(event.payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')='text'
+            AND json_extract(event.payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')=@call
             AND NOT EXISTS (SELECT 1 FROM {SESSION_EVENTS_TABLE} AS opening
-                WHERE opening.session_id=?1 AND opening.run_id=?2
-                  AND opening.type='{invoked}' AND opening.sequence>?4
+                WHERE opening.session_id=@session AND opening.run_id=@run
+                  AND opening.type='{invoked}' AND opening.sequence>@start
                   AND opening.sequence<event.sequence AND json_valid(opening.payload)
-                  AND json_extract(opening.payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')=?3)
+                  AND json_type(opening.payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')='text'
+                  AND json_extract(opening.payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')=@call)
           ORDER BY event.sequence DESC LIMIT 1",
         completed = SessionEventType::AgentToolCallCompleted.as_str(),
         failed = SessionEventType::AgentToolCallFailed.as_str(),
         invoked = SessionEventType::AgentToolCallInvoked.as_str(),
-        readable = outside_skipped_ranges_sql("event")
+        readable = readable_event_sql("event")
     )
 });
 
-fn page(reader: &Connection, after: i64) -> Result<(i64, Vec<Finished>), Failure> {
+fn latest_outcome(
+    reader: &Connection,
+    session: SessionId,
+    run: RunId,
+    call: &ToolCallId,
+    start: i64,
+    bound: i64,
+) -> rusqlite::Result<Option<i64>> {
+    reader
+        .prepare_cached(&OUTCOME)?
+        .query_row(
+            named_params! {
+                "@session": session.text().as_str(),
+                "@run": run.text().as_str(),
+                "@call": call.as_str(),
+                "@start": start,
+                "@read_bound": bound,
+            },
+            |row| row.get(0),
+        )
+        .optional()
+}
+
+fn command_write(action: Option<ToolCallAction>) -> Option<HostingWrite> {
+    let ToolCallAction {
+        kind: ToolCallActionKind::Command,
+        subject: Some(subject),
+        ..
+    } = action?
+    else {
+        return None;
+    };
+    hosting_write(subject.as_str())
+}
+
+fn page(
+    reader: &Connection,
+    damage: &DamagedFromSequenceReader,
+    after: i64,
+) -> Result<(i64, Vec<Finished>), Failure> {
     let mut commands = reader.prepare_cached(&COMMANDS)?;
     let mut rows = commands.query([after])?;
     let mut cursor = after;
     let mut results = Vec::new();
     while let Some(row) = rows.next()? {
+        // Advance even over malformed candidates. Only a database failure retries the page.
         cursor = row.get(0)?;
-        if !matches!(
-            hosting_write(&row.get::<_, String>(5)?),
-            Some(HostingWrite::Create(_))
-        ) {
+        let Ok(id) = row.get_ref(1)?.as_str() else {
+            continue;
+        };
+        let Ok(session) = SessionId::new(id) else {
+            continue;
+        };
+        let start: i64 = row.get(2)?;
+        let bound = session_read_bound(damage, &session, None);
+        if !(0..bound).contains(&start) {
             continue;
         }
-        let Some(call) = row.get::<_, Option<String>>(4)? else {
+        let (Ok(run), Ok(payload)) = (row.get_ref(3)?.as_str(), row.get_ref(4)?.as_bytes()) else {
             continue;
         };
-        let session = text_column(row, 1, |s| SessionId::new(&s))?;
-        let run: String = row.get(2)?;
-        let start: i64 = row.get(3)?;
-        let Some(sequence) = reader
-            .prepare_cached(&OUTCOME)?
-            .query_row(params![session.text().as_str(), run, call, start], |row| {
-                row.get(0)
-            })
-            .optional()?
-        else {
+        let Ok(activity) = serde_json::from_slice::<ToolActivityPayload>(payload) else {
             continue;
         };
-        results.push(Finished { session, sequence });
+        if activity.session_id != session
+            || activity.run_id.text().as_str() != run
+            || activity.validate().is_err()
+        {
+            continue;
+        }
+        let Some(call) = activity.tool_call_id else {
+            continue;
+        };
+        if matches!(
+            command_write(activity.action),
+            Some(HostingWrite::Create(_))
+        ) && let Some(sequence) =
+            latest_outcome(reader, session, activity.run_id, &call, start, bound)?
+        {
+            results.push(Finished { session, sequence });
+        }
     }
     Ok((cursor, results))
 }
@@ -174,15 +228,17 @@ pub(super) fn start(
         let mut rescan = false;
         let mut retry = None;
         while !stop.is_cancelled() {
+            // Restarting between pages would starve commands beyond a full retry queue.
+            let pass_finished = cursor.is_none() && backlog.is_empty();
             let (done, live) = tokio::select! {
                 () = stop.cancelled() => break,
                 Some(done) = receive.recv() => (done, true),
-                () = replay.notified(), if cursor.is_none() => {
+                () = replay.notified(), if pass_finished => {
                     cursor = Some(0);
                     continue;
                 }
                 () = async { if let Some(at) = retry { sleep_until(at).await; } },
-                    if retry.is_some() && backlog.is_empty() => {
+                    if retry.is_some() && pass_finished => {
                     if rescan {
                         cursor = Some(0);
                         delayed.clear();
@@ -193,13 +249,14 @@ pub(super) fn start(
                     retry = None;
                     continue;
                 }
-                () = std::future::ready(()), if !backlog.is_empty() || cursor.is_some() => {
+                () = std::future::ready(()), if !pass_finished => {
                     if let Some(done) = backlog.pop() {
                         (done, false)
                     } else {
                         let after = cursor.take().expect("a recovery page is pending");
-                        let batch = actions.reads.read(ReadLength::Short, move |reader| {
-                            page(reader, after)
+                        let damage = Arc::clone(&actions.damage);
+                        let batch = actions.reads.read(ReadLength::Long, move |reader| {
+                            page(reader, damage.as_ref(), after)
                         }).await;
                         match batch {
                             Ok((next, rows)) => {
@@ -250,6 +307,7 @@ static INVOCATION: LazyLock<String> = LazyLock::new(|| {
             AND sequence=(SELECT sequence FROM {SESSION_EVENTS_TABLE}
                 WHERE session_id=@session AND run_id=@run AND sequence<@sequence
                   AND type='{}' AND json_valid(payload)
+                  AND json_type(payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')='text'
                   AND json_extract(payload,'$.{TOOL_CALL_ID_PAYLOAD_KEY}')=@call
                 ORDER BY sequence DESC LIMIT 1)
             AND historical=0 AND {}",
@@ -314,31 +372,12 @@ impl Finished {
             }
             start.action
         };
-        let Some(ToolCallAction {
-            kind: ToolCallActionKind::Command,
-            subject: Some(subject),
-            ..
-        }) = action
-        else {
-            return Ok(None);
-        };
-        let Some(write) = hosting_write(subject.as_str()) else {
+        let Some(write) = command_write(action) else {
             return Ok(None);
         };
         // A newer close may have arrived while the host was answering the first one.
         if succeeded && matches!(write, HostingWrite::Create(_)) {
-            let latest = reader
-                .prepare_cached(&OUTCOME)?
-                .query_row(
-                    params![
-                        session_text.as_str(),
-                        run.text().as_str(),
-                        call.as_str(),
-                        self.sequence
-                    ],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?;
+            let latest = latest_outcome(reader, session, run, &call, self.sequence, bound)?;
             if latest != Some(self.sequence) {
                 return Ok(None);
             }
@@ -429,6 +468,14 @@ impl Finished {
         match self.settle(actions, live).await {
             Ok(retry) => retry,
             Err(error) => {
+                if error.is::<SessionEventReadError>()
+                    || matches!(
+                        error.downcast_ref::<SessionLogReadError>(),
+                        Some(SessionLogReadError::Malformed(_))
+                    )
+                {
+                    return false;
+                }
                 if let Some(host) = error.downcast_ref::<HostingError>() {
                     return host.is_retryable() || matches!(host, HostingError::Limited { .. });
                 }
