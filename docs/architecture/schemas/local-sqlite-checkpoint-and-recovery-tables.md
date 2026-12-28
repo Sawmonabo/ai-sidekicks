@@ -22,6 +22,9 @@ CREATE TABLE session_checkpoints (
   -- Undo reports missing command, edit and turn captures after a transfer.
   -- These records never authorize restoring a file.
   transferred_work  TEXT CHECK(transferred_work IS NULL OR json_valid(transferred_work)),
+  -- Set on a fork's turn opening only after its private Git ref was copied and verified.
+  -- A later transfer can name the checkout left behind. This grants no file access.
+  fork_snapshot_root TEXT,
   created_at        TEXT NOT NULL,
   UNIQUE (session_id, message_sequence)
 ) STRICT;

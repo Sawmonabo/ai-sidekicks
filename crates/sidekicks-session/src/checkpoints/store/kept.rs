@@ -533,6 +533,30 @@ pub(crate) fn fork_checkpoints(
     damaged: &DamagedFromSequenceReader,
     session_id: SessionId,
 ) -> Result<Vec<StoredCheckpoint>, SupersededTurnsReadError> {
+    let mut points = Vec::new();
+    visit_fork_checkpoints::<SupersededTurnsReadError>(
+        connection,
+        damaged,
+        session_id,
+        || Ok(()),
+        |stored| {
+            points.push(stored);
+            Ok(())
+        },
+    )?;
+    Ok(points)
+}
+
+/// Read visible checkpoints in prompt order, allowing the caller to stop before
+/// retaining each one. Poll even for rows hidden by a rollback. Propagate read,
+/// cancellation and visitor errors immediately.
+pub(crate) fn visit_fork_checkpoints<E: From<SupersededTurnsReadError>>(
+    connection: &Connection,
+    damaged: &DamagedFromSequenceReader,
+    session_id: SessionId,
+    mut check: impl FnMut() -> Result<(), E>,
+    mut visit: impl FnMut(StoredCheckpoint) -> Result<(), E>,
+) -> Result<(), E> {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
             "SELECT * FROM ({CHECKPOINTS_OF_SESSION_SQL}) AS point
@@ -543,17 +567,26 @@ pub(crate) fn fork_checkpoints(
             readable_event_sql("event")
         )
     });
-    let points = connection
-        .prepare_cached(&SQL)?
-        .query_map(
-            named_params! {
-                "@sessionId": session_id.text().as_str(),
-                "@read_bound": session_read_bound(damaged, &session_id, None),
-            },
-            stored_checkpoint_of,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    kept_of(connection, damaged, session_id, points)
+    let mut query = connection
+        .prepare_cached(&SQL)
+        .map_err(SupersededTurnsReadError::from)?;
+    let mut rows = query
+        .query(named_params! {
+            "@sessionId": session_id.text().as_str(),
+            "@read_bound": session_read_bound(damaged, &session_id, None),
+        })
+        .map_err(SupersededTurnsReadError::from)?;
+    let mut kept = kept_filter(connection, damaged, session_id);
+    loop {
+        check()?;
+        let Some(row) = rows.next().map_err(SupersededTurnsReadError::from)? else {
+            return Ok(());
+        };
+        let stored = stored_checkpoint_of(row).map_err(SupersededTurnsReadError::from)?;
+        if kept(&stored.checkpoint)? {
+            visit(stored)?;
+        }
+    }
 }
 
 /// The checkpoint the start of turn `turn_number` of `run_id` wrote in its own write, `None` when
@@ -769,10 +802,24 @@ fn kept_of(
     session_id: SessionId,
     checkpoints: Vec<StoredCheckpoint>,
 ) -> Result<Vec<StoredCheckpoint>, SupersededTurnsReadError> {
-    let mut turns_by_run: HashMap<RunId, SupersededTurns> = HashMap::new();
+    let mut visible = kept_filter(connection, read_damaged_from_sequence, session_id);
     let mut kept = Vec::with_capacity(checkpoints.len());
     for stored in checkpoints {
-        let run_id = stored.checkpoint.run_id;
+        if visible(&stored.checkpoint)? {
+            kept.push(stored);
+        }
+    }
+    Ok(kept)
+}
+
+fn kept_filter(
+    connection: &Connection,
+    read_damaged_from_sequence: impl Fn(&SessionId) -> Option<i64>,
+    session_id: SessionId,
+) -> impl FnMut(&Checkpoint) -> Result<bool, SupersededTurnsReadError> {
+    let mut turns_by_run: HashMap<RunId, SupersededTurns> = HashMap::new();
+    move |checkpoint| {
+        let run_id = checkpoint.run_id;
         let turns = match turns_by_run.entry(run_id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(read_superseded_turns(
@@ -782,11 +829,8 @@ fn kept_of(
                 &run_id,
             )?),
         };
-        if !is_superseded(turns, &stored.checkpoint) {
-            kept.push(stored);
-        }
+        Ok(!is_superseded(turns, checkpoint))
     }
-    Ok(kept)
 }
 
 // Whether a rollback of the checkpoint's run cut its turn away.

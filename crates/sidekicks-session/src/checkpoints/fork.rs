@@ -9,16 +9,18 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, json_list_value};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 use sidekicks_workspace::git::turn_snapshot::folder_work::CaptureHold;
+use sidekicks_workspace::git::turn_snapshot::refs::RunSnapshotPoint;
 use sidekicks_workspace::git::turn_snapshot::source::CheckoutSource;
 use sidekicks_workspace::git::worktree::creation::fork::ForkWorktree;
 use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
 
 use super::copies::{COPIES_LOCK, PendingCopy};
 use super::put_back::{CheckpointFiles, PutBackError};
+use super::shadows::recorded_path;
 use super::store::Checkpoint;
 use super::sweep::forks::PendingFolder;
 use crate::run::checkout::RunCheckout;
@@ -159,9 +161,14 @@ impl CheckpointFiles {
             .await?;
         kept.verify()?;
         for batch in saved.captures {
-            snapshots
+            let turns = snapshots
                 .copy_captures(selected.place.as_ref(), &original, &copied, batch)
                 .await?;
+            if !turns.is_empty() {
+                saved
+                    .statements
+                    .push(copied_turns(fork, &copied.source, turns)?);
+            }
         }
         saved
             .originals
@@ -196,4 +203,38 @@ fn capture(
         session_storage_folder(data, &session),
         jiff::Timestamp::now(),
     )
+}
+
+// A fork has no execution contexts for the runs it inherited. Keep the verified
+// openings in its birth transaction. A nested fork must prove its own copies.
+fn copied_turns(
+    session: SessionId,
+    source: &CheckoutSource,
+    turns: Vec<RunSnapshotPoint>,
+) -> Result<WriteStatement, PutBackError> {
+    let root = recorded_path(&source.checkout_root)?;
+    let mut openings = Vec::with_capacity(turns.len());
+    for point in turns {
+        let RunSnapshotPoint::Turn {
+            run_id,
+            epoch,
+            ordinal,
+        } = point
+        else {
+            return Err(PutBackError::MissingAnchor);
+        };
+        openings.push((run_id, epoch, ordinal));
+    }
+    Ok(WriteStatement {
+        sql: "UPDATE session_checkpoints SET fork_snapshot_root=?
+               WHERE session_id=? AND (run_id,epoch,position) IN
+                 (SELECT value ->> '$[0]', value ->> '$[1]', value ->> '$[2]' FROM json_each(?))"
+            .into(),
+        bindings: StatementBindings::Positional(vec![
+            root.as_str().to_owned().into(),
+            session.to_string().into(),
+            json_list_value(&openings),
+        ]),
+        expected_row_count: Some(openings.len()),
+    })
 }

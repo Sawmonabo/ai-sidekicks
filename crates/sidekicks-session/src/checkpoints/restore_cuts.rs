@@ -228,7 +228,8 @@ fn retirement_sql(selection: &str) -> [String; 4] {
     );
     [
         format!(
-            "UPDATE session_checkpoints SET transferred_work=NULL WHERE checkpoint_id IN ({closed})"
+            "UPDATE session_checkpoints SET transferred_work=NULL, fork_snapshot_root=NULL
+               WHERE checkpoint_id IN ({closed})"
         ),
         format!("DELETE FROM checkpoint_versions WHERE checkpoint_id IN ({closed})"),
         format!("DELETE FROM checkpoint_commands WHERE checkpoint_id IN ({closed})"),

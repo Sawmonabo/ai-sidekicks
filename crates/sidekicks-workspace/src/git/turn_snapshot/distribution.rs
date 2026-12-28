@@ -493,10 +493,10 @@ pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) ->
                     require_absolute(&source.source.execution_root)?;
                     require_absolute(&source.source.checkout_root)?;
                     source.owner_folder = mounted(data, &source.owner_folder)?;
-                    recorder
+                    let turns = recorder
                         .copy_captures(None, &source, &checkout, &batch)
                         .await?;
-                    stream.reply(&()).await
+                    stream.reply(&turns).await
                 }
                 Capture::Command(before, shadows) => {
                     let before = before.as_ref().map(|(tree, files)| (tree, files.as_ref()));

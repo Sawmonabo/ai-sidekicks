@@ -32,8 +32,27 @@ pub struct ForkBatch {
     pub commands: Vec<(GitObjectId, Option<GitObjectId>)>,
 }
 
+impl ForkBatch {
+    fn selected_turns(&self) -> impl Iterator<Item = (RunSnapshotPoint, RunSnapshotPoint)> {
+        self.turns.iter().filter_map(|&(point, run_id)| {
+            let RunSnapshotPoint::Turn { epoch, ordinal, .. } = point else {
+                return None;
+            };
+            Some((
+                point,
+                RunSnapshotPoint::Turn {
+                    run_id,
+                    epoch,
+                    ordinal,
+                },
+            ))
+        })
+    }
+}
+
 impl TurnSnapshotService {
     /// The caller holds both owners through transfer and the child through publication.
+    /// Return only the new turn refs actually published and verified in the fork.
     /// Fail on a changed checkout, unreadable capture or failed publication.
     pub async fn copy_captures(
         &self,
@@ -41,15 +60,27 @@ impl TurnSnapshotService {
         source: &CheckoutCaptureInput,
         target: &CheckoutCaptureInput,
         batch: ForkBatch,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<RunSnapshotPoint>> {
         if let Some(distribution) = distribution_place(place) {
             let mut parent = source.clone();
             parent.owner_folder =
                 wsl::data_relative(self.recorder.git.spawner(), &parent.owner_folder)?;
-            return self
+            let expected: Vec<_> = batch.selected_turns().map(|(_, turn)| turn).collect();
+            let copied: Vec<RunSnapshotPoint> = self
                 .recorder
                 .request_capture(distribution, target, Capture::Fork(Box::new(parent), batch))
-                .await;
+                .await?;
+            // Missing source refs can skip entries but cannot add or reorder them.
+            let mut selected = expected.into_iter();
+            if !copied
+                .iter()
+                .all(|turn| selected.any(|point| point == *turn))
+            {
+                return Err(io::Error::other(
+                    "The fork's copied turns did not match the selection",
+                ));
+            }
+            return Ok(copied);
         }
         self.recorder
             .copy_captures(place, source, target, &batch)
@@ -66,7 +97,7 @@ impl CommandCaptureService {
         source: &CheckoutCaptureInput,
         target: &CheckoutCaptureInput,
         batch: &ForkBatch,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<RunSnapshotPoint>> {
         let lineage = source.lineage_id;
         let invalid = || io::Error::other("The fork's original checkout is unavailable");
         if target.lineage_id != lineage
@@ -104,7 +135,7 @@ impl CommandCaptureService {
         .await?;
         let Some(folder) = parent else {
             if batch.commands.is_empty() {
-                return Ok(());
+                return Ok(Vec::new());
             }
             return Err(invalid());
         };
@@ -119,22 +150,16 @@ impl CommandCaptureService {
         let mut revisions = String::new();
         let names = batch
             .start
-            .then(|| (build_session_start_ref(), build_session_start_ref()))
+            .then(|| (build_session_start_ref(), build_session_start_ref(), None))
             .into_iter()
-            .chain(batch.turns.iter().filter_map(|(point, run_id)| {
-                let RunSnapshotPoint::Turn { epoch, ordinal, .. } = *point else {
-                    return None;
-                };
-                Some((
-                    build_snapshot_ref(point),
-                    build_snapshot_ref(&RunSnapshotPoint::Turn {
-                        run_id: *run_id,
-                        epoch,
-                        ordinal,
-                    }),
-                ))
+            .chain(batch.selected_turns().map(|(point, copied)| {
+                (
+                    build_snapshot_ref(&point),
+                    build_snapshot_ref(&copied),
+                    Some(copied),
+                )
             }));
-        for (original_name, new_name) in names {
+        for (original_name, new_name, turn) in names {
             let Some(id) = checkout
                 .read_ref_if_present(&original_name)
                 .await
@@ -165,20 +190,21 @@ impl CommandCaptureService {
                 return Err(invalid());
             }
             add_revision(&mut revisions, &id, captured.parent.as_ref());
-            refs.push((new_name, id));
+            refs.push((new_name, id, turn));
         }
         for (command, base) in &batch.commands {
             add_revision(&mut revisions, command, base.as_ref());
         }
         if revisions.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.packing
             .pack_fork(place, &folder, &held.capture_folder, revisions.into_bytes())
             .await?;
         source.source.verify_bound(&self.git, place).await?;
         let destination = held.checkout(&self.git, place);
-        for (name, id) in refs {
+        let mut turns = Vec::new();
+        for (name, id, turn) in refs {
             if destination
                 .write_create_only_ref(&name, &id, Some(&binding))
                 .await
@@ -191,10 +217,12 @@ impl CommandCaptureService {
             {
                 return Err(invalid());
             }
+            turns.extend(turn);
         }
         held.recheck(&self.git, place, target)
             .await
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        Ok(turns)
     }
 }
 

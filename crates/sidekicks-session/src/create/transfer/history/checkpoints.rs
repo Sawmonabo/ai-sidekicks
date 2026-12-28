@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::Connection;
 use sidekicks_contracts::event::envelope::SourcePosition;
+use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::run::control::AgentRunRolledBackEvent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
@@ -17,11 +18,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::{CopiedRuns, ForkError, TransferError, TransferIds, changed, check_cancel, files};
 use crate::checkpoints::restore_cuts::retire_returned_points;
-use crate::checkpoints::store::kept::fork_checkpoints;
+use crate::checkpoints::store::kept::visit_fork_checkpoints;
 use crate::checkpoints::store::uncovered::transferred::{TransferredWork, WorkReader};
 use crate::checkpoints::store::{Checkpoint, insert_checkpoint_statement};
+use crate::run::superseded::SupersededTurnsReadError;
 
 pub(super) type Anchor = (Checkpoint, Option<QueueItemId>, TransferredWork);
+
+impl From<SupersededTurnsReadError> for TransferError {
+    fn from(error: SupersededTurnsReadError) -> Self {
+        Self::History(ForkError::from(error))
+    }
+}
 
 fn budget(cancel: &CancellationToken) -> impl FnMut(usize) -> Result<(), TransferError> + '_ {
     let mut remaining = METADATA_BYTES;
@@ -40,28 +48,39 @@ pub(super) fn capture(
 ) -> Result<Vec<Anchor>, TransferError> {
     let mut work = WorkReader::new(reader)?;
     let mut charge = budget(cancel);
-    let points = fork_checkpoints(reader, damaged, session).map_err(ForkError::from)?;
+    let mut points = Vec::new();
+    charge(2)?;
     // A steer may already have been undone. Choose the last surviving position
     // of each Git turn, even if its opening and steers were sent out of order.
     let mut last = HashMap::new();
-    for stored in &points {
-        check_cancel(cancel)?;
-        let point = &stored.checkpoint;
-        let position = (point.turn.position, point.message_sequence);
-        let end = last
-            .entry((point.run_id, point.turn_number))
-            .or_insert(position);
-        *end = (*end).max(position);
-    }
+    visit_fork_checkpoints(
+        reader,
+        damaged,
+        session,
+        || check_cancel(cancel),
+        |stored| {
+            let point = stored.checkpoint;
+            if point.is_bring_back() {
+                return Ok(());
+            }
+            // Reserve both separators now. WorkReader charges the report as it reads it.
+            charge(json_utf8_byte_length(&(&point, &stored.turn_opening_id))? + 2)?;
+            let position = (point.turn.position, point.message_sequence);
+            let end = last
+                .entry((point.run_id, point.turn_number))
+                .or_insert(position);
+            *end = (*end).max(position);
+            points.push((point, stored.turn_opening_id));
+            Ok(())
+        },
+    )?;
     points
         .into_iter()
-        .filter(|point| !point.checkpoint.is_bring_back())
-        .map(|stored| {
-            let point = stored.checkpoint;
+        .map(|(point, opening)| {
             let last_in_turn = last.get(&(point.run_id, point.turn_number))
                 == Some(&(point.turn.position, point.message_sequence));
             let report = work.capture(&point, last_in_turn, &mut charge)?;
-            Ok((point, stored.turn_opening_id, report))
+            Ok((point, opening, report))
         })
         .collect()
 }
@@ -102,13 +121,21 @@ pub(super) fn restore(
     let mut charge = budget(cancel);
     if !cuts.0.is_empty() {
         let mut retired = Vec::new();
-        for stored in fork_checkpoints(reader, damaged, session).map_err(ForkError::from)? {
-            check_cancel(cancel)?;
-            let point = stored.checkpoint;
-            if !point.is_bring_back() && cuts.reaches(&point) {
-                retired.push(point.checkpoint_id);
-            }
-        }
+        charge(2)?;
+        visit_fork_checkpoints(
+            reader,
+            damaged,
+            session,
+            || check_cancel(cancel),
+            |stored| {
+                let point = stored.checkpoint;
+                if !point.is_bring_back() && cuts.reaches(&point) {
+                    charge(json_utf8_byte_length(&point.checkpoint_id)? + 1)?;
+                    retired.push(point.checkpoint_id);
+                }
+                Ok(())
+            },
+        )?;
         if !retired.is_empty() {
             statements.extend(retire_returned_points(session, &retired));
         }

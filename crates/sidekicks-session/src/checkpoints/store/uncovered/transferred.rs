@@ -82,10 +82,16 @@ impl<'a> WorkReader<'a> {
                 ORDER BY ended_at,rowid",
             )?,
             git_turn: reader.prepare(
-                "SELECT checkout_root FROM run_execution_contexts
-                WHERE run_id=?1 AND session_id=?2 AND git_common_dir IS NOT NULL
-                  AND NOT EXISTS (SELECT 1 FROM checkpoint_uncaptured_turns
-                                   WHERE run_id=?1 AND turn_number=?3)",
+                "SELECT checkout_root FROM (
+                   SELECT checkout_root FROM run_execution_contexts
+                    WHERE run_id=?1 AND session_id=?2 AND git_common_dir IS NOT NULL
+                   UNION ALL
+                   SELECT fork_snapshot_root FROM session_checkpoints
+                    WHERE run_id=?1 AND session_id=?2 AND turn_number=?3
+                      AND fork_snapshot_root IS NOT NULL)
+                 WHERE NOT EXISTS (SELECT 1 FROM checkpoint_uncaptured_turns
+                                    WHERE run_id=?1 AND turn_number=?3)
+                 LIMIT 1",
             )?,
         })
     }
