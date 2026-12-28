@@ -232,41 +232,107 @@ static OPEN: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-/// The receiver's own events with a dispatch still outstanding. A crash can
-/// leave the attempt on the queue or transfer it to the open send. Neither
-/// establishes delivery without a matching item in the native conversation.
+/// Project delivery metadata without copying reminder bodies, attachments or diagnostics.
+pub(crate) fn delivery_metadata_sql(alias: &str) -> String {
+    format!(
+        "json_set(json_remove({alias}.payload, '$.content', '$.reason'),
+                  '$.attachments', json_array())"
+    )
+}
+
+/// Receiver events backed by a pending dispatch. Only a native echo on the
+/// same conversation can establish that the provider took the message.
 pub(crate) fn dispatch_attempts(
     reader: &Connection,
     target: SessionId,
     read_bound: i64,
 ) -> rusqlite::Result<HashSet<String>> {
+    // The first endpoint owns the reservation. A hosted sender has its own
+    // event, so select the receiver's matching progress by indexed linkage.
+    // Apply the skipped-range guard after selecting it to avoid substituting
+    // an older event when the latest one is unreadable.
     static ATTEMPTS: LazyLock<String> = LazyLock::new(|| {
         format!(
-            "SELECT e.id {} AND q.target_session_id = ?1 AND q.attempts > 0
-               AND e.session_id = ?1 AND e.sequence < ?2
-               AND q.source_session_id = json_extract(e.payload, '$.sourceSessionId')
-             UNION ALL
-             SELECT latest.id {} AND q.target_session_id = ?1 AND q.attempts > 0
-               AND q.terminal_route IS NULL
-               AND original.session_id = ?1 AND latest.session_id = ?1
-               AND original.sequence <= latest.sequence AND latest.sequence < ?2
-               AND original.type = latest.type
-               AND q.message_id = original.correlation_id AND q.message_id = latest.correlation_id
-               AND q.message_id = json_extract(original.payload, '$.messageId')
-               AND q.source_session_id = json_extract(original.payload, '$.sourceSessionId')
-               AND q.source_session_id = json_extract(latest.payload, '$.sourceSessionId')
-               AND q.target_session_id = json_extract(original.payload, '$.targetSessionId')
-               AND json_extract(original.payload, '$.receiverConversation')
-                 = json_extract(latest.payload, '$.receiverConversation')",
-            *HELD, *OPEN,
+            "WITH attempts(owner, sender, message, progress, initial, sent) AS (
+                SELECT e.session_id, q.source_session_id, e.correlation_id, e.id, {}, NULL
+                {} AND q.target_session_id = ?1 AND q.attempts > 0 AND e.type = ?3
+                UNION ALL
+                SELECT original.session_id, q.source_session_id, q.message_id, latest.id, {}, {}
+                {} AND q.target_session_id = ?1 AND q.attempts > 0
+                   AND q.terminal_route IS NULL AND q.terminal_provider IS NULL
+                   AND original.session_id = latest.session_id
+                   AND original.sequence <= latest.sequence
+                   AND original.type = ?3 AND latest.type = ?3
+                   AND q.message_id = original.correlation_id
+                   AND q.message_id = latest.correlation_id
+            )
+            SELECT owner, sender, message, initial, sent, receiver.id,
+                   CASE WHEN owner != ?1 THEN {} END
+              FROM attempts JOIN session_events receiver ON receiver.id =
+                CASE WHEN owner = ?1 THEN progress ELSE (
+                    SELECT id FROM session_events
+                     WHERE session_id = ?1 AND correlation_id = attempts.message AND type = ?3
+                     ORDER BY sequence DESC LIMIT 1
+                ) END
+             WHERE receiver.sequence < ?2 AND {}
+               AND json_type(receiver.payload, '$.messageId') IS NOT NULL",
+            delivery_metadata_sql("e"),
+            *HELD,
+            delivery_metadata_sql("original"),
+            delivery_metadata_sql("latest"),
+            *OPEN,
+            delivery_metadata_sql("receiver"),
+            outside_skipped_ranges_sql("receiver"),
         )
     });
-    reader
-        .prepare_cached(&ATTEMPTS)?
-        .query_map(params![target.text().as_str(), read_bound], |row| {
-            row.get(0)
-        })?
-        .collect()
+    let mut query = reader.prepare_cached(&ATTEMPTS)?;
+    let mut rows = query.query(params![
+        target.text().as_str(),
+        read_bound,
+        SessionEventType::SessionToolUpdated.as_str()
+    ])?;
+    let metadata = |text: String| {
+        serde_json::from_str::<SessionMessageUpdatedPayload>(&text).map_err(StoredJsonFault::from)
+    };
+    let mut attempts = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let initial = text_column(row, 3, metadata)?;
+        if initial.state != SessionMessageState::Queued
+            || initial.target_session_id != target
+            || initial.source_session_id != row.get::<_, String>(1)?
+            || row.get::<_, Option<String>>(2)?.as_ref() != Some(&initial.message_id)
+        {
+            continue;
+        }
+        let source = text_column(row, 1, |address| {
+            MessageSource::restore(&address, initial.sender_origin)
+        })?;
+        let owner = match source {
+            MessageSource::Hosted(sender) => sender,
+            MessageSource::Terminal(_) | MessageSource::Remote(_) | MessageSource::Webhook(_) => {
+                target
+            }
+        };
+        if text_column(row, 0, |id| SessionId::new(&id))? != owner {
+            continue;
+        }
+        let state = if let Some(sent) = optional_text_column(row, 4, metadata)? {
+            if sent.state != SessionMessageState::Sent || !same_route(&initial, &sent) {
+                continue;
+            }
+            sent.state
+        } else {
+            initial.state
+        };
+        if owner != target {
+            let receiver = text_column(row, 6, metadata)?;
+            if receiver.state != state || !same_route(&initial, &receiver) {
+                continue;
+            }
+        }
+        attempts.insert(row.get(5)?);
+    }
+    Ok(attempts)
 }
 
 /// Even when a skipped range hid an earlier arrival, its key stays reserved.
@@ -347,18 +413,21 @@ pub fn read_message_receipt(
 }
 
 // Two messages with the same provider id in different conversations are unrelated.
+fn same_route(first: &SessionMessageUpdatedPayload, latest: &SessionMessageUpdatedPayload) -> bool {
+    first.message_id == latest.message_id
+        && first.source_session_id == latest.source_session_id
+        && first.target_session_id == latest.target_session_id
+        && first.receiver_conversation == latest.receiver_conversation
+        && first.sender_origin == latest.sender_origin
+        && first.is_terminal_target == latest.is_terminal_target
+        && first.by_person == latest.by_person
+}
+
 fn check_route(
     first: &SessionMessageUpdatedPayload,
     latest: &SessionMessageUpdatedPayload,
 ) -> rusqlite::Result<()> {
-    if first.message_id != latest.message_id
-        || first.source_session_id != latest.source_session_id
-        || first.target_session_id != latest.target_session_id
-        || first.receiver_conversation != latest.receiver_conversation
-        || first.sender_origin != latest.sender_origin
-        || first.is_terminal_target != latest.is_terminal_target
-        || first.by_person != latest.by_person
-    {
+    if !same_route(first, latest) {
         return Err(rusqlite::Error::FromSqlConversionFailure(
             1,
             rusqlite::types::Type::Text,

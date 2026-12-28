@@ -601,13 +601,7 @@ pub fn read_conversation_anchors(
             }
             let confirmed = match message.state {
                 SessionMessageState::Delivered | SessionMessageState::Replied => true,
-                SessionMessageState::Queued | SessionMessageState::Sent
-                    if attempts.contains(event.id.as_str())
-                        && event.correlation_id.as_ref().map(|id| id.as_str())
-                            == Some(message.message_id.as_str()) =>
-                {
-                    false
-                }
+                _ if attempts.contains(event.id.as_str()) => false,
                 _ => return Ok(()),
             };
             // The native record can precede repair of the local delivery state.

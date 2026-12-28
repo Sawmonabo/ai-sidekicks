@@ -12,6 +12,7 @@ use sidekicks_store::events::session::read::{
 use sidekicks_store::transcript::rejoin::stored_patch_part_sql;
 
 use super::{ANCHOR_EVENT_TYPES, ConversationAnchorsReadError, RECOVERY_EVENT_TYPES, SESSION_TOOL};
+use crate::messaging::paused_queue::delivery_metadata_sql;
 
 // Session tool calls are not receipts. A receipt needs its route and state,
 // even if a large reminder or task result was stored inline on that event.
@@ -19,16 +20,15 @@ static ANCHORS: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {SELECTED_COLUMNS} FROM (
             SELECT id, session_id, sequence, occurred_at, category, type, actor,
-                   CASE WHEN type = @tool THEN
-                       json_set(json_remove(payload, '$.content', '$.reason'),
-                                '$.attachments', json_array())
-                   ELSE payload END AS payload, correlation_id, causation_id, version
+                   CASE WHEN type = @tool THEN {} ELSE payload END AS payload,
+                   correlation_id, causation_id, version
               FROM session_events AS source
              WHERE session_id = @session AND sequence > @last
                AND type IN (SELECT value FROM json_each(@types))
                AND {} AND NOT {}
                AND (type != @tool OR json_type(source.payload, '$.messageId') IS NOT NULL)
         ) AS event ORDER BY event.sequence LIMIT @limit",
+        delivery_metadata_sql("source"),
         readable_event_sql("source"),
         stored_patch_part_sql("source"),
     )
