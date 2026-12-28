@@ -779,17 +779,17 @@ pub(crate) async fn settle_codex_turn_start(
     Ok(settled)
 }
 
-/// Applies run `run_id`'s own turn `turn_id`, which Codex accepted, to the record: the conversation
-/// takes its speed request, the run is armed to report the speed it settles at,
-/// and each of its messages maps to the turn. Answers the speed report of a turn already over, and
-/// the turn's input, which a faster-model retry sends again.
+/// Record the accepted turn's speed request and message IDs, then track the settled speed.
+/// Return any speed report for a finished turn and the input for a faster-model retry.
 pub(crate) fn apply_run_turn_acceptance(
     record: &mut CodexSessionRecord,
     run_id: RunId,
     turn_id: &str,
     run_turn: CodexAcceptedRunTurn,
 ) -> (Option<CodexSettledOutputSpeed>, CodexTurnInput) {
-    record.output_speed_request = run_turn.speed.requested.clone();
+    record
+        .output_speed_request
+        .clone_from(&run_turn.speed.requested);
     // A thread settings notice cannot attest to a temporary tier.
     let settled = if run_turn.input.output_speed_for_turn.is_some() {
         None

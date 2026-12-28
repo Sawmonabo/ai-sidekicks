@@ -126,8 +126,7 @@ impl CodexCommandSource {
             session_id,
             connection: service
                 .connection()
-                .map(|dial| Arc::downgrade(&dial))
-                .unwrap_or_default(),
+                .map_or_default(|dial| Arc::downgrade(&dial)),
             service,
             provider_account_id,
             working_directory: run_folder.map(|folder| folder.to_string_lossy().into_owned()),

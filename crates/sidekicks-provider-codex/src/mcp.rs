@@ -259,13 +259,13 @@ async fn read_at_home(
                 });
                 private.push((binding.clone(), entry));
             }
-            Box::pin(policy::read_reports(
+            policy::read_reports(
                 registry,
                 &service,
                 &mut reading,
                 request,
                 &plugin_servers,
-            ))
+            )
             .await?;
             let mut probe_targets = codex_probe_targets(&reading.declarations, request);
             if guest.is_some() {

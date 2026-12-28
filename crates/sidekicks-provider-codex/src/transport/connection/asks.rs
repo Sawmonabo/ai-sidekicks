@@ -391,7 +391,7 @@ impl ConnectionShared {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => shared.failed_automatic_answer(&method, error),
                 Err(_) => {
-                    shared.handle_socket_closed("The Codex request could not be answered in time.")
+                    shared.handle_socket_closed("The Codex request could not be answered in time.");
                 }
             }
         });

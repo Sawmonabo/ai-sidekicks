@@ -391,13 +391,10 @@ impl CodexFrameDelivery {
         let level = record.effective_level();
         let levels = read_allowed_levels(
             &target.connection,
-            Some(
-                reading
-                    .folder
-                    .as_deref()
-                    .map(std::path::Path::new)
-                    .unwrap_or(&record.thread_settings.working_directory),
-            ),
+            Some(reading.folder.as_deref().map_or(
+                record.thread_settings.working_directory.as_path(),
+                std::path::Path::new,
+            )),
             reading.model.as_deref(),
             Some(thread),
         )

@@ -610,7 +610,7 @@ impl CodexHookTools {
                     }
                     tokio::select! {
                         biased;
-                        () = watch.changed() => continue,
+                        () = watch.changed() => {},
                         run = &mut waiting => break run?,
                     }
                 };

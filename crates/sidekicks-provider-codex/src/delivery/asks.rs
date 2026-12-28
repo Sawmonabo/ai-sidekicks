@@ -418,17 +418,20 @@ impl CodexAskHandOff {
                     project_folders: made_rule.project_folders.clone(),
                     rule: made_rule.rule.clone(),
                 }
-                .send(&service, guest)
+                .send(service, guest)
                 .await
-                .map_err(|error| match error {
-                    DriverError::RuleNotKept(refusal) => refusal,
-                    other => ProviderRuleNotKeptError::Failed(Box::new(other)),
+                .map_err(|error| {
+                    if let DriverError::RuleNotKept(refusal) = error {
+                        refusal
+                    } else {
+                        ProviderRuleNotKeptError::Failed(Box::new(error))
+                    }
                 })?;
             } else {
                 save_project_rule(
                     &self.dependencies.project_rules,
                     &service.home().codex_home,
-                    crate::rules::RuleLogin::selected(&service),
+                    crate::rules::RuleLogin::selected(service),
                     &made_rule.project_folders,
                     &made_rule.rule,
                 )
@@ -560,9 +563,7 @@ impl CodexAskHandOff {
         let change = read_non_empty_string(params, "itemId")
             .and_then(|id| record.delivery.changes_by_item_id.get(id))
             .filter(|change| change.matches(run_id, params));
-        let changed_paths = change
-            .map(|change| change.paths.clone())
-            .unwrap_or_default();
+        let changed_paths = change.map_or_default(|change| change.paths.clone());
         let line_length = read_non_empty_string(params, "command").map_or(0, str::len);
         let method = request.method.method();
         let read_params = params.clone();
@@ -666,9 +667,11 @@ impl CodexAskHandOff {
         };
         let tool_name = codex_approval_tool(request.method)
             .map(str::to_owned)
-            .or_else(|| match &action {
-                ProviderAskAction::Tool { tool_name } => Some(tool_name.clone()),
-                _ => None,
+            .or_else(|| {
+                let ProviderAskAction::Tool { tool_name } = &action else {
+                    return None;
+                };
+                Some(tool_name.clone())
             })
             .unwrap_or_else(|| request.method.method().to_owned());
         let prompt = read_non_empty_string(&params, "reason")

@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::AgentHooks;
 use sidekicks_platforms::{PathRules, real_path, shell_line_command};
 use sidekicks_provider::port::agent_hook::{AgentCommand, AgentCommandScope};
+use sidekicks_store::database::stored_column::StoredJsonFault;
 use tokio::process::Command;
 
 use crate::session::helper_roles::DEFAULT_ROLE;
@@ -130,7 +131,7 @@ pub(super) fn helper_commands(roles: Map<String, Value>) -> Option<(Vec<u8>, BTr
 fn blocking_events(roles: &BTreeMap<String, AgentHooks>) -> BTreeSet<String> {
     roles
         .values()
-        .flat_map(|hooks| hooks.as_map())
+        .flat_map(AgentHooks::as_map)
         .filter(|(_, groups)| {
             groups
                 .iter()
@@ -143,6 +144,10 @@ fn blocking_events(roles: &BTreeMap<String, AgentHooks>) -> BTreeSet<String> {
         .collect()
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Invalid agent hook or event.")]
+struct InvalidHook(#[source] Option<StoredJsonFault>);
+
 /// Select the local command by the provider's event envelope. Skip another agent's row
 /// before opening its file. Fail if the selected file or the event cannot be verified.
 pub fn select_agent_command(
@@ -150,7 +155,7 @@ pub fn select_agent_command(
     event: &str,
     input: &Map<String, Value>,
 ) -> io::Result<Option<AgentCommand>> {
-    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid agent hook or event.");
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, InvalidHook(None));
     if input.get("hook_event_name").and_then(Value::as_str) != Some(event) {
         return Err(invalid());
     }
@@ -163,7 +168,12 @@ pub fn select_agent_command(
     let Some(bytes) = scope.read(file)? else {
         return Ok(None);
     };
-    let commands: Commands = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let commands: Commands = serde_json::from_slice(&bytes).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            InvalidHook(Some(StoredJsonFault::from(error))),
+        )
+    })?;
     match (commands, scope) {
         (Commands::Helpers(mut definitions), AgentCommandScope::Helpers) => {
             let blocks_failure = blocking_events(&definitions).contains(event);

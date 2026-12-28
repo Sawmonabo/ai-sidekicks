@@ -5,6 +5,7 @@ use std::path::Path;
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::subagent::SubagentId;
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::SubagentPolicy;
 use sidekicks_provider::run::delivery::HelperApproval;
 
@@ -78,7 +79,13 @@ impl CodexFrameDelivery {
         let parent_subagent_id = if parent == &record.thread_id {
             None
         } else {
-            Some(SubagentId::new(parent.clone()).map_err(|_| missing())?)
+            Some(SubagentId::new(parent.clone()).map_err(|error| {
+                CodexError::Driver(
+                    session_process_unavailable(target.session_id)
+                        .with_source(error)
+                        .into(),
+                )
+            })?)
         };
         let start = CodexHelperStart::new(
             None,

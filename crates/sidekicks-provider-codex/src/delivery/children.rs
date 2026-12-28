@@ -31,6 +31,7 @@ use crate::delivery::frames::CodexFrameDelivery;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun, CodexSpawnCall, HelperAdmission};
 use crate::delivery::reviewer::end_codex_review_turn;
 use crate::delivery::rows::CodexRowRun;
+use crate::mcp::proxy::CodexProxy;
 use crate::run::control::failed_codex_run;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::errors::CodexError;
@@ -252,7 +253,7 @@ impl CodexFrameDelivery {
         let mut child = CodexChildRun {
             mcp_generation: record
                 .mcp_proxy_for_thread(Some(parent_thread_id))
-                .map(|proxy| proxy.generation()),
+                .map(CodexProxy::generation),
             admission: None,
             hook_turn_id: None,
             turn_cap: record

@@ -22,7 +22,7 @@ use sidekicks_provider::wsl::{GuestHome, GuestTarget};
 use sidekicks_std::file::bounded_read::{FileSnapshot, read_within_ceiling};
 use sidekicks_std::missing_entry::MissingEntry;
 
-use super::{CODEX_CONFIG_FILE_NAME, read_account_config};
+use super::{CODEX_CONFIG_FILE_NAME, invalid_toml, read_account_config};
 use crate::DESCRIPTOR;
 use crate::account::auth_file::CODEX_AUTH_FILE_NAME;
 use crate::lifecycle::{CodexDriver, internal};
@@ -99,8 +99,12 @@ impl CodexDriver {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("The planning session's role source changed.")]
+struct RoleSourceChanged(#[source] Option<std::path::StripPrefixError>);
+
 fn changed() -> io::Error {
-    io::Error::other("The planning session's role source changed.")
+    io::Error::other(RoleSourceChanged(None))
 }
 
 /// Inspect only the registered home, with the same directory and file checks on both hosts.
@@ -139,7 +143,7 @@ pub(crate) async fn read_roles(
     let (held, file) = read_account_config(&config, held)
         .await
         .map_err(io::Error::other)?;
-    let table = file.map(|file| file.table).unwrap_or_default();
+    let table = file.map_or_default(|file| file.table);
     let mut declarations = Preferences::declared_roles(&table, &home, &user_home)?;
     declarations.retain(|name, role| {
         !name.trim().is_empty()
@@ -189,9 +193,8 @@ pub(crate) async fn read_roles(
                     declared.insert(path);
                     file
                 } else if let Some(root) = &personal_root
-                    && path.starts_with(&personal)
+                    && let Ok(relative) = path.strip_prefix(&personal)
                 {
-                    let relative = path.strip_prefix(&personal).map_err(|_| changed())?;
                     read_file(root, &root.join(relative), &mut remaining)?
                 } else {
                     return Err(io::ErrorKind::PermissionDenied.into());
@@ -259,7 +262,9 @@ enum Nicknames {
 fn read_file(base: &Path, path: &Path, remaining: &mut usize) -> io::Result<Option<RoleMetadata>> {
     // Explicit files have no extension requirement. Refuse private stores
     // before opening a file, and refuse aliases before reading any bytes.
-    let relative = path.strip_prefix(base).map_err(|_| changed())?;
+    let relative = path
+        .strip_prefix(base)
+        .map_err(|error| io::Error::other(RoleSourceChanged(Some(error))))?;
     let first = relative.iter().next().ok_or_else(changed)?;
     if [
         CODEX_AUTH_FILE_NAME,
@@ -283,9 +288,15 @@ fn read_file(base: &Path, path: &Path, remaining: &mut usize) -> io::Result<Opti
     *remaining = remaining
         .checked_sub(source.bytes.len())
         .ok_or_else(changed)?;
-    let text = std::str::from_utf8(&source.bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-    let mut role: AgentRoleFile<String, Option<String>, Nicknames> =
-        toml_edit::de::from_str(text).map_err(|_| io::ErrorKind::InvalidData)?;
+    let text = std::str::from_utf8(&source.bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let mut role: AgentRoleFile<String, Option<String>, Nicknames> = toml_edit::de::from_str(text)
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                invalid_toml(path, text, error.span()),
+            )
+        })?;
     match &role.nickname_candidates {
         None => {}
         Some(Nicknames::Names(names)) if valid_nicknames(Some(names)) => {}

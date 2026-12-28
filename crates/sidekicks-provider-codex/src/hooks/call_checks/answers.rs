@@ -189,7 +189,12 @@ impl HookTarget {
                 .get("command")
                 .and_then(Value::as_str)
                 .map(|patch| Editable::Patch(patch.to_owned())),
-            _ => None,
+            ProviderAskAction::CommandInput { .. }
+            | ProviderAskAction::FileChange { .. }
+            | ProviderAskAction::FileRead { .. }
+            | ProviderAskAction::Search { .. }
+            | ProviderAskAction::Network { .. }
+            | ProviderAskAction::Tool { .. } => None,
         };
         Self {
             run,
@@ -268,7 +273,10 @@ impl CodexCallChecks {
                 Some(reason),
             ),
         };
-        held.answer.send(reply).map_err(|_| withdrawn())?;
+        // A closed receiver returns the unsent answer, which can hold a private edit.
+        if held.answer.send(reply).is_err() {
+            return Err(withdrawn().into());
+        }
         if let Some(reason) = failure {
             return Err(answer_delivery_failure(
                 "The Codex hook refused the action instead of applying the approval.",

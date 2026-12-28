@@ -269,11 +269,17 @@ pub(crate) async fn steer_codex_run<Input: Into<CodexInput<CodexSteerInput>>>(
             // Do not keep the original approval waiting on that hook indefinitely.
             tokio::time::timeout(crate::transport::connection::CODEX_REQUEST_TIMEOUT, echo)
                 .await
-                .map_err(|_| receipt::unconfirmed(TURN_STEER_METHOD))?
+                .map_err(|error| {
+                    tracing::warn!(%run_id, %error, "Codex did not echo the correction in time");
+                    receipt::unconfirmed(TURN_STEER_METHOD)
+                })?
         } else {
             echo.await
         }
-        .map_err(|_| SteerTurnEndedError { run_id })?;
+        .map_err(|error| {
+            tracing::debug!(%run_id, %error, "the Codex turn closed its steer receipt");
+            SteerTurnEndedError { run_id }
+        })?;
         if receipt != NoteReceipt::Accepted {
             return Err(SteerTurnEndedError { run_id }.into());
         }

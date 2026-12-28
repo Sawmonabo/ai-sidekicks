@@ -573,7 +573,7 @@ impl CodexFrameDelivery {
                 CodexRow::Late(LateAppendableRow::AgentToolCallFailed(_)) => {
                     SessionEventType::AgentToolCallFailed
                 }
-                _ => return true,
+                CodexRow::Late(_) | CodexRow::Thinking(_) => return true,
             };
             !record.delivery.take_written_row(&key, kind)
         });

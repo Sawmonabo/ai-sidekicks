@@ -413,7 +413,7 @@ impl ConnectionShared {
                 let state = self.lock_state();
                 Some(state.held.get(key).ok_or_else(withdrawn)?.withdrawn.clone())
             }
-            _ => None,
+            Outgoing::Notification | Outgoing::Request { .. } | Outgoing::Automatic(..) => None,
         };
         let withdrawal = async {
             match &lifetime {
@@ -424,7 +424,7 @@ impl ConnectionShared {
         tokio::pin!(withdrawal);
         let dispatch = match outgoing {
             Outgoing::Request { dispatch, .. } => dispatch,
-            _ => None,
+            Outgoing::Notification | Outgoing::Held(_) | Outgoing::Automatic(..) => None,
         };
         let selection = match (dispatch, outgoing) {
             (Some(Dispatch::Guarded { selection, .. }), _) => selection,
@@ -572,7 +572,10 @@ impl ConnectionShared {
                             ask.flushing = true;
                         }
                     }
-                    _ => {}
+                    Outgoing::Notification
+                    | Outgoing::Request { .. }
+                    | Outgoing::Held(_)
+                    | Outgoing::Automatic(..) => {}
                 }
                 result.map(Some)
             });
@@ -606,7 +609,10 @@ impl ConnectionShared {
             })
         } else if self.retired.is_cancelled() {
             Err(closed())
-        } else if lifetime.as_ref().is_some_and(|token| token.is_cancelled()) {
+        } else if lifetime
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
             Err(withdrawn())
         } else {
             Err(late())

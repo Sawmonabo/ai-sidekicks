@@ -221,7 +221,7 @@ impl LaunchSettings {
             .await
             .map_err(|error| CodexError::Driver(internal(error)));
         };
-        let mut settings: Self = Self::in_guest(service, personal, guest, None).await?;
+        let mut settings: Self = guest_launch_settings(service, personal, guest, None).await?;
         // Login refreshes plugin caches by default. A credential-only guest must
         // leave the Windows account's plugins and caches to its Windows service.
         settings.restrictions.no_plugins |= service.uses_mounted_home();
@@ -241,56 +241,54 @@ impl LaunchSettings {
         }
         service.check_personal_home()
     }
+}
 
-    /// Dispatch once to the selected running guest. An interrupted write is not replayed.
-    pub(crate) async fn in_guest<T: DeserializeOwned>(
-        service: &CodexService,
-        personal: &Path,
-        guest: &GuestHome,
-        prepare: Option<(&Self, accounts::Publication)>,
-    ) -> Result<T, CodexError> {
-        let selected = selected_folder(guest, personal)?;
-        let destination = if accounts::managed(service, personal) {
-            let check = service.launch_check().ok_or_else(changed_settings)?;
-            let (_, path) = service
-                .selected_home_path(&check.folders)
-                .ok_or_else(changed_settings)?;
-            let target = service
-                .home()
-                .provider_account_id()
-                .cloned()
-                .map_or(PluginHome::Switching, PluginHome::Account);
-            if check.is_withdrawn()
-                || PathRules::NATIVE.posix_form(&target.path(&guest.data)) != path
-            {
-                return Err(changed_settings());
-            }
-            Some(target)
-        } else {
-            None
-        };
-        let request = service.read_selected_guest(
-            personal,
-            running_guest(
-                service.dependencies(),
-                guest,
-                Request::LaunchSettings {
-                    selected,
-                    destination,
-                    prepare: prepare.map(|(settings, scope)| (settings.clone(), scope)),
-                },
-            ),
-        );
-        if prepare.is_none() {
-            return request.await;
+/// Dispatch once to the selected running guest. An interrupted write is not replayed.
+pub(crate) async fn guest_launch_settings<T: DeserializeOwned>(
+    service: &CodexService,
+    personal: &Path,
+    guest: &GuestHome,
+    prepare: Option<(&LaunchSettings, accounts::Publication)>,
+) -> Result<T, CodexError> {
+    let selected = selected_folder(guest, personal)?;
+    let destination = if accounts::managed(service, personal) {
+        let check = service.launch_check().ok_or_else(changed_settings)?;
+        let (_, path) = service
+            .selected_home_path(&check.folders)
+            .ok_or_else(changed_settings)?;
+        let target = service
+            .home()
+            .provider_account_id()
+            .cloned()
+            .map_or(PluginHome::Switching, PluginHome::Account);
+        if check.is_withdrawn() || PathRules::NATIVE.posix_form(&target.path(&guest.data)) != path {
+            return Err(changed_settings());
         }
-        // Dropping the stream cancels guest dispatch and its pending publication.
-        // A write already past that point is never replayed on a lost reply.
-        tokio::select! {
-            biased;
-            () = service.plugin_withdrawal().cancelled() => Err(changed_settings()),
-            result = request => result,
-        }
+        Some(target)
+    } else {
+        None
+    };
+    let request = service.read_selected_guest(
+        personal,
+        running_guest(
+            service.dependencies(),
+            guest,
+            Request::LaunchSettings {
+                selected,
+                destination,
+                prepare: prepare.map(|(settings, scope)| (settings.clone(), scope)),
+            },
+        ),
+    );
+    if prepare.is_none() {
+        return request.await;
+    }
+    // Dropping the stream cancels guest dispatch and its pending publication.
+    // A write already past that point is never replayed on a lost reply.
+    tokio::select! {
+        biased;
+        () = service.plugin_withdrawal().cancelled() => Err(changed_settings()),
+        result = request => result,
     }
 }
 

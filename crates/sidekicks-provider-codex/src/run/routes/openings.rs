@@ -6,6 +6,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_ipc::redaction::sanitize_failure_chain;
+use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::run_control::{
@@ -177,7 +179,12 @@ impl CodexRunRoutes {
                     target.to_owned(),
                 )
                 .await
-                .map_err(|_| unavailable())?;
+                .map_err(|error| {
+                    let error =
+                        sanitize_failure_chain(error.as_ref(), FAILURE_TEXT_MAX_CODE_POINTS);
+                    tracing::warn!(%error, "could not resolve the Codex helper recipient");
+                    unavailable()
+                })?;
                 if id.is_some() && id == input.root_thread_id {
                     return Ok(());
                 }

@@ -513,7 +513,7 @@ impl CodexRunRoutes {
                 && let Some(route) = routes.helpers.get_mut(&bound.child_run_id)
                 && route.mcp_generation.as_ref() == Some(&previous)
             {
-                route.mcp_generation = child.mcp_generation.clone();
+                route.mcp_generation.clone_from(&child.mcp_generation);
             }
         }
     }
@@ -722,12 +722,14 @@ impl CodexRunRoutes {
     /// A concurrent stop may still roll back its mark. Refuse a competing control
     /// immediately so a callback never waits for the operation that invoked it.
     pub(super) fn control_helper(&self, run_id: RunId) -> Result<KeyHold<'_, RunId>, CodexError> {
-        self.helper_controls
-            .try_acquire(run_id)
-            .map_err(|_| CodexError::Transport {
+        self.helper_controls.try_acquire(run_id).map_err(|wait| {
+            // Give up this position immediately. The callback cannot queue behind itself.
+            drop(wait);
+            CodexError::Transport {
                 detail: "The helper is already handling a control request.".to_owned(),
                 cause: None,
-            })
+            }
+        })
     }
 
     /// Check and mark the original helper in one step. Return the prior route,

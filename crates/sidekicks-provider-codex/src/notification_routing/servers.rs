@@ -12,7 +12,8 @@ use super::{CodexRoutableFrame, report};
 use crate::app_server_protocol::MCP_SERVER_STARTUP_STATUS_UPDATED_METHOD;
 use crate::mcp::server_name::APPS_SERVER;
 use crate::mcp::status_list::{
-    ServerScope, combine_registrations, list_codex_mcp_server_statuses, statuses_by_name,
+    ServerScope, ServerStatuses, combine_registrations, list_codex_mcp_server_statuses,
+    statuses_by_name,
 };
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
@@ -127,7 +128,7 @@ pub(super) async fn list_mcp_servers(
             error = &error as &(dyn std::error::Error + 'static),
             "codex's mcp server list failed; the session's servers keep their startups, no tools"
         );
-        Default::default()
+        ServerStatuses::default()
     });
     if let Some(proxy) = record.mcp_proxy() {
         listed
@@ -195,13 +196,16 @@ fn active_apps(record: &CodexSessionRecord) -> Vec<McpServerName> {
     };
     sidekicks_std::mutex_lock::lock(&proxy.bindings)
         .values()
-        .filter_map(|binding| match binding {
-            McpServerBindingRef::Connector {
+        .filter_map(|binding| {
+            let McpServerBindingRef::Connector {
                 scope_ref,
                 server_name,
                 ..
-            } if *scope_ref == record.provider_account_id => Some(server_name.clone()),
-            _ => None,
+            } = binding
+            else {
+                return None;
+            };
+            (*scope_ref == record.provider_account_id).then(|| server_name.clone())
         })
         .collect()
 }

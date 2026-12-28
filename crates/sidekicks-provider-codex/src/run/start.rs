@@ -101,7 +101,9 @@ impl CodexOpeningNotes {
                     return;
                 }
                 OpeningEvidence::Started(started, receipt) if started == turn => receipt,
-                previous => {
+                previous @ (OpeningEvidence::Started(..)
+                | OpeningEvidence::Blocked(_)
+                | OpeningEvidence::Closed) => {
                     *evidence = previous;
                     return;
                 }
@@ -579,11 +581,9 @@ impl CodexRunStart {
             .begin_turn(hold, inbound, begin, deadline)
             .await
             .map_err(|error| {
-                let lost = match &error {
-                    CodexError::TurnWithdrawn { .. } | CodexError::SessionClosed { .. } => true,
-                    CodexError::Driver(cause) => is_session_process_unavailable(cause),
-                    _ => false,
-                };
+                use CodexError::{Driver, SessionClosed, TurnWithdrawn};
+                let lost = matches!(error, TurnWithdrawn { .. } | SessionClosed { .. })
+                    || matches!(&error, Driver(cause) if is_session_process_unavailable(cause));
                 if lost { unsent(error, true) } else { error }
             })?;
         let params = send
@@ -707,12 +707,12 @@ impl CodexRunStart {
             CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD)
         };
         let refused = match &outcome {
-            CodexTurnStartOutcome::NotStarted(error) if watch.is_some() => Some(
+            CodexTurnStartOutcome::NotStarted(error) => watch.map(|_| {
                 matches!(error, CodexError::Transport { .. })
                     || error.is_service_overloaded()
-                    || error.is_service_draining(),
-            ),
-            _ => None,
+                    || error.is_service_draining()
+            }),
+            CodexTurnStartOutcome::Started { .. } | CodexTurnStartOutcome::Unclear(_) => None,
         };
         let received = match &outcome {
             CodexTurnStartOutcome::Started { .. } if confirmed => NoteReceipt::Accepted,

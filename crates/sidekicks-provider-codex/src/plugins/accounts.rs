@@ -33,6 +33,7 @@ use crate::config_read::{
     read_feature_switches, replace_user_settings, unreadable_config_reply,
 };
 use crate::privacy::LaunchSettings;
+use crate::rules::settings::guest_launch_settings;
 use crate::service::home::CodexHomeKind;
 use crate::service::process::LaunchFolders;
 use crate::service::registry::CodexServiceRegistry;
@@ -404,7 +405,7 @@ async fn publish(
     }
     let hooks = if let Some(guest) = &service.dependencies().guest {
         service.verify_plugin_home().await?;
-        LaunchSettings::in_guest(service, &personal_home, guest, Some((settings, scope))).await?
+        guest_launch_settings(service, &personal_home, guest, Some((settings, scope))).await?
     } else {
         let home = &service.home().codex_home;
         let selected = check.folders.clone();

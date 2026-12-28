@@ -67,7 +67,11 @@ pub(super) fn correction_context(
         ProviderAskAction::FileChange { .. } => {
             json!(["fileChange", thread, params.get("grantRoot"), patch?])
         }
-        _ => return None,
+        ProviderAskAction::CommandInput { .. }
+        | ProviderAskAction::FileRead { .. }
+        | ProviderAskAction::Search { .. }
+        | ProviderAskAction::Network { .. }
+        | ProviderAskAction::Tool { .. } => return None,
     };
     digest_canonical_json(&context).ok()
 }
@@ -135,7 +139,9 @@ impl CodexAskHandOff {
                 };
                 (text, CodexSteerContent::Correction, permission)
             }
-            _ => return Ok(()),
+            ProviderPermissionAnswer::Allow { .. } | ProviderPermissionAnswer::Refuse { .. } => {
+                return Ok(());
+            }
         };
         let turn = held.turn_id.as_ref().ok_or_else(missing_turn)?;
         if permission.is_some() {

@@ -356,7 +356,7 @@ impl CodexFrameDelivery {
             }
             ERROR_METHOD => {
                 self.deliver_turn_error(record, &members, frame.usage.clone())
-                    .await
+                    .await;
             }
             GUARDIAN_WARNING_METHOD
             | ITEM_AUTO_APPROVAL_REVIEW_STARTED_METHOD

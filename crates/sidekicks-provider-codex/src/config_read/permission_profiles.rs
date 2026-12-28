@@ -335,15 +335,16 @@ pub(crate) fn active_profile<'a>(
     layers: Option<&[CodexConfigLayer]>,
     requirements: &'a CodexPermissionRequirements,
 ) -> Result<Option<&'a str>, CodexError> {
-    Ok(match &requirements.allowed_permission_profiles {
-        Some(allowed) => config
-            .default_permissions
-            .as_deref()
-            .filter(|name| allowed.get(*name) == Some(&true))
-            .or(requirements.default_permissions.as_deref())
-            // Codex accepts an omitted required default only when both built-ins are allowed.
-            .or(Some(CODEX_WORKSPACE_PROFILE)),
-        None => {
+    Ok(
+        if let Some(allowed) = &requirements.allowed_permission_profiles {
+            config
+                .default_permissions
+                .as_deref()
+                .filter(|name| allowed.get(*name) == Some(&true))
+                .or(requirements.default_permissions.as_deref())
+                // Codex accepts an omitted required default only when both built-ins are allowed.
+                .or(Some(CODEX_WORKSPACE_PROFILE))
+        } else {
             let layers = layers.ok_or_else(unreadable_config_reply)?;
             let selection = selection_layer(
                 layers
@@ -353,8 +354,8 @@ pub(crate) fn active_profile<'a>(
             config.default_permissions.as_deref().filter(|_| {
                 selection.is_none_or(|layer| layer.config[DEFAULT_PERMISSIONS_KEY].is_string())
             })
-        }
-    })
+        },
+    )
 }
 
 /// The denies in force under the home's managed requirements. Codex only reports the resulting

@@ -82,11 +82,16 @@ impl CodexMessageSource {
         messages: &[CodexTurnMessage],
     ) -> Result<(Vec<UserInput>, Arc<SkillPack>), CodexError> {
         // An unanswered catalog request precedes input and cannot be an unanswered steer.
-        let catalog_failure = |error| match error {
-            CodexError::Unanswered { .. } => CodexError::Driver(
-                sidekicks_provider::driver::contract::error::DriverError::Internal(Box::new(error)),
-            ),
-            _ => error,
+        let catalog_failure = |error| {
+            if matches!(error, CodexError::Unanswered { .. }) {
+                CodexError::Driver(
+                    sidekicks_provider::driver::contract::error::DriverError::Internal(Box::new(
+                        error,
+                    )),
+                )
+            } else {
+                error
+            }
         };
         let mut pack = Arc::clone(&self.pack);
         let listing = if messages.iter().any(|message| !message.skills.is_empty()) {

@@ -183,7 +183,7 @@ impl CodexFrameDelivery {
             match port.take_denial(review, OpeningDelivery::Sequential).await {
                 Ok(None) => {}
                 Ok(Some(_)) => {
-                    report_block_error(record, "The reviewed tool call never opened.".into())
+                    report_block_error(record, "The reviewed tool call never opened.".into());
                 }
                 Err(error) => report_block_error(record, error),
             }

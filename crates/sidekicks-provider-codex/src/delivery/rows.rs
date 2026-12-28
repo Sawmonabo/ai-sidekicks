@@ -109,6 +109,11 @@ pub(crate) struct CodexRowOperation {
 
 /// What a row is written as: a row that takes the stamp when late, or a reasoning update.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "only unmatched completions wait in the bounded reorder buffer, \
+              and boxing Late would allocate for every message and tool event"
+)]
 pub(crate) enum CodexRow {
     /// A row the run engine stamps when it is late.
     Late(LateAppendableRow),

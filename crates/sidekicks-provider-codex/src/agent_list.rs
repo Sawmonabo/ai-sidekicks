@@ -43,9 +43,8 @@ impl CodexCallbackTools {
         caller: Option<&AgentSettings>,
         status: Option<sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer>,
     ) -> Self {
-        let callback_names = callbacks
-            .map(|catalog| Arc::clone(catalog.offered_names()))
-            .unwrap_or_default();
+        let callback_names =
+            callbacks.map_or_default(|catalog| Arc::clone(catalog.offered_names()));
         let tools: Vec<_> = callbacks
             .into_iter()
             .flat_map(SessionCallbacks::allowed)

@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use sidekicks_platforms::{PathRules, PerSystem, real_path};
 use sidekicks_provider::driver::install_table::ProviderInstallKind;
 use sidekicks_provider::installation::{PackageCommand, UpdatePolicy, UpdateSource};
@@ -84,7 +85,8 @@ pub(crate) async fn read_codex_self_update(
     let text = read_within_ceiling(&file, |path| {
         UpdateSource::require_native_path(path)?;
         let marker = FileSnapshot::read(path, 512, |_| Ok(()))?;
-        String::from_utf8(marker.bytes).map_err(|_| io::ErrorKind::InvalidData.into())
+        String::from_utf8(marker.bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
     })
     .await
     .none_if_missing()?;
@@ -311,6 +313,41 @@ async fn global_owner(
     Ok(owned.then_some(program))
 }
 
+// Ignore every dependency value. Only membership matters for an update.
+#[derive(Default)]
+struct GroupMembers {
+    codex: bool,
+    other: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for GroupMembers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Members;
+
+        impl<'de> Visitor<'de> for Members {
+            type Value = GroupMembers;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an object of installed packages")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut members = GroupMembers::default();
+                while let Some((name, _)) = map.next_entry::<String, IgnoredAny>()? {
+                    if name == "@openai/codex" {
+                        members.codex = true;
+                    } else {
+                        members.other = true;
+                    }
+                }
+                Ok(members)
+            }
+        }
+
+        deserializer.deserialize_map(Members)
+    }
+}
+
 // pnpm add -g replaces a whole install group. Only a group containing
 // Codex alone can be updated without removing another global tool.
 fn pnpm_modules(report: &[u8]) -> io::Result<Option<PathBuf>> {
@@ -318,16 +355,14 @@ fn pnpm_modules(report: &[u8]) -> io::Result<Option<PathBuf>> {
     struct Group {
         path: PathBuf,
         #[serde(default)]
-        dependencies: std::collections::HashMap<String, serde::de::IgnoredAny>,
+        dependencies: GroupMembers,
     }
     let groups: Vec<Group> = serde_json::from_slice(report).map_err(io::Error::other)?;
-    let mut owners = groups
-        .into_iter()
-        .filter(|group| group.dependencies.contains_key("@openai/codex"));
+    let mut owners = groups.into_iter().filter(|group| group.dependencies.codex);
     let Some(owner) = owners.next() else {
         return Ok(None);
     };
-    Ok((owners.next().is_none() && owner.dependencies.len() == 1)
+    Ok((owners.next().is_none() && !owner.dependencies.other)
         .then(|| owner.path.join("node_modules")))
 }
 

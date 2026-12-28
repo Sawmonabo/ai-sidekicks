@@ -148,12 +148,8 @@ pub(crate) async fn prepare(
         command_environment: Arc::clone(&settings.command_environment),
         lead,
         helpers,
-        external: servers
-            .map(|opened| Arc::downgrade(&opened.external))
-            .unwrap_or_default(),
-        proxy: servers
-            .map(|opened| Arc::downgrade(&opened.callback_tools.proxy))
-            .unwrap_or_default(),
+        external: servers.map_or_default(|opened| Arc::downgrade(&opened.external)),
+        proxy: servers.map_or_default(|opened| Arc::downgrade(&opened.callback_tools.proxy)),
         native_kinds: BTreeSet::from(["command".to_owned(), "mcp_tool".to_owned()]),
     };
     let guards = settings.hook_admission()?.guards();

@@ -21,6 +21,7 @@ use sidekicks_provider::record_readers::filter_non_empty;
 use sidekicks_std::error_description::describe_error;
 use tokio_util::sync::CancellationToken;
 
+use super::collaboration::CollaborationTools;
 use crate::session::errors::CodexError;
 
 /// The sentence a pre-tool call is denied with when its input cannot be read; the model reads it.
@@ -115,7 +116,7 @@ pub(crate) struct CodexHookInput {
     /// The turn the call runs in.
     pub(crate) turn_id: Option<String>,
     /// Exact collaboration names selected at launch.
-    pub(crate) collaboration: super::collaboration::CollaborationTools,
+    pub(crate) collaboration: CollaborationTools,
     /// The tool called.
     pub(crate) tool_name: Option<String>,
     /// Codex's id for the call.
@@ -446,7 +447,7 @@ fn read_hook_input(
         thread_id,
         root_thread_id: filter_non_empty(arguments.session_id),
         turn_id: filter_non_empty(arguments.turn_id),
-        collaboration: Default::default(),
+        collaboration: CollaborationTools::default(),
         tool_name: filter_non_empty(arguments.tool_name),
         tool_use_id: filter_non_empty(arguments.tool_use_id),
         tool_input: arguments.tool_input,
