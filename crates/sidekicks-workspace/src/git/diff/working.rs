@@ -236,23 +236,15 @@ async fn local_summary(
     include_paths: bool,
 ) -> Result<GitDiffSummaryResponse, DiffError> {
     let checkout = selected_checkout(root).await?;
-    let comparison = compare(
-        git,
-        place,
-        root,
-        checkout,
-        plain,
-        SUMMARY_OPTIONS,
-        async || {
-            Ok((
-                Ok(Summary::new(include_paths)),
-                GitRead::Records {
-                    bound_total: include_paths,
-                    consume: Summary::consume,
-                },
-            ))
-        },
-    )
+    let comparison = compare(git, place, root, checkout, plain, SUMMARY_OPTIONS, || {
+        std::future::ready(Ok((
+            Ok(Summary::new(include_paths)),
+            GitRead::Records {
+                bound_total: include_paths,
+                consume: Summary::consume,
+            },
+        )))
+    })
     .await?;
     let mut summary = comparison.state?;
     let mut extra = Unreadable::open(comparison.unreadable).await?;
@@ -462,15 +454,18 @@ impl Exclusions {
     }
 }
 
-async fn compare<T: Send + 'static>(
+async fn compare<T: Send + 'static, F>(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
     checkout: HeldFolder,
     plain: Option<&Path>,
     options: &[&str],
-    reader: impl AsyncFn() -> Result<(T, GitRead<T>), GitError>,
-) -> Result<Comparison<T>, DiffError> {
+    reader: impl Fn() -> F,
+) -> Result<Comparison<T>, DiffError>
+where
+    F: Future<Output = Result<(T, GitRead<T>), GitError>> + Send,
+{
     // A tracked-only comparison never writes an index, so it needs no scratch copy.
     let mut excludes = Exclusions::default();
     let (live, untracked) = if plain.is_none() {
@@ -582,17 +577,10 @@ async fn compare<T: Send + 'static>(
         command(&arguments)
     };
     // A failed attempt may have already printed records. Retry with fresh state.
-    let attempt = async |skip: &[String]| {
-        run_comparison(
-            git,
-            place,
-            scratch.as_ref(),
-            comparison(options, skip),
-            reader().await?,
-        )
-        .await
+    let attempt = async |call: GitCall| {
+        run_comparison(git, place, scratch.as_ref(), call, reader().await?).await
     };
-    let (_, state) = match attempt(&excludes.paths).await {
+    let (_, state) = match attempt(comparison(options, &excludes.paths)).await {
         Ok(output) => output,
         Err(error) if error.exit_code().is_some() => {
             let names = listing(comparison(NAME_STATUS_OPTIONS, &excludes.paths)).await?;
@@ -610,7 +598,7 @@ async fn compare<T: Send + 'static>(
             if held == excludes.paths.len() {
                 return Err(error.into());
             }
-            attempt(&excludes.paths).await?
+            attempt(comparison(options, &excludes.paths)).await?
         }
         Err(error) => return Err(error.into()),
     };
