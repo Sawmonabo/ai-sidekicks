@@ -92,14 +92,14 @@ impl CodexDriver {
         &self,
         params: CreateSessionParams,
     ) -> Result<ProviderSessionHandle, DriverError> {
-        self.create_conversation(self.parts()?, params).await
+        self.create_conversation(self.parts()?, &params).await
     }
 
     /// Creates one conversation in its own set of session slots.
     pub(super) async fn create_conversation(
         &self,
         parts: &Arc<CodexDriverParts>,
-        params: CreateSessionParams,
+        params: &CreateSessionParams,
     ) -> Result<ProviderSessionHandle, DriverError> {
         let session_id = params.session_id;
         parts.slots.check_free(session_id)?;
@@ -112,13 +112,11 @@ impl CodexDriver {
             }
             .into());
         }
-        let (handle, established) = parts.establishment.create(&params).await?;
-        let opened = Box::pin(parts.establishment.open(
-            established,
-            UsageAxisCounts::default(),
-            false,
-        ))
-        .await;
+        let (handle, established) = parts.establishment.create(params).await?;
+        let opened = parts
+            .establishment
+            .open(established, UsageAxisCounts::default(), false)
+            .await;
         claim.install(opened.record.inbound.clone());
         self.spawn_session_task(parts, opened);
         Ok(handle)
@@ -143,7 +141,7 @@ impl CodexDriver {
                 .resume_live(claim, &inbound, &params, None)
                 .await?);
         }
-        self.resume_claimed(parts, claim, params).await
+        self.resume_claimed(parts, claim, &params).await
     }
 
     /// Reopen only the recorded conversation while its slot is held vacant.
@@ -152,12 +150,13 @@ impl CodexDriver {
         &self,
         parts: &Arc<CodexDriverParts>,
         claim: CodexSessionClaim<'_>,
-        params: ResumeSessionParams,
+        params: &ResumeSessionParams,
     ) -> Result<DriverResumeResult, DriverError> {
         let session_id = params.session_id;
-        let mut resumed = parts.establishment.resume_by_handle(&params).await?;
+        let resumed = parts.establishment.resume_by_handle(params).await?;
+        let mut result = resumed.result;
         let Some(mut established) = resumed.established else {
-            return Ok(resumed.result);
+            return Ok(result);
         };
         parts.recovery.forget_session_marks(session_id);
         let prior_emitted = read_prior_emitted(
@@ -177,17 +176,23 @@ impl CodexDriver {
             .await;
         }
         let answer_steer = established.take_answer_steer();
-        let opened = Box::pin(parts.establishment.open(*established, prior_emitted, true)).await;
-        let inbound = opened.record.inbound.clone();
-        claim.install(inbound.clone());
-        self.spawn_session_task(parts, opened);
+        let inbound = {
+            let opened = parts
+                .establishment
+                .open(established, prior_emitted, true)
+                .await;
+            let inbound = opened.record.inbound.clone();
+            claim.install(inbound.clone());
+            self.spawn_session_task(parts, opened);
+            inbound
+        };
         if let Some(answer_steer) = answer_steer {
             parts
                 .answer_steers
-                .send(answer_steer, &inbound, &mut resumed.result)
+                .send(answer_steer, &inbound, &mut result)
                 .await;
         }
-        Ok(resumed.result)
+        Ok(result)
     }
 
     /// The restart of a session whose service stayed down, by the person or a send: the service of
@@ -216,7 +221,7 @@ impl CodexDriver {
         if claim.live().is_some() {
             return Err(no_live_session_refusal(params.session_id).into());
         }
-        Box::pin(self.resume_claimed(parts, claim, params)).await
+        self.resume_claimed(parts, claim, &params).await
     }
 
     /// Moves the live session onto a fork of its conversation after a recorded boundary. Fails

@@ -203,7 +203,8 @@ pub(super) async fn start_relayed_service(
         }
         Ok(())
     };
-    match while_starting(cancel, deadline, ready).await {
+    let ready_result = while_starting(cancel, deadline, std::pin::pin!(ready)).await;
+    match ready_result {
         Ok(()) => Ok(started),
         Err(mut failure) => {
             failure.process = started.process.map(Box::new);

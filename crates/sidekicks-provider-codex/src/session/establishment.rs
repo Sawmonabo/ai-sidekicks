@@ -131,7 +131,8 @@ pub(crate) struct CodexEstablishedSession {
     enrollment: tokio::sync::OwnedRwLockReadGuard<()>,
     // A canceled opening owns its subscriptions through the last routing wait.
     reservation: adoption::registration::Reservation,
-    record: CodexSessionRecord,
+    // Creation and adoption keep the same record through each routing wait.
+    record: Box<CodexSessionRecord>,
     receiver: CodexSessionInboundReceiver,
     claim: ThreadClaim,
     // Kept from the conversation's metadata exactly when it was resumed.
@@ -165,7 +166,7 @@ pub(crate) struct CodexHandleResume {
     /// The result.
     pub(crate) result: DriverResumeResult,
     /// The session, `None` when the resume failed.
-    pub(crate) established: Option<Box<CodexEstablishedSession>>,
+    pub(crate) established: Option<CodexEstablishedSession>,
 }
 
 impl CodexHandleResume {
@@ -533,7 +534,7 @@ impl CodexSessionEstablishment {
         let thread = read_thread(&reply, THREAD_START_METHOD)?;
         settings.compaction = compaction;
         let (inbound, receiver) = self.inbound(params.session_id);
-        let mut record = CodexSessionRecord::new(CodexEstablishedConversation {
+        let mut record = Box::new(CodexSessionRecord::new(CodexEstablishedConversation {
             session_id: params.session_id,
             lead_agent_id: params.agent_id,
             service: Arc::clone(&service),
@@ -554,7 +555,7 @@ impl CodexSessionEstablishment {
             thread_paths: service.personal_thread_paths(&reply),
             on_mcp_server_status: params.on_mcp_server_status.clone(),
             daemon_tool_servers: tool_servers,
-        });
+        }));
         record.has_daemon_hook_rows = hooks.has_daemon;
         record.realtime_model = realtime_model;
         // Queue account moves immediately. Binding and usage reads can outlast
@@ -753,7 +754,7 @@ impl CodexSessionEstablishment {
         self.record_service_process(record.session_id, &record.service);
         reservation.commit();
         CodexOpenedSession {
-            record,
+            record: *record,
             receiver,
             routing,
             routed,

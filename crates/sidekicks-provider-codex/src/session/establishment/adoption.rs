@@ -106,7 +106,7 @@ impl CodexSessionEstablishment {
         match Box::pin(self.adopt_conversation(params, &mut service)).await {
             Ok((result, established)) => Ok(CodexHandleResume {
                 result,
-                established: Some(Box::new(established)),
+                established: Some(established),
             }),
             Err(error) => {
                 if let Some(agent) = self.dependencies.agent.as_deref()
@@ -182,7 +182,7 @@ impl CodexSessionEstablishment {
         )
         .await?;
         let (inbound, receiver) = self.inbound(session_id);
-        let mut record = CodexSessionRecord::new(CodexEstablishedConversation {
+        let mut record = Box::new(CodexSessionRecord::new(CodexEstablishedConversation {
             session_id,
             lead_agent_id: params.agent_id,
             service: Arc::clone(&service),
@@ -204,7 +204,7 @@ impl CodexSessionEstablishment {
             // The resume's own sink, bound to the binding it runs under.
             on_mcp_server_status: params.on_mcp_server_status.clone(),
             daemon_tool_servers,
-        });
+        }));
         let mut helpers = order_parents_first(
             find_live_helpers(&params.live_runs, &loaded),
             |helper| helper.run_id,

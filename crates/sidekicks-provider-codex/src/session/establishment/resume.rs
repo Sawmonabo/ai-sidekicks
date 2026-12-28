@@ -145,7 +145,9 @@ impl CodexSessionEstablishment {
                         break Err(error);
                     }
                     Ok((resumed, reservation)) => {
-                        break Ok(PreparedResume {
+                        // Transfer the staged settings and routes together. Adoption
+                        // unpacks them before its first wait.
+                        break Ok(Box::new(PreparedResume {
                             reservation,
                             connection,
                             loaded,
@@ -153,7 +155,7 @@ impl CodexSessionEstablishment {
                             resumed,
                             settings,
                             tool_servers,
-                        });
+                        }));
                     }
                     Err(error) => break Err(error),
                 }
@@ -269,7 +271,7 @@ impl CodexSessionEstablishment {
         binding_id: RuntimeBindingId,
         function_legs: ResumeFunctionLegs,
         should_continue: bool,
-        prepared: Result<PreparedResume, CodexError>,
+        prepared: Result<Box<PreparedResume>, CodexError>,
     ) -> Result<CodexInPlaceResume, CodexError> {
         let PreparedResume {
             mut reservation,
@@ -279,7 +281,7 @@ impl CodexSessionEstablishment {
             mut resumed,
             mut settings,
             mut tool_servers,
-        } = prepared?;
+        } = *prepared?;
         settings.applied_effort = resumed.reasoning_effort.take();
         let verified = rejoining
             && task

@@ -543,8 +543,11 @@ pub(crate) async fn send_with_stale_name_resend<Reply, Sending>(
 where
     Sending: Future<Output = Result<Reply, CodexError>>,
 {
+    // Keep each table, hook check and guarded send in one request future. A retry
+    // creates its own only after the first attempt has released all its guards.
+    let mut send = |servers| Box::pin(compose_and_send(servers));
     let loaded = read_codex_loaded_servers(connection, worktree, purpose).await?;
-    let refusal = match compose_and_send(loaded.clone()).await {
+    let refusal = match send(loaded.clone()).await {
         Err(refusal) if is_stale_configuration_refusal(&refusal) => refusal,
         sent => return sent,
     };
@@ -552,7 +555,7 @@ where
     if reread.has_same_names(&loaded) {
         return Err(refusal);
     }
-    compose_and_send(reread).await
+    send(reread).await
 }
 
 // Whether `error` is Codex's refusal of a configuration that no longer loads as read: no `data`,

@@ -195,7 +195,8 @@ pub(super) async fn start_own_child_service(
         let command = compose_launch(service, executable, settings, overrides, &path).await?;
         Ok((command, hooks, socket, path))
     };
-    let (mut command, hooks, socket, path) = while_starting(cancel, deadline, prepare).await?;
+    let (mut command, hooks, socket, path) =
+        while_starting(cancel, deadline, std::pin::pin!(prepare)).await?;
     command.process.cancel = Some(cancel.clone());
     if cancel.is_cancelled() {
         return Err(start_stood_down());
@@ -221,17 +222,12 @@ pub(super) async fn start_own_child_service(
             .map(|pending| Box::new(CodexServiceProcess::Unconfirmed(pending)));
         failed
     })?;
-    let opening = connect(
-        service,
-        &path,
-        launch,
-        CodexDial::Start(managed.listener()),
-        Some(managed.exited()),
-        cancel,
-    );
+    let target = CodexDial::Start(managed.listener());
+    let exit = managed.exited();
     let process = Some(CodexServiceProcess::Managed(managed));
     let started = async {
-        let (connection, report) = opening.await?;
+        let (connection, report) =
+            connect(service, &path, launch, target, Some(exit), cancel).await?;
         service.remember_sqlite(command.sqlite.bind(service, &connection).await);
         let version =
             SpawnedProviderVersionReading::new(&executable.resolved_executable_path, report);

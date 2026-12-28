@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
-use futures::FutureExt as _;
 use futures::future::BoxFuture;
+use futures::{FutureExt as _, TryFutureExt as _};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::agent_run::{
     AgentConversationStart, AgentPayerChanged, AgentRunDriver, AgentWorkspace, OpenAgentRunParams,
     report_initial_goal, resumed_agent_handle, stored_agent_handle,
@@ -32,7 +33,14 @@ impl AgentRunDriver for CodexDriver {
         &self,
         params: OpenAgentRunParams,
     ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>> {
-        self.open_agent_run(params).boxed()
+        // Resolve on first poll, then let the driver's future own the opening directly.
+        async move {
+            // The service reports connection and process changes through the shared driver link.
+            self.parts()?;
+            self.ports.spawn_contexts.require_port().map_err(internal)
+        }
+        .and_then(move |resolver| self.open_agent_conversation(params, resolver))
+        .boxed()
     }
 
     fn settle_agent(&self, agent_id: AgentId) -> BoxFuture<'_, Result<(), DriverError>> {
@@ -91,24 +99,22 @@ impl AgentRunDriver for CodexDriver {
 
 impl CodexDriver {
     /// Opens an independent conversation on this account's service.
-    pub(crate) async fn open_agent_run(
+    fn open_agent_conversation(
         &self,
         params: OpenAgentRunParams,
-    ) -> Result<ProviderSessionHandle, DriverError> {
-        // The service reports connection and process changes through the shared driver link.
-        self.parts()?;
+        resolver: &Arc<dyn SessionSpawnContextResolver>,
+    ) -> impl Future<Output = Result<ProviderSessionHandle, DriverError>> {
         let admission = params.opening.admission.clone();
         let session_id = params.session.session_id;
         let has_initial_goal = params.goal.is_some();
-        let resolver = self.ports.spawn_contexts.require_port().map_err(internal)?;
         self.agents
-            .open(params, resolver, |agent, start, existing| async move {
+            .open(params, resolver, move |agent, start, existing| async move {
                 if let Some(parts) = existing {
                     let unavailable = || session_process_unavailable(session_id);
-                    let AgentConversationStart::Resume(resume) = start else {
+                    let AgentConversationStart::Resume(mut resume) = start else {
                         return Err(unavailable().into());
                     };
-                    let (mut params, handle) = *resume;
+                    let (params, handle) = &mut *resume;
                     // Hook checks are bound to the definition this driver was composed with.
                     if params.agent_settings != agent.agent_settings {
                         return Err(unavailable().into());
@@ -191,7 +197,8 @@ impl CodexDriver {
                 let handle = match start {
                     AgentConversationStart::Create(params) => {
                         let session_id = params.session_id;
-                        let handle = self.create_conversation(&parts, *params).await?;
+                        let handle = self.create_conversation(&parts, &params).await?;
+                        drop(params);
                         // A refused first attempt must leave no resumable binding. The actual
                         // goal still checks the settled thread at the moment of mutation.
                         if has_initial_goal
@@ -203,15 +210,13 @@ impl CodexDriver {
                         handle
                     }
                     AgentConversationStart::Resume(resume) => {
-                        let (params, handle) = *resume;
                         let claim = parts.slots.claim_establishing(session_id).await?;
-                        let answer = self.resume_claimed(&parts, claim, params).await?;
-                        resumed_agent_handle(handle, answer)?
+                        let answer = self.resume_claimed(&parts, claim, &resume.0).await?;
+                        resumed_agent_handle(resume.1, answer)?
                     }
                 };
                 Ok((parts, handle))
             })
-            .await
     }
 
     /// The process shared by the threads on this account's service, where it is pinned.
