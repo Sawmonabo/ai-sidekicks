@@ -520,7 +520,8 @@ impl CloudMethods {
                 SessionEventAppendError::Append(EventAppendError::Write(WriteError::Refused {
                     ..
                 })) => apply_failed("The task changed while bringing it back."),
-                error => internal(error),
+                error @ (SessionEventAppendError::OccurredAt(_)
+                | SessionEventAppendError::Append(_)) => internal(error),
             })?;
         pending.recorded();
         Ok(claim)

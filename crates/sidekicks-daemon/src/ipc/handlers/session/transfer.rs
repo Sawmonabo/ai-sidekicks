@@ -240,7 +240,7 @@ pub(crate) fn register(
     register!(SessionTransferVerify, apply, incoming::Action::Verify);
     register!(SessionTransferActivate, apply, incoming::Action::Activate);
     register!(SessionTransferDiscard, apply, incoming::Action::Discard);
-    blocks::register(builder, Arc::clone(&transfers))?;
+    blocks::register(builder, &transfers)?;
     let status = Arc::clone(&transfers);
     builder.register::<SessionTransferStatusRead, _>(
         move |request: SessionTransferStatusRequest, context: HandlerContext| {
@@ -300,11 +300,11 @@ fn internal(error: impl std::error::Error + Send + Sync + 'static) -> HandlerErr
 }
 
 fn transfer_error(error: TransferError) -> HandlerError {
-    match error {
-        TransferError::Domain(reason) => reason.into(),
-        TransferError::Refused(words) => refuse(words),
+    let message = match error {
+        TransferError::Domain(reason) => return reason.into(),
+        TransferError::Refused(words) => return refuse(words),
         TransferError::File(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-            HandlerError::Canceled
+            return HandlerError::Canceled;
         }
         // Preserve the same verified inventory for retryable storage and service failures.
         cause @ (TransferError::File(_)
@@ -314,18 +314,19 @@ fn transfer_error(error: TransferError) -> HandlerError {
             sidekicks_workspace::git::transfer::TransferError::File(_)
             | sidekicks_workspace::git::transfer::TransferError::Interrupted(_)
             | sidekicks_workspace::git::transfer::TransferError::Git(_),
-        )) => internal(cause),
-        cause => {
-            let message = match &cause {
-                TransferError::Driver(_) => "Check the provider version and conversation history",
-                TransferError::Workspace(_) => "Check the workspace and available disk space",
-                _ => "Couldn’t verify the session · Review the transfer again",
-            };
-            DomainError::new(message, RefusalCode::SessionChangeRefused)
-                .with_source(cause)
-                .into()
-        }
-    }
+        )) => return internal(cause),
+        TransferError::Driver(_) => "Check the provider version and conversation history",
+        TransferError::Workspace(_) => "Check the workspace and available disk space",
+        TransferError::Record(_)
+        | TransferError::Creation(_)
+        | TransferError::History(_)
+        | TransferError::Binding(_)
+        | TransferError::Link(_)
+        | TransferError::Append(_) => "Couldn’t verify the session · Review the transfer again",
+    };
+    DomainError::new(message, RefusalCode::SessionChangeRefused)
+        .with_source(error)
+        .into()
 }
 
 fn remote_error(error: ClientError) -> HandlerError {
@@ -339,7 +340,13 @@ fn remote_error(error: ClientError) -> HandlerError {
         ClientError::Remote(reason) if reason.is_refusal(RefusalCode::MachinePermissionDenied) => {
             denied()
         }
-        _ => internal(error),
+        ClientError::Unavailable { .. }
+        | ClientError::Remote(_)
+        | ClientError::Reply { .. }
+        | ClientError::Request { .. }
+        | ClientError::RunFolder(_)
+        | ClientError::ScheduledService(_)
+        | ClientError::Token { .. } => internal(error),
     }
 }
 

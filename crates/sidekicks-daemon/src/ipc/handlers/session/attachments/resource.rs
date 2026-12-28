@@ -24,8 +24,7 @@ use tokio_util::sync::CancellationToken;
 use super::{PickContent, copy_failed, count_of, resource_refusal_name};
 use crate::ipc::handlers::session::mcp_servers::{McpServerMethods, is_server_working};
 
-// The cause a server the session does not read as working, or its provider does not run, is
-// refused with, nothing asked of it.
+/// Refusal when the session or its provider has no working connection to the server.
 pub(crate) const SERVER_NOT_CONNECTED: &str = "Server not connected";
 
 // The cause a read that answered no content is refused with, so no item goes unanswered.
@@ -207,8 +206,7 @@ pub(super) async fn resource_files(
     })
 }
 
-// The cause of the driver's failed read: a server its provider does not run reads as the working
-// check's, and every other failure by its kind alone.
+/// Classify a failed read without exposing server arguments, addresses or credentials.
 pub(crate) fn driver_failure(error: &DriverError) -> (RefusalCode, &'static str) {
     let cause = match error {
         DriverError::Refused(refusal) if refusal.code == RefusalCode::McpServerNotRunning => {

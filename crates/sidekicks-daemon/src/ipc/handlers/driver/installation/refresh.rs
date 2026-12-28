@@ -331,12 +331,13 @@ impl Installations {
             } => version,
             MarkerReading::Available {
                 automatic: false, ..
-            } => return Ok(()),
+            }
+            | MarkerReading::Replaced
+            | MarkerReading::Uncompared(_) => return Ok(()),
             MarkerReading::Current(_) => {
                 lock(&self.attempted).remove(key);
                 return Ok(());
             }
-            MarkerReading::Replaced | MarkerReading::Uncompared(_) => return Ok(()),
         };
         if lock(&self.attempted).get(key) != Some(&Attempt::new(&current, &latest))
             && !matches!(&key.1, Some(Place::Wsl(place)) if !is_live(&self.spawner, place))
@@ -448,7 +449,9 @@ impl Installations {
         };
         let available = match &reading {
             MarkerReading::Available { version, .. } => Some(version.clone()),
-            _ => None,
+            MarkerReading::Current(_) | MarkerReading::Uncompared(_) | MarkerReading::Replaced => {
+                None
+            }
         };
         let mut statements = Vec::new();
         let withdraw = latest_version.is_some() && *latest_version != available;
@@ -474,16 +477,15 @@ impl Installations {
                 &MarkerAnswer { etag, build },
             ));
         }
-        let record = match &reading {
-            MarkerReading::Available {
-                version,
-                automatic: false,
-            } => {
-                self.build_change(key, &current.build.target, version, None)
-                    .await?
-            }
-            _ if withdraw => Some(BuildChange::Withdraw(key.0.clone(), key.1.clone())),
-            _ => None,
+        let record = if let MarkerReading::Available {
+            version,
+            automatic: false,
+        } = &reading
+        {
+            self.build_change(key, &current.build.target, version, None)
+                .await?
+        } else {
+            withdraw.then(|| BuildChange::Withdraw(key.0.clone(), key.1.clone()))
         };
         if !statements.is_empty() || record.is_some() {
             write_observation(&self.writer, &self.readers, statements, record)

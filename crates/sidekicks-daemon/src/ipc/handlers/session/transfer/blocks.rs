@@ -41,11 +41,11 @@ pub(super) const MAX_LEAVES: usize = 1 << 20;
 
 pub(super) fn register(
     registry: &mut MethodRegistryBuilder,
-    transfers: Arc<SessionTransfers>,
+    transfers: &Arc<SessionTransfers>,
 ) -> Result<(), RegistrationError> {
     macro_rules! register {
         ($method:ident, $run:path, $($id:ident).+) => {{
-            let service = Arc::clone(&transfers);
+            let service = Arc::clone(transfers);
             registry.register::<$method, _>(
                 move |request: <$method as Method>::Params, context: HandlerContext| {
                     let service = Arc::clone(&service);

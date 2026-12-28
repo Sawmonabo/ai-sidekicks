@@ -216,23 +216,24 @@ pub(super) fn start(
         if event.envelope.is_historical() {
             return Ok(());
         }
-        match event.envelope.event_type() {
-            SessionEventType::SessionReactivated => signal.notify_one(),
+        let kind = event.envelope.event_type();
+        if kind == SessionEventType::SessionReactivated {
+            signal.notify_one();
+        } else if matches!(
+            kind,
             SessionEventType::AgentToolCallCompleted | SessionEventType::AgentToolCallFailed
-                if event
-                    .envelope
-                    .payload()
-                    .contains_key(TOOL_CALL_ID_PAYLOAD_KEY) =>
-            {
-                let done = Finished {
-                    session: event.envelope.session_id(),
-                    sequence: i64::from(event.sequence),
-                };
-                if send.try_send(done).is_err() {
-                    signal.notify_one();
-                }
+        ) && event
+            .envelope
+            .payload()
+            .contains_key(TOOL_CALL_ID_PAYLOAD_KEY)
+        {
+            let done = Finished {
+                session: event.envelope.session_id(),
+                sequence: i64::from(event.sequence),
+            };
+            if send.try_send(done).is_err() {
+                signal.notify_one();
             }
-            _ => {}
         }
         Ok(())
     });
@@ -349,15 +350,30 @@ impl Finished {
         let Some(event) = reads.read_envelopes(&FINISHED, bindings)?.pop() else {
             return Ok(None);
         };
-        let (run, call, action, succeeded) = match SessionEvent::from_envelope(&event)? {
-            SessionEvent::AgentToolCallCompleted(done) if done.session_id == session => {
-                (done.run_id, done.tool_call_id, done.action, true)
-            }
-            SessionEvent::AgentToolCallFailed(done) if done.session_id == session => {
-                (done.run_id, done.tool_call_id, done.action, false)
-            }
-            _ => return Ok(None),
-        };
+        let event = SessionEvent::from_envelope(&event)?;
+        let (owner, run, call, action, succeeded) =
+            if let SessionEvent::AgentToolCallCompleted(done) = event {
+                (
+                    done.session_id,
+                    done.run_id,
+                    done.tool_call_id,
+                    done.action,
+                    true,
+                )
+            } else if let SessionEvent::AgentToolCallFailed(done) = event {
+                (
+                    done.session_id,
+                    done.run_id,
+                    done.tool_call_id,
+                    done.action,
+                    false,
+                )
+            } else {
+                return Ok(None);
+            };
+        if owner != session {
+            return Ok(None);
+        }
         let Some(call) = call else { return Ok(None) };
         let action = if action
             .as_ref()
@@ -442,7 +458,7 @@ impl Finished {
                 }
                 report.finish().filter(|request| request.host_kind == kind)
             }
-            _ => None,
+            HostingWrite::Create(_) | HostingWrite::Refresh => None,
         };
         // A tombstone is as conclusive as a receipt. Never create a new choice on replay.
         let request = match request {

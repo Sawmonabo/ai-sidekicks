@@ -169,10 +169,9 @@ pub(crate) async fn verify(
     } else {
         pause(actions, session, &mut updated).await?;
     }
-    let _transition = actions
-        .transition_lock
-        .try_acquire(session)
-        .map_err(|_| super::unavailable("Session busy"))?;
+    let Ok(_transition) = actions.transition_lock.try_acquire(session) else {
+        return Err(super::unavailable("Session busy"));
+    };
     actions.save(session, record, &updated).await?;
     Ok(false)
 }

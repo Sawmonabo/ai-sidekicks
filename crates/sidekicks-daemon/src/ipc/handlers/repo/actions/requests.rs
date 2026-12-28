@@ -84,7 +84,7 @@ impl From<HostingError> for SourceError {
 
 /// Readers live only as long as their subscriptions or explicit watches.
 pub(super) struct Readers {
-    readers: Mutex<HashMap<Key, Weak<Reader>>>,
+    by_key: Mutex<HashMap<Key, Weak<Reader>>>,
     cooldowns: Mutex<HashMap<Endpoint, Instant>>,
     viewers: Mutex<HashMap<ViewerKey, Weak<OnceCell<HostHandle>>>>,
     links: broadcast::Sender<LinkUpdate>,
@@ -93,7 +93,7 @@ pub(super) struct Readers {
 impl Default for Readers {
     fn default() -> Self {
         Self {
-            readers: Mutex::default(),
+            by_key: Mutex::default(),
             cooldowns: Mutex::default(),
             viewers: Mutex::default(),
             links: broadcast::channel(32).0,
@@ -173,9 +173,9 @@ pub(super) fn register(
                     _events: events,
                 };
                 subscription.initial = subscription.checkout().await?;
-                if let Some(selected) = subscription.request.request.take() {
-                    subscription.request.request =
-                        Some(super::links::canonical(selected).map_err(super::review::refusal)?);
+                if let Some(selected) = &mut subscription.request.request {
+                    *selected =
+                        super::links::canonical(selected).map_err(super::review::refusal)?;
                 }
                 let feed: Box<dyn Feed<Emission = ChangeRequestFrame>> = Box::new(subscription);
                 Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
@@ -188,12 +188,12 @@ pub(super) fn register(
 impl Readers {
     /// Re-emit the current frame so subscribers can reread local choices without polling a host.
     pub(super) fn link_changed(&self, session: SessionId, request: &ChangeRequestIdentity) {
-        let _ = self.links.send(Some((session, request.clone())));
+        drop(self.links.send(Some((session, request.clone()))));
     }
 
     /// A transfer can replace the entire relationship set, including implicit openings.
     pub(super) fn links_reset(&self) {
-        let _ = self.links.send(None);
+        drop(self.links.send(None));
     }
 
     /// Refresh the checkout and its affected direct readers. A hosted review has an exact
@@ -203,7 +203,7 @@ impl Readers {
         (place, root): (Option<&Place>, &Path),
         target: Option<&ChangeRequestIdentity>,
     ) {
-        for (key, reader) in lock(&self.readers).iter() {
+        for (key, reader) in lock(&self.by_key).iter() {
             if key.place.as_ref() == place
                 && key.root.as_deref().is_none_or(|checkout| checkout == root)
                 && key
@@ -233,7 +233,7 @@ impl Readers {
             account,
             depth,
         };
-        let mut readers = lock(&self.readers);
+        let mut readers = lock(&self.by_key);
         if let Some(reader) = readers.get(&key).and_then(Weak::upgrade) {
             return reader;
         }

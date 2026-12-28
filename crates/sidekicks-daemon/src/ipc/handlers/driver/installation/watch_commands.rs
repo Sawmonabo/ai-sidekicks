@@ -44,9 +44,7 @@ impl Installations {
         let mut next = Resolution {
             path,
             target: checked.map(|build| build.target.clone()),
-            watch_paths: checked
-                .map(|build| build.watch_paths.clone())
-                .unwrap_or_default(),
+            watch_paths: checked.map_or_default(|build| build.watch_paths.clone()),
         };
         let mut watchers = lock(&self.watchers);
         if let Some(watcher) = watchers.get(key)

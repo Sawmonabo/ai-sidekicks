@@ -30,7 +30,7 @@ pub(in super::super) async fn capture(
     let (sender, mut pages) = mpsc::channel(1);
     let root = root.clone();
     let stop = cancel.clone();
-    let scanner = tokio::task::spawn_blocking(move || scan(&root, files, &stop, sender));
+    let scanner = tokio::task::spawn_blocking(move || scan(&root, files, &stop, &sender));
     let result = async {
         let mut bytes = Number::ZERO;
         let mut number = Number::ZERO;
@@ -77,7 +77,7 @@ fn scan(
     root: &StoredTree,
     files: Vec<PathBuf>,
     cancel: &CancellationToken,
-    sender: mpsc::Sender<Vec<Block>>,
+    sender: &mpsc::Sender<Vec<Block>>,
 ) -> Result<(), HandlerError> {
     if files.len() > super::MAX_LEAVES {
         return Err(changed());
@@ -112,7 +112,7 @@ fn scan(
         let mut index = Number::ZERO;
         let mut emit = |hash| {
             if blocks.len() == TRANSFER_PAGE_SIZE {
-                publish(&sender, &mut blocks)?;
+                publish(sender, &mut blocks)?;
             }
             blocks.push(Block {
                 payload: payload.clone(),
@@ -134,7 +134,7 @@ fn scan(
         selected.flush_selection(facts)?;
     }
     if !blocks.is_empty() {
-        publish(&sender, &mut blocks).map_err(disk)?;
+        publish(sender, &mut blocks).map_err(disk)?;
     }
     root.flush_ancestry().map_err(disk)
 }

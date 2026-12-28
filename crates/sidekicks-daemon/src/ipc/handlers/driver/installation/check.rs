@@ -358,9 +358,9 @@ impl Installations {
                         latest_version,
                     },
                     Some(Installed {
-                        marker_source,
                         parsed_version,
                         display_version,
+                        marker_source,
                         build,
                     }),
                 )
@@ -534,6 +534,9 @@ fn has_offer(installation: &ProviderInstallation) -> bool {
 fn identified_version(installation: &ProviderInstallation) -> Option<&ProviderVersion> {
     match installation {
         ProviderInstallation::Installed { parsed_version, .. } => parsed_version.as_ref(),
-        _ => None,
+        ProviderInstallation::NotInstalled { .. }
+        | ProviderInstallation::Indeterminate { .. }
+        | ProviderInstallation::NoBuildForSystem { .. }
+        | ProviderInstallation::DistributionNeedsWsl2 { .. } => None,
     }
 }

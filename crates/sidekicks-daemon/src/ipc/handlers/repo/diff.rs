@@ -139,6 +139,8 @@ pub(super) enum ReviewError {
     #[error(transparent)]
     Snapshot(#[from] RunDiffError),
     #[error("The working folder is unavailable")]
+    PageIndex(#[from] std::num::TryFromIntError),
+    #[error("The working folder is unavailable")]
     Unavailable,
 }
 
@@ -501,7 +503,9 @@ impl Review {
         };
         let requested = match request {
             GitDiffReadRequest::ChangeRequest { request_url, .. } => Some(request_url),
-            _ => None,
+            GitDiffReadRequest::Changes { .. }
+            | GitDiffReadRequest::Branch { .. }
+            | GitDiffReadRequest::WorkflowRun { .. } => None,
         };
         let (mut project, origin) = self
             .comparison_project(session_id, checkout, requested)

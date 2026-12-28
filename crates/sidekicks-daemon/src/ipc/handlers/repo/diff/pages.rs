@@ -271,10 +271,7 @@ impl Selection {
             GitDiffWindow::Files { start, count } => GitDiffPageResponse::Files {
                 files: self
                     .catalog
-                    .files(
-                        index(start)?,
-                        usize::try_from(count.get()).map_err(|_| ReviewError::Unavailable)?,
-                    )
+                    .files(index(start)?, usize::try_from(count.get())?)
                     .await?,
             },
             GitDiffWindow::Find { path } => GitDiffPageResponse::Find {
@@ -322,10 +319,7 @@ impl Selection {
             GitDiffWindow::Blocks { start, count } => GitDiffPageResponse::Blocks {
                 blocks: self
                     .catalog
-                    .blocks(
-                        index(start)?,
-                        usize::try_from(count.get()).map_err(|_| ReviewError::Unavailable)?,
-                    )
+                    .blocks(index(start)?, usize::try_from(count.get())?)
                     .await?,
             },
             GitDiffWindow::Patch {
@@ -346,5 +340,5 @@ impl Selection {
 }
 
 fn index<const MIN: u64>(value: SafeInt<MIN>) -> Result<usize, ReviewError> {
-    usize::try_from(value.get()).map_err(|_| ReviewError::Unavailable)
+    Ok(usize::try_from(value.get())?)
 }

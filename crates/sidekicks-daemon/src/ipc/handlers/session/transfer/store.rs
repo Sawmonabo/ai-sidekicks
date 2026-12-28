@@ -360,9 +360,12 @@ impl SessionTransfers {
                 }),
             )
             .await
-            .map_err(|error| match error {
-                WriteError::Refused { .. } => changed(),
-                other => internal(other),
+            .map_err(|error| {
+                if matches!(error, WriteError::Refused { .. }) {
+                    changed()
+                } else {
+                    internal(error)
+                }
             })?;
         Ok(())
     }

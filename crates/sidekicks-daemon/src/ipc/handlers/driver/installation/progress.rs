@@ -309,7 +309,10 @@ impl Installations {
                     provider: key.0.clone(),
                 };
             }
-            _ => {}
+            ProviderInstallUpdateProgress::Cleared { .. }
+            | ProviderInstallUpdateProgress::Running { .. }
+            | ProviderInstallUpdateProgress::Updated { .. }
+            | ProviderInstallUpdateProgress::Current { .. } => {}
         }
     }
 

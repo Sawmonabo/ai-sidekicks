@@ -23,6 +23,7 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
@@ -142,7 +143,7 @@ impl Actions {
         let (number, exact) = match query {
             Request(request) => (
                 request.number,
-                Some(canonical(request).map_err(read_failure)?),
+                Some(canonical(&request).map_err(read_failure)?),
             ),
             Target(ChangeRequestTarget::Url { url }) => {
                 let Some(request) = ChangeRequestIdentity::from_url(&url) else {
@@ -190,11 +191,11 @@ impl Actions {
         &self,
         input: GitChangeRequestProjectsRequest,
     ) -> Result<GitChangeRequestProjectsResponse, HandlerError> {
-        let request = canonical(input.request).map_err(read_failure)?;
+        let request = canonical(&input.request).map_err(read_failure)?;
         let target = request
             .repository()
             .ok_or_else(|| read_failure(HostingError::Refused))?;
-        let source = input.head_repository.as_ref().map(|name| name.as_str());
+        let source = input.head_repository.as_ref().map(NonEmptyText::as_str);
         let roots = self
             .reads
             .read(ReadLength::Short, |reader| {
@@ -353,7 +354,7 @@ impl Actions {
         input: GitChangeRequestUnlinkRequest,
     ) -> Result<EmptyPayload, HandlerError> {
         let session = input.session_id;
-        let request = canonical(input.request).map_err(refusal)?;
+        let request = canonical(&input.request).map_err(refusal)?;
         if let Some(previous) = self
             .record(session, &request)
             .await?
@@ -374,7 +375,7 @@ impl Actions {
         input: GitChangeRequestConfigureRequest,
     ) -> Result<ChangeRequestLink, HandlerError> {
         let session = input.session_id;
-        let request = canonical(input.request).map_err(refusal)?;
+        let request = canonical(&input.request).map_err(refusal)?;
         let previous = self
             .record(session, &request)
             .await?
@@ -521,7 +522,7 @@ impl Actions {
         input: GitChangeRequestMergeRequest,
     ) -> Result<ChangeRequestDetail, HandlerError> {
         let session = input.session_id;
-        let request = canonical(input.request).map_err(refusal)?;
+        let request = canonical(&input.request).map_err(refusal)?;
         let checkout = self.checkout(session).await?;
         let host = links::selected_host(
             &self.git,
@@ -621,7 +622,7 @@ fn confirm_request(
 
 /// Check the host, request number and URL together at the IPC boundary.
 pub(super) fn canonical(
-    request: ChangeRequestIdentity,
+    request: &ChangeRequestIdentity,
 ) -> Result<ChangeRequestIdentity, HostingError> {
     links::identify(&request.url, request.number).and_then(|id| {
         if id.host_kind == request.host_kind {

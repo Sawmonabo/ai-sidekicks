@@ -115,15 +115,14 @@ impl SessionTransfers {
             };
             for (sequence, id) in rows {
                 cursor = sequence;
-                let result = match grant {
-                    Some(grant) => self.discard(id, grant).await,
-                    None => {
-                        let service = Arc::clone(self);
-                        self.operations
-                            .run_held(id, async move { service.cleanup(id, sweep).await }, |_| {})
-                            .await
-                            .unwrap_or_else(|error| Err(internal(error)))
-                    }
+                let result = if let Some(grant) = grant {
+                    self.discard(id, grant).await
+                } else {
+                    let service = Arc::clone(self);
+                    self.operations
+                        .run_held(id, async move { service.cleanup(id, sweep).await }, |_| {})
+                        .await
+                        .unwrap_or_else(|error| Err(internal(error)))
                 };
                 if let Err(error) = result {
                     log_error(&error);

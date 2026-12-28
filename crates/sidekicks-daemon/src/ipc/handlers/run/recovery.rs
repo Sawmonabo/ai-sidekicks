@@ -16,6 +16,7 @@ use sidekicks_contracts::session::restore::{
     SessionRestoreScope, SessionRestoreTarget,
 };
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_queue::admission::QueueAdmission;
@@ -199,7 +200,7 @@ impl RunRecovery {
                 request.run_id,
                 &request.question_id,
                 choice,
-                request.revision.as_ref().map(|revision| revision.as_str()),
+                request.revision.as_ref().map(FreeFormText::as_str),
             )
             .await
         {

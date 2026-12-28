@@ -16,6 +16,7 @@ use sidekicks_contracts::session::transfer::{
     SessionTransferStatus, SessionTransferVerify,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 use sidekicks_provider::driver::session_messages::WriterRead;
@@ -224,7 +225,9 @@ impl SessionTransfers {
                 problem.message.as_str()
             }
             _ if disconnected(&error) => "Connect the receiving computer and try again",
-            _ => "Couldn’t finish the transfer · Try again",
+            HandlerError::Refused(_) | HandlerError::Internal(_) | HandlerError::Canceled => {
+                "Couldn’t finish the transfer · Try again"
+            }
         };
         // A stale selection cannot be repaired by retransmitting the same bytes.
         // After cutover the only permitted repair is finishing this same activation.
@@ -364,7 +367,7 @@ impl SessionTransfers {
                 return Ok(());
             };
             drop(hold);
-            if op.reason.as_ref().map(|v| v.as_str()) != Some(busy.reason()) {
+            if op.reason.as_ref().map(FreeFormText::as_str) != Some(busy.reason()) {
                 let update = statement(
                     "UPDATE session_transfers SET reason=? WHERE id=? AND phase='waiting'",
                     vec![

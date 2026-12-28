@@ -88,7 +88,8 @@ pub(crate) fn register_run_control(
                     reason: None,
                     ..
                 }) => Some((*target_run_id, actor.device_id().clone())),
-                _ => None,
+                AgentRunInterveneRequest::Interrupt(_)
+                | AgentRunInterveneRequest::FasterModelRetry { .. } => None,
             };
             let mut receipt = messages
                 .intervene(&interventions, request, InterventionActor::Device(actor))

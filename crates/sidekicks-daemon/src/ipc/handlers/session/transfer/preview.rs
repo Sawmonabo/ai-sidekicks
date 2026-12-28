@@ -116,7 +116,7 @@ impl Busy {
             // The owner closes the channel when it releases the hold.
             let _closed = release.changed().await;
         } else {
-            std::future::pending().await
+            std::future::pending::<()>().await;
         }
     }
 
@@ -617,14 +617,14 @@ impl SessionTransfers {
                 .await
                 .map_err(super::transfer_error)?;
             return Ok(place == plan.chat_place
-                && project_digest(None, &place)? == plan.destination_digest);
+                && project_digest(None, place.as_ref())? == plan.destination_digest);
         };
         let mut projects = self.projects(Some(mount)).await?;
         let Some(project) = projects.pop() else {
             return Ok(false);
         };
         Ok(
-            project_digest(Some(&project), &None)? == plan.destination_digest
+            project_digest(Some(&project), None)? == plan.destination_digest
                 && plan.project_id == Some(project.project_id),
         )
     }
@@ -806,14 +806,14 @@ fn selection(
         _ => return Err(changed()),
     };
     Ok((
-        project_digest(project, &choices.chat_place)?,
+        project_digest(project, choices.chat_place.as_ref())?,
         project.and_then(|entry| entry.head.clone()),
     ))
 }
 
 fn project_digest(
     project: Option<&SessionTransferProject>,
-    chat: &Option<sidekicks_contracts::place::Place>,
+    chat: Option<&sidekicks_contracts::place::Place>,
 ) -> Result<Sha256Hex, HandlerError> {
     digest(&(
         project.map(|entry| {

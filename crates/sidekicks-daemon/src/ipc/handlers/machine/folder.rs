@@ -94,6 +94,6 @@ async fn native_folder(
         .map_err(|error| HandlerError::Internal(Box::new(error)))?;
     result.map_err(|error| match error {
         WorkingFolderReadError::Refused(refusal) => refusal.into(),
-        error => HandlerError::Internal(Box::new(error)),
+        error @ WorkingFolderReadError::Database(_) => HandlerError::Internal(Box::new(error)),
     })
 }

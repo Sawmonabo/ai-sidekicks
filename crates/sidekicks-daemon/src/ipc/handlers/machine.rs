@@ -7,6 +7,7 @@ use sidekicks_browser::page_link::PageLink;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::editor::MachineEditorList;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
 
 use crate::ipc::local_gateway::page_host::PageHostRole;
@@ -22,13 +23,16 @@ pub(crate) fn register_editor_list(
     builder.register::<MachineEditorList, _>(move |params, _context| {
         let host = Arc::clone(&host);
         async move {
-            host.call::<MachineEditorList>(&params).await.map_err(|_| {
-                DomainError::new(
-                    "Couldn’t load editors on this computer.",
-                    RefusalCode::MachineEditorListUnavailable,
-                )
-                .into()
-            })
+            host.call::<MachineEditorList>(&params)
+                .await
+                .map_err(|error| {
+                    DomainError::new(
+                        "Couldn’t load editors on this computer.",
+                        RefusalCode::MachineEditorListUnavailable,
+                    )
+                    .with_source(RedactedError::new(&error))
+                    .into()
+                })
         }
         .boxed()
     })

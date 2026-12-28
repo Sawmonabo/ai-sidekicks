@@ -60,7 +60,9 @@ pub(crate) fn register_session_create(
                         let person = calling_person(&context, SessionCreate::DESCRIPTOR.method)?;
                         Some((person.device_id().clone(), updates))
                     }
-                    _ => None,
+                    SessionCreateRequest::Project(_)
+                    | SessionCreateRequest::Chat(_)
+                    | SessionCreateRequest::Definition(_) => None,
                 };
                 creation
                     .create(request, Some(CreationClient { keep_pick, scratch }))

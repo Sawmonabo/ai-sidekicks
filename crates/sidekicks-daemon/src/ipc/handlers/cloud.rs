@@ -188,9 +188,10 @@ pub(crate) fn register_cloud(
             let (reply, result) = tokio::sync::oneshot::channel();
             let work = methods.bring_back.folder_work.clone();
             work.spawn(async move {
-                let _ = reply.send(methods.apply(request).await);
+                drop(reply.send(methods.apply(request).await));
             });
-            result.await.map_err(|_| HandlerError::Canceled)?
+            // Cutting folder work drops the reply sender before the task can finish.
+            result.await.unwrap_or(Err(HandlerError::Canceled))
         }
         .boxed()
     })?;

@@ -10,6 +10,7 @@ use sidekicks_contracts::provider::install::{
     ProviderInstallProgress as Install, ProviderInstallUpdateProgress as Update,
 };
 use sidekicks_contracts::provider::settings::ProviderVersion;
+use sidekicks_contracts::wire::True;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::redaction::scrub_credentials;
 use sidekicks_platforms::{PathRules, wsl};
@@ -465,7 +466,7 @@ impl Installations {
         let unconfirmed = |version, explanation: &str| Update::NotUpdated {
             provider: provider.clone(),
             version,
-            is_unconfirmed: Some(Default::default()),
+            is_unconfirmed: Some(True::default()),
             command: None,
             reason: text(&format!("{explanation}\n{tail}")),
         };

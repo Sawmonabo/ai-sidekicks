@@ -4,7 +4,6 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::installation::Installations;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, try_join_all};
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
@@ -28,16 +27,18 @@ use sidekicks_ipc::registry::{
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_provider::account::registry::publication::AccountUpdate;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
-mod changes;
-mod plugin;
+use sidekicks_provider::driver::contract::account::usage_actions::ProviderUsageActionLegs;
 use sidekicks_session::readings::context::{ContextReadings, ProviderCompactionStops};
-
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 
+use super::installation::Installations;
 use super::{DriverMethodSources, declaration_text};
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::ipc::handlers::provider_account::notifications::ProviderAccountNotifications;
+
+mod changes;
+mod plugin;
 
 #[derive(PartialEq, Eq)]
 struct SectionSettings {
@@ -278,7 +279,7 @@ async fn read_section(
         reset_auth_mode: driver
             .account_legs()
             .usage_action_legs()
-            .map(|legs| legs.auth_mode()),
+            .map(ProviderUsageActionLegs::auth_mode),
         plan_words: UniqueList::new(descriptor.plan_words())
             .expect("the driver declares distinct plan ids"),
         built_in_tools: UniqueList::new(built_in_tools)

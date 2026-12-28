@@ -41,7 +41,7 @@ pub(super) fn register_usage_actions(
                     &context,
                     &target,
                     &(),
-                    |legs, account, folders, _, cancel| legs.list(account, folders, cancel),
+                    |legs, account, folders, (), cancel| legs.list(account, folders, cancel),
                 )
                 .await
             }

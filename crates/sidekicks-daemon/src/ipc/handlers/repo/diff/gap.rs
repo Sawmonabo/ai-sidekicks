@@ -17,6 +17,7 @@ use sidekicks_contracts::repo::git_reads::{
 use sidekicks_contracts::review_note::{ReviewBranch, ReviewNoteComparison, ReviewNoteScope};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::path::TranscriptPathResolveRequest;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_ipc::domain_error::DomainError;
@@ -52,8 +53,8 @@ impl GapAuthority {
         Ok(())
     }
 
-    fn tag(&self, value: serde_json::Value) -> Result<blake3::Hash, DiffError> {
-        let source = canonicalize_json(&value).map_err(io::Error::other)?;
+    fn tag(&self, value: &serde_json::Value) -> Result<blake3::Hash, DiffError> {
+        let source = canonicalize_json(value).map_err(io::Error::other)?;
         Ok(blake3::Hasher::new_keyed(&self.key)
             .update(self.owner.as_bytes())
             .update(b"\0")
@@ -70,7 +71,7 @@ impl GapAuthority {
         branch: Option<&ReviewBranch>,
         number: Option<u64>,
     ) -> Result<blake3::Hash, DiffError> {
-        self.tag(serde_json::json!([
+        self.tag(&serde_json::json!([
             "comparison",
             scope,
             base,
@@ -112,7 +113,7 @@ impl GapAuthority {
         blob: &GitObjectId,
         side: &ProjectFileSide,
     ) -> Result<blake3::Hash, DiffError> {
-        self.tag(serde_json::json!(["file", path, blob, side]))
+        self.tag(&serde_json::json!(["file", path, blob, side]))
     }
 
     pub(super) fn offer(
@@ -171,7 +172,7 @@ impl Review {
                     Some(&note.head_commit_id),
                     note.request_url.as_ref(),
                     note.branch.as_ref(),
-                    note.request_number.map(|number| number.get()),
+                    note.request_number.map(SafeInt::get),
                 )?,
                 ReviewNoteComparison::WorkingTree(note) => authority.comparison(
                     note.scope,
@@ -179,7 +180,7 @@ impl Review {
                     None,
                     None,
                     None,
-                    note.request_number.map(|number| number.get()),
+                    note.request_number.map(SafeInt::get),
                 )?,
             };
             if blake3::Hash::from_hex(tag.as_str()).ok() != Some(expected) {

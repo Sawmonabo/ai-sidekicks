@@ -17,6 +17,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_ipc::presence::PresenceRegister;
 use sidekicks_ipc::protocol_negotiation::{GuestAdmission, ProtocolNegotiator};
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::{Dispatch, MethodRegistry, TransportId};
 use sidekicks_ipc::stream::subscriptions::Subscriptions;
 use sidekicks_platforms::wsl::WslStream;
@@ -135,7 +136,10 @@ impl GuestGateway {
                 done,
             })
             .await
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            // Retain the channel failure without holding the private stream or admission.
+            .map_err(|error| {
+                io::Error::new(io::ErrorKind::BrokenPipe, RedactedError::new(&error))
+            })?;
         ended.await.map_err(io::Error::other)
     }
 }
@@ -237,7 +241,7 @@ async fn accept_connections(
                 }
             }
             accepted = listener.accept() => match accepted {
-                Ok(_) if !services.hooks.accepting() => continue,
+                Ok(_) if !services.hooks.accepting() => {}
                 Ok(stream) => {
                     let transport = next_transport_id();
                     let reader = Arc::clone(&caller_process_reader);

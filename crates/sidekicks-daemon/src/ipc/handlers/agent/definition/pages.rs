@@ -25,6 +25,7 @@ use sidekicks_contracts::wire::attachment::Bytes;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError, TransportId,
 };
@@ -231,7 +232,7 @@ impl Subscriptions {
             .ok_or_else(unavailable)?;
         let mut state = lock(&delivery.state);
         if !matches!(*state, State::Available) {
-            return Err(unavailable());
+            return Err(unavailable().into());
         }
         *state = State::Reserved(context.cancellation.clone());
         Ok(Arc::clone(delivery))
@@ -317,10 +318,10 @@ impl Delivery {
             if !matches!(&*state, State::Reading(cursor)
                 if cursor.sequence == request.sequence && cursor.offset == request.offset.get())
             {
-                return Err(unavailable());
+                return Err(unavailable().into());
             }
             let State::Reading(cursor) = std::mem::replace(&mut *state, State::Spent) else {
-                return Err(unavailable());
+                return Err(unavailable().into());
             };
             cursor
         };
@@ -401,7 +402,8 @@ impl Cursor {
                 };
                 // The gateway checks the page itself. Keep its usual result validation
                 // for the logical records carried inside the byte attachment as well.
-                item.validate().map_err(|_| unavailable())?;
+                item.validate()
+                    .map_err(|report| unavailable().with_source(RedactedError::new(&report)))?;
                 self.line.clear();
                 self.position = 0;
                 serde_json::to_writer(&mut self.line, &item)
@@ -424,7 +426,7 @@ impl Cursor {
     }
 }
 
-fn unavailable() -> HandlerError {
+fn unavailable() -> DomainError {
     let reason = AgentDefinitionRefusal::Unreadable;
-    DomainError::new(reason.to_string(), reason.code()).into()
+    DomainError::new(reason.to_string(), reason.code())
 }

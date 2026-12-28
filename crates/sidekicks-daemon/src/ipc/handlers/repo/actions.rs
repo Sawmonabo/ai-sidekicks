@@ -25,7 +25,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_ipc::redaction::{scrub_credentials, strip_url_queries};
+use sidekicks_ipc::redaction::{RedactedError, scrub_credentials, strip_url_queries};
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
@@ -75,17 +75,19 @@ pub(crate) struct Actions {
     requests: requests::Readers,
 }
 
+type ActionFolders<'a> = (
+    Arc<SessionLiveRunFolders>,
+    &'a Arc<KeyedLock<PathBuf>>,
+    Arc<KeyedLock<SessionId>>,
+    Arc<KeyedLock<SessionId>>,
+);
+
 /// Attaches the branch, candidate and action handlers to the session services.
 pub(crate) fn register(
     builder: &mut MethodRegistryBuilder,
     git: GitRunner,
     (reads, writer): (&Arc<DatabaseReadPool>, &Arc<DatabaseWriter>),
-    (live_folders, checkout_lock, transition_lock, deliveries): (
-        Arc<SessionLiveRunFolders>,
-        &Arc<KeyedLock<PathBuf>>,
-        Arc<KeyedLock<SessionId>>,
-        Arc<KeyedLock<SessionId>>,
-    ),
+    (live_folders, checkout_lock, transition_lock, deliveries): ActionFolders<'_>,
     appender: Arc<SessionEventAppender>,
     notes: Arc<SessionReviewNoteStore>,
     (followers, damage): (&Arc<SessionEventFollowers>, &Arc<DamagedFromSequenceReader>),
@@ -346,11 +348,11 @@ impl Actions {
         tokio::spawn(async move {
             let _transition = self.transition_lock.acquire(session).await;
             if let Err(error) = self.require_owner(session).await {
-                let _ = answer.send(Err(error));
+                drop(answer.send(Err(error)));
                 return;
             }
             let Ok(held) = self.checkout_lock.try_acquire(checkout) else {
-                let _ = answer.send(Err(unavailable("The working folder is busy")));
+                drop(answer.send(Err(unavailable("The working folder is busy"))));
                 return;
             };
             let initial = frame(act_id, &steps);
@@ -360,14 +362,14 @@ impl Actions {
                     .reserve(session, &key, &plan.preview().preview_key, &initial, retry)
                     .await
                 {
-                    let _ = answer.send(Err(error));
+                    drop(answer.send(Err(error)));
                     return;
                 }
                 let (sender, latest) = progress::channel(initial);
                 active.insert((session, act_id), latest);
                 sender
             };
-            let _ = answer.send(Ok(GitActionExecuteResponse { act_id, commands }));
+            drop(answer.send(Ok(GitActionExecuteResponse { act_id, commands })));
             self.run(action, plan, held.key(), start, steps, sender)
                 .await;
             self.active.lock().await.remove(&(session, act_id));
@@ -408,8 +410,11 @@ impl Actions {
                 Err(error) => Err(CommandFailure {
                     text: match error {
                         HandlerError::Refused(error) => error.message,
-                        error => {
-                            tracing::error!(%error, "could not confirm the Git action");
+                        error @ (HandlerError::Internal(_) | HandlerError::Canceled) => {
+                            tracing::error!(
+                                error = &RedactedError::new(&error) as &dyn std::error::Error,
+                                "could not confirm the Git action"
+                            );
                             "Couldn't confirm git status".to_owned()
                         }
                     },

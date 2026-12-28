@@ -80,10 +80,8 @@ pub(crate) fn register_restore(
                                 return Ok(SessionRestoreReceiptResponse::Absent {});
                             }
                             Err(error) => {
-                                let code = match error {
-                                    RecoveryDecisionError::NotFound => RefusalCode::SessionNotFound,
-                                    _ => RefusalCode::SessionRestoreFailed,
-                                };
+                                let code =
+                                    receipt_code(matches!(error, RecoveryDecisionError::NotFound));
                                 return Err(HandlerError::Refused(
                                     DomainError::new("Couldn’t check undo", code)
                                         .with_source(error),
@@ -97,10 +95,7 @@ pub(crate) fn register_restore(
                     }
                 }
                 .map_err(|error| {
-                    let code = match error.refusal_code() {
-                        RefusalCode::SessionNotFound => RefusalCode::SessionNotFound,
-                        _ => RefusalCode::SessionRestoreFailed,
-                    };
+                    let code = receipt_code(error.refusal_code() == RefusalCode::SessionNotFound);
                     HandlerError::Refused(
                         DomainError::new(error.to_string(), code).with_source(error),
                     )
@@ -123,6 +118,14 @@ pub(crate) fn register_restore(
             .boxed()
         },
     )
+}
+
+fn receipt_code(missing_session: bool) -> RefusalCode {
+    if missing_session {
+        RefusalCode::SessionNotFound
+    } else {
+        RefusalCode::SessionRestoreFailed
+    }
 }
 
 fn refusal(error: UndoError) -> HandlerError {

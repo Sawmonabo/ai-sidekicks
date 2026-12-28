@@ -69,6 +69,15 @@ fn refusal(error: SessionSendError) -> HandlerError {
         SessionSendError::Refused(words) => {
             DomainError::new(words, RefusalCode::SessionChangeRefused).into()
         }
-        other => HandlerError::Internal(Box::new(other)),
+        other @ (SessionSendError::Directory(_)
+        | SessionSendError::Staging(_)
+        | SessionSendError::Driver(_)
+        | SessionSendError::Messaging(_)
+        | SessionSendError::Event(_)
+        | SessionSendError::Draft(_)
+        | SessionSendError::Query(_)
+        | SessionSendError::Read(_)
+        | SessionSendError::Internal(_)
+        | SessionSendError::RequestRefresh(_)) => HandlerError::Internal(Box::new(other)),
     }
 }
