@@ -67,7 +67,7 @@ We adopt the following five-axis configuration.
 
 ### Axis 3 — Release Automation
 
-**Decision:** One release surface, the desktop app and the release manifest, carrying a shared monotonic `version` integer. A tag push releases. Nothing publishes to npm: `@ai-sidekicks/contracts`, `@ai-sidekicks/client-sdk` and the other packages stay inside the workspace.
+**Decision:** A tag push publishes the desktop app with its bundled service under one semantic version. The standalone service manifest uses a monotonically increasing positive integer for `version`. Nothing publishes to npm: `@ai-sidekicks/contracts`, `@ai-sidekicks/client-sdk` and the other packages stay inside the workspace.
 
 - **The desktop app and the release manifest ([Spec-023 §7b](../specs/023-self-host-secure-defaults.md)):** A custom workflow builds the installers: the macOS `.dmg` to install and `.zip` for updates (arm64 and x64), NSIS per user on Windows x64 and arm64, AppImage on Linux x64 and arm64, and `.deb` and `.rpm`. Each installer carries the Rust programs built for its platform on Axis 1's native build matrix — `sidekicks-daemon`, `sidekicks`, the client's `.node` and `libpdfium`, with the macOS wake helper `sidekicks-wake-helper` in the macOS app. Each Windows installer also carries the Linux runtime archives for its architecture, for glibc and for musl, with their SHA-256, the Linux release's own builds, which the daemon installs into a WSL 2 distribution for its WSL server. A manifest-assembly script emits the Spec-023 §7b schema (`version`, `released_at`, `artifacts.{platform}.{url, sha256}`), the release's checksum list. The feed is the project's GitHub Releases.
 

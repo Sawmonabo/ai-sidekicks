@@ -125,7 +125,7 @@ Diagnostic pipelines (driver raw events, raw command output, tool traces, the wo
 
 - [ ] No `health.*` method is registered, and Settings › Runtime shows the service status from `daemon.status.read`, with processor and memory read only when the page opens and on `Check again`.
 - [ ] A Claude Code session slept after 30 idle minutes wakes on the next message with no banner and no row, and a Codex session is never slept.
-- [ ] An app running against the service version before its own works normally; with any other pair of different versions the console is read-only and the working line names the side that is behind, with a press that opens its fix.
+- [ ] A local desktop opens its console only on a compatible handshake with the exact bundled release. When another release answers, it waits for verified idle or an explicit `Restart now`. A remote client without a common protocol shows the selected machine read-only and names the side that needs updating.
 - [ ] A provider process — a session's Claude Code process or a shared Codex service — that crashes five times within three minutes is not restarted after its fifth crash until the person presses `Restart`, and no turn is retried except by `Try again` or `Restart`.
 - [ ] A shared Codex service the daemon started that stays alive but answers nothing for 2 minutes is ended, counted as a crash and restarted with its conversations resumed; its fifth such end within thirty minutes leaves it down with a row saying Codex stopped answering, with no reply for 2 minutes, until the next send starts it again; a service the daemon only joined is never ended.
 - [ ] Recovery failures remain visible and auditable until resolved.

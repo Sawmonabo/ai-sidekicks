@@ -74,7 +74,7 @@ The monorepo layout for implementation is:
 
 ## Failure Modes
 
-- Renderer remains open while the daemon disconnects; the working line says so once, with `Retry`, while the client helper reconnects, and nothing else changes. Only a daemon outside the app's version range makes the renderer read-only.
+- Renderer remains open while the daemon disconnects; the working line says so once, with `Retry`, while the client helper reconnects, and nothing else changes. A local version mismatch keeps the console on its opening cover until the matching service connects. A remote client without a common protocol shows the affected machine read-only.
 - Control-plane outage leaves execution on the machine available but blocks device linking and every new remote connection to the machine; a channel already on a direct path keeps working.
 - Local event store corruption prevents rebuild until recovery tooling repairs or restores it.
 

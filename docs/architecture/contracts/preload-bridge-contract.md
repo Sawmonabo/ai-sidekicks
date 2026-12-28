@@ -252,7 +252,10 @@ interface PlatformBridge {
 
   // auto-update — renderer observes state; main process drives
   update: {
-    // the app update's state, with the found version, its notes, `staged` and whether this install can update itself
+    // The app and service update together. General reads the release, notes and `staged`
+    // from this state. After a verified rollback, `rolledBack` names the failed release.
+    // If updates are blocked, `unavailable` carries `rolledBackVersion` alongside the
+    // install guidance. The restored version comes from the running app.
     getState(): Promise<UpdateState>;
     // each change to that state
     subscribe(handler: (state: UpdateState) => void): Unsubscribe;

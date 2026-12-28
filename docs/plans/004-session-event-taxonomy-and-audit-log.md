@@ -128,7 +128,7 @@ Plan-004 owns the `EventEnvelope` contract's integration with [ADR-017](../decis
 - Producer-set at emit per §Decision #2; never copied from received events.
 - Unknown-MAJOR events persisted as version stubs retaining full canonical bytes per §Decision #5 (read-side behavior per §Decision #9 accept-and-stub); the row's `.version` stays the producer's original — version-stubbing never rewrites the canonical row.
 - Unknown-MINOR optional fields and enum values preserved verbatim per [Spec-005 §EventEnvelope Version Semantics](../specs/005-session-event-taxonomy-and-audit-log.md#eventenvelope-version-semantics) + [ADR-017 §Decision](../decisions/017-cross-version-compatibility.md#decision) #8 (MINOR additive-only).
-- An app outside its service's version range gets `ConnectionInitializeResponse { compatible: false, reason }` with `connection.version.floorExceeded` or `connection.version.ceilingExceeded` at the connection handshake, never a join-time or write-time typed error, per §Decision #4 + §Decision #10.
+- The local desktop requires a compatible handshake with the exact bundled service. A separate client outside the service's protocol range gets `ConnectionInitializeResponse { compatible: false, reason }` with `connection.version.floorExceeded` or `connection.version.ceilingExceeded` at the connection handshake, never a join-time or write-time typed error, per §Decision #4 + §Decision #10.
 - Event-type registry extensions within the same envelope MAJOR are additive-only per §Decision #8 — event-type renames are explicitly forbidden because readers dispatch on the name.
 
 ## Implementation Steps

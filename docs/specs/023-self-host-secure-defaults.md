@@ -108,16 +108,18 @@ This spec defines the following interfaces:
   - RFC 7469 SPKI-SHA256, base64-encoded. Extraction command: `openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64`.
   - SSH-style whole-cert hash: `SHA256:<uppercase-hex-with-colons>`.
   - Both printed to stdout AND persisted at `./data/trust/fingerprint.txt`.
-- **Release manifest schema** (row 7b) — JSON:
+- **Standalone release manifest** (row 7b). `version` is a positive integer that increases with each release. Windows requires both Linux runtime archives for its architecture, even with no distribution installed. For `win32-arm64` use `linux-arm64-glibc` and `linux-arm64-musl`. Verify each archive's distinct SHA-256 before stopping the service. The x64 entries appear below.
 
   ```
   {
-    "version": 127,                       // monotonic integer
+    "version": 127,
     "released_at": "2026-04-19T00:00:00Z",
     "artifacts": {
-      "linux-x64":   { "url": "...", "sha256": "..." },
-      "darwin-arm64":{ "url": "...", "sha256": "..." },
-      "win32-x64":   { "url": "...", "sha256": "..." }
+      "linux-x64": { "url": "...", "sha256": "..." },
+      "darwin-arm64": { "url": "...", "sha256": "..." },
+      "win32-x64": { "url": "...", "sha256": "..." },
+      "linux-x64-glibc": { "url": "...", "sha256": "..." },
+      "linux-x64-musl": { "url": "...", "sha256": "..." }
     }
   }
   ```
