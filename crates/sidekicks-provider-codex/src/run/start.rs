@@ -21,9 +21,11 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
 use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::callback_tool::BridgeGrant;
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{RunOpeningItem, StartRunParams};
 use sidekicks_provider::driver::ports::{MessageDispatch, MessageReceipt, MessageTakenListener};
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
+use sidekicks_provider::driver::session_messages::{EventGrant, RequestNotSent};
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::session_message_reading_publisher::{
@@ -50,6 +52,7 @@ use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
 use crate::session::fork::config_change::CodexConfigForks;
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
+use crate::session::peer_delivery::CodexPeerGuard;
 use crate::session::slots::CodexSessionSlots;
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
@@ -259,7 +262,7 @@ impl CodexRunStart {
         self: &Arc<Self>,
         params: StartRunParams,
         agent_opening: Option<Arc<ProviderSessionHandle>>,
-        peer_guard: Option<crate::session::peer_delivery::CodexPeerGuard>,
+        peer_guard: Option<CodexPeerGuard>,
     ) -> Result<(), CodexError> {
         let (content, attachments, skills) = match &params.opening.item {
             RunOpeningItem::Message {
@@ -527,7 +530,47 @@ impl CodexRunStart {
             .readings
             .as_ref()
             .and_then(|port| port.port());
-        let mut send = self.begin_turn(hold, inbound, begin, deadline).await?;
+        let watch = match &begin.peer_guard {
+            Some(CodexPeerGuard::Event {
+                grant: EventGrant::RequestWatch(_),
+                message_id,
+                ..
+            }) => Some(*message_id),
+            _ => None,
+        };
+        let authority = watch.and_then(|_| begin.delivery.clone());
+        let unsent = |error: CodexError, retry: bool| {
+            let Some(message_id) = watch else {
+                return error;
+            };
+            let retry = retry
+                && !withdrawn.is_cancelled()
+                && !self.dependencies.engine.has_reached_token_limit(run_id)
+                && !self.dependencies.engine.has_reached_turn_cap(run_id)
+                && authority
+                    .as_ref()
+                    .is_some_and(|gate| gate.current(run_id).is_some());
+            CodexError::Driver(DriverError::Internal(Box::new(RequestNotSent {
+                message_id,
+                retry,
+                cause: Box::new(error),
+            })))
+        };
+        // If the task refused after checking the host there is no send to write.
+        // An interrupt after an accepted start can yield the same error later.
+        let mut send = self
+            .begin_turn(hold, inbound, begin, deadline)
+            .await
+            .map_err(|error| {
+                if matches!(
+                    error,
+                    CodexError::TurnWithdrawn { .. } | CodexError::SessionClosed { .. }
+                ) {
+                    unsent(error, true)
+                } else {
+                    error
+                }
+            })?;
         let params = send
             .params
             .as_mut()
@@ -647,6 +690,14 @@ impl CodexRunStart {
                 .await;
             CodexTurnStartOutcome::of_request(replied, TURN_START_METHOD)
         };
+        let refused = match &outcome {
+            CodexTurnStartOutcome::NotStarted(error) if watch.is_some() => Some(
+                matches!(error, CodexError::Transport { .. })
+                    || error.is_service_overloaded()
+                    || error.is_service_draining(),
+            ),
+            _ => None,
+        };
         let received = match &outcome {
             CodexTurnStartOutcome::Started { .. } if confirmed => NoteReceipt::Accepted,
             CodexTurnStartOutcome::NotStarted(_) => NoteReceipt::Refused,
@@ -690,8 +741,12 @@ impl CodexRunStart {
             .settle_turn(inbound, run_id, send.accepted, outcome)
             .await;
         settled.map_err(|error| {
-            message_too_large_refusal(&error)
-                .map_or(error, |refusal| CodexError::Driver(refusal.into()))
+            let error = message_too_large_refusal(&error)
+                .map_or(error, |refusal| CodexError::Driver(refusal.into()));
+            match refused {
+                Some(retry) => unsent(error, retry),
+                None => error,
+            }
         })
     }
 

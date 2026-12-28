@@ -11,12 +11,14 @@ use sidekicks_provider::driver::callback_tool::BridgeGrant;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::PreparedMessage;
 use sidekicks_provider::driver::run_control::{DaemonTurnBindingError, DaemonTurnProcess};
+use sidekicks_provider::driver::session_messages::{EventGrant, RequestNotSent};
 use sidekicks_provider::port::session_message_reading_publisher::EventHandoff;
 
 use super::{
     ClaudeDaemonTurnOpening, ClaudeRunStart, ClaudeTurnAuthority, OpeningSource,
     claude_session_unavailable,
 };
+use crate::inbox::deliver::ClaudeInboxDeliveryError;
 use crate::run::routes::{ClaudeBoundRun, ClaudeTurnOpener};
 use crate::session::errors::ClaudeSessionUnavailableReason;
 use crate::session::permissions::hold_claude_permission_sends;
@@ -182,17 +184,47 @@ impl ClaudeRunStart {
                             return Err("The event no longer belongs to this conversation.".into());
                         }
                     }
+                    let watch = event.and_then(|(grant, id)| {
+                        matches!(grant, EventGrant::RequestWatch(_)).then_some(id)
+                    });
+                    // Both the host read and the socket can outlast the original turn.
+                    let posture = || {
+                        if self.routes.lead_run_on(session_id)?.run_id != run_id
+                            || self.engine.has_reached_token_limit(run_id)
+                            || self.engine.has_reached_turn_cap(run_id)
+                            || self
+                                .streams
+                                .get(session_id)
+                                .is_some_and(|stream| stream.is_turn_ending_for_interrupt(run_id))
+                        {
+                            return None;
+                        }
+                        binding.delivery.current(run_id)
+                    };
+                    let allowed = || posture().as_ref() == Some(&sent);
                     crate::inbox::deliver::write_frame(
                         &crate::inbox::deliver::ClaudeInboxReceiver::Hosted {
                             inbox: &inbox,
                             start: self,
                             live: &live,
+                            watch: watch.map(|_| &allowed as &(dyn Fn() -> bool + Sync)),
                         },
                         &frame,
                     )
                     .await
-                    .inspect_err(|_| self.routes.unbind_run(run_id))
-                    .map_err(crate::inbox::deliver::ClaudeInboxDeliveryError::into_driver)?;
+                    .map_err(|error| {
+                        if let Some(message_id) = watch
+                            && matches!(error, ClaudeInboxDeliveryError::Refused(_))
+                        {
+                            return DriverError::Internal(Box::new(RequestNotSent {
+                                message_id,
+                                retry: posture().is_some(),
+                                cause: Box::new(error),
+                            }));
+                        }
+                        error.into_driver()
+                    })
+                    .inspect_err(|_| self.routes.unbind_run(run_id))?;
                 }
                 return Ok(sent);
             }

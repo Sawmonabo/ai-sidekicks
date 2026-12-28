@@ -79,6 +79,8 @@ pub(crate) enum ClaudeInboxReceiver<'a> {
         start: &'a ClaudeRunStart,
         /// The live receiver when delivery began.
         live: &'a Arc<LiveClaudeSession>,
+        /// The original request still owns the turn when the socket becomes writable.
+        watch: Option<&'a (dyn Fn() -> bool + Sync)>,
     },
     /// A session the person runs in a terminal, as the live-session registry names it.
     Terminal(&'a TerminalSession),
@@ -262,6 +264,7 @@ pub(crate) async fn deliver_claude_session_message(
                 inbox: Path::new(inbox.as_str()),
                 start,
                 live: &live,
+                watch: None,
             };
             deliver_claude_peer_message(daemon_inbox.as_str(), peer_replies, receiver, &message)
                 .await
@@ -497,8 +500,8 @@ fn sender_mode(level: PermissionLevel) -> &'static str {
     }
 }
 
-/// Writes `frame` as one line on a connection of its own to the receiver, as Claude Code's own sender
-/// does, and closes it. Claude Code writes nothing back on it.
+/// Writes `frame` as one line on its own connection and closes it.
+/// Claude Code writes nothing back on it.
 pub(crate) async fn write_frame(
     receiver: &ClaudeInboxReceiver<'_>,
     frame: &Value,
@@ -522,8 +525,11 @@ pub(crate) async fn write_frame(
     // A full socket may wake after a new permission report. Check until
     // the first byte goes out, then finish the same frame.
     let sent = std::future::poll_fn(|cx| {
-        if let ClaudeInboxReceiver::Hosted { start, live, .. } = receiver
-            && (!start.accepts_frame(live)
+        if let ClaudeInboxReceiver::Hosted {
+            start, live, watch, ..
+        } = receiver
+            && (watch.is_some_and(|allowed| !allowed())
+                || !start.accepts_frame(live)
                 || start
                     .streams
                     .get(live.session_id)
@@ -537,7 +543,15 @@ pub(crate) async fn write_frame(
     if sent == 0 {
         return Err(io::Error::from(io::ErrorKind::WriteZero).into());
     }
-    connection.write_all(&line[sent..]).await?;
+    if let Err(error) = connection.write_all(&line[sent..]).await {
+        // A partial write cannot give a watched update back to the queue.
+        return Err(match receiver {
+            ClaudeInboxReceiver::Hosted { watch: Some(_), .. } => {
+                ClaudeInboxDeliveryError::Unconfirmed(error)
+            }
+            _ => error.into(),
+        });
+    }
     connection
         .shutdown()
         .await

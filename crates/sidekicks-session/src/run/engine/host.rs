@@ -16,6 +16,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::run_control::DaemonTurnBindingError;
+use sidekicks_provider::driver::session_messages::RequestNotSent;
 use sidekicks_provider::port::run_host::{
     AgentRounds, DaemonTurnHeld, LowerCreditModelOffer, RunHost, RunHostError, UsageLead,
     UsageReading, UsageWrite,
@@ -25,6 +26,7 @@ use sidekicks_provider::run::state_entry::ProviderProcessExit;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, StartedTurn, TurnOutcome};
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::settle_all::SettleFailures;
 
 use crate::run::daemon_turn::DaemonTurnQueueError;
 use crate::run::engine::RunEngine;
@@ -195,6 +197,19 @@ fn daemon_turn_failure(error: RunEngineError) -> RunHostError {
     if let RunEngineError::Refused(RunRefusal::TurnTaken { session_id, .. }) = &error {
         return Box::new(DaemonTurnHeld {
             session_id: *session_id,
+        });
+    }
+    // Multiple failures have no single source. Preserve the original driver's
+    // proof of non-delivery alongside the complete set of cleanup failures.
+    if let RunEngineError::Several(errors) = &error
+        && let SettleFailures::Many { failures, .. } = errors.as_ref()
+        && let Some(primary @ RunEngineError::Driver { .. }) = failures.first()
+        && let Some(proof) = RequestNotSent::find(primary)
+    {
+        return Box::new(RequestNotSent {
+            message_id: proof.message_id,
+            retry: proof.retry,
+            cause: Box::new(error),
         });
     }
     let RunEngineError::Driver { run_id, source } = error else {

@@ -12,7 +12,7 @@ use sidekicks_provider::driver::contract::error::{
     DriverError, is_session_process_unavailable, is_session_turn_in_flight,
 };
 use sidekicks_provider::driver::session_messages::{
-    EventGrant, SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt,
+    EventGrant, RequestNotSent, SessionMessageDelivery, SessionMessageKind, SessionMessageReceipt,
     SessionMessageSender, SessionMessageSent, SessionMessageTarget,
 };
 use sidekicks_session::messaging::paused_queue::{
@@ -235,12 +235,23 @@ impl SessionMessageService {
             }
             let id = delivery.message_id;
             let result = self.hand_over(delivery, &context, None, false).await;
+            let attempt = if request && matches!(result, Err(_) | Ok(SessionMessageSent::Queued)) {
+                self.request_attempt(&context, id).await?
+            } else {
+                None
+            };
             let result = match result {
-                Err(_) | Ok(SessionMessageSent::Queued)
-                    if request && self.request_attempt(&context, id).await?.is_some() =>
-                {
-                    self.states.accepted(&send.message_id);
-                    Ok(SessionMessageSent::Sent)
+                Err(error) if attempt.is_some() => {
+                    // A reservation survives an unknown write. Only the provider knows
+                    // whether this particular input was refused before it could start.
+                    match RequestNotSent::find(&error).filter(|proof| proof.message_id == id) {
+                        Some(proof) if proof.retry => Ok(SessionMessageSent::Queued),
+                        Some(_) => Err(error),
+                        None => {
+                            self.states.accepted(&send.message_id);
+                            Ok(SessionMessageSent::Sent)
+                        }
+                    }
                 }
                 // A failed pre-dispatch host read sent no input. Wait for the shared reader,
                 // never for the run's own failure event, which would immediately retry.
@@ -258,9 +269,13 @@ impl SessionMessageService {
             match result {
                 Ok(SessionMessageSent::Queued) => {
                     self.states.queued(&send.message_id);
-                    if !request {
+                    if attempt.is_some() {
+                        // Opening the failed run already woke its observers.
+                        changes = None;
+                    }
+                    if !request || attempt.is_some() {
                         self.writer
-                            .write(vec![attempt_statement(&held, false, None)])
+                            .write(vec![attempt_statement(&held, false, attempt.as_ref())])
                             .await
                             .map_err(sidekicks_session::messaging::SessionMessagingError::from)?;
                     }

@@ -25,17 +25,18 @@ pub fn attempt_statement(
 ) -> WriteStatement {
     let destination = target.map(|value| serde_json::to_string(value).expect("a typed target"));
     let attempts = i64::from(held.attempts);
-    let (previous, next) = if reserve {
-        (attempts, attempts + 1)
+    let (previous, next, expected, destination) = if reserve {
+        (attempts, attempts + 1, None, destination)
     } else {
-        (attempts + 1, attempts)
+        (attempts + 1, attempts, destination, None)
     };
     WriteStatement {
         sql: Cow::Owned(format!(
             "UPDATE session_paused_message_queue SET attempts = @next,
                  attempt_target = @destination
              WHERE target_session_id = @target AND source_session_id = @source
-               AND source_event_id = @event AND attempts = @previous AND attempt_target IS NULL
+               AND source_event_id = @event AND attempts = @previous
+               AND attempt_target IS @expected
                AND EXISTS (SELECT 1 FROM session_events AS event WHERE event.id = @event AND {})",
             outside_skipped_ranges_sql("event")
         )),
@@ -43,6 +44,7 @@ pub fn attempt_statement(
             text_binding("@target", held.send.target_session_id.text().as_str()),
             text_binding("@source", &held.source.address()),
             text_binding("@event", &held.source_event_id),
+            nullable_text_binding("@expected", expected.as_deref()),
             nullable_text_binding("@destination", destination.as_deref()),
             ("@previous".into(), previous.into()),
             ("@next".into(), next.into()),
