@@ -93,7 +93,8 @@ export function useSessionShells(
     [publishState],
   );
 
-  const newestOpen = useRef<string | undefined>(undefined);
+  // The list can show and lose a shell before its open reply identifies it.
+  const newestOpen = useRef<Set<TerminalId> | undefined>(undefined);
   const handoff = useRef<{ sessionId: SessionId; terminalId: TerminalId } | undefined>(undefined);
   const reserveFocus = useShellFocus(sessionId);
   const visitFocus = useRef<TakeShellFocus | undefined>(undefined);
@@ -116,8 +117,8 @@ export function useSessionShells(
       options?: { splitFrom: TerminalId } | { endedOnArrival: TerminalId[] },
     ) => {
       const splitFrom = options && "splitFrom" in options ? options.splitFrom : undefined;
-      const clientIdempotencyKey = crypto.randomUUID();
-      newestOpen.current = clientIdempotencyKey;
+      const listed = new Set<TerminalId>();
+      newestOpen.current = listed;
       publish((current) => ({
         ...current,
         openingCount: current.openingCount + 1,
@@ -128,19 +129,21 @@ export function useSessionShells(
       }));
       void callDaemon(bridge, "terminal.open", {
         sessionId,
-        clientIdempotencyKey,
+        clientIdempotencyKey: crypto.randomUUID(),
         ...(options && "endedOnArrival" in options ? options : {}),
       }).then((reply) => {
         publish((current) => {
           const settled = { ...current, openingCount: current.openingCount - 1 };
+          const newest = newestOpen.current === listed;
+          if (newest) newestOpen.current = undefined;
           if (reply.status === "refused") {
             return { ...settled, refusal: reply.refusal };
           }
           // An earlier reply cannot take focus back from a more recent press.
-          if (clientIdempotencyKey !== newestOpen.current) return settled;
+          if (!newest) return settled;
           const { terminalId } = reply.value;
           // The list frame and the reply race; whichever comes second makes the tab active.
-          return afterOpen(settled, terminalId, focus, splitFrom);
+          return afterOpen(settled, terminalId, focus, splitFrom, listed.has(terminalId));
         });
       });
     },
@@ -202,6 +205,9 @@ export function useSessionShells(
       const terminals = endedOnArrival.size
         ? frame.terminals.filter((shell) => !endedOnArrival.has(shell.terminalId))
         : frame.terminals;
+      if (newestOpen.current) {
+        for (const shell of terminals) newestOpen.current.add(shell.terminalId);
+      }
       const deliberateOpen = isFirstRead && !isPassive && requested === undefined;
       const focus = deliberateOpen ? visitFocus.current : undefined;
       publish((current) => {
@@ -432,10 +438,13 @@ function afterOpen(
   terminalId: TerminalId,
   focus: TakeShellFocus | undefined,
   splitFrom?: TerminalId,
+  wasListed = false,
 ): SessionShellsState {
-  return current.terminals?.some((shell) => shell.terminalId === terminalId) === true
-    ? { ...current, ...shownAfterOpen(terminalId, splitFrom), focus }
-    : { ...current, awaitedTerminalId: terminalId, splitFrom, focus };
+  if (current.terminals?.some((shell) => shell.terminalId === terminalId)) {
+    return { ...current, ...shownAfterOpen(terminalId, splitFrom), focus };
+  }
+  if (wasListed) return { ...current, focus: current.focus ?? focus };
+  return { ...current, awaitedTerminalId: terminalId, splitFrom, focus };
 }
 
 function shownAfterOpen(
