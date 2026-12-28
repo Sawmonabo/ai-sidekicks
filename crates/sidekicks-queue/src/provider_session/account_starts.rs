@@ -13,6 +13,7 @@ use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::driver::contract::account::MoveTarget;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
+use sidekicks_session::run::agent::SessionLead;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
 
@@ -23,6 +24,13 @@ use super::errors::ProviderSessionError;
 pub trait SessionAccountStarts: Send + Sync {
     /// The switch takes the exclusive hold from its read of the leads through driver acceptance.
     fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId>;
+
+    /// Defer new account moves for the destination until the lead's brief settles.
+    fn watch_hand_over(
+        &self,
+        session: SessionId,
+        destination: &SessionLead,
+    ) -> Option<HandOverFollow>;
 
     /// Observe a named handoff through the driver's landing or its replacement.
     fn pending_move(
@@ -45,6 +53,24 @@ pub trait SessionAccountStarts: Send + Sync {
     fn follow_if_account_gone(&self, provider: ProviderId, provider_account_id: ProviderAccountId);
 }
 
+/// Release the destination on settlement, withdrawal or cancellation without
+/// retaining a provider lock across the brief's delivery.
+#[must_use]
+pub struct HandOverFollow(Box<dyn Fn() + Send + Sync>);
+
+impl HandOverFollow {
+    /// Pair an enrollment with its release on every exit.
+    pub fn new(release: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Box::new(release))
+    }
+}
+
+impl Drop for HandOverFollow {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 /// A switch to a different account can change the stored leg even while this account is held.
 pub(crate) struct StartAccountHold<'lock> {
     provider: ProviderId,
@@ -59,6 +85,20 @@ impl StartAccountHold<'_> {
 }
 
 impl ProviderSessions {
+    /// The caller holds the lead's switch lock until the delivery settles.
+    pub fn watch_hand_over(
+        &self,
+        session: SessionId,
+        destination: &SessionLead,
+    ) -> Option<HandOverFollow> {
+        if destination.binding.provider_account_id.is_some() {
+            return None;
+        }
+        self.account_starts
+            .port()?
+            .watch_hand_over(session, destination)
+    }
+
     /// An unsent opening may wait for its own handoff. Release every lock first,
     /// then read the effective binding again. Never wait when servicing a live turn.
     pub fn pending_move(

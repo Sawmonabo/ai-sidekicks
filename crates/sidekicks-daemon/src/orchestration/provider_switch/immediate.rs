@@ -86,6 +86,12 @@ impl ProviderSwitches {
             }
             self.switch_landing(&hand_over.row, &hand_over.target.lead.binding)
                 .await?;
+            let _follow = if hand_over.row.ancestry.is_empty() {
+                self.sessions
+                    .watch_hand_over(hand_over.row.session_id, &hand_over.target.lead)
+            } else {
+                None
+            };
             let sent = queue
                 .send_hand_over(
                     hand_over.row.session_id,

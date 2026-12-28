@@ -69,6 +69,7 @@ pub(crate) enum SwitchSettlement {
 pub(super) struct SwitchLanding {
     conversation: Option<sidekicks_contracts::agent::definition::binding::ProviderToken>,
     leg: Option<RuntimeBindingId>,
+    pinned: bool,
     stored_payer: Option<ProviderAccountId>,
     payer: ProviderAccountId,
 }
@@ -127,6 +128,9 @@ impl ProviderSwitches {
                 .await?;
         }
         Ok(SwitchLanding {
+            pinned: leg
+                .as_ref()
+                .is_some_and(|leg| leg.spawn_config.is_account_pinned),
             conversation: leg
                 .as_ref()
                 .and_then(|binding| binding.resume_handle.as_deref())
@@ -330,11 +334,17 @@ impl ProviderSwitches {
         };
         let SwitchLanding {
             leg,
+            pinned,
             payer: landed_provider_account_id,
             stored_payer: _,
             conversation,
         } = landing;
         let changes_provider = row.binding.provider_name != to.provider_name;
+        // A pin belongs to the destination's own conversation. Restore it before
+        // composing the launch and the binding change that future follows will read.
+        if changes_provider && pinned && row.ancestry.is_empty() {
+            to.provider_account_id = Some(landed_provider_account_id.clone());
+        }
         // The pending switch excludes new starts until this settlement or hand-over lands.
         if row.ancestry.is_empty()
             && (changes_provider || row.binding.provider_account_id != to.provider_account_id)

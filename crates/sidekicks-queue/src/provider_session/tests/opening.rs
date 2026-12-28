@@ -14,6 +14,7 @@ use rusqlite::params;
 use serde_json::{Map, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::account::sign_in::{AccountsInFlight, InFlightGuard};
@@ -551,6 +552,14 @@ impl SigningIn {
 impl SessionAccountStarts for SigningIn {
     fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId> {
         &self.locks
+    }
+
+    fn watch_hand_over(
+        &self,
+        _: SessionId,
+        _: &SessionLead,
+    ) -> Option<crate::provider_session::account_starts::HandOverFollow> {
+        None
     }
 
     fn pending_move(

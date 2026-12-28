@@ -180,16 +180,19 @@ impl OpeningSource<'_> {
             command.check(live)?;
             return Ok(command);
         }
-        if text.origin == OutboundTextOrigin::SystemNarration {
-            return Ok(ClaudeCommandCheck::Ordinary);
-        }
         let review = match self {
             Self::Message(params, _) => {
                 matches!(params.opening.item, RunOpeningItem::Review { .. })
             }
             Self::Daemon(..) | Self::Narration(..) => false,
         };
-        let mut command = ClaudeCommandCheck::read(&text.text, review);
+        // A hand-over carries the person's selections alongside the brief.
+        // Check the sources again at stdin without interpreting the brief as a command.
+        let mut command = if text.origin == OutboundTextOrigin::SystemNarration {
+            ClaudeCommandCheck::Ordinary
+        } else {
+            ClaudeCommandCheck::read(&text.text, review)
+        };
         if let Self::Message(params, _) = self
             && let RunOpeningItem::Message { skills, .. } = &params.opening.item
         {

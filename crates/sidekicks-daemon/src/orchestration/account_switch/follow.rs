@@ -31,7 +31,8 @@ use sidekicks_provider::account::registry::publication::{AccountUpdate, DefaultC
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_provider::driver::contract::account::MoveTarget;
-use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
+use sidekicks_queue::provider_session::account_starts::{HandOverFollow, SessionAccountStarts};
+use sidekicks_session::run::agent::SessionLead;
 use sidekicks_session::run::agent::followers::{Follower, MoveOwnership};
 use sidekicks_std::keyed_lock::read_write::KeyedReadWriteLock;
 use sidekicks_std::mutex_lock::lock;
@@ -386,6 +387,22 @@ impl AccountSwitch {
 impl SessionAccountStarts for SwitchAccountStarts {
     fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId> {
         &self.locks
+    }
+
+    fn watch_hand_over(
+        &self,
+        session: SessionId,
+        destination: &SessionLead,
+    ) -> Option<HandOverFollow> {
+        let switch = self.switch.upgrade()?;
+        // The lead's switch lock serializes enrollment through settlement. The provider's
+        // own lock covers each follower read and its registration for delayed delivery.
+        lock(&switch.held_moves)
+            .hand_overs
+            .insert(session, destination.clone());
+        Some(HandOverFollow::new(move || {
+            switch.finish_hand_over(session)
+        }))
     }
 
     fn pending_move(

@@ -162,6 +162,8 @@ pub(crate) struct AccountSwitch {
 struct HeldMoves {
     next_switch: u64,
     targets: HashMap<MoveTarget, HeldMove>,
+    // A destination can open before the brief commits its change of provider.
+    hand_overs: HashMap<SessionId, SessionLead>,
     waiting_home: HashMap<ProviderId, follow::WaitingHome>,
     frozen: HashMap<(SessionId, ProviderId), transfer::FrozenTargets>,
 }
@@ -543,12 +545,16 @@ impl AccountSwitch {
         thawed: Option<(SessionId, MoveOwnership)>,
     ) -> Result<Vec<Follower>, Box<dyn Error + Send + Sync>> {
         let damaged_from = Arc::clone(&self.deps.read_damaged_from_sequence);
-        let heading: HashMap<MoveTarget, ProviderAccountId> = lock(&self.held_moves)
-            .targets
-            .iter()
-            .filter(|(_, pending)| pending.provider == provider)
-            .map(|(target, pending)| (*target, pending.to.clone()))
-            .collect();
+        let (heading, hand_overs) = {
+            let held = lock(&self.held_moves);
+            let heading: HashMap<MoveTarget, ProviderAccountId> = held
+                .targets
+                .iter()
+                .filter(|(_, pending)| pending.provider == provider)
+                .map(|(target, pending)| (*target, pending.to.clone()))
+                .collect();
+            (heading, held.hand_overs.clone())
+        };
         let followers = self
             .deps
             .reads
@@ -556,7 +562,9 @@ impl AccountSwitch {
                 ReadLength::Short,
                 move |reader| -> Result<_, ConversationReadError> {
                     let mut followers = Vec::new();
-                    for standing in read_followers(reader, &provider, &*damaged_from, thawed)? {
+                    for standing in
+                        read_followers(reader, &provider, &*damaged_from, thawed, &hand_overs)?
+                    {
                         let standing = match standing {
                             Ok(standing) => standing,
                             Err(unreadable) => {
@@ -713,7 +721,7 @@ impl AccountSwitch {
     ) -> BoxFuture<'static, ()> {
         let (is_following, full_follow) = match source {
             MoveSource::Batch(intent) => {
-                self.defer_transfers(&mut plan, &actor, &intent);
+                self.defer_frozen_moves(&mut plan, &actor, &intent);
                 (intent.is_following(), intent.is_following())
             }
             MoveSource::Thaw { is_following } => (is_following, false),
@@ -764,7 +772,7 @@ impl AccountSwitch {
                             landing,
                             ownership: follower
                                 .ownership
-                                .expect("transfer holds were checked before dispatch"),
+                                .expect("deferred conversations were excluded before dispatch"),
                         },
                     ),
                 )

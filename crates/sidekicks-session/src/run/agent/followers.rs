@@ -2,6 +2,7 @@
 //! the default while the driver waits for a safe handoff or after a failed login.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension as _, named_params};
@@ -103,7 +104,7 @@ pub type MoveOwnership = Arc<KeyReadHold<'static, SessionId>>;
 pub struct Follower {
     /// The most recent move here, or zero for a session created here.
     pub arrival: i64,
-    /// A missing hold defers this conversation until transfer capture releases it.
+    /// A missing hold defers this conversation until transfer or hand-over settlement.
     pub ownership: Option<MoveOwnership>,
     /// The conversation that will receive the switch.
     pub conversation: SessionToMove,
@@ -131,6 +132,7 @@ pub fn read_followers(
     provider: &ProviderId,
     damaged: &DamagedFromSequenceReader,
     thawed: Option<(SessionId, MoveOwnership)>,
+    hand_overs: &HashMap<SessionId, SessionLead>,
 ) -> rusqlite::Result<Vec<Result<Follower, UnreadableFollower>>> {
     let session_ids = reader
         .prepare_cached(&LOCAL_SESSIONS)?
@@ -166,6 +168,7 @@ pub fn read_followers(
                 bound,
                 ownership.as_ref(),
                 arrival,
+                hand_overs.get(&session_id),
             )
         }) {
             Ok(Some(follower)) => followers.push(Ok(follower)),
@@ -198,11 +201,26 @@ fn read_follower(
     bound: i64,
     ownership: Option<&MoveOwnership>,
     arrival: i64,
+    hand_over: Option<&SessionLead>,
 ) -> rusqlite::Result<Option<Follower>> {
     let Some((agent, _)) = read_target_revision(snapshot, target, bound)? else {
         return Ok(None);
     };
-    if agent.binding.provider_name != *provider || agent.binding.provider_account_id.is_some() {
+    // An opened destination is invisible to the committed lead until the brief
+    // succeeds. Defer only that destination. Settlement must reread the actual lead
+    // and ownership before moving anything, including on failure or cancellation.
+    let (agent, ownership) = if agent.binding.provider_name == *provider {
+        (agent, ownership)
+    } else if let Some(destination) = hand_over
+        && target.independent_agent.is_none()
+        && destination.agent_id == agent.agent_id
+        && destination.binding.provider_name == *provider
+    {
+        (destination.clone(), None)
+    } else {
+        return Ok(None);
+    };
+    if agent.binding.provider_account_id.is_some() {
         return Ok(None);
     }
     let Some(binding) = read_agent_runtime_binding(

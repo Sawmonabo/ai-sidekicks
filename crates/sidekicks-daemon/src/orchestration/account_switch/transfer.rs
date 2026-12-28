@@ -1,4 +1,4 @@
-//! A transfer can freeze a local session while the rest of a provider moves.
+//! A transfer or an uncommitted hand-over can freeze a conversation while the rest of a provider moves.
 //! Only a switch that skipped actual conversations can retry them on release.
 
 use std::collections::HashSet;
@@ -56,7 +56,7 @@ impl AccountSwitch {
     }
 
     // The provider writer serializes this change with both new choices and thawed moves.
-    pub(super) fn defer_transfers(
+    pub(super) fn defer_frozen_moves(
         self: &Arc<Self>,
         plan: &mut SwitchPlan,
         actor: &DeviceId,
@@ -80,8 +80,8 @@ impl AccountSwitch {
                         intent: intent.clone(),
                         arrival: follower.arrival,
                     });
-                    // Capture may already have ended between the read and this registration.
-                    self.retry_transfer(session, provider, Arc::clone(&pending));
+                    // Capture or hand-over may have ended between the read and registration.
+                    self.retry_deferred(session, provider, Arc::clone(&pending));
                     FrozenTargets {
                         pending,
                         targets: HashSet::new(),
@@ -94,16 +94,29 @@ impl AccountSwitch {
         });
     }
 
+    /// A failed brief leaves the old provider committed. Only a successful
+    /// settlement can expose an eligible destination on the next follower read.
+    pub(super) fn finish_hand_over(self: &Arc<Self>, session: SessionId) {
+        let mut held = lock(&self.held_moves);
+        let Some(destination) = held.hand_overs.remove(&session) else {
+            return;
+        };
+        let key = (session, destination.binding.provider_name);
+        if let Some(frozen) = held.frozen.get(&key) {
+            self.retry_deferred(session, key.1, Arc::clone(&frozen.pending));
+        }
+    }
+
     /// Revisit only work deferred for this transfer. The original switch owns the actor.
     pub(crate) fn follow_after_thaw(self: &Arc<Self>, session: SessionId) {
         for ((id, provider), frozen) in &lock(&self.held_moves).frozen {
             if *id == session {
-                self.retry_transfer(session, provider.clone(), Arc::clone(&frozen.pending));
+                self.retry_deferred(session, provider.clone(), Arc::clone(&frozen.pending));
             }
         }
     }
 
-    fn retry_transfer(
+    fn retry_deferred(
         self: &Arc<Self>,
         session: SessionId,
         provider: ProviderId,
@@ -112,7 +125,7 @@ impl AccountSwitch {
         let switch = Arc::clone(self);
         tokio::spawn(async move {
             if let Err(error) = switch
-                .resume_transfer(session, provider.clone(), &pending)
+                .resume_deferred(session, provider.clone(), &pending)
                 .await
             {
                 let key = (session, provider);
@@ -131,7 +144,7 @@ impl AccountSwitch {
         });
     }
 
-    async fn resume_transfer(
+    async fn resume_deferred(
         self: &Arc<Self>,
         session: SessionId,
         provider: ProviderId,

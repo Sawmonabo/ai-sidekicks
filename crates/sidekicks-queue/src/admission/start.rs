@@ -109,6 +109,10 @@ impl QueueAdmission {
                 let mut leg = None;
                 let mut pending_provider = false;
                 if let Some(actual) = actual {
+                    // An opened destination cannot inherit the outgoing provider's pin.
+                    if actual.provider != binding.provider_name {
+                        binding.provider_account_id = None;
+                    }
                     binding.provider_name = actual.provider;
                     // A live lead already names its newest binding. Only a
                     // readable, resumable one replaces the history lookup.
@@ -130,6 +134,14 @@ impl QueueAdmission {
                     leg =
                         read_lead_binding_on(&snapshot, &session_id, bound, Some(&provider), true)?
                             .and_then(|source| source.binding);
+                }
+                if !committed
+                    && let Some(destination) = leg
+                        .as_ref()
+                        .filter(|leg| leg.spawn_config.is_account_pinned)
+                {
+                    binding.provider_account_id =
+                        Some(destination.spawn_config.provider_account_id.clone());
                 }
                 Ok::<_, QueueError>(WorkRoute {
                     agent: lead.agent_id,

@@ -621,6 +621,11 @@ impl QueueAdmission {
                 None
             };
             let hand_over = binding.hand_over.clone();
+            let follow = hand_over.as_ref().and_then(|_| {
+                self.deps
+                    .provider_sessions
+                    .watch_hand_over(session_id, &binding.target.lead)
+            });
             // The original item remains reserved through setup. Only its own
             // turn can spend its attachments, choices and delivery receipt.
             let dispatched = opening
@@ -700,6 +705,7 @@ impl QueueAdmission {
                 }
                 return Err(start_error.into());
             }
+            drop(follow);
             drop(switch_hold);
             // A private first prompt leaves the goal for the queued opening.
             if let Some(goal) = initial.goal
