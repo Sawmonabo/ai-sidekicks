@@ -106,10 +106,15 @@ impl CodexProgramResolver for CodexInstalledProgram {
 
 /// The command resolver of one Linux service, whose home the guest must see in its own spelling.
 pub(crate) struct CodexGuestProgram {
+    /// The original distribution, account roots and wake policy.
     pub(crate) guest: Arc<sidekicks_provider::wsl::GuestHome>,
+    /// Refreshes the selected executable before each launch.
     pub(crate) command_search: Arc<ProviderCommandSearch>,
+    /// Prepares the guest login and checks the selected build.
     pub(crate) spawner: sidekicks_platforms::Spawner,
+    /// Environment names that must stay under provider control.
     pub(crate) reserved_names: Arc<ReservedEnvironmentNames>,
+    /// The service home as seen by the guest.
     pub(crate) codex_home: PathBuf,
     /// The disposable local database of a credential read whose home is mounted.
     pub(crate) sqlite_home: Option<PathBuf>,
@@ -182,10 +187,10 @@ fn compose_environment(
     build_provider_process_environment(
         &ProviderEnvironmentRequest {
             session: SessionEnvironment {
-                base: base,
+                base,
                 every_project_rows: &[],
                 project_rows: &[],
-                reserved_names: reserved_names,
+                reserved_names,
                 rules,
             },
             descriptor: &DESCRIPTOR,

@@ -248,7 +248,7 @@ impl CodexExecutor {
             let mut exit = child.exit;
             let result = tokio::select! {
                 result = &mut exit => result,
-                _ = async { drop(ended.wait_for(|ended| *ended).await); } => {
+                () = async { drop(ended.wait_for(|ended| *ended).await); } => {
                     child.ends.ask(sidekicks_platforms::ChildEnd::Kill);
                     exit.await
                 }

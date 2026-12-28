@@ -81,7 +81,7 @@ impl CodexServiceRegistry {
                     return Ok(());
                 }
                 // The record inspection must authorize only the home it actually inspected.
-                self.service_on_home(home, Some(lookup), Some(&folders))?
+                self.service_on_home(home, Some(&lookup), Some(folders))?
             }
         };
         Ok(service

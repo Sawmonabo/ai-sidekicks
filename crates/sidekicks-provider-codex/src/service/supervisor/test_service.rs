@@ -596,7 +596,7 @@ pub(crate) fn bind_test_account(service: &CodexService) {
     let folders = sidekicks_provider::driver::ProviderAccountFolders::existing(home, home)
         .expect("the test account's home is identified");
     service
-        .bind_account_folders(&folders, None)
+        .bind_account_folders(Arc::new(folders), None)
         .expect("the test account is bound");
 }
 

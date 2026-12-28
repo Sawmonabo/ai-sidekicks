@@ -23,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 use crate::app_server_protocol::{
     THREAD_CLOSED_METHOD, THREAD_STARTED_METHOD, THREAD_STATUS_CHANGED_METHOD,
 };
+use crate::hooks::collaboration::CollaborationTools;
 use crate::session::inbound::CodexNotification;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -70,13 +71,13 @@ pub(crate) struct CopyHook {
     /// The gate closes when the copy is released.
     pub(crate) owner: Arc<CancellationToken>,
     /// Tool spellings used to build this gate.
-    pub(crate) collaboration: crate::hooks::collaboration::CollaborationTools,
+    pub(crate) collaboration: CollaborationTools,
 }
 
 // Routing starts at registration. The command gate opens only after Codex
 // confirms the hook on the copy, and expires with this particular registration.
 struct SideQuestionThread {
-    collaboration: crate::hooks::collaboration::CollaborationTools,
+    collaboration: CollaborationTools,
     openings: Vec<copy::Opening>,
     owner: Arc<CancellationToken>,
     primary: Weak<CodexAppServerConnection>,
@@ -248,7 +249,7 @@ impl CodexServiceThreads {
         self.side_question_threads.insert(
             thread_id,
             SideQuestionThread {
-                collaboration: Default::default(),
+                collaboration: CollaborationTools::default(),
                 openings: Vec::new(),
                 owner,
                 primary: Weak::new(),
@@ -262,7 +263,7 @@ impl CodexServiceThreads {
         thread: &str,
         owner: &Arc<CancellationToken>,
         primary: &Arc<CodexAppServerConnection>,
-        collaboration: crate::hooks::collaboration::CollaborationTools,
+        collaboration: CollaborationTools,
     ) {
         if let Some(copy) = self.side_question_threads.get_mut(thread)
             && Arc::ptr_eq(&copy.owner, owner)

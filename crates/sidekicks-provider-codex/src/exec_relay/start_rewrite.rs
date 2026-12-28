@@ -145,7 +145,8 @@ struct StartRead {
 struct StartMetadata {
     thread_id: Option<String>,
     turn_id: Option<String>,
-    tool_call_id: Option<String>,
+    #[serde(rename = "toolCallId")]
+    tool_call: Option<String>,
 }
 
 /// What a relayed start runs under: the wrapper, the session's channel and the askpass.
@@ -300,7 +301,7 @@ impl CodexExecRelay {
                 let named = read
                     .as_ref()
                     .and_then(|read| read.metadata.as_ref())
-                    .is_some_and(|meta| meta.thread_id.is_some() && meta.tool_call_id.is_some());
+                    .is_some_and(|meta| meta.thread_id.is_some() && meta.tool_call.is_some());
                 if client
                     .as_ref()
                     .is_none_or(|(env, closed)| closed.is_cancelled() || (named && env.is_some()))
@@ -330,7 +331,7 @@ impl CodexExecRelay {
             let read = read.expect("a named start has parameters");
             let call = read
                 .metadata
-                .and_then(|metadata| metadata.tool_call_id)
+                .and_then(|metadata| metadata.tool_call)
                 .expect("a relayed command has a call");
             let process_id = command.executor_process_id.clone();
             let session_id = command.session_id;
@@ -410,8 +411,7 @@ impl CodexExecRelay {
             let stopped = admission
                 .hold
                 .as_ref()
-                .map(|hold| hold.stopped.clone())
-                .unwrap_or_default();
+                .map_or_default(|hold| hold.stopped.clone());
             let reserved = executor.reserve_line(admission.closed.clone(), stopped);
             let relay = Arc::downgrade(&self);
             let weak = Arc::downgrade(&executor);
@@ -630,7 +630,7 @@ impl CodexExecRelay {
     // `None` for a start no call of a session's conversation made.
     fn relayed_start(&self, read: &StartRead) -> Option<(RelayedCommand, RelayedThread)> {
         let metadata = read.metadata.as_ref()?;
-        metadata.tool_call_id.as_ref()?;
+        metadata.tool_call.as_ref()?;
         let thread =
             (self.thread_sessions)(metadata.thread_id.as_deref()?, metadata.turn_id.as_deref())?;
         Some((

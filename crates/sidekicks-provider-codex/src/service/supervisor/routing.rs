@@ -554,7 +554,7 @@ impl CodexService {
         if method == ACCOUNT_RATE_LIMITS_UPDATED_METHOD {
             match serde_json::from_str::<Value>(params.get()) {
                 Ok(update) => {
-                    has_rate_limits_changed = routing.rate_limits.merge_update(self, &update)
+                    has_rate_limits_changed = routing.rate_limits.merge_update(self, &update);
                 }
                 Err(_unreadable) => return (FrameAudience::Nobody, false),
             }

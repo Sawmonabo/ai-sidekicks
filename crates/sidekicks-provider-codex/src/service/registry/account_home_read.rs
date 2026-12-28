@@ -226,7 +226,8 @@ impl CodexServiceRegistry {
         if &resolved != home {
             return Err(withdrawn_refusal());
         }
-        original.bind_account_folders(&folders, None)?;
+        let folders = Arc::new(folders);
+        original.bind_account_folders(Arc::clone(&folders), None)?;
         let current = {
             let registered = self.lock();
             registered.check_lookup(Some(&lookup), &home.codex_home)?;
@@ -237,7 +238,7 @@ impl CodexServiceRegistry {
                 .cloned()
                 .ok_or_else(withdrawn_refusal)?
         };
-        self.start_hold(HeldService::Lasting(current), guest, Some(&folders))
+        self.start_hold(HeldService::Lasting(current), guest, Some(folders))
             .await
     }
 
@@ -298,9 +299,13 @@ impl CodexServiceRegistry {
             }
             Arc::clone(service)
         };
-        self.start_hold(HeldService::Lasting(service), None, Some(folders))
-            .await
-            .map(Some)
+        self.start_hold(
+            HeldService::Lasting(service),
+            None,
+            Some(Arc::new(folders.clone())),
+        )
+        .await
+        .map(Some)
     }
 
     /// Keep a removed payer's selection private through retirement. A missing conversation
@@ -370,7 +375,7 @@ impl CodexServiceRegistry {
         }
         let codex_home = folder.selection().host_path().to_owned();
         let (path, usage) = self.temporary_home(folder, guest, &kind).await?;
-        let home = CodexServiceHome { kind, codex_home };
+        let home = CodexServiceHome { codex_home, kind };
         let hold = TRANSIENT_HOLDS.acquire(home).await;
         let hold = self.settle_prior_transient(hold).await?;
         let transient =
@@ -409,7 +414,7 @@ impl CodexServiceRegistry {
     pub(super) async fn hold_service(
         &self,
         mut home: CodexServiceHome,
-        mut registered: Option<(&ProviderAccountId, ProviderAccountFolders)>,
+        registered: Option<(&ProviderAccountId, ProviderAccountFolders)>,
         guest: Option<&Arc<GuestHome>>,
         hold: HomeHold<'_>,
     ) -> Result<HeldServiceOnHome, CodexError> {
@@ -421,13 +426,18 @@ impl CodexServiceRegistry {
         } else {
             None
         };
+        let mut registered = registered.map(|(id, folders)| (id, Arc::new(folders)));
+        let credentials = if let HomeHold::Credentials(folders) = hold {
+            Some(Arc::new(folders.clone()))
+        } else {
+            None
+        };
         // The caller's place in line for the home, kept while it waits on.
         let mut waiting = None;
         loop {
-            let folders = match hold {
-                HomeHold::Credentials(folders) => Some(folders),
-                _ => registered.as_ref().map(|(_, folders)| folders),
-            };
+            let folders = credentials
+                .as_ref()
+                .or_else(|| registered.as_ref().map(|(_, folders)| folders));
             // Armed before the looks, so a transient shared after them still wakes the wait.
             let shared = self.transient_shared();
             let notified = shared.notified();
@@ -465,7 +475,7 @@ impl CodexServiceRegistry {
             // find and retire this exact holder, even if the caller waited for it.
             if let Some((account, original)) = &registered {
                 let (resolved, current) = self.resolve_home(account, guest).await?;
-                if current != *original
+                if &current != original.as_ref()
                     && (current.configuration_folder == original.configuration_folder
                         || resolved == home)
                 {
@@ -479,7 +489,7 @@ impl CodexServiceRegistry {
                         return Err(withdrawn_refusal());
                     }
                     home = resolved;
-                    registered = Some((*account, current));
+                    registered = Some((*account, Arc::new(current)));
                     continue;
                 }
                 if let HeldService::Lasting(service) = &selected
@@ -490,7 +500,9 @@ impl CodexServiceRegistry {
             }
             self.lock()
                 .check_lookup(lookup.as_ref(), &home.codex_home)?;
-            return self.start_hold(selected, guest, folders).await;
+            return self
+                .start_hold(selected, guest, folders.map(Arc::clone))
+                .await;
         }
     }
 
@@ -500,7 +512,7 @@ impl CodexServiceRegistry {
         guest: Option<&Arc<GuestHome>>,
         hold: HomeHold<'_>,
         lookup: Option<&HomeLookup<'_>>,
-        folders: Option<&ProviderAccountFolders>,
+        folders: Option<&Arc<ProviderAccountFolders>>,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
         home_hold = self.settle_prior_transient(home_hold).await?;
         let absent = if let HomeHold::OwnFolder(source) = hold {
@@ -604,7 +616,7 @@ impl CodexServiceRegistry {
         &self,
         selected: HeldService,
         guest: Option<&Arc<GuestHome>>,
-        folders: Option<&ProviderAccountFolders>,
+        folders: Option<Arc<ProviderAccountFolders>>,
     ) -> Result<HeldServiceOnHome, CodexError> {
         // Never wait behind a replacement while owning an account lock. Once
         // admitted, verify that the selected supervisor still owns this home.
@@ -613,13 +625,13 @@ impl CodexServiceRegistry {
                 Some(
                     Arc::clone(&service.enrollment)
                         .try_read_owned()
-                        .map_err(|_| CodexError::Transport {
+                        .map_err(|error| CodexError::Transport {
                             detail: "The Codex account is changing services.".to_owned(),
-                            cause: None,
+                            cause: Some(Box::new(error)),
                         })?,
                 )
             }
-            _ => None,
+            HeldService::Lasting(_) | HeldService::Transient(_) => None,
         };
         let held = HeldServiceOnHome {
             selected,
@@ -643,11 +655,11 @@ impl CodexServiceRegistry {
         let bound = self.dependencies.startup_timeout;
         match &held.selected {
             HeldService::Lasting(service) if service.may_start_for(guest)? => {
-                service.ensure_started(bound).await?
+                service.ensure_started(bound).await?;
             }
             HeldService::Lasting(service) => service.join_start(bound).await?,
             HeldService::Transient(transient) => {
-                self.start_shared_transient(transient, guest).await?
+                self.start_shared_transient(transient, guest).await?;
             }
         }
         held.verify().await?;

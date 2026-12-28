@@ -695,7 +695,7 @@ impl CommandHome {
                 kind,
             },
             check: Some(ServiceLaunchCheck {
-                folders: LaunchFolders::Account(folders, None),
+                folders: LaunchFolders::registered(folders),
                 withdrawing: admission.as_ref().clone(),
                 admission: Some(admission),
             }),

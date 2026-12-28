@@ -30,7 +30,7 @@ pub(crate) struct PersonalLaunchCheck {
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum LaunchFolders {
     /// A sign-in or registered home, with a separate database when mounted in a guest.
-    Account(ProviderAccountFolders, Option<ReadFolderSelection>),
+    Account(Arc<ProviderAccountFolders>, Option<ReadFolderSelection>),
     /// The shared conversation directory. Its payer can change without moving the home.
     Switching(ReadFolderSelection),
     /// A temporary home on the same disk as the process.
@@ -74,7 +74,7 @@ impl PersonalLaunchCheck {
         Self {
             homes: match &service.dependencies().personal_home {
                 PersonalHome::Native(homes) => Some(Arc::clone(homes)),
-                _ => None,
+                PersonalHome::Selected(_) => None,
             },
             settings: Some((Arc::clone(service), settings.clone())),
             selected,
@@ -112,9 +112,14 @@ impl ServiceLaunchCheck {
 }
 
 impl LaunchFolders {
+    /// Carry the original account identities across service starts and command retries.
+    pub(in crate::service) fn registered(folders: ProviderAccountFolders) -> Self {
+        Self::Account(Arc::new(folders), None)
+    }
+
     /// Keep the exact selection made by the caller, including any temporary database.
     pub(crate) fn account(folders: &ProviderAccountFolders, sqlite: Option<&ReadFolder>) -> Self {
-        Self::Account(folders.clone(), sqlite.map(ReadFolder::selection))
+        Self::Account(Arc::new(folders.clone()), sqlite.map(ReadFolder::selection))
     }
 
     /// Only a private read or database can confirm exit through its directory owner.
@@ -129,7 +134,7 @@ impl LaunchFolders {
     /// Pin a mounted login or a selected directory through the guest's actual spawn.
     pub(super) fn guest_check(&self) -> wsl::GuestLaunchCheck<'_> {
         let account = match self {
-            Self::Account(folders, Some(_)) => Some((&crate::DESCRIPTOR, folders)),
+            Self::Account(folders, Some(_)) => Some((&crate::DESCRIPTOR, folders.as_ref())),
             Self::Account(_, None)
             | Self::Read(_)
             | Self::MountedSignIn(..)

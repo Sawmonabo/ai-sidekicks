@@ -20,6 +20,7 @@ use crate::service::supervisor::start::kept_records::stop::confirm_account_stop;
 use crate::session::errors::CodexError;
 
 /// Which work an account release can reach.
+#[derive(Clone, Copy)]
 pub(super) enum Withdrawal {
     /// A cached login or transient session without a retained home.
     Known,

@@ -78,7 +78,7 @@ impl PurgeSelection {
                 .codex_home_for(&self.account)
                 .await
                 .map_err(CodexError::Driver)?;
-            if current != *original {
+            if &current != original.as_ref() {
                 return Err(withdrawn_refusal());
             }
         }
@@ -310,7 +310,7 @@ impl CodexServiceRegistry {
                             .map_err(|error| DriverError::Internal(Box::new(error)))?;
                     }
                     switching_guest = guest;
-                    (service, LaunchFolders::Account(payer, None))
+                    (service, LaunchFolders::registered(payer))
                 }
                 CodexConversationHome::Account => {
                     let guest = self.account_guest(place, Some(account)).await?;
@@ -423,7 +423,7 @@ impl CodexServiceRegistry {
         self.register_home(
             CodexServiceHome { codex_home, kind },
             Some(&lookup),
-            Some(LaunchFolders::Account(folders, None)),
+            Some(LaunchFolders::registered(folders)),
             socket,
             dependencies,
         )

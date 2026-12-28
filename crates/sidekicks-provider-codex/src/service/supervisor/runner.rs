@@ -28,6 +28,7 @@ use crate::DESCRIPTOR;
 use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::own_record::{EarlierRecordFile, retire_own_record};
+use crate::service::supervisor::rate_limit_readings::QuotaThreads;
 use crate::service::supervisor::refusals::SharedCodexError;
 use crate::service::supervisor::start::{
     CodexServiceProcess, StartedService, TerminalVacancy, read_codex_loaded_threads,
@@ -355,10 +356,12 @@ impl ServiceRunner {
                 });
             }
             self.read_process_gone(&service, &mut event).await;
-            let completed = match &event {
-                SupervisorEvent::StopDone { ticket, result } => Some((*ticket, result.clone())),
-                SupervisorEvent::ReconnectFailed { dial, .. } => Some((*dial, Ok(()))),
-                _ => None,
+            let completed = if let SupervisorEvent::StopDone { ticket, result } = &event {
+                Some((*ticket, result.clone()))
+            } else if let SupervisorEvent::ReconnectFailed { dial, .. } = &event {
+                Some((*dial, Ok(())))
+            } else {
+                None
             };
             let actions = service.lock_supervision().transition(event);
             for action in actions {
@@ -659,7 +662,7 @@ impl ServiceRunner {
         // A planned stop can leave the process running. Only adopting a
         // newly started process proves all of its predecessor's caches are gone.
         if started.process.is_some() && !retained {
-            service.lock_routing().rate_limits.threads = Default::default();
+            service.lock_routing().rate_limits.threads = QuotaThreads::default();
         }
         if started.earlier_record_file.is_none() || retained {
             // A rejoined process has only its record. A transient child uses
@@ -736,7 +739,7 @@ impl ServiceRunner {
             {
                 let mut routing = service.lock_routing();
                 routing.settle_closed(None);
-                routing.rate_limits.threads = Default::default();
+                routing.rate_limits.threads = QuotaThreads::default();
             }
             service.release_record_stop();
             self.process = None;

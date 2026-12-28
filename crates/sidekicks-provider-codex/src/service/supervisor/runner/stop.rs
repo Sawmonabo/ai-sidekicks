@@ -536,7 +536,7 @@ async fn stop_managed(
         let until = limit - KILL_REAP_SHARE;
         tokio::select! {
             biased;
-            Ok(()) = deadline.changed() => continue,
+            Ok(()) = deadline.changed() => (),
             result = managed.stop_until(until) => {
                 match result {
                     Some(exit) => exit.map_err(stop_error)?,

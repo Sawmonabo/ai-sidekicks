@@ -46,7 +46,7 @@ impl CodexService {
     /// bring the same selection even if the directory names have not changed.
     pub(in crate::service) fn bind_account_folders(
         &self,
-        folders: &ProviderAccountFolders,
+        folders: Arc<ProviderAccountFolders>,
         sqlite: Option<&ReadFolder>,
     ) -> Result<(), CodexError> {
         let home = self.home();
@@ -64,7 +64,10 @@ impl CodexService {
         {
             return Err(super::start_stood_down().error);
         }
-        self.bind_folders(LaunchFolders::account(folders, sqlite))
+        self.bind_folders(LaunchFolders::Account(
+            folders,
+            sqlite.map(ReadFolder::selection),
+        ))
     }
 
     /// Bind a temporary home without transferring the holder's cleanup responsibility.
@@ -150,12 +153,14 @@ pub(super) async fn start_relayed_service(
         Ok(native.launch)
     })
     .await?;
-    let starting = relay.start(executor_launch);
-    let environment = if executable.guest.is_some() {
-        while_starting(cancel, deadline, async { Ok(starting.await?) }).await?
-    } else {
-        // A native executor already handed to the spawner must retain its owner.
-        starting.await?
+    let environment = {
+        let starting = std::pin::pin!(relay.start(executor_launch));
+        if executable.guest.is_some() {
+            while_starting(cancel, deadline, async { Ok(starting.await?) }).await?
+        } else {
+            // A native executor already handed to the spawner must retain its owner.
+            starting.await?
+        }
     };
     if cancel.is_cancelled() {
         return Err(start_stood_down());

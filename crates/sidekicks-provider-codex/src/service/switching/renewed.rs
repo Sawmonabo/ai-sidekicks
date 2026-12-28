@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::held::{LoginChange, LoginHold};
 use super::{CarriedSignIn, CodexSwitchingAccount, compose_login};
 use crate::account::auth_file::{CodexAuthTokens, is_same_token};
+use crate::account::token_refresh::CodexTokenRenewer;
 use crate::service::command::catalog::CatalogCredential;
 use crate::service::process::LaunchFolders;
 use crate::service::supervisor::CodexService;
@@ -128,7 +129,7 @@ impl Renewal {
         cancel: CancellationToken,
     ) -> Result<(), CodexError> {
         let owner = &service.dependencies().switching;
-        let Some(homes) = owner.renewer.get().and_then(|renewer| renewer.home_lock()) else {
+        let Some(homes) = owner.renewer.get().and_then(CodexTokenRenewer::home_lock) else {
             return Ok(());
         };
         let disconnected = self.connection.disconnected();
@@ -191,7 +192,7 @@ impl Renewal {
         let receipt = compose_login(self.tokens)
             .hand(
                 &self.connection,
-                &LaunchFolders::Account(self.folders, None),
+                &LaunchFolders::registered(self.folders),
                 Some(Box::new(move || {
                     let Some(service) = served.upgrade() else {
                         return false;

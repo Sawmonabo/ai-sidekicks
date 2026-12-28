@@ -429,11 +429,11 @@ impl FileTouch {
                 }
             }
             FileOperation::Replace(path) => {
-                resolve_alias(&mut disk, path, follows, &mut self.aliases).await?
+                resolve_alias(&mut disk, path, follows, &mut self.aliases).await?;
             }
             // Removing a link unlinks the entry. Copying reads a link as a link.
             FileOperation::Remove(path) => {
-                resolve_alias(&mut disk, path, false, &mut self.aliases).await?
+                resolve_alias(&mut disk, path, false, &mut self.aliases).await?;
             }
             FileOperation::Copy {
                 source,

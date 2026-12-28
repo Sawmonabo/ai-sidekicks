@@ -132,7 +132,7 @@ impl CodexServiceRegistry {
                 compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
                     .await?
                     .launch;
-            launch.working_folder = folder.path().to_owned();
+            folder.path().clone_into(&mut launch.working_folder);
             launch.check = Some(ServiceLaunchCheck {
                 folders: LaunchFolders::Read(folder.selection()),
                 withdrawing: dependencies.switching.withdrawing.clone(),

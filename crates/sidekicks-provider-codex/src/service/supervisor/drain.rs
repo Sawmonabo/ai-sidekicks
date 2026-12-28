@@ -139,12 +139,11 @@ async fn wait_for_drained_end(
     let end = tokio::select! {
         biased;
         () = call_off.cancelled() => LastingServiceDrainEnd::CalledOff,
-        waited = lasting.wait_for_end() => match waited {
-            Err(error) => {
+        waited = lasting.wait_for_end() => {
+            if let Err(error) = waited {
                 report_stop_failed(error);
                 LastingServiceDrainEnd::Failed
-            }
-            Ok(()) => {
+            } else {
                 told.send_replace(Some(LastingServiceDrainEnd::Exited));
                 let retired = async {
                     let locked = lock_record(key.0.clone()).await?;
@@ -158,7 +157,7 @@ async fn wait_for_drained_end(
                     }
                 }
             }
-        },
+        }
     };
     lock(&under_way).remove(&key);
     told.send_replace(Some(end));

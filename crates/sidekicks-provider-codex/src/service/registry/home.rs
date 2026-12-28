@@ -174,7 +174,7 @@ impl CodexServiceRegistry {
     ) -> Result<Arc<CodexService>, DriverError> {
         let lookup = self.lock().begin_lookup(provider_account_id)?;
         let (home, folders) = self.resolve_home(provider_account_id, None).await?;
-        self.service_on_home(home, Some(lookup), Some(&folders))
+        self.service_on_home(home, Some(&lookup), Some(folders))
             .map_err(DriverError::from)
     }
 
@@ -300,14 +300,14 @@ impl CodexServiceRegistry {
     pub(super) fn service_on_home(
         &self,
         home: CodexServiceHome,
-        lookup: Option<HomeLookup<'_>>,
-        folders: Option<&ProviderAccountFolders>,
+        lookup: Option<&HomeLookup<'_>>,
+        folders: Option<ProviderAccountFolders>,
     ) -> Result<Arc<CodexService>, CodexError> {
         let socket = home_socket_path(&home.codex_home);
         self.register_home(
             home,
-            lookup.as_ref(),
-            folders.map(|folders| LaunchFolders::account(folders, None)),
+            lookup,
+            folders.map(LaunchFolders::registered),
             socket,
             Arc::clone(&self.dependencies),
         )
@@ -356,7 +356,7 @@ impl CodexServiceRegistry {
             let Some(LaunchFolders::Account(account, None)) = folders else {
                 return Err(withdrawn_refusal());
             };
-            service.bind_account_folders(&account, None)?;
+            service.bind_account_folders(account, None)?;
         } else if service.home().kind == CodexHomeKind::Switching
             && matches!(&slot, Entry::Vacant(_))
         {

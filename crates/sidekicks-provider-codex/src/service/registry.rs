@@ -263,13 +263,13 @@ impl CodexServiceRegistry {
         service: &Arc<CodexService>,
         session: SessionId,
     ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, CodexError> {
-        let changed = || CodexError::Transport {
+        let changed = |cause| CodexError::Transport {
             detail: "The Codex conversation is changing services.".to_owned(),
-            cause: None,
+            cause,
         };
         let held = Arc::clone(&service.enrollment)
             .try_read_owned()
-            .map_err(|_| changed())?;
+            .map_err(|error| changed(Some(Box::new(error))))?;
         let home = &service.home().codex_home;
         let earlier: Vec<_> = {
             let services = self.lock();
@@ -278,7 +278,7 @@ impl CodexServiceRegistry {
                 .get(home)
                 .is_some_and(|old| Arc::ptr_eq(old, service))
             {
-                return Err(changed());
+                return Err(changed(None));
             }
             services
                 .replaced
@@ -294,7 +294,7 @@ impl CodexServiceRegistry {
                 .chain(prior.attached_agents())
                 .any(|inbound| inbound.session_id() == session)
         }) {
-            return Err(changed());
+            return Err(changed(None));
         }
         Ok(held)
     }

@@ -224,7 +224,7 @@ pub(crate) fn bound(
     Ok(selected)
 }
 
-/// The preview starts on a new empty folder with CODEX_SQLITE_HOME withheld.
+/// The preview starts on a new empty folder with `CODEX_SQLITE_HOME` withheld.
 /// Require both files created by that startup under the held private home.
 /// A system setting or managed requirement can redirect even an empty home.
 pub(crate) async fn check_preview(
@@ -264,7 +264,7 @@ fn regular_file(path: &Path) -> io::Result<EntryIdentity> {
     Ok(entry.identity)
 }
 
-/// Read images from CODEX_HOME, refusing a missing or replaced image database.
+/// Read images from `CODEX_HOME`, refusing a missing or replaced image database.
 pub(crate) fn images<T>(
     home: &Path,
     operation: impl FnOnce(&mut Connection) -> io::Result<T>,

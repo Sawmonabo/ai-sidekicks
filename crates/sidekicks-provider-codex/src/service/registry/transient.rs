@@ -64,7 +64,7 @@ pub(super) enum TransientUse<'a> {
     Shared {
         sqlite: Option<ReadFolder>,
         lookup: Option<&'a HomeLookup<'a>>,
-        folders: Option<&'a ProviderAccountFolders>,
+        folders: Option<&'a Arc<ProviderAccountFolders>>,
     },
     /// Shared by readers whose own folder is absent.
     StandIn(&'a Path),
@@ -186,7 +186,9 @@ impl CodexServiceRegistry {
                 for service in prior {
                     // The last holder retains this exact key through its stop. A second
                     // reader can queue a retry too, so recheck after the first finishes.
-                    let _prior = if service.home() != hold.key() {
+                    let _prior = if service.home() == hold.key() {
+                        None
+                    } else {
                         let prior = TRANSIENT_HOLDS.acquire(service.home().clone()).await;
                         if !lock(&services)
                             .shared_transients
@@ -196,8 +198,6 @@ impl CodexServiceRegistry {
                             continue;
                         }
                         Some(prior)
-                    } else {
-                        None
                     };
                     retire_transient(&services, &service).await?;
                 }
@@ -226,7 +226,10 @@ impl CodexServiceRegistry {
             TransientUse::Shared { sqlite, .. } => {
                 sqlite.as_ref().map(|folder| folder.path().to_owned())
             }
-            _ => None,
+            TransientUse::Private
+            | TransientUse::Temporary(_)
+            | TransientUse::Removed(..)
+            | TransientUse::StandIn(_) => None,
         };
         let CodexServiceHome { codex_home, kind } = hold.key().clone();
         // Only a credential operation uses the mounted home and its file store.
@@ -286,7 +289,7 @@ impl CodexServiceRegistry {
                 folders,
             } => {
                 if let Some(folders) = folders {
-                    service.bind_account_folders(folders, sqlite.as_ref())?;
+                    service.bind_account_folders(Arc::clone(folders), sqlite.as_ref())?;
                 } else if service.home().provider_account_id().is_some() {
                     return Err(withdrawn_refusal());
                 }
@@ -340,7 +343,7 @@ impl CodexServiceRegistry {
         guest: Option<&Arc<GuestHome>>,
         sqlite: Option<ReadFolder>,
         lookup: Option<&HomeLookup<'_>>,
-        folders: Option<&ProviderAccountFolders>,
+        folders: Option<&Arc<ProviderAccountFolders>>,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
         let linux_home = if let Some(guest) = guest {
             let folder = &hold.key().codex_home;

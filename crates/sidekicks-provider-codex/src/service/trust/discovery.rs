@@ -195,7 +195,7 @@ impl HookProcess {
                         "The private Codex hook read could not finish.",
                         error,
                     ));
-                };
+                }
                 tracing::warn!(
                     kind = ?error.kind(),
                     "the guest hook read lost its exit reply"

@@ -87,28 +87,35 @@ impl CodexService {
         Ok((rules, path, folders, payment))
     }
 
+    /// Return the selected service home in the provider's path syntax if it still matches.
     pub(crate) fn selected_home_path(
         &self,
         folders: &LaunchFolders,
     ) -> Option<(PathRules, String)> {
         let home = &self.home.codex_home;
-        if let Some(guest) = &self.dependencies.guest {
-            let selected = match folders {
-                LaunchFolders::Switching(target) => target.path(),
-                LaunchFolders::Account(_, None) => guest.account.as_ref()?.local.as_path(),
-                _ => return None,
-            };
+        let guest = self.dependencies.guest.as_ref();
+        let selected = match (guest, folders) {
+            (Some(_), LaunchFolders::Switching(target)) => target.path(),
+            (None, LaunchFolders::Switching(target)) => target.host_path(),
+            (Some(guest), LaunchFolders::Account(_, None)) => {
+                guest.account.as_ref()?.local.as_path()
+            }
+            (None, LaunchFolders::Account(account, None)) => account.configuration_folder.as_path(),
+            (
+                _,
+                LaunchFolders::Account(_, Some(_))
+                | LaunchFolders::Read(_)
+                | LaunchFolders::MountedSignIn(..)
+                | LaunchFolders::Removed(_),
+            ) => return None,
+        };
+        if let Some(guest) = guest {
             selected.to_str()?;
             let path = PathRules::NATIVE.posix_form(selected);
             return (PathRules::Posix.is_absolute(&path)
                 && guest.host_path(Path::new(&path)) == *home)
                 .then_some((PathRules::Posix, path));
         }
-        let selected = match folders {
-            LaunchFolders::Switching(target) => target.host_path(),
-            LaunchFolders::Account(account, None) => account.configuration_folder.as_path(),
-            _ => return None,
-        };
         if selected != home || !home.is_absolute() {
             return None;
         }

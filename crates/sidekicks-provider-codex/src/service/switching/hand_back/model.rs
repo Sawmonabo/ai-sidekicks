@@ -18,8 +18,9 @@ use crate::service::supervisor::running_turns::CodexRequestAttempt;
 use crate::transport::connection::read_codex_object;
 
 /// Evidence delivered in admission order under the service's routing lock.
+#[derive(Clone, Copy)]
 pub(in crate::service) enum KeyRequest<'a> {
-    /// A foreground attempt admitted on the built-in OpenAI provider.
+    /// A foreground attempt admitted on the built-in `OpenAI` provider.
     Started(&'a CodexRequestAttempt),
     /// The matching post-hook and its status.
     Finished(&'a CodexRequestAttempt, Option<&'a str>),

@@ -112,7 +112,7 @@ impl EarlierRecordFile {
             .as_ref()
             .is_some_and(|held| Arc::ptr_eq(held, &self.published))
         {
-            *current = self.previous.clone();
+            current.clone_from(&self.previous);
         }
     }
 }

@@ -156,7 +156,7 @@ impl<'line, Params> RoutedMessage<'line, Params> {
         }
     }
 
-    /// The native executor maps only NotFound to this RPC error.
+    /// The native executor maps only `NotFound` to this RPC error.
     pub(super) fn file_not_found(&self) -> bool {
         self.result.is_none()
             && self

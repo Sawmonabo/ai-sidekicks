@@ -134,52 +134,48 @@ impl ServiceRefresh {
         let token = token?;
         let disconnected = primary.disconnected();
         let withdrawn = lock(&owner.carried).as_ref()?.withdrawn.clone();
-        match renewal.tokens {
-            Some(tokens) => {
-                // Another connection may have answered this very same renewal.
-                if workspace != tokens.chatgpt_account_id
-                    || is_same_token(&tokens.access_token, &refused)
-                    || !is_same_token(&token, &refused)
-                        && !is_same_token(&token, &tokens.access_token)
-                {
-                    return None;
-                }
-                let renewed = tokens.access_token.clone();
-                let owner = Arc::clone(owner);
-                Some(CodexRefresh {
-                    tokens: Some(tokens),
-                    disconnected,
-                    withdrawn,
-                    observation: renewal.observation,
-                    delivered: Box::new(move || {
-                        service.restart_rate_limits(|| {
-                            owner.renew_carried_token(&account, &workspace, renewed, credential);
-                        });
-                        drop(hand);
-                    }),
-                })
+        if let Some(tokens) = renewal.tokens {
+            // Another connection may have answered this very same renewal.
+            if workspace != tokens.chatgpt_account_id
+                || is_same_token(&tokens.access_token, &refused)
+                || !is_same_token(&token, &refused) && !is_same_token(&token, &tokens.access_token)
+            {
+                return None;
             }
-            None => {
-                if !is_same_token(&token, &refused) {
-                    return None;
-                }
-                let Some(rollback) =
-                    owner.hand_back(&account, &primary, renewal.observation.superseded.clone())
-                else {
-                    tracing::warn!("a Codex token refresh was refused: its sign-in renews no more");
-                    return None;
-                };
-                Some(CodexRefresh {
-                    tokens: None,
-                    disconnected,
-                    withdrawn,
-                    observation: renewal.observation,
-                    delivered: Box::new(move || {
-                        rollback();
-                        drop(hand);
-                    }),
-                })
+            let renewed = tokens.access_token.clone();
+            let owner = Arc::clone(owner);
+            Some(CodexRefresh {
+                tokens: Some(tokens),
+                disconnected,
+                withdrawn,
+                observation: renewal.observation,
+                delivered: Box::new(move || {
+                    service.restart_rate_limits(|| {
+                        owner.renew_carried_token(&account, &workspace, renewed, credential);
+                    });
+                    drop(hand);
+                }),
+            })
+        } else {
+            if !is_same_token(&token, &refused) {
+                return None;
             }
+            let Some(rollback) =
+                owner.hand_back(&account, &primary, renewal.observation.superseded.clone())
+            else {
+                tracing::warn!("a Codex token refresh was refused: its sign-in renews no more");
+                return None;
+            };
+            Some(CodexRefresh {
+                tokens: None,
+                disconnected,
+                withdrawn,
+                observation: renewal.observation,
+                delivered: Box::new(move || {
+                    rollback();
+                    drop(hand);
+                }),
+            })
         }
     }
 }

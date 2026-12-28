@@ -6,6 +6,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::privacy::LaunchRestrictions;
 use crate::service::process::LastingCodexService;
 use crate::service::record::{LastingServiceRecord, LockedServiceRecord, UnreadableServiceRecord};
 use crate::service::supervisor::start::StartFailure;
@@ -64,7 +65,7 @@ pub(super) async fn settle_unreadable_record(
     let record = LastingServiceRecord {
         process,
         personal_home_key: None,
-        restrictions: Default::default(),
+        restrictions: LaunchRestrictions::default(),
         sqlite: None,
         home_socket: remnant
             .home_socket

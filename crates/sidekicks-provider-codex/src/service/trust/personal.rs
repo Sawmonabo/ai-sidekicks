@@ -94,8 +94,7 @@ impl PersonalHooks {
             };
             // An unreadable user layer may have left its old declarations in
             // place. They may only be disabled, never approved.
-            if !sources.projected(file) && !(selected.unverified && file == CODEX_CONFIG_FILE_NAME)
-            {
+            if !(sources.projected(file) || selected.unverified && file == CODEX_CONFIG_FILE_NAME) {
                 result.expected.insert(key, expected);
                 continue;
             }
@@ -109,12 +108,12 @@ impl PersonalHooks {
                 !selected.unverified && choice.is_none_or(|state| state.enabled != Some(false));
             expected.approval = choice.and_then(|state| state.trusted_hash.clone());
             if let Some(approval) = &expected.approval {
-                expected.status = if *approval == expected.hash {
+                let status = if *approval == expected.hash {
                     "trusted"
                 } else {
                     "modified"
-                }
-                .to_owned();
+                };
+                status.clone_into(&mut expected.status);
             } else if expected.status != "untrusted" {
                 // Session flags merge fields. Omitting trusted_hash cannot
                 // revoke an account-local approval for this same position.
@@ -136,9 +135,8 @@ impl PersonalHooks {
     // already loaded still belongs to this login and can be inspected.
     pub(super) fn admission_guards(&self) -> Vec<&CancellationToken> {
         self.admission
-            .as_ref()
-            .map(|login| login.guards())
-            .unwrap_or_default()
+            .as_deref()
+            .map_or_default(HookAdmission::guards)
     }
 
     pub(super) fn guards(&self) -> Vec<&CancellationToken> {

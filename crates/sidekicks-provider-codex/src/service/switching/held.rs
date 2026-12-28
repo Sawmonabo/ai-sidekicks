@@ -522,7 +522,7 @@ impl CodexSwitchingAccount {
             {
                 LaunchFolders::account(folders, None)
             }
-            Some(LaunchFolders::Account(bound, sqlite)) if &bound == folders => {
+            Some(LaunchFolders::Account(bound, sqlite)) if bound.as_ref() == folders => {
                 LaunchFolders::Account(bound, sqlite)
             }
             _ => {

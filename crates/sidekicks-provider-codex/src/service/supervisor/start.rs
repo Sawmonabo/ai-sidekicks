@@ -459,15 +459,14 @@ pub(super) async fn join_former_service(
         Err(error)
             if kind == CodexServiceKind::Account
                 && !cancel.is_cancelled()
-                && match &error {
-                    CodexError::Transport {
-                        cause: Some(cause), ..
-                    } => cause.is::<UpgradeTimeout>(),
-                    CodexError::Unanswered { method, .. } => {
-                        method == INITIALIZE_METHOD && error.is_past_deadline()
-                    }
-                    _ => false,
-                } =>
+                && (matches!(
+                    &error,
+                    CodexError::Transport { cause: Some(cause), .. } if cause.is::<UpgradeTimeout>()
+                ) || matches!(
+                    &error,
+                    CodexError::Unanswered { method, .. }
+                        if method == INITIALIZE_METHOD && error.is_past_deadline()
+                )) =>
         {
             return Err(StartFailure {
                 error,

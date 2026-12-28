@@ -407,7 +407,20 @@ fn list_failure(error: CodexError) -> CodexError {
             refusal(&format!("Codex refused to list hooks (error {code})."))
         }
         CodexError::Transport { .. } => refusal("Codex did not return a readable hook listing."),
-        error => error,
+        CodexError::RequestTooLarge { .. }
+        | CodexError::Unanswered { .. }
+        | CodexError::RewindBoundaryUnsupported { .. }
+        | CodexError::SessionClosed { .. }
+        | CodexError::SessionAlreadyLive { .. }
+        | CodexError::SessionTurnInFlight { .. }
+        | CodexError::TurnWithdrawn { .. }
+        | CodexError::MemoryModeNotSet(_)
+        | CodexError::MemoryModeNotMovedBack { .. }
+        | CodexError::PortFailed { .. }
+        | CodexError::Driver(_)
+        | CodexError::ConfigUnreadable(_)
+        | CodexError::AnswerSubstituted
+        | CodexError::DriverConfig { .. } => error,
     }
 }
 

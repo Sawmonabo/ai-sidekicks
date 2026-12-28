@@ -240,15 +240,15 @@ impl PersonalFolder {
             .apply(&registry.dependencies, guest)
             .await?
         else {
-            return Err(changed_folder());
+            return Err(changed_folder(None));
         };
         if directory != self.identity {
-            return Err(changed_folder());
+            return Err(changed_folder(None));
         }
         self.location = Some(location);
         let mut hash = blake3::Hasher::new();
         serde_json::to_writer(&mut hash, &(&self.home.codex_home, &self.source, location))
-            .map_err(|_| changed_folder())?;
+            .map_err(|error| changed_folder(Some(Box::new(error))))?;
         Ok(McpConfigSelection::Folder {
             location: *hash.finalize().as_bytes(),
             directory: self.identity,
@@ -272,7 +272,7 @@ impl PersonalFolder {
             || ((writing || self.identity.is_some())
                 && service.home().codex_home.as_os_str() != host.as_os_str())
         {
-            return Err(changed_folder());
+            return Err(changed_folder(None));
         }
         let Some(FolderReading::Selection {
             location,
@@ -281,22 +281,22 @@ impl PersonalFolder {
             .apply(services, guest)
             .await?
         else {
-            return Err(changed_folder());
+            return Err(changed_folder(None));
         };
         if self.location != Some(location)
             || (directory != self.identity && !(writing && self.identity.is_none()))
         {
-            return Err(changed_folder());
+            return Err(changed_folder(None));
         }
         self.identity = directory;
         Ok(())
     }
 }
 
-fn changed_folder() -> CodexError {
+fn changed_folder(cause: Option<Box<dyn std::error::Error + Send + Sync>>) -> CodexError {
     CodexError::Transport {
         detail: "The Codex settings folder changed.".to_owned(),
-        cause: None,
+        cause,
     }
 }
 
@@ -345,7 +345,7 @@ impl CodexServiceRegistry {
             .await?
         {
             Some(FolderReading::Present { root, identity }) => (Some(root), Some(identity)),
-            Some(FolderReading::Selection { .. }) => return Err(changed_folder()),
+            Some(FolderReading::Selection { .. }) => return Err(changed_folder(None)),
             None => (None, None),
         };
         Ok(PersonalFolder {
@@ -427,7 +427,7 @@ impl CodexServiceRegistry {
         let identity = selection.identity;
         let source = &selection.home.codex_home;
         if guest.is_none() && self.personal_home().as_os_str() != source.as_os_str() {
-            return Err(changed_folder());
+            return Err(changed_folder(None));
         }
         let held = if identity.is_none() && purpose != PersonalFolderRead::Write {
             let stand_in = CodexServiceHome {
@@ -453,7 +453,7 @@ impl CodexServiceRegistry {
         if service.launch_personal_home().as_os_str() != source.as_os_str()
             || service.dependencies().personal_home.current().as_os_str() != source.as_os_str()
         {
-            return Err(changed_folder());
+            return Err(changed_folder(None));
         }
         Ok(held)
     }

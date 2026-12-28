@@ -215,7 +215,7 @@ impl CodexSwitchingAccount {
             let tokens = self.read_token_login(provider_account_id, &folders).await?;
             CodexHandedLogin::Tokens(tokens)
         };
-        Ok((LaunchFolders::Account(folders, None), login, credential))
+        Ok((LaunchFolders::registered(folders), login, credential))
     }
 
     /// A catalog command would read this home, while the service uses the handed login.

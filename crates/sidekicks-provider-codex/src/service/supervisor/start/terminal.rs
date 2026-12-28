@@ -22,6 +22,7 @@ use sidekicks_provider::start_lock::check_and_clear_socket;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::privacy::LaunchSettings;
 use crate::service::home::CodexServiceKind;
 use crate::service::record::LockedServiceRecord;
 use crate::service::socket_link::{is_listening, restore_socket_link};
@@ -145,7 +146,7 @@ pub(super) async fn start_terminal_service(
             launch,
             cancel,
             executable,
-            &Default::default(),
+            &LaunchSettings::default(),
             Some(vacancy),
         )
         .await;
@@ -313,7 +314,7 @@ pub(super) async fn launch_terminal_service(
         let process_launch = compose_launch(
             service,
             executable,
-            &Default::default(),
+            &LaunchSettings::default(),
             overrides,
             launch_socket,
         )

@@ -84,8 +84,7 @@ pub(in crate::service) async fn launch_child(
     let cancel = launch
         .cancel
         .as_ref()
-        .map(CancellationToken::child_token)
-        .unwrap_or_default();
+        .map_or_default(CancellationToken::child_token);
     launch.cancel = Some(cancel.clone());
     let launching = async {
         let Some(guest) = launch.distribution.clone() else {
@@ -108,22 +107,23 @@ pub(in crate::service) async fn launch_child(
             .cloned();
         let mut sent = false;
         let mut progress = |step| sent = matches!(step, GuestDispatch::Sent);
-        let started = match socket {
-            ManagedSocket::Terminal(vacancy) => vacancy
+        let started = if let ManagedSocket::Terminal(vacancy) = socket {
+            vacancy
                 .launch(launch.into_guest(), Some(&mut progress), cancel.cancelled())
                 .await
-                .map(|(child, reservation)| (child, Some(reservation))),
-            socket => {
-                let source = match socket {
-                    ManagedSocket::Guest(socket) => GuestLaunchSource::Reserved(socket),
-                    ManagedSocket::Home => GuestLaunchSource::Spawner(&dependencies.spawner),
-                    _ => return Err(io::Error::from(io::ErrorKind::InvalidInput).into()),
-                };
-                launch
-                    .launch_guest(source, &guest, Some(&mut progress))
-                    .await
-                    .map(|child| (child, None))
-            }
+                .map(|(child, reservation)| (child, Some(reservation)))
+        } else {
+            let source = match socket {
+                ManagedSocket::Guest(socket) => GuestLaunchSource::Reserved(socket),
+                ManagedSocket::Home => GuestLaunchSource::Spawner(&dependencies.spawner),
+                ManagedSocket::Native(_) | ManagedSocket::Terminal(_) => {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+                }
+            };
+            launch
+                .launch_guest(source, &guest, Some(&mut progress))
+                .await
+                .map(|child| (child, None))
         };
         let (child, reserved) = started.map_err(|error| ChildLaunchFailure {
             error,
@@ -264,7 +264,8 @@ pub(super) async fn start_own_child_service(
         }
         Ok::<_, StartFailure>((connection, version, physical_socket, verification))
     };
-    match while_starting(cancel, deadline, started).await {
+    let connected = while_starting(cancel, deadline, std::pin::pin!(started)).await;
+    match connected {
         Ok((connection, version, physical_socket, verification)) => Ok(StartedService {
             credential: None,
             target: executable

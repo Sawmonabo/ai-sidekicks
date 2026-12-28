@@ -228,8 +228,7 @@ impl CodexProcessLaunch {
         let cancel = self.cancel.take();
         let selection = check
             .as_ref()
-            .map(|check| check.folders.guest_check())
-            .unwrap_or_default();
+            .map_or_default(|check| check.folders.guest_check());
         // Borrow the reporter for the same lifetime as the local selection.
         let progress = progress
             .as_mut()
@@ -754,7 +753,7 @@ impl fmt::Debug for CodexProcessLaunch {
             .field("arguments", &self.arguments)
             .field("environment", &variables)
             .field("working_folder", &self.working_folder)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
