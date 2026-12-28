@@ -8,6 +8,7 @@ import type { AppUpdateReply } from "@ai-sidekicks/contracts/release-manifest";
 import type { UpdateFailedStep, UpdateState } from "#shared/preload-api.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { PendingRelaunch, type MainOperatingSystem } from "../../operating-system/contract.js";
+import { checkDownload } from "../../operating-system/update/artifact.js";
 import type { MainDiagnosticLog } from "../diagnostic-log.js";
 import { isMissingPath } from "../missing-path.js";
 import { installRelease, type DesktopInstall } from "./install.js";
@@ -38,7 +39,7 @@ export class AppUpdates {
   #state: UpdateState = { status: "idle" };
   #feed: AppUpdater | undefined;
   #selected: Release | undefined;
-  #staged: { release: Release; event: UpdateDownloadedEvent } | undefined;
+  #staged: { release: Release; event: UpdateDownloadedEvent; check: () => void } | undefined;
   #automatic: ReturnType<typeof setInterval> | undefined;
   #desktop: DesktopInstall | undefined;
   #restart: AbortController | undefined;
@@ -63,6 +64,7 @@ export class AppUpdates {
         // for this destination even when no new update can be offered.
         const version = app.getVersion();
         updates.#record = await readRecord(updates.#userData, version, options.system);
+        updates.#pending = updates.#record?.staged?.version;
         const install = updates.#record?.install;
         updates.#recovering =
           install !== undefined && (install.from !== version || install.phase !== "rolledBack");
@@ -70,7 +72,6 @@ export class AppUpdates {
           updates.#show({ status: "unavailable", cannotUpdateItself: NO_UPDATER });
           return updates;
         }
-        updates.#pending = updates.#record?.staged?.version;
         // CJS exposes autoUpdater through a lazy getter on its default export.
         const { default: library } = await import("electron-updater");
         const feed = library.autoUpdater;
@@ -181,6 +182,7 @@ export class AppUpdates {
         download.event.downloadedFile !== staged.staged.cacheFile
       )
         throw new Error("The staged update changed.");
+      if (!this.#interrupted) download.check();
       const installed = await desktop.supervisor.restartWhenIdle({
         signal: controller.signal,
         onFrame: (frame) => {
@@ -191,15 +193,17 @@ export class AppUpdates {
           );
         },
         saveWindows: desktop.saveWindows,
-        install: () =>
-          installRelease(
+        install: () => {
+          if (!this.#interrupted) download.check();
+          return installRelease(
             feed,
             desktop,
             this.#options.system,
             staged,
             download.event,
             this.#interrupted,
-          ),
+          );
+        },
       });
       if (!installed) this.#offer(release);
     } catch (failure) {
@@ -313,12 +317,12 @@ export class AppUpdates {
         }
         this.#selected = release;
       }
+      step = "download";
       if (request === "check" || (requested && requested !== release)) {
         this.#offer(release);
         return { kind: "available", version: release.version };
       }
       if (release !== this.#staged?.release) {
-        step = "download";
         await this.#stage(feed, release);
       }
       this.#offer(release);
@@ -380,11 +384,16 @@ export class AppUpdates {
       throw new UnverifiedRelease("The updater did not confirm the download.");
     const cacheFile = download.downloadedFile;
     this.#show({ status: "verifying" }, release);
+    offeredRelease(download, release);
+    const check = await checkDownload(download);
+    check();
     const record = { latest: release, staged: { version: release.version, cacheFile } };
     await saveRecord(this.#userData, record, this.#options.system);
     this.#record = record;
-    this.#pending = undefined;
-    this.#staged = { release, event: download };
+    // Rebinding the same cached release still leaves the previous run's
+    // download unapplied through waiting, cancellation and an ordinary failure.
+    if (this.#pending !== release.version) this.#pending = undefined;
+    this.#staged = { release, event: download, check };
   }
 
   #progress(percent: number): void {
@@ -395,6 +404,7 @@ export class AppUpdates {
   }
 
   #offer(release: Release): void {
+    if (!this.#interrupted && this.#staged?.release === release) this.#staged.check();
     const { version, releasedAt } = release;
     this.#show(
       this.#record?.staged?.version === version

@@ -72,6 +72,35 @@ export async function releaseDigests(
   return { previous, next };
 }
 
+/** A same-process cache hit may only have checked existence. Match the actual
+ * downloaded name, including GitHub's space substitution, to one release asset. */
+export async function checkDownload(event: UpdateDownloadedEvent): Promise<() => void> {
+  const file = event.downloadedFile;
+  try {
+    if (
+      !path.isAbsolute(file) ||
+      file.startsWith("\\\\") ||
+      path.basename(path.dirname(file)) !== "pending"
+    )
+      throw new Error("The download is outside the updater's pending folder.");
+    const name = path.basename(file);
+    const matches = event.files.filter(({ url }) => {
+      const asset = new URL(url.replaceAll(" ", "-"), "https://github.com/");
+      // A provider that resolves to an asset id uses the metadata basename.
+      return (
+        path.basename(decodeURIComponent(asset.pathname)) === name || path.basename(url) === name
+      );
+    });
+    const [selected] = matches;
+    if (!selected || matches.length !== 1)
+      throw new Error("The downloaded file does not identify a single release asset.");
+    return await checkArtifact(file, selected.sha512);
+  } catch (failure) {
+    if (failure instanceof UnverifiedRelease) throw failure;
+    throw new UnverifiedRelease("The downloaded update could not be verified.", { cause: failure });
+  }
+}
+
 /** Authenticate the bytes and return a final identity check for the handoff. */
 export async function checkArtifact(file: string, digest: string): Promise<() => void> {
   const entry = await artifactEntry(file);
@@ -81,9 +110,9 @@ export async function checkArtifact(file: string, digest: string): Promise<() =>
   if (hash.digest("base64") !== digest)
     throw new UnverifiedRelease("The installation does not match the published release.");
   return () => {
-    const after = lstatSync(file, { bigint: true });
+    const after = lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (
-      !after.isFile() ||
+      !after?.isFile() ||
       after.nlink !== 1n ||
       entry.dev !== after.dev ||
       entry.ino !== after.ino ||

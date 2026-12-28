@@ -12,7 +12,7 @@ import { OWNER_ONLY_FOLDER_MODE } from "../services/owner-only-file.js";
 import { UnverifiedRelease } from "../services/update/release.js";
 import type { InstallRecovery } from "./contract.js";
 import { readOwnedPath } from "./ownership.js";
-import { checkArtifact, installFingerprint, packagedFeed } from "./update/artifact.js";
+import { checkDownload, installFingerprint, packagedFeed } from "./update/artifact.js";
 
 const SIGN = "/usr/bin/codesign";
 const PREVIOUS = "previous.app";
@@ -124,13 +124,7 @@ async function discardRejectedArchive(staged: UpdateDownloadedEvent): Promise<vo
   const file = staged.downloadedFile;
   const name = path.basename(file);
   const directory = readOwnedPath(pending, "folder");
-  const selected = staged.files.find(
-    (entry) =>
-      path.basename(decodeURIComponent(new URL(entry.url, "https://github.com/").pathname)) ===
-      name,
-  );
   if (
-    !selected ||
     path.extname(name).toLowerCase() !== ".zip" ||
     path.join(pending, name) !== file ||
     !directory ||
@@ -138,7 +132,7 @@ async function discardRejectedArchive(staged: UpdateDownloadedEvent): Promise<vo
     (await lstat(file, { bigint: true })).uid !== directory.uid
   )
     throw new Error("Could not identify the staged download.");
-  const check = await checkArtifact(file, selected.sha512);
+  const check = await checkDownload(staged);
   check();
   unlinkSync(file);
 }
