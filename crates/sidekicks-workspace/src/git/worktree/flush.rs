@@ -44,9 +44,14 @@ impl FolderWrites {
     /// Select the closest existing ancestor of a configured store.
     /// Fail on a redirected root or an unreadable entry.
     pub(in crate::git) fn existing_root(path: &Path) -> io::Result<Arc<CopyRoot>> {
+        Self::existing_ancestor(path).map(|(_, root)| root)
+    }
+
+    /// Keep the original boundary for a retry after some parents have been created.
+    pub(in crate::git) fn existing_ancestor(path: &Path) -> io::Result<(&Path, Arc<CopyRoot>)> {
         for folder in path.ancestors() {
             if let Some(root) = CopyRoot::open_if_present(folder)? {
-                return Ok(Arc::new(root));
+                return Ok((folder, Arc::new(root)));
             }
         }
         Err(io::ErrorKind::NotFound.into())
@@ -65,6 +70,29 @@ impl FolderWrites {
     /// Keep both ends of each new directory entry for the final flush.
     pub(in crate::git) fn ensure(&mut self, root: &Arc<CopyRoot>, folder: &Path) -> io::Result<()> {
         self.ensure_recording(root, folder, |_, _| {})
+    }
+
+    /// Include existing ancestors in the flush. An interrupted attempt may
+    /// already have created every folder without flushing its parent.
+    pub(in crate::git) fn ensure_chain(
+        &mut self,
+        root: &Arc<CopyRoot>,
+        boundary: &Path,
+        folder: &Path,
+    ) -> io::Result<()> {
+        self.ensure(root, folder)?;
+        for path in folder.ancestors() {
+            if !path.starts_with(boundary) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            if !self.0.contains_key(path) {
+                self.remember(root, path, &root.folder(path)?)?;
+            }
+            if path == boundary {
+                return Ok(());
+            }
+        }
+        Err(io::ErrorKind::InvalidInput.into())
     }
 
     /// Report only directories created by this operation, excluding concurrent creations.

@@ -35,6 +35,10 @@ mod restore;
 pub use files::relative;
 pub use payload::WorkspacePayload;
 
+/// Receiver-only records that can survive completed preparation. Files-off
+/// transfers and repositories without LFS need only the applicable subset.
+pub const WORKSPACE_RECEIPTS: &[&str] = &[restore::RECEIPT, restore::LFS_ROOT];
+
 const INVENTORY: &str = "inventory";
 const INDEX: &str = "index";
 const PACK: &str = "history.pack";

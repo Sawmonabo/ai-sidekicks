@@ -93,8 +93,13 @@ async fn scan(
             SafeInt::ZERO
         };
         let mut names = BTreeMap::new();
+        let listing = if previewing {
+            IgnoredFiles::Listed
+        } else {
+            IgnoredFiles::TrackedOnly
+        };
         let status = git
-            .run(None, objects::command(root, &IgnoredFiles::Listed.status()))
+            .run(None, objects::command(root, &listing.status()))
             .await?;
         if !status.stderr.is_empty() {
             return Err(TransferError::Invalid);
@@ -151,7 +156,7 @@ async fn scan(
             .await?;
         }
         if let Some(wanted) = &selected {
-            names.retain(|key, entry| entry.staged || entry.unstaged || wanted.contains(key));
+            selected_untracked(git, root, wanted, &mut names, cancel).await?;
         }
         (
             Some(head),
@@ -200,20 +205,14 @@ async fn scan(
             if !entry.staged && !entry.unstaged {
                 continue;
             }
-            for flag in [
-                entry.staged,
-                entry.unstaged,
-                entry.untracked,
-                entry.ignored,
-                entry.deleted,
-            ] {
+            for flag in [entry.staged, entry.unstaged, entry.deleted] {
                 hash.update([u8::from(flag)]);
             }
             hash.update(entry.path.as_str());
             hash.update([0]);
             // A staged deletion can share its spelling with a replacement.
             // Fingerprint the deletion without opening the ignored or optional file.
-            if !entry.ignored && !entry.untracked {
+            if !entry.deleted && !entry.ignored && !entry.untracked {
                 let relative = files::relative(&entry.path)?;
                 if let Some((file, facts)) = files::open(&root, relative)? {
                     hash.update(facts.identity.to_string());
@@ -239,6 +238,55 @@ async fn scan(
         head,
         can_capture,
     })
+}
+
+// Let Git apply all its ignore rules to the selected literal names. A
+// changed selection can only pass if Git still lists every exact name as new.
+async fn selected_untracked(
+    git: &GitRunner,
+    root: &Path,
+    selected: &BTreeSet<FilesystemPath>,
+    names: &mut BTreeMap<FilesystemPath, WorkspaceTransferFile>,
+    cancel: &CancellationToken,
+) -> Result<(), TransferError> {
+    let mut paths = selected.iter().peekable();
+    while paths.peek().is_some() {
+        canceled(cancel)?;
+        // Bound the argument list even for long quoted names on Windows.
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ];
+        let mut bytes = 0;
+        while let Some(path) =
+            paths.next_if(|path| bytes == 0 || bytes + path.as_str().len() < 8192)
+        {
+            files::relative(path)?;
+            bytes += path.as_str().len() + 3;
+            args.push(path.as_str());
+        }
+        let answer = git.run(None, objects::command(root, &args)).await?;
+        if !answer.stderr.is_empty() || !answer.stdout.ends_with(&[0]) {
+            return Err(TransferError::Changed);
+        }
+        for path in
+            crate::git::turn_snapshot::capture::split_nul_terminated_listing_bytes(&answer.stdout)
+        {
+            let path = path_of(path)?;
+            if !selected.contains(&path) {
+                return Err(TransferError::Changed);
+            }
+            names
+                .entry(path.clone())
+                .or_insert_with(|| new_entry(path))
+                .untracked = true;
+        }
+    }
+    Ok(())
 }
 
 fn new_entry(path: FilesystemPath) -> WorkspaceTransferFile {

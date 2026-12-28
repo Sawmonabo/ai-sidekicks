@@ -123,8 +123,8 @@ struct WriteWatch {
     reports: mpsc::Sender<ManagedWorkspaceReport>,
 }
 
-/// The folder holding every chat's managed workspace under `home_folder`, one subfolder per
-/// session id.
+/// The managed repositories under `home_folder`. A folder uses its founding
+/// chat id or, for an arriving chat, the receiver's reserved mount id.
 pub fn managed_workspaces_folder(home_folder: &Path) -> PathBuf {
     home_folder
         .join(DAEMON_DATA_FOLDER_NAME)
@@ -378,24 +378,24 @@ impl ManagedWorkspaceService {
         self.remove(session_id, place, repo_mount_id).await
     }
 
-    /// Deletes the workspace folder made for `founding_session_id`, the id its managed mount
-    /// keeps, whole and leaves its rows, for a caller that deletes them in its own write. A folder
-    /// already gone changes nothing. Fails with the removal's failure.
+    /// Remove a released repository by its stable folder key. The caller removes
+    /// its rows in the last holder's purge. Missing folders are already gone.
+    /// A transfer reservation has its own verified rollback and never enters this purge.
     pub async fn delete_folder(
         &self,
-        founding_session_id: SessionId,
+        folder_key: SessionId,
         place: Option<&Place>,
     ) -> Result<(), ManagedWorkspaceError> {
         if let Some(distribution) = distribution_place(place) {
             wsl::request(
                 self.spawner(),
                 distribution,
-                &Task::Delete(founding_session_id).request(),
+                &Task::Delete(folder_key).request(),
             )
             .await
         } else {
             sidekicks_std::file::remove_tree_awaited(
-                &self.workspaces_folder.join(founding_session_id.to_string()),
+                &self.workspaces_folder.join(folder_key.to_string()),
             )
             .await
         }

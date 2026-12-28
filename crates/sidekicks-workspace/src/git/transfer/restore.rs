@@ -35,6 +35,7 @@ mod chat;
 mod journal;
 use journal::{Journal, StagedFolder};
 
+pub(super) const LFS_ROOT: &str = "workspace-lfs-root";
 pub(super) const RECEIPT: &str = "workspace-receipt";
 
 #[derive(Serialize, Deserialize)]
@@ -212,6 +213,47 @@ pub(super) async fn apply(
     Ok(())
 }
 
+// Persist the original existing ancestor before creating even the first
+// LFS directory. This also covers configured stores outside the repository.
+fn lfs_root(
+    payload: &WorkspacePayload,
+    store: &Path,
+) -> Result<(PathBuf, Arc<CopyRoot>), TransferError> {
+    payload.check()?;
+    let local = payload.path().parent().ok_or(TransferError::Invalid)?;
+    let held = HeldFolder::open(local)?;
+    if let Some((file, facts)) = held.open_isolated_file(local, Path::new(LFS_ROOT))? {
+        if facts.size > GIT_OUTPUT_MAX_BYTES as u64 {
+            return Err(TransferError::Invalid);
+        }
+        let (saved, path, identity): (PathBuf, PathBuf, DirectoryIdentity) =
+            serde_json::from_reader(io::BufReader::new(file.take(facts.size)))?;
+        if saved != store || !store.starts_with(&path) {
+            return Err(TransferError::Conflict);
+        }
+        let root = CopyRoot::open(&path)?;
+        root.folder(&path)?.require_identity(&path, identity)?;
+        return Ok((path, Arc::new(root)));
+    }
+    let (path, root) = FolderWrites::existing_ancestor(store)?;
+    let identity = DirectoryIdentity::read(path)?;
+    root.folder(path)?.require_identity(path, identity)?;
+    write_and_flush_while(
+        &local.join(LFS_ROOT),
+        &serde_json::to_vec(&(store, path, identity))?,
+        &held,
+        ConditionalWrite::Create(0o600),
+        || {
+            payload.check()?;
+            Ok(true)
+        },
+        || !payload.cancel.is_cancelled(),
+    )
+    .map_err(io::Error::other)?
+    .ok_or(TransferError::Conflict)?;
+    Ok((path.to_owned(), root))
+}
+
 async fn verify_objects(
     git: &GitRunner,
     target: &Path,
@@ -251,13 +293,13 @@ async fn verify_objects(
     tokio::task::spawn_blocking(move || {
         let payload = owner.path();
         let from = CopyRoot::open(payload)?;
-        let root = FolderWrites::existing_root(&store)?;
+        let (boundary, root) = lfs_root(&owner, &store)?;
         let mut folders = FolderWrites::default();
         for id in blobs.lfs {
             owner.check()?;
             let destination = lfs_object_path(&store, id.as_str());
             let folder = destination.parent().ok_or(TransferError::Invalid)?;
-            folders.ensure(&root, folder)?;
+            folders.ensure_chain(&root, &boundary, folder)?;
             if root.source_if_present(&destination)?.is_none() {
                 let (body, facts) =
                     files::open(payload, Path::new(id.as_str()))?.ok_or(TransferError::Invalid)?;

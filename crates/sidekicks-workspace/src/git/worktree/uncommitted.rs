@@ -13,7 +13,9 @@ use crate::git::worktree::reads::malformed;
 /// Whether [`read_uncommitted_paths`] lists the files git ignores.
 #[derive(Clone, Copy)]
 pub(crate) enum IgnoredFiles {
-    /// Left out.
+    /// Skip both ignored and untracked names.
+    TrackedOnly,
+    /// Leave out ignored names.
     LeftOut,
     /// Listed too, a folder git ignores whole named once.
     Listed,
@@ -35,9 +37,12 @@ impl IgnoredFiles {
             "status",
             "--porcelain=v2",
             "-z",
-            "--untracked-files=all",
             match self {
-                Self::LeftOut => "--ignored=no",
+                Self::TrackedOnly => "--untracked-files=no",
+                _ => "--untracked-files=all",
+            },
+            match self {
+                Self::TrackedOnly | Self::LeftOut => "--ignored=no",
                 Self::Listed => "--ignored=matching",
             },
         ]
