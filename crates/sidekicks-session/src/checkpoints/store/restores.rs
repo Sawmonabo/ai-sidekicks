@@ -28,6 +28,7 @@ use sidekicks_store::database::stored_column::{
     StoredJsonFault, optional_text_column, text_column,
 };
 
+use super::predecessor::{Reinstated, reinstate};
 use super::{Checkpoint, CheckpointBoundary, HelperWrite};
 use crate::checkpoints::put_back::PreparedFiles;
 use crate::checkpoints::restore_cuts::{FilesPutBack, record_cut_statement};
@@ -244,6 +245,26 @@ impl RestoreIdentity {
         )
     }
 
+    /// A fresh undo can read or retire checkpoint versions still owned by an
+    /// interrupted restore. Check under the session undo lock, after matching
+    /// this key. A plain Stop returns only an untouched prompt, with no grant.
+    pub fn waits_for_files(&self, reader: &Connection) -> rusqlite::Result<bool> {
+        if self.accepted.is_none() {
+            return Ok(false);
+        }
+        // A terminal failure retains its plan solely as recovery evidence.
+        reader
+            .prepare_cached(
+                "SELECT EXISTS (SELECT 1 FROM session_restores
+                  WHERE session_id = ? AND client_idempotency_key <> ?
+                    AND accepted IS NOT NULL AND outcome IS NULL AND files_plan IS NOT NULL)",
+            )?
+            .query_row(
+                [self.session_id.text().as_str(), self.key.as_str()],
+                |row| row.get(0),
+            )
+    }
+
     /// Record a pending cut or finish the original request once. A conflicting write
     /// refuses the whole rollback or completion append.
     pub fn record(&self, outcome: Option<&SessionRestoreOutcome>) -> WriteStatement {
@@ -335,10 +356,20 @@ impl PendingFiles {
             return Vec::new();
         };
         let mut writes = Vec::new();
-        for first in self.plan.into_restored_versions() {
+        let mut updates = Vec::new();
+        for (first, published) in self.plan.into_restored_versions() {
             let Some(history) = first.helper else {
                 continue;
             };
+            if let (Some(previous), Some(published)) = (history.predecessor, published)
+                && previous.mode == published.mode
+            {
+                updates.push(Reinstated {
+                    previous,
+                    path: first.version.path,
+                    facts: published.facts,
+                });
+            }
             writes.push(HelperWrite {
                 checkpoint_id: first.checkpoint_id,
                 sequence: first.sequence,
@@ -410,6 +441,9 @@ impl PendingFiles {
             confirmed,
             statement(VERSIONS, json_list_binding("@writes", &writes)),
         ];
+        if !updates.is_empty() {
+            statements.push(reinstate(identity.session_id, &updates));
+        }
         let windows = writes
             .iter()
             .filter_map(|write| write.window_id)

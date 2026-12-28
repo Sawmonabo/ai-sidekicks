@@ -190,6 +190,7 @@ const OPEN_WINDOWS_SQL: &str = "SELECT commands.window_id, checkpoints.session_i
 
 pub(crate) mod files;
 pub mod kept;
+mod predecessor;
 pub mod relocation;
 pub mod restores;
 pub mod shadows;
@@ -343,6 +344,8 @@ pub struct StoredCheckpointVersion {
 pub(in crate::checkpoints) struct HelperHistory {
     recorded_at: WireInstant,
     others: Vec<HelperWrite>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predecessor: Option<Box<predecessor::Predecessor>>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]

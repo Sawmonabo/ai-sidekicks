@@ -191,7 +191,16 @@ impl UndoSteps for UndoService {
                 .queue
                 .pool
                 .read(ReadLength::Short, move |reader| {
-                    Ok::<_, QueueError>(identity.read(reader)?)
+                    let receipt = identity.read(reader)?;
+                    if matches!(receipt, RestoreReceipt::Proceed | RestoreReceipt::Reserved)
+                        && identity.waits_for_files(reader)?
+                    {
+                        return Err(QueueError::from(DomainError::new(
+                            "An earlier undo in this session hasn’t finished",
+                            RefusalCode::SessionRestoreFailed,
+                        )));
+                    }
+                    Ok(receipt)
                 })
                 .await?;
             match saved {

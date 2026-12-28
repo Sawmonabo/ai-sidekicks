@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::session::restore::{SessionRestoreAlsoChanged, SessionRestoreSkipReason};
+use sidekicks_platforms::FileFacts;
 use sidekicks_workspace::folder::canonical_path::folder_key;
 use sidekicks_workspace::git::diff::checkout_head;
 use sidekicks_workspace::git::process::GitRunner;
@@ -61,9 +62,21 @@ pub(in crate::checkpoints) struct Batch {
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) enum PathState {
     Pending(Box<Eligible>, Option<Box<Stage>>),
-    Restored(u64),
+    Restored {
+        lines: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        shadow: Option<Box<PublishedShadow>>,
+    },
     Skipped(SessionRestoreSkipReason),
     Failed(String),
+}
+
+/// The visible file after the final clone comparison. Its mode comes from the
+/// frozen selection, and its identity must belong to the admitted payload.
+#[derive(Clone, Serialize, Deserialize)]
+pub(in crate::checkpoints) struct PublishedShadow {
+    pub(in crate::checkpoints) facts: FileFacts,
+    pub(in crate::checkpoints) mode: u32,
 }
 
 // Guests can report progress on a frozen index. They cannot supply paths,
@@ -80,7 +93,7 @@ pub(super) enum Step {
     Ready(Option<Proof>),
     Withdrawing,
     Released(Option<Proof>),
-    Restored,
+    Restored(Option<Proof>),
     Skipped(SessionRestoreSkipReason),
 }
 
@@ -105,7 +118,22 @@ impl PathState {
                 eligible.returned(original)?;
                 *stage = None;
             }
-            Step::Restored => *self = Self::Restored(eligible.lines),
+            Step::Restored(published) => {
+                if let Some(proof) = published
+                    && !stage.as_ref().is_some_and(|stage| stage.published(proof))
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                *self = Self::Restored {
+                    lines: eligible.lines,
+                    shadow: published.map(|proof| {
+                        Box::new(PublishedShadow {
+                            facts: proof.facts,
+                            mode: eligible.mode,
+                        })
+                    }),
+                };
+            }
             Step::Skipped(reason) => *self = Self::Skipped(reason),
             _ => return Err(io::ErrorKind::InvalidData.into()),
         }
@@ -131,7 +159,7 @@ impl Batch {
         }
         for (stored, state) in plan.versions.iter().zip(&self.paths) {
             match state {
-                PathState::Restored(lines) => counts.restored(*lines),
+                PathState::Restored { lines, .. } => counts.restored(*lines),
                 PathState::Skipped(reason) => counts.skip(&stored.version, *reason),
                 PathState::Failed(reason) => failures.push(reason.clone()),
                 PathState::Pending(..) => {}
@@ -226,19 +254,20 @@ impl PreparedFiles {
         self.batch
             .paths
             .iter()
-            .any(|state| matches!(state, PathState::Restored(_)))
+            .any(|state| matches!(state, PathState::Restored { .. }))
     }
 
     /// Only verified publications can retire their own checkpoint writes.
     pub(in crate::checkpoints) fn into_restored_versions(
         self,
-    ) -> impl Iterator<Item = StoredCheckpointVersion> {
+    ) -> impl Iterator<Item = (StoredCheckpointVersion, Option<Box<PublishedShadow>>)> {
         self.plan
             .versions
             .into_iter()
             .zip(self.batch.paths)
-            .filter_map(|(version, state)| {
-                matches!(state, PathState::Restored(_)).then_some(version)
+            .filter_map(|(version, state)| match state {
+                PathState::Restored { shadow, .. } => Some((version, shadow)),
+                _ => None,
             })
     }
 
@@ -383,7 +412,7 @@ impl CheckpointFiles {
             && !files.batch.paths.iter().any(|state| {
                 matches!(
                     state,
-                    PathState::Pending(_, Some(_)) | PathState::Restored(_)
+                    PathState::Pending(_, Some(_)) | PathState::Restored { .. }
                 )
             })
         {

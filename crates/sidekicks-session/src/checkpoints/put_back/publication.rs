@@ -195,7 +195,7 @@ impl FilePlan {
     ) -> io::Result<()> {
         let mut checked = HashSet::new();
         for (stored, state) in self.versions.iter().zip(&batch.paths) {
-            if !matches!(state, PathState::Restored(_)) {
+            if !matches!(state, PathState::Restored { .. }) {
                 continue;
             }
             let origins = self
@@ -248,13 +248,13 @@ impl PathWork<'_> {
         if eligible.saved.is_none() && eligible.original.is_none() {
             git.check(self)?;
             self.require_original()?;
-            return Ok(Step::Restored);
+            return Ok(Step::Restored(None));
         }
         let parent = self.destination(eligible)?;
         if eligible.satisfied {
             git.check(self)?;
             self.verify_published(&parent, eligible, None)?;
-            return Ok(Step::Restored);
+            return Ok(Step::Restored(None));
         }
         let original = parent.open_isolated_file(&self.folder, self.name)?;
         if original.as_ref().map(|(_, facts)| *facts) != eligible.original.map(|proof| proof.facts)
@@ -397,14 +397,14 @@ impl PathWork<'_> {
         parent: &HeldFolder,
         eligible: &Eligible,
         payload: Option<&Payload>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Proof>> {
         self.require_original()?;
         parent.flush(&self.folder)?;
-        match (
+        let published = match (
             parent.open_isolated_file(&self.folder, self.name)?,
             eligible.saved,
         ) {
-            (None, None) => {}
+            (None, None) => None,
             (Some((file, facts)), Some(_)) => {
                 let proof = Proof::read(&file)?;
                 self.verify_saved(&file, proof, eligible)?;
@@ -414,11 +414,13 @@ impl PathWork<'_> {
                 {
                     return Err(io::Error::other("The restored file changed."));
                 }
+                Some(proof)
             }
             _ => return Err(io::Error::other("The restored path changed.")),
-        }
+        };
         self.require_original()?;
-        parent.require_named_entry(&self.folder)
+        parent.require_named_entry(&self.folder)?;
+        Ok(published)
     }
 
     fn complete(
@@ -448,8 +450,13 @@ impl PathWork<'_> {
                 },
             )?;
         }
-        self.verify_published(parent, eligible, stage.copy.as_ref())?;
-        Ok(Step::Restored)
+        let published = self.verify_published(parent, eligible, stage.copy.as_ref())?;
+        Ok(Step::Restored(published.filter(|_| {
+            matches!(
+                self.version.content,
+                CheckpointVersionContent::Shadow { .. }
+            )
+        })))
     }
 
     fn reconcile(
@@ -498,6 +505,20 @@ impl PathWork<'_> {
 }
 
 impl Stage {
+    // The writer's close can settle timestamps. Apply the same ownership
+    // check as the final read, even to progress received over a guest stream.
+    pub(super) fn published(&self, proof: Proof) -> bool {
+        self.admitted
+            && !self.withdrawing
+            && proof.facts.link_count == 1
+            && self.copy.as_ref().is_some_and(|copy| {
+                copy.owns(proof)
+                    && copy
+                        .prepared
+                        .is_some_and(|ready| ready.facts.size == proof.facts.size)
+            })
+    }
+
     pub(super) fn ready(&mut self, proof: Option<Proof>) -> io::Result<()> {
         if self.admitted || self.withdrawing {
             return Err(io::ErrorKind::InvalidData.into());

@@ -26,6 +26,7 @@ use sidekicks_workspace::git::worktree::creation::fork::ForkWorktree;
 use sidekicks_workspace::trust_envelope::is_contained_at;
 use sidekicks_workspace::working_folder::{SessionWorkingFolder, read_working_folder};
 
+use super::predecessor::Predecessor;
 use super::shadows::{Shadow, ShadowId, VolumeFolder, read_shadow, volume_folders};
 use super::uncovered::{UncoveredWork, uncovered_work};
 use super::{
@@ -592,6 +593,7 @@ pub(in crate::checkpoints) fn read_file_plan(
                 let history = first.helper.get_or_insert_with(|| HelperHistory {
                     recorded_at: write.recorded_at.clone(),
                     others: Vec::new(),
+                    predecessor: None,
                 });
                 if write.checkpoint_id == first.checkpoint_id && write.sequence == first.sequence {
                     history.recorded_at = write.recorded_at;
@@ -753,13 +755,19 @@ pub(in crate::checkpoints) fn read_file_plan(
                 }),
         );
     } else {
-        for version in &versions {
+        for version in &mut versions {
             if let CheckpointVersionContent::Shadow { shadow_id, .. } = &version.version.content {
-                shadows.insert(
-                    *shadow_id,
-                    read_shadow(&snapshot, session_id, *shadow_id)
-                        .map_err(|error| error.to_string()),
-                );
+                let saved = read_shadow(&snapshot, session_id, *shadow_id)
+                    .map_err(|error| error.to_string());
+                if let (Some(history), Ok(shadow)) = (&mut version.helper, &saved) {
+                    history.predecessor = Predecessor::read(
+                        &snapshot,
+                        &version.checkpoint_id,
+                        version.sequence,
+                        shadow,
+                    )?;
+                }
+                shadows.insert(*shadow_id, saved);
             }
         }
         for image in after_images.values() {
