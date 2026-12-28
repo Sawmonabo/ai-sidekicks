@@ -393,14 +393,20 @@ CREATE TABLE session_admitted_seeds (
 -- Reserve a private transcript before its first write. The session publication
 -- removes the reservation in the same transaction. A local fork has no transfer.
 -- Retain a removal proof until a later process observes the file absent when
--- flushing the directory cannot commit a removal.
+-- flushing the directory cannot commit a removal. A superseded ticket keeps
+-- only its private temporary namespace and leaves the active slot available.
 CREATE TABLE session_pending_transcripts (
-  session_id           TEXT PRIMARY KEY,
-  transfer_id          TEXT UNIQUE,
-  ticket               TEXT NOT NULL UNIQUE,
+  session_id           TEXT NOT NULL,
+  transfer_id          TEXT,
+  ticket               TEXT PRIMARY KEY,
   proof                TEXT NOT NULL CHECK(json_valid(proof)),
-  retired_by           TEXT
+  retired_by           TEXT,
+  stage_only           INTEGER NOT NULL DEFAULT 0 CHECK(stage_only IN (0,1))
 ) STRICT;
+CREATE UNIQUE INDEX idx_pending_transcript_session
+  ON session_pending_transcripts(session_id) WHERE stage_only=0;
+CREATE UNIQUE INDEX idx_pending_transcript_transfer
+  ON session_pending_transcripts(transfer_id) WHERE stage_only=0;
 
 -- A chat's conversion: the session.convert key it runs under, the project mount it attached and
 -- the working tree it copies into, written as soon as the mount is, so a retry resumes there. One

@@ -263,7 +263,7 @@ impl SessionForks {
                         &self.creation.reads,
                         &self.creation.writer,
                         session_id,
-                        None,
+                        super::transfer::transcript::Retirement::Operation(None),
                     )
                     .await
                 {

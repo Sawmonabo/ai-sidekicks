@@ -48,10 +48,11 @@ fn adoption(
     ticket: &ClientUuid,
 ) -> WriteStatement {
     WriteStatement {
-        sql: "DELETE FROM session_pending_transcripts
+        sql:
+            "DELETE FROM session_pending_transcripts
               WHERE session_id=?1 AND transfer_id IS ?2 AND ticket=?3
-                AND retired_by IS NULL AND json_type(proof,'$.published')='object'"
-            .into(),
+                AND stage_only=0 AND retired_by IS NULL AND json_type(proof,'$.published')='object'"
+                .into(),
         bindings: StatementBindings::Positional(vec![
             session.to_string().into(),
             transfer.map(|id| id.to_string()).into(),
@@ -89,22 +90,26 @@ struct Pending {
     proof: Proof,
     retired_by: Option<String>,
     abandoned: bool,
+    stage_only: bool,
 }
 
 impl Pending {
     async fn read(
         reads: &DatabaseReadPool,
         session: SessionId,
+        ticket: Option<ClientUuid>,
     ) -> Result<Option<Self>, TransferError> {
         reads
             .read(ReadLength::Short, move |db| {
                 Ok(db
                     .query_row(
                         &format!(
-                            "SELECT transfer_id,ticket,proof,retired_by,{ABANDONED}
-                               FROM session_pending_transcripts p WHERE session_id=?1"
+                            "SELECT transfer_id,ticket,proof,retired_by,{ABANDONED},stage_only
+                               FROM session_pending_transcripts p
+                              WHERE (session_id=?1 AND stage_only=0 AND ?2 IS NULL)
+                                 OR (ticket=?2 AND session_id=?1)"
                         ),
-                        [session.to_string()],
+                        (session.to_string(), ticket.as_ref().map(ClientUuid::as_str)),
                         |row| {
                             Ok(Self {
                                 session,
@@ -115,6 +120,7 @@ impl Pending {
                                 proof: text_column(row, 2, |value| serde_json::from_str(&value))?,
                                 retired_by: row.get(3)?,
                                 abandoned: row.get(4)?,
+                                stage_only: row.get(5)?,
                             })
                         },
                     )
@@ -132,6 +138,7 @@ impl Pending {
                 self.ticket.as_str().to_owned().into(),
                 serde_json::to_string(&self.proof)?.into(),
                 self.retired_by.clone().into(),
+                i64::from(self.stage_only).into(),
             ]),
             expected_row_count: Some(1),
         })
@@ -144,11 +151,11 @@ impl Pending {
     ) -> Result<(), TransferError> {
         let mut statements = Vec::new();
         if let Some(previous) = previous {
-            statements.push(previous.release()?);
+            statements.push(previous.supersede()?);
         }
         statements.push(self.statement(
-            "INSERT INTO session_pending_transcripts(session_id,transfer_id,ticket,proof,retired_by)
-             SELECT ?1,?2,?3,?4,?5 WHERE
+            "INSERT INTO session_pending_transcripts(session_id,transfer_id,ticket,proof,retired_by,stage_only)
+             SELECT ?1,?2,?3,?4,?5,?6 WHERE
                 (?2 IS NULL AND NOT EXISTS(SELECT 1 FROM session_create_requests WHERE session_id=?1))
                 OR EXISTS(SELECT 1 FROM session_transfers WHERE id=?2 AND incoming=1
                     AND destination_session_id=?1 AND phase='checking')",
@@ -162,7 +169,7 @@ impl Pending {
             .write(vec![self.statement(
                 "UPDATE session_pending_transcripts SET proof=?4
               WHERE session_id=?1 AND transfer_id IS ?2 AND ticket=?3
-                AND retired_by IS ?5 AND json_type(proof,'$.published')='null'",
+                AND retired_by IS ?5 AND stage_only=?6 AND json_type(proof,'$.published')='null'",
             )?])
             .await
             .map_err(io::Error::other)?;
@@ -172,8 +179,31 @@ impl Pending {
     fn release(&self) -> Result<WriteStatement, TransferError> {
         self.statement(
             "DELETE FROM session_pending_transcripts
-              WHERE session_id=?1 AND transfer_id IS ?2 AND ticket=?3 AND proof=?4 AND retired_by IS ?5",
+              WHERE session_id=?1 AND transfer_id IS ?2 AND ticket=?3
+                AND proof=?4 AND retired_by IS ?5 AND stage_only=?6",
         )
+    }
+
+    // A non-durable temporary removal can roll back even after a replacement
+    // ticket commits. Relinquish the final name and retain the old namespace.
+    fn supersede(mut self) -> Result<WriteStatement, TransferError> {
+        if HeldFolder::DURABLE_DIRECTORY_FLUSH {
+            return self.release();
+        }
+        self.retired_by = Some(PROCESS.as_str().to_owned());
+        self.statement(
+            "UPDATE session_pending_transcripts SET retired_by=?5, stage_only=1
+              WHERE session_id=?1 AND transfer_id IS ?2 AND ticket=?3
+                AND proof=?4 AND stage_only=?6",
+        )
+    }
+
+    // A canceled operation on a volume without durable directory removal
+    // may have left proof for a directory another owner has since recreated.
+    fn replaced(&self, folder: &StoredTree) -> io::Result<bool> {
+        Ok((self.stage_only
+            || (!HeldFolder::DURABLE_DIRECTORY_FLUSH && self.abandoned && folder.is_present()))
+            && !folder.matches_recorded_tree(&self.proof.folder)?)
     }
 
     fn clear_stage(&self, folder: &StoredTree) -> io::Result<bool> {
@@ -262,7 +292,7 @@ impl TranscriptCopy {
     ) -> Result<Hold, TransferError> {
         let hold = Arc::new(COPIES_LOCK.try_read(session).ok_or_else(changed)?);
         let writer = &forks.creation.writer;
-        let pending = Pending::read(&forks.creation.reads, session).await?;
+        let pending = Pending::read(&forks.creation.reads, session, None).await?;
         let Self {
             data,
             seed,
@@ -271,10 +301,11 @@ impl TranscriptCopy {
         } = self;
         let stop = cancel.clone();
         let worker = Arc::clone(&hold);
-        let (folder, current, pending, data, seed) = run_blocking(move || {
+        let (folder, current, pending, data, seed, replaced) = run_blocking(move || {
             let _hold = worker;
             let path = session_storage_folder(data.path(), &session);
             let folder = data.select(&path)?;
+            let mut replaced = false;
             if let Some(pending) = &pending {
                 if transfer.is_none()
                     || pending.transfer.is_none()
@@ -286,10 +317,13 @@ impl TranscriptCopy {
                 {
                     return Err(changed());
                 }
-                if activate {
-                    pending.clear_stage(&folder)?;
-                } else {
-                    folder.require_recorded_tree(&pending.proof.folder)?;
+                replaced = pending.replaced(&folder)?;
+                if !replaced {
+                    if activate {
+                        pending.clear_stage(&folder)?;
+                    } else {
+                        folder.require_recorded_tree(&pending.proof.folder)?;
+                    }
                 }
             }
             let current = seed.existing_transcript(&data, session, || {
@@ -305,6 +339,7 @@ impl TranscriptCopy {
                     pending.check(facts)?;
                 }
             } else if let Some(pending) = &pending
+                && !replaced
                 && folder.is_present()
                 && let Some(facts) = pending.proof.published
                 && folder
@@ -325,7 +360,7 @@ impl TranscriptCopy {
                 folder.verify()?;
             }
             check_cancel(&stop)?;
-            Ok::<_, TransferError>((folder, current, pending, data, seed))
+            Ok::<_, TransferError>((folder, current, pending, data, seed, replaced))
         })
         .await
         .map_err(io::Error::other)??;
@@ -347,7 +382,7 @@ impl TranscriptCopy {
                 // exact ticket. A crash after mkdir must not bind it to the old tree.
                 if let Some(missing) = previous.take() {
                     writer
-                        .write(vec![missing.release()?])
+                        .write(vec![missing.supersede()?])
                         .await
                         .map_err(io::Error::other)?;
                     // Recreate from the held missing selection, rejecting a
@@ -379,15 +414,17 @@ impl TranscriptCopy {
                 ticket: ticket(),
                 retired_by: None,
                 abandoned: false,
+                stage_only: false,
                 proof: Proof {
                     folder: original,
                     // A local fork owns its fresh session id, including when
                     // checkpoint storage created the parent ahead of us.
                     remove_empty_folder: created_folder
                         || transfer.is_none()
-                        || previous
-                            .as_ref()
-                            .is_some_and(|old| old.proof.remove_empty_folder),
+                        || (!replaced
+                            && previous
+                                .as_ref()
+                                .is_some_and(|old| old.proof.remove_empty_folder)),
                     size: seed.size.get(),
                     digest: seed.digest.clone(),
                     entry: None,
@@ -452,6 +489,13 @@ pub(crate) const ABANDONED: &str = "(
           AND t.phase IN ('canceled','failed')
           AND NOT EXISTS(SELECT 1 FROM session_owners WHERE transfer_id=t.id)))";
 
+/// Immediate rollback selects the active operation. A recovery pass selects
+/// exactly the ticket it observed, even if a retry now owns the session slot.
+pub(crate) enum Retirement {
+    Operation(Option<SessionTransferId>),
+    Ticket(ClientUuid),
+}
+
 /// Drain any uncertain write before re-reading the reservation. The copies lock
 /// keeps another install, its blocking workers and session purge out of this check.
 pub(crate) async fn retire(
@@ -459,18 +503,22 @@ pub(crate) async fn retire(
     reads: &DatabaseReadPool,
     writer: &DatabaseWriter,
     session: SessionId,
-    transfer: Option<SessionTransferId>,
+    retirement: Retirement,
 ) -> Result<bool, TransferError> {
     let Some(exclusive) = COPIES_LOCK.try_write(session) else {
         // The checkpoint pass can retry once the current writer releases it.
         return Ok(false);
     };
     writer.flush().await;
-    let Some(mut pending) = Pending::read(reads, session).await? else {
+    let (ticket, operation) = match retirement {
+        Retirement::Operation(transfer) => (None, Some(transfer)),
+        Retirement::Ticket(ticket) => (Some(ticket), None),
+    };
+    let Some(mut pending) = Pending::read(reads, session, ticket).await? else {
         return Ok(false);
     };
-    if pending.transfer != transfer
-        || !pending.abandoned
+    if operation.is_some_and(|transfer| pending.transfer != transfer)
+        || (!pending.stage_only && !pending.abandoned)
         || pending.retired_by.as_deref() == Some(PROCESS.as_str())
     {
         return Ok(false);
@@ -482,7 +530,7 @@ pub(crate) async fn retire(
         let recheck = pending.statement(
             "UPDATE session_pending_transcripts SET retired_by=NULL
              WHERE session_id=?1 AND transfer_id IS ?2 AND ticket=?3
-               AND proof=?4 AND retired_by IS ?5",
+               AND proof=?4 AND retired_by IS ?5 AND stage_only=?6",
         )?;
         writer
             .write(vec![recheck])
@@ -492,10 +540,15 @@ pub(crate) async fn retire(
     }
     let interrupted = pending.proof.published.is_none();
     let data = data.clone();
-    let (mut pending, folder, data, exclusive, mut removed) = run_blocking(move || {
+    let (mut pending, folder, data, exclusive, mut removed, replaced) = run_blocking(move || {
         let folder = data.select(&session_storage_folder(data.path(), &session))?;
+        if pending.replaced(&folder)? {
+            // The original namespace is gone. No other tree is ours to sweep.
+            return Ok((pending, folder, data, exclusive, false, true));
+        }
         let removed = pending.clear_stage(&folder)?;
-        if pending.proof.published.is_none()
+        if !pending.stage_only
+            && pending.proof.published.is_none()
             && pending.proof.entry.is_some()
             && folder.is_present()
             && let Some((_, facts)) = folder
@@ -505,7 +558,7 @@ pub(crate) async fn retire(
             pending.check(facts)?;
             pending.proof.published = Some(facts);
         }
-        Ok::<_, TransferError>((pending, folder, data, exclusive, removed))
+        Ok::<_, TransferError>((pending, folder, data, exclusive, removed, false))
     })
     .await
     .map_err(io::Error::other)??;
@@ -514,7 +567,9 @@ pub(crate) async fn retire(
         pending.save(writer).await?;
     }
     let (release, _exclusive) = run_blocking(move || {
-        if folder.is_present() {
+        if pending.stage_only || replaced {
+            folder.verify()?;
+        } else if folder.is_present() {
             let held = folder.held()?;
             if let Some(facts) = pending.proof.published {
                 pending.check(facts)?;
@@ -556,7 +611,8 @@ pub(crate) async fn retire(
             pending.retired_by = Some(PROCESS.as_str().to_owned());
             pending.statement(
                 "UPDATE session_pending_transcripts SET retired_by=?5
-                 WHERE session_id=?1 AND transfer_id IS ?2 AND ticket=?3 AND proof=?4 AND retired_by IS NULL",
+                 WHERE session_id=?1 AND transfer_id IS ?2 AND ticket=?3
+                   AND proof=?4 AND retired_by IS NULL AND stage_only=?6",
             )?
         };
         Ok::<_, TransferError>((finish, exclusive))

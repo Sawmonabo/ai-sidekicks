@@ -399,14 +399,30 @@ impl StoredTree {
             .count())
     }
 
-    fn checked_run(&self, original: &RunFolderIdentity) -> io::Result<RunFolderIdentity> {
+    /// Return false for a missing or replaced tree. Fail when the data root
+    /// changed or a stable comparison is unavailable. This grants no removal.
+    pub fn matches_recorded_tree(&self, original: &RunFolderIdentity) -> io::Result<bool> {
+        if original.run.is_none() || original.parents.len() + 1 != self.depth()? {
+            return Err(io::Error::other("the recorded storage folder changed"));
+        }
+        let (current, same) = self.compare_run(original)?;
+        Ok(current.run.is_some() && same)
+    }
+
+    fn compare_run(&self, original: &RunFolderIdentity) -> io::Result<(RunFolderIdentity, bool)> {
         let current = self.run_identity()?;
-        if current.data != original.data
-            || (current.run.is_some()
-                && (current.run != original.run
-                    || current.parents != original.parents
-                    || original.parents.len() + 1 != self.depth()?))
-        {
+        if current.data != original.data {
+            return Err(io::Error::other("the recorded storage folder changed"));
+        }
+        let same = current.run == original.run
+            && current.parents == original.parents
+            && original.parents.len() + 1 == self.depth()?;
+        Ok((current, same))
+    }
+
+    fn checked_run(&self, original: &RunFolderIdentity) -> io::Result<RunFolderIdentity> {
+        let (current, same) = self.compare_run(original)?;
+        if current.run.is_some() && !same {
             return Err(io::Error::other("the recorded storage folder changed"));
         }
         Ok(current)

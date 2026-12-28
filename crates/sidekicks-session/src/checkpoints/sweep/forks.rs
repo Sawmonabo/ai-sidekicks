@@ -8,13 +8,12 @@ use std::sync::{Arc, LazyLock};
 
 use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::transfer::SessionTransferId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
-use sidekicks_store::database::stored_column::{optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{closed_word, text_column};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 use sidekicks_workspace::git::turn_snapshot::folder_work::{CaptureHold, OwnerFolderWork};
@@ -218,17 +217,16 @@ impl CheckpointSweep {
                     reader
                         .query_row(
                             &format!(
-                                "SELECT session_id,transfer_id FROM session_pending_transcripts p
-                        WHERE session_id>?1 AND retired_by IS NOT ?2 AND {} ORDER BY session_id LIMIT 1",
+                                "SELECT session_id,ticket FROM session_pending_transcripts p
+                        WHERE ticket>?1 AND retired_by IS NOT ?2 AND (stage_only=1 OR {})
+                        ORDER BY ticket LIMIT 1",
                                 transcript::ABANDONED
                             ),
                             (after, transcript::PROCESS.as_str()),
                             |row| {
                                 Ok((
                                     text_column(row, 0, |text| SessionId::new(&text))?,
-                                    optional_text_column(row, 1, |text| {
-                                        SessionTransferId::new(&text)
-                                    })?,
+                                    text_column::<ClientUuid, _>(row, 1, closed_word)?,
                                 ))
                             },
                         )
@@ -236,17 +234,17 @@ impl CheckpointSweep {
                         .map_err(CheckpointSweepError::from)
                 })
                 .await?;
-            let Some((session, transfer)) = next else {
+            let Some((session, ticket)) = next else {
                 break;
             };
-            after = session.to_string();
+            after = ticket.as_str().to_owned();
             counts.entries_examined = counts.entries_examined.saturating_add(1);
             match transcript::retire(
                 &self.deps.data_folder,
                 &self.deps.reads,
                 &self.deps.writer,
                 session,
-                transfer,
+                transcript::Retirement::Ticket(ticket),
             )
             .await
             {

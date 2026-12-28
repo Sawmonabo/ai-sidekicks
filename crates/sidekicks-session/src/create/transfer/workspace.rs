@@ -457,7 +457,7 @@ impl SessionForks {
             &self.creation.reads,
             &self.creation.writer,
             session,
-            Some(plan.transfer_id),
+            super::transcript::Retirement::Operation(Some(plan.transfer_id)),
         )
         .await;
         let saved = self.restore_checkpoint(root, plan).await?;
