@@ -16,15 +16,15 @@ use super::{
 use crate::git::GIT_ENTRY_NAME;
 use crate::managed::service::init_repository;
 
-#[derive(Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub(super) struct Repository {
     folders: BTreeMap<PathBuf, DirectoryIdentity>,
     files: BTreeMap<PathBuf, (FileFacts, Sha256Hex)>,
 }
 
 impl Repository {
-    /// A stop before the receipt leaves no entry at the selected chat root.
-    /// A later attempt can initialize a fresh stage without adopting any leftovers.
+    /// Git runs only after the private stage is recoverable. A completed
+    /// init records its metadata before publication or a cancellation reply.
     pub(super) async fn prepare(
         git: &GitRunner,
         payload: &WorkspacePayload,
@@ -38,14 +38,16 @@ impl Repository {
             if files::open(local, Path::new(RECEIPT))?.is_some() {
                 return Ok::<_, TransferError>(None);
             }
-            let stage = StagedFolder::create(&parent)?;
+            let stage = StagedFolder::create(&owner, &parent)?;
             Ok(Some(stage))
         })
         .await??;
         let Some(stage) = stage else { return Ok(None) };
         payload.check()?;
         init_repository(git, None, &stage.path).await?;
-        let owner = payload.clone();
+        // Cancellation after Git exits must still leave a complete rollback proof.
+        let mut owner = payload.clone();
+        owner.cancel = Default::default();
         tokio::task::spawn_blocking(move || {
             owner.check()?;
             let selected = HeldFolder::open(&stage.path)?;
@@ -55,6 +57,7 @@ impl Repository {
                 return Err(TransferError::Unsupported);
             }
             selected.flush(&stage.path)?;
+            stage.record_chat(&owner, &repository)?;
             Ok(Some((stage, repository)))
         })
         .await?
@@ -70,6 +73,11 @@ impl Repository {
             let held = selection.folder(&folder)?;
             let identity = DirectoryIdentity::read(&folder)?;
             held.require_identity(&folder, identity)?;
+            if flush {
+                held.restrict_generated_folder(&folder)?;
+            } else {
+                held.require_retirement_access(&folder)?;
+            }
             // An empty, template-free repository has only a handful of entries.
             for entry in selection.folder(&folder)?.entry_names()? {
                 if result.files.len() + result.folders.len() + pending.len() >= 128 {

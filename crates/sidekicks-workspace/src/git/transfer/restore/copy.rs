@@ -16,9 +16,9 @@ use sidekicks_std::file::hashing_copy::copy_with_sha256;
 use sidekicks_std::missing_entry::MissingEntry as _;
 
 use super::{
-    BeforeImage, BeforeImages, GIT_OUTPUT_MAX_BYTES, GitObjectId, GitRunner, INDEX_FILE_NAME,
-    InstallationFiles, RegisteredWorktree, Sha256Hex, TransferError, WorkspacePayload,
-    create_marker, files, journal,
+    BeforeImage, BeforeImages, ConditionalWrite, GIT_OUTPUT_MAX_BYTES, GitObjectId, GitRunner,
+    INDEX_FILE_NAME, InstallationFiles, RegisteredWorktree, Sha256Hex, TransferError,
+    WorkspacePayload, files, journal, write_record,
 };
 
 const MARKER: &str = "workspace-copy";
@@ -69,11 +69,18 @@ impl Destination<'_> {
         let local = payload.path().parent().ok_or(TransferError::Invalid)?;
         let marker = local.join(MARKER);
         let parent = HeldFolder::open(self.staging)?;
+        let identity = DirectoryIdentity::read(self.staging)?;
+        if identity.is_ambiguous() {
+            return Err(TransferError::Unsupported);
+        }
+        parent.require_identity(self.staging, identity)?;
+        self.folder
+            .require_retirement_access(self.path.parent().ok_or(TransferError::Invalid)?)?;
         let mut copy = HeldTemporary::create_private_copy(&parent, self.staging)?;
         let (entry, directory) = copy.copy_entry()?;
         let pending = Pending {
             source,
-            parent: DirectoryIdentity::read(self.staging)?,
+            parent: identity,
             name: entry
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -85,13 +92,29 @@ impl Destination<'_> {
             initial_mode: file_mode_of(copy.file())?,
             final_mode: self.mode,
         };
+        // Refuse while the locked empty reservation still has automatic cleanup.
+        // After the first write even cancellation needs restart-safe evidence.
+        if pending.created.is_none() || directory.is_some_and(DirectoryIdentity::is_ambiguous) {
+            return Err(TransferError::Unsupported);
+        }
         parent.require_identity(self.staging, pending.parent)?;
         parent.flush(self.staging)?;
-        let proof = create_marker(payload, &marker, &HeldFolder::open(local)?, &pending)?;
+        let proof = write_record(
+            payload,
+            &marker,
+            &HeldFolder::open(local)?,
+            &pending,
+            ConditionalWrite::Create(0o600),
+        )?;
         fill(&mut copy.begin_copy()?)?;
         payload.check()?;
         copy.finish_copy(self.mode, None)?;
-        let saved = copy.move_copy_while(&parent, self.folder, self.path, check)?;
+        let saved = copy.move_copy_while(&parent, self.folder, self.path, || {
+            self.folder.require_retirement_access(
+                self.path.parent().ok_or(io::ErrorKind::InvalidInput)?,
+            )?;
+            check()
+        })?;
         payload.check()?;
         journal::remove_local(&CopyRoot::open(local)?, &marker, proof)?;
         Ok(saved)

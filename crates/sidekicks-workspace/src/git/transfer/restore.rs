@@ -34,7 +34,9 @@ use crate::git::worktree::tree_records::ownership::{RegisteredWorktree, link_fac
 mod chat;
 mod copy;
 mod journal;
-use journal::{Journal, StagedFolder};
+mod stage;
+use journal::Journal;
+use stage::StagedFolder;
 
 pub(super) const LFS_ROOT: &str = "workspace-lfs-root";
 pub(super) const RECEIPT: &str = "workspace-receipt";
@@ -47,11 +49,10 @@ struct Receipt {
     inventory: Sha256Hex,
     files: BTreeMap<FilesystemPath, FileFacts>,
     directories: BTreeMap<PathBuf, DirectoryIdentity>,
-    index: Option<FileFacts>,
+    index: Option<(FileFacts, Sha256Hex)>,
     creating: Option<StagedFolder>,
     chat: Option<chat::Repository>,
     installing_index: Option<(EntryIdentity, Sha256Hex)>,
-    removing_index: Option<Sha256Hex>,
 }
 
 struct InstallationFiles {
@@ -85,14 +86,17 @@ pub(super) async fn apply(
         inventory
     } else {
         let owner = payload.clone();
-        let path = target.to_owned();
+        let path = match &action {
+            Installation::Objects(folder) => folder.clone(),
+            _ => target.to_owned(),
+        };
         tokio::task::spawn_blocking(move || {
             journal::preflight(&path, &inventory, &owner, chat)?;
             Ok::<_, TransferError>(inventory)
         })
         .await??
     };
-    if matches!(action, Installation::Objects) {
+    if matches!(action, Installation::Objects(_)) {
         if let Some(id) = &inventory.pack {
             objects::import(git, target, payload, id).await?;
         }
@@ -105,6 +109,13 @@ pub(super) async fn apply(
     };
     let checkout = registered.is_some();
     let own_folder = !checkout;
+    if !abort && let Some((owner, _)) = registered {
+        let record = read_tree_git_folder(git, None, target).await?;
+        owner.require_record(&record).await?;
+        owner.registration.require_checkout(target)?;
+        HeldFolder::open(&record)?.require_retirement_access(&record)?;
+        HeldFolder::open(target)?.require_retirement_access(target)?;
+    }
     let initialized = if chat && !abort {
         chat::Repository::prepare(git, payload, target).await?
     } else {
@@ -113,7 +124,18 @@ pub(super) async fn apply(
     let payload = payload.to_owned();
     let target = target.to_owned();
     let setup = tokio::task::spawn_blocking(move || {
-        InstallationFiles::open(payload, target, own_folder, abort, chat, initialized)
+        let setup = InstallationFiles::open(
+            payload.clone(),
+            target.clone(),
+            own_folder,
+            abort,
+            chat,
+            initialized,
+        )?;
+        // A stop before the receipt or a torn final journal entry leaves
+        // the private reservation responsible for its unpublished folder.
+        stage::settle(&payload, target.parent().ok_or(TransferError::Invalid)?)?;
+        Ok::<_, TransferError>(setup)
     })
     .await??;
     let Some(mut installation) = setup else {
@@ -253,26 +275,33 @@ fn lfs_root(
     let (path, root) = FolderWrites::existing_ancestor(store)?;
     let identity = DirectoryIdentity::read(path)?;
     root.folder(path)?.require_identity(path, identity)?;
-    create_marker(
+    write_record(
         payload,
         &local.join(LFS_ROOT),
         &held,
         &(store, path, identity),
+        ConditionalWrite::Create(0o600),
     )?;
     Ok((path.to_owned(), root))
 }
 
-fn create_marker(
+fn write_record(
     payload: &WorkspacePayload,
     path: &Path,
     held: &HeldFolder,
     value: &impl Serialize,
+    publication: ConditionalWrite<'_>,
 ) -> Result<FileFacts, TransferError> {
+    let bytes = serde_json::to_vec(value)?;
+    if bytes.len() > GIT_OUTPUT_MAX_BYTES {
+        return Err(TransferError::Unsupported);
+    }
+    payload.check()?;
     let snapshot = write_and_flush_while(
         path,
-        &serde_json::to_vec(value)?,
+        &bytes,
         held,
-        ConditionalWrite::Create(0o600),
+        publication,
         || {
             payload.check()?;
             Ok(true)
@@ -395,7 +424,7 @@ impl InstallationFiles {
             let (creating, chat) = match initialized {
                 Some((stage, chat)) => (Some(stage), Some(chat)),
                 None if managed => return Err(TransferError::Conflict),
-                None if own_folder => (Some(StagedFolder::create(staging)?), None),
+                None if own_folder => (Some(StagedFolder::create(&payload, staging)?), None),
                 None => (None, None),
             };
             let root = match &creating {
@@ -408,7 +437,6 @@ impl InstallationFiles {
                 creating,
                 chat,
                 installing_index: None,
-                removing_index: None,
                 inventory: digest,
                 files: BTreeMap::new(),
                 directories: BTreeMap::new(),
@@ -471,15 +499,24 @@ impl InstallationFiles {
                 {
                     return Err(TransferError::Conflict);
                 }
-                self.receipt.index = Some(facts);
+                self.receipt.index = Some((facts, digest));
             }
             HeldFolder::open(&record)?.flush(&record)?;
             self.receipt.write(&self.receipt_path, &self.payload)?;
         }
-        if self.receipt.removing_index.is_some() && abort {
-            return self.remove_index(&record, &path);
+        // A retry can find either name of a retiring index, or neither after
+        // unlink. Keep the prepared receipt identical to the durable checkpoint.
+        if abort && let Some((facts, digest)) = &self.receipt.index {
+            if current.is_some() && objects::index(git, &self.target).await? != listing {
+                return Err(TransferError::Conflict);
+            }
+            owner.require_record(&record).await?;
+            owner.registration.require_checkout(&self.target)?;
+            self.payload.check()?;
+            journal::remove_file(&CopyRoot::open(&record)?, &path, *facts, digest)?;
+            return Ok(());
         }
-        if current != self.receipt.index || self.receipt.removing_index.is_some() {
+        if current != self.receipt.index.as_ref().map(|(facts, _)| *facts) {
             return Err(TransferError::Conflict);
         }
         if current.is_none() {
@@ -505,33 +542,7 @@ impl InstallationFiles {
         if objects::index(git, &self.target).await? != listing {
             return Err(TransferError::Conflict);
         }
-        if abort && let Some(facts) = current {
-            owner.require_record(&record).await?;
-            owner.registration.require_checkout(&self.target)?;
-            let (file, opened) =
-                files::open(&record, Path::new(INDEX_FILE_NAME))?.ok_or(TransferError::Conflict)?;
-            if opened != facts {
-                return Err(TransferError::Conflict);
-            }
-            self.receipt.removing_index = Some(files::digest(file, facts)?);
-            self.receipt.write(&self.receipt_path, &self.payload)?;
-            return self.remove_index(&record, &path);
-        }
         Ok(())
-    }
-
-    fn remove_index(&mut self, record: &Path, path: &Path) -> Result<(), TransferError> {
-        self.payload.check()?;
-        let facts = self.receipt.index.ok_or(TransferError::Invalid)?;
-        let digest = self
-            .receipt
-            .removing_index
-            .as_ref()
-            .ok_or(TransferError::Invalid)?;
-        journal::remove_file(&CopyRoot::open(record)?, path, facts, digest)?;
-        self.receipt.index = None;
-        self.receipt.removing_index = None;
-        self.receipt.write(&self.receipt_path, &self.payload)
     }
 
     fn publish_index(
@@ -582,8 +593,12 @@ impl InstallationFiles {
         if link_facts(record, INDEX_FILE_NAME)? != Some(saved) {
             return Err(TransferError::Conflict);
         }
-        self.receipt.index = Some(saved);
-        self.receipt.installing_index = None;
+        let (_, digest) = self
+            .receipt
+            .installing_index
+            .take()
+            .ok_or(TransferError::Conflict)?;
+        self.receipt.index = Some((saved, digest));
         self.receipt.write(&self.receipt_path, &self.payload)
     }
 
@@ -802,11 +817,6 @@ impl InstallationFiles {
 
 impl Receipt {
     fn write(&self, path: &Path, payload: &WorkspacePayload) -> Result<(), TransferError> {
-        let bytes = serde_json::to_vec(self)?;
-        if bytes.len() > GIT_OUTPUT_MAX_BYTES {
-            return Err(TransferError::Unsupported);
-        }
-        payload.check()?;
         let local = path.parent().ok_or(TransferError::Invalid)?;
         let held = HeldFolder::open(local)?;
         let previous = held.open_isolated_file(local, Path::new(RECEIPT))?;
@@ -814,19 +824,7 @@ impl Receipt {
             Some((file, _)) => ConditionalWrite::Replace(file),
             None => ConditionalWrite::Create(0o600),
         };
-        write_and_flush_while(
-            path,
-            &bytes,
-            &held,
-            publication,
-            || {
-                payload.check()?;
-                Ok(true)
-            },
-            || !payload.cancel.is_cancelled(),
-        )
-        .map_err(io::Error::other)?
-        .ok_or(TransferError::Conflict)?;
+        write_record(payload, path, &held, self, publication)?;
         Ok(())
     }
 }

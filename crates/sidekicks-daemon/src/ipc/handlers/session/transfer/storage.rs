@@ -77,6 +77,7 @@ pub(super) enum Allocation {
         final_page: WriteStatement,
     },
     Recover(StoredTree),
+    Rollback(StoredTree),
 }
 
 impl SessionTransfers {
@@ -97,6 +98,7 @@ impl SessionTransfers {
             .map_err(internal)?;
         let mut writes = Vec::new();
         let mut absence = None;
+        let rollback = matches!(&allocation, Allocation::Rollback(_));
         let bytes = match allocation {
             Allocation::Capture if !op.incoming && previous.is_none() => transfer_space(0, 0, 0),
             Allocation::Receive {
@@ -129,7 +131,19 @@ impl SessionTransfers {
                 })
                 .await?
             }
-            Allocation::Capture | Allocation::Receive { .. } | Allocation::Recover(_) => {
+            Allocation::Rollback(missing)
+                if op.incoming
+                    && previous.is_some()
+                    && !missing.is_present()
+                    && matches!(op.phase, Phase::Canceled | Phase::Failed) =>
+            {
+                absence = Some(missing);
+                transfer_space(0, 0, 0)
+            }
+            Allocation::Capture
+            | Allocation::Receive { .. }
+            | Allocation::Recover(_)
+            | Allocation::Rollback(_) => {
                 return Err(changed());
             }
         };
@@ -189,16 +203,26 @@ impl SessionTransfers {
                 retired: false,
             };
             let encoded = serde_json::to_string(&storage).map_err(internal)?;
-            writes.push(statement(
+            // Recovery for rollback must never reopen an operation or disturb its
+            // verified inventory. Only a durable workspace checkpoint needs a new tree.
+            let update = if rollback {
+                "UPDATE session_transfers SET storage=?1, lost_generation=NULL
+                 WHERE id=?2 AND storage=?3 AND incoming=1 AND phase IN ('canceled','failed')
+                   AND EXISTS (SELECT 1 FROM session_transfer_blocks WHERE transfer_id=?2
+                     AND number=0 AND workspace_inventory IS NOT NULL)"
+            } else {
                 "UPDATE session_transfers SET storage=?, lost_generation=NULL, verified=0,
                     phase=CASE WHEN incoming=1 THEN 'sending' ELSE 'preparing' END
                  WHERE id=? AND storage IS ? AND
                     ((incoming=0 AND phase='preparing') OR
-                     (incoming=1 AND phase IN ('sending','checking')))",
+                     (incoming=1 AND phase IN ('sending','checking')))"
+            };
+            writes.push(statement(
+                update,
                 vec![encoded.into(), id.to_string().into(), previous.into()],
             ));
             ready()?;
-            if op.incoming {
+            if op.incoming && !rollback {
                 self.write(op.destination, writes).await?;
                 op.phase = Phase::Sending;
             } else {
@@ -269,20 +293,48 @@ impl SessionTransfers {
         let root = self
             .selected(op.plan.transfer_id, op.storage.clone().ok_or_else(changed)?)
             .await?;
-        if !root.is_present() {
-            if op.incoming {
-                return Err(internal(io::Error::from(io::ErrorKind::NotFound)));
-            }
-            // Never silently recapture a source after its immutable selection was sent.
+        if op.incoming || !root.is_present() {
             return Err(changed());
         }
-        if op.incoming {
-            Ok(root)
-        } else {
-            // Replaying a frozen source is a comparison only. A missing record
-            // may not be replaced with a fresh, unverified capture.
-            Ok(root.with_capture_space(Arc::new(|_| Err(io::ErrorKind::NotFound.into()))))
+        // Replaying a frozen source is a comparison only. A missing record
+        // may not be replaced with a fresh, unverified capture.
+        Ok(root.with_capture_space(Arc::new(|_| Err(io::ErrorKind::NotFound.into()))))
+    }
+
+    pub(super) async fn rollback_storage(
+        &self,
+        op: &mut Operation,
+    ) -> Result<Option<StoredTree>, HandlerError> {
+        let id = op.plan.transfer_id;
+        let root = self
+            .selected(id, op.storage.clone().ok_or_else(changed)?)
+            .await?;
+        let checkpoint = self
+            .read(move |db| {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session_transfer_blocks
+                   WHERE transfer_id=? AND number=0 AND workspace_receipt IS NOT NULL)",
+                    [id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .await?;
+        if !checkpoint || (op.plan.project_id.is_some() && op.plan.files.is_none()) {
+            // A partial delivery can have no first page or workspace at all.
+            return Ok(root.is_present().then_some(root));
         }
+        let root = if root.is_present() {
+            // A terminal operation has already released its transfer reservation.
+            // Rehydrating missing metadata must respect other active uploads.
+            drop(self.admission.reserve_transfer(0).await.map_err(internal)?);
+            root
+        } else {
+            self.allocate(op, Allocation::Rollback(root), || Ok(()))
+                .await?
+        };
+        Ok(Some(
+            root.with_capture_space(self.admission.capture_space()),
+        ))
     }
 
     pub(super) async fn clear(&self, op: &Operation) -> Result<(), HandlerError> {

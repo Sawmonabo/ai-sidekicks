@@ -133,7 +133,7 @@ impl SessionTransfers {
     }
 
     async fn cleanup(&self, id: SessionTransferId, sweep: Sweep) -> Result<(), HandlerError> {
-        let Some(op) = self.operation(id).await? else {
+        let Some(mut op) = self.operation(id).await? else {
             return Ok(());
         };
         if op.incoming && matches!(op.phase, Phase::Sending | Phase::Checking) {
@@ -150,20 +150,16 @@ impl SessionTransfers {
                 // identity once per startup without repeating any publication cleanup.
                 return self.clear(&op).await;
             }
-            if op.incoming && op.phase != Phase::Complete {
-                match self.storage(&op).await {
-                    Ok(root) => self
-                        .forks
-                        .abort_transfer(&root, &op.plan, op.destination)
-                        .await
-                        .map_err(transfer_error)?,
-                    // Deletion may have landed just before the receipt write was interrupted.
-                    Err(HandlerError::Internal(error))
-                        if error
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
-                    Err(error) => return Err(error),
-                }
+            if op.incoming
+                && op.phase != Phase::Complete
+                && let Some(root) = self.rollback_storage(&mut op).await?
+            {
+                // Keep both the operation identity and its checkpoint until the workspace
+                // owner confirms rollback, including after a previous interrupted cleanup.
+                self.forks
+                    .abort_transfer(&root, &op.plan, op.destination)
+                    .await
+                    .map_err(transfer_error)?;
             }
             self.clear(&op).await?;
         }

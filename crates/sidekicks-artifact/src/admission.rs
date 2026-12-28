@@ -32,6 +32,8 @@ struct Captures {
     available: u64,
     pending: u64,
     since_read: u64,
+    overlap: u64,
+    reserved: u64,
 }
 
 struct CaptureWrite {
@@ -102,8 +104,22 @@ impl UploadAdmission {
     /// admission lock across a Git call, a provider read or an attachment copy.
     pub fn capture_space(&self) -> CaptureSpace {
         let ledger = Arc::clone(&self.captures);
+        let spool = self.spool.clone();
+        let read_volume_free_bytes = self.read_volume_free_bytes;
         Arc::new(move |bytes| {
             let mut space = lock(&ledger);
+            // A competing admission may have seen both an outstanding copy and
+            // its bytes already on disk. Reclaim only that possible double charge,
+            // only against fresh free space, and still cover every pending write.
+            if bytes > space.available && space.overlap != 0 {
+                spool.verify()?;
+                let free = read_volume_free_bytes(spool.path())?
+                    .saturating_sub(space.reserved)
+                    .saturating_sub(space.pending);
+                let reclaimed = free.saturating_sub(space.available).min(space.overlap);
+                space.available += reclaimed;
+                space.overlap -= reclaimed;
+            }
             space.available = space
                 .available
                 .checked_sub(bytes)
@@ -225,21 +241,22 @@ impl UploadAdmission {
         #[cfg(test)]
         self.pause.pass().await;
         let mut space = lock(&self.captures);
-        let room = available_bytes.checked_sub(
-            reserved_bytes
-                .saturating_add(pending)
-                .saturating_add(space.since_read),
-        );
-        space.available = room.unwrap_or_default();
+        let overlap = pending.saturating_add(space.since_read);
+        let room = available_bytes.checked_sub(reserved_bytes.saturating_add(overlap));
         if declared_size_bytes > available_bytes {
             return Err(artifact_too_large_for_volume(file_name, available_bytes).into());
         }
-        if (is_new && open_count >= MAX_ACTIVE_INGEST_STREAMS)
-            || room.is_none_or(|room| declared_size_bytes > room)
-        {
+        if is_new && open_count >= MAX_ACTIVE_INGEST_STREAMS {
             return Err(ingest_capacity_exhausted().into());
         }
-        space.available -= declared_size_bytes;
+        let Some(remaining) = room.and_then(|free| free.checked_sub(declared_size_bytes)) else {
+            return Err(ingest_capacity_exhausted().into());
+        };
+        // A declined admission acquired no space and cannot reduce a capture's
+        // previously admitted allowance.
+        space.available = remaining;
+        space.overlap = overlap;
+        space.reserved = reserved_bytes + declared_size_bytes;
         Ok(())
     }
 

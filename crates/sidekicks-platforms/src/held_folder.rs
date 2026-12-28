@@ -207,6 +207,32 @@ impl HeldFolder {
         remove_held_folder(self, path, FolderRemoval::EmptyOnly)
     }
 
+    /// Check a parent before installing children that might need removal
+    /// after interruption. POSIX claims rely on exclusive write access to
+    /// the parent. Windows uses deletion through the selected handle.
+    pub fn require_retirement_access(&self, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        crate::posix::private_folder::verify_record_access(&self.folder)?;
+        self.require_named_entry(path)
+    }
+
+    /// A newly generated folder may inherit write access from the process
+    /// umask. Remove only those grants before accepting the folder for rollback.
+    /// Fail on a changed entry, another owner or remaining unsafe grants.
+    pub fn restrict_generated_folder(&self, path: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let mut permissions = self.folder.metadata()?.permissions();
+            if permissions.mode() & 0o022 != 0 {
+                permissions.set_mode(permissions.mode() & !0o022);
+                self.set_permissions(path, permissions)?;
+            }
+        }
+        self.require_retirement_access(path)
+    }
+
     /// Remove a selected empty child without creating a retirement directory
     /// in a parent that must itself be removed on retry. Refuse an unsafe
     /// parent, a changed entry or any contents.

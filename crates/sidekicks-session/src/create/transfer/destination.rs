@@ -291,7 +291,8 @@ impl SessionForks {
             .destination_workspace(root, plan, session, cancel)
             .await?;
         if !checked {
-            self.save_checkpoint(root, plan).await?;
+            self.save_checkpoint(root, plan, workspace.tree.is_some())
+                .await?;
         }
         if previous
             .as_ref()

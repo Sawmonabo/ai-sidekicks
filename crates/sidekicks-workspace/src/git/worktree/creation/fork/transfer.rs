@@ -108,20 +108,8 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 tree: None,
             });
         };
-        require_repository(git, &mount).await?;
-        transfer::install(
-            git,
-            place.as_ref(),
-            payload,
-            root,
-            Installation::Objects,
-            false,
-        )
-        .await?;
-        require_repository(git, &mount).await?;
-        payload.check()?;
         let pending = self
-            .transfer_tree(mount, session_id, transfer_id, head, false)
+            .transfer_tree(mount, session_id, transfer_id, head, Some(payload))
             .await?
             .ok_or(TransferError::Conflict)?;
         pending.transfer_files(git, payload, false).await?;
@@ -158,7 +146,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             return Ok(());
         };
         let Some(pending) = self
-            .transfer_tree(mount, session_id, transfer_id, head, true)
+            .transfer_tree(mount, session_id, transfer_id, head, None)
             .await?
         else {
             return Ok(());
@@ -182,13 +170,35 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         Ok(selected)
     }
 
+    async fn import_transfer(
+        &self,
+        mount: &AttachedMountRow,
+        payload: &WorkspacePayload,
+        folder: std::path::PathBuf,
+    ) -> Result<(), TransferError> {
+        let git = &self.deps.git;
+        require_repository(git, mount).await?;
+        transfer::install(
+            git,
+            mount.place.as_ref(),
+            payload,
+            Path::new(mount.canonical_root.as_str()),
+            Installation::Objects(folder),
+            false,
+        )
+        .await?;
+        require_repository(git, mount).await?;
+        payload.check()?;
+        Ok(())
+    }
+
     async fn transfer_tree(
         &self,
         mount: AttachedMountRow,
         session_id: SessionId,
         transfer_id: SessionTransferId,
         head: GitObjectId,
-        abort: bool,
+        payload: Option<&WorkspacePayload>,
     ) -> Result<Option<ForkWorktree>, TransferError> {
         let id = WorktreeId::new(transfer_id.text().as_str()).map_err(io::Error::other)?;
         let base_ref = GitRefName::new(head.as_str().to_owned()).map_err(io::Error::other)?;
@@ -214,7 +224,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 {
                     return Err(TransferError::Conflict);
                 }
-                if abort && row.state == WorktreeState::Failed {
+                if payload.is_none() && row.state == WorktreeState::Failed {
                     return Ok(None);
                 }
                 if row.state != WorktreeState::Creating {
@@ -243,13 +253,22 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                     .write(vec![tree.write(CreationWrite::Rollback, &id, &mount)])
                     .await
                     .map_err(io::Error::other)?;
+                if let Some(payload) = payload {
+                    self.import_transfer(&mount, payload, tree.name.folder_path.clone())
+                        .await?;
+                }
                 tree
             }
             Err(WorktreeServiceError::Refused(WorktreeRefusal::NotFound { .. })) => {
-                if abort {
+                let Some(payload) = payload else {
                     return Ok(None);
-                }
-                self.begin_tree(&input, &mount, &base_ref, None, true)
+                };
+                let plan = self.name_plan(&input, &mount).await?;
+                // Reserve enough bytes for every collision suffix the same
+                // plan could choose after the objects have been installed.
+                self.import_transfer(&mount, payload, plan.name_at(u32::MAX).folder_path)
+                    .await?;
+                self.begin_tree(&input, &mount, &base_ref, None, Some(plan))
                     .await?
             }
             Err(error) => return Err(error.into()),

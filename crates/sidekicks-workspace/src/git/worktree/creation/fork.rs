@@ -481,7 +481,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         let rules =
             CheckoutRules::before_add(&self.deps.git, &mount, base_ref.as_str(), paths).await;
         let tree = self
-            .begin_tree(&input, &mount, &base_ref, None, false)
+            .begin_tree(&input, &mount, &base_ref, None, None)
             .await?;
         let conversions = if tree.base.commit.as_str() == base_ref.as_str() {
             rules.before_setup(&self.deps.git, &mount, &tree).await

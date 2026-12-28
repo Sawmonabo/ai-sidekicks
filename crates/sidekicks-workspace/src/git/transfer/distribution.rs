@@ -84,17 +84,24 @@ pub(super) async fn capture(
                 payload.check()?;
                 return Ok(digest);
             }
-            CaptureStep::Reserve(bytes) if !stopped => match payload.reserve(bytes) {
-                Ok(hold) => {
-                    pending = Some(hold);
-                    stream.reply(&true).await?;
+            CaptureStep::Reserve(bytes) if !stopped => {
+                let owner = payload.clone();
+                let allowance = tokio::task::spawn_blocking(move || owner.reserve(bytes))
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|hold| hold);
+                match allowance {
+                    Ok(hold) => {
+                        pending = Some(hold);
+                        stream.reply(&true).await?;
+                    }
+                    Err(error) => {
+                        stream.reply(&false).await?;
+                        let _settled = stream.read_reply::<CaptureStep>().await;
+                        return Err(error.into());
+                    }
                 }
-                Err(error) => {
-                    stream.reply(&false).await?;
-                    let _settled = stream.read_reply::<CaptureStep>().await;
-                    return Err(error.into());
-                }
-            },
+            }
             CaptureStep::Reserve(_) => {}
         }
     }

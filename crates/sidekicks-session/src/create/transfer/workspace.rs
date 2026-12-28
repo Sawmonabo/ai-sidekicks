@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -13,6 +13,7 @@ use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::session::transfer::{SessionTransferMode, SessionTransferPlan};
+use sidekicks_platforms::file_facts_of;
 use sidekicks_store::data_folder::removal::StoredTree;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::session_place::read_session_place;
@@ -33,6 +34,46 @@ const PREPARING: &str = "preparing-workspace";
 // generation. A peer may supply neither a checkpoint nor any of its filenames.
 type Checkpoint = BTreeMap<String, String>;
 
+// A missing file can be recreated from local evidence. Refuse any divergence
+// or change of identity, including while reading the inventory or index.
+fn checkpoint_file(
+    root: &StoredTree,
+    name: &str,
+    saved: Option<&[u8]>,
+) -> Result<Option<Vec<u8>>, TransferError> {
+    let open = || {
+        root.held()?
+            .open_isolated_file(root.path(), Path::new(name))
+    };
+    let (file, facts) = match open()? {
+        Some(existing) => existing,
+        None => {
+            let Some(bytes) = saved else { return Ok(None) };
+            if bytes.len() > GIT_OUTPUT_MAX_BYTES {
+                return Err(files::too_large());
+            }
+            files::write_transfer_file(root, name, |output| {
+                output.write_all(bytes)?;
+                Ok(())
+            })?;
+            open()?.ok_or_else(changed)?
+        }
+    };
+    if facts.size > GIT_OUTPUT_MAX_BYTES as u64 {
+        return Err(files::too_large());
+    }
+    let mut bytes = Vec::with_capacity(facts.size as usize);
+    (&file).take(facts.size).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != facts.size
+        || saved.is_some_and(|expected| expected != bytes.as_slice())
+        || file_facts_of(&file)? != facts
+        || open()?.is_none_or(|(_, current)| current != facts)
+    {
+        return Err(changed());
+    }
+    Ok(Some(bytes))
+}
+
 fn checkpoint(root: &StoredTree, saved: Option<&Checkpoint>) -> Result<Checkpoint, TransferError> {
     let mut current = Checkpoint::new();
     for name in [
@@ -40,27 +81,14 @@ fn checkpoint(root: &StoredTree, saved: Option<&Checkpoint>) -> Result<Checkpoin
         transfer::WORKSPACE_RECEIPT,
         transfer::LFS_RECEIPT,
     ] {
-        match files::open(root, name) {
-            Ok(input) => {
-                let mut text = String::new();
-                input
-                    .take(GIT_OUTPUT_MAX_BYTES as u64 + 1)
-                    .read_to_string(&mut text)?;
-                if text.len() > GIT_OUTPUT_MAX_BYTES {
-                    return Err(files::too_large());
-                }
-                current.insert(name.to_owned(), text);
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if let Some(text) = saved.and_then(|records| records.get(name)) {
-                    files::write_transfer_file(root, name, |file| {
-                        file.write_all(text.as_bytes())?;
-                        Ok(())
-                    })?;
-                    current.insert(name.to_owned(), text.clone());
-                }
-            }
-            Err(error) => return Err(error.into()),
+        let expected = saved
+            .and_then(|records| records.get(name))
+            .map(String::as_bytes);
+        if let Some(bytes) = checkpoint_file(root, name, expected)? {
+            current.insert(
+                name.to_owned(),
+                String::from_utf8(bytes).map_err(io::Error::other)?,
+            );
         }
     }
     root.verify()?;
@@ -68,6 +96,39 @@ fn checkpoint(root: &StoredTree, saved: Option<&Checkpoint>) -> Result<Checkpoin
         return Err(changed());
     }
     Ok(current)
+}
+
+struct RollbackFiles {
+    inventory: Vec<u8>,
+    index: Option<Vec<u8>>,
+}
+
+impl RollbackFiles {
+    fn read(root: &StoredTree) -> Result<Self, TransferError> {
+        let workspace = root.descendant(&root.path().join("workspace"))?;
+        Ok(Self {
+            inventory: checkpoint_file(&workspace, transfer::INVENTORY, None)?
+                .ok_or_else(changed)?,
+            index: checkpoint_file(&workspace, transfer::INDEX, None)?,
+        })
+    }
+
+    fn restore(self, root: &StoredTree) -> Result<(), TransferError> {
+        let workspace = root.descendant(&root.path().join("workspace"))?;
+        let workspace = if workspace.is_present() {
+            workspace
+        } else {
+            root.create_private_child("workspace".as_ref())?
+        };
+        checkpoint_file(&workspace, transfer::INVENTORY, Some(&self.inventory))?
+            .ok_or_else(changed)?;
+        let current = checkpoint_file(&workspace, transfer::INDEX, self.index.as_deref())?;
+        if current.is_some() != self.index.is_some() {
+            return Err(changed());
+        }
+        workspace.flush_ancestry()?;
+        Ok(())
+    }
 }
 
 impl SessionForks {
@@ -82,8 +143,8 @@ impl SessionForks {
             .reads
             .read(ReadLength::Long, move |db| {
                 Ok::<_, TransferError>(db.query_row(
-                    "SELECT workspace_receipt FROM session_transfer_blocks
-                 WHERE transfer_id=? AND number=0",
+                    "SELECT (SELECT workspace_receipt FROM session_transfer_blocks
+                     WHERE transfer_id=? AND number=0)",
                     [id.to_string()],
                     |row| row.get(0),
                 )?)
@@ -103,10 +164,11 @@ impl SessionForks {
         &self,
         root: &StoredTree,
         plan: &SessionTransferPlan,
+        checkout: bool,
     ) -> Result<(), TransferError> {
         let owner = root.clone();
         let files_selected = plan.project_id.is_none() || plan.files.is_some();
-        let encoded = tokio::task::spawn_blocking(move || {
+        let (encoded, inventory, index) = tokio::task::spawn_blocking(move || {
             let records = checkpoint(&owner, None)?;
             if records.contains_key(PREPARING) != files_selected
                 || records.contains_key(transfer::WORKSPACE_RECEIPT) != files_selected
@@ -114,7 +176,16 @@ impl SessionForks {
             {
                 return Err(changed());
             }
-            Ok::<_, TransferError>(serde_json::to_string(&records)?)
+            let (inventory, index) = if files_selected {
+                let files = RollbackFiles::read(&owner)?;
+                if files.index.is_some() != checkout {
+                    return Err(changed());
+                }
+                (Some(files.inventory), files.index)
+            } else {
+                (None, None)
+            };
+            Ok::<_, TransferError>((serde_json::to_string(&records)?, inventory, index))
         })
         .await
         .map_err(io::Error::other)??;
@@ -122,13 +193,16 @@ impl SessionForks {
             .writer
             .write(vec![WriteStatement {
                 sql: Cow::Borrowed(
-                    "UPDATE session_transfer_blocks SET workspace_receipt=?1
-                 WHERE transfer_id=?2 AND number=0 AND workspace_receipt IS NULL
-                   AND EXISTS (SELECT 1 FROM session_transfers WHERE id=?2
+                    "UPDATE session_transfer_blocks SET workspace_receipt=?1,
+                     workspace_inventory=?2, workspace_index=?3
+                 WHERE transfer_id=?4 AND number=0 AND workspace_receipt IS NULL
+                   AND EXISTS (SELECT 1 FROM session_transfers WHERE id=?4
                        AND incoming=1 AND phase IN ('sending','checking'))",
                 ),
                 bindings: StatementBindings::Positional(vec![
                     encoded.into(),
+                    inventory.into(),
+                    index.into(),
                     plan.transfer_id.to_string().into(),
                 ]),
                 expected_row_count: Some(1),
@@ -324,8 +398,37 @@ impl SessionForks {
         if !plan.matches_destination(session) {
             return Err(changed());
         }
+        let verified = self.restore_checkpoint(root, plan).await?;
         if !files::marked(root, PREPARING).await? {
+            if (verified && (plan.project_id.is_none() || plan.files.is_some()))
+                || files::marked(root, transfer::WORKSPACE_RECEIPT).await?
+            {
+                return Err(changed());
+            }
             return Ok(());
+        }
+        if verified {
+            // A completed preparation requires no source payload for rollback.
+            // Reconstruct just the saved listing and inventory, never working files.
+            let id = plan.transfer_id;
+            let owner = root.clone();
+            self.creation
+                .reads
+                .read(ReadLength::Long, move |db| {
+                    let files = db.query_row(
+                        "SELECT workspace_inventory, workspace_index FROM session_transfer_blocks
+                     WHERE transfer_id=? AND number=0 AND workspace_receipt IS NOT NULL",
+                        [id.to_string()],
+                        |row| {
+                            Ok(RollbackFiles {
+                                inventory: row.get(0)?,
+                                index: row.get(1)?,
+                            })
+                        },
+                    )?;
+                    files.restore(&owner)
+                })
+                .await?;
         }
         let payload = WorkspacePayload::new(
             root.descendant(&root.path().join("workspace"))?,

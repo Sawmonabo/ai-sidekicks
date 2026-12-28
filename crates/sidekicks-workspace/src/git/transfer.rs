@@ -41,8 +41,10 @@ pub const WORKSPACE_RECEIPT: &str = restore::RECEIPT;
 /// Additional local ancestry proof for a workspace installing LFS objects.
 pub const LFS_RECEIPT: &str = restore::LFS_ROOT;
 
-const INVENTORY: &str = "inventory";
-const INDEX: &str = "index";
+/// Verified directory and document listing retained for interrupted rollback.
+pub const INVENTORY: &str = "inventory";
+/// Portable index listing used when checking or undoing a prepared Git tree.
+pub const INDEX: &str = "index";
 const PACK: &str = "history.pack";
 
 /// The location to publish with the session. Append the Git binding before its workspace.
@@ -131,7 +133,7 @@ enum Content {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Installation {
     /// Verify and retain Git objects before reserving a tree.
-    Objects,
+    Objects(PathBuf),
     /// Materialize a reserved Git worktree.
     Checkout(Box<RegisteredWorktree>),
     /// Create a fresh folder in a plain project.

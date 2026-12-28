@@ -350,7 +350,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
 
         let worktree_id = input.worktree_id;
         let tree = self
-            .begin_tree(&input, &mount, &base_ref, Some(&self.deps.events), false)
+            .begin_tree(&input, &mount, &base_ref, Some(&self.deps.events), None)
             .await?;
         let carried = match &input.carry_uncommitted_from {
             None => None,
@@ -472,11 +472,11 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         mount: &AttachedMountRow,
         base_ref: &GitRefName,
         events: Option<&WorktreeEventEmitter>,
-        transfer: bool,
+        transfer: Option<WorktreeNamePlan>,
     ) -> Result<MadeTree, WorktreeCreationError> {
         // Opened before git runs, so the card the tree's `worktree.created` names is already open.
         let worktree_id = input.worktree_id;
-        if !transfer {
+        if transfer.is_none() {
             self.deps.setup.begin(worktree_id);
         }
         let mut row = CreatingRow::new(&self.deps.writer, events, input, base_ref);
@@ -558,8 +558,29 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         mount: &AttachedMountRow,
         base_ref: &GitRefName,
         row: &mut CreatingRow<'_>,
-        transfer: bool,
+        transfer: Option<WorktreeNamePlan>,
     ) -> Result<MadeTree, WorktreeCreationError> {
+        let (plan, kind) = match transfer {
+            Some(plan) => (plan, free_name::AddKind::Transfer),
+            None => {
+                let kind = if matches!(input.name, WorktreeNameRequest::ExistingBranch(_)) {
+                    free_name::AddKind::Existing
+                } else {
+                    free_name::AddKind::New
+                };
+                (self.name_plan(input, mount).await?, kind)
+            }
+        };
+        self.name_walk(mount)
+            .make_tree_at_first_free_name(&plan, input.on_collision, base_ref, row, kind)
+            .await
+    }
+
+    async fn name_plan(
+        &self,
+        input: &CreateWorktreeInput,
+        mount: &AttachedMountRow,
+    ) -> Result<WorktreeNamePlan, WorktreeCreationError> {
         let base = self
             .deps
             .naming
@@ -570,7 +591,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 &input.session_id,
             )
             .await?;
-        let plan = match &input.name {
+        Ok(match &input.name {
             WorktreeNameRequest::ExistingBranch(branch) => {
                 WorktreeNamePlan::for_branch_name(base, branch.as_str())
             }
@@ -578,17 +599,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             WorktreeNameRequest::BranchName(branch_name) => {
                 WorktreeNamePlan::for_branch_name(base, branch_name)
             }
-        };
-        let kind = if transfer {
-            free_name::AddKind::Transfer
-        } else if matches!(input.name, WorktreeNameRequest::ExistingBranch(_)) {
-            free_name::AddKind::Existing
-        } else {
-            free_name::AddKind::New
-        };
-        self.name_walk(mount)
-            .make_tree_at_first_free_name(&plan, input.on_collision, base_ref, row, kind)
-            .await
+        })
     }
 
     // Checks again right before the stash for a run another session started while git made the

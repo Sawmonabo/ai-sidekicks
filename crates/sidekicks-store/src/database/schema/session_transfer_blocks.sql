@@ -11,6 +11,10 @@ CREATE TABLE session_transfer_blocks (
   -- from these exact receipts even after loss of its whole staging generation.
   workspace_receipt TEXT CHECK(workspace_receipt IS NULL OR
       (number=0 AND json_valid(workspace_receipt))),
+  -- Rollback must remain possible after the sender has retired its copy.
+  -- Retain only the verified inventory and Git listing, never the file bodies.
+  workspace_inventory BLOB CHECK(workspace_inventory IS NULL OR workspace_receipt IS NOT NULL),
+  workspace_index BLOB CHECK(workspace_index IS NULL OR workspace_inventory IS NOT NULL),
   activation_receipt TEXT CHECK(activation_receipt IS NULL OR
       (workspace_receipt IS NOT NULL AND json_valid(activation_receipt))),
   PRIMARY KEY (transfer_id, number)

@@ -9,16 +9,15 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::{
-    DirectoryIdentity, EntryIdentity, FileFacts, HeldFolder, create_new_file, file_facts_of,
-    file_mode_of, rename_without_replacing,
+    EntryIdentity, FileFacts, HeldFolder, create_new_file, file_facts_of, file_mode_of,
 };
 use sidekicks_std::file::clone_or_copy::CopyRoot;
 
 use super::{
     Content, GIT_OUTPUT_MAX_BYTES, InstallationFiles, Inventory, TransferError, WorkspacePayload,
     files,
+    stage::{self, StagedFolder},
 };
 
 const LOG: &str = "workspace-progress";
@@ -36,9 +35,9 @@ pub(super) fn preflight(
     chat: bool,
 ) -> Result<(), TransferError> {
     // Includes map separators, a full-width serialized FileFacts or directory
-    // generation (including its 32-byte handle), and publication framing.
+    // and parent generations (including 32-byte handles), and framing.
     const FILE: usize = 288;
-    const DIRECTORY: usize = 448;
+    const DIRECTORY: usize = 832;
     // Two absolute names, the stage suffix, root, inventory and index proofs.
     let stage = serde_json::to_vec(target)?.len() + 64;
     let mut used = 4096 + 2 * stage + if chat { CHAT_LIMIT } else { 0 };
@@ -77,80 +76,6 @@ pub(super) fn preflight(
 enum Publication {
     File(FilesystemPath, EntryIdentity, u32),
     Folder(PathBuf, StagedFolder),
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct StagedFolder {
-    pub(super) path: PathBuf,
-    pub(super) identity: DirectoryIdentity,
-}
-
-impl StagedFolder {
-    pub(super) fn create(parent: &Path) -> io::Result<Self> {
-        let held = HeldFolder::open(parent)?;
-        let name = format!(".incoming-{}", mint_uuid_v7());
-        let path = parent.join(&name);
-        // Rollback claims require an owner-controlled directory even on
-        // systems where ordinary directory creation allows group writes.
-        let child = held.create_held_private_child(parent, name.as_ref())?;
-        let identity = DirectoryIdentity::read(&path)?;
-        child.require_identity(&path, identity)?;
-        held.flush(parent)?;
-        Ok(Self { path, identity })
-    }
-
-    // The name in the receipt can point to either side of the atomic rename.
-    // Remove a canceled stage only when it is still our original empty directory.
-    pub(super) fn finish(
-        &self,
-        staging: &Path,
-        target: &Path,
-        abort: bool,
-        chat: Option<&super::chat::Repository>,
-    ) -> Result<bool, TransferError> {
-        let parent = target.parent().ok_or(TransferError::Invalid)?;
-        if self.path.parent() != Some(staging) {
-            return Err(TransferError::Conflict);
-        }
-        let root = CopyRoot::open(staging)?;
-        let source = root.folder(staging)?;
-        let destination = root.folder(parent)?;
-        if let Some(held) = root.folder_if_present(&self.path)? {
-            held.require_identity(&self.path, self.identity)?;
-            if abort {
-                if let Some(chat) = chat {
-                    chat.undo(&self.path)?;
-                }
-                held.remove_empty(&self.path)?;
-                source.flush(staging)?;
-                return Ok(false);
-            }
-            if let Some(chat) = chat {
-                chat.verify(&self.path)?;
-            }
-            for name in held.entry_names()? {
-                if chat.is_none() || name? != crate::git::GIT_ENTRY_NAME {
-                    return Err(TransferError::Conflict);
-                }
-            }
-            root.folder(&self.path)?
-                .require_identity(&self.path, self.identity)?;
-            destination.require_named_entry(parent)?;
-            rename_without_replacing(&self.path, target)?;
-        }
-        destination.flush(parent)?;
-        if staging != parent {
-            source.flush(staging)?;
-        }
-        let Some(held) = root.folder_if_present(target)? else {
-            if abort {
-                return Ok(false);
-            }
-            return Err(TransferError::Conflict);
-        };
-        held.require_identity(target, self.identity)?;
-        Ok(true)
-    }
 }
 
 pub(super) fn remove_file(
@@ -244,13 +169,14 @@ impl InstallationFiles {
             self.root
                 .folder(directory.parent().ok_or(TransferError::Invalid)?)?;
             let staging = self.target.parent().ok_or(TransferError::Invalid)?;
-            let stage = StagedFolder::create(staging)?;
+            let stage = StagedFolder::create(&self.payload, staging)?;
             self.journal.append(
                 local,
                 &Publication::Folder(directory.to_owned(), stage.clone()),
             )?;
             self.payload.check()?;
             stage.finish(staging, directory, false, None)?;
+            stage::settle(&self.payload, staging)?;
             self.receipt
                 .directories
                 .insert(directory.to_owned(), stage.identity);
