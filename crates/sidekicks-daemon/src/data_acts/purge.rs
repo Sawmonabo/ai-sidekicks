@@ -92,7 +92,7 @@ use sidekicks_store::database::schema::session_directory::read_session_state;
 use sidekicks_store::database::wal_truncation::WriteAheadLogTruncation;
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::{
-    EventAppendError, EventLogAppendOptions, EventLogService,
+    EventAppendError, EventLogAppendOptions, EventLogService, SessionAppendRefusal,
 };
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
 use sidekicks_store::events::session::appender::{
@@ -107,10 +107,10 @@ use sidekicks_workspace::repo::mount::service::held_folders::HeldManagedFolder;
 
 use crate::daemon::process::DAEMON_STOP_DRAIN_BOUND;
 use crate::data_acts::purge::rows::{
-    FOLDER_GUARDS_START_INDEX, HAND_OFF_GUARD_INDEX, MARK_INDEX, MARKED_GUARD_INDEX, PurgeCaller,
-    PurgeReadError, PurgedRow, UPPER_BOUND_GUARD_INDEX, gone_worktree_ids, mark_statements,
-    read_gone_worktree_candidates, read_purge_targets, read_range_and_links,
-    session_deletion_statements,
+    FOLDER_GUARDS_START_INDEX, HAND_OFF_GUARD_INDEX, MARK_INDEX, MARKED_GUARD_INDEX,
+    OWNERSHIP_GUARD_INDEX, PurgeCaller, PurgeReadError, PurgedRow, UPPER_BOUND_GUARD_INDEX,
+    gone_worktree_ids, mark_statements, read_gone_worktree_candidates, read_purge_targets,
+    read_range_and_links, session_deletion_statements,
 };
 use crate::plan_verdict::resolve::hand_off_unfinished;
 
@@ -120,6 +120,9 @@ pub(crate) mod rows;
 /// every row, though files already deleted stay gone, and purging it again finishes it.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SessionPurgeError {
+    /// The transfer needs the retained history on this computer.
+    #[error(transparent)]
+    ReadOnly(DomainError),
     /// The other session could not be told a message was not delivered.
     #[error(transparent)]
     Messages(#[from] crate::orchestration::session_messages::send::SessionSendError),
@@ -568,6 +571,11 @@ impl SessionPurge {
                 .await
             {
                 Ok(_) => Ok(PurgedRow::Marked),
+                Err(error) if error.refused_statement_index() == Some(OWNERSHIP_GUARD_INDEX) => {
+                    Err(SessionPurgeError::ReadOnly(
+                        SessionAppendRefusal::ReadOnly.into(),
+                    ))
+                }
                 Err(error) if error.refused_statement_index() == Some(HAND_OFF_GUARD_INDEX) => {
                     let Some((fresh, step)) = self
                         .deps
@@ -743,9 +751,10 @@ impl SessionDeletePurge for SessionPurge {
                 .expect("a purge answers one outcome for each session id it was given");
             match outcome {
                 SessionPurgeOutcome::Removed => Ok(()),
-                SessionPurgeOutcome::Refused(SessionPurgeError::HandOffUnfinished(refusal)) => {
-                    Err(SessionDeletePurgeError::Refused(refusal))
-                }
+                SessionPurgeOutcome::Refused(
+                    SessionPurgeError::HandOffUnfinished(refusal)
+                    | SessionPurgeError::ReadOnly(refusal),
+                ) => Err(SessionDeletePurgeError::Refused(refusal)),
                 SessionPurgeOutcome::Refused(SessionPurgeError::NotMarkable { .. }) => {
                     Err(SessionDeletePurgeError::NotDeletable)
                 }

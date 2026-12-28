@@ -46,6 +46,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 use sidekicks_store::events::projection::SessionProjection as _;
+use sidekicks_store::events::session::ownership::writable_statement;
 use sidekicks_workflow::runs::deletion::workflow_run_deletion_statements;
 use sidekicks_workspace::folder::canonical_path::folder_key;
 use sidekicks_workspace::folder::usage::earliest_live_holder_sql;
@@ -59,12 +60,14 @@ use sidekicks_workspace::repo::mount::service::held_folders::{
 /// The statements the purge's reads prepare, counted into the read pool's statement capacity.
 pub(crate) const SESSION_PURGE_STATEMENT_CAPACITY: usize = 9;
 
-/// The position of the guard that no hand-off of a plan the session made waits on its seed, in the
-/// mark's write.
-pub(super) const HAND_OFF_GUARD_INDEX: usize = 0;
+/// The mark first checks ownership, including for a damaged session with no row.
+pub(super) const OWNERSHIP_GUARD_INDEX: usize = 0;
+
+/// The guard that no hand-off of a plan the session made waits on its seed.
+pub(super) const HAND_OFF_GUARD_INDEX: usize = 1;
 
 /// The position of the mark itself, in the mark's write.
-pub(super) const MARK_INDEX: usize = 1;
+pub(super) const MARK_INDEX: usize = 2;
 
 /// The position of the guard that the session is still marked for purging, or still has no row, in
 /// the delete's write.
@@ -296,6 +299,7 @@ const DELETES_THROUGH_SESSION_ROW: &[&str] = &[
     "DELETE FROM session_kept_schedules WHERE session_id = @sessionId",
     "DELETE FROM session_review_notes WHERE session_id = @sessionId",
     "DELETE FROM session_git_actions WHERE session_id = @sessionId",
+    "DELETE FROM session_request_links WHERE session_id = @sessionId",
     "DELETE FROM session_review_submissions WHERE session_id = @sessionId",
     "DELETE FROM cloud_tasks WHERE session_id = @sessionId",
     "DELETE FROM cloud_submissions WHERE session_id = @sessionId",
@@ -473,7 +477,7 @@ pub(crate) enum PurgeReadError {
 /// linked to.
 pub(super) type RangeAndLinks = (Option<(i64, i64)>, Vec<SessionId>);
 
-/// The mark's write: its hand-off guard, refused while a hand-off of a plan the session made has no
+/// The mark checks ownership and refuses while a hand-off of a plan the session made has no
 /// queue item for its seed, then the mark, which moves the session to `purgeRequested` from one of
 /// the states `caller` purges and while the caller's condition holds, one row expected, so a
 /// session in any other state, or none, refuses the write.
@@ -488,6 +492,7 @@ pub(super) fn mark_statements(session_id: SessionId, caller: PurgeCaller) -> Vec
         .mark_condition()
         .map_or_else(String::new, |condition| format!(" AND {condition}"));
     vec![
+        writable_statement(session_id),
         WriteStatement {
             sql: Cow::Borrowed(HAND_OFF_GUARD_SQL.as_str()),
             bindings: StatementBindings::Named(vec![text_binding(

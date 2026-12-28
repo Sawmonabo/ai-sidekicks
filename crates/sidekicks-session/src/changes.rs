@@ -1,8 +1,5 @@
-//! The changes made to one session: renames, archive, reactivate, close, pin and mute,
-//! and the naming pass's name for a session still unnamed. Each reads the session's facts, decides,
-//! and appends its event with a guard that those facts still hold, so a change that raced another
-//! is decided again on what landed. A change that finds the session already as it asks appends
-//! nothing; a closed session, or one being purged, takes no change.
+//! Session lifecycle, names and marks. Each append compares the facts it read
+//! and retries on a race. A closed or purging session takes no change.
 
 use std::error::Error;
 use std::sync::{Arc, LazyLock, Weak};
@@ -43,12 +40,13 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
-use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::log_service::{EventLogService, SessionAppendRefusal};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
+use sidekicks_store::events::session::ownership::{SESSION_WRITES, writable};
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::project::service::ForgottenProjectSessions;
 use tokio_util::task::TaskTracker;
@@ -421,15 +419,10 @@ impl SessionChanges {
         });
     }
 
-    /// Closes the session: ends its provider leg through each driver that ran one of its runs,
-    /// then appends `session.closed`, holding the transition lock across both, so no opening or
-    /// restart brings a process up in between; the session stays readable. One still
-    /// `provisioning`, whose create never finished, has no leg to end and is closed too, which the
-    /// activation's provisioning guard then refuses. Closing a closed session does nothing.
-    /// Refuses one being purged with `session.changeRefused`, and one with a run on a provider no
-    /// registered driver answers with `provider.notFound` before any leg is ended, so it never
-    /// reads closed while that provider may still run it. Fails with
-    /// [`SessionChangeError::Driver`] when a driver did not end its leg.
+    /// Ends every provider leg before appending `session.closed`, holding the transition lock
+    /// across both. An unfinished create can close too, preventing a later activation. Closing a
+    /// closed session does nothing. Refuses a transfer, a purge or an unknown provider before
+    /// ending any leg. Fails with [`SessionChangeError::Driver`] if a provider cannot close.
     pub async fn close(&self, session_id: SessionId) -> Result<(), SessionChangeError> {
         let _hold = self.lock.acquire(session_id).await;
         let facts = self.read_facts(session_id).await?;
@@ -643,6 +636,11 @@ async fn read_session_facts(
     pool.read(
         ReadLength::Short,
         move |reader| -> Result<_, SessionChangeError> {
+            if !writable(reader, session_id)? {
+                return Err(SessionChangeError::Refused(
+                    SessionAppendRefusal::ReadOnly.into(),
+                ));
+            }
             reader
                 .prepare_cached(&SELECT_FACTS_SQL)?
                 .query_row(
@@ -688,7 +686,9 @@ async fn push_current_name(
     session_id: SessionId,
 ) {
     let _hold = name_push_lock.acquire(session_id).await;
+    let _ownership = SESSION_WRITES.read(session_id).await;
     let (name, is_automatic) = match read_session_facts(pool, session_id).await {
+        Err(SessionChangeError::Refused(_)) => return,
         // A provider change may have overtaken a queued push. Never push it back.
         Ok(
             SessionFacts {

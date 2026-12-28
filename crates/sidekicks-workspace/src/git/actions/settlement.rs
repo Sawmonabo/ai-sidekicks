@@ -9,7 +9,7 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-use sidekicks_contracts::git::hosting::GitHostKind;
+use sidekicks_contracts::git::hosting::{ChangeRequestIdentity, GitHostKind};
 use sidekicks_contracts::git::local::GitSettledPayload;
 use sidekicks_contracts::git::shared::{ChangeRequestNumber, HostingAddress};
 use sidekicks_contracts::repo::mount::RepoMountId;
@@ -57,7 +57,10 @@ impl Settlement {
         request_url: HostingAddress,
         run_id: Option<RunId>,
     ) -> Self {
-        let url = request_url.0.as_str().to_owned();
+        let url = ChangeRequestIdentity::from_url(&request_url).map_or_else(
+            || request_url.0.as_str().to_owned(),
+            |id| id.url.0.as_str().to_owned(),
+        );
         Self::direct(
             session,
             GitSettledPayload::PullRequestOpened {
@@ -68,7 +71,7 @@ impl Settlement {
                 run_id,
             },
         )
-        .identified(mount, &["request", &url])
+        .identified(mount, &["request", session.text().as_str(), &url])
     }
 
     /// Correlate by the repository and actual update. A branch alone is shared by many acts.

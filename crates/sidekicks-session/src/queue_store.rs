@@ -164,7 +164,7 @@ static SESSION_TAKES_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
         &format!("'{}'", <&'static str>::from(PlanMessageKind::Seed)),
     );
     format!(
-        "SELECT 1 FROM sessions WHERE id = @session_id AND state NOT IN ({})
+        "SELECT 1 FROM sessions WHERE id = @session_id AND state NOT IN ({}) AND {}
            AND NOT EXISTS (
              SELECT 1 FROM session_hand_offs AS hand_off
               WHERE hand_off.session_id = @session_id
@@ -175,21 +175,24 @@ static SESSION_TAKES_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
                      AND item.client_idempotency_key = hand_off.client_idempotency_key
                      AND {seed}))))",
         *ENDED_SESSION_STATES_SQL,
+        sidekicks_store::events::session::ownership::writable_sql("@session_id"),
         seed_not_admitted_sql("hand_off"),
     )
 });
 
-// Only publicly addressed messages need the queue's recovery. A workflow owns its opening.
+// Recover publicly addressed messages only at the writable owner.
 static SESSIONS_WITH_UNSTARTED_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT DISTINCT queue_items.session_id
+        "SELECT pending.session_id FROM (SELECT queue_items.session_id
   FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
   WHERE queue_items.state = '{}' AND {PUBLIC_ITEM_SQL}
     AND runs.state IN ('{}', {})
-  UNION SELECT session_id FROM queue_limit_releases WHERE consumed=0",
+  UNION SELECT session_id FROM queue_limit_releases WHERE consumed=0) AS pending
+  WHERE {}",
         <&'static str>::from(QueueItemState::Queued),
         <&'static str>::from(RunState::Queued),
-        *RUN_TERMINAL_STATES_SQL
+        *RUN_TERMINAL_STATES_SQL,
+        sidekicks_store::events::session::ownership::writable_sql("pending.session_id"),
     )
 });
 

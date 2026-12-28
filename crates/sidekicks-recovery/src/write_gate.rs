@@ -5,7 +5,7 @@
 //! session can reach any, through a project, a mount, a workspace or a tree, so it waits for the
 //! whole pass. From then on, a session the pass is still rebuilding refuses the calls that name it,
 //! and so does a session whose history is damaged, except its own two recovery actions; every
-//! other session takes its writes.
+//! other session takes its writes unless it is frozen for a transfer.
 
 use std::fmt;
 use std::sync::Arc;
@@ -24,10 +24,14 @@ use sidekicks_contracts::method::Method;
 use sidekicks_contracts::provider::hook::ProviderHookCall;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionRecoveryContinue, SessionRecoveryDelete};
+use sidekicks_contracts::session::transfer::SessionTransferStart;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     Dispatch, DispatchError, HandlerContext, MethodRegistry, Reply, Request,
 };
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::events::log_service::SessionAppendRefusal;
+use sidekicks_store::events::session::ownership;
 
 use crate::session_write_refusal::refuse_call_naming_session;
 use crate::status::RecoveryStatusTracker;
@@ -56,6 +60,7 @@ pub struct RecoveryWriteGate {
     registry: Arc<MethodRegistry>,
     /// Answers, at each call, whether the daemon and the named session take writes.
     status: Arc<RecoveryStatusTracker>,
+    pool: Arc<DatabaseReadPool>,
 }
 
 /// The `sessionId` member of a call's params, read before the registry parses them: the last one
@@ -79,16 +84,18 @@ impl RecoveryWriteGate {
         next: Arc<dyn Dispatch>,
         registry: Arc<MethodRegistry>,
         status: Arc<RecoveryStatusTracker>,
+        pool: Arc<DatabaseReadPool>,
     ) -> Self {
         Self {
             next,
             registry,
             status,
+            pool,
         }
     }
 
-    /// The refusal of `request`, `None` when the gate takes it.
-    fn refusal_of(&self, request: &Request) -> Option<DomainError> {
+    /// Apply recovery first. Only locally executed mutations need a local ownership hold.
+    fn mutation(&self, request: &Request) -> Result<Option<SessionId>, DomainError> {
         let method = request.method.as_str();
         // A hook query can open an approval card and write its answer.
         let is_mutating = method == ProviderHookCall::DESCRIPTOR.method
@@ -97,18 +104,26 @@ impl RecoveryWriteGate {
                 .descriptor(method)
                 .is_some_and(|descriptor| descriptor.is_mutating);
         if !is_mutating || METHODS_TAKEN_WHILE_RECOVERING.contains(&method) {
-            return None;
+            return Ok(None);
         }
         let session_id = named_session(request.params.as_deref());
         if let Some(recovery) = self.status.read_daemon_write_refusal(session_id.is_some()) {
-            return Some(daemon_write_refused(method, recovery));
+            return Err(daemon_write_refused(method, recovery));
         }
         // Only the destination owns the named session. This service still
         // applies its health gate above to every routed mutation.
-        if request.machine_route.is_some() || METHODS_TAKEN_BY_A_DAMAGED_SESSION.contains(&method) {
-            return None;
+        if request.machine_route.is_some() {
+            return Ok(None);
         }
-        refuse_call_naming_session(&self.status, &session_id?, method).err()
+        let Some(session_id) = session_id else {
+            return Ok(None);
+        };
+        if !METHODS_TAKEN_BY_A_DAMAGED_SESSION.contains(&method) {
+            refuse_call_naming_session(&self.status, &session_id, method)?;
+        }
+        // Start takes the exclusive capture hold itself. Its retry must be able to read
+        // an operation already accepted, including after ownership has moved.
+        Ok((method != SessionTransferStart::DESCRIPTOR.method).then_some(session_id))
     }
 }
 
@@ -118,10 +133,23 @@ impl Dispatch for RecoveryWriteGate {
         request: Request,
         context: HandlerContext,
     ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
-        match self.refusal_of(&request) {
-            Some(refusal) => futures::future::ready(Err(DispatchError::Refused(refusal))).boxed(),
-            None => self.next.dispatch(request, context),
+        let session = match self.mutation(&request) {
+            Err(error) => {
+                return futures::future::ready(Err(DispatchError::Refused(error))).boxed();
+            }
+            Ok(None) => return self.next.dispatch(request, context),
+            Ok(Some(id)) => id,
+        };
+        let pool = Arc::clone(&self.pool);
+        let next = Arc::clone(&self.next);
+        async move {
+            let _hold = ownership::admit(&pool, session)
+                .await
+                .map_err(DispatchError::Internal)?
+                .ok_or_else(|| DispatchError::Refused(SessionAppendRefusal::ReadOnly.into()))?;
+            next.dispatch(request, context).await
         }
+        .boxed()
     }
 }
 
@@ -382,12 +410,22 @@ mod tests {
             SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
         let taken = Arc::new(Mutex::new(Vec::new()));
         let registry = Arc::new(registry());
+        let database = sidekicks_store::database::writer::test_file::TestDatabase::new(
+            sidekicks_store::database::schema::schema_parts(),
+        );
+        let _writer = database.opener()().expect("the database opens");
         let gate = RecoveryWriteGate::new(
             Arc::new(Next {
                 taken: Arc::clone(&taken),
             }),
             registry,
             Arc::new(tracker_at(stage, &session_id)),
+            Arc::new(
+                sidekicks_store::database::connection::read_pool::DatabaseReadPool::new(
+                    database.path(),
+                    1,
+                ),
+            ),
         );
         let call = match params {
             Params::Object => request(method, Some(&json!({ "sessionId": session_id }))),

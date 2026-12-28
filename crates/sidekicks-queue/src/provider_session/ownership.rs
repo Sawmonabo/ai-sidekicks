@@ -2,15 +2,45 @@
 //! A read may observe an independent writer without touching the running turn.
 
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::session::ownership::ConversationWriter;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::session_messages::{WriterRead, require_desktop_writer};
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::schema::session_directory::read_session_state;
+use sidekicks_store::events::log_service::SessionAppendRefusal;
+use sidekicks_store::events::session::ownership::writable;
 
 use super::ProviderSessions;
 use super::errors::ProviderSessionError;
 
 impl ProviderSessions {
+    /// Check under the transition hold, including after waiting to open or bind a process.
+    pub(super) async fn refuse_ended(
+        &self,
+        session_id: SessionId,
+    ) -> Result<(), ProviderSessionError> {
+        self.deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                require_local(&snapshot, session_id)?;
+                match read_session_state(&snapshot, &session_id)? {
+                    Some(SessionState::Closed) => Err(ProviderSessionError::Closed { session_id }),
+                    Some(SessionState::PurgeRequested) => {
+                        Err(ProviderSessionError::BeingDeleted { session_id })
+                    }
+                    Some(
+                        SessionState::Provisioning | SessionState::Active | SessionState::Archived,
+                    )
+                    | None => Ok(()),
+                }
+            })
+            .await
+    }
+
     /// Check the current writer. A new session with no resumable leg has no
     /// provider conversation another process can have taken over.
     /// Fails when the original binding or provider cannot be read.
@@ -40,6 +70,12 @@ impl ProviderSessions {
             .read_resume_source(session_id, self.opened_provider(session_id))
             .await?
         else {
+            self.deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    require_local(reader, session_id)
+                })
+                .await?;
             return Ok(ConversationWriter::Available);
         };
         self.prepare_leg(session_id, &leg, read).await
@@ -88,4 +124,15 @@ impl ProviderSessions {
         let writer = self.prepare_writer(session_id, read).await?;
         Ok(require_desktop_writer(session_id, writer)?)
     }
+}
+
+/// A saved provider leg can outlive local authority over its session.
+pub(super) fn require_local(
+    reader: &rusqlite::Connection,
+    session: SessionId,
+) -> Result<(), ProviderSessionError> {
+    if !writable(reader, session)? {
+        return Err(DomainError::from(SessionAppendRefusal::ReadOnly).into());
+    }
+    Ok(())
 }

@@ -491,6 +491,9 @@ impl RunQueue {
         let (reserved, staged) = self
             .pool
             .read(ReadLength::Short, move |reader| {
+                if !sidekicks_store::events::session::ownership::writable(reader, session_id)? {
+                    return Ok((reserved, None));
+                }
                 let staged = reserved.unclaimed(reader)?;
                 Ok::<_, QueueError>((reserved, staged))
             })

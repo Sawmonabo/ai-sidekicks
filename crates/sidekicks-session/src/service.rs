@@ -7,7 +7,6 @@
 //! is damaged, stop at its last good point. Each read borrows a connection from the daemon's read
 //! pool and runs on the blocking pool.
 
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
@@ -39,6 +38,7 @@ use sidekicks_contracts::transcript::run_facts::{FoldedThroughSequence, Transcri
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
@@ -48,6 +48,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::stored_column::{
     StoredJsonFault, closed_word, optional_text_column, place_column, text_column,
 };
+use sidekicks_store::events::session::ownership::local_owner_sql;
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, SessionEventFilter, SessionEventReads, SessionLogReadError,
     readable_event_sql, session_read_bound,
@@ -56,7 +57,6 @@ use sidekicks_store::events::session::read::{
 use crate::console_state::{
     read_session_call_voice, read_session_max_steps_per_turn, read_session_mode,
 };
-use crate::directory::lookups::session_exists;
 use crate::permission_level::{SessionPermission, read_session_permission};
 use crate::projector::{SessionRebuildError, rebuild_session};
 use crate::records::DaemonSessionRecord;
@@ -324,11 +324,24 @@ impl SessionService {
         self.block_cuts.forget_session_block_cuts(session_id);
     }
 
-    /// Resolve an address against the same directory row as `session.read`.
-    /// A database failure is distinct from an absent session.
+    /// Resolve a fresh address only on its current owner. A stale window can still read its row.
+    /// Fails if the local directory cannot be read.
+    pub fn holds_session_on(reader: &Connection, session_id: SessionId) -> rusqlite::Result<bool> {
+        static LOCAL: LazyLock<String> = LazyLock::new(|| {
+            format!(
+                "SELECT 1 FROM sessions WHERE id = ?1 AND {}",
+                local_owner_sql("?1")
+            )
+        });
+        reader
+            .prepare_cached(&LOCAL)?
+            .exists([session_id.text().as_str()])
+    }
+
+    /// Whether this service owns the address. Fails if the local directory cannot be read.
     pub async fn holds_session(&self, session_id: SessionId) -> Result<bool, SessionServiceError> {
         self.run_read(ReadLength::Short, move |reader, _| {
-            Ok(session_exists(reader, &session_id)?)
+            Ok(Self::holds_session_on(reader, session_id)?)
         })
         .await
     }

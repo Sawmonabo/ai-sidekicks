@@ -23,7 +23,6 @@ use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -56,7 +55,6 @@ use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
@@ -471,21 +469,6 @@ impl ProviderSessions {
             return Err(ProviderSessionError::daemon_stopping(session_id));
         }
         Ok(())
-    }
-
-    // Refuses, under the session's hold, a session that takes no process, binding or level: a
-    // closed one, or one being deleted.
-    async fn refuse_ended(&self, session_id: SessionId) -> Result<(), ProviderSessionError> {
-        match read_session_state_through::<ProviderSessionError>(&self.deps.pool, session_id)
-            .await?
-        {
-            Some(SessionState::Closed) => Err(ProviderSessionError::Closed { session_id }),
-            Some(SessionState::PurgeRequested) => {
-                Err(ProviderSessionError::BeingDeleted { session_id })
-            }
-            Some(SessionState::Provisioning | SessionState::Active | SessionState::Archived)
-            | None => Ok(()),
-        }
     }
 
     /// Forgets a closed session's provider session, whose process its close ended, with what the

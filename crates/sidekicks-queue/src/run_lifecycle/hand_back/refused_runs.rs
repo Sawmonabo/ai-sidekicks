@@ -37,7 +37,8 @@ static FAILED_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
           AND turn_run.parent_run_id IS NULL
         ORDER BY turn.sequence DESC LIMIT 1) AS completed
     FROM sessions) AS newest
-  WHERE newest.failed IS NOT NULL",
+  WHERE newest.failed IS NOT NULL AND {writable}",
+        writable = sidekicks_store::events::session::ownership::writable_sql("newest.id"),
         skipped = DAMAGED_EVENTS_SKIPPED_TYPE.as_str(),
         failed = SessionEventType::AgentRunFailed.as_str(),
         exceeded = SessionEventType::AgentRunContextWindowExceeded.as_str(),

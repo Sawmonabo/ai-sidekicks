@@ -209,17 +209,17 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
     ) -> Result<bool, ProviderSessionError> {
-        Ok(self
-            .deps
+        self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, RuntimeBindingStoreError>(
+                super::ownership::require_local(reader, session_id)?;
+                Ok::<_, ProviderSessionError>(
                     reader
                         .prepare_cached(PENDING)?
                         .exists([session_id.text().as_str()])?,
                 )
             })
-            .await?)
+            .await
     }
 
     async fn destination(&self, session_id: SessionId) -> Result<Option<Destination>, Failure> {

@@ -24,8 +24,8 @@ use sidekicks_store::database::statement::{
     StatementBindings, StatementResult, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
-use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
+use sidekicks_store::events::log_service::{EventAppendError, SessionAppendRefusal};
 use sidekicks_store::events::session::append_lock::{SESSION_APPEND_LOCK, SessionAppendHold};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
@@ -225,6 +225,10 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
                 Some(STORE_CHANGE_INDEX) => {
                     let mut updates = vec![statement(STORE_PENDING_WORKSPACE_SQL, None)];
                     updates.extend(guard);
+                    let ownership_index = updates.len();
+                    updates.push(
+                        sidekicks_store::events::session::ownership::writable_statement(session_id),
+                    );
                     // The refused append committed nothing. This eventless update is its
                     // own admission while we still hold the session append lock.
                     if cancel_before_queue
@@ -236,8 +240,15 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
                         ))
                         .into());
                     }
-                    self.writer.write(updates).await?;
-                    Ok(())
+                    match self.writer.write(updates).await {
+                        Ok(_) => Ok(()),
+                        Err(error) if error.refused_statement_index() == Some(ownership_index) => {
+                            Err(SessionWorkingFolderError::Refused(
+                                SessionAppendRefusal::ReadOnly.into(),
+                            ))
+                        }
+                        Err(error) => Err(error.into()),
+                    }
                 }
                 Some(_) | None => Err(SessionEventEmitError::from(error).into()),
             },

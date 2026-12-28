@@ -3,7 +3,9 @@
 use std::error::Error;
 
 use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
+use sidekicks_store::events::log_service::SessionAppendRefusal;
 use sidekicks_store::events::session::appender::SessionEventLinkage;
+use sidekicks_store::events::session::ownership;
 
 use super::{
     CheckedStart, RetriedRun, StartedNodeRun, WorkflowRunStart, WorkflowRunStartError,
@@ -23,6 +25,9 @@ impl WorkflowRunStarter {
         node_run: (Option<WorkflowNodeRun>, Option<StartedNodeRun>),
         session: Option<WorkflowSession<'_>>,
     ) -> Result<WorkflowStartOutcome, WorkflowRunStartError> {
+        let _hold = ownership::admit::<WorkflowRunStartError>(&self.pool, start.session_id)
+            .await?
+            .ok_or_else(|| WorkflowRunStartError::Refused(SessionAppendRefusal::ReadOnly.into()))?;
         let workflow_run_id = checked
             .fire
             .as_ref()

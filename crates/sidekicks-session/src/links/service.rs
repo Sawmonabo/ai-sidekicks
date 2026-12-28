@@ -18,6 +18,8 @@ use sidekicks_store::database::statement::{
     DATABASE_NOW_SQL, StatementBindings, StatementResult, WriteStatement, text_binding,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::events::log_service::SessionAppendRefusal;
+use sidekicks_store::events::session::ownership::writable_statement;
 
 use crate::directory::lookups::session_exists_statement;
 use crate::related::ranking::SessionRelatedRanking;
@@ -168,7 +170,7 @@ impl SessionLinkService {
         Ok(())
     }
 
-    // Runs `change_sql` in one write behind both sessions' existence guards.
+    // Check both sessions in the same write, including a target reached from a local owner.
     async fn write_for_pair(
         &self,
         request: &SessionLinkRequest,
@@ -188,6 +190,8 @@ impl SessionLinkService {
         let statements = vec![
             session_exists_statement(&request.session_id),
             session_exists_statement(&request.target_session_id),
+            writable_statement(request.session_id),
+            writable_statement(request.target_session_id),
             change,
         ];
         match self.writer.write(statements).await {
@@ -200,6 +204,10 @@ impl SessionLinkService {
                 statement_index: TARGET_GUARD_INDEX,
                 ..
             }) => Err(session_not_found(&request.target_session_id).into()),
+            Err(WriteError::Refused {
+                statement_index: 2 | 3,
+                ..
+            }) => Err(DomainError::from(SessionAppendRefusal::ReadOnly).into()),
             Err(error) => Err(error.into()),
         }
     }

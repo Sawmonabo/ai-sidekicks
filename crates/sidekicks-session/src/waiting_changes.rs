@@ -1,9 +1,10 @@
 //! The changes to a session's level and rules its provider process has not taken, a column of its
 //! `sessions` row: each list its driver reports is stored in the write of its
-//! `session.waitingChanges.changed`, and the daemon's start clears every list, each with its
+//! `session.waitingChanges.changed`, and the daemon's start clears each writable list with its
 //! event, since no process outlives the daemon.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::controls::events::{
@@ -18,11 +19,17 @@ use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
 };
+use sidekicks_store::events::session::ownership::writable_sql;
 
 const STORE_WAITING_CHANGES_SQL: &str =
     "UPDATE sessions SET waiting_changes = @waitingChanges WHERE id = @sessionId";
 
-const SELECT_WAITING_SQL: &str = "SELECT id FROM sessions WHERE waiting_changes <> '[]'";
+static SELECT_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT id FROM sessions WHERE waiting_changes <> '[]' AND {}",
+        writable_sql("sessions.id")
+    )
+});
 
 /// Why the start could not clear the lists the last processes left.
 #[derive(Debug, thiserror::Error)]
@@ -55,7 +62,7 @@ pub(crate) fn waiting_changes_change_statement(
     }
 }
 
-/// Clears every session's list, each in one write with the `session.waitingChanges.changed` that
+/// Clears each writable session's list in one write with the `session.waitingChanges.changed` that
 /// says none waits; run at the start before the socket serves or any process starts. Answers how
 /// many it cleared. Fails as the listing or a session's write fails, the sessions before it
 /// cleared.
@@ -67,7 +74,7 @@ pub async fn clear_waiting_changes(
         .read(ReadLength::Short, |reader| {
             Ok::<_, WaitingChangesClearError>(
                 reader
-                    .prepare_cached(SELECT_WAITING_SQL)?
+                    .prepare_cached(&SELECT_WAITING_SQL)?
                     .query_map([], |row| text_column(row, 0, |text| SessionId::new(&text)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?,
             )

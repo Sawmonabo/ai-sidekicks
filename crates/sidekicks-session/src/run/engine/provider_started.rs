@@ -311,6 +311,7 @@ impl RunEngine {
             return Ok(self.existing_continuation(run_id, run.state));
         }
         let continued = async {
+            let _ownership = self.admit_session(run.session_id).await?;
             let context = if run.reached_by == Some(ChildRunProvenance::ProviderSubagent) {
                 self.read_retained_context(run.session_id, run_id, run.state)
                     .await?

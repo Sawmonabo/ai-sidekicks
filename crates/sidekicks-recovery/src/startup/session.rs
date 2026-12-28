@@ -22,6 +22,7 @@ use sidekicks_session::interventions::store::InterruptedRequest;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::restart::read_has_own_stop;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::ownership::{SESSION_WRITES, writable};
 use tokio_util::sync::CancellationToken;
 
 use crate::divergence::RecoveryDecisionError;
@@ -67,6 +68,21 @@ impl StartupRecovery {
         }
         let status = &self.deps.status;
         status.mark_session_settling(&session_id);
+        // A late settle can race a transfer after the startup barrier has opened.
+        let _hold = SESSION_WRITES.read(session_id).await;
+        if !self
+            .deps
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                writable(reader, session_id).map_err(PassFailure::from)
+            })
+            .await?
+        {
+            if !is_under_stop {
+                status.mark_session_healthy(&session_id);
+            }
+            return Ok(None);
+        }
         self.deps
             .restart_settle
             .settle_interrupted(session_id, interrupted, None)

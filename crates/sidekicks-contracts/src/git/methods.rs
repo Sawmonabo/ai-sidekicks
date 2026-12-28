@@ -2,12 +2,18 @@
 //! Generate, and the hosting service's change requests, reviews, threads and check logs.
 
 use crate::git::hosting::{
-    ChangeRequestFrame, GitChangeRequestSubscribeRequest, GitCheckLogReadRequest,
-    GitCheckLogReadResponse, GitHostAddRequest, GitHostAddResponse, GitHostListResponse,
-    GitHostRemoveRequest, GitHostRemoveResponse, GitLabelListResponse, GitReviewRecoverRequest,
-    GitReviewSubmitRequest, GitReviewSubmitResponse, GitReviewThreadReplyRequest,
-    GitReviewThreadReplyResponse, GitReviewThreadResolveRequest, GitReviewThreadResolveResponse,
-    GitReviewerListRequest, GitReviewerListResponse, GitSessionRequest,
+    ChangeRequestDetail, ChangeRequestFrame, GitChangeRequestSubscribeRequest,
+    GitCheckLogReadRequest, GitCheckLogReadResponse, GitHostAddRequest, GitHostAddResponse,
+    GitHostListResponse, GitHostRemoveRequest, GitHostRemoveResponse, GitLabelListResponse,
+    GitReviewRecoverRequest, GitReviewSubmitRequest, GitReviewSubmitResponse,
+    GitReviewThreadReplyRequest, GitReviewThreadReplyResponse, GitReviewThreadResolveRequest,
+    GitReviewThreadResolveResponse, GitReviewerListRequest, GitReviewerListResponse,
+    GitSessionRequest,
+};
+use crate::git::links::{
+    ChangeRequestLink, GitChangeRequestConfigureRequest, GitChangeRequestLinkRequest,
+    GitChangeRequestLinksResponse, GitChangeRequestMergeRequest, GitChangeRequestSessionsRequest,
+    GitChangeRequestSessionsResponse, GitChangeRequestUnlinkRequest,
 };
 use crate::git::local::pages::{GitDiffPageRequest, GitDiffPageResponse};
 use crate::git::local::summary::{GitDiffSummaryRequest, GitDiffSummaryResponse};
@@ -131,13 +137,55 @@ methods! {
                 SystemInternalError,
             ],
         },
-        /// Follows the branch's change requests at one depth.
+        /// Read a session's stored requests without polling the host.
+        GitChangeRequestLinks = query "git.changeRequest.links" {
+            mutating: false,
+            params: GitSessionRequest,
+            result: GitChangeRequestLinksResponse,
+            refusals: [SessionNotFound, GitReadFailed],
+        },
+        /// Find sessions that link to a request.
+        GitChangeRequestSessions = query "git.changeRequest.sessions" {
+            mutating: false,
+            params: GitChangeRequestSessionsRequest,
+            result: GitChangeRequestSessionsResponse,
+            refusals: [GitReadFailed],
+        },
+        /// Add a verified link.
+        GitChangeRequestLink = mutation "git.changeRequest.link" {
+            mutating: true,
+            params: GitChangeRequestLinkRequest,
+            result: ChangeRequestLink,
+            refusals: [SessionNotFound, GitReadFailed, GitActionUnavailable],
+        },
+        /// Remove only one relationship.
+        GitChangeRequestUnlink = mutation "git.changeRequest.unlink" {
+            mutating: true,
+            params: GitChangeRequestUnlinkRequest,
+            result: EmptyPayload,
+            refusals: [SessionNotFound, GitReadFailed, GitActionUnavailable],
+        },
+        /// Save watch and cleanup preferences.
+        GitChangeRequestConfigure = mutation "git.changeRequest.configure" {
+            mutating: true,
+            params: GitChangeRequestConfigureRequest,
+            result: ChangeRequestLink,
+            refusals: [SessionNotFound, GitReadFailed, GitActionUnavailable],
+        },
+        /// Confirm a merge or an automatic merge change against the reviewed head.
+        GitChangeRequestMerge = mutation "git.changeRequest.merge" {
+            mutating: true,
+            params: GitChangeRequestMergeRequest,
+            result: ChangeRequestDetail,
+            refusals: [SessionNotFound, GitReadFailed, GitActionUnavailable],
+        },
+        /// Follow a branch or one selected request at one depth.
         GitChangeRequestSubscribe = subscription "git.changeRequest.subscribe" {
             mutating: false,
             params: GitChangeRequestSubscribeRequest,
             result: SubscribeAcknowledgmentResponse,
             emission: ChangeRequestFrame,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, GitReadFailed, GitActionUnavailable],
         },
         /// The reviewer candidates.
         GitReviewerList = query "git.reviewer.list" {

@@ -197,6 +197,9 @@ macro_rules! session_list_entry_arm {
             pub first_message_preview: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
             /// Its lifecycle state; archived and closed sessions sit in the `Archived` group.
             pub state: SessionState,
+            /// Present while a transfer makes this conversation read-only on this computer.
+            #[serde(default, skip_serializing_if = "<&bool as std::ops::Not>::not")]
+            pub frozen: bool,
             /// A create that never finished can still be deleted after an archive or close.
             #[serde(
                 default,

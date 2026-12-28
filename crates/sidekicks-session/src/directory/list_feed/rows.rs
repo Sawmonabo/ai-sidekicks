@@ -77,7 +77,7 @@ impl ListRowSql {
                 s.work_started_at, s.workflow_definition_id, s.place,
                 peer.id AS exchange_peer_id, peer.name, peer.shape,
                 pair.messages_since_user_wrote, pair.latest_event_id,
-                {} AS unfinished, {} AS linked_checkout
+                {} AS unfinished, {} AS linked_checkout, {} AS writable
            FROM sessions AS s LEFT JOIN session_groups AS g ON g.id = s.group_id
            LEFT JOIN session_exchanges AS pair ON pair.rowid = (
              SELECT e.rowid FROM session_exchanges e
@@ -93,6 +93,7 @@ impl ListRowSql {
             ),
             unfinished_create_sql("s.id", "s.state"),
             session_worktree_sql("s.id"),
+            sidekicks_store::events::session::ownership::writable_sql("s.id"),
         );
         Self {
             history_damage: Box::new(history_damage),
@@ -153,6 +154,7 @@ fn row_of(row: &Row<'_>, facts: &ListRowSql) -> rusqlite::Result<SessionListRow>
     let name = optional_text_column(row, 4, FreeFormText::new)?;
     let first_message_preview = optional_text_column(row, 5, FreeFormText::new)?;
     let state = text_column(row, 3, closed_word)?;
+    let frozen = !row.get::<_, bool>("writable")?;
     let history_damage = (facts.history_damage)(&session_id).map(Box::new);
     let ConversationReading {
         status: conversation,
@@ -203,6 +205,7 @@ fn row_of(row: &Row<'_>, facts: &ListRowSql) -> rusqlite::Result<SessionListRow>
             name,
             first_message_preview,
             state,
+            frozen,
             is_create_unfinished,
             history_damage,
             conversation,
@@ -250,6 +253,7 @@ fn row_of(row: &Row<'_>, facts: &ListRowSql) -> rusqlite::Result<SessionListRow>
                     Some(SessionListEntry::Project(SessionListProjectEntry {
                         terminal_binding_id: terminal.filter(|_| {
                             state == SessionState::Active
+                                && !frozen
                                 && history_damage.is_none()
                                 && is_create_unfinished.is_none()
                                 && workflow_definition_id.is_none()
@@ -264,6 +268,7 @@ fn row_of(row: &Row<'_>, facts: &ListRowSql) -> rusqlite::Result<SessionListRow>
                         name,
                         first_message_preview,
                         state,
+                        frozen,
                         is_create_unfinished,
                         history_damage,
                         conversation,

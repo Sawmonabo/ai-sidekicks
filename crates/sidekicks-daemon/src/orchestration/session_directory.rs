@@ -33,6 +33,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::events::session::ownership::local_owner_sql;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use sidekicks_store::machine::local::{LocalMachineError, read_local_machine};
 use sidekicks_workspace::project::records::session_project_sql;
@@ -61,11 +62,12 @@ static HOSTED_SESSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT hosted.id, hosted.name, hosted.state,
                 (SELECT owning.name FROM projects AS owning WHERE owning.id = {}), {}
            FROM sessions AS hosted
-          WHERE hosted.state <> '{}'
+          WHERE hosted.state <> '{}' AND {}
           ORDER BY hosted.rowid",
         session_project_sql("hosted.id"),
         *DISPLAY_TITLE,
         <&'static str>::from(SessionState::PurgeRequested),
+        local_owner_sql("hosted.id"),
     )
 });
 
@@ -449,6 +451,9 @@ impl SessionDirectory {
         reader: &rusqlite::Connection,
         id: SessionId,
     ) -> Result<Option<(LeadBinding, SessionId)>, SessionDirectoryError> {
+        if !sidekicks_session::service::SessionService::holds_session_on(reader, id)? {
+            return Ok(None);
+        }
         let Some(saved) = Self::saved_lead(
             reader,
             id,

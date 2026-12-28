@@ -10,6 +10,8 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::not_found::workflow_run::workflow_run_not_found;
 use sidekicks_store::database::statement::{WriteStatement, text_binding};
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::log_service::SessionAppendRefusal;
+use sidekicks_store::events::session::ownership::writable_statement;
 
 use crate::attention::moment::AttentionSubject;
 use crate::attention::projection::{binding, statement, version_bump_sql};
@@ -67,7 +69,10 @@ pub async fn write_seen(
             ),
         ]
     };
-    let mut statements = vec![session_exists_statement(&session_id)];
+    let mut statements = vec![
+        session_exists_statement(&session_id),
+        writable_statement(session_id),
+    ];
     if seen_run_id.is_some() {
         statements.push(WriteStatement {
             expected_row_count: Some(1),
@@ -81,7 +86,8 @@ pub async fn write_seen(
         Ok(_) => Ok(()),
         Err(error) => Err(match (error.refused_statement_index(), seen_run_id) {
             (Some(0), _) => session_not_found(&session_id).into(),
-            (Some(1), Some(workflow_run_id)) => workflow_run_not_found(&workflow_run_id).into(),
+            (Some(1), _) => SessionWriteError::Refused(SessionAppendRefusal::ReadOnly.into()),
+            (Some(2), Some(workflow_run_id)) => workflow_run_not_found(&workflow_run_id).into(),
             (Some(_) | None, _) => error.into(),
         }),
     }

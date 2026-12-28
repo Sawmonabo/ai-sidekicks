@@ -306,6 +306,18 @@ impl SessionAutoTitle {
         completed_at: Option<SafeInt<0>>,
         cancel: &CancellationToken,
     ) {
+        let admission = sidekicks_store::events::session::ownership::admit::<NamingReadError>(
+            &self.pool, session_id,
+        )
+        .await;
+        let _hold = match admission {
+            Ok(Some(hold)) => hold,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%session_id, %error, "could not check ownership before naming");
+                return;
+            }
+        };
         let input = match self
             .pool
             .read(ReadLength::Long, move |reader| {

@@ -45,6 +45,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::session::ownership;
 use sidekicks_store::events::session::read::{
     SELECTED_COLUMNS, SessionEventReads, SessionLogReadError, readable_event_sql,
 };
@@ -382,6 +383,9 @@ impl RunReloader {
         &self,
         session_id: SessionId,
     ) -> Result<Vec<ReloadedRun>, RunReloadError> {
+        let Some(_hold) = ownership::admit::<RunReloadError>(&self.pool, session_id).await? else {
+            return Ok(Vec::new());
+        };
         self.delete_stop_leftovers(session_id).await?;
         let kinds = Arc::clone(&self.kinds);
         let browser = Arc::clone(&self.browser);

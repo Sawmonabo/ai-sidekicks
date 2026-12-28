@@ -10,6 +10,7 @@ use sidekicks_provider::port::held_tool_calls::HeldToolCall;
 use sidekicks_session::run::held_tool_calls::read_held_tool_calls;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
+use sidekicks_store::events::session::ownership::writable;
 
 use crate::provider_session::ProviderSessions;
 use crate::provider_session::errors::ProviderSessionError;
@@ -29,7 +30,15 @@ impl ProviderSessions {
         is_under_stop: bool,
     ) -> Result<(), ProviderSessionError> {
         let _hold = self.deps.transition_lock.acquire(session_id).await;
-        if self.is_opened(session_id) {
+        if self.is_opened(session_id)
+            || !self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    writable(reader, session_id).map_err(ProviderSessionError::from)
+                })
+                .await?
+        {
             return Ok(());
         }
         let settle =

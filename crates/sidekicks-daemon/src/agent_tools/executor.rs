@@ -21,6 +21,7 @@ use sidekicks_session::related::ranking::SessionRelatedRanking;
 use sidekicks_session::search::index::live::LiveIndex;
 use sidekicks_session::service::SessionService;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::events::session::ownership;
 use sidekicks_workspace::git::worktree::branch_list::BranchListReader;
 
 use crate::agent_tools::AgentToolError;
@@ -161,6 +162,15 @@ impl CallbackToolExecutor for SessionToolExecutor {
         access: Option<sidekicks_provider::run::posture::SharedShellAccess>,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
         async move {
+            // A grant can have waited on a card since the provider issued the call.
+            let Some(_hold) =
+                ownership::admit::<CallbackToolPortError>(&self.pool, invocation.session_id)
+                    .await?
+            else {
+                return Ok(CallbackToolResult::Denied {
+                    error: Some(ownership::READ_ONLY.to_owned()),
+                });
+            };
             if let Some(call) = invocation.browser {
                 return Ok(self.browser.call(invocation, call).await);
             }

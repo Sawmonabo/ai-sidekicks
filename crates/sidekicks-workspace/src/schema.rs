@@ -209,6 +209,25 @@ CREATE TABLE git_hosts (
        COLLATE NOCASE NOT NULL UNIQUE
 ) STRICT;
 
+-- An explicit relationship overrides any opening event, including a later replay of it.
+-- Persisting a removed relationship prevents the opening event from resurrecting the link.
+CREATE TABLE session_request_links (
+  session_id TEXT NOT NULL,
+  record     TEXT NOT NULL CHECK(json_valid(record)),
+  url        TEXT GENERATED ALWAYS AS (json_extract(record, '$.link.request.url')) STORED
+             NOT NULL,
+  demanded   INTEGER GENERATED ALWAYS AS (
+    json_extract(record, '$.linked') AND (
+      json_extract(record, '$.link.watch') <> 'off' OR
+      (json_extract(record, '$.link.cleanup') = 'remove'
+       AND json_extract(record, '$.link.cleanupResult') IS NULL)
+    )
+  ) STORED NOT NULL,
+  UNIQUE(session_id, url)
+) STRICT;
+CREATE INDEX idx_request_links_reverse ON session_request_links(url, session_id);
+CREATE INDEX idx_request_links_demand ON session_request_links(session_id) WHERE demanded = 1;
+
 CREATE TABLE workspaces (
   id              TEXT PRIMARY KEY,
   session_id      TEXT NOT NULL,

@@ -61,6 +61,7 @@ use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::events::session::ownership;
 use sidekicks_store::machine::registry::{MachineRegistry, MachineRegistryReadError};
 use sidekicks_workflow::runs::step_action::{StepAction, StepActionCheck};
 use sidekicks_workspace::git::process::GitRunner;
@@ -263,6 +264,13 @@ impl PermissionCheck {
         input_digest: Option<Sha256Hex>,
         withdrawal: &CancellationToken,
     ) -> Result<ProviderAskVerdict, PermissionCheckError> {
+        let Some(_hold) =
+            ownership::admit::<PermissionCheckError>(&self.deps.reads, ask.session_id).await?
+        else {
+            return Ok(ProviderAskVerdict::Denied {
+                refusal: ownership::READ_ONLY,
+            });
+        };
         let decision = ask.mcp_tool.as_ref().map(McpToolAsk::decision);
         if decision == Some(McpToolDecision::Disabled) {
             return Ok(ProviderAskVerdict::Denied {

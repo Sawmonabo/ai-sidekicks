@@ -24,6 +24,8 @@ use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::read::{read_run_provider, read_session_live_runs};
 use sidekicks_session::run::stored_leg::read_lead_binding_on;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::log_service::SessionAppendRefusal;
+use sidekicks_store::events::session::ownership::writable;
 use sidekicks_store::events::session::read::session_read_bound;
 use tokio_util::sync::CancellationToken;
 
@@ -58,6 +60,9 @@ impl QueueAdmission {
             .pool
             .read(ReadLength::Short, move |reader| {
                 let snapshot = reader.unchecked_transaction()?;
+                if !writable(&snapshot, session_id)? {
+                    return Err(QueueError::Refused(SessionAppendRefusal::ReadOnly.into()));
+                }
                 let lead = read_session_lead(&snapshot, &session_id, bound)?
                     .ok_or_else(|| session_not_found(&session_id))?;
                 let (live, interrupted) = lead_runs(&snapshot, session_id)?;

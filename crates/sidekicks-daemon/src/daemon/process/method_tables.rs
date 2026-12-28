@@ -42,6 +42,7 @@ use sidekicks_shell::table::ShellTable;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::keyed_wait::KeyedWaits;
 use sidekicks_store::data_folder::removal::RemovalRoot;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_workspace::clone::service::CloneService;
@@ -497,6 +498,7 @@ pub(crate) fn gate_chain(
     negotiator: &Arc<ProtocolNegotiator>,
     registry: &Arc<MethodRegistry>,
     status: Arc<RecoveryStatusTracker>,
+    pool: Arc<DatabaseReadPool>,
     damage: DispatchDamageWatch,
     idle_memory: &Arc<IdleMemoryCollect>,
 ) -> GateChain {
@@ -510,6 +512,7 @@ pub(crate) fn gate_chain(
         Arc::clone(&in_flight) as Arc<dyn Dispatch>,
         Arc::clone(registry),
         status,
+        pool,
     ));
     GateChain {
         dispatch: Arc::new(negotiator.gate(write_gate, Arc::clone(registry))),

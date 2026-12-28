@@ -19,6 +19,7 @@ use crate::events::session::skipped_ranges::DAMAGED_EVENTS_SKIPPED_TYPE;
 /// The event log's tables, indexes and triggers, in foreign-key order.
 pub(super) fn event_log_schema_sql() -> String {
     let run_lifecycle = EventCategory::RunLifecycle.as_str();
+    let settlement = SessionEventType::GitSettled.as_str();
     let skipped_type = DAMAGED_EVENTS_SKIPPED_TYPE.as_str();
     let backgrounded_type = SessionEventType::AgentToolCallBackgrounded.as_str();
     let terminal_types = RUN_TERMINAL_EVENT_TYPES_SQL.as_str();
@@ -89,6 +90,12 @@ CREATE TABLE {SESSION_EVENTS_TABLE} (
 -- A session's events of one type in log order, so a read of given types after a position seeks
 -- past it and stops at its limit.
 CREATE INDEX {SESSION_EVENTS_TYPE_INDEX} ON {SESSION_EVENTS_TABLE}(session_id, type, sequence);
+-- Candidate openings for a reverse lookup. The relationship reader verifies the entire
+-- canonical host and repository identity, including older addresses with mixed casing.
+CREATE INDEX idx_session_events_request_number
+  ON {SESSION_EVENTS_TABLE}(json_extract(payload, '$.requestNumber'), session_id)
+  WHERE type = '{settlement}' AND json_valid(payload)
+    AND json_extract(payload, '$.cause') = 'pullRequestOpened';
 -- Search checks for copied history before using rowid order as log order.
 CREATE INDEX idx_session_events_historical ON {SESSION_EVENTS_TABLE}(session_id) WHERE historical = 1;
 -- The sessions that skipped a damaged range, few or none, so a read over many sessions' rows

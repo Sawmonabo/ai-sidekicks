@@ -1,9 +1,6 @@
-//! How a run reaches its provider: a send's run and a turn the daemon or its provider starts on a
-//! session pass `starting`, every setup gate and the driver's start before `running`; an
-//! interrupted run is continued on its next turn through the gates and the driver again; a paused
-//! run is resumed, written `running` only once its driver took the resume. What a run whose
-//! failed setup or continue ends with, a start that gave way to a newer lead run of its session
-//! among them, and the release of what its gates took, are here too.
+//! Run setup and provider delivery. New runs commit `starting` before setup.
+//! A continuation or resume can reach the provider first, so it holds local
+//! ownership until its running event commits or it releases the turn.
 
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,9 +27,12 @@ use sidekicks_provider::driver::run_control::DriverRunRefusal;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::keyed_lock::read_write::KeyReadHold;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::log_service::SessionAppendRefusal;
 use sidekicks_store::events::log_service::admission::StartingWork;
+use sidekicks_store::events::session::ownership;
 use sidekicks_workspace::run_setup_gates::{
     RunSetupContext, RunSetupGateError, RunTerminalContext, RunTerminalReleaseError,
 };
@@ -72,6 +72,16 @@ static SETUP_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX
     });
 
 impl RunEngine {
+    /// Keep admission through a driver effect that can precede the session's next event.
+    pub(super) async fn admit_session(
+        &self,
+        session: SessionId,
+    ) -> Result<KeyReadHold<'static, SessionId>, RunEngineError> {
+        ownership::admit::<RunEngineError>(&self.pool, session)
+            .await?
+            .ok_or_else(|| RunEngineError::Provider(SessionAppendRefusal::ReadOnly.into()))
+    }
+
     /// A continuation may reach the driver before the running event commits.
     /// A stop that won admission leaves the queue's existing item for recovery.
     pub(super) fn admit_start(&self, run_id: RunId) -> Result<StartingWork, RunEngineError> {
@@ -299,27 +309,17 @@ impl RunEngine {
         }
     }
 
-    /// Starts a turn the daemon starts on a session itself, such as a goal, as the
-    /// session's own run: `agent.run.queued` naming the session's lead and no parent, then the
-    /// start [`RunEngine::start_run`] makes, its setup gates given no queue item, and returns the
-    /// new run's id once it is `running`. A turn the provider started takes the session from a
-    /// current lead run waiting on the person, which ends `stopped` with `turnTaken` and its asks
-    /// with it, since its own turn is gone. Refuses with [`RunRefusal::SessionTurnHeld`], writing
-    /// nothing: a turn the provider started while a lead run of the session runs, pauses or rests
-    /// paused, and a turn the daemon starts while a lead run of the session is queued or live, or
-    /// a lead message waits for the session's interrupted lead run, whose continue is the
-    /// session's next turn; a turn in a process of its own is neither refused nor the session's
-    /// lead run.
-    /// The run of a provider's own turn takes over, in its `running` write, the lead messages
-    /// waiting for the session's interrupted lead runs, so a turn that fails to open leaves them
-    /// where they were. Fails as [`RunEngine::start_run`] does: a turn whose driver step is
-    /// refused for a turn in flight while a newer lead run, a turn its provider started, counts as
-    /// current gives way to it, ending `stopped` with [`RunRefusal::TurnTaken`].
+    /// Queue a daemon or provider turn under the lead and pass it through [`Self::start_run`].
+    /// A competing lead turn refuses the start with [`RunRefusal::SessionTurnHeld`]. A provider
+    /// turn can displace a lead waiting on the person, ending its run and asks. Only its running
+    /// event takes over messages held for interrupted leads. A start displaced by a newer lead
+    /// ends stopped with [`RunRefusal::TurnTaken`].
     pub(crate) async fn start_daemon_turn(
         &self,
         request: DaemonTurnStartRequest,
     ) -> Result<RunId, RunEngineError> {
         let session_id = request.session_id;
+        let _ownership = self.admit_session(session_id).await?;
         let lead_agent = self
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -387,6 +387,7 @@ impl RunEngine {
         if run.state != RunState::Interrupted {
             return Err(continue_refusal(run_id, &run, false));
         }
+        let _ownership = self.admit_session(run.session_id).await?;
         let _admission = self.admit_start(run_id)?;
         let entry = lock(&self.live)
             .insert_continuing(run_id, false)
@@ -538,6 +539,10 @@ impl RunEngine {
                 run_id, &run, false,
             )));
         }
+        let _ownership = self
+            .admit_session(run.session_id)
+            .await
+            .map_err(RunResumeError::Unstarted)?;
         resume(run, bound).await.map_err(RunResumeError::Driver)?;
         entry.is_turn_started.store(true, Ordering::Release);
         self.change(

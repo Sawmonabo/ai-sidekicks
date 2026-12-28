@@ -704,10 +704,15 @@ const SELECT_UNRELEASED_SQL: &str = "SELECT interventions.id, interventions.targ
   WHERE interventions.unreleased_choice IS NOT NULL AND runs.session_id = ?
   ORDER BY interventions.created_at, interventions.id";
 
-const SELECT_SESSIONS_WITH_UNRELEASED_SQL: &str = "SELECT DISTINCT runs.session_id
+static SELECT_SESSIONS_WITH_UNRELEASED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT DISTINCT runs.session_id
   FROM interventions INDEXED BY idx_interventions_unreleased
     JOIN runs ON runs.run_id = interventions.target_run_id
-  WHERE interventions.unreleased_choice IS NOT NULL";
+  WHERE interventions.unreleased_choice IS NOT NULL AND {}",
+        sidekicks_store::events::session::ownership::writable_sql("runs.session_id")
+    )
+});
 
 /// The statement that records `choice` as left unsettled by the release of the queue hold
 /// `intervention_id` took; refused when no row is saved as `intervention_id`.
@@ -764,13 +769,13 @@ pub fn read_unreleased_interrupts(
         .collect()
 }
 
-/// Every session with an interrupt whose release left its choice unsettled, read on `reader`.
+/// Every writable session with an interrupt whose release left its choice unsettled.
 /// Fails when the read fails or a stored id does not read as its type.
 pub fn read_sessions_with_unreleased_interrupts(
     reader: &Connection,
 ) -> rusqlite::Result<Vec<SessionId>> {
     reader
-        .prepare_cached(SELECT_SESSIONS_WITH_UNRELEASED_SQL)?
+        .prepare_cached(&SELECT_SESSIONS_WITH_UNRELEASED_SQL)?
         .query_map([], |row| text_column(row, 0, |text| SessionId::new(&text)))?
         .collect()
 }

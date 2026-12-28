@@ -19,6 +19,8 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::statement::{StatementResult, WriteStatement};
 use sidekicks_store::database::stored_column::{returned_integer, returned_parsed};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
+use sidekicks_store::events::log_service::SessionAppendRefusal;
+use sidekicks_store::events::session::ownership::writable_statement;
 
 use crate::directory::list_feed::SessionListFeed;
 use crate::directory::lookups::session_exists_statement;
@@ -28,7 +30,7 @@ use crate::groups::store::{
     group_name_free_in_session_project_statement, insert_group_statement, leave_group_statement,
     project_session_statement, release_group_sessions_statement,
     remove_empty_groups_of_session_project_statement, rename_group_statement,
-    session_group_placement_statement, session_project_kept_statement,
+    session_group_placement_statement, session_project_kept_statement, writable_members_statement,
 };
 
 /// Why a group verb failed; a refused verb keeps nothing.
@@ -99,6 +101,7 @@ impl SessionGroupService {
                 project_session_statement(&session_id),
                 session_project_kept_statement(&session_id),
                 group_name_free_in_session_project_statement(&session_id, &group.name_folded),
+                writable_statement(session_id),
                 insert_group_statement(&group),
                 session_group_placement_statement(&session_id, &group_id),
                 remove_empty_groups_of_session_project_statement(&session_id),
@@ -111,6 +114,7 @@ impl SessionGroupService {
                     &session_id,
                 )),
                 3 => Some(group_name_taken(request.name.as_str())),
+                4 => Some(SessionAppendRefusal::ReadOnly.into()),
                 _ => None,
             },
         )
@@ -136,10 +140,12 @@ impl SessionGroupService {
                 vec![
                     group_move_guard_statement(&session_id, request.group_id.as_ref()),
                     placement,
+                    writable_statement(session_id),
                     remove_empty_groups_of_session_project_statement(&session_id),
                 ],
                 |statement_index| match (statement_index, request.group_id) {
                     (0, _) => Some(session_not_found(&session_id)),
+                    (2, _) => Some(SessionAppendRefusal::ReadOnly.into()),
                     (1, Some(group_id)) => Some(
                         DomainError::new(
                             "The session cannot sit in that group.",
@@ -166,9 +172,14 @@ impl SessionGroupService {
         self.write(
             vec![
                 crate::groups::store::remove_member_statement(&session_id, &group_id),
+                writable_statement(session_id),
                 remove_empty_groups_of_session_project_statement(&session_id),
             ],
-            |_| Some(group_refusal("This session changed groups.", &session_id)),
+            |index| match index {
+                0 => Some(group_refusal("This session changed groups.", &session_id)),
+                1 => Some(SessionAppendRefusal::ReadOnly.into()),
+                _ => None,
+            },
         )
         .await?;
         self.list_feed.refresh([session_id]);
@@ -189,6 +200,7 @@ impl SessionGroupService {
                 vec![
                     group_exists_statement(&group_id),
                     group_name_free_for_rename_statement(&group_id, &name_folded),
+                    writable_members_statement(&group_id),
                     rename_group_statement(&group_id, request.name.as_str(), &name_folded),
                     group_members_statement(&group_id),
                 ],
@@ -201,6 +213,7 @@ impl SessionGroupService {
                         .with_detail(json!({ "groupId": group_id })),
                     ),
                     1 => Some(group_name_taken(request.name.as_str())),
+                    2 => Some(SessionAppendRefusal::ReadOnly.into()),
                     _ => None,
                 },
             )
@@ -218,13 +231,14 @@ impl SessionGroupService {
         let results = self
             .write(
                 vec![
+                    writable_members_statement(&request.group_id),
                     release_group_sessions_statement(&request.group_id),
                     delete_group_statement(&request.group_id),
                 ],
-                |_statement_index| None,
+                |index| (index == 0).then(|| SessionAppendRefusal::ReadOnly.into()),
             )
             .await?;
-        let released = session_ids_of(results.first())?;
+        let released = session_ids_of(results.get(1))?;
         let count = released.len();
         self.list_feed.refresh(released);
         Ok(count)

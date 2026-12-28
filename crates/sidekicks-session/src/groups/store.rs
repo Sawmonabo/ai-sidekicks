@@ -73,6 +73,9 @@ const GROUP_NAME_FREE_FOR_RENAME_SQL: &str = "SELECT 1 FROM session_groups AS ot
 
 const GROUP_MEMBERS_SQL: &str = "SELECT id FROM sessions WHERE group_id = @groupId";
 
+const FROZEN_MEMBER_SQL: &str = "SELECT 1 FROM sessions AS s
+    JOIN session_frozen AS frozen ON frozen.session_id = s.id WHERE s.group_id = @groupId LIMIT 1";
+
 const RENAME_GROUP_SQL: &str =
     "UPDATE session_groups SET name = @name, name_folded = @nameFolded WHERE id = @groupId";
 
@@ -247,6 +250,11 @@ pub(crate) fn group_name_free_for_rename_statement(
 /// Answers the ids of the sessions sitting in the group.
 pub(crate) fn group_members_statement(group_id: &SessionGroupId) -> WriteStatement {
     group_statement(GROUP_MEMBERS_SQL, group_id, None)
+}
+
+/// Do not change a group's membership while any affected session is read-only.
+pub(crate) fn writable_members_statement(group_id: &SessionGroupId) -> WriteStatement {
+    group_statement(FROZEN_MEMBER_SQL, group_id, Some(0))
 }
 
 /// Renames the group, writing the fold beside the name.

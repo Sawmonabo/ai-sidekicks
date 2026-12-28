@@ -253,6 +253,8 @@ pub enum GitDiffReadRequest {
         session_id: SessionId,
         /// The change request.
         change_request_number: ChangeRequestNumber,
+        /// The selected repository and request, even if the branch changes.
+        request_url: HostingAddress,
         /// An exact pair from this request instead of one commit.
         #[serde(
             default,

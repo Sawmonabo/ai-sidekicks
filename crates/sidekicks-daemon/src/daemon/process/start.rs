@@ -666,7 +666,7 @@ impl DaemonProcess {
         negotiator.register_handshake(&mut builder)?;
         subscriptions.register_cancel(&mut builder)?;
         let registry = Arc::new(builder.freeze());
-        let gates = gate_chain(&negotiator, &registry, status, damage, &idle_memory);
+        let gates = gate_chain(&negotiator, &registry, status, reads, damage, &idle_memory);
         assert!(
             in_flight.set(Arc::downgrade(&gates.in_flight)).is_ok(),
             "the gate chain is built once"

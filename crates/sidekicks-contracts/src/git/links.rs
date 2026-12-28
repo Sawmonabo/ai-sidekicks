@@ -1,0 +1,195 @@
+//! Persistent relationships between sessions and hosted change requests.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::git::hosting::{ChangeRequestIdentity, MergeAction, ReviewContext};
+use crate::git::shared::{ChangeRequestNumber, HostingAddress};
+use crate::repo::git_reads::GitObjectId;
+use crate::session::id::SessionId;
+use crate::typescript::{Definition, TypeScriptModule};
+use crate::wire::text::NonEmptyText;
+
+/// The person's delivery choice for one relationship.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestWatch {
+    /// No background reads.
+    #[default]
+    Off,
+    /// Notify only.
+    Notify,
+    /// Queue eligible updates for the session's agent.
+    FollowUp,
+}
+
+/// What to do with an eligible managed worktree after a confirmed merge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestCleanup {
+    /// Offer removal.
+    #[default]
+    Ask,
+    /// Keep this worktree.
+    Keep,
+    /// Remove only after the worktree service verifies its safety.
+    Remove,
+}
+
+/// The relationship alone. Current request details come from the hosting service.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ChangeRequestLink {
+    /// The host, repository and request.
+    pub request: ChangeRequestIdentity,
+    /// The saved delivery preference.
+    pub watch: RequestWatch,
+    /// Whether delivery must be resumed after an access or ownership change.
+    pub paused: bool,
+    /// The cleanup preference, separate from permission to merge.
+    pub cleanup: RequestCleanup,
+    /// Whether the hosting service confirmed a merge.
+    pub merged: bool,
+    /// The reason the worktree was retained, or the result of removing it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NonEmptyText")]
+    pub cleanup_result: Option<NonEmptyText>,
+}
+
+/// The address the person pasted or a number in one unambiguous repository.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ChangeRequestTarget {
+    /// An explicit request on a configured hosting service.
+    Url {
+        /// The request page.
+        url: HostingAddress,
+    },
+    /// A request number relative to the session.
+    Number {
+        /// The host's request number.
+        number: ChangeRequestNumber,
+    },
+}
+
+/// Link a verified request to one session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestLinkRequest {
+    /// The session receiving the link.
+    pub session_id: SessionId,
+    /// The selection to verify.
+    pub target: ChangeRequestTarget,
+}
+
+/// Remove only this session's relationship.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestUnlinkRequest {
+    /// The session losing the link.
+    pub session_id: SessionId,
+    /// The exact target.
+    pub request: ChangeRequestIdentity,
+}
+
+/// A change to one preference cannot overwrite another window's independent choice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ChangeRequestPreference {
+    /// Start, resume or stop watching.
+    Watch {
+        /// The delivery preference.
+        value: RequestWatch,
+    },
+    /// Set the cleanup preference separately from watch consent.
+    Cleanup {
+        /// The choice for a confirmed merge.
+        value: RequestCleanup,
+    },
+}
+
+/// Change one preference for an existing relationship.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestConfigureRequest {
+    /// The session.
+    pub session_id: SessionId,
+    /// The exact target.
+    pub request: ChangeRequestIdentity,
+    /// The preference the person changed.
+    pub change: ChangeRequestPreference,
+}
+
+/// Every stored relationship for this session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestLinksResponse {
+    /// Explicit and automatically linked requests, each once.
+    pub links: Vec<ChangeRequestLink>,
+}
+
+/// Find sessions linked to this exact request, independently of the current branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestSessionsRequest {
+    /// The exact target.
+    pub request: ChangeRequestIdentity,
+}
+
+/// The locally available sessions linked to one request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestSessionsResponse {
+    /// Session directory keys.
+    pub session_ids: Vec<SessionId>,
+}
+
+/// One explicitly confirmed hosting action on the reviewed head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct GitChangeRequestMergeRequest {
+    /// The session performing this action.
+    pub session_id: SessionId,
+    /// The exact request.
+    pub request: ChangeRequestIdentity,
+    /// The head reviewed by the person.
+    pub head_commit_id: GitObjectId,
+    /// The account, target and request identity shown during confirmation.
+    pub review_context: ReviewContext,
+    /// Merge, enable automatic merge, or cancel it.
+    pub action: MergeAction,
+}
+
+/// TypeScript definitions for request relationships and actions.
+pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
+    path: "git/links",
+    doc: "Stored relationships between sessions and change requests.",
+    definitions: &[
+        Definition::read::<RequestWatch>(),
+        Definition::read::<RequestCleanup>(),
+        Definition::read::<ChangeRequestLink>(),
+        Definition::read::<ChangeRequestTarget>(),
+        Definition::read::<GitChangeRequestLinkRequest>(),
+        Definition::read::<GitChangeRequestUnlinkRequest>(),
+        Definition::read::<ChangeRequestPreference>(),
+        Definition::read::<GitChangeRequestConfigureRequest>(),
+        Definition::read::<GitChangeRequestLinksResponse>(),
+        Definition::read::<GitChangeRequestSessionsRequest>(),
+        Definition::read::<GitChangeRequestSessionsResponse>(),
+        Definition::read::<GitChangeRequestMergeRequest>(),
+    ],
+    constants: &[],
+    method_tables: &[],
+};
