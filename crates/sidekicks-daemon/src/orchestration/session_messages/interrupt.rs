@@ -38,9 +38,15 @@ use sidekicks_store::events::session::appender::{
 };
 
 use super::SessionMessageService;
-use super::paused::MessageAppend;
+use super::paused::{MessageAppend, ReceiverEvent};
 use super::send::SessionSendError;
 use super::states::{SendContext, StopOrigin, StopOrigins};
+
+// A withdrawal closes an existing delivery without adding another copy of the body.
+const WITHDRAWAL: ReceiverEvent = ReceiverEvent {
+    run_id: None,
+    already_recorded: true,
+};
 
 // Capture before the interrupt. By the time a peer answers, this run can have another turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +56,7 @@ struct InterruptedRun {
     turn_number: Option<SafeInt<1>>,
 }
 
+#[derive(Clone, Copy)]
 enum InterruptSource {
     Tool,
     // The original lead's intervention id is unique, including across devices and restarts.
@@ -92,7 +99,7 @@ impl InterruptedRun {
     fn request(self, source: InterruptSource) -> AgentRunInterveneRequest {
         let target_run_id = self.run_id;
         let expected_run_version = self.version;
-        let client_idempotency_key = match &source {
+        let client_idempotency_key = match source {
             InterruptSource::Exchange(id) => {
                 ClientUuid::new(id.to_string()).expect("the original intervention has a UUID")
             }
@@ -263,7 +270,11 @@ impl SessionMessageService {
                 ..
             }) => (*target_run_id, *expected_run_version, None),
             // Send now and retry have their own guards and never reach an exchange.
-            _ => return Ok(None),
+            AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::NextTurn {
+                deliver_first: Some(_),
+                ..
+            })
+            | AgentRunInterveneRequest::FasterModelRetry { .. } => return Ok(None),
         };
         self.directory
             .pool
@@ -584,7 +595,7 @@ impl SessionMessageService {
                 }
                 .into(),
             );
-            let mut changes = self.delivery_events(&send, false, true, false, None, true)?;
+            let mut changes = self.delivery_events(&send, false, false, Some(WITHDRAWAL))?;
             withdrawal.push(delivered_statement(&held));
             events.append(&mut changes);
         }
@@ -648,7 +659,8 @@ impl SessionMessageService {
             let mut send = message.send.clone();
             send.state = SessionMessageState::NotDelivered;
             send.reason = Some(reason.to_owned());
-            let mut updates = self.delivery_events(&send, sender, receiver, false, None, true)?;
+            let mut updates =
+                self.delivery_events(&send, sender, false, receiver.then_some(WITHDRAWAL))?;
             // A purge with no surviving local side deletes the queue row with the session.
             if let Some((_, options)) = updates.first_mut() {
                 options
@@ -714,7 +726,17 @@ fn interrupt_outcome(
             stop_failure_reason(match &error {
                 SessionSendError::Refused(reason) => reason,
                 SessionSendError::Provider(refusal) => refusal.code.as_str(),
-                _ => "",
+                SessionSendError::Directory(_)
+                | SessionSendError::Staging(_)
+                | SessionSendError::Driver(_)
+                | SessionSendError::Messaging(_)
+                | SessionSendError::Event(_)
+                | SessionSendError::Draft(_)
+                | SessionSendError::Query(_)
+                | SessionSendError::Read(_)
+                | SessionSendError::Internal(_)
+                | SessionSendError::RequestRefresh(_)
+                | SessionSendError::Denied => "",
             })
         }),
     }

@@ -165,10 +165,9 @@ impl SessionMessageService {
         if !matches!(
             state,
             SessionMessageState::Sent | SessionMessageState::Replied
-        ) {
-            if let MessageSource::Hosted(sender) = context.source {
-                self.notes.mark(sender, DeliveryBoundary::Tool);
-            }
+        ) && let MessageSource::Hosted(sender) = context.source
+        {
+            self.notes.mark(sender, DeliveryBoundary::Tool);
         }
     }
 

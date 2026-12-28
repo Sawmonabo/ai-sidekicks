@@ -55,8 +55,8 @@ struct Folder {
 }
 
 impl Folder {
-    fn create(data: &Path, path: PathBuf) -> io::Result<Self> {
-        let target = RemovalRoot::open(data)?.select(&path)?;
+    fn create(data: &Path, path: &Path) -> io::Result<Self> {
+        let target = RemovalRoot::open(data)?.select(path)?;
         if target.is_present() {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
@@ -113,7 +113,7 @@ struct Uploads {
 impl Uploads {
     async fn incoming(data: PathBuf, path: PathBuf) -> Result<(Self, Folder), SessionSendError> {
         tokio::task::spawn_blocking(move || {
-            let folder = Folder::create(&data, path)?;
+            let folder = Folder::create(&data, &path)?;
             let tree = folder.selection();
             let writer = TemporaryUploads::from_tree(tree.clone())?;
             Ok::<_, io::Error>((Self { writer }, folder))

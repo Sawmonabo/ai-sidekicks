@@ -46,7 +46,7 @@ mod ownership;
 pub(crate) mod reported;
 mod title;
 pub(crate) use identity::resolve_session_reference;
-use identity::{Conversation, ConversationHome, join_conversations};
+use identity::{Conversation, ConversationHome, OwnershipIssue, join_conversations};
 
 /// The word `session_update` and `session_group` read as the calling session.
 pub(crate) const THIS_SESSION: &str = "this";
@@ -103,8 +103,7 @@ pub(crate) struct SessionDirectoryEntry {
     /// Whether the app holds a session record, even while a terminal owns the live route.
     pub(crate) has_record: bool,
     conversation: Option<Conversation>,
-    conflicting_owners: bool,
-    owner_unverified: bool,
+    ownership_issue: Option<OwnershipIssue>,
     /// Its routing name, including any terminal alias. Only an id reaches an unnamed entry.
     pub(crate) name: Option<String>,
     /// An unnamed session's display title. Never an address.
@@ -197,8 +196,8 @@ struct SavedLead {
 // One hosted session's directory facts as its row and its lead's binding give them.
 struct HostedSession {
     id: SessionId,
+    ownership_issue: Option<OwnershipIssue>,
     conversation: Option<Conversation>,
-    owner_unverified: bool,
     name: Option<String>,
     title: String,
     state: SessionState,
@@ -235,8 +234,7 @@ impl SessionDirectory {
                 id: session.id.to_string(),
                 has_record: true,
                 conversation: session.conversation,
-                owner_unverified: session.owner_unverified,
-                conflicting_owners: false,
+                ownership_issue: session.ownership_issue,
                 preview: session.name.is_none().then_some(session.title),
                 name: session.name,
                 provider: session.provider,
@@ -261,7 +259,7 @@ impl SessionDirectory {
                         && entry.has_record
                         && entry.reference().is_some()
                     {
-                        entry.owner_unverified = true;
+                        entry.ownership_issue = Some(OwnershipIssue::Unverified);
                     }
                 }
             }
@@ -280,12 +278,11 @@ impl SessionDirectory {
                     SessionDirectoryEntry {
                         id: reference.to_string(),
                         has_record: false,
-                        owner_unverified: false,
-                        conflicting_owners: false,
                         conversation: Some(Conversation::new(
                             reference,
                             session.thread_id.as_str().to_owned(),
                         )),
+                        ownership_issue: None,
                         name,
                         preview,
                         provider: session.provider,
@@ -304,9 +301,11 @@ impl SessionDirectory {
                     .map(|session: StandaloneTerminalSession| SessionDirectoryEntry {
                         id: session.reference.to_string(),
                         has_record: false,
-                        owner_unverified: session.process_id.is_none(),
-                        conflicting_owners: false,
                         conversation: Some(Conversation::new(session.reference, session.id)),
+                        ownership_issue: session
+                            .process_id
+                            .is_none()
+                            .then_some(OwnershipIssue::Unverified),
                         name: session.name,
                         preview: None,
                         provider: provider.clone(),
@@ -499,7 +498,8 @@ impl SessionDirectory {
                     let conversation = scope.map(|(conversation, _)| conversation);
                     sessions.push(HostedSession {
                         id,
-                        owner_unverified: snapshot.binding.is_some() && conversation.is_none(),
+                        ownership_issue: (snapshot.binding.is_some() && conversation.is_none())
+                            .then_some(OwnershipIssue::Unverified),
                         conversation,
                         name,
                         title,
@@ -606,9 +606,8 @@ mod tests {
         SessionDirectoryEntry {
             id: id.to_owned(),
             has_record: true,
-            owner_unverified: false,
             conversation: None,
-            conflicting_owners: false,
+            ownership_issue: None,
             name: Some(name.to_owned()),
             preview: None,
             provider: provider(0),

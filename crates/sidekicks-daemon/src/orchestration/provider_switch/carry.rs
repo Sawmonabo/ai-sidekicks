@@ -74,7 +74,7 @@ impl ProviderSwitches {
         let hold = self
             .locks
             .try_acquire(row.agent_id)
-            .map_err(|_| "A provider change is already in progress.")?;
+            .map_err(|_wait| "A provider change is already in progress.")?;
         if row.pending_switch.is_some() || self.read_row(row.agent_id).await? != row {
             return Err("The lead changed during recovery.".into());
         }

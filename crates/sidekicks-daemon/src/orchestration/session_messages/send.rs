@@ -276,7 +276,9 @@ impl SessionMessageService {
                 .await;
             match copied.map_err(|error| match error {
                 HandlerError::Canceled => SessionSendError::Denied,
-                other => SessionSendError::Staging(other),
+                other @ (HandlerError::Refused(_) | HandlerError::Internal(_)) => {
+                    SessionSendError::Staging(other)
+                }
             })? {
                 Ok(summary) => copies.push(summary.artifact_id),
                 Err(cause) => {
@@ -680,12 +682,10 @@ impl SessionMessageService {
         let sender_log = matches!(origin, MessageSource::Hosted(_)).then_some(source);
         let receiver_log = match target {
             SessionMessageTarget::Hosted(id)
-            | SessionMessageTarget::Caller { session_id: id, .. }
-                if Some(*id) != sender_log =>
-            {
-                Some(*id)
+            | SessionMessageTarget::Caller { session_id: id, .. } => {
+                (Some(*id) != sender_log).then_some(*id)
             }
-            _ => None,
+            SessionMessageTarget::Terminal(_) => None,
         };
         let by_person = matches!(sender, SessionMessageSender::Person(_));
         let target = target.clone();

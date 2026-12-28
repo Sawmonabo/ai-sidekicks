@@ -1,7 +1,6 @@
 //! Keep one copy of a message in each endpoint's own tool events.
 
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::messaging::SessionMessageOrigin;
 use sidekicks_contracts::session::messaging::{
@@ -19,7 +18,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventDraft, SessionEventLinkage,
 };
 
-use super::{MessageAppend, SessionMessageService, SessionSendError};
+use super::{MessageAppend, ReceiverEvent, SessionMessageService, SessionSendError};
 
 impl SessionMessageService {
     /// A terminal provider may report an arrival the daemon did not send.
@@ -83,10 +82,8 @@ impl SessionMessageService {
         &self,
         send: &SessionMessageUpdatedPayload,
         sender: bool,
-        receiver: bool,
         initial: bool,
-        receiver_run_id: Option<RunId>,
-        already_recorded: bool,
+        receiver: Option<ReceiverEvent>,
     ) -> Result<Vec<MessageAppend>, SessionSendError> {
         let mut events = Vec::with_capacity(2);
         if sender {
@@ -99,11 +96,11 @@ impl SessionMessageService {
             }
             events.push(self.message_event(source, payload)?);
         }
-        if receiver {
+        if let Some(receiver) = receiver {
             let mut payload = send.clone();
-            payload.run_id = receiver_run_id;
+            payload.run_id = receiver.run_id;
             payload.tool_call_id = None;
-            if already_recorded
+            if receiver.already_recorded
                 || ((sender || !initial)
                     && !matches!(
                         send.state,

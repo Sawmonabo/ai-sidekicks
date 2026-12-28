@@ -20,6 +20,13 @@ use super::{
     caller_unlisted,
 };
 
+/// Both prevent delivery. A conflict also prevents resolving the reference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwnershipIssue {
+    Unverified,
+    Conflicting,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct ConversationHome {
     pub(super) provider: ProviderId,
@@ -77,7 +84,7 @@ pub(super) fn join_conversations(
             if let Some(index) = owners.get(&conversation.reference) {
                 let owner = &mut joined[*index];
                 if owner.origin.is_typed_in_terminal() || entry.has_record {
-                    owner.conflicting_owners = true;
+                    owner.ownership_issue = Some(OwnershipIssue::Conflicting);
                     continue;
                 }
                 if owner.name.is_none() {
@@ -85,7 +92,7 @@ pub(super) fn join_conversations(
                 } else if let Some(identity) = &mut owner.conversation {
                     identity.terminal_name = entry.name;
                 }
-                owner.owner_unverified |= entry.owner_unverified;
+                owner.ownership_issue = owner.ownership_issue.or(entry.ownership_issue);
                 owner.origin = entry.origin;
                 owner.folder = entry.folder;
                 continue;
@@ -124,7 +131,7 @@ impl SessionDirectoryEntry {
 
     /// Where a message can be sent now, which may differ from the app's saved session id.
     pub(crate) fn recipient(&self) -> Option<SessionId> {
-        if self.conflicting_owners || self.owner_unverified {
+        if self.ownership_issue.is_some() {
             return None;
         }
         if self.origin.is_typed_in_terminal() {
@@ -211,7 +218,7 @@ pub(crate) fn resolve_session_reference<'directory>(
             if !this {
                 require_unique_reference(unread.is_empty(), only.id == reference)?;
             }
-            if only.conflicting_owners {
+            if only.ownership_issue == Some(OwnershipIssue::Conflicting) {
                 return Err("More than one process or session claims this conversation.".into());
             }
             if let CallerReference::Refused(refusal) = policy

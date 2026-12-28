@@ -256,7 +256,7 @@ impl AccountSwitch {
                 Ok(FirstRequestAfterMove::Ran | FirstRequestAfterMove::Unobserved) => return,
                 Ok(FirstRequestAfterMove::HandedBack) => {
                     if lead.target.independent_agent.is_none() {
-                        switch.reconcile_reviewed(lead.target.session_id).await
+                        switch.reconcile_reviewed(lead.target.session_id).await;
                     }
                 }
                 Err(error) => tracing::warn!(

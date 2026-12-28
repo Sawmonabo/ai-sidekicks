@@ -91,16 +91,14 @@ impl SessionMessageService {
             tool: call.tool_name.as_str().to_owned(),
             include_result: true,
         };
-        match self
+        let Ok(input) = self
             .read_terminal_message(&terminal.provider, request, digest)
             .await
-        {
-            Ok(input) => input?.result,
-            Err(_) => {
-                tracing::debug!("the terminal's original wait reply could not be read");
-                None
-            }
-        }
+        else {
+            tracing::debug!("the terminal's original wait reply could not be read");
+            return None;
+        };
+        input?.result
     }
 
     async fn read_terminal_message(

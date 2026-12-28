@@ -342,17 +342,15 @@ fn request_guards(
         session_takes_messages_statement(&session),
         lead_binding_guard(&session, lead.sequence, bound),
     ];
-    let payer = match &lead.lead.binding.provider_account_id {
-        Some(pin) => pin.clone(),
-        None => {
-            let CurrentProviderAccount::Current(account) =
-                select_current_account(reader, provider)?
-            else {
-                return Ok(None);
-            };
-            guards.push(current_account_guard(&account, provider));
-            account
-        }
+    let payer = if let Some(pin) = &lead.lead.binding.provider_account_id {
+        pin.clone()
+    } else {
+        let CurrentProviderAccount::Current(account) = select_current_account(reader, provider)?
+        else {
+            return Ok(None);
+        };
+        guards.push(current_account_guard(&account, provider));
+        account
     };
     let Some(account) = query_registered_account(reader, &payer)? else {
         return Ok(None);

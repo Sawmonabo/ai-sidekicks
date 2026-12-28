@@ -124,10 +124,10 @@ impl SessionMessageService {
             })
             .await?;
         Ok(MessageRecovery {
-            questions,
             waits,
             pending,
             tasks,
+            questions,
         })
     }
 

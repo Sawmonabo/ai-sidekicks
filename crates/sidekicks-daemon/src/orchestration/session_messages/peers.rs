@@ -41,12 +41,17 @@ pub(super) enum Admission {
 /// Signed names can change without changing the authorized conversation.
 #[derive(Clone)]
 pub(crate) struct Endpoint {
+    /// The other computer's enrolled machine id.
     pub(crate) machine: MachineId,
+    /// The channel key attributed to that machine in the signed peer list.
     pub(crate) key: [u8; 32],
     /// Own channel key from the very same verified reading, for scoped directory ids.
     pub(crate) local_key: [u8; 32],
+    /// Binds a durable receipt to the original local identity and both channel keys.
     pub(crate) pin: String,
+    /// The peer's display name at this reading.
     pub(crate) name: String,
+    /// Whether the current machine list reports the peer as reachable.
     pub(crate) reachable: bool,
 }
 
@@ -135,6 +140,7 @@ impl Endpoint {
         Self::verified(grant, &self.machine, self.key).filter(|now| now.pin == self.pin)
     }
 
+    /// Whether the grant still authorizes this endpoint with the same pin.
     pub(crate) fn current(&self, grant: &RemoteGrant) -> bool {
         self.refreshed(grant).is_some()
     }

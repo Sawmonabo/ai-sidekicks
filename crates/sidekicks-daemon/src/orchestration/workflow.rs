@@ -110,6 +110,9 @@ impl WorkflowRuntime {
 struct WorkflowAnswers(Weak<WorkflowEngine>);
 
 type WorkflowLaunchResult = Result<WorkflowRuntime, PortError>;
+type WorkflowBinder = Arc<dyn SessionRunBinder>;
+type WorkflowToolCaller = Arc<dyn StepToolCaller>;
+type WorkflowSessionHooks = Arc<dyn SessionHooks>;
 
 /// Keeps the services a workflow shares with the rest of startup until the session is built.
 pub(crate) fn prepare_workflows(
@@ -118,9 +121,9 @@ pub(crate) fn prepare_workflows(
 ) -> impl FnOnce(
     &SessionServices,
     OfferedSessionTools,
-    Arc<dyn SessionRunBinder>,
-    Arc<dyn StepToolCaller>,
-    Arc<dyn SessionHooks>,
+    WorkflowBinder,
+    WorkflowToolCaller,
+    WorkflowSessionHooks,
 ) -> WorkflowLaunchResult
 + use<> {
     let git = start.git.clone();

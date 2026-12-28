@@ -182,7 +182,9 @@ pub(crate) enum SwitchTarget {
     Manual(ProviderAccountId),
     /// The account just added or re-supplied.
     Registration {
+        /// The account whose registration committed.
         account_id: ProviderAccountId,
+        /// The provider whose default is changing.
         provider: ProviderId,
     },
 }

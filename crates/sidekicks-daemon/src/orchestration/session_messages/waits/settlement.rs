@@ -295,8 +295,10 @@ impl SessionMessageService {
                 SessionWaitEnd::Finished { answer } => {
                     answer.split_once('\n').map(|(_, rest)| rest.to_owned())
                 }
-                SessionWaitEnd::NeedsPerson { what } if !standalone => Some(what.clone()),
-                _ => None,
+                SessionWaitEnd::NeedsPerson { what } => (!standalone).then(|| what.clone()),
+                SessionWaitEnd::Deleted {}
+                | SessionWaitEnd::NotFound {}
+                | SessionWaitEnd::Failed { .. } => None,
             },
             failed: matches!(
                 end,

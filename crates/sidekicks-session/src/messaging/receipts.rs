@@ -17,7 +17,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::{optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, optional_text_column, text_column,
+};
 use sidekicks_store::events::session::read::readable_event_sql;
 
 use super::paused_queue::{TerminalReceiver, is_open_send, open_send_statement};
@@ -94,7 +96,9 @@ pub fn submission(reader: &Connection, id: QueueItemId) -> rusqlite::Result<Opti
                 created: row.get(4)?,
                 checkout: row.get(5)?,
                 admitted: row.get(6)?,
-                question: optional_text_column(row, 7, |text| serde_json::from_str(&text))?,
+                question: optional_text_column(row, 7, |text| {
+                    serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                })?,
             })
         })
         .optional()
@@ -128,7 +132,11 @@ pub fn wait_result(
                 "@run": run.text().as_str(),
                 "@tool": tool.as_str(),
             },
-            |row| text_column(row, 0, |text| serde_json::from_str(&text)),
+            |row| {
+                text_column(row, 0, |text| {
+                    serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                })
+            },
         )
         .optional()?;
     Ok(row.and_then(|row| {
@@ -284,7 +292,9 @@ pub fn terminal(
             [message, source.text().as_str(), target.text().as_str()],
             |row| {
                 let (sender, state): (SessionMessageOrigin, SessionMessageState) =
-                    text_column(row, 1, |text| serde_json::from_str(&text))?;
+                    text_column(row, 1, |text| {
+                        serde_json::from_str(&text).map_err(StoredJsonFault::from)
+                    })?;
                 Ok((text_column(row, 0, WireInstant::try_from)?, sender, state))
             },
         )

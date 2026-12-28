@@ -200,8 +200,7 @@ impl AccountSwitch {
         let mut targets = held
             .waiting_home
             .remove(provider)
-            .map(|prior| prior.targets)
-            .unwrap_or_default();
+            .map_or_else(HashMap::new, |prior| prior.targets);
         for (_, groups) in held.frozen.extract_if(|(_, id), _| id == provider) {
             for group in groups {
                 targets.extend(group.targets);
@@ -458,7 +457,7 @@ impl SessionAccountStarts for SwitchAccountStarts {
             .hand_overs
             .insert(session, destination.clone());
         Some(HandOverFollow::new(move || {
-            switch.finish_hand_over(session)
+            switch.finish_hand_over(session);
         }))
     }
 

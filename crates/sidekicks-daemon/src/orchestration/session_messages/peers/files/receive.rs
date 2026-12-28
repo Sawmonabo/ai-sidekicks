@@ -181,26 +181,25 @@ impl SessionMessageService {
             }
         }
         require_authorization(Some(&cancel))?;
-        let mut batch = match prior {
-            Some(batch) => batch,
-            None => {
-                if part.is_some() || self.delivery(route.message_id).await?.is_some() {
-                    return Err(SessionSendError::Denied);
-                }
-                require_authorization(Some(&cancel))?;
-                let path = session_storage_folder(&self.paths.1, &owner)
-                    .join("peer-inbox")
-                    .join(new_key().as_str());
-                let (uploads, folder) = Uploads::incoming(self.paths.1.clone(), path).await?;
-                Batch {
-                    endpoint: endpoint.clone(),
-                    route,
-                    deadline: Instant::now() + TemporaryUploads::LIFETIME,
-                    descriptor_bytes: 0,
-                    uploads,
-                    folder,
-                    files: HashMap::new(),
-                }
+        let mut batch = if let Some(batch) = prior {
+            batch
+        } else {
+            if part.is_some() || self.delivery(route.message_id).await?.is_some() {
+                return Err(SessionSendError::Denied);
+            }
+            require_authorization(Some(&cancel))?;
+            let path = session_storage_folder(&self.paths.1, &owner)
+                .join("peer-inbox")
+                .join(new_key().as_str());
+            let (uploads, folder) = Uploads::incoming(self.paths.1.clone(), path).await?;
+            Batch {
+                endpoint: endpoint.clone(),
+                route,
+                deadline: Instant::now() + TemporaryUploads::LIFETIME,
+                descriptor_bytes: 0,
+                uploads,
+                folder,
+                files: HashMap::new(),
             }
         };
         if !batch.files.contains_key(&file.key) {

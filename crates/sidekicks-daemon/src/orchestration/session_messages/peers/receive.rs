@@ -15,6 +15,7 @@ use super::{
     Binding, Delivery, Endpoint, MessageSource, PeerReceipt, SendContext, SessionMessageService,
     SessionSendError, State, digest, encode, failed, peers, scoped_id,
 };
+use crate::orchestration::session_directory::SessionDirectoryEntry;
 
 impl SendContext {
     /// Bind the incoming route before either dispatch or receipt recovery.
@@ -63,7 +64,7 @@ impl SessionMessageService {
             .read_entries()
             .await?
             .selected(route.target)
-            .and_then(|entry| entry.recipient());
+            .and_then(SessionDirectoryEntry::recipient);
         let Some(local) = local else {
             return Ok(failed("The receiving conversation is unavailable."));
         };

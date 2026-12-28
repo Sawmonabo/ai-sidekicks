@@ -50,6 +50,12 @@ use crate::orchestration::session_directory::{SessionDirectoryEntry, SessionDire
 /// Events that must commit together, including the queue or exchange changes they announce.
 pub(super) type MessageAppend = (UnsequencedEventEnvelope, EventLogAppendOptions);
 
+/// The receiving log may already have the body from an earlier queue event.
+pub(super) struct ReceiverEvent {
+    pub(super) run_id: Option<RunId>,
+    pub(super) already_recorded: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Progress<'a> {
     Initial(&'a [WriteStatement]),
@@ -64,6 +70,15 @@ pub(super) enum Progress<'a> {
     Continued(&'a HeldMessage),
     Reading(&'a str),
     Recovering(&'a str),
+}
+
+/// A canceled send lost its authority before admission. Keep every other store failure.
+pub(super) fn delivery_append_error(error: EventAppendError) -> SessionSendError {
+    if matches!(error, EventAppendError::Canceled) {
+        SessionSendError::Denied
+    } else {
+        SessionSendError::Event(error.into())
+    }
 }
 
 impl PausedMessages for SessionMessageService {
@@ -170,6 +185,7 @@ impl SessionMessageService {
             .await
     }
 
+    /// Whether the lead is pausing or paused. Fails if its live runs cannot be read.
     pub(crate) async fn paused(&self, target: SessionId) -> Result<bool, SessionSendError> {
         Ok(self
             .lead_run(target)
@@ -424,7 +440,7 @@ impl SessionMessageService {
     ) -> Result<bool, SessionSendError> {
         let context = &change.context;
         let target = context.target_session_id;
-        let _hold = self
+        let hold = self
             .deliveries
             .acquire_all(context.source.peer_id().into_iter().chain([target]))
             .await;
@@ -469,7 +485,7 @@ impl SessionMessageService {
         // Keep the original open until the opposite handoff owns its receipt.
         // A crash between these writes follows the same turn and finds the same answer id.
         if let Some(reply) = change.reply() {
-            self.arrive_held(&_hold, reply).await?;
+            self.arrive_held(&hold, reply).await?;
         }
         self.write_move(send, context, receiver_run_id, Progress::Reading(&event_id))
             .await?;
@@ -532,10 +548,11 @@ impl SessionMessageService {
         let mut events = self.delivery_events(
             &send,
             sender,
-            receiver,
             initial,
-            receiver_run_id,
-            already_recorded,
+            receiver.then_some(ReceiverEvent {
+                run_id: receiver_run_id,
+                already_recorded,
+            }),
         )?;
         let Some((envelope, options)) = events.first_mut() else {
             if matches!(context.source, MessageSource::Event(_))
@@ -688,10 +705,7 @@ impl SessionMessageService {
         self.log
             .append_together(events)
             .await
-            .map_err(|error| match error {
-                EventAppendError::Canceled => SessionSendError::Denied,
-                other => SessionSendError::Event(other.into()),
-            })?;
+            .map_err(delivery_append_error)?;
         self.list_feed.refresh(source.into_iter().chain([target]));
         if matches!(context.source, MessageSource::Remote(_)) {
             self.receipt_changed();

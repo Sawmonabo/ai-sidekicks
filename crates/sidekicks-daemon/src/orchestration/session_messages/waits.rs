@@ -89,7 +89,10 @@ pub(super) fn delivery_failure(
         SessionMessageState::Refused | SessionMessageState::NotDelivered => {
             "The message was not delivered."
         }
-        _ => return None,
+        SessionMessageState::Queued
+        | SessionMessageState::Sent
+        | SessionMessageState::Delivered
+        | SessionMessageState::Replied => return None,
     };
     Some(SessionWaitEnd::Failed {
         notice: reason.unwrap_or(fallback).to_owned(),
@@ -524,30 +527,27 @@ impl SessionMessageService {
                 return Ok(None);
             }
             let driver = self.directory.providers.lookup(provider)?;
-            let record = match turn {
-                Some(record) => {
-                    let Some(turn) = serde_json::from_str::<TerminalTurn>(&record)
-                        .ok()
-                        .filter(|turn| turn.belongs_to(session, provider))
-                    else {
-                        return Ok(Some(SessionWaitEnd::NotFound {}));
-                    };
-                    turn
-                }
-                None => {
-                    let Some(latest) = driver
-                        .terminal_wait_turn(session, TurnPosition::Latest(1))
-                        .await?
-                    else {
-                        return Ok(Some(SessionWaitEnd::Finished {
-                            answer: String::new(),
-                        }));
-                    };
-                    self.waits
-                        .bind_turn(key.0, &key.1, target, &latest.as_record())
-                        .await?;
-                    latest
-                }
+            let record = if let Some(record) = turn {
+                let Some(turn) = serde_json::from_str::<TerminalTurn>(&record)
+                    .ok()
+                    .filter(|turn| turn.belongs_to(session, provider))
+                else {
+                    return Ok(Some(SessionWaitEnd::NotFound {}));
+                };
+                turn
+            } else {
+                let Some(latest) = driver
+                    .terminal_wait_turn(session, TurnPosition::Latest(1))
+                    .await?
+                else {
+                    return Ok(Some(SessionWaitEnd::Finished {
+                        answer: String::new(),
+                    }));
+                };
+                self.waits
+                    .bind_turn(key.0, &key.1, target, &latest.as_record())
+                    .await?;
+                latest
             };
             return Ok(driver.wait_for_terminal_turn(session, record).await?);
         }

@@ -5,15 +5,15 @@ use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::peer::send::PeerMessage;
+use sidekicks_ipc::redaction::RedactedError;
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, TerminalCaller};
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageTarget,
 };
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::log_service::admission::AppendCancellation;
 
-use super::super::paused::payload_of;
+use super::super::paused::{delivery_append_error, payload_of};
 use super::super::waits::delivery_failure;
 use super::{
     Binding, Delivery, Endpoint, MessageSource, QueueItemId, RemoteGrant, SendContext,
@@ -24,18 +24,31 @@ use super::{PeerReceipt, ReadLength, SessionWaitEnd, peers};
 
 /// The scoped recipient and approved message at the tool's admission boundary.
 pub(crate) struct Submission {
+    /// The hosted session sharing the calling terminal's delivery and purge lock, if any.
     pub(crate) alias: Option<SessionId>,
+    /// Local attachments to stage in request order before reserving the send.
     pub(crate) files: Vec<sidekicks_contracts::free_form_string::FilesystemPath>,
+    /// The recipient's computer and channel identity at selection.
     pub(crate) endpoint: Endpoint,
+    /// The sign-in whose authorization must survive admission.
     pub(crate) grant: RemoteGrant,
+    /// The approved route and prompt, awaiting staged file descriptors.
     pub(crate) message: PeerMessage,
+    /// Identifies the exact tool request a retry may reuse.
     pub(crate) digest: String,
+    /// Stable id for delivering the reply or waking the original wait.
     pub(crate) reply_id: QueueItemId,
+    /// The recipient's id scoped to its computer for the sender's records.
     pub(crate) target: SessionId,
+    /// The recipient's name at selection, kept with the sender's event.
     pub(crate) name: String,
+    /// The calling hosted run, absent for a terminal invocation.
     pub(crate) run: Option<RunId>,
+    /// The original tool call to update or recover.
     pub(crate) tool: ToolCallId,
+    /// The authenticated terminal caller when no hosted run owns the send.
     pub(crate) terminal: Option<TerminalCaller>,
+    /// Optional wait registration to commit with the delivery.
     pub(crate) wait: Option<WriteStatement>,
 }
 
@@ -310,12 +323,15 @@ impl SessionMessageService {
         .await;
         match (replay, claim.created) {
             (Err(error), Some(created)) => {
-                let reason = match error {
-                    SessionSendError::Refused(reason) => reason,
-                    other => {
-                        tracing::warn!(%id, %other, "could not read the first peer message");
-                        "Could not confirm the first message. Check session_list.".into()
-                    }
+                let reason = if let SessionSendError::Refused(reason) = error {
+                    reason
+                } else {
+                    tracing::warn!(
+                        %id,
+                        error = &RedactedError::new(&error) as &(dyn std::error::Error + 'static),
+                        "could not read the first peer message"
+                    );
+                    "Could not confirm the first message. Check session_list.".into()
                 };
                 Err(SessionSendError::Refused(format!("{created}\n{reason}")))
             }
@@ -444,7 +460,7 @@ impl SessionMessageService {
         open: bool,
     ) -> Result<(), SessionSendError> {
         let initial = cancel.is_some();
-        let mut events = self.delivery_events(&send, true, false, initial, None, false)?;
+        let mut events = self.delivery_events(&send, true, initial, None)?;
         let options = &mut events[0].1;
         options.cancel_before_queue = cancel;
         if !initial {
@@ -454,10 +470,7 @@ impl SessionMessageService {
         self.log
             .append_together(events)
             .await
-            .map_err(|error| match error {
-                EventAppendError::Canceled => SessionSendError::Denied,
-                other => SessionSendError::Event(other.into()),
-            })?;
+            .map_err(delivery_append_error)?;
         self.list_feed.refresh(context.source.peer_id());
         self.publish_progress(context, send.state, send.reason, initial, open);
         self.receipt_changed();

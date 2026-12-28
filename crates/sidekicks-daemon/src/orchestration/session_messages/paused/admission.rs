@@ -173,7 +173,10 @@ impl SendMove {
         let body = match self.end.as_ref()? {
             SessionWaitEnd::Finished { answer } if !answer.is_empty() => answer.clone(),
             SessionWaitEnd::Failed { notice } => notice.clone(),
-            _ => return None,
+            SessionWaitEnd::Finished { .. }
+            | SessionWaitEnd::Deleted {}
+            | SessionWaitEnd::NotFound {}
+            | SessionWaitEnd::NeedsPerson { .. } => return None,
         };
         let terminal = matches!(context.source, MessageSource::Terminal(_));
         let sender = MessageSource::peer(context.target_session_id, context.is_terminal_target);

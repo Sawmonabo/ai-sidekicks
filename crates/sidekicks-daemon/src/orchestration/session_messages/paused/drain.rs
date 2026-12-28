@@ -85,7 +85,11 @@ impl SessionMessageService {
                     .map_err(|error| SessionSendError::Internal(Box::new(error)))?,
                 sender: match held.source {
                     MessageSource::Event(id) => SessionMessageSender::Event(id),
-                    _ => context.peer_sender().ok_or(SessionSendError::Denied)?,
+                    MessageSource::Hosted(_)
+                    | MessageSource::Terminal(_)
+                    | MessageSource::Remote(_) => {
+                        context.peer_sender().ok_or(SessionSendError::Denied)?
+                    }
                 },
                 sender_name: held.send.source_name.clone(),
                 attachments: held.send.attachments.clone(),
