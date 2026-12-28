@@ -160,10 +160,14 @@ pub enum SessionMessageState {
 /// receiver reads back. A receiver sees the words when queued or when taken into a turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the wire records independent facts about the sender, target and delivery"
+)]
 pub struct SessionMessageUpdatedPayload {
     /// The message id, supplied by its provider for an incoming terminal message.
     pub message_id: String,
-    /// The original sender address, interpreted only according to sender_origin.
+    /// The original sender address, interpreted only according to `sender_origin`.
     pub source_session_id: String,
     /// Whether the caller is waiting for an answer.
     pub waiting: bool,

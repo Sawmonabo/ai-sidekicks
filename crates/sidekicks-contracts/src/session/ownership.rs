@@ -24,6 +24,7 @@ pub enum ConversationWriter {
     Unverified,
 }
 
+/// The TypeScript contract for conversation write access.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "session/ownership",
     doc: "Which client can write to a conversation.",

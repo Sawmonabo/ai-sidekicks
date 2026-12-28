@@ -374,8 +374,8 @@ pub enum SessionNotice {
         #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
         details: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
-    /// A real protection failed, such as a provider reporting Sandboxed without an
-    /// available sandbox. A temporary move from Reviewed to Ask or Read-only uses LevelMoved only.
+    /// A real protection failed, such as a provider reporting Sandboxed without an available
+    /// sandbox. A temporary move from Reviewed to Ask or Read-only uses `LevelMoved` only.
     LevelUnavailable {
         /// The session.
         session_id: SessionId,

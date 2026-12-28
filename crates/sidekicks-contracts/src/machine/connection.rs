@@ -84,6 +84,7 @@ methods! {
     ];
 }
 
+/// The TypeScript contracts for selecting and reconnecting to a machine.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "machine/connection",
     doc: "This desktop's authenticated selections.",

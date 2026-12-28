@@ -388,7 +388,7 @@ pub struct PasskeyDeviceLink {
     /// The instant the new installation will verify in the signed statement.
     #[garde(dive)]
     pub issued_at: WireInstant,
-    /// The DPoP key that must claim the sign-in.
+    /// The `DPoP` key that must claim the sign-in.
     pub proof_key_thumbprint: OAuth32ByteValue,
 }
 

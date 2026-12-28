@@ -3714,7 +3714,7 @@ export interface McpToolReading {
    */
   toolName: string;
   /**
-   * The same PascalCase word a call uses when the tool's own name yields one.
+   * The same `PascalCase` word a call uses when the tool's own name yields one.
    */
   toolWord?: string;
   /**

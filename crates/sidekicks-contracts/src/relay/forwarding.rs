@@ -1,9 +1,9 @@
-//! The forwarding service assigns one fresh UUIDv7 per admitted device socket. It sends the
+//! The forwarding service assigns one fresh `UUIDv7` per admitted device socket. It sends the
 //! machine an Open before forwarding messages for that socket. Only the machine socket uses this
 //! envelope. Devices exchange bare channel messages, with no routing fields they can choose.
 //!
 //! Each machine binary WebSocket message is kind (one byte), route (16 UUID bytes in network
-//! order), then its entire body. An Open carries the authenticated PeerId as UTF-8 JSON, a Data
+//! order), then its entire body. An Open carries the authenticated `PeerId` as UTF-8 JSON, a Data
 //! carries a single opaque channel message and a Close carries no bytes or one wire refusal.
 //! The native server-name router instead opens a TLS stream with a two-byte port in network
 //! order. The route ends at Close or displacement. Replies for an ended route go nowhere.
@@ -54,7 +54,7 @@ pub(super) const CHANNEL_REFUSALS: [RefusalCode; 2] = [
     RefusalCode::ChannelDecryptionFailed,
 ];
 
-/// Maximum size on the machine WebSocket. Devices are limited to CHANNEL_MESSAGE_BYTES.
+/// Maximum size on the machine WebSocket. Devices are limited to [`CHANNEL_MESSAGE_BYTES`].
 pub const MAX_ENVELOPE_BYTES: usize = HEADER_BYTES + CHANNEL_MESSAGE_BYTES;
 
 /// One socket incarnation on one forwarding connection.

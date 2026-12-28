@@ -438,7 +438,7 @@ macro_rules! tool_call_payload {
                 /// The tool's name; required, since a row with no name cannot be attributed and
                 /// the append path cannot add it.
                 pub tool_name: FreeFormText<EVENT_FIELD_MAX_LEN>,
-                /// The shared PascalCase tool word, when its name yields one.
+                /// The shared `PascalCase` tool word, when its name yields one.
                 #[serde(
                     default,
                     skip_serializing_if = "Option::is_none",

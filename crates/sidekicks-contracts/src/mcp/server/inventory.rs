@@ -292,7 +292,7 @@ pub enum McpToolSetting<OverrideValue, ServerValue> {
 pub struct McpToolReading {
     /// The original name used for dispatch and overrides.
     pub tool_name: McpToolName,
-    /// The same PascalCase word a call uses when the tool's own name yields one.
+    /// The same `PascalCase` word a call uses when the tool's own name yields one.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

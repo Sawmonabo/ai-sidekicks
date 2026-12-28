@@ -360,7 +360,7 @@ export interface ToolActivityPayload {
    */
   toolName: string;
   /**
-   * The shared PascalCase tool word, when its name yields one.
+   * The shared `PascalCase` tool word, when its name yields one.
    */
   toolWord?: string;
   /**
@@ -447,7 +447,7 @@ export interface ToolCallFailedPayload {
    */
   toolName: string;
   /**
-   * The shared PascalCase tool word, when its name yields one.
+   * The shared `PascalCase` tool word, when its name yields one.
    */
   toolWord?: string;
   /**
@@ -533,7 +533,7 @@ export interface ToolCallBackgroundedPayload {
    */
   toolName: string;
   /**
-   * The shared PascalCase tool word, when its name yields one.
+   * The shared `PascalCase` tool word, when its name yields one.
    */
   toolWord?: string;
   /**

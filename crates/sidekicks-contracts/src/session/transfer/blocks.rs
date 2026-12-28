@@ -10,7 +10,7 @@ use crate::method_descriptor::EmptyPayload;
 use crate::release_manifest::Sha256Hex;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::attachment::Bytes;
-use crate::wire::integer::{BoundedInt, SafeInt};
+use crate::wire::integer::{BoundedInt, SafeInt, count_bound};
 use crate::wire::list::BoundedVec;
 use crate::wire::text::FreeFormText;
 
@@ -80,9 +80,9 @@ pub struct SessionTransferPage {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionTransferRange {
     /// First position, inclusive.
-    pub start: BoundedInt<0, { TRANSFER_PAGE_SIZE as i64 - 1 }>,
+    pub start: BoundedInt<0, { count_bound(TRANSFER_PAGE_SIZE) - 1 }>,
     /// First position past this run.
-    pub end: BoundedInt<1, { TRANSFER_PAGE_SIZE as i64 }>,
+    pub end: BoundedInt<1, { count_bound(TRANSFER_PAGE_SIZE) }>,
 }
 
 /// Only missing or damaged positions, in order.

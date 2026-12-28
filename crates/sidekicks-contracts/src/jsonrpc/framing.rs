@@ -26,8 +26,16 @@ ts_constants! {
     pub const FRAME_HEADER_BYTES: usize = 10;
     /// The most body bytes one DATA frame carries: the largest channel message, less its 16-byte
     /// seal tag and the header, so one frame always fits one sealed message.
-    pub const MAX_CHUNK_BYTES: u32 =
-        (CHANNEL_MESSAGE_BYTES - CHANNEL_TAG_BYTES - FRAME_HEADER_BYTES) as u32;
+    pub const MAX_CHUNK_BYTES: u32 = {
+        let bytes = CHANNEL_MESSAGE_BYTES - CHANNEL_TAG_BYTES - FRAME_HEADER_BYTES;
+        assert!(bytes <= u32::MAX as usize, "the chunk must fit the frame length field");
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the const assertion checks the frame length before conversion"
+        )]
+        let length = bytes as u32;
+        length
+    };
     /// The credit each lane starts with in each direction, in body bytes.
     pub const INITIAL_LANE_CREDIT: u32 = 262_144;
     /// The most open subscription lanes, excluding the control lane.

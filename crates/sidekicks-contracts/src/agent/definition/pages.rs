@@ -90,7 +90,7 @@ pub struct AgentDefinitionPageRequest {
     pub offset: SafeInt<0>,
 }
 
-/// A bounded piece of the UTF-8 JSON lines encoded from [AgentDefinitionItem].
+/// A bounded piece of the UTF-8 JSON lines encoded from [`AgentDefinitionItem`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]

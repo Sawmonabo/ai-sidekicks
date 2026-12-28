@@ -28,6 +28,10 @@ pub(crate) const ACCOUNT_NAME_JSON_BYTES: usize =
     1024 * 1024 - 2 * OAUTH_REVOKED_TOKEN_MAX_LEN - 5 * CEREMONY_PART_MAX_LEN;
 
 /// Apply the same encoded limit to names supplied at creation and on later edits.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "garde passes a check's context by reference"
+)]
 pub(crate) fn fits_token_reply<T: Serialize>(name: &T, (): &()) -> garde::Result {
     fits_budget(name, ACCOUNT_NAME_JSON_BYTES)
 }

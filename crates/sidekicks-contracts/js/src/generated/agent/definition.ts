@@ -904,7 +904,7 @@ export interface AgentDefinitionPageRequest {
   offset: number;
 }
 /**
- * A bounded piece of the UTF-8 JSON lines encoded from [AgentDefinitionItem].
+ * A bounded piece of the UTF-8 JSON lines encoded from [`AgentDefinitionItem`].
  */
 export interface AgentDefinitionPageResponse {
   /**

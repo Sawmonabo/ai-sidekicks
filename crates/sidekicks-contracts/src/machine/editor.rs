@@ -56,6 +56,7 @@ methods! {
     ];
 }
 
+/// The TypeScript contracts for listing a machine's editors.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "machine/editor",
     doc: "The selected computer's editor choices.",

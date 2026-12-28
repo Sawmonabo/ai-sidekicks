@@ -119,7 +119,14 @@ pub fn admits_machine(
                 }
                 removed = false;
             }
-            _ => {}
+            TrustStatement::DeviceLinked { .. }
+            | TrustStatement::DeviceRenamed { .. }
+            | TrustStatement::DeviceRevoked { .. }
+            | TrustStatement::AccountPasskeyAdded { .. }
+            | TrustStatement::AccountPasskeyRemoved { .. }
+            | TrustStatement::MachineAdded { .. }
+            | TrustStatement::MachineRenamed { .. }
+            | TrustStatement::MachineRemoved { .. } => {}
         }
     }
     !removed && previous.is_none()

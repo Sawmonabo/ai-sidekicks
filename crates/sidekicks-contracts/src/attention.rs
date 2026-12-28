@@ -165,7 +165,7 @@ pub enum PushNotice {
             deserialize_with = "crate::wire::present"
         )]
         #[schemars(with = "WebPushUpdate")]
-        web: Option<WebPushUpdate>,
+        web: Option<Box<WebPushUpdate>>,
         /// Unresolved actionable items on this machine, if enabled.
         #[serde(
             default,

@@ -118,7 +118,7 @@ impl AttentionService {
                         display_name,
                         state_word,
                         kind,
-                        web,
+                        web: web.map(Box::new),
                         waiting_count,
                         at,
                     },

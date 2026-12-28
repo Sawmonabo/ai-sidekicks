@@ -406,7 +406,7 @@ export interface PasskeyDeviceLink {
    */
   issuedAt: WireInstant;
   /**
-   * The DPoP key that must claim the sign-in.
+   * The `DPoP` key that must claim the sign-in.
    */
   proofKeyThumbprint: string;
 }

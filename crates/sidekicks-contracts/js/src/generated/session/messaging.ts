@@ -198,7 +198,7 @@ export interface SessionMessageUpdatedPayload {
    */
   messageId: string;
   /**
-   * The original sender address, interpreted only according to sender_origin.
+   * The original sender address, interpreted only according to `sender_origin`.
    */
   sourceSessionId: string;
   /**
